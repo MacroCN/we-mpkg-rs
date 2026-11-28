@@ -2357,10 +2357,16 @@ test('多版本并存：本地端口不写死，RS 版与主线错开', () => {
   assert.ok(!act.includes('3090') && !keep.includes('3090'), 'Java 侧不许再写死 3090');
   assert.ok(act.includes('AppPorts.WEB') && keep.includes('AppPorts.WEB'), 'Java 侧端口统一取 AppPorts');
 
+  // 端口不能靠改 JNI 签名传：libwempkg-node.so 是预编译的，CI 不重编，加参数会被静默丢掉
   const runner = fs.readFileSync(path.join(root, 'android/app/src/main/java/com/wempkg/app/NodeRunner.java'), 'utf8');
-  assert.ok(runner.includes('AppPorts.WEB, AppPorts.HUB'), '启动 Node 时要把两个端口传给 JNI');
+  assert.ok(runner.includes('"--port", String.valueOf(AppPorts.WEB)'), '主界面端口要走 CLI 参数');
+  assert.ok(runner.includes('"--hub-port", String.valueOf(AppPorts.HUB)'), '下载中心端口要走 CLI 参数');
   const shim = fs.readFileSync(path.join(root, 'android/app/src/main/jni/shim.cpp'), 'utf8');
-  assert.ok(shim.includes('setenv("PORT"') && shim.includes('setenv("WE_MPKG_DLHUB_PORT"'), 'JNI 要把端口写进环境变量，Node 侧才读得到');
+  assert.ok(!/jint webPort/.test(shim), 'shim 不改签名（预编译产物跟不上）');
+
+  const cli = fs.readFileSync(path.join(root, 'bin/wempkg.js'), 'utf8');
+  assert.ok(cli.includes("args['hub-port']"), 'CLI 要认 --hub-port');
+  assert.ok(cli.includes('process.env.WE_MPKG_DLHUB_PORT'), 'CLI 要在 require server 前设好 hub 端口');
 
   // 下载中心页面（跑在 hub 端口上）以前写死 3090 拼主界面地址，必须改成向 hub 问
   const dl = fs.readFileSync(path.join(root, 'public/downloads.js'), 'utf8');
@@ -2369,7 +2375,8 @@ test('多版本并存：本地端口不写死，RS 版与主线错开', () => {
   const dh = fs.readFileSync(path.join(root, 'src/dlhub.js'), 'utf8');
   assert.ok(dh.includes("pn === '/api/hub/info'") && dh.includes('mainPort'), 'dlhub 要提供 /api/hub/info 并带上 mainPort');
   const srv = fs.readFileSync(path.join(root, 'src/server.js'), 'utf8');
-  assert.ok(/ensureHub\(\{[^}]*mainPort: config\.PORT/.test(srv), '主进程要把自己的端口告诉下载中心');
+  assert.ok(/ensureHub\(\{[^}]*mainPort/.test(srv), '主进程要把自己的端口告诉下载中心');
+  assert.ok(srv.includes('let mainPort = config.PORT') && srv.includes('mainPort = port;'), 'start(port) 要更新 mainPort，CLI --port 才不会错报 3090');
 });
 
 test('条目 id 只接受纯数字，目录穿越写法抛 400', () => {

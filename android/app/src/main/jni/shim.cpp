@@ -58,8 +58,7 @@ extern "C" JNIEXPORT jint JNICALL
 Java_com_wempkg_app_NodeRunner_startNode(JNIEnv *env, jclass clazz,
                                          jobjectArray arguments, jstring nodePath,
                                          jstring tmpDir, jstring homeDir, jstring logPath,
-                                         jstring nativeLibDir, jstring publicDownloads,
-                                         jint webPort, jint hubPort) {
+                                         jstring nativeLibDir, jstring publicDownloads) {
     const char *path = env->GetStringUTFChars(nodePath, 0);
     setenv("NODE_PATH", path, 1);
     env->ReleaseStringUTFChars(nodePath, path);
@@ -97,20 +96,6 @@ Java_com_wempkg_app_NodeRunner_startNode(JNIEnv *env, jclass clazz,
         const char *dl = env->GetStringUTFChars(publicDownloads, 0);
         setenv("WEM_PUBLIC_DOWNLOAD", dl, 1);
         env->ReleaseStringUTFChars(publicDownloads, dl);
-    }
-
-    // 本地服务端口必须由 Java 侧给出：这个包要和主线 JS 版同时装在一台手机上，
-    // 固定 3090/3091 会让两个 Node 抢端口（bind 失败 + 界面串台）。
-    {
-        char portBuf[16];
-        snprintf(portBuf, sizeof(portBuf), "%d", (int) webPort);
-        setenv("PORT", portBuf, 1);
-        snprintf(portBuf, sizeof(portBuf), "%d", (int) hubPort);
-        setenv("WE_MPKG_DLHUB_PORT", portBuf, 1);
-        emit("[jni] PORT=");
-        emit(getenv("PORT"));
-        emit(" WE_MPKG_DLHUB_PORT=");
-        emit(getenv("WE_MPKG_DLHUB_PORT"));
     }
 
     if (logPath != NULL) {

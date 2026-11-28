@@ -172,6 +172,8 @@ let pendingSession = null;
 const HUB_PORT = dlhub.DEFAULT_PORT;
 /** 已解析出来的下载中心地址（懒加载） */
 let hubReady = null;
+/** 主界面实际监听端口：下载中心页面要靠它拼链接（不能写死 3090） */
+let mainPort = config.PORT;
 
 /** 确保下载中心进程在跑；安卓端退回进程内 */
 async function hub() {
@@ -180,7 +182,7 @@ async function hub() {
     if (alive) return hubReady;
     hubReady = null;
   }
-  hubReady = await dlhub.ensureHub({ port: HUB_PORT, mainPort: config.PORT, logger: (m) => console.log(`  ${m}`) });
+  hubReady = await dlhub.ensureHub({ port: HUB_PORT, mainPort, logger: (m) => console.log(`  ${m}`) });
   return hubReady;
 }
 
@@ -741,6 +743,7 @@ function pruneStaleDownloads(maxAgeMs = 24 * 3600 * 1000) {
 }
 
 function start(port = config.PORT) {
+  mainPort = port;
   ensureDirs();
   pruneStaleDownloads();
   // .cache / logs 治理：临时目录、续转计划、日志体积都在这里收口（失败不影响启动）

@@ -232,6 +232,8 @@ async function cmdInspect(args) {
 }
 
 async function cmdServe(args) {
+  // 端口在 require server 之前定下来：dlhub 的 DEFAULT_PORT 是在模块加载时读的
+  if (args['hub-port']) process.env.WE_MPKG_DLHUB_PORT = String(parseInt(args['hub-port'], 10) || '');
   const server = require('../src/server');
   await server.start(args.port ? parseInt(args.port, 10) : config.PORT);
   process.stdin.resume();
