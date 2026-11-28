@@ -1060,8 +1060,8 @@ function analyze(inputPath) {
 }
 
 module.exports = {
-  packFromItemDir, packFromPath, analyze, prepareProjectDir, applyReference, writeMpkg,
-  detectType, validateProject, safeFileName, listFiles, adaptForMobile, flattenSceneVisibility,
-  stripAudio, pickMagic, stableWorkDir, repairSceneCompat, sceneUsesAudioSpectrum, sceneHasAudioReactive,
+  packFromItemDir, packFromPath, analyze, prepareProjectDir, applyReference,
+  detectType, listFiles, flattenSceneVisibility,
+  stripAudio, pickMagic, repairSceneCompat, sceneUsesAudioSpectrum, sceneHasAudioReactive,
 };
 

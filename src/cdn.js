@@ -495,10 +495,8 @@ class ServerPicker {
 }
 
 module.exports = {
-  APP_ID, RANK_FILE,
-  classifyHost, preferredClusters, tierOf, rankResults, probeServer, probeAll,
-  detectGeo, fetchServers, testRanking, getRanking, getOrderedServers,
-  loadCached: readRankingFile, save: writeRankingFile,
-  markFailed, isRuntimeFailed, releaseIdleSockets,
+  APP_ID,
+  classifyHost, tierOf, rankResults, testRanking, getOrderedServers,
+  loadCached: readRankingFile, releaseIdleSockets,
   ServerPicker,
 };

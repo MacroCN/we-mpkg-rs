@@ -870,9 +870,9 @@ function materializeTex(buf) {
 }
 
 module.exports = {
-  parseTex, classify, isMobileCompatible, inspectTex, convertTexBuffer, convertTexDir, materializeTex,
+  parseTex, classify, isMobileCompatible, inspectTex, convertTexBuffer, convertTexDir,
   verifyMobileTex, buildVideoTex, videoPayload, semanticOf, presetOf, PRESETS,
   decodePng, decodeJpeg,
-  FREE_IMAGE, TEX_FORMAT, TEX_FLAGS, DEFAULT_MAX_RGBA_BYTES,
+  FREE_IMAGE, TEX_FORMAT, TEX_FLAGS,
 };
 

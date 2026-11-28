@@ -903,7 +903,6 @@ async function ensureHub({ port = DEFAULT_PORT, logger = () => {} } = {}) {
 }
 
 module.exports = {
-  DEFAULT_PORT, MAX_CONCURRENT,
-  createHub, createServer, ensureHub, pingHub, hubJson, hubUrl,
-  stateFile, infoFile,
+  DEFAULT_PORT,
+  createHub, createServer, ensureHub, pingHub, hubJson,
 };

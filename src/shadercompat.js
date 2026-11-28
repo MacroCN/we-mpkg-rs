@@ -1002,8 +1002,8 @@ function patchDir(dir, opts = {}) {
 }
 
 module.exports = {
-  patch, patchDir, isShaderPath, rewriteAll, maskNonCode, rewriteXray,
+  patch, patchDir, isShaderPath, rewriteAll, rewriteXray,
   rewritePreprocessorCondition, rewriteAudioSpectrumArray, rewritePackedAudioSpectrum,
-  rewriteVec3ColorAccumulator, rewriteCommonBlurInclude, rewriteSampleKeyword,
-  rewriteDynamicArrayIndex, hasResidualDynamicArrayIndex, rewriteEngineUniformDecl, rewriteComboArithmetic, rewriteIntFloatMix,
+  rewriteVec3ColorAccumulator,
+  rewriteDynamicArrayIndex, hasResidualDynamicArrayIndex, rewriteEngineUniformDecl, rewriteIntFloatMix,
 };

@@ -294,9 +294,7 @@ module.exports = {
   targetLongEdge,
   findFfmpeg,
   ffmpegCandidates,
-  probeVideoDims,
   tempRoot,
   transcodeBuffer,
   transcodeProjectVideo,
-  isAndroidRuntime,
 };

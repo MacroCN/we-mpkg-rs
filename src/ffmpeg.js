@@ -29,4 +29,4 @@ function missingHelpShort() {
   return '缺少 ffmpeg：内置 libffmpeg.so 异常，请重新安装 APK；开发机可设 WEM_FFMPEG=<路径>';
 }
 
-module.exports = { DOWNLOAD_URL, missingHelp, missingHelpShort, projectRoot };
+module.exports = { missingHelp, missingHelpShort, projectRoot};

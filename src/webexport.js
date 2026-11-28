@@ -470,12 +470,4 @@ function exportWebProject(srcDir, opts = {}) {
 module.exports = {
   exportWebProject,
   pickEntryHtml,
-  patchHtml,
-  buildManifest,
-  buildServiceWorker,
-  TOUCH_JS,
-  PWA_JS,
-  MANIFEST_FILE,
-  SW_FILE,
-  TOUCH_SCRIPT,
 };

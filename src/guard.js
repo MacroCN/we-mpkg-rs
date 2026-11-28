@@ -102,6 +102,6 @@ function jsonBodyOk(req) {
 }
 
 module.exports = {
-  hostNameOf, checkHost, extraAllowedHosts,
-  isValidItemId, assertItemId, isValidJobId, assertJobId, isValidJobAction, JOB_ACTIONS, jsonBodyOk,
+  hostNameOf, checkHost,
+  isValidItemId, assertItemId, isValidJobId, assertJobId, isValidJobAction, jsonBodyOk,
 };

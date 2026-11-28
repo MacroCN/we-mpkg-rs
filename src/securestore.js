@@ -72,4 +72,5 @@ function readJson(file) {
   }
 }
 
-module.exports = { writeJson, readJson, KEY_FILE };
+module.exports = { writeJson, readJson,
+};
