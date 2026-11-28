@@ -11,14 +11,26 @@ const POLL_MS = 1000;
 const $ = (id) => document.getElementById(id);
 const J = window.WE_JOBS;
 
-// 手机远程连接时 localhost 会指向手机自己，必须按当前页面主机拼主界面地址
-function mainBase() {
-  return `${location.protocol === 'https:' ? 'https:' : 'http:'}//${location.hostname}:3090`;
+// 手机远程连接时 localhost 会指向手机自己，必须按当前页面主机拼主界面地址。
+// 端口不能写死：安卓 RS 版主界面用 3092（主线 JS 版是 3090），两边要能同时装。
+let MAIN_PORT = 3090;
+let portReady = null;
+function ensurePort() {
+  if (!portReady) {
+    portReady = fetch('api/hub/info', { cache: 'no-store' })
+      .then((r) => r.json())
+      .then((d) => { if (d && d.mainPort) MAIN_PORT = d.mainPort; })
+      .catch(() => { /* 拿不到就按 3090 兜底 */ });
+  }
+  return portReady;
 }
-(function fixMainLink() {
+function mainBase() {
+  return `${location.protocol === 'https:' ? 'https:' : 'http:'}//${location.hostname}:${MAIN_PORT}`;
+}
+(async function fixMainLink() {
+  await ensurePort();
   const a = $('mainLink');
-  if (!a) return;
-  a.href = mainBase() + '/';
+  if (a) a.href = mainBase() + '/';
 })();
 
 function esc(s) { return J.esc(s); }
@@ -108,11 +120,12 @@ async function tick() {
 
 async function loadOutputs() {
   try {
+    await ensurePort();
     const r = await fetch('api/hub/outputs', { cache: 'no-store' });
     const d = await r.json();
     $('dl-out-dir').textContent = d.dir || '';
     const files = d.files || [];
-    const base = `${location.protocol === 'https:' ? 'https:' : 'http:'}//${location.hostname}:3090`;
+    const base = mainBase();
     $('dl-out-list').innerHTML = files.length
       ? files.slice(0, 30).map((f) => `<a class="dl-out" href="${base}/api/download-local/${encodeURIComponent(f.name)}" title="${esc(f.name)}">${esc(f.name)}<span>${human(f.size)}</span></a>`).join('')
       : '<span class="dl-sub">暂无成品</span>';

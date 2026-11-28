@@ -1431,7 +1431,7 @@ await testAsync('HTTP 接口：创建 / 列表 / 取消 / 文件', async () => {
   const http = require('http');
   const d = deferredRunner();
   const hub = dlhub.createHub({ runner: d.runner, file: path.join(tmp('hub7'), 'state.json'), maxConcurrent: 3 });
-  const server = dlhub.createServer({ hub, port: 0 });
+  const server = dlhub.createServer({ hub, port: 0, mainPort: 3092 });
   await new Promise((r) => server.once('listening', r));
   const port = server.address().port;
 
@@ -1450,6 +1450,11 @@ await testAsync('HTTP 接口：创建 / 列表 / 取消 / 文件', async () => {
     if (payload) r.write(payload);
     r.end();
   });
+
+  const info = await req('GET', '/api/hub/info');
+  assert.strictEqual(info.status, 200, '/api/hub/info 要能拿到端口信息');
+  assert.strictEqual(info.json.mainPort, 3092, '下载中心页面靠它拼主界面地址，不能写死 3090');
+  assert.strictEqual(info.json.hubPort, port);
 
   const ping = await req('GET', '/api/hub/ping');
   assert.strictEqual(ping.status, 200);
@@ -2335,6 +2340,36 @@ test('Host 白名单：rebinding 域名一律拒，回环与 IP 字面量放行'
   } finally {
     if (old === undefined) delete process.env.WE_MPKG_ALLOW_HOST; else process.env.WE_MPKG_ALLOW_HOST = old;
   }
+});
+
+test('多版本并存：本地端口不写死，RS 版与主线错开', () => {
+  const root = path.join(__dirname, '..');
+  const ports = fs.readFileSync(path.join(root, 'android/app/src/main/java/com/wempkg/app/AppPorts.java'), 'utf8');
+  const web = Number((ports.match(/WEB\s*=\s*(\d+)/) || [])[1]);
+  const hub = Number((ports.match(/HUB\s*=\s*(\d+)/) || [])[1]);
+  assert.ok(web && hub, 'AppPorts 必须给出 WEB/HUB 端口');
+  assert.notStrictEqual(web, 3090, '主界面端口不能和主线 JS 版（3090）撞');
+  assert.notStrictEqual(hub, 3091, '下载中心端口不能和主线（3091）撞');
+  assert.notStrictEqual(web, hub, '主界面和下载中心必须是两个端口');
+
+  const act = fs.readFileSync(path.join(root, 'android/app/src/main/java/com/wempkg/app/MainActivity.java'), 'utf8');
+  const keep = fs.readFileSync(path.join(root, 'android/app/src/main/java/com/wempkg/app/KeepAliveService.java'), 'utf8');
+  assert.ok(!act.includes('3090') && !keep.includes('3090'), 'Java 侧不许再写死 3090');
+  assert.ok(act.includes('AppPorts.WEB') && keep.includes('AppPorts.WEB'), 'Java 侧端口统一取 AppPorts');
+
+  const runner = fs.readFileSync(path.join(root, 'android/app/src/main/java/com/wempkg/app/NodeRunner.java'), 'utf8');
+  assert.ok(runner.includes('AppPorts.WEB, AppPorts.HUB'), '启动 Node 时要把两个端口传给 JNI');
+  const shim = fs.readFileSync(path.join(root, 'android/app/src/main/jni/shim.cpp'), 'utf8');
+  assert.ok(shim.includes('setenv("PORT"') && shim.includes('setenv("WE_MPKG_DLHUB_PORT"'), 'JNI 要把端口写进环境变量，Node 侧才读得到');
+
+  // 下载中心页面（跑在 hub 端口上）以前写死 3090 拼主界面地址，必须改成向 hub 问
+  const dl = fs.readFileSync(path.join(root, 'public/downloads.js'), 'utf8');
+  assert.ok(!dl.includes(':3090'), 'downloads.js 不许写死主界面端口');
+  assert.ok(dl.includes('api/hub/info'), 'downloads.js 要从 hub 拿主界面端口');
+  const dh = fs.readFileSync(path.join(root, 'src/dlhub.js'), 'utf8');
+  assert.ok(dh.includes("pn === '/api/hub/info'") && dh.includes('mainPort'), 'dlhub 要提供 /api/hub/info 并带上 mainPort');
+  const srv = fs.readFileSync(path.join(root, 'src/server.js'), 'utf8');
+  assert.ok(/ensureHub\(\{[^}]*mainPort: config\.PORT/.test(srv), '主进程要把自己的端口告诉下载中心');
 });
 
 test('条目 id 只接受纯数字，目录穿越写法抛 400', () => {

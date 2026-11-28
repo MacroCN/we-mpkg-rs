@@ -677,7 +677,7 @@ function sendFile(res, file) {
  * 给 hub 配一个 HTTP 服务。
  * @param {{hub:object, port?:number, host?:string, onShutdown?:Function}} opts
  */
-function createServer({ hub, port = DEFAULT_PORT, host = '127.0.0.1', onShutdown } = {}) {
+function createServer({ hub, port = DEFAULT_PORT, host = '127.0.0.1', onShutdown, mainPort = 3090 } = {}) {
   const server = http.createServer(async (req, res) => {
     const u = new URL(req.url, 'http://localhost');
     const pn = u.pathname;
@@ -689,6 +689,16 @@ function createServer({ hub, port = DEFAULT_PORT, host = '127.0.0.1', onShutdown
       if (!guard.jsonBodyOk(req)) return json(res, 415, { error: '写请求必须使用 application/json' });
       if (pn.startsWith('/api/') && !sameOriginRequest(req)) {
         return json(res, 403, { error: '拒绝跨站请求' });
+      }
+      // 主界面端口由主进程传入（安卓 RS 版用 3092，与主线 3090 错开）。
+      // 下载中心页面靠它拼「返回主界面」和成品下载链接，不能在前端写死。
+      if (pn === '/api/hub/info') {
+        const addr = server.address();
+        return json(res, 200, {
+          ok: true, mainPort,
+          hubPort: (addr && addr.port) || portOf(port),
+          version: PKG_VERSION,
+        });
       }
       if (pn === '/api/hub/ping') {
         return json(res, 200, { ok: true, pid: process.pid, version: PKG_VERSION, maxConcurrent: hub.maxConcurrent, ...hub.stats() });
@@ -881,7 +891,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
  */
 let hubEnsure = null;
 
-async function ensureHub({ port = DEFAULT_PORT, logger = () => {} } = {}) {
+async function ensureHub({ port = DEFAULT_PORT, logger = () => {}, mainPort = 3090 } = {}) {
   const p = portOf(port);
   const key = String(p);
   if (hubEnsure && hubEnsure.key === key) return hubEnsure.promise;
@@ -890,7 +900,7 @@ async function ensureHub({ port = DEFAULT_PORT, logger = () => {} } = {}) {
   if (alive) return { port: p, url: hubUrl(p), embedded: !!alive.embedded };
 
   const hub = createHub({ logger });
-  createServer({ hub, port: p, onShutdown: () => process.exit(0) });
+  createServer({ hub, port: p, onShutdown: () => process.exit(0), mainPort });
   logger(`下载中心已在应用进程内启动: ${hubUrl(p)}`);
   return { port: p, url: hubUrl(p), embedded: true };
   })();

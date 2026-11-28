@@ -180,7 +180,7 @@ async function hub() {
     if (alive) return hubReady;
     hubReady = null;
   }
-  hubReady = await dlhub.ensureHub({ port: HUB_PORT, logger: (m) => console.log(`  ${m}`) });
+  hubReady = await dlhub.ensureHub({ port: HUB_PORT, mainPort: config.PORT, logger: (m) => console.log(`  ${m}`) });
   return hubReady;
 }
 
