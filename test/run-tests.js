@@ -3183,6 +3183,19 @@ test('首次登录后页面要自己刷新：不掐轮询、重取配置、重�
   assert.ok(status.includes("hasToken ? 'done' : 'idle'"), '登录状态接口要根据 token 判断已登录');
 });
 
+test('重开详情页要接回该壁纸的下载进度与日志', () => {
+  const js = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'), 'utf8');
+  // 关抽屉只是停轮询，任务还在下载中心里跑；重开时不能从空白开始
+  const open = js.slice(js.indexOf('function openDetail'), js.indexOf('function openDetail') + 1600);
+  assert.ok(open.includes('restoreItemJob(id)'), '打开详情页要按 itemId 恢复任务');
+  assert.ok(js.includes('async function restoreItemJob'), '要有按 itemId 找回任务的函数');
+  const fn = js.slice(js.indexOf('async function restoreItemJob'), js.indexOf('async function restoreItemJob') + 900);
+  assert.ok(fn.includes('itemId'), '要按 itemId 匹配，不能只认当前页面的 jobId');
+  assert.ok(fn.includes("api('/api/jobs')"), '要从服务端任务列表里找，重启 App 后也能恢复');
+  assert.ok(fn.includes('applyProgress') && fn.includes('pollJob'), '恢复后要立刻画进度并继续轮询');
+  assert.ok(/queued:\s*5/.test(fn) && /done:\s*0/.test(fn), '同一壁纸有多条记录时进行中的优先');
+});
+
 test('脚本里不留开发机绝对路径：node / 工具链 / 调试脚本都自动探测', () => {
   const root = path.join(__dirname, '..');
   const read = (p) => fs.readFileSync(path.join(root, p), 'utf8');
