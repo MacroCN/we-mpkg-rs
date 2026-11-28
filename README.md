@@ -47,7 +47,23 @@ npm install
 node bin\wempkg.js serve --port 3090
 ```
 
-### 3. 安卓 App
+### 3. 本地引擎（Windows 开发机必须）
+
+从 3.0.4 起没有任何 JS 回退，源码运行前必须有 `rust-tex`：
+
+- Linux / macOS：`cd rust/tex-cli && cargo build --release`，产物 `rust/tex-cli/target/release/rust-tex`；
+- Windows：在 Linux 机（或 WSL）上交叉编译，把产物放到仓库 `bin\rust-tex.exe`：
+
+```bash
+sudo apt-get install -y mingw-w64          # 只需一次
+tools/build-win-engine.sh --copy <仓库路径>/bin
+```
+
+- 也可以用 `WE_RUST_TEX=<引擎绝对路径>` 指定（优先级高于自动探测）。
+
+自动探测顺序：`bin/rust-tex(.exe)` → `rust/tex-cli/target/release/rust-tex(.exe)` → `.cache/toolchain/bin` → `PATH`；找不到直接报错，不会静默降级。
+
+### 4. 安卓 App
 
 安装 APK → 打开 → 右上角 ⚙ 登录 Steam（扫码 / 账号密码 + Steam App 确认 / 导入电脑上的凭据 Base64）→ 搜索壁纸 → 详情页「导入壁纸引擎」。
 
