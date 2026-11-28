@@ -270,9 +270,10 @@ jobs:
           make_latest: ${{ contains(env.TAG, '-') && 'false' || 'true' }}
           # 正文由上一步从 RELEASE-NOTES-<版本>.txt 拼出来，再附上下载说明
           body_path: dist/release-body.md
-          files: |
-            dist/we-mpkg-android-*.apk
-            dist/RELEASE-NOTES-*.txt
+          # 只挂 APK：发版说明已经写在 body 里，再挂一份 txt 附件没有意义；
+          # 之前 files 里带 dist/RELEASE-NOTES-*.txt，仓库没有该文件时
+          # fail_on_unmatched_files 会直接把这一步打挂（v3.0.5 / v3.0.6 都栽在这）。
+          files: dist/we-mpkg-android-*.apk
           fail_on_unmatched_files: true
 
       # beta 版本只构建安卓 APK：单独一步，避免 fail_on_unmatched_files 因附件不匹配报错
@@ -285,7 +286,8 @@ jobs:
           prerelease: true
           make_latest: 'false'
           body_path: dist/release-body.md
-          files: |
-            dist/we-mpkg-android-*.apk
-            dist/RELEASE-NOTES-*.txt
+          # 只挂 APK：发版说明已经写在 body 里，再挂一份 txt 附件没有意义；
+          # 之前 files 里带 dist/RELEASE-NOTES-*.txt，仓库没有该文件时
+          # fail_on_unmatched_files 会直接把这一步打挂（v3.0.5 / v3.0.6 都栽在这）。
+          files: dist/we-mpkg-android-*.apk
           fail_on_unmatched_files: true
