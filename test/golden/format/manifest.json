@@ -1,7 +1,13 @@
 {
-  "generatedAt": "2026-11-28T14:33:42.088Z",
+  "generatedAt": "2026-11-28T14:58:54.591Z",
   "generator": "tools/make-golden-format.js",
-  "note": "所有格式实现均在 Rust（3.0.4 起无 JS 实现）；基准由 rust-tex 生成，任何改动都必须逐字节对齐",
+  "frozen": true,
+  "note": "禁止重生成：预期字节来自 Rust 之外的独立实现（3.0.0 JS 实现 / 标准 S3TC 块等），Rust 只是被对照的一方。JS 实现已在 3.0.4 删除，所以这份 golden 是唯一的对照基准；改动必须先人工核对并显式 --accept，绝不能拿 Rust 自己的输出重生成。",
+  "origins": {
+    "js-baseline": "由 3.0.0 纯 JS 实现首版生成，Rust 输出必须逐字节对齐；禁止用 Rust 输出反过来重生成",
+    "js-baseline-then-rust-fix": "首版为 JS 输出；3.0.3 定为 DXT3 alpha 行序 bug，改用标准 S3TC 块人工核对后的 Rust 输出",
+    "rust-new-case": "3.0.3 新增的引擎用例（JS 时代没有对应实现），基准经人工核对"
+  },
   "cases": [
     {
       "name": "dxt1-decode-8x8",
@@ -11,6 +17,7 @@
       "inputBytes": 32,
       "outputBytes": 256,
       "outputSha256": "dfbe4759d6cbb15abe97892addad5e118f2183578538375984d6c246fb257ab1",
+      "origin": "js-baseline",
       "format": "dxt1",
       "width": 8,
       "height": 8
@@ -23,6 +30,7 @@
       "inputBytes": 64,
       "outputBytes": 256,
       "outputSha256": "bae2c38466d48cc36221476a08d6254ee2ea779073512cf840584ecf21126ff8",
+      "origin": "js-baseline-then-rust-fix",
       "format": "dxt3",
       "width": 8,
       "height": 8
@@ -35,6 +43,7 @@
       "inputBytes": 128,
       "outputBytes": 364,
       "outputSha256": "0d458a89068f42cbf7da1dbcdd9375aa852b94b49e735426cf4cba8f716fb544",
+      "origin": "js-baseline",
       "format": "dxt5",
       "width": 13,
       "height": 7
@@ -46,7 +55,8 @@
       "output": "lz4-compress-4k/out.bin",
       "inputBytes": 4096,
       "outputBytes": 2635,
-      "outputSha256": "9c82e6a0d06051be7e86ed66aa3c9016d88a028253df17d570cac06684161f62"
+      "outputSha256": "9c82e6a0d06051be7e86ed66aa3c9016d88a028253df17d570cac06684161f62",
+      "origin": "js-baseline"
     },
     {
       "name": "lz4-decompress-4k",
@@ -56,6 +66,7 @@
       "inputBytes": 2635,
       "outputBytes": 4096,
       "outputSha256": "df39934bc070c1a4c175cf6ef779c9849ea0df77a38746b4667f21df7ea834e5",
+      "origin": "js-baseline",
       "expectedSize": 4096,
       "expectedSha256": "df39934bc070c1a4c175cf6ef779c9849ea0df77a38746b4667f21df7ea834e5"
     },
@@ -67,6 +78,7 @@
       "inputBytes": 99,
       "outputBytes": 138,
       "outputSha256": "f7bd95453dfa3fda2be941f2610fc95a7ba0cbb553e374991f187ab21ccf3afa",
+      "origin": "js-baseline",
       "preset": "default"
     },
     {
@@ -77,6 +89,7 @@
       "inputBytes": 603,
       "outputBytes": 1095,
       "outputSha256": "1572bb8ab2c3486daa87538180e8def1626ec7409e43358b319ae13e7f21b880",
+      "origin": "js-baseline",
       "preset": "balanced"
     },
     {
@@ -87,6 +100,7 @@
       "inputBytes": 1199,
       "outputBytes": 1115,
       "outputSha256": "6bb538cd0ac3a26cedec47391d3a732d72f36db7acd4aeb810381530be821ffd",
+      "origin": "js-baseline",
       "preset": "default"
     },
     {
@@ -97,6 +111,7 @@
       "inputBytes": 4999,
       "outputBytes": 1691,
       "outputSha256": "6ff2215837420a349a1fbac56e357f776fcec01830b14f60d26178fdbafbca8f",
+      "origin": "js-baseline",
       "preset": "balanced"
     },
     {
@@ -107,6 +122,7 @@
       "inputBytes": 347,
       "outputBytes": 347,
       "outputSha256": "8aa31c9ed234f7cacdbec09a689d83a8c2f87e144fb3747f3d54c4e379a237a0",
+      "origin": "js-baseline",
       "expectUnchanged": true
     },
     {
@@ -117,6 +133,7 @@
       "inputBytes": 1108,
       "outputBytes": 1024,
       "outputSha256": "d5b05644b4f9f3a33edc8812e60c7a36ee7558dd1777c017bc09ca6f06492e83",
+      "origin": "js-baseline",
       "width": 16,
       "height": 16
     },
@@ -128,6 +145,7 @@
       "inputBytes": 191,
       "outputBytes": 400,
       "outputSha256": "85eafab10204642cd40f01b63ed28f4feafeda1092e8723a243f8d176775d45a",
+      "origin": "js-baseline",
       "width": 10,
       "height": 10
     },
@@ -139,6 +157,7 @@
       "inputBytes": 239,
       "outputBytes": 324,
       "outputSha256": "edbc62b0a3ddc21983b3cee966b5a8ff76ff212486abc9dc4188271d3e480333",
+      "origin": "js-baseline",
       "width": 9,
       "height": 9
     },
@@ -150,6 +169,7 @@
       "inputBytes": 555,
       "outputBytes": 468,
       "outputSha256": "e4c2532187a7b5afee5f1caeb208f4306ff6542e09eb3c9d4fb71cd4208d10cb",
+      "origin": "rust-new-case",
       "width": 13,
       "height": 9
     },
@@ -161,6 +181,7 @@
       "inputBytes": 906,
       "outputBytes": 1024,
       "outputSha256": "673f614fddcea639e375a494d5020c01e40d1180baa7936def633b5b97dd59ae",
+      "origin": "js-baseline",
       "width": 16,
       "height": 16
     },
@@ -172,6 +193,7 @@
       "inputBytes": 748,
       "outputBytes": 7680,
       "outputSha256": "f1e67221a4f0e88071d20d3fe8a5529cb9dea6e675f0423023fb1e8656c19358",
+      "origin": "js-baseline",
       "width": 48,
       "height": 40
     },
@@ -183,6 +205,7 @@
       "inputBytes": 997,
       "outputBytes": 1115,
       "outputSha256": "0e755f2034943ed2a6864fa2372b1d92050d743ab65db729872e1b31cdbe57c7",
+      "origin": "js-baseline",
       "preset": "default"
     },
     {
@@ -193,6 +216,7 @@
       "inputBytes": 839,
       "outputBytes": 4216,
       "outputSha256": "2b2bf65915f1b1797d25802bce009d9687f4da6808029b51fa185c5c8d60d3b8",
+      "origin": "js-baseline",
       "preset": "default"
     },
     {
@@ -203,6 +227,7 @@
       "inputBytes": 785,
       "outputBytes": 633,
       "outputSha256": "43f4c3f2df0d2d5a4474121ea70ca5a350f27fe028b73500d907a865ffb42f62",
+      "origin": "js-baseline",
       "preset": "default"
     },
     {
@@ -213,6 +238,7 @@
       "inputBytes": 751,
       "outputBytes": 2094,
       "outputSha256": "79e4f68242b119c6aee988962f605da39944db98048df798f423fdda78b069b4",
+      "origin": "js-baseline",
       "preset": "default",
       "scale": 0.75
     }

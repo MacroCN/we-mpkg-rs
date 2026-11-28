@@ -115,6 +115,19 @@ tools/build-win-engine.sh --copy <仓库路径>/bin
 ---
 
 
+## 黄金样本集（格式基准）
+
+`test/golden/format/` 锁住 DXT / LZ4 / PNG / JPEG / 整包转换的逐字节输出，**是唯一的外部对照基准**：`WE_TEX_RUST=off` 这类 A/B 开关随 3.0.4 删除 JS 实现而消失后，格式正确性只剩它来兜底。
+
+- 预期字节来自 Rust 之外的独立实现（3.0.0 的纯 JS 实现、标准 S3TC 块等），每个用例在 `manifest.json` 里带 `origin` 标注；`manifest.json` 已标 `frozen: true`。
+- **禁止用 Rust 输出重生成**，否则基准会变成自证循环。`tools/make-golden-format.js` 现在默认只做比对：先校验磁盘 golden 与 manifest 自洽，再算一遍输出对照，有差异就报错退出、不写盘。
+- 确实是解码器规范修正（需要外部样本/工具人工核对过）时，才显式接受：
+
+```bash
+node tools/make-golden-format.js --accept <用例名> --reason "为什么基准能变"
+node tools/make-golden-format.js --accept-all --reason "..."   # 批量，必须给理由
+```
+
 ## 更新记录
 
 各版本的改动与已知问题见 [GitHub Releases](https://github.com/MacroCN/we-mpkg-rs/releases)，正文只描述当前功能。
