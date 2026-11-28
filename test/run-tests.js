@@ -2743,6 +2743,24 @@ test('Rust 纹理 CLI：探测候选含 .cache/toolchain，缺引擎时直接报
   }
 });
 
+test('黄金样本集标注来源并禁止重生成（防自证循环）', () => {
+  const dir = path.join(__dirname, 'golden', 'format');
+  const manifest = JSON.parse(fs.readFileSync(path.join(dir, 'manifest.json'), 'utf8'));
+  // 3.0.4 删掉 JS 实现后，golden 是唯一的独立对照基准：必须冻结并标明来源
+  assert.strictEqual(manifest.frozen, true, 'manifest 必须标记 frozen');
+  assert.ok(/禁止重生成/.test(manifest.note || ''), 'manifest.note 必须写明禁止重生成');
+  assert.ok(manifest.origins && Object.keys(manifest.origins).length >= 2, 'manifest 必须带 origins 说明');
+  for (const c of manifest.cases) {
+    assert.ok(c.origin && manifest.origins[c.origin], `${c.name} 缺少合法的 origin 标注`);
+  }
+  // 生成器必须拦住「拿 Rust 输出重生成」这条路
+  const src = fs.readFileSync(path.join(__dirname, '..', 'tools', 'make-golden-format.js'), 'utf8');
+  assert.ok(src.includes('--accept-all'), '生成器必须要求显式 --accept-all');
+  assert.ok(src.includes('黄金样本是独立基准'), '生成器必须提示基准不能跟着 Rust 输出改');
+  assert.ok(src.includes('golden 保持原样'), '生成器在未接受改动时必须拒绝写盘');
+  assert.ok(src.indexOf('未写盘：golden 保持原样') < src.indexOf('fs.rmSync(outRoot'), '比对必须发生在删除旧 golden 之前');
+});
+
 test('手写解码器模糊自检：变异样本只报错，不 panic', () => {
   const rt = require('../src/rusttex');
   if (!rt.available()) return; // 没有 Rust 引擎时跳过（CI 一定会构建）

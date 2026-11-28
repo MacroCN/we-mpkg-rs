@@ -388,33 +388,125 @@ addCase('tex-convert-dxt1-multimip-scale075', 'tex-convert', texMip,
   { preset: 'default', scale: 0.75 });
 
 // ---- 写盘 ----
+//
+// 黄金样本集是「反自证循环」的锚：预期字节必须来自 Rust 之外的独立实现
+// （3.0.0 的纯 JS 实现，或标准 S3TC 块之类的外部参照），再用 Rust 输出逐字节对齐。
+// 因此本脚本不再默认重写基准：先算一遍输出与已提交的 golden 比对，
+// 只有显式 --accept <case>（可重复）或 --accept-all --reason "..." 才允许落盘。
+const args = process.argv.slice(2);
+const acceptAll = args.includes('--accept-all');
+const reasonIdx = args.indexOf('--reason');
+const reason = reasonIdx >= 0 ? String(args[reasonIdx + 1] || '') : '';
+const accepts = [];
+for (let i = 0; i < args.length; i++) {
+  if (args[i] === '--accept') accepts.push(String(args[i + 1] || ''));
+  if (args[i] === '--reason') i++;
+}
+if (acceptAll && !reason) {
+  console.error('错误：--accept-all 必须配 --reason 说明为什么基准可以变（例如「解码器规范修正，已用标准样本人工核对」）');
+  process.exit(2);
+}
+
+/** 每个用例的基准来源，写进 manifest 供人审计；不在表里的一律拒绝生成 */
+const ORIGIN = {
+  'js-baseline': '由 3.0.0 纯 JS 实现首版生成，Rust 输出必须逐字节对齐；禁止用 Rust 输出反过来重生成',
+  'js-baseline-then-rust-fix': '首版为 JS 输出；3.0.3 定为 DXT3 alpha 行序 bug，改用标准 S3TC 块人工核对后的 Rust 输出',
+  'rust-new-case': '3.0.3 新增的引擎用例（JS 时代没有对应实现），基准经人工核对',
+};
+const CASE_ORIGIN = {};
+for (const c of cases) {
+  if (c.name === 'dxt3-decode-8x8') CASE_ORIGIN[c.name] = 'js-baseline-then-rust-fix';
+  else if (c.name === 'png-decode-interlaced-13x9') CASE_ORIGIN[c.name] = 'rust-new-case';
+  else CASE_ORIGIN[c.name] = 'js-baseline';
+}
+
+const oldManifestPath = path.join(outRoot, 'manifest.json');
+let oldManifest = null;
+try { oldManifest = JSON.parse(fs.readFileSync(oldManifestPath, 'utf8')); } catch { /* 首次生成 */ }
+const oldCases = new Map(((oldManifest && oldManifest.cases) || []).map((c) => [c.name, c]));
+
+const results = cases.map((c) => {
+  const output = c.build(c.input);
+  return { c, output, sha: crypto.createHash('sha256').update(output).digest('hex') };
+});
+
+// 先比对，再决定是否落盘
+// 先校验磁盘上的 golden 与 manifest 自洽，防止有人手改 out.bin 绕过比对
+const broken = [];
+for (const [name, c] of oldCases) {
+  const file = path.join(outRoot, c.output || `${name}/out.bin`);
+  if (!fs.existsSync(file)) { broken.push(`${name}: out.bin 丢失`); continue; }
+  const sha = crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+  if (sha !== c.outputSha256) broken.push(`${name}: out.bin 的 sha 与 manifest 不符（被手改？）`);
+}
+if (broken.length) {
+  console.error('\n✗ golden 自身不一致：');
+  for (const b of broken) console.error(`  ${b}`);
+  console.error('  用 git checkout -- test/golden/format 恢复，或明确说明为什么改。');
+  process.exit(1);
+}
+
+const diffs = [];
+for (const r of results) {
+  const old = oldCases.get(r.c.name);
+  if (!old) { diffs.push({ name: r.c.name, why: '新增用例（旧 manifest 里没有）' }); continue; }
+  if (old.outputSha256 !== r.sha || old.outputBytes !== r.output.length) {
+    diffs.push({ name: r.c.name, why: `输出变了：${old.outputBytes}B/${old.outputSha256.slice(0, 12)} -> ${r.output.length}B/${r.sha.slice(0, 12)}` });
+  }
+}
+const removed = [...oldCases.keys()].filter((n) => !cases.some((c) => c.name === n));
+
+for (const d of diffs) {
+  const ok = acceptAll || accepts.includes(d.name);
+  if (!ok) {
+    console.error(`\n✗ 基准变动：${d.name}\n  ${d.why}\n`);
+    console.error('  黄金样本是独立基准，不能因为「Rust 现在输出成这样」就跟着改。');
+    console.error('  确认是解码器规范修正后，用标准样本/外部工具核对，再显式接受：');
+    console.error(`    node tools/make-golden-format.js --accept ${d.name} --reason "..."`);
+  } else {
+    console.log(`  ! 接受基准变动：${d.name}（${d.why}）`);
+  }
+}
+if (removed.length) {
+  console.error(`\n✗ 用例缺失或有名字写错：${removed.join(', ')}（golden 只增不删，删用例要单独评审）`);
+}
+if (diffs.some((d) => !(acceptAll || accepts.includes(d.name))) || removed.length) {
+  console.error('\n未写盘：golden 保持原样。');
+  process.exit(1);
+}
+
 fs.rmSync(outRoot, { recursive: true, force: true });
 fs.mkdirSync(outRoot, { recursive: true });
 
 const manifest = [];
-for (const c of cases) {
-  const dir = path.join(outRoot, c.name);
+for (const r of results) {
+  const dir = path.join(outRoot, r.c.name);
   fs.mkdirSync(dir, { recursive: true });
-  const output = c.build(c.input);
-  fs.writeFileSync(path.join(dir, 'in.bin'), c.input);
-  fs.writeFileSync(path.join(dir, 'out.bin'), output);
+  fs.writeFileSync(path.join(dir, 'in.bin'), r.c.input);
+  fs.writeFileSync(path.join(dir, 'out.bin'), r.output);
   manifest.push({
-    name: c.name,
-    kind: c.kind,
-    input: `${c.name}/in.bin`,
-    output: `${c.name}/out.bin`,
-    inputBytes: c.input.length,
-    outputBytes: output.length,
-    outputSha256: crypto.createHash('sha256').update(output).digest('hex'),
-    ...c.meta,
+    name: r.c.name,
+    kind: r.c.kind,
+    input: `${r.c.name}/in.bin`,
+    output: `${r.c.name}/out.bin`,
+    inputBytes: r.c.input.length,
+    outputBytes: r.output.length,
+    outputSha256: r.sha,
+    origin: CASE_ORIGIN[r.c.name],
+    ...r.c.meta,
   });
-  console.log(`  ✔ ${c.name}  in=${c.input.length}B out=${output.length}B`);
+  console.log(`  ✔ ${r.c.name}  in=${r.c.input.length}B out=${r.output.length}B`);
 }
 
-fs.writeFileSync(path.join(outRoot, 'manifest.json'), JSON.stringify({
+fs.writeFileSync(oldManifestPath, JSON.stringify({
   generatedAt: new Date().toISOString(),
   generator: 'tools/make-golden-format.js',
-  note: '所有格式实现均在 Rust（3.0.4 起无 JS 实现）；基准由 rust-tex 生成，任何改动都必须逐字节对齐',
+  frozen: true,
+  note: '禁止重生成：预期字节来自 Rust 之外的独立实现（3.0.0 JS 实现 / 标准 S3TC 块等），'
+    + 'Rust 只是被对照的一方。JS 实现已在 3.0.4 删除，所以这份 golden 是唯一的对照基准；'
+    + '改动必须先人工核对并显式 --accept，绝不能拿 Rust 自己的输出重生成。',
+  origins: ORIGIN,
+  ...(reason ? { lastAcceptedReason: reason, lastAcceptedAt: new Date().toISOString() } : {}),
   cases: manifest,
 }, null, 2) + '\n');
 
