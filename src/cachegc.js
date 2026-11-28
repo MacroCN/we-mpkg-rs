@@ -238,4 +238,4 @@ function run(opts = {}) {
   return { cache, logs };
 }
 
-module.exports = { pruneCache, pruneLogs, run, DEFAULT };
+module.exports = { run, DEFAULT };

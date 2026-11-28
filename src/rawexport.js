@@ -137,4 +137,4 @@ function exportRaw(itemDir, opts = {}) {
   };
 }
 
-module.exports = { exportRaw, detectKind, readProject };
+module.exports = { exportRaw, readProject};

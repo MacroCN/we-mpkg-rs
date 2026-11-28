@@ -304,4 +304,4 @@ async function testProxy(raw, url = 'https://api.steampowered.com/ISteamWebAPIUt
   }
 }
 
-module.exports = { request, getText, getBuffer, postForm, formEncode, parseProxy, testProxy, currentProxy, steamCookie, setLoginCookie, hasLoginCookie, UA, sleep };
+module.exports = { request, getText, postForm, parseProxy, testProxy, currentProxy, steamCookie, setLoginCookie, hasLoginCookie, UA, sleep};

@@ -566,7 +566,7 @@ async function downloadItem({ id, outDir, refreshToken, client: extClient, onLog
 }
 
 module.exports = {
-  APP_ID, DEPOT_ID, TOKEN_FILE,
+  APP_ID, TOKEN_FILE,
   readToken, saveToken, clearToken,
   qrLogin, passwordLogin, connect,
   createQrSession, awaitQrSession,

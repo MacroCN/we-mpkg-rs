@@ -487,10 +487,8 @@ process.on('exit', cleanup);
 
 module.exports = {
   available,
-  requireEngine,
   info,
   stats,
-  locate,
   dxtDecode,
   lz4Compress,
   lz4Decompress,

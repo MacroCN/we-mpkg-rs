@@ -197,6 +197,6 @@ async function runJob(job, hooks = {}) {
 }
 
 module.exports = {
-  CancelledError, activeEngine, noLoginMessage, downloadWithEngine, purgeDownloadDir, runJob,
+  CancelledError, activeEngine, purgeDownloadDir, runJob,
   getSharedClient, resetSharedClient,
 };

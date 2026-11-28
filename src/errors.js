@@ -90,4 +90,5 @@ function humanize(e) {
   return err;
 }
 
-module.exports = { humanize, humanizeMessage, eresultOf, ERESULT_TEXT };
+module.exports = { humanize, humanizeMessage, eresultOf,
+};

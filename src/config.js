@@ -226,4 +226,5 @@ function tempDir(prefix = 'run') {
   return dir;
 }
 
-module.exports = { config, ensureDirs, tempDir, env, os, setOutputDir, setProxy, normalizeProxy, readSettings, writeSettings, SETTINGS_FILE, DEFAULT_OUTPUT_DIR, DEFAULT_PROXY, systemProxy, systemProxyFromNet, systemNetInfo, effectiveProxy, readAndroidNet, NET_FILE };
+module.exports = { config, ensureDirs, tempDir, env, os, setOutputDir, setProxy, normalizeProxy, DEFAULT_OUTPUT_DIR, systemProxyFromNet, systemNetInfo, effectiveProxy,
+};

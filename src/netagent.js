@@ -142,4 +142,5 @@ function installDirectFirstAgents() {
   return true;
 }
 
-module.exports = { installDirectFirstAgents, parseProxy, currentProxy, DIRECT_TIMEOUT };
+module.exports = { installDirectFirstAgents, parseProxy, currentProxy,
+};
