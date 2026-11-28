@@ -20,9 +20,11 @@
  */
 const path = require('path');
 
+/** 桌面版来源包的魔数。运行时不参与写盘，只有测试/对照造源包时用（config.js 里那份已删，这里是唯一出处） */
 const MAGIC_PC = 'PKGV0024';
+/** 输出容器魔数：pack.js 的 pickMagic 选它（scene 及默认 video） */
 const MAGIC_MOBILE = 'PKGM0020';
-/** 视频类壁纸在移动端用的容器魔数（部分实现用 PKGM0014） */
+/** 输出容器魔数：video 且带 0014 标记时用（部分实现用 PKGM0014） */
 const MAGIC_MOBILE_VIDEO = 'PKGM0014';
 
 /** 统一用正斜杠，去掉危险片段 */

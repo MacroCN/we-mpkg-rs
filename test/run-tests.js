@@ -221,6 +221,19 @@ test('Rust pkg-extract 拒绝路径穿越', () => {
   assert.ok(!fs.existsSync(path.join(path.dirname(out), 'outside.txt')), '不应写到目录外');
 });
 
+test('容器 magic 只有一个出处（pkgformat），config 不再重复', () => {
+  const cfg = fs.readFileSync(path.join(__dirname, '..', 'src', 'config.js'), 'utf8');
+  assert.ok(!/PKGV0024|PKGM0020/.test(cfg), 'config.js 不应再自带容器魔数字面量');
+  const pf = fs.readFileSync(path.join(__dirname, '..', 'src', 'pkgformat.js'), 'utf8');
+  assert.strictEqual((pf.match(/'PKGV0024'/g) || []).length, 1, 'MAGIC_PC 应只定义一次');
+  assert.strictEqual((pf.match(/'PKGM0020'/g) || []).length, 1, 'MAGIC_MOBILE 应只定义一次');
+  // pickMagic 只用输出侧两个 magic，桌面 magic 不参与
+  const pk = fs.readFileSync(path.join(__dirname, '..', 'src', 'pack.js'), 'utf8');
+  const pick = pk.slice(pk.indexOf('function pickMagic'), pk.indexOf('function pickMagic') + 300);
+  assert.ok(/MAGIC_MOBILE_VIDEO/.test(pick) && /MAGIC_MOBILE/.test(pick));
+  assert.ok(!/MAGIC_PC/.test(pick), 'pickMagic 不该用到 MAGIC_PC');
+});
+
 console.log('\n[2] 解包与路径安全');
 
 test('extractPkg 写出全部条目', () => {
