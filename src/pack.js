@@ -15,6 +15,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const pkgformat = require('./pkgformat');
+const rusttex = require('./rusttex');
 const tex = require('./tex');
 const videoUtil = require('./video');
 const shadercompat = require('./shadercompat');
@@ -97,7 +98,7 @@ function prepareProjectDir(itemDir, opts = {}) {
 
   if (fs.existsSync(scenePkg)) {
     onLog(`解包 ${SCENE_PKG} ...`);
-    const res = pkgformat.extractPkg(scenePkg, projectDir);
+    const res = rusttex.pkgExtract(scenePkg, projectDir);
     onLog(`  解包出 ${res.files.length} 个文件（${res.magic}）`);
     // 下载目录里的其它散装文件（project.json / preview.jpg 等）也补进去
     copyLooseFiles(itemDir, projectDir, new Set([SCENE_PKG.toLowerCase()]));
@@ -134,7 +135,10 @@ function copyLooseFiles(srcDir, dstDir, skipNames = new Set()) {
  * @returns {{stats:{tex:number,frag:number,meta:number}, warnings:string[]}}
  */
 function applyReference(projectDir, referencePath, onLog = () => {}) {
-  const ref = pkgformat.openPkg(referencePath);
+  // 3.0.5 起容器只由 Rust 读：目录表一次拿到，条目按需读，几 GB 的参考包也不整包进内存
+  const ref = rusttex.pkgList(referencePath);
+  ref.readEntry = (i) => rusttex.pkgRead(referencePath, i);
+  ref.close = () => {};
   const stats = { tex: 0, frag: 0, meta: 0 };
   const warnings = [];
   try {
@@ -639,7 +643,6 @@ function adaptForMobile(projectDir, opts = {}) {
   const textureTotal = Math.max(0, Number(opts.textureTotal) || 0);
   let textureDone = 0;
   // 纹理引擎：Rust 是必需组件，缺引擎直接失败（不再有纯 JS 路径）
-  const rusttex = require('./rusttex');
   const engine0 = rusttex.info();
   if (!engine0.enabled) {
     throw new Error('Rust 纹理引擎不可用，无法打包：'
@@ -758,10 +761,11 @@ function stripAudio(projectDir, opts = {}) {
  */
 function writeMpkg(projectDir, outFile, opts = {}) {
   const magic = opts.magic || pkgformat.MAGIC_MOBILE;
-  const res = pkgformat.packDirToBuffer(projectDir, magic);
   fs.mkdirSync(path.dirname(outFile), { recursive: true });
-  fs.writeFileSync(outFile, res.buffer);
-  return { outFile, size: res.buffer.length, entries: res.entries, magic };
+  // 3.0.5 起容器写入也走 Rust：目录排序、头部生成、数据流式追加都在引擎里，
+  // JS 侧不再整包 Buffer 拼装（几 GB 的包也不炸内存）
+  const res = rusttex.pkgPack(projectDir, outFile, { magic });
+  return { outFile, size: res.size, entries: res.entries, magic };
 }
 
 /**
@@ -982,7 +986,7 @@ async function packFromPath(inputPath, opts = {}) {
   // .pkg：解包后按目录流程处理
   const workDir = tempDir('pkg');
   const projectDir = path.join(workDir, 'project');
-  const res = pkgformat.extractPkg(inputPath, projectDir);
+  const res = rusttex.pkgExtract(inputPath, projectDir);
   onLog(`解包 ${path.basename(inputPath)}: ${res.files.length} 个文件 (${res.magic})`);
   const warnings = [];
   const preset = typeof opts.preset === 'string' ? tex.presetOf(opts.preset) : (opts.preset || tex.presetOf('high'));
@@ -1037,7 +1041,7 @@ function analyze(inputPath) {
     out.type = detectType(inputPath, out.project);
     return out;
   }
-  const pkg = pkgformat.openPkg(inputPath);
+  const pkg = rusttex.pkgList(inputPath);
   try {
     out.kind = 'container';
     out.magic = pkg.magic;
@@ -1046,11 +1050,11 @@ function analyze(inputPath) {
     const idx = pkg.entries.findIndex((e) => pkgformat.normalizeEntryPath(e.path) === 'project.json');
     if (idx >= 0) {
       try {
-        out.project = JSON.parse(pkg.readEntry(idx).toString('utf8').replace(/^\uFEFF/, ''));
+        out.project = JSON.parse(rusttex.pkgRead(inputPath, idx).toString('utf8').replace(/^\uFEFF/, ''));
       } catch { /* ignore */ }
     }
   } finally {
-    pkg.close();
+    // Rust 版本没有常开句柄，不需要 close
   }
   return out;
 }
