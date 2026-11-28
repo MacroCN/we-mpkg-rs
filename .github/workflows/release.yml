@@ -247,7 +247,7 @@ jobs:
           if [ -s "dist/RELEASE-NOTES-${VERSION}.txt" ]; then
             cat "dist/RELEASE-NOTES-${VERSION}.txt" > dist/release-body.md
           else
-            printf 'we-mpkg %s\n\nGitHub Actions 自动构建（tag %s）。\n' "$VERSION" "$TAG" > dist/release-body.md
+            printf 'we-mpkg-rs %s\n\nGitHub Actions 自动构建（tag %s）。\n' "$VERSION" "$TAG" > dist/release-body.md
           fi
           {
             printf '\n## 下载\n\n'
@@ -264,7 +264,7 @@ jobs:
         if: ${{ env.IS_BETA == '0' }}
         with:
           tag_name: ${{ env.TAG }}
-          name: we-mpkg ${{ env.VERSION }}
+          name: we-mpkg-rs ${{ env.VERSION }}
           # 带 - 的 tag（如 v2.4.0-beta.1）发布为预发布，避免 /releases/latest 把 beta 推给正式版用户
           prerelease: ${{ contains(env.TAG, '-') }}
           make_latest: ${{ contains(env.TAG, '-') && 'false' || 'true' }}
@@ -282,7 +282,7 @@ jobs:
         if: ${{ env.IS_BETA == '1' && env.PUBLISH_BETA == 'true' }}
         with:
           tag_name: ${{ env.TAG }}
-          name: we-mpkg ${{ env.VERSION }}
+          name: we-mpkg-rs ${{ env.VERSION }}
           prerelease: true
           make_latest: 'false'
           body_path: dist/release-body.md
