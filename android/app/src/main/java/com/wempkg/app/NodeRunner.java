@@ -35,7 +35,8 @@ public final class NodeRunner {
     }
 
     private static native int startNode(String[] args, String nodePath, String tmpDir, String homeDir,
-                                         String logPath, String nativeLibDir, String publicDownloads);
+                                         String logPath, String nativeLibDir, String publicDownloads,
+                                         int webPort, int hubPort);
 
     private NodeRunner() {}
 
@@ -352,7 +353,8 @@ public final class NodeRunner {
                               home.getAbsolutePath(),
                               logFile(ctx).getAbsolutePath(),
                               ctx.getApplicationInfo().nativeLibraryDir,
-                              publicDownloads);
+                              publicDownloads,
+                              AppPorts.WEB, AppPorts.HUB);
                 } catch (Throwable t) {
                     // 解包/写设置等 Java 阶段失败还没进 native，允许下次重试；
                     // 一旦进了 node::Start 就不能再启动第二次，保持 STARTED=true

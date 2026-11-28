@@ -26,7 +26,7 @@ public class KeepAliveService extends Service {
     private static final String CHANNEL_ID = "wempkg-keepalive";
     private static final int NOTIFICATION_ID = 1001;
     private static final String ACTION_STOP = "com.wempkg.app.STOP_KEEPALIVE";
-    private static final int PORT = 3090;
+    private static final int PORT = AppPorts.WEB;
 
     public static void start(Context ctx) {
         Intent i = new Intent(ctx, KeepAliveService.class);

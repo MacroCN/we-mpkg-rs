@@ -25,7 +25,7 @@ import java.net.Socket;
 
 public class MainActivity extends Activity {
 
-    private static final int PORT = 3090;
+    private static final int PORT = AppPorts.WEB;
     private static final int REQ_PICK_TREE = 7001;
 
     private WebView web;
@@ -474,7 +474,7 @@ public class MainActivity extends Activity {
                     }
                     try { Thread.sleep(500); } catch (InterruptedException ignored) { }
                 }
-                status("本地服务没起来（3090 一直没监听）。最近日志:\n" + tailLog());
+                status("本地服务没起来（" + PORT + " 一直没监听）。最近日志:\n" + tailLog());
             }
         }, "port-probe").start();
     }
@@ -765,7 +765,7 @@ public class MainActivity extends Activity {
     private void startRemote() {
         String raw = editRemote.getText().toString().trim();
         if (raw.isEmpty()) {
-            status("先填电脑地址，例如 192.168.1.10:3090");
+            status("先填电脑地址，例如 192.168.1.10:" + PORT);
             return;
         }
         // Android 16 起「本地网络保护」逐步收紧，连 192.168.x.x 属于本地网络访问；
