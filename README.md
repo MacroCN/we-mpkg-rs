@@ -75,6 +75,8 @@ rust-tex pkg-convert in.pkg out.mpkg --magic PKGM0020 [--scale 0.75] [--keep-on-
 
 `pkg-convert` 就是「整包一条命令跑完」：逐条 `.tex` 走 Rust 转换，其它条目原样，输出直接换成手机版 magic。
 
+`src/pkgformat.js` 只剩 magic 常量与 `normalizeEntryPath` / `safeJoin` 两个路径工具，**没有任何容器读写实现**；容器基准冻结在 `test/golden/container/`（`pack-expected.mpkg` + `list-expected.json`，由 3.0.4 的 JS 实现生成，禁止用 Rust 输出重生成）。
+
 ### 4. 安卓 App
 
 安装 APK → 打开 → 右上角 ⚙ 登录 Steam（扫码 / 账号密码 + Steam App 确认 / 导入电脑上的凭据 Base64）→ 搜索壁纸 → 详情页「导入壁纸引擎」。

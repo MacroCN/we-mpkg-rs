@@ -6,13 +6,14 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const pkgformat = require('../src/pkgformat');
 const tex = require('../src/tex');
 
 const file = process.argv[2];
-const pkg = pkgformat.parsePkg(file);
+const rt = require('../src/rusttex');
+const pkg = rt.pkgList(file);
 const entry = pkg.entries.find((e) => /\.tex$/i.test(e.path));
-const info = tex.parseTex(entry.data);
+if (!entry) { console.log('容器里没有 .tex'); process.exit(1); }
+const info = tex.parseTex(rt.pkgRead(file, entry.path));
 const mip = info.images[0].mips[0];
 const png = mip.bytes;
 const outPng = path.join(__dirname, '_sample.png');
