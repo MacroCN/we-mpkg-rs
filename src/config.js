@@ -13,9 +13,6 @@ const ROOT = path.resolve(__dirname, '..');
 /** Wallpaper Engine 的 Steam AppID（桌面版）。创意工坊内容都挂在它下面。 */
 const APP_ID = 431960;
 
-/** PKG / MPKG 容器魔数 */
-const MAGIC_PC = 'PKGV0024';
-const MAGIC_MOBILE = 'PKGM0020';
 
 function env(...names) {
   for (const n of names) {
@@ -115,8 +112,6 @@ const DEFAULT_OUTPUT_DIR = androidDefaultOutput() || path.join(ROOT, 'output');
 
 const config = {
   APP_ID,
-  MAGIC_PC,
-  MAGIC_MOBILE,
   ROOT,
   CACHE_DIR: path.join(ROOT, '.cache'),
   // 下载缓存目录。安卓端由外壳（NodeRunner）在启动前写进 settings.json，
