@@ -1170,6 +1170,8 @@ function openDetail(id, seed) {
   if ($('d-compat')) $('d-compat').classList.add('hidden');
   setDownloadLabel();
   applyDeviceHint();
+  // 关抽屉只是停轮询，任务还在后台跑：重开时按 itemId 把进度和日志接回来
+  restoreItemJob(id);
 
   api('/api/item?id=' + encodeURIComponent(id)).then((d) => {
     if (!state.current || state.current.id !== id) return;
@@ -1380,6 +1382,24 @@ function applyProgress(job) {
   if (p.compat) renderCompat(p.compat);
   const cancel = $('p-cancel');
   if (cancel) cancel.classList.toggle('hidden', !running);
+}
+
+/** 重开详情页时把这张壁纸的下载任务接回来（任务本身跑在下载中心，后端还持久化了进度和日志）。
+ *  同一张壁纸可能有多条记录（重试过），优先挑正在跑的那条，其次才是结束的。 */
+async function restoreItemJob(id) {
+  let d;
+  try { d = await api('/api/jobs'); } catch { return; }
+  // 等待期间抽屉可能被关掉，或者用户已经翻到别的壁纸
+  if (!state.current || state.current.id !== id) return;
+  const list = (d.jobs || []).filter((j) => String(j.itemId) === String(id));
+  if (!list.length) return;
+  const rank = { queued: 5, downloading: 5, packing: 5, paused: 4, failed: 2, cancelled: 1, done: 0 };
+  list.sort((a, b) => (rank[b.state] || 0) - (rank[a.state] || 0));
+  const job = list[0];
+  $('d-progress').classList.remove('hidden');
+  $('p-file').classList.add('hidden');
+  applyProgress(job);
+  pollJob(job.id);
 }
 
 function pollJob(jobId) {
