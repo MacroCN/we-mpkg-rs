@@ -23,7 +23,7 @@ const os = require('os');
 const path = require('path');
 const { execFileSync } = require('child_process');
 
-const EXE = 'rust-tex';
+const EXE = process.platform === 'win32' ? 'rust-tex.exe' : 'rust-tex';
 const MIN_VERSION = 3;
 
 let probe; // undefined = 未探测；null = 没有；string = 路径
@@ -67,7 +67,7 @@ function candidates() {
   out.push(path.join(__dirname, '..', 'rust', 'tex-cli', 'target', 'release', EXE));
   out.push(path.join(__dirname, '..', '.cache', 'toolchain', 'bin', EXE));
   if (process.env.PATH) {
-    const sep = ':';
+    const sep = process.platform === 'win32' ? ';' : ':';
     for (const dir of process.env.PATH.split(sep)) {
       if (dir) out.push(path.join(dir, EXE));
     }
