@@ -35,8 +35,7 @@ public final class NodeRunner {
     }
 
     private static native int startNode(String[] args, String nodePath, String tmpDir, String homeDir,
-                                         String logPath, String nativeLibDir, String publicDownloads,
-                                         int webPort, int hubPort);
+                                         String logPath, String nativeLibDir, String publicDownloads);
 
     private NodeRunner() {}
 
@@ -347,14 +346,17 @@ public final class NodeRunner {
                             + ", download=" + publicDownloads);
                     // 注意：必须带 serve 子命令，否则 CLI 只打印用法后退出
                     nativeEntered = true;
-                    startNode(new String[]{"node", scriptPath(ctx), "serve"},
+                    // 端口走 CLI 参数，不改 JNI 签名：libwempkg-node.so 是预编译产物，
+                    // CI 不会重编，给 startNode 加参数只会静默丢掉、端口还是回到 3090。
+                    startNode(new String[]{"node", scriptPath(ctx), "serve",
+                                           "--port", String.valueOf(AppPorts.WEB),
+                                           "--hub-port", String.valueOf(AppPorts.HUB)},
                               dir + ":" + dir + "/node_modules",
                               ctx.getCacheDir().getAbsolutePath(),
                               home.getAbsolutePath(),
                               logFile(ctx).getAbsolutePath(),
                               ctx.getApplicationInfo().nativeLibraryDir,
-                              publicDownloads,
-                              AppPorts.WEB, AppPorts.HUB);
+                              publicDownloads);
                 } catch (Throwable t) {
                     // 解包/写设置等 Java 阶段失败还没进 native，允许下次重试；
                     // 一旦进了 node::Start 就不能再启动第二次，保持 STARTED=true
