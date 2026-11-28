@@ -102,7 +102,7 @@ function exportRaw(itemDir, opts = {}) {
     onProgress({ phase: 'rawexport', percent: null, detail: '解包 scene.pkg' });
     try {
       const out = path.join(workRoot, 'scene');
-      const res = pkgformat.extractPkg(pkgPath, out);
+      const res = require('./rusttex').pkgExtract(pkgPath, out);
       zipFrom = out;
       extra = res.entryCount;
       onLog(`  已解包 ${res.entryCount} 个文件`);

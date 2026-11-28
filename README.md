@@ -2,7 +2,7 @@
 
 **Rust 重构版安卓客户端**：从 `we-mpkg` 3.0.0 移动端分支独立出来的仓库，只做安卓。把 **Wallpaper Engine（AppID 431960）创意工坊**里的壁纸打包成手机版 `.mpkg`，直接在 Wallpaper Engine 安卓客户端导入使用。
 
-纹理/图像编解码与容器处理全部走 Rust 引擎（`rust/tex-cli`，APK 内为 `librusttex.so`）：DXT1/2/3/4/5 解码、LZ4 编解码、直通图物化、PNG/JPEG/GIF 解码、多 mip 整包转换。JS 侧只保留路由、断点续转与兼容层，**没有任何格式解码/编码的 JS 回退**（缺引擎直接报错）；Node 运行时与 ffmpeg 均随 APK 附带，不依赖 SteamCMD。源码可 `node bin/wempkg.js` 运行命令行/网页界面做开发调试。
+纹理/图像编解码与容器处理全部走 Rust 引擎（`rust/tex-cli`，APK 内为 `librusttex.so`）：DXT1/2/3/4/5 解码、LZ4 编解码、直通图物化、PNG/JPEG/GIF 解码、多 mip 整包转换，以及 `.pkg`/`.mpkg` 容器的解析、解包、重封装（目录表与条目数据都在 Rust 里按需 seek，不整包进内存）。JS 侧只保留路由、断点续转与兼容层，**没有任何格式解码/编码的 JS 回退**（缺引擎直接报错）；Node 运行时与 ffmpeg 均随 APK 附带，不依赖 SteamCMD。源码可 `node bin/wempkg.js` 运行命令行/网页界面做开发调试。
 
 - 开源协议：**MIT**（见 [LICENSE](LICENSE)）
 - 已验证平台：Android 17（arm64-v8a）
@@ -62,6 +62,18 @@ tools/build-win-engine.sh --copy <仓库路径>/bin
 - 也可以用 `WE_RUST_TEX=<引擎绝对路径>` 指定（优先级高于自动探测）。
 
 自动探测顺序：`bin/rust-tex(.exe)` → `rust/tex-cli/target/release/rust-tex(.exe)` → `.cache/toolchain/bin` → `PATH`；找不到直接报错，不会静默降级。
+
+### 4. 容器与纹理命令（等价手测）
+
+```bash
+rust-tex pkg-list   in.pkg                       # 只读目录表
+rust-tex pkg-extract in.pkg outdir               # 解包（逐条落盘，拒绝 .. 路径）
+rust-tex pkg-pack    dir out.mpkg --magic PKGM0020
+rust-tex pkg-read    in.pkg one.bin --path scene.json
+rust-tex pkg-convert in.pkg out.mpkg --magic PKGM0020 [--scale 0.75] [--keep-on-tex-error]
+```
+
+`pkg-convert` 就是「整包一条命令跑完」：逐条 `.tex` 走 Rust 转换，其它条目原样，输出直接换成手机版 magic。
 
 ### 4. 安卓 App
 

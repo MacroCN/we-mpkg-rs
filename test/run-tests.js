@@ -128,6 +128,75 @@ test('非法 magic 会被拒绝', () => {
   assert.throws(() => pkgformat.parsePkg(bad), /magic/);
 });
 
+test('Rust pkg-pack 与 JS buildPkg 逐字节一致（容器基准对照）', () => {
+  const rt = require('../src/rusttex');
+  assert.ok(rt.available(), '容器测试需要 rust-tex 引擎');
+  const dir = tmp('rustpack');
+  fs.writeFileSync(path.join(dir, 'project.json'), '{"type":"scene"}');
+  fs.mkdirSync(path.join(dir, 'materials'));
+  fs.writeFileSync(path.join(dir, 'materials', '材质.json'), Buffer.alloc(96, 3));
+  fs.writeFileSync(path.join(dir, 'z.bin'), Buffer.from([1, 2, 3]));
+  const out = path.join(tmp('rustpack-out'), 'out.mpkg');
+  const res = rt.pkgPack(dir, out, { magic: pkgformat.MAGIC_MOBILE });
+  const js = pkgformat.packDirToBuffer(dir, pkgformat.MAGIC_MOBILE);
+  assert.ok(Buffer.compare(fs.readFileSync(out), js.buffer) === 0, 'Rust 容器输出与 JS 基准不一致');
+  assert.strictEqual(res.entries[0].path, 'project.json');
+  assert.deepStrictEqual(res.entries.map((e) => e.path).sort(), js.entries.map((e) => e.path).sort());
+});
+
+test('Rust pkg-list 与 JS parsePkg 的目录表一致', () => {
+  const rt = require('../src/rusttex');
+  const dir = tmp('rustlist');
+  const pkgPath = path.join(dir, 'scene.pkg');
+  fs.writeFileSync(pkgPath, makeScenePkg());
+  const js = pkgformat.parsePkg(pkgPath);
+  const rust = rt.pkgList(pkgPath);
+  assert.strictEqual(rust.magic, js.magic);
+  assert.strictEqual(rust.dataStart, js.dataStart);
+  assert.deepStrictEqual(
+    rust.entries.map((e) => [e.path, e.offset, e.length]),
+    js.entries.map((e) => [e.path, e.offset, e.length]),
+  );
+});
+
+test('Rust pkg-convert 逐条与 JS convertTexBuffer 一致，magic 换成手机版', () => {
+  const rt = require('../src/rusttex');
+  const texlib = require('../src/tex');
+  const g = path.join(__dirname, 'golden', 'format');
+  const srcTex = fs.readFileSync(path.join(g, 'tex-convert-dxt1-4x4', 'in.bin'));
+  const pngTex = fs.readFileSync(path.join(g, 'tex-convert-png-passthrough-16x16', 'in.bin'));
+  const dir = tmp('rustconvert');
+  const inPath = path.join(dir, 'in.pkg');
+  const outPath = path.join(dir, 'out.mpkg');
+  fs.writeFileSync(inPath, pkgformat.buildPkg(pkgformat.MAGIC_PC, [
+    { path: 'materials/方块.tex', data: srcTex },
+    { path: 'materials/直通.tex', data: pngTex },
+    { path: 'project.json', data: Buffer.from('{"type":"scene"}') },
+  ]));
+  const info = rt.pkgConvert(inPath, outPath, { magic: pkgformat.MAGIC_MOBILE });
+  assert.strictEqual(info.texConverted, 2);
+  const before = pkgformat.parsePkg(inPath);
+  const after = pkgformat.parsePkg(outPath);
+  assert.strictEqual(after.magic, pkgformat.MAGIC_MOBILE);
+  assert.deepStrictEqual(after.entries.map((e) => e.path), before.entries.map((e) => e.path));
+  const expectDxt = texlib.convertTexBuffer(srcTex, { relPath: 'materials/方块.tex' }).bytes;
+  const expectPng = texlib.convertTexBuffer(pngTex, { relPath: 'materials/直通.tex' }).bytes;
+  assert.ok(Buffer.compare(after.entries[0].data, expectDxt) === 0, 'DXT 条目与 JS 产物不一致');
+  assert.ok(Buffer.compare(after.entries[1].data, expectPng) === 0, '直通图条目与 JS 产物不一致');
+  assert.strictEqual(after.entries[2].data.toString(), '{"type":"scene"}');
+});
+
+test('Rust pkg-extract 拒绝路径穿越', () => {
+  const rt = require('../src/rusttex');
+  const dir = tmp('rustsafe');
+  const pkgPath = path.join(dir, 'evil.pkg');
+  fs.writeFileSync(pkgPath, pkgformat.buildPkg(pkgformat.MAGIC_MOBILE, [
+    { path: 'ok.txt', data: Buffer.from('ok') },
+    { path: '../evil.txt', data: Buffer.from('x') },
+  ]));
+  assert.throws(() => rt.pkgExtract(pkgPath, path.join(dir, 'out')), /不安全|逃逸/);
+});
+
 console.log('\n[2] 解包与路径安全');
 
 test('extractPkg 写出全部条目', () => {

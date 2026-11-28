@@ -28,7 +28,7 @@ const MIN_VERSION = 3;
 
 let probe; // undefined = 未探测；null = 没有；string = 路径
 /** 本次运行实际走 Rust 的次数（给「纹理加速引擎」状态显示用） */
-const stats = { dxt: 0, lz4: 0, tex: 0, png: 0, jpeg: 0 };
+const stats = { dxt: 0, lz4: 0, tex: 0, png: 0, jpeg: 0, pkg: 0 };
 let binVersion = null;
 let lastError = null;
 let attempts = [];
@@ -209,6 +209,71 @@ function scratch(name) {
   const root = tmpDir();
   if (!root) return null;
   return path.join(root, `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}-${name}`);
+}
+
+/**
+ * 容器（.pkg / .mpkg）读写。3.0.5 起容器也是 Rust 一条路径：
+ * 目录表在 Rust 侧解析/生成，条目数据按需 seek，不整包读进内存。
+ */
+function pkgList(file) {
+  const bin = requireEngine();
+  const info = run(bin, ['pkg-list', file], 120000);
+  stats.pkg++;
+  return { magic: info.magic, entryCount: info.entryCount, dataStart: info.dataStart, entries: info.entries };
+}
+
+/** 目录 -> 容器文件（流式写；返回写入的条目表） */
+function pkgPack(dir, outFile, opts = {}) {
+  const bin = requireEngine();
+  const args = ['pkg-pack', dir, outFile, '--magic', opts.magic || 'PKGM0020', '--entries'];
+  const info = run(bin, args, opts.timeout || 300000);
+  stats.pkg++;
+  return { magic: info.magic, entries: info.list || [], size: fs.statSync(outFile).size, dataBytes: info.dataBytes };
+}
+
+/** 容器文件 -> 目录（逐条落盘，路径做 .. 校验） */
+function pkgExtract(file, outDir) {
+  const bin = requireEngine();
+  const list = pkgList(file);
+  const info = run(bin, ['pkg-extract', file, outDir], 300000);
+  stats.pkg++;
+  return {
+    magic: info.magic,
+    entryCount: list.entryCount,
+    outDir,
+    files: list.entries.map((e) => ({ path: e.path, dest: path.join(outDir, e.path), size: e.length })),
+  };
+}
+
+/** 读容器里的一条数据（按索引或路径），返回 Buffer */
+function pkgRead(file, ref) {
+  const bin = requireEngine();
+  const outFile = scratch('pkg-read.bin');
+  if (!outFile) throw new Error('临时目录创建失败（无法启动 rust-tex 容器读取）');
+  const args = ['pkg-read', file, outFile];
+  if (typeof ref === 'number') args.push('--index', String(ref));
+  else args.push('--path', String(ref));
+  try {
+    run(bin, args, 120000);
+    stats.pkg++;
+    return fs.readFileSync(outFile);
+  } catch (e) {
+    throw engineError('读取容器条目', e);
+  } finally {
+    try { fs.unlinkSync(outFile); } catch { /* ignore */ }
+  }
+}
+
+/** 整包转换：逐条 tex 走 Rust 转换，其余原样，输出新容器（magic 可换） */
+function pkgConvert(inFile, outFile, opts = {}) {
+  const bin = requireEngine();
+  const args = ['pkg-convert', inFile, outFile, '--magic', opts.magic || 'PKGM0020'];
+  if (opts.scale && opts.scale !== 1) args.push('--scale', String(opts.scale));
+  if (opts.framesTail) args.push('--frames-tail');
+  if (opts.keepOnTexError) args.push('--keep-on-tex-error');
+  const info = run(bin, args, opts.timeout || 600000);
+  stats.pkg++;
+  return info;
 }
 
 /** DXT 块解码 -> RGBA8；失败返回 null（调用方转成明确错误） */
@@ -430,6 +495,11 @@ module.exports = {
   lz4Compress,
   lz4Decompress,
   texConvert,
+  pkgList,
+  pkgPack,
+  pkgExtract,
+  pkgConvert,
+  pkgRead,
   texConvertBatch,
   pngDecode,
   jpegDecode,
