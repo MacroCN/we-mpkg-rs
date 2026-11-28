@@ -18,7 +18,7 @@ const tex = require('../src/tex');
   if (fs.statSync(input).isFile()) {
     srcDir = path.join(outDir, 'extract');
     fs.rmSync(srcDir, { recursive: true, force: true });
-    const res = pkgformat.extractPkg(input, srcDir);
+    const res = require('../src/rusttex').pkgExtract(input, srcDir);
     console.log(`解开输入: ${res.files.length} 个文件 (${res.magic})`);
   }
 
@@ -34,8 +34,11 @@ const tex = require('../src/tex');
   if (r.warnings.length) console.log('警告:', r.warnings);
 
   // 复检产物里的 .tex
-  const pkg = pkgformat.parsePkg(r.outFile);
-  const texes = pkg.entries.filter((e) => /\.tex$/i.test(e.path));
+  const rt = require('../src/rusttex');
+  const pkg = rt.pkgList(r.outFile);
+  const texes = pkg.entries
+    .filter((e) => /\.tex$/i.test(e.path))
+    .map((e) => ({ path: e.path, data: rt.pkgRead(r.outFile, e.path) }));
   let ok = 0;
   let bad = 0;
   for (const e of texes) {

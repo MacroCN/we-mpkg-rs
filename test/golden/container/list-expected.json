@@ -1,0 +1,23 @@
+{
+  "note": "由 3.0.4 的 JS pkgformat 生成，冻结为容器基准；禁止用 Rust 输出重生成",
+  "magic": "PKGM0020",
+  "dataStart": 90,
+  "entryCount": 3,
+  "entries": [
+    {
+      "path": "project.json",
+      "offset": 0,
+      "length": 39
+    },
+    {
+      "path": "materials/材质.json",
+      "offset": 39,
+      "length": 96
+    },
+    {
+      "path": "z.bin",
+      "offset": 135,
+      "length": 3
+    }
+  ]
+}

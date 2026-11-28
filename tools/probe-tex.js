@@ -92,7 +92,11 @@ function run(input) {
     };
     walk(input);
   } else {
-    entries = pkgformat.parsePkg(input).entries;
+    const list = require('../src/rusttex').pkgList(input);
+    entries = list.entries.map((e, i) => ({
+      path: e.path,
+      data: require('../src/rusttex').pkgRead(input, i),
+    }));
   }
 
   const tally = {};
