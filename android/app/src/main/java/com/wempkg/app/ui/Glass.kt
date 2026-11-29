@@ -616,13 +616,13 @@ fun GlassNavBar(
                                 val d = kotlin.math.abs(x - prevX) / segPx
                                 stretch = (stretch * 0.72f + d * 0.55f).coerceIn(0f, 0.16f)
                                 prevX = x
-                                // 切换要过「迟滞阈值」：手指得压过下一格 62% 才算换 tab，
+                                // 切换要过「迟滞阈值」：手指得压过下一格 72% 才算换 tab，
                                 // 否则按下时的轻微横向抖动会把邻居抢走（就是那个误触）
                                 val cells = (x - gapPx) / segPx
                                 val idx = run {
                                     var i = lastIdx
-                                    while (i < items.size - 1 && cells >= i + 0.62f) i++
-                                    while (i > 0 && cells <= i - 0.62f) i--
+                                    while (i < items.size - 1 && cells >= i + 0.72f) i++
+                                    while (i > 0 && cells <= i - 0.72f) i--
                                     i
                                 }
                                 if (idx != lastIdx) {

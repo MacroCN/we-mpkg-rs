@@ -516,14 +516,15 @@ private fun BrowseHeader(
             verticalArrangement = Arrangement.spacedBy(6.dp),
             maxItemsInEachRow = Int.MAX_VALUE,
         ) {
-            sorts().forEach { (k, label) ->
-                GlassChoiceChip(label, store.sort == k) { store.sort = k; store.page = 1; onChange() }
-            }
+            // 筛选放首位：它管的是整个列表的过滤，排序只是其中一种
             GlassChoiceChip(
                 if (pickedCount(picked) > 0) t("筛选 ·${pickedCount(picked)} ▾", "Filters ·${pickedCount(picked)} ▾")
                 else t("筛选 ▾", "Filters ▾"),
                 store.showFilters,
             ) { store.showFilters = !store.showFilters }
+            sorts().forEach { (k, label) ->
+                GlassChoiceChip(label, store.sort == k) { store.sort = k; store.page = 1; onChange() }
+            }
         }
         // 时间范围单独一行：只有选中「热门」才展开，高度+透明度一起过渡
         AnimatedVisibility(
