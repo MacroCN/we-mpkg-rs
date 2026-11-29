@@ -214,7 +214,7 @@ fun GlassButton(
                     else -> Brush.verticalGradient(listOf(Color(0x1AFFFFFF), Color(0x06FFFFFF)))
                 },
             )
-            .border(1.dp, if (primary && enabled) Color(0x99FFFFFF) else Glass.edge, shape)
+            .border(1.dp, if (primary && enabled) SolidColor(Color(0x99FFFFFF)) else Glass.edge, shape)
             .clickable(enabled = enabled, onClick = onClick)
             .padding(horizontal = 18.dp, vertical = 11.dp),
         contentAlignment = Alignment.Center,
