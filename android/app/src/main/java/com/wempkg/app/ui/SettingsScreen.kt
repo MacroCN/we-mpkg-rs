@@ -60,6 +60,8 @@ fun SettingsScreen() {
     var tokenText by remember { mutableStateOf("") }
     var hint by remember { mutableStateOf<String?>(null) }
     var updateMsg by remember { mutableStateOf<String?>(null) }
+    var proxyText by remember { mutableStateOf<String?>(null) }
+    var proxyMsg by remember { mutableStateOf<String?>(null) }
 
     suspend fun refresh() {
         settings = Api.get("/api/settings")
@@ -240,6 +242,49 @@ fun SettingsScreen() {
                 }
             }
 
+            // ---- 网络代理 ----
+            GlassPanel(Modifier.fillMaxWidth(), padding = PaddingValues(16.dp)) {
+                SectionTitle("网络代理")
+                InfoRow("当前", d.str("proxy").ifEmpty { "跟随系统" })
+                InfoRow("系统代理", d.str("defaultProxy").ifEmpty { "—" })
+                Spacer(Modifier.height(10.dp))
+                GlassInput(
+                    proxyText ?: d.str("proxy"),
+                    { proxyText = it },
+                    "http://127.0.0.1:7890（留空 = 跟随系统）",
+                )
+                Spacer(Modifier.height(10.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    GlassButton("保存", primary = true, enabled = !busy) {
+                        busy = true
+                        scope.launch {
+                            val value = proxyText ?: d.str("proxy")
+                            runCatching { Api.post("/api/settings", JSONObject().put("proxy", value)) }
+                                .onSuccess {
+                                    proxyMsg = "✔ 已保存"
+                                    proxyText = null
+                                    refresh()
+                                }
+                                .onFailure { proxyMsg = "✘ " + it.message }
+                            busy = false
+                        }
+                    }
+                    GlassButton("测试", enabled = !busy) {
+                        busy = true
+                        scope.launch {
+                            val r = runCatching { Api.post("/api/proxy/test", JSONObject()) }.getOrNull()
+                            proxyMsg = when {
+                                r == null -> "✘ 测试失败"
+                                r.optBoolean("ok", false) -> "✔ 可用：" + r.str("message")
+                                else -> "✘ " + r.str("error").ifEmpty { r.str("message").ifEmpty { "不可用" } }
+                            }
+                            busy = false
+                        }
+                    }
+                }
+                proxyMsg?.let { Spacer(Modifier.height(8.dp)); Text(it, color = if (it.startsWith("✘")) Glass.Danger else Glass.InkDim, fontSize = 11.sp) }
+            }
+
             // ---- 输出目录 ----
             GlassPanel(Modifier.fillMaxWidth(), padding = PaddingValues(16.dp)) {
                 SectionTitle("输出目录")
@@ -269,6 +314,13 @@ fun SettingsScreen() {
                     }
                 }
                 updateMsg?.let { Spacer(Modifier.height(8.dp)); Text(it, color = Glass.InkDim, fontSize = 11.sp) }
+            }
+
+            GlassPanel(Modifier.fillMaxWidth(), padding = PaddingValues(16.dp)) {
+                SectionTitle("应用")
+                Text("退出后会关闭本地 Node 服务，下载与打包会中断。", color = Glass.InkFaint, fontSize = 11.sp)
+                Spacer(Modifier.height(10.dp))
+                GlassButton("退出应用") { Native.get()?.quitApp() ?: run { hint = "当前环境不支持退出" } }
             }
             Spacer(Modifier.height(8.dp))
         }

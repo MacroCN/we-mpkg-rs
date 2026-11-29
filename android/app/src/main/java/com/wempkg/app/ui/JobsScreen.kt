@@ -73,7 +73,14 @@ fun JobsScreen() {
     }
 
     Column(Modifier.fillMaxSize()) {
-        GlassHeader("下载任务", if (connected) "实时推送中" else "连接下载中心…") {}
+        GlassHeader("下载任务", if (connected) "实时推送中" else "连接下载中心…") {
+            GlassButton("清空已完成") {
+                scope.launch {
+                    jobs.filter { it.state == "done" || it.state == "failed" || it.state == "cancelled" }
+                        .forEach { runCatching { Api.post("/api/jobs/${it.id}/forget") } }
+                }
+            }
+        }
         Box(Modifier.weight(1f)) {
             when {
                 error != null && jobs.isEmpty() -> GlassHint(error!!, Modifier.padding(16.dp))

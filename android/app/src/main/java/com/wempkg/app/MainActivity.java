@@ -433,6 +433,12 @@ public class MainActivity extends ComponentActivity {
                 });
             }
 
+            @Override public void quitApp() {
+                runOnUiThread(new Runnable() {
+                    @Override public void run() { MainActivity.this.quitApp(); }
+                });
+            }
+
             @Override public String importToken(String text) {
                 if (text == null || text.trim().isEmpty()) return "✘ 凭据为空";
                 try {

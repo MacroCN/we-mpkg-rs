@@ -7,6 +7,7 @@ interface NativeHost {
     fun pickFolder()
     fun openSetup()
     fun importToken(text: String): String
+    fun quitApp()
 }
 
 object Native {
