@@ -5,7 +5,14 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
@@ -32,6 +39,7 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
@@ -100,6 +108,12 @@ object Glass {
     val chipSolid: Color get() = if (dark) Color(0xFF1E1E24) else Color(0xFFE9ECF1)
 
     /** 玻璃面板填充 */
+    /** 底栏：半透明玻璃实底（要能透出底下卡片，但不能糊成一片） */
+    val NavFill: Color get() = if (dark) Color(0xEB14161C) else Color(0xF7FFFFFF)
+    val NavEdge: Color get() = if (dark) Color(0x30FFFFFF) else Color(0x14000000)
+    val NavPill: Color get() = if (dark) Color(0x2BFFFFFF) else Color(0x1A3482FF)
+    val NavShadow: Color get() = if (dark) Color(0xB3000000) else Color(0x38000000)
+
     val panelFill: Brush get() = if (dark) {
         Brush.verticalGradient(listOf(Color(0x1FFFFFFF), Color(0x14FFFFFF), Color(0x0DFFFFFF)))
     } else {
@@ -339,44 +353,93 @@ fun NavGlyph(kind: Int, tint: Color, modifier: Modifier = Modifier) {
     }
 }
 
-/** 底部导航：悬浮玻璃胶囊，选中项用蓝色药丸底 */
+/** 底部导航：悬浮玻璃胶囊 + 随选中项滑动的药丸 + 选中放大（参考 IT 之家那种浮起的手感） */
 @Composable
 fun GlassNavBar(selected: Int, onSelect: (Int) -> Unit, items: List<Pair<String, String>>) {
-    Row(
+    if (items.isEmpty()) return
+    val padH = 16.dp
+    val padV = 8.dp
+    val gap = 6.dp
+    val barH = 62.dp
+    BoxWithConstraints(
         Modifier
             .fillMaxWidth()
-            .padding(horizontal = 18.dp, vertical = 8.dp)
-            .shadow(20.dp, RoundedCornerShape(30.dp), clip = false, ambientColor = Color(0x66000000), spotColor = Color(0x99000000))
-            .clip(RoundedCornerShape(30.dp))
-            .background(Glass.panelFill)
-            .border(1.dp, Glass.edge, RoundedCornerShape(30.dp))
-            .padding(horizontal = 6.dp, vertical = 6.dp),
-        horizontalArrangement = Arrangement.SpaceEvenly,
-        verticalAlignment = Alignment.CenterVertically,
+            .padding(horizontal = padH, vertical = padV),
     ) {
-        items.forEachIndexed { index, (_, label) ->
-            val active = index == selected
+        val seg = (maxWidth - gap * 2) / items.size
+        // 药丸平移：切换时滑过去，而不是硬切
+        val x by animateDpAsState(
+            targetValue = gap + seg * selected,
+            animationSpec = spring(dampingRatio = 0.78f, stiffness = Spring.StiffnessMediumLow),
+            label = "navpill",
+        )
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .height(barH)
+                .shadow(
+                    24.dp,
+                    RoundedCornerShape(30.dp),
+                    clip = false,
+                    ambientColor = Glass.NavShadow,
+                    spotColor = Glass.NavShadow,
+                )
+                .clip(RoundedCornerShape(30.dp))
+                .background(Glass.NavFill)
+                .border(1.dp, Glass.NavEdge, RoundedCornerShape(30.dp)),
+        ) {
             Box(
                 Modifier
-                    .weight(1f)
-                    .clip(RoundedCornerShape(50))
-                    .background(if (active) SolidColor(Color(0x2E3482FF)) else SolidColor(Color.Transparent))
-                    .clickable { onSelect(index) }
-                    .padding(vertical = 7.dp),
-                contentAlignment = Alignment.Center,
+                    .offset(x = x, y = gap)
+                    .width(seg)
+                    .height(barH - gap * 2)
+                    .shadow(10.dp, RoundedCornerShape(24.dp), clip = false, ambientColor = Glass.NavShadow, spotColor = Glass.NavShadow)
+                    .clip(RoundedCornerShape(24.dp))
+                    .background(Glass.NavPill)
+                    .border(1.dp, Glass.NavEdge, RoundedCornerShape(24.dp)),
+            )
+            Row(
+                Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = gap),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    NavGlyph(
-                        kind = index,
-                        tint = if (active) Glass.Blue else Glass.InkFaint,
-                        modifier = Modifier.size(19.dp),
+                items.forEachIndexed { index, (_, label) ->
+                    val active = index == selected
+                    val scale by animateFloatAsState(
+                        targetValue = if (active) 1.16f else 1f,
+                        animationSpec = spring(dampingRatio = 0.6f, stiffness = Spring.StiffnessMediumLow),
+                        label = "navscale",
                     )
-                    Text(
-                        label,
-                        fontSize = 10.sp,
-                        color = if (active) Glass.Blue else Glass.InkFaint,
-                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
-                    )
+                    Column(
+                        Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                            .clip(RoundedCornerShape(24.dp))
+                            .clickable { onSelect(index) },
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center,
+                    ) {
+                        NavGlyph(
+                            kind = index,
+                            tint = if (active) Glass.Blue else Glass.InkDim,
+                            modifier = Modifier
+                                .size(20.dp)
+                                .graphicsLayer {
+                                    scaleX = scale
+                                    scaleY = scale
+                                    // 放大时略微上移，像从玻璃里凸出来
+                                    translationY = if (active) -1.5f else 0f
+                                },
+                        )
+                        Spacer(Modifier.height(3.dp))
+                        Text(
+                            label,
+                            fontSize = 10.sp,
+                            color = if (active) Glass.Blue else Glass.InkDim,
+                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                        )
+                    }
                 }
             }
         }

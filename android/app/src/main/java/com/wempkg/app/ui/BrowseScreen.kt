@@ -223,7 +223,6 @@ fun BrowseScreen() {
             last = pos
         }
     }
-    val atEnd by remember { derivedStateOf { !gridState.canScrollForward } }
     val showTop by remember {
         derivedStateOf { gridState.firstVisibleItemIndex > 2 || gridState.firstVisibleItemScrollOffset > 240 }
     }
@@ -280,6 +279,49 @@ fun BrowseScreen() {
                         item(span = { GridItemSpan(maxLineSpan) }) {
                             BrowseHeader(needLogin, groups, picked) { tick++ }
                         }
+                        item(span = { GridItemSpan(maxLineSpan) }) {
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = 12.dp, bottom = 6.dp),
+                                horizontalArrangement = Arrangement.Center,
+                            ) {
+                                Row(
+                                    Modifier
+                                        .clip(RoundedCornerShape(50))
+                                        .background(Glass.cardHigh)
+                                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    PageBtn("‹", enabled = store.page > 1) {
+                                        store.page = (store.page - store.depth).coerceAtLeast(1)
+                                        tick++
+                                        scope.launch { gridState.animateScrollToItem(0) }
+                                    }
+                                    Text(
+                                        if (total > 0) t("第 ${store.page} 页 · $total 条", "p${store.page} · $total items")
+                                        else t("第 ${store.page} 页", "page ${store.page}"),
+                                        color = Glass.InkFaint,
+                                        fontSize = 10.sp,
+                                        maxLines = 1,
+                                    )
+                                    listOf(1 to "1", 3 to "3", 5 to "5").forEach { (v, label) ->
+                                        GlassChoiceChip(label, store.depth == v) {
+                                            store.depth = v
+                                            store.page = 1
+                                            tick++
+                                            scope.launch { gridState.animateScrollToItem(0) }
+                                        }
+                                    }
+                                    PageBtn("›", enabled = items.size >= 30 * store.depth) {
+                                        store.page += store.depth
+                                        tick++
+                                        scope.launch { gridState.animateScrollToItem(0) }
+                                    }
+                                }
+                            }
+                        }
                         items(items, key = { it.id }) { item ->
                             ShopCard(
                                 item = item,
@@ -335,44 +377,6 @@ fun BrowseScreen() {
                     contentAlignment = Alignment.Center,
                 ) {
                     Text("↑", color = Glass.Ink, fontSize = 17.sp)
-                }
-            }
-
-            // 分页：滑到列表底部才浮出来
-            FloatIn(
-                visible = atEnd && !loading,
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .padding(bottom = floatBottom),
-                enter = fadeIn(),
-                exit = fadeOut(),
-            ) {
-                Row(
-                    Modifier
-                        .clip(RoundedCornerShape(50))
-                        .background(Glass.cardHigh)
-                        .padding(horizontal = 8.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    PageBtn("‹", enabled = store.page > 1) {
-                        store.page = (store.page - store.depth).coerceAtLeast(1)
-                        tick++
-                    }
-                    Text(
-                        if (total > 0) t("第 ${store.page} 页 · $total 条", "p${store.page} · $total items")
-                        else t("第 ${store.page} 页", "page ${store.page}"),
-                        color = Glass.InkFaint,
-                        fontSize = 10.sp,
-                        maxLines = 1,
-                    )
-                    listOf(1 to "1", 3 to "3", 5 to "5").forEach { (v, label) ->
-                        GlassChoiceChip(label, store.depth == v) { store.depth = v; store.page = 1; tick++ }
-                    }
-                    PageBtn("›", enabled = items.size >= 30 * store.depth) {
-                        store.page += store.depth
-                        tick++
-                    }
                 }
             }
 
