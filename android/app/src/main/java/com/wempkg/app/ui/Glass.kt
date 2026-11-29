@@ -398,7 +398,7 @@ fun GlassNavBar(
     lensLayer: GraphicsLayer? = null,
 ) {
     if (items.isEmpty()) return
-    val padH = 16.dp
+    val padH = 26.dp
     val padV = 8.dp
     val gap = 6.dp
     val barH = 62.dp
@@ -445,8 +445,10 @@ fun GlassNavBar(
         val shape = RoundedCornerShape(30.dp)
         val blob = RoundedCornerShape(24.dp)
 
+        // 按格子中心分界，但把中线往左挪一点（+0.48 而不是 +0.5）：
+        // 图标正好画在格心，取整时 0.5 会向上取到右邻格，点「工坊」就会落到「任务」
         fun indexAt(x: Float): Int =
-            (((x - gapPx) / segPx).roundToInt()).coerceIn(0, items.size - 1)
+            (((x - gapPx) / segPx + 0.48f).toInt()).coerceIn(0, items.size - 1)
 
         // 液态玻璃材质：下层内容真实模糊 + 极薄白色染色 + 上缘高光
         Box(
