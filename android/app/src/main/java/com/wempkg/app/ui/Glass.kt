@@ -52,7 +52,7 @@ object Glass {
     var dark by mutableStateOf(true)
         private set
 
-    fun setDark(v: Boolean) {
+    fun applyDark(v: Boolean) {
         if (dark != v) dark = v
     }
 

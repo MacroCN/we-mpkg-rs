@@ -175,7 +175,7 @@ fun GlassApp(baseUrl: String) {
         "dark" -> true
         else -> systemDark
     }
-    LaunchedEffect(dark) { Glass.setDark(dark) }
+    LaunchedEffect(dark) { Glass.applyDark(dark) }
 
     // 系统栏图标跟着主题走（浅色主题要深色图标，否则看不见）
     val rootView = LocalView.current
