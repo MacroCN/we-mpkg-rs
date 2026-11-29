@@ -1,5 +1,7 @@
 plugins {
     id 'com.android.application'
+    id 'org.jetbrains.kotlin.android'
+    id 'org.jetbrains.kotlin.plugin.compose'
 }
 
 android {
@@ -11,8 +13,8 @@ android {
         applicationId "com.wempkg.rs.app"
         minSdk 24
         targetSdk 36
-        versionCode 96
-        versionName "3.0.7"
+        versionCode 97
+        versionName "3.1.0-beta"
         ndk {
             abiFilters 'arm64-v8a'
         }
@@ -28,6 +30,15 @@ android {
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17
+    }
+
+    buildFeatures {
+        compose true
+        buildConfig true
+    }
+
+    kotlinOptions {
+        jvmTarget = '17'
     }
 
     // .so 以未压缩方式存入 APK，并按 16 KB 对齐（见 build-apk.ps1 里的 zipalign -P 16）
@@ -48,6 +59,20 @@ android {
     androidResources {
         noCompress += ['gz', 'mpkg', 'pkg', 'zip']
     }
+}
+
+dependencies {
+    // 3.1.0 液态玻璃界面：Compose BOM 统一版本，避免各库互相顶版本
+    implementation platform('androidx.compose:compose-bom:2024.12.01')
+    implementation 'androidx.compose.ui:ui'
+    implementation 'androidx.compose.foundation:foundation'
+    implementation 'androidx.compose.material3:material3'
+    implementation 'androidx.compose.ui:ui-tooling-preview'
+    debugImplementation 'androidx.compose.ui:ui-tooling'
+    implementation 'androidx.activity:activity-compose:1.9.3'
+    // 工坊缩略图加载（Compose 版 Figure）
+    implementation 'io.coil-kt:coil-compose:2.7.0'
+    implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0'
 }
 
 

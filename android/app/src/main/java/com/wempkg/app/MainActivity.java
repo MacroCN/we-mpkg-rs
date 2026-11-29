@@ -29,6 +29,9 @@ public class MainActivity extends Activity {
     private static final int REQ_PICK_TREE = 7001;
 
     private WebView web;
+    /** 3.1.0 起主界面是 Compose；WebView 只在未迁移的少数原生流程里留作兜底（默认不加载） */
+    private View glass;
+    private String glassUrl;
     private View setupPanel;
     private TextView txtStatus;
     private EditText editRemote;
@@ -428,18 +431,9 @@ public class MainActivity extends Activity {
         if (!"remote".equals(mode)) startLocal();
     }
 
-    private static final String WEB_STATE_KEY = "webViewState";
-
     private boolean restoreWebState(Bundle saved) {
-        Bundle ws = saved.getBundle(WEB_STATE_KEY);
-        if (ws == null) return false;
-        if (web.restoreState(ws) == null) return false;
-        setupPanel.setVisibility(View.GONE);
-        web.setVisibility(View.VISIBLE);
-        loadedUrl = web.getUrl();     // 回来时按当前地址认，避免重复加载
-        currentPageUrl = loadedUrl == null ? "" : loadedUrl;
-        trustedOrigin = originOf(Uri.parse(currentPageUrl));
-        return true;
+        // 3.1.0：主界面换成 Compose，不再恢复 WebView 现场；走一次正常的连接流程即可
+        return false;
     }
 
     /** 切到启动页：隐藏 WebView 但不销毁，回来不重载 */
@@ -448,6 +442,7 @@ public class MainActivity extends Activity {
             @Override public void run() {
                 setupPanel.setVisibility(View.VISIBLE);
                 web.setVisibility(View.GONE);
+                if (glass != null) glass.setVisibility(View.GONE);
                 status("启动页：本地 / 远程 / 导入凭据 / 退出都在这里");
             }
         });
@@ -817,23 +812,26 @@ public class MainActivity extends Activity {
     }
 
     /** 当前 WebView 已加载的地址：同地址再「切回网页」时只显示，不重新加载 */
-    private String loadedUrl = null;
-
     private void showWeb(final String url) {
         runOnUiThread(new Runnable() {
             @Override
             public void run() {
                 setupPanel.setVisibility(View.GONE);
-                web.setVisibility(View.VISIBLE);
-                // 从启动页/设置页切回来时不要 reload：页面状态（列表、滚动位置）原样保留
-                if (url.equals(loadedUrl)) {
-                    status("已回到: " + url);
-                    return;
+                /*
+                 * 3.1.0：界面整站换成 Compose（液态玻璃），网页版下线。
+                 * Node 服务地址仍然由 url 决定，界面所有数据走同一套 /api/*。
+                 */
+                android.view.ViewGroup root = (android.view.ViewGroup) web.getParent();
+                if (glass == null || !url.equals(glassUrl)) {
+                    if (glass != null) root.removeView(glass);
+                    glass = com.wempkg.app.ui.GlassHost.create(MainActivity.this, url);
+                    root.addView(glass);
+                    glassUrl = url;
                 }
                 trustedOrigin = originOf(Uri.parse(url));
                 currentPageUrl = url;
-                web.loadUrl(url);
-                loadedUrl = url;
+                glass.setVisibility(View.VISIBLE);
+                web.setVisibility(View.GONE);
                 status("已连接: " + url);
             }
         });
@@ -865,16 +863,6 @@ public class MainActivity extends Activity {
         });
     }
 
-    @Override
-    protected void onSaveInstanceState(Bundle outState) {
-        super.onSaveInstanceState(outState);
-        if (web != null) {
-            Bundle ws = new Bundle();
-            web.saveState(ws);
-            outState.putBundle(WEB_STATE_KEY, ws);
-        }
-    }
-
     /**
      * 返回键走安卓习惯：浮层 → 抽屉/弹窗（由网页自己消费）→ 退到后台。
      * 不再「隐藏网页回到启动页」、也不再顺手杀进程；页面状态原样保留，不会重新加载。
@@ -886,6 +874,12 @@ public class MainActivity extends Activity {
     }
 
     private void handleBack() {
+        // 3.1.0：Compose 界面自己管浮层；它不消费时才退到后台
+        if (glass != null && glass.getVisibility() == View.VISIBLE) {
+            if (com.wempkg.app.ui.GlassBridge.onBack()) return;
+            moveTaskToBack(true);
+            return;
+        }
         if (downloadsOpen) {
             web.evaluateJavascript("window.WE_DLC && window.WE_DLC.close()", null);
             downloadsOpen = false;
