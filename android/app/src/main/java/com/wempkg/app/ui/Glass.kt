@@ -37,6 +37,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
@@ -55,9 +56,8 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.graphics.BlurEffect
-import androidx.compose.ui.graphics.GraphicsLayer
+import androidx.compose.ui.graphics.layer.GraphicsLayer
 import androidx.compose.ui.graphics.TileMode
-import androidx.compose.ui.graphics.drawscope.drawLayer
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.unit.IntSize
@@ -384,7 +384,7 @@ fun GlassNavBar(
     val gap = 6.dp
     val barH = 62.dp
     // 胶囊在窗口里的绝对位置：折射层要把整屏内容平移过来才画得对
-    var barOrigin by remember { mutableStateOf(Offset.Unspecified) }
+    var barOrigin by remember { mutableStateOf<Offset?>(null) }
     BoxWithConstraints(
         Modifier
             .fillMaxWidth()
@@ -431,16 +431,17 @@ fun GlassNavBar(
                             renderEffect = BlurEffect(36f, 36f, TileMode.Clamp)
                         }
                         .drawBehind {
-                            val o = barOrigin
-                            if (o.isSpecified) {
-                                val s = 1.12f
-                                translate(
-                                    size.width / 2f - s * (o.x + size.width / 2f),
-                                    size.height / 2f - s * (o.y + size.height / 2f),
-                                )
-                                scale(s, s, pivot = Offset(0f, 0f))
-                                drawLayer(lensLayer)
-                            }
+                            val o = barOrigin ?: return@drawBehind
+                            val s = 1.12f
+                            // 目标：内容里任意点 q 画到 q' = C_local + s * (q - C_root)
+                            // 也就是先平移 (C_local - s*C_root)，再整体放大 s 倍（原点对齐）
+                            val t = drawContext.transform
+                            t.translate(
+                                size.width / 2f - s * (o.x + size.width / 2f),
+                                size.height / 2f - s * (o.y + size.height / 2f),
+                            )
+                            t.scale(s, s, Offset(0f, 0f))
+                            drawLayer(lensLayer)
                         },
                 )
             }
