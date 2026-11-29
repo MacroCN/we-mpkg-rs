@@ -119,6 +119,7 @@ fun BrowseScreen() {
     var needLogin by remember { mutableStateOf(false) }
     var batchBusy by remember { mutableStateOf(false) }
     var tick by remember { mutableStateOf(0) }
+    var warning by remember { mutableStateOf<String?>(null) }
     val store = BrowseStore
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -192,8 +193,10 @@ fun BrowseScreen() {
             }
             BrowseStore.items = items
             BrowseStore.total = total
+            // warning 只是「这次抓取有点异常」，不能当致命错误弹大卡片（筛选无结果也会走到这里）
+            warning = res.str("warning").ifEmpty { null }
             if (items.isEmpty()) {
-                val e = res.str("error").ifEmpty { res.str("warning") }
+                val e = res.str("error")
                 val h = res.str("hint")
                 error = if (e.isEmpty()) null else if (h.isEmpty()) e else "$e\n\n$h"
             }
@@ -269,7 +272,8 @@ fun BrowseScreen() {
                     ) {
                         BrowseHeader(needLogin, groups, picked) { tick++ }
                         GlassHint(
-                            t("没有符合条件的作品。可以减少筛选，或先开加速器再刷新。", "No matching items — try fewer filters, or turn on a VPN and refresh."),
+                            t("没有符合条件的作品。可以减少筛选，或先开加速器再刷新。", "No matching items — try fewer filters, or turn on a VPN and refresh.")
+                                + (warning?.let { "\n\n$it" } ?: ""),
                             Modifier.padding(16.dp),
                         ) {
                             GlassButton(t("重试", "Retry"), primary = true) { store.page = 1; tick++ }
@@ -548,7 +552,8 @@ private fun groupsJson(groups: List<FilterGroup>, picked: Map<String, Set<String
         val set = picked[g.name] ?: return@forEach
         if (set.isEmpty()) return@forEach
         val tags = JSONArray()
-        set.forEach { name -> tags.put(JSONObject().put("name", name)) }
+        // 后端只认字符串数组（网页版就是 Array.from(set)），传对象会被读成 "[object Object]"
+        set.forEach { name -> tags.put(name) }
         out.put(JSONObject().put("name", g.name).put("tags", tags))
     }
     return if (out.length() == 0) "" else out.toString()
@@ -631,7 +636,7 @@ private fun FilterPanel(
             .padding(horizontal = 16.dp, vertical = 4.dp)
             .clip(RoundedCornerShape(22.dp))
             .background(Glass.card)
-            .height(260.dp)
+            .heightIn(max = 360.dp)
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 14.dp, vertical = 10.dp),
     ) {
@@ -656,7 +661,16 @@ private fun FilterPanel(
                 Text(if (Lang.en) g.name else g.label, color = Glass.Ink, fontSize = 12.sp, fontWeight = FontWeight.Medium)
                 if (n > 0) {
                     Spacer(Modifier.width(6.dp))
-                    Text("$n", color = Glass.Blue, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                    val sel = picked[g.name].orEmpty()
+                    val names = g.tags.filter { it.second in sel }.map { if (Lang.en) it.second else it.first }
+                    Text(
+                        names.joinToString(" / "),
+                        color = Glass.Blue,
+                        fontSize = 10.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
                 }
                 Spacer(Modifier.weight(1f))
                 Text(if (open) "▴" else "▾", color = Glass.InkFaint, fontSize = 11.sp)
