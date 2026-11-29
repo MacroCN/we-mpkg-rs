@@ -122,10 +122,15 @@ object Glass {
 
     /** 玻璃面板填充 */
     /** 底栏：半透明玻璃实底（要能透出底下卡片，但不能糊成一片） */
-    val NavFill: Color get() = if (dark) Color(0x7A14181F) else Color(0x7AFFFFFF)
+    val NavFill: Color get() = if (dark) Color(0x9E12161C) else Color(0xB8FFFFFF)
     val NavEdge: Color get() = if (dark) Color(0x2EFFFFFF) else Color(0x1AFFFFFF)
     val NavPill: Color get() = if (dark) Color(0x3DFFFFFF) else Color(0x403482FF)
     val NavShadow: Color get() = if (dark) Color(0x40000000) else Color(0x14000000)
+
+    /** 控件统一描边：按钮 / 胶囊 / 输入框 / 卡片都用这一条，避免有的有一圈线、有的没有 */
+    val stroke: Color get() = if (dark) Color(0x33FFFFFF) else Color(0x1A000000)
+    /** 卡片描边：比控件再淡一档，白底卡片上是一条若隐若现的墨线 */
+    val cardEdge: Color get() = if (dark) Color(0x24FFFFFF) else Color(0x12000000)
 
     /** 卡片/面板的统一投影色：只做柔和落影，不做四面泛光（泛光就是之前那圈怪阴影） */
     val Shadow: Color get() = if (dark) Color(0x40000000) else Color(0x12000000)
@@ -240,7 +245,7 @@ fun GlassButton(
             )
             .border(
                 1.dp,
-                if (primary && enabled) Color(0x33FFFFFF) else Glass.line,
+                if (primary && enabled) Color(0x33FFFFFF) else Glass.stroke,
                 shape,
             )
             .clickable(enabled = enabled, onClick = onClick)
@@ -266,6 +271,7 @@ fun GlassChip(text: String, modifier: Modifier = Modifier) {
         modifier
             .clip(RoundedCornerShape(50))
             .background(Glass.chip)
+            .border(1.dp, Glass.stroke, RoundedCornerShape(50))
             .padding(horizontal = 10.dp, vertical = 5.dp),
     ) {
         Text(text, color = Glass.InkDim, fontSize = 11.sp)
@@ -285,6 +291,8 @@ fun GlassChoiceChip(
         modifier
             .clip(shape)
             .background(if (selected) SolidColor(Glass.Blue) else SolidColor(Glass.chipSolid))
+            // 和 GlassButton 一样有描边：之前选中/未选中有的带线有的不带，看着像两套控件
+            .border(1.dp, if (selected) Color(0x33FFFFFF) else Glass.stroke, shape)
             .clickable(onClick = onClick)
             .height(36.dp)
             .padding(horizontal = 14.dp),
@@ -407,7 +415,7 @@ fun GlassNavBar(
                 .height(barH)
                 .onGloballyPositioned { barOrigin = it.positionInRoot() }
                 .shadow(
-                    10.dp,
+                    14.dp,
                     shape,
                     clip = false,
                     ambientColor = Color.Transparent,
@@ -415,17 +423,56 @@ fun GlassNavBar(
                 )
                 .clip(shape)
                 .background(Glass.NavFill)
-                // 顶部 1dp 高光：玻璃的“刃口”
                 .drawWithContent {
                     drawContent()
+                    // 玻璃三层质感：顶部 45% 高度的一层淡白渐变（模拟厚度）
+                    drawRect(
+                        Brush.verticalGradient(
+                            listOf(
+                                Color(if (Glass.dark) 0x1AFFFFFF else 0x33FFFFFF),
+                                Color.Transparent,
+                            ),
+                            0f,
+                            size.height * 0.45f,
+                        ),
+                    )
+                    // 顶部 1dp 亮线：玻璃的“刃口”，只在中间一段，两端淡出
                     drawLine(
-                        color = if (Glass.dark) Color(0x4DFFFFFF) else Color(0xFFFFFFFF),
-                        start = Offset(size.width * 0.16f, 0.6f),
-                        end = Offset(size.width * 0.84f, 0.6f),
-                        strokeWidth = 1.4f,
+                        brush = Brush.horizontalGradient(
+                            listOf(
+                                Color.Transparent,
+                                Color(if (Glass.dark) 0x66FFFFFF else 0xFFFFFFFF),
+                                Color.Transparent,
+                            ),
+                            0f,
+                            size.width,
+                        ),
+                        start = Offset(0f, 0.7f),
+                        end = Offset(size.width, 0.7f),
+                        strokeWidth = 1.6f,
+                    )
+                    // 底部内阴影：让胶囊有“沉下去”的一块暗边，不再像平涂纸片
+                    drawLine(
+                        brush = Brush.horizontalGradient(
+                            listOf(
+                                Color.Transparent,
+                                Color(if (Glass.dark) 0x33000000 else 0x1A000000),
+                                Color.Transparent,
+                            ),
+                            0f,
+                            size.width,
+                        ),
+                        start = Offset(0f, size.height - 1f),
+                        end = Offset(size.width, size.height - 1f),
+                        strokeWidth = 2f,
                     )
                 }
-                .border(1.dp, Glass.NavEdge, shape),
+                // 只留一道极细的外轮廓：之前 bar 一圈 + 药丸一圈像套了两个框
+                .border(
+                    1.dp,
+                    if (Glass.dark) Color(0x2EFFFFFF) else Color(0x0F000000),
+                    shape,
+                ),
         ) {
             // 折射层：整屏内容的放大副本，模糊后裁在胶囊里
             if (lensLayer != null && android.os.Build.VERSION.SDK_INT >= 31) {
@@ -450,14 +497,20 @@ fun GlassNavBar(
                         },
                 )
             }
+            // 选中药丸：不再单独描边，用「上亮下暗」的极淡渐变 + 一点点内阴影，靠材质浮起来
             Box(
                 Modifier
                     .offset(x = x, y = gap)
                     .width(seg)
                     .height(barH - gap * 2)
                     .clip(RoundedCornerShape(24.dp))
-                    .background(Glass.NavPill)
-                    .border(1.dp, Glass.NavEdge, RoundedCornerShape(24.dp)),
+                    .background(
+                        if (Glass.dark) {
+                            Brush.verticalGradient(listOf(Color(0x3DFFFFFF), Color(0x24FFFFFF)))
+                        } else {
+                            Brush.verticalGradient(listOf(Color(0x5C3482FF), Color(0x3D3482FF)))
+                        },
+                    ),
             )
             Row(
                 Modifier
@@ -483,7 +536,7 @@ fun GlassNavBar(
                             kind = index,
                             tint = if (active) Glass.Blue else Glass.InkDim,
                             modifier = Modifier
-                                .size(20.dp)
+                                .size(21.dp)
                                 .graphicsLayer {
                                     scaleX = scale
                                     scaleY = scale
@@ -494,8 +547,8 @@ fun GlassNavBar(
                         Spacer(Modifier.height(3.dp))
                         Text(
                             label,
-                            fontSize = 10.sp,
-                            color = if (active) Glass.Blue else Glass.InkDim,
+                            fontSize = 10.5.sp,
+                            color = if (active) Glass.Blue else Glass.InkFaint,
                             fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
                         )
                     }
@@ -542,6 +595,7 @@ fun GlassInput(
                     .heightIn(min = minHeight)
                     .clip(RoundedCornerShape(16.dp))
                     .background(Glass.field)
+                    .border(1.dp, Glass.stroke, RoundedCornerShape(16.dp))
                     .padding(horizontal = 14.dp, vertical = 11.dp),
             ) {
                 if (value.isEmpty()) Text(placeholder, color = Glass.InkFaint, fontSize = 14.sp)
@@ -556,6 +610,7 @@ fun Modifier.miuixCard(radius: Dp = 22.dp): Modifier = this
     .shadow(5.dp, RoundedCornerShape(radius), clip = false, ambientColor = Color.Transparent, spotColor = Glass.Shadow)
     .clip(RoundedCornerShape(radius))
     .background(Glass.card)
+    .border(1.dp, Glass.cardEdge, RoundedCornerShape(radius))
 
 /** 玻璃卡片修饰：用于需要透出背景的浮层卡片 */
 fun Modifier.miuixGlass(radius: Dp = 26.dp): Modifier = this
