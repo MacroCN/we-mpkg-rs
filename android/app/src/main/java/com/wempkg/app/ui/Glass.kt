@@ -119,7 +119,7 @@ object Glass {
     val NavFill: Color get() = if (dark) Color(0x4D14181F) else Color(0x3DFFFFFF)
     val NavEdge: Color get() = if (dark) Color(0x2EFFFFFF) else Color(0x1AFFFFFF)
     val NavPill: Color get() = if (dark) Color(0x2EFFFFFF) else Color(0x1F3482FF)
-    val NavShadow: Color get() = if (dark) Color(0x66000000) else Color(0x1F000000)
+    val NavShadow: Color get() = if (dark) Color(0x40000000) else Color(0x14000000)
 
     /** 卡片/面板的统一投影色：只做柔和落影，不做四面泛光（泛光就是之前那圈怪阴影） */
     val Shadow: Color get() = if (dark) Color(0x40000000) else Color(0x12000000)
@@ -405,7 +405,7 @@ fun GlassNavBar(
                 .fillMaxWidth()
                 .height(barH)
                 .shadow(
-                    20.dp,
+                    10.dp,
                     shape,
                     clip = false,
                     ambientColor = Color.Transparent,
@@ -431,7 +431,6 @@ fun GlassNavBar(
                     .offset(x = x, y = gap)
                     .width(seg)
                     .height(barH - gap * 2)
-                    .shadow(8.dp, RoundedCornerShape(24.dp), clip = false, ambientColor = Color.Transparent, spotColor = Glass.NavShadow)
                     .clip(RoundedCornerShape(24.dp))
                     .background(Glass.NavPill)
                     .border(1.dp, Glass.NavEdge, RoundedCornerShape(24.dp)),
