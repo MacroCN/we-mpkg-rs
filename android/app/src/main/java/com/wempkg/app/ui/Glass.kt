@@ -591,6 +591,16 @@ fun GlassNavBar(
                     .pointerInput(items.size, segPx) {
                         awaitEachGesture {
                             val down = awaitFirstDown(requireUnconsumed = false)
+                            // 胶囊左右两端有一段内边距：落在这里不该算点了第一个/最后一个 tab
+                            val barW = size.width.toFloat()
+                            if (down.position.x < gapPx - 2f || down.position.x > barW - gapPx + 2f) {
+                                // 仍然吃掉这次手势，避免穿透到底下内容
+                                do {
+                                    val e = awaitPointerEvent()
+                                    e.changes.forEach { it.consume() }
+                                } while (e.changes.any { it.pressed })
+                                return@awaitEachGesture
+                            }
                             pressed = true
                             fingerX = down.position.x
                             var prevX = down.position.x
@@ -604,7 +614,15 @@ fun GlassNavBar(
                                 val d = kotlin.math.abs(x - prevX) / segPx
                                 stretch = (stretch * 0.72f + d * 0.55f).coerceIn(0f, 0.16f)
                                 prevX = x
-                                val idx = indexAt(x)
+                                // 切换要过「迟滞阈值」：手指得压过下一格 62% 才算换 tab，
+                                // 否则按下时的轻微横向抖动会把邻居抢走（就是那个误触）
+                                val cells = (x - gapPx) / segPx
+                                val idx = run {
+                                    var i = lastIdx
+                                    while (i < items.size - 1 && cells >= i + 0.62f) i++
+                                    while (i > 0 && cells <= i - 0.62f) i--
+                                    i
+                                }
                                 if (idx != lastIdx) {
                                     lastIdx = idx
                                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
