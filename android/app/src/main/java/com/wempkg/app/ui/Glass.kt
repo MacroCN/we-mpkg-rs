@@ -290,6 +290,8 @@ fun GlassChoiceChip(
     text: String,
     selected: Boolean,
     modifier: Modifier = Modifier,
+    /** 紧凑模式：左右内边距收窄，用于必须挤进一行的筛选条 */
+    dense: Boolean = false,
     onClick: () -> Unit,
 ) {
     val shape = RoundedCornerShape(50)
@@ -301,7 +303,7 @@ fun GlassChoiceChip(
             .border(1.dp, if (selected) Color(0x33FFFFFF) else Glass.stroke, shape)
             .clickable(onClick = onClick)
             .height(36.dp)
-            .padding(horizontal = 14.dp),
+            .padding(horizontal = if (dense) 12.dp else 14.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(

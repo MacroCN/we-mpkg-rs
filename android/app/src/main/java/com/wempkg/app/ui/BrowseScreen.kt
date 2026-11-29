@@ -508,11 +508,13 @@ private fun BrowseHeader(
             },
         )
         // 排序 + 筛选：不横向滚动，放不下就自动折行，始终留在屏幕边界内
+        // 筛选 + 排序必须挤在同一行：留白收到 12dp、chip 用紧凑内边距、间距 5dp；
+        // 屏幕实在太窄时 FlowRow 仍会折行兜底，不会溢出边界
         FlowRow(
             Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                .padding(horizontal = 12.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
             maxItemsInEachRow = Int.MAX_VALUE,
         ) {
@@ -521,9 +523,10 @@ private fun BrowseHeader(
                 if (pickedCount(picked) > 0) t("筛选 ·${pickedCount(picked)} ▾", "Filters ·${pickedCount(picked)} ▾")
                 else t("筛选 ▾", "Filters ▾"),
                 store.showFilters,
+                dense = true,
             ) { store.showFilters = !store.showFilters }
             sorts().forEach { (k, label) ->
-                GlassChoiceChip(label, store.sort == k) { store.sort = k; store.page = 1; onChange() }
+                GlassChoiceChip(label, store.sort == k, dense = true) { store.sort = k; store.page = 1; onChange() }
             }
         }
         // 时间范围单独一行：只有选中「热门」才展开，高度+透明度一起过渡
@@ -541,9 +544,9 @@ private fun BrowseHeader(
             Row(
                 Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp)
+                    .padding(horizontal = 12.dp)
                     .padding(bottom = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 daysList().forEach { (v, label) ->
@@ -595,7 +598,7 @@ private fun SearchBar(value: String, onValueChange: (String) -> Unit, onSearch: 
     Row(
         Modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 4.dp)
+            .padding(horizontal = 12.dp, vertical = 4.dp)
             .clip(RoundedCornerShape(16.dp))
             .background(Glass.field)
             .padding(horizontal = 14.dp, vertical = 11.dp),
