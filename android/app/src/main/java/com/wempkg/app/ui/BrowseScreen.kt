@@ -4,6 +4,7 @@ import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -15,7 +16,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -28,6 +28,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -35,7 +36,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -50,9 +50,13 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLEncoder
 
-private val SORTS = listOf("trend" to "热门趋势", "recent" to "最新发布", "updated" to "最近更新", "top" to "订阅最多")
+private val SORTS = listOf("trend" to "热门", "recent" to "最新", "updated" to "更新", "top" to "订阅最多")
+private val DAYS = listOf(7 to "7 天", 30 to "30 天", 90 to "3 个月", 0 to "全部")
 
-/** 工坊浏览：与网页版一致的信息层级——大图卡片、筛选（排序 + 标签）、搜索 */
+/** 详情缓存：同一张卡第二次点开秒开 */
+private val detailCache = HashMap<String, ShopItem>()
+
+/** 工坊：大图双列卡片 + 排序 + 完整筛选（与网页版一致） */
 @Composable
 fun BrowseScreen() {
     var items by remember { mutableStateOf<List<ShopItem>>(emptyList()) }
@@ -60,17 +64,26 @@ fun BrowseScreen() {
     var error by remember { mutableStateOf<String?>(null) }
     var query by remember { mutableStateOf("") }
     var sort by remember { mutableStateOf("trend") }
-    var tags by remember { mutableStateOf<List<String>>(emptyList()) }
-    var allTags by remember { mutableStateOf<List<String>>(emptyList()) }
+    var days by remember { mutableStateOf(7) }
+    var groups by remember { mutableStateOf<List<FilterGroup>>(emptyList()) }
+    val picked = remember { mutableStateMapOf<String, Set<String>>() }
     var showFilters by remember { mutableStateOf(false) }
     var tick by remember { mutableStateOf(0) }
 
     LaunchedEffect(Unit) {
         runCatching {
-            val t = Api.get("/api/tags").opt("tags")
-            allTags = when (t) {
-                is JSONArray -> (0 until t.length()).map { t.optString(it) }.filter { it.isNotBlank() }
-                else -> emptyList()
+            val res = Api.get("/api/filters")
+            val arr = res.arrOf("groups")
+            groups = if (arr == null) emptyList() else (0 until arr.length()).mapNotNull { i ->
+                val g = arr.optJSONObject(i) ?: return@mapNotNull null
+                val name = g.str("name")
+                val tags = g.arrOf("tags")?.let { a ->
+                    (0 until a.length()).mapNotNull { j ->
+                        val t = a.optJSONObject(j) ?: return@mapNotNull null
+                        t.str("label").ifEmpty { t.str("name") } to t.str("name")
+                    }
+                } ?: emptyList()
+                if (name.isBlank() || tags.isEmpty()) null else FilterGroup(name, tags)
             }
         }
     }
@@ -79,14 +92,15 @@ fun BrowseScreen() {
         loading = true
         error = null
         try {
-            val enc = URLEncoder.encode(query, "UTF-8")
-            val tagParam = URLEncoder.encode(tags.joinToString(","), "UTF-8")
-            val res = Api.get("/api/browse?search=$enc&sort=$sort&tags=$tagParam&page=1&perPage=30")
+            val q = URLEncoder.encode(query, "UTF-8")
+            val g = URLEncoder.encode(groupsJson(groups, picked), "UTF-8")
+            val d = if (sort == "trend" && days > 0) days else 0
+            val res = Api.get("/api/browse?search=$q&sort=$sort&days=$d&groups=$g&page=1&perPage=30")
             val arr = res.arrOf("items")
             items = if (arr == null) emptyList() else (0 until arr.length()).mapNotNull { i ->
                 arr.optJSONObject(i)?.toShopItem()
             }
-            if (items.isEmpty()) error = res.str("warning").ifEmpty { res.str("error") }
+            if (items.isEmpty()) error = res.str("error")
         } catch (e: Exception) {
             error = e.message ?: "无法连接本地服务"
         } finally {
@@ -95,47 +109,78 @@ fun BrowseScreen() {
     }
 
     Column(Modifier.fillMaxSize()) {
-        GlassHeader("创意工坊", "we-mpkg-rs · 液态玻璃") {
+        GlassHeader("创意工坊", "we-mpkg-rs") {
             GlassButton(if (loading) "加载中" else "刷新", enabled = !loading) { tick++ }
         }
-        SearchBar(query, onValueChange = { query = it; tick++ })
-        FilterRow(
-            sort = sort,
-            onSort = { sort = it; tick++ },
-            expanded = showFilters,
-            onToggle = { showFilters = !showFilters },
-        )
-        if (showFilters) {
-            TagFilters(allTags, tags) { tag ->
-                tags = if (tag in tags) tags - tag else tags + tag
-                tick++
+        SearchBar(query) { query = it; tick++ }
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            SORTS.forEach { (k, label) -> GlassChoiceChip(label, sort == k) { sort = k; tick++ } }
+            Spacer(Modifier.width(2.dp))
+            GlassChoiceChip(
+                if (pickedCount(picked) > 0) "筛选 ·${pickedCount(picked)} ▾" else "筛选 ▾",
+                showFilters,
+            ) { showFilters = !showFilters }
+            if (sort == "trend") {
+                Spacer(Modifier.width(6.dp))
+                DAYS.forEach { (v, label) -> GlassChoiceChip(label, days == v) { days = v; tick++ } }
             }
         }
+        if (showFilters) FilterPanel(groups, picked, onToggle = { g, t ->
+            val set = picked[g] ?: emptySet()
+            picked[g] = if (t in set) set - t else set + t
+            tick++
+        }, onClear = { picked.clear(); tick++ })
+
         Box(Modifier.weight(1f)) {
             when {
                 error != null && items.isEmpty() -> GlassHint(error!!, Modifier.padding(16.dp)) {
                     GlassButton("重试", primary = true) { tick++ }
                 }
-                items.isEmpty() && !loading -> GlassHint("没有搜到结果", Modifier.padding(16.dp))
+                items.isEmpty() && !loading -> GlassHint("没有符合条件的作品", Modifier.padding(16.dp))
                 else -> LazyVerticalGrid(
                     columns = GridCells.Fixed(2),
                     Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 6.dp, bottom = 16.dp),
+                    contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 4.dp, bottom = 16.dp),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     items(items, key = { it.id }) { item ->
-                        ShopCard(item) { GlassBridge.detailId = item.id }
+                        ShopCard(item) { GlassBridge.detailItem = item }
                     }
                 }
+            }
+            if (loading && items.isNotEmpty()) {
+                Text("刷新中…", color = Glass.InkFaint, fontSize = 11.sp, modifier = Modifier.padding(14.dp))
             }
         }
     }
 
-    GlassBridge.detailId?.let { id ->
-        ShopDetail(id) { GlassBridge.detailId = null }
+    GlassBridge.detailItem?.let { item ->
+        ShopDetail(item) { GlassBridge.detailItem = null }
     }
 }
+
+private fun pickedCount(m: Map<String, Set<String>>): Int = m.values.sumOf { it.size }
+
+private fun groupsJson(groups: List<FilterGroup>, picked: Map<String, Set<String>>): String {
+    val out = JSONArray()
+    groups.forEach { g ->
+        val set = picked[g.name] ?: return@forEach
+        if (set.isEmpty()) return@forEach
+        val tags = JSONArray()
+        set.forEach { name -> tags.put(JSONObject().put("name", name)) }
+        out.put(JSONObject().put("name", g.name).put("tags", tags))
+    }
+    return if (out.length() == 0) "" else out.toString()
+}
+
+data class FilterGroup(val name: String, val tags: List<Pair<String, String>>)
 
 @Composable
 private fun SearchBar(value: String, onValueChange: (String) -> Unit) {
@@ -143,17 +188,16 @@ private fun SearchBar(value: String, onValueChange: (String) -> Unit) {
         Modifier
             .fillMaxWidth()
             .padding(horizontal = 16.dp, vertical = 4.dp)
-            .clip(RoundedCornerShape(16.dp))
-            .background(Brush.verticalGradient(listOf(Color(0x12FFFFFF), Color(0x05FFFFFF)))
-            )
-            .border(0.8.dp, Color(0x26FFFFFF), RoundedCornerShape(16.dp))
-            .padding(horizontal = 14.dp, vertical = 10.dp),
+            .clip(RoundedCornerShape(14.dp))
+            .background(Glass.card)
+            .border(0.8.dp, Glass.line, RoundedCornerShape(14.dp))
+            .padding(horizontal = 14.dp, vertical = 9.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text("⌕", color = Glass.InkFaint, fontSize = 16.sp)
+        Text("⌕", color = Glass.InkFaint, fontSize = 15.sp)
         Spacer(Modifier.width(8.dp))
         Box(Modifier.weight(1f)) {
-            if (value.isEmpty()) Text("搜索壁纸 / 标签 / 作者", color = Glass.InkFaint, fontSize = 13.sp)
+            if (value.isEmpty()) Text("搜索名称 / 作者 / 关键词", color = Glass.InkFaint, fontSize = 13.sp)
             BasicTextField(
                 value = value,
                 onValueChange = onValueChange,
@@ -166,44 +210,41 @@ private fun SearchBar(value: String, onValueChange: (String) -> Unit) {
 }
 
 @Composable
-private fun FilterRow(sort: String, onSort: (String) -> Unit, expanded: Boolean, onToggle: () -> Unit) {
-    Row(
-        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        SORTS.take(3).forEach { (k, label) ->
-            GlassChoiceChip(label, sort == k) { onSort(k) }
-        }
-        GlassChoiceChip(if (expanded) "筛选 ▴" else "筛选 ▾", false, onToggle)
-    }
-}
-
-@Composable
-private fun TagFilters(all: List<String>, selected: List<String>, onToggle: (String) -> Unit) {
+private fun FilterPanel(
+    groups: List<FilterGroup>,
+    picked: Map<String, Set<String>>,
+    onToggle: (String, String) -> Unit,
+    onClear: () -> Unit,
+) {
     Column(
         Modifier
             .fillMaxWidth()
             .padding(horizontal = 16.dp, vertical = 4.dp)
-            .clip(RoundedCornerShape(18.dp))
-            .background(Color(0x0DFFFFFF))
-            .padding(10.dp),
+            .clip(RoundedCornerShape(16.dp))
+            .background(Glass.card)
+            .border(0.8.dp, Glass.line, RoundedCornerShape(16.dp))
+            .height(230.dp)
+            .verticalScroll(rememberScrollState())
+            .padding(12.dp),
     ) {
-        Text("标签", color = Glass.InkFaint, fontSize = 10.sp)
-        Spacer(Modifier.height(6.dp))
-        FlowRowSimple(all.take(18)) { tag ->
-            GlassChoiceChip(tag, tag in selected) { onToggle(tag) }
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text(if (groups.isEmpty()) "筛选条件加载中…" else "筛选", color = Glass.InkDim, fontSize = 11.sp)
+            if (pickedCount(picked) > 0) {
+                Text("清空", color = Glass.InkDim, fontSize = 11.sp, modifier = Modifier.clickable { onClear() })
+            }
         }
-    }
-}
-
-/** 简单的两行内换行布局（避免引入实验性 FlowRow） */
-@Composable
-private fun FlowRowSimple(tags: List<String>, chip: @Composable (String) -> Unit) {
-    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        tags.chunked(3).forEach { row ->
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                row.forEach { chip(it) }
+        groups.forEach { g ->
+            Spacer(Modifier.height(10.dp))
+            Text(g.name, color = Glass.InkFaint, fontSize = 10.sp)
+            Spacer(Modifier.height(6.dp))
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                g.tags.chunked(3).forEach { row ->
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        row.forEach { (label, name) ->
+                            GlassChoiceChip(label, picked[g.name]?.contains(name) == true) { onToggle(g.name, name) }
+                        }
+                    }
+                }
             }
         }
     }
@@ -214,9 +255,9 @@ private fun ShopCard(item: ShopItem, onClick: () -> Unit) {
     Column(
         Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(22.dp))
-            .background(Color(0xE6101116))
-            .border(0.8.dp, Color(0x1FFFFFFF), RoundedCornerShape(22.dp))
+            .clip(RoundedCornerShape(16.dp))
+            .background(Glass.card)
+            .border(0.8.dp, Glass.line, RoundedCornerShape(16.dp))
             .clickable(onClick = onClick),
     ) {
         AsyncImage(
@@ -237,7 +278,7 @@ private fun ShopCard(item: ShopItem, onClick: () -> Unit) {
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
-            Spacer(Modifier.height(4.dp))
+            Spacer(Modifier.height(3.dp))
             Text(
                 sizeText(item.fileSize) + if (item.subscriptions > 0) " · ${item.subscriptions}" else "",
                 color = Glass.InkFaint,
@@ -248,67 +289,59 @@ private fun ShopCard(item: ShopItem, onClick: () -> Unit) {
     }
 }
 
-/** 详情：不透明底 + 可读正文，避免列表透过来 */
+/** 详情：先用列表数据秒开，再异步补描述；整屏不透明 */
 @Composable
-private fun ShopDetail(id: String, onClose: () -> Unit) {
-    var item by remember { mutableStateOf<ShopItem?>(null) }
-    var error by remember { mutableStateOf<String?>(null) }
+private fun ShopDetail(card: ShopItem, onClose: () -> Unit) {
+    var item by remember(card.id) { mutableStateOf(detailCache[card.id] ?: card) }
     var busy by remember { mutableStateOf(false) }
     var preset by remember { mutableStateOf("high") }
     var raw by remember { mutableStateOf(false) }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    LaunchedEffect(id) {
-        try {
-            item = Api.get("/api/item?id=$id").toShopItem()
-        } catch (e: Exception) {
-            error = e.message ?: "详情加载失败"
-        }
+    LaunchedEffect(card.id) {
+        if (detailCache[card.id] != null) return@LaunchedEffect
+        runCatching { Api.get("/api/item?id=${card.id}").toShopItem() }
+            .onSuccess { detailCache[card.id] = it; item = it }
     }
 
-    Box(Modifier.fillMaxSize().background(Color(0xF7050608))) {
+    Box(Modifier.fillMaxSize().background(Color(0xFF0A0A0C))) {
         Column(
             Modifier
                 .fillMaxSize()
                 .verticalScroll(rememberScrollState())
                 .padding(bottom = 24.dp),
         ) {
-            val it = item
-            if (it == null) {
-                Column(Modifier.padding(24.dp)) {
-                    Text(error ?: "加载中…", color = Glass.InkDim, fontSize = 13.sp)
-                    Spacer(Modifier.height(10.dp))
-                    GlassButton("关闭") { onClose() }
-                }
-                return@Column
+            Box {
+                AsyncImage(
+                    model = item.preview,
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .aspectRatio(16f / 10f)
+                        .background(Color(0xFF0B0C10)),
+                )
+                Box(Modifier.padding(12.dp)) { GlassButton("关闭") { onClose() } }
             }
-            AsyncImage(
-                model = it.preview,
-                contentDescription = null,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .aspectRatio(16f / 10f)
-                    .background(Color(0xFF0B0C10)),
-            )
             Column(Modifier.padding(horizontal = 18.dp, vertical = 14.dp)) {
-                Text(it.title, color = Glass.Ink, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                Text(item.title, color = Glass.Ink, fontSize = 20.sp, fontWeight = FontWeight.Bold)
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    "订阅 ${it.subscriptions} · ${sizeText(it.fileSize)}" + if (it.author.isNotBlank()) " · ${it.author}" else "",
+                    "订阅 ${item.subscriptions} · ${sizeText(item.fileSize)}" +
+                        if (item.author.isNotBlank()) " · ${item.author}" else "",
                     color = Glass.InkFaint,
                     fontSize = 12.sp,
                 )
-                if (it.tags.isNotEmpty()) {
+                if (item.tags.isNotEmpty()) {
                     Spacer(Modifier.height(10.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        it.tags.take(4).forEach { t -> GlassChip(t) }
+                        item.tags.take(4).forEach { t -> GlassChip(t) }
                     }
                 }
-                if (it.description.isNotBlank()) {
+                if (item.description.isNotBlank()) {
                     Spacer(Modifier.height(14.dp))
-                    Text(it.description, color = Glass.InkDim, fontSize = 12.sp, lineHeight = 19.sp)
+                    Text(item.description, color = Glass.InkDim, fontSize = 12.sp, lineHeight = 19.sp)
                 }
 
                 Spacer(Modifier.height(18.dp))
@@ -323,28 +356,25 @@ private fun ShopDetail(id: String, onClose: () -> Unit) {
                 GlassChoiceChip("下载原始资源（zip）", raw) { raw = true }
 
                 Spacer(Modifier.height(18.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    GlassButton(if (busy) "提交中…" else if (raw) "导出原始资源" else "打包下载", primary = true, enabled = !busy) {
-                        busy = true
-                        scope.launch {
-                            try {
-                                val body = JSONObject()
-                                    .put("id", it.id)
-                                    .put("title", it.title)
-                                    .put("raw", raw)
-                                    .put("preset", preset)
-                                    .put("preserveAudio", raw)
-                                val r = Api.post("/api/jobs", body)
-                                val msg = if (r.has("jobId")) "已加入下载队列" else (r.str("error").ifEmpty { "提交失败" })
-                                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
-                            } catch (e: Exception) {
-                                Toast.makeText(context, e.message ?: "提交失败", Toast.LENGTH_SHORT).show()
-                            } finally {
-                                busy = false
-                            }
+                GlassButton(if (busy) "提交中…" else if (raw) "导出原始资源" else "打包下载", primary = true, enabled = !busy) {
+                    busy = true
+                    scope.launch {
+                        try {
+                            val body = JSONObject()
+                                .put("id", item.id)
+                                .put("title", item.title)
+                                .put("raw", raw)
+                                .put("preset", preset)
+                                .put("preserveAudio", raw)
+                            val r = Api.post("/api/jobs", body)
+                            val msg = if (r.has("jobId")) "已加入下载队列" else r.str("error").ifEmpty { "提交失败" }
+                            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                        } catch (e: Exception) {
+                            Toast.makeText(context, e.message ?: "提交失败", Toast.LENGTH_SHORT).show()
+                        } finally {
+                            busy = false
                         }
                     }
-                    GlassButton("关闭") { onClose() }
                 }
             }
         }

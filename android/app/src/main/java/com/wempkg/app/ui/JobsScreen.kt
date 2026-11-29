@@ -212,7 +212,7 @@ private fun ProgressBar(percent: Int) {
                 .fillMaxWidth((percent / 100f).coerceIn(0f, 1f))
                 .height(6.dp)
                 .clip(RoundedCornerShape(50))
-                .background(Brush.horizontalGradient(listOf(Glass.Orange, Glass.Pink, Glass.Violet))),
+                .background(Glass.Orange),
         )
     }
 }

@@ -59,98 +59,28 @@ object Glass {
     val Danger = Color(0xFFFF6B7A)
     val Ok = Color(0xFF4BE3A2)
 
-    /** 玻璃本体：几乎透明、低着色，靠后面的彩色背景透出来 */
-    val panelFill = Brush.verticalGradient(
-        listOf(Color(0x16FFFFFF), Color(0x08FFFFFF), Color(0x03FFFFFF)),
-    )
+    /** 卡片：纯色半透明，不用渐变 */
+    val card = Color(0xFF14141A)
 
-    /** 镜面高光边：上缘亮白，斜向衰减，右下带一点点色散 */
-    val edge = Brush.linearGradient(
-        listOf(
-            Color(0x8AFFFFFF),
-            Color(0x33FFFFFF),
-            Color(0x1AFF7A2E),
-            Color(0x12FFFFFF),
-        ),
-    )
+    /** 输入框/筛选区底 */
+    val field = Color(0xFF17171E)
 
-    /** 边缘色散（只在边缘轻轻一点，不做彩虹描边） */
-    val dispersion = Brush.linearGradient(
-        listOf(
-            Color(0x0021D4D4),
-            Color(0x2E21D4D4),
-            Color(0x00FFFFFF),
-            Color(0x2AFF2E86),
-            Color(0x00FF7A2E),
-        ),
-    )
+    /** 细分隔线 */
+    val line = Color(0x1FFFFFFF)
 
-    val accent = Brush.horizontalGradient(listOf(Orange, Pink))
+    val panelFill = SolidColor(Color(0xFF141419))
+
+    val edge = SolidColor(Color(0x1FFFFFFF))
+
+    val dispersion = SolidColor(Color(0x00000000))
+
+    val accent = SolidColor(Orange)
 }
 
-/** 背景：近黑底 + 大片鲜艳渐变（玻璃要折射的东西），不是一团糊的模糊圆 */
+/** 背景：纯色（不做彩色渐变，界面保持安静） */
 @Composable
 fun GlassBackdrop() {
-    Box(
-        Modifier
-            .fillMaxSize()
-            .background(Brush.verticalGradient(listOf(Color(0xFF070709), Color(0xFF020203)))),
-    ) {
-        Box(
-            Modifier
-                .fillMaxSize()
-                .background(
-                    Brush.radialGradient(
-                        listOf(Glass.Orange.copy(alpha = 0.85f), Glass.Orange.copy(alpha = 0.30f), Color.Transparent),
-                        center = Offset(40f, 60f),
-                        radius = 900f,
-                    ),
-                ),
-        )
-        Box(
-            Modifier
-                .fillMaxSize()
-                .background(
-                    Brush.radialGradient(
-                        listOf(Glass.Violet.copy(alpha = 0.78f), Glass.Violet.copy(alpha = 0.26f), Color.Transparent),
-                        center = Offset(1000f, 500f),
-                        radius = 1100f,
-                    ),
-                ),
-        )
-        Box(
-            Modifier
-                .fillMaxSize()
-                .background(
-                    Brush.radialGradient(
-                        listOf(Glass.Pink.copy(alpha = 0.55f), Color.Transparent),
-                        center = Offset(200f, 1500f),
-                        radius = 900f,
-                    ),
-                ),
-        )
-        Box(
-            Modifier
-                .fillMaxSize()
-                .background(
-                    Brush.radialGradient(
-                        listOf(Glass.Cyan.copy(alpha = 0.36f), Color.Transparent),
-                        center = Offset(900f, 1800f),
-                        radius = 800f,
-                    ),
-                ),
-        )
-        // 底部压暗一点，保证列表文字可读
-        Box(
-            Modifier
-                .fillMaxSize()
-                .background(
-                    Brush.verticalGradient(
-                        listOf(Color(0x00000000), Color(0x1A000000), Color(0x88000000)),
-                    ),
-                ),
-        )
-    }
+    Box(Modifier.fillMaxSize().background(Glass.Bg0))
 }
 
 /** 玻璃面板：清透 + 上缘镜面高光 + 边缘细微色散 + 柔和投影 */
@@ -165,7 +95,7 @@ fun GlassPanel(
     Box(
         modifier
             .shadow(
-                if (elevated) 28.dp else 14.dp,
+                if (elevated) 12.dp else 4.dp,
                 shape,
                 clip = false,
                 ambientColor = Color(0x66000000),
@@ -173,21 +103,8 @@ fun GlassPanel(
             )
             .clip(shape)
             .background(Glass.panelFill)
-            .border(1.dp, Glass.edge, shape)
-            .border(0.6.dp, Glass.dispersion, shape),
+            .border(1.dp, Glass.edge, shape),
     ) {
-        // 上缘的一道细高光，模拟弧面反射
-        Box(
-            Modifier
-                .fillMaxWidth()
-                .height(1.2.dp)
-                .padding(horizontal = 26.dp)
-                .background(
-                    Brush.horizontalGradient(
-                        listOf(Color(0x00FFFFFF), Color(0xE6FFFFFF), Color(0x00FFFFFF)),
-                    ),
-                ),
-        )
         Column(Modifier.padding(padding), content = content)
     }
 }
@@ -207,14 +124,12 @@ fun GlassButton(
             .clip(shape)
             .background(
                 when {
-                    !enabled -> Brush.verticalGradient(listOf(Color(0x10FFFFFF), Color(0x08FFFFFF)))
-                    primary -> Brush.horizontalGradient(
-                        listOf(Glass.Orange.copy(alpha = 0.92f), Glass.Pink.copy(alpha = 0.88f)),
-                    )
-                    else -> Brush.verticalGradient(listOf(Color(0x1AFFFFFF), Color(0x06FFFFFF)))
+                    !enabled -> SolidColor(Color(0xFF1A1A20))
+                    primary -> SolidColor(Glass.Orange)
+                    else -> SolidColor(Glass.card)
                 },
             )
-            .border(1.dp, if (primary && enabled) SolidColor(Color(0x99FFFFFF)) else Glass.edge, shape)
+            .border(1.dp, if (primary && enabled) SolidColor(Color(0x2EFFFFFF)) else Glass.line, shape)
             .clickable(enabled = enabled, onClick = onClick)
             .padding(horizontal = 18.dp, vertical = 11.dp),
         contentAlignment = Alignment.Center,
@@ -250,13 +165,9 @@ fun GlassChoiceChip(text: String, selected: Boolean, onClick: () -> Unit) {
         Modifier
             .clip(shape)
             .background(
-                if (selected) {
-                    Brush.horizontalGradient(listOf(Glass.Orange.copy(alpha = 0.40f), Glass.Pink.copy(alpha = 0.32f)))
-                } else {
-                    Brush.verticalGradient(listOf(Color(0x12FFFFFF), Color(0x04FFFFFF)))
-                },
+                if (selected) SolidColor(Glass.Orange.copy(alpha = 0.20f)) else SolidColor(Glass.card),
             )
-            .border(1.dp, if (selected) Color(0x8AFFFFFF) else Color(0x24FFFFFF), shape)
+            .border(1.dp, if (selected) Glass.Orange.copy(alpha = 0.65f) else Glass.line, shape)
             .clickable(onClick = onClick)
             .padding(horizontal = 12.dp, vertical = 6.dp),
     ) {
@@ -303,8 +214,7 @@ fun GlassNavBar(selected: Int, onSelect: (Int) -> Unit, items: List<Pair<String,
             .shadow(18.dp, RoundedCornerShape(26.dp), clip = false, ambientColor = Color(0x66000000), spotColor = Color(0x99000000))
             .clip(RoundedCornerShape(26.dp))
             .background(Glass.panelFill)
-            .border(1.dp, Glass.edge, RoundedCornerShape(26.dp))
-            .border(0.6.dp, Glass.dispersion, RoundedCornerShape(26.dp))
+            .border(1.dp, Glass.line, RoundedCornerShape(26.dp))
             .padding(horizontal = 5.dp, vertical = 4.dp),
         horizontalArrangement = Arrangement.SpaceEvenly,
         verticalAlignment = Alignment.CenterVertically,
@@ -316,13 +226,7 @@ fun GlassNavBar(selected: Int, onSelect: (Int) -> Unit, items: List<Pair<String,
                     .weight(1f)
                     .clip(RoundedCornerShape(24.dp))
                     .background(
-                        if (active) {
-                            Brush.horizontalGradient(
-                                listOf(Glass.Orange.copy(alpha = 0.32f), Glass.Pink.copy(alpha = 0.26f)),
-                            )
-                        } else {
-                            Brush.verticalGradient(listOf(Color.Transparent, Color.Transparent))
-                        },
+                        if (active) SolidColor(Glass.Orange.copy(alpha = 0.18f)) else SolidColor(Color.Transparent),
                     )
                     .clickable { onSelect(index) }
                     .padding(vertical = 5.dp),
@@ -378,9 +282,8 @@ fun GlassInput(
                     .fillMaxWidth()
                     .heightIn(min = minHeight)
                     .clip(RoundedCornerShape(16.dp))
-                    .background(Brush.verticalGradient(listOf(Color(0x10FFFFFF), Color(0x04FFFFFF)))
-                    )
-                    .border(0.8.dp, Color(0x26FFFFFF), RoundedCornerShape(16.dp))
+                    .background(Glass.field)
+                    .border(0.8.dp, Glass.line, RoundedCornerShape(16.dp))
                     .padding(horizontal = 12.dp, vertical = 10.dp),
             ) {
                 if (value.isEmpty()) Text(placeholder, color = Glass.InkFaint, fontSize = 13.sp)

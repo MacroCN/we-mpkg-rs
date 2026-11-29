@@ -56,6 +56,7 @@ object GlassHost {
 /** 给 Java 的返回键用：详情浮层打开时先关浮层 */
 object GlassBridge {
     var detailId by mutableStateOf<String?>(null)
+    var detailItem by mutableStateOf<ShopItem?>(null)
     var requestedTab by mutableStateOf<Int?>(null)
 
     @JvmStatic
@@ -65,7 +66,8 @@ object GlassBridge {
 
     @JvmStatic
     fun onBack(): Boolean {
-        if (detailId != null) {
+        if (detailItem != null || detailId != null) {
+            detailItem = null
             detailId = null
             return true
         }
