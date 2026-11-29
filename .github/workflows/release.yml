@@ -48,6 +48,12 @@ jobs:
           distribution: temurin
           java-version: '17'
 
+      # actions/cache 解包时会改文件属主/时间；镜像自带 SDK 属 root，跑在 runner 用户下会
+      # 报 "Cannot change mode/utime: Operation not permitted"，最后 tar exit 2 整份缓存作废。
+      # 先改属主再恢复，缓存才真的能用。
+      - name: Make SDK dir writable
+        run: sudo chown -R "$(id -u):$(id -g)" "$ANDROID_HOME"
+
       # NDK + build-tools + platform 加起来几百 MB，按版本号做 key 缓存
       - name: Cache Android SDK components
         uses: actions/cache@v5
@@ -57,9 +63,9 @@ jobs:
             /usr/local/lib/android/sdk/ndk/${{ env.ANDROID_NDK_VERSION }}
             /usr/local/lib/android/sdk/build-tools/${{ env.ANDROID_BUILD_TOOLS }}
             /usr/local/lib/android/sdk/platforms/android-36
-          # key 带 -v2：旧缓存里那份归档 tar 解不开（restore 报 tar exit 2），换 key 让下次构建重新上传一份
+          # key 带 -v3：v2 那份是在 root 属主的 SDK 目录上恢复失败后写的，内容不可靠，换 key 重存
           # 不再用 restore-keys 前缀回退：前缀可能命中别的版本的不完整归档，恢复了也用不了
-          key: android-sdk-${{ runner.os }}-ndk${{ env.ANDROID_NDK_VERSION }}-bt${{ env.ANDROID_BUILD_TOOLS }}-api36-v2
+          key: android-sdk-${{ runner.os }}-ndk${{ env.ANDROID_NDK_VERSION }}-bt${{ env.ANDROID_BUILD_TOOLS }}-api36-v3
 
       - name: Install NDK & build-tools
         run: |
