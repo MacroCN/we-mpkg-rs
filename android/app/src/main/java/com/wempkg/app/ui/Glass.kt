@@ -31,6 +31,7 @@ import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.Dp
@@ -205,10 +206,15 @@ fun GlassChip(text: String, modifier: Modifier = Modifier) {
 
 /** 可选胶囊：选中 = Miuix 蓝实底 */
 @Composable
-fun GlassChoiceChip(text: String, selected: Boolean, onClick: () -> Unit) {
+fun GlassChoiceChip(
+    text: String,
+    selected: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
     val shape = RoundedCornerShape(50)
     Box(
-        Modifier
+        modifier
             .clip(shape)
             .background(if (selected) SolidColor(Glass.Blue) else SolidColor(Color(0xFF1E1E24)))
             .clickable(onClick = onClick)
@@ -219,6 +225,9 @@ fun GlassChoiceChip(text: String, selected: Boolean, onClick: () -> Unit) {
             color = if (selected) Color.White else Glass.InkDim,
             fontSize = 12.sp,
             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }

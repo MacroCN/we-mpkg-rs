@@ -8,6 +8,9 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -267,6 +270,7 @@ private fun SearchBar(value: String, onValueChange: (String) -> Unit) {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun FilterPanel(
     groups: List<FilterGroup>,
@@ -280,9 +284,9 @@ private fun FilterPanel(
             .padding(horizontal = 16.dp, vertical = 4.dp)
             .clip(RoundedCornerShape(22.dp))
             .background(Glass.card)
-            .height(230.dp)
+            .height(240.dp)
             .verticalScroll(rememberScrollState())
-            .padding(12.dp),
+            .padding(14.dp),
     ) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             Text(if (groups.isEmpty()) "筛选条件加载中…" else "筛选", color = Glass.InkDim, fontSize = 11.sp)
@@ -291,16 +295,19 @@ private fun FilterPanel(
             }
         }
         groups.forEach { g ->
-            Spacer(Modifier.height(10.dp))
+            Spacer(Modifier.height(12.dp))
             Text(g.name, color = Glass.InkFaint, fontSize = 10.sp)
-            Spacer(Modifier.height(6.dp))
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                g.tags.chunked(3).forEach { row ->
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        row.forEach { (label, name) ->
-                            GlassChoiceChip(label, picked[g.name]?.contains(name) == true) { onToggle(g.name, name) }
-                        }
-                    }
+            Spacer(Modifier.height(8.dp))
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                g.tags.forEach { (label, name) ->
+                    GlassChoiceChip(
+                        label,
+                        picked[g.name]?.contains(name) == true,
+                        Modifier.widthIn(max = 150.dp),
+                    ) { onToggle(g.name, name) }
                 }
             }
         }
