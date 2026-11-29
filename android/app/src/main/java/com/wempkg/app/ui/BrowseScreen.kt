@@ -67,6 +67,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
@@ -788,14 +789,40 @@ private fun ShopDetail(card: ShopItem, onClose: () -> Unit) {
     var preset by remember(card.id) { mutableStateOf("high") }
     // 网页壁纸在手机端没有 Web 引擎，只能导原始资源（网页版也是这么锁的）
     var raw by remember(card.id) { mutableStateOf(isWeb) }
-    var queued by remember(card.id) { mutableStateOf<String?>(null) }
+    var jobId by remember(card.id) { mutableStateOf<String?>(null) }
+    var job by remember(card.id) { mutableStateOf<DJob?>(null) }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
     LaunchedEffect(card.id) {
-        if (detailCache[card.id] != null) return@LaunchedEffect
-        runCatching { Api.get("/api/item?id=${card.id}").toShopItem() }
-            .onSuccess { detailCache[card.id] = it; item = it }
+        if (detailCache[card.id] == null) {
+            runCatching { Api.get("/api/item?id=${card.id}").toShopItem() }
+                .onSuccess { detailCache[card.id] = it; item = it }
+        }
+        // 关掉详情只是停轮询，任务还在跑：重开时按 itemId 把进度接回来（网页版 restoreItemJob）
+        val arr = runCatching { Api.get("/api/jobs").arrOf("jobs") }.getOrNull() ?: return@LaunchedEffect
+        val mine = (0 until arr.length())
+            .mapNotNull { arr.optJSONObject(it) }
+            .filter { it.str("itemId") == card.id }
+        if (mine.isEmpty()) return@LaunchedEffect
+        val rank = mapOf("queued" to 5, "downloading" to 5, "packing" to 5, "paused" to 4, "failed" to 2, "cancelled" to 1, "done" to 0)
+        val best = mine.maxByOrNull { rank[it.str("state")] ?: 0 } ?: return@LaunchedEffect
+        job = best.toDJob()
+        jobId = best.str("id").ifEmpty { null }
+    }
+
+    // 轮询当前任务：打包阶段 1s 一次，结束后自动停
+    LaunchedEffect(jobId) {
+        val id = jobId ?: return@LaunchedEffect
+        while (true) {
+            val r = runCatching { Api.get("/api/jobs/$id") }.getOrNull()
+            if (r != null && r.has("state")) {
+                job = r.toDJob()
+                val st = r.str("state")
+                if (st == "done" || st == "failed" || st == "cancelled") break
+            }
+            delay(1000)
+        }
     }
 
     Box(Modifier.fillMaxSize().background(Glass.Bg0)) {
@@ -868,37 +895,66 @@ private fun ShopDetail(card: ShopItem, onClose: () -> Unit) {
                         Toast.makeText(context, t("先登录 Steam 再下载","Sign in to Steam first"), Toast.LENGTH_SHORT).show()
                         onClose()
                         GlassBridge.requestedTab = 3
-                        return@GlassButton
-                    }
-                    busy = true
-                    scope.launch {
-                        try {
-                            val body = JSONObject()
-                                .put("id", item.id)
-                                .put("title", item.title)
-                                .put("raw", raw || isWeb)
-                                .put("preset", preset)
-                                .put("preserveAudio", raw || isWeb)
-                            val r = Api.post("/api/jobs", body)
-                            if (r.has("jobId")) {
-                                queued = r.str("jobId")
-                                Toast.makeText(context, t("已加入下载队列","Queued"), Toast.LENGTH_SHORT).show()
-                            } else {
-                                Toast.makeText(
-                                    context,
-                                    r.str("error").ifEmpty { t("提交失败","Submit failed") },
-                                    Toast.LENGTH_SHORT,
-                                ).show()
+                    } else {
+                        busy = true
+                        scope.launch {
+                            try {
+                                val body = JSONObject()
+                                    .put("id", item.id)
+                                    .put("title", item.title)
+                                    .put("raw", raw || isWeb)
+                                    .put("preset", preset)
+                                    .put("preserveAudio", raw || isWeb)
+                                val r = Api.post("/api/jobs", body)
+                                val id = r.str("jobId")
+                                if (id.isNotEmpty()) {
+                                    jobId = id
+                                    job = null
+                                    Toast.makeText(context, t("已加入下载队列","Queued"), Toast.LENGTH_SHORT).show()
+                                } else {
+                                    Toast.makeText(
+                                        context,
+                                        r.str("error").ifEmpty { t("提交失败","Submit failed") },
+                                        Toast.LENGTH_SHORT,
+                                    ).show()
+                                }
+                            } catch (e: Exception) {
+                                Toast.makeText(context, e.message ?: t("提交失败","Submit failed"), Toast.LENGTH_SHORT).show()
+                            } finally {
+                                busy = false
                             }
-                        } catch (e: Exception) {
-                            Toast.makeText(context, e.message ?: t("提交失败","Submit failed"), Toast.LENGTH_SHORT).show()
-                        } finally {
-                            busy = false
                         }
                     }
                 }
 
-                Spacer(Modifier.height(10.dp))
+                val j = job
+                if (j != null) {
+                    Spacer(Modifier.height(16.dp))
+                    DetailJobBlock(
+                        job = j,
+                        onCancel = {
+                            scope.launch {
+                                runCatching { Api.post("/api/jobs/${j.id}/cancel") }
+                            }
+                        },
+                        onOpen = { mode, path ->
+                            val msg = if (mode == "mpkg") {
+                                Native.get()?.openMpkg(path) ?: t("当前环境不支持导入","Not supported here")
+                            } else {
+                                Native.get()?.openFile(path) ?: t("当前环境不支持打开文件","Not supported here")
+                            }
+                            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                        },
+                        onRetry = {
+                            scope.launch { runCatching { Api.post("/api/jobs/${j.id}/retry") } }
+                        },
+                        onResume = {
+                            scope.launch { runCatching { Api.post("/api/jobs/${j.id}/resume") } }
+                        },
+                    )
+                }
+
+                Spacer(Modifier.height(14.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     GlassButton(t("Steam 页面","Steam page")) {
                         runCatching {
@@ -910,8 +966,8 @@ private fun ShopDetail(card: ShopItem, onClose: () -> Unit) {
                             )
                         }
                     }
-                    if (queued != null) {
-                        GlassButton(t("查看任务","View job")) {
+                    if (job != null) {
+                        GlassButton(t("下载中心","Downloads")) {
                             onClose()
                             GlassBridge.requestedTab = 1
                         }
@@ -920,6 +976,265 @@ private fun ShopDetail(card: ShopItem, onClose: () -> Unit) {
             }
         }
     }
+}
+
+/** 详情里的任务视图（字段与 /api/jobs/:id 对齐） */
+private data class DJob(
+    val id: String,
+    val state: String,
+    val phase: String,
+    val percent: Int,
+    val dl: Int,
+    val pack: Int,
+    val detail: String,
+    val error: String,
+    val speed: Long,
+    val eta: Int,
+    val bytes: Long,
+    val total: Long,
+    val packDone: Int,
+    val packTotal: Int,
+    val paused: Boolean,
+    val compat: JSONObject?,
+    val outPath: String,
+    val outFile: String,
+    val rawExport: Boolean,
+)
+
+private fun JSONObject.toDJob(): DJob {
+    val p = objOf("progress")
+    val res = objOf("result")
+    return DJob(
+        id = str("id"),
+        state = str("state", "queued"),
+        phase = p?.str("phase").orEmpty(),
+        percent = p?.intOf("percent") ?: 0,
+        dl = p?.intOf("dlPercent") ?: 0,
+        pack = p?.intOf("packPercent") ?: 0,
+        detail = p?.str("detail").orEmpty(),
+        error = str("error"),
+        speed = p?.optLong("speed", 0L) ?: 0L,
+        eta = p?.intOf("eta") ?: 0,
+        bytes = p?.optLong("bytes", 0L) ?: 0L,
+        total = p?.optLong("total", 0L) ?: 0L,
+        packDone = p?.intOf("packDone") ?: 0,
+        packTotal = p?.intOf("packTotal") ?: 0,
+        paused = optBoolean("paused", false),
+        compat = p?.objOf("compat") ?: res?.objOf("compat"),
+        outPath = str("outPath").ifEmpty { res?.str("outPath").orEmpty() },
+        outFile = str("outFile").ifEmpty { res?.str("outFile").orEmpty() },
+        rawExport = res?.optBoolean("rawExport", false) == true,
+    )
+}
+
+/** 进度 + 兼容性预检（对齐网页版 applyProgress / renderCompat） */
+@Composable
+private fun DetailJobBlock(
+    job: DJob,
+    onCancel: () -> Unit,
+    onOpen: (String, String) -> Unit,
+    onRetry: () -> Unit,
+    onResume: () -> Unit,
+) {
+    val running = job.state == "queued" || job.state == "downloading" || job.state == "packing"
+    val packing = job.state == "packing"
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(18.dp))
+            .background(Glass.card)
+            .padding(14.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                when (job.state) {
+                    "queued" -> t("排队中","Queued")
+                    "downloading" -> t("下载中","Downloading")
+                    "packing" -> t("打包中","Packing")
+                    "done" -> t("已完成","Done")
+                    "failed" -> t("失败","Failed")
+                    "cancelled" -> t("已取消","Cancelled")
+                    else -> job.state
+                },
+                color = when (job.state) {
+                    "done" -> Glass.Ok
+                    "failed", "cancelled" -> Glass.Danger
+                    else -> Glass.Ink
+                },
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.weight(1f),
+            )
+            Text("${job.percent}%", color = Glass.Ink, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+        }
+        Spacer(Modifier.height(8.dp))
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .height(6.dp)
+                .clip(RoundedCornerShape(50))
+                .background(Glass.chipSolid),
+        ) {
+            Box(
+                Modifier
+                    .fillMaxWidth((job.percent / 100f).coerceIn(0f, 1f))
+                    .height(6.dp)
+                    .clip(RoundedCornerShape(50))
+                    .background(if (job.state == "failed" || job.state == "cancelled") Glass.Danger else Glass.Blue),
+            )
+        }
+        // 打包层：下载已 100% 后单独显示打包进度，跟网页版的深色覆盖条一个意思
+        if (packing || (job.state == "done" && job.pack > 0)) {
+            Spacer(Modifier.height(5.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(t("打包 ","Pack "), color = Glass.InkFaint, fontSize = 10.sp)
+                Box(
+                    Modifier
+                        .weight(1f)
+                        .height(3.dp)
+                        .clip(RoundedCornerShape(50))
+                        .background(Glass.chipSolid),
+                ) {
+                    Box(
+                        Modifier
+                            .fillMaxWidth((job.pack / 100f).coerceIn(0f, 1f))
+                            .height(3.dp)
+                            .clip(RoundedCornerShape(50))
+                            .background(Glass.BlueDeep),
+                    )
+                }
+                Spacer(Modifier.width(6.dp))
+                Text("${job.pack}%", color = Glass.InkFaint, fontSize = 10.sp)
+            }
+        }
+
+        val line = buildString {
+            if (phaseLabel(job.phase).isNotEmpty()) append(phaseLabel(job.phase))
+            if (job.detail.isNotEmpty() && job.detail != phaseLabel(job.phase)) {
+                if (isNotEmpty()) append(" · ")
+                append(job.detail)
+            }
+        }
+        if (line.isNotEmpty()) {
+            Spacer(Modifier.height(6.dp))
+            Text(line, color = Glass.InkFaint, fontSize = 10.sp, maxLines = 2)
+        }
+        if (job.total > 0) {
+            Spacer(Modifier.height(3.dp))
+            Text(
+                sizeText(job.bytes) + " / " + sizeText(job.total) +
+                    (if (running && job.speed > 0) " · " + sizeText(job.speed) + "/s" else "") +
+                    (if (running && job.eta > 0) t(" · 剩 ${job.eta}s"," · ${job.eta}s left") else ""),
+                color = Glass.InkFaint,
+                fontSize = 10.sp,
+            )
+        }
+        if (job.packTotal > 0) {
+            Spacer(Modifier.height(3.dp))
+            Text(t("纹理 ${job.packDone}/${job.packTotal} 张","Textures ${job.packDone}/${job.packTotal}"), color = Glass.InkFaint, fontSize = 10.sp)
+        }
+        if (job.error.isNotEmpty() && job.state != "done") {
+            Spacer(Modifier.height(6.dp))
+            Text(job.error, color = Glass.Danger, fontSize = 11.sp, maxLines = 3)
+        }
+
+        job.compat?.let {
+            Spacer(Modifier.height(10.dp))
+            CompatCard(it)
+        }
+
+        if (job.state == "done" && job.outPath.isNotEmpty()) {
+            Spacer(Modifier.height(10.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (!job.rawExport) {
+                    GlassButton(t("导入壁纸引擎","Import to WE"), primary = true) { onOpen("mpkg", job.outPath) }
+                }
+                GlassButton(t("打开文件","Open file")) { onOpen("file", job.outPath) }
+            }
+        }
+        Spacer(Modifier.height(10.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            if (running && job.paused) {
+                GlassButton(t("继续","Resume"), primary = true) { onResume() }
+            }
+            if (running) {
+                GlassButton(t("取消任务","Cancel")) { onCancel() }
+            }
+            if (job.state == "failed" || job.state == "cancelled") {
+                GlassButton(t("重新打包","Retry"), primary = true) { onRetry() }
+            }
+            if (job.outFile.isNotEmpty() && job.state == "done") {
+                Text(job.outFile, color = Glass.InkFaint, fontSize = 10.sp, maxLines = 1)
+            }
+        }
+    }
+}
+
+/** 兼容性预检卡片：打包一开始后端就会回一次 inspect 结果 */
+@Composable
+private fun CompatCard(c: JSONObject) {
+    val level = c.str("level", "ok")
+    val color = when (level) {
+        "bad" -> Glass.Danger
+        "warn" -> Glass.Warn
+        else -> Glass.Ok
+    }
+    val head = when (level) {
+        "bad" -> t("大概率黑屏","Likely black screen")
+        "warn" -> t("需注意","Needs attention")
+        else -> t("兼容性良好","Looks good")
+    }
+    val tex = c.objOf("textures")
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(Glass.field)
+            .padding(11.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Box(Modifier.size(7.dp).clip(RoundedCornerShape(50)).background(color))
+            Spacer(Modifier.width(6.dp))
+            Text(t("兼容性预检 · ","Pre-check · ") + head, color = color, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+        }
+        Spacer(Modifier.height(4.dp))
+        Text(
+            (c.str("type").ifEmpty { "unknown" }) + t(" · 纹理 "," · textures ") + (tex?.intOf("files") ?: 0) + t(" 张（视频 "," (video ") +
+                (tex?.intOf("video") ?: 0) + t("）· 预计显存 ",") · ~") + (tex?.intOf("estimatedRgbaMB") ?: 0) + t(" MB · "," MB · ") +
+                c.str("totalText"),
+            color = Glass.InkFaint,
+            fontSize = 10.sp,
+            lineHeight = 15.sp,
+        )
+        val warns = c.arrOf("warnings")
+        if (warns != null && warns.length() > 0) {
+            for (i in 0 until minOf(3, warns.length())) {
+                Spacer(Modifier.height(3.dp))
+                Text("⚠ " + warns.optString(i), color = color, fontSize = 10.sp, lineHeight = 15.sp)
+            }
+        }
+        val notes = c.arrOf("notes")
+        if (notes != null && notes.length() > 0) {
+            for (i in 0 until minOf(2, notes.length())) {
+                Spacer(Modifier.height(3.dp))
+                Text("· " + notes.optString(i), color = Glass.InkFaint, fontSize = 10.sp, lineHeight = 15.sp)
+            }
+        }
+    }
+}
+
+private fun phaseLabel(phase: String): String = when (phase) {
+    "prepare" -> t("解包检查","Preparing")
+    "download" -> t("下载","Download")
+    "inspect" -> t("兼容性预检","Pre-check")
+    "convert" -> t("纹理转换","Textures")
+    "shader" -> t("着色器适配","Shaders")
+    "reference" -> t("替换资源","Reference")
+    "rawexport" -> t("导出资源","Export raw")
+    "webexport" -> t("导出网页包","Export web")
+    "write" -> t("写入 mpkg","Writing")
+    "done" -> t("完成","Done")
+    else -> ""
 }
 
 private fun sizeText(bytes: Long): String = when {
