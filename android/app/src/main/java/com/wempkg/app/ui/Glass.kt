@@ -54,10 +54,14 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.Dp
-import dev.chrisbanes.haze.HazeState
-import dev.chrisbanes.haze.HazeStyle
-import dev.chrisbanes.haze.HazeTint
-import dev.chrisbanes.haze.hazeEffect
+import androidx.compose.ui.graphics.BlurEffect
+import androidx.compose.ui.graphics.GraphicsLayer
+import androidx.compose.ui.graphics.TileMode
+import androidx.compose.ui.graphics.drawscope.drawLayer
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.unit.IntSize
+import kotlin.math.roundToInt
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -371,14 +375,16 @@ fun GlassNavBar(
     items: List<Pair<String, String>>,
     /** 页面横向滑动时的连续位置（currentPage + offset），药丸跟着手指走 */
     progress: Float = -1f,
-    /** 背景模糊源：底下的内容先被渲染成位图，再模糊后画到这条玻璃上 */
-    haze: HazeState? = null,
+    /** 底下的内容被录进这一层：底栏把它的局部放大 + 模糊后裁进胶囊，就是透镜折射 */
+    lensLayer: GraphicsLayer? = null,
 ) {
     if (items.isEmpty()) return
     val padH = 16.dp
     val padV = 8.dp
     val gap = 6.dp
     val barH = 62.dp
+    // 胶囊在窗口里的绝对位置：折射层要把整屏内容平移过来才画得对
+    var barOrigin by remember { mutableStateOf(Offset.Unspecified) }
     BoxWithConstraints(
         Modifier
             .fillMaxWidth()
@@ -390,20 +396,11 @@ fun GlassNavBar(
         val x = gap + seg * pos.coerceIn(0f, (items.size - 1).toFloat())
         val shape = RoundedCornerShape(30.dp)
         // 液态玻璃材质：下层内容真实模糊 + 极薄白色染色 + 上缘高光
-        // backgroundColor 必须是透明：它是不透明底色，一旦给实色，
-        // 玻璃就变成「一块白色板子」，底下的内容根本透不过来（看起来就是没生效）
-        val style = HazeStyle(
-            backgroundColor = Color.Transparent,
-            tints = listOf(
-                HazeTint(if (Glass.dark) Color(0x1AFFFFFF) else Color(0x33FFFFFF), BlendMode.SrcOver),
-            ),
-            blurRadius = 24.dp,
-            noiseFactor = 0.03f,
-        )
         Box(
             Modifier
                 .fillMaxWidth()
                 .height(barH)
+                .onGloballyPositioned { barOrigin = it.positionInRoot() }
                 .shadow(
                     10.dp,
                     shape,
@@ -412,7 +409,6 @@ fun GlassNavBar(
                     spotColor = Glass.NavShadow,
                 )
                 .clip(shape)
-                .then(if (haze != null) Modifier.hazeEffect(haze, style) else Modifier)
                 .background(Glass.NavFill)
                 // 顶部 1dp 高光：玻璃的“刃口”
                 .drawWithContent {
@@ -426,6 +422,28 @@ fun GlassNavBar(
                 }
                 .border(1.dp, Glass.NavEdge, shape),
         ) {
+            // 折射层：整屏内容的放大副本，模糊后裁在胶囊里
+            if (lensLayer != null && android.os.Build.VERSION.SDK_INT >= 31) {
+                Box(
+                    Modifier
+                        .matchParentSize()
+                        .graphicsLayer {
+                            renderEffect = BlurEffect(36f, 36f, TileMode.Clamp)
+                        }
+                        .drawBehind {
+                            val o = barOrigin
+                            if (o.isSpecified) {
+                                val s = 1.12f
+                                translate(
+                                    size.width / 2f - s * (o.x + size.width / 2f),
+                                    size.height / 2f - s * (o.y + size.height / 2f),
+                                )
+                                scale(s, s, pivot = Offset(0f, 0f))
+                                drawLayer(lensLayer)
+                            }
+                        },
+                )
+            }
             Box(
                 Modifier
                     .offset(x = x, y = gap)

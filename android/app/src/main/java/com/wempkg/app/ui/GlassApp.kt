@@ -49,9 +49,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.graphics.drawscope.drawLayer
+import androidx.compose.ui.unit.IntSize
+import kotlin.math.roundToInt
 import androidx.compose.ui.graphics.Color
-import dev.chrisbanes.haze.HazeState
-import dev.chrisbanes.haze.hazeSource
+import androidx.compose.ui.graphics.rememberGraphicsLayer
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.ComposeView
@@ -229,7 +232,8 @@ fun GlassApp(baseUrl: String) {
     GlassTheme {
         // 四个页面放进横向 Pager：左右滑动切换（对齐 IT 之家的 ViewPager2 行为）
         val pager = rememberPagerState(pageCount = { 4 })
-        val navHaze = remember { HazeState() }
+        // 底栏折射用的内容图层：整块内容先录进这一层，底栏再放大+模糊取用
+        val contentLayer = rememberGraphicsLayer()
         val pageScope = rememberCoroutineScope()
         // 翻页时底栏一定回到可见（工坊上滑隐藏过的话，切页后得能看到导航）
         LaunchedEffect(pager.settledPage) { GlassBridge.navVisible = true }
@@ -240,10 +244,18 @@ fun GlassApp(baseUrl: String) {
             }
         }
         Box(Modifier.fillMaxSize()) {
-            // 玻璃源：背景 + 整块页面内容先画成一张位图，底栏再在它上面做实时模糊。
-            // 源必须包含页面自己的底色（GlassBackdrop 和页面背景都在里面），
-            // 只把 Pager 当源的话，页面透明处的像素是空的，玻璃后面什么都模糊不出来。
-            Box(Modifier.fillMaxSize().hazeSource(navHaze)) {
+            // 内容录进 GraphicsLayer：底栏要靠它做透镜折射（放大 + 模糊 + 裁进胶囊）。
+            // 必须包含页面自己的底色（GlassBackdrop 和页面背景），否则透明处没像素可折射。
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .drawWithContent {
+                        contentLayer.record(this, layoutDirection, IntSize(size.width.roundToInt(), size.height.roundToInt())) {
+                            this@drawWithContent.drawContent()
+                        }
+                        drawLayer(contentLayer)
+                    },
+            ) {
                 GlassBackdrop()
                 // 底栏用 overlay，不参与布局：显示/隐藏不再改变内容区高度，
                 // 否则「弹出→内容变矮→滚动位置突变→误判方向→再弹」会自己抖起来
@@ -295,7 +307,7 @@ fun GlassApp(baseUrl: String) {
                                 GlassBridge.navVisible = true
                                 pageScope.launch { pager.animateScrollToPage(target) }
                             },
-                            haze = navHaze,
+                            lensLayer = contentLayer,
                             items = listOf(
                                 "◈" to t("工坊", "Workshop"),
                                 "↓" to t("任务", "Jobs"),
