@@ -150,12 +150,12 @@ fun BrowseScreen() {
                         val t = a.optJSONObject(j) ?: return@mapNotNull null
                         val raw = t.str("name")
                         if (raw.isBlank()) return@mapNotNull null
-                        val zh = tagLabel[raw] ?: TAG_FALLBACK[raw] ?: raw
+                        val zh = tagLabel[raw] ?: tagZh(raw)
                         zh to raw
                     }
                 } ?: emptyList()
                 if (name.isBlank() || tags.isEmpty()) null
-                else FilterGroup(name, groupLabel[name] ?: GROUP_FALLBACK[name] ?: name, tags)
+                else FilterGroup(name, groupLabel[name] ?: GROUP_ZH[name] ?: name, tags)
             }
         }
     }
@@ -188,17 +188,6 @@ fun BrowseScreen() {
             error = e.message ?: t("无法连接本地服务","Can't reach the local service")
         } finally {
             loading = false
-        }
-    }
-
-    // 搜索防抖：停手 400ms 才真的请求，避免每敲一个字打一次创意工坊
-    LaunchedEffect(store.text) {
-        if (store.text == store.query) return@LaunchedEffect
-        kotlinx.coroutines.delay(400)
-        if (store.text != store.query) {
-            store.query = store.text
-            store.page = 1
-            tick++
         }
     }
 
@@ -306,8 +295,9 @@ fun BrowseScreen() {
                                         fontSize = 10.sp,
                                         maxLines = 1,
                                     )
-                                    listOf(1 to "1", 3 to "3", 5 to "5").forEach { (v, label) ->
-                                        GlassChoiceChip(label, store.depth == v) {
+                                    Text(t("每次","Per load"), color = Glass.InkFaint, fontSize = 9.sp, maxLines = 1)
+                                    listOf(1 to 30, 3 to 90, 5 to 150).forEach { (v, n) ->
+                                        GlassChoiceChip(t("$n 条","$n"), store.depth == v) {
                                             store.depth = v
                                             store.page = 1
                                             tick++
@@ -543,49 +533,6 @@ private fun groupsJson(groups: List<FilterGroup>, picked: Map<String, Set<String
 
 data class FilterGroup(val name: String, val label: String, val tags: List<Pair<String, String>>)
 
-/** 官方中文对照拿不到时的兜底（分组名） */
-private val GROUP_FALLBACK = mapOf(
-    "Type" to "类型",
-    "Age Rating" to "年龄分级",
-    "Genre" to "题材",
-    "Resolution" to "分辨率",
-    "Feature" to "特性",
-)
-
-/** 兜底（标签名）：只覆盖最常见的那批 */
-private val TAG_FALLBACK = mapOf(
-    "Video" to "视频",
-    "Scene" to "场景",
-    "Web" to "网页",
-    "Application" to "应用",
-    "Everyone" to "所有年龄",
-    "Questionable" to "成人内容",
-    "Anime" to "动漫",
-    "Game" to "游戏",
-    "Wallpaper" to "壁纸",
-    "Abstract" to "抽象",
-    "Animal" to "动物",
-    "Cartoon" to "卡通",
-    "CGI" to "CG",
-    "Cyberpunk" to "赛博朋克",
-    "Fantasy" to "奇幻",
-    "Futuristic" to "未来",
-    "Girls" to "女性",
-    "Guys" to "男性",
-    "Landscape" to "风景",
-    "Medieval" to "中世纪",
-    "Memes" to "梗图",
-    "Nature" to "自然",
-    "Pixel art" to "像素",
-    "Relaxing" to "放松",
-    "Sci-fi" to "科幻",
-    "Space" to "太空",
-    "Sports" to "运动",
-    "Technology" to "科技",
-    "Vehicle" to "载具",
-    "4K" to "4K",
-)
-
 @Composable
 private fun SearchBar(value: String, onValueChange: (String) -> Unit, onSearch: () -> Unit) {
     val focus = LocalFocusManager.current
@@ -615,6 +562,33 @@ private fun SearchBar(value: String, onValueChange: (String) -> Unit, onSearch: 
                 modifier = Modifier.fillMaxWidth(),
             )
         }
+        if (value.isNotEmpty()) {
+            Text(
+                "✕",
+                color = Glass.InkFaint,
+                fontSize = 12.sp,
+                modifier = Modifier
+                    .clickable {
+                        onValueChange("")
+                        onSearch()
+                    }
+                    .padding(horizontal = 6.dp),
+            )
+        }
+        Spacer(Modifier.width(6.dp))
+        Text(
+            t("搜索","Search"),
+            color = Glass.Blue,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier
+                .clip(RoundedCornerShape(50))
+                .clickable {
+                    focus.clearFocus()
+                    onSearch()
+                }
+                .padding(horizontal = 10.dp, vertical = 4.dp),
+        )
     }
 }
 
@@ -903,7 +877,7 @@ private fun ShopDetail(card: ShopItem, onClose: () -> Unit) {
                 if (item.tags.isNotEmpty()) {
                     Spacer(Modifier.height(10.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        item.tags.take(4).forEach { tg -> GlassChip(tg) }
+                        item.tags.take(4).forEach { tg -> GlassChip(if (Lang.en) tg else tagZh(tg)) }
                     }
                 }
                 if (item.description.isNotBlank()) {

@@ -356,7 +356,13 @@ fun NavGlyph(kind: Int, tint: Color, modifier: Modifier = Modifier) {
 
 /** 底部导航：悬浮玻璃胶囊 + 随选中项滑动的药丸 + 选中放大（参考 IT 之家那种浮起的手感） */
 @Composable
-fun GlassNavBar(selected: Int, onSelect: (Int) -> Unit, items: List<Pair<String, String>>) {
+fun GlassNavBar(
+    selected: Int,
+    onSelect: (Int) -> Unit,
+    items: List<Pair<String, String>>,
+    /** 页面横向滑动时的连续位置（currentPage + offset），药丸跟着手指走 */
+    progress: Float = -1f,
+) {
     if (items.isEmpty()) return
     val padH = 16.dp
     val padV = 8.dp
@@ -368,12 +374,9 @@ fun GlassNavBar(selected: Int, onSelect: (Int) -> Unit, items: List<Pair<String,
             .padding(horizontal = padH, vertical = padV),
     ) {
         val seg = (maxWidth - gap * 2) / items.size
-        // 药丸平移：切换时滑过去，而不是硬切
-        val x by animateDpAsState(
-            targetValue = gap + seg * selected,
-            animationSpec = spring(dampingRatio = 0.78f, stiffness = Spring.StiffnessMediumLow),
-            label = "navpill",
-        )
+        val pos = if (progress >= 0f && !progress.isNaN()) progress else selected.toFloat()
+        // 跟手滑动：页面拖到哪，药丸就滑到哪；点 tab 时由 animateScrollToPage 平滑过渡
+        val x = gap + seg * pos.coerceIn(0f, (items.size - 1).toFloat())
         Box(
             Modifier
                 .fillMaxWidth()
@@ -407,11 +410,9 @@ fun GlassNavBar(selected: Int, onSelect: (Int) -> Unit, items: List<Pair<String,
             ) {
                 items.forEachIndexed { index, (_, label) ->
                     val active = index == selected
-                    val scale by animateFloatAsState(
-                        targetValue = if (active) 1.16f else 1f,
-                        animationSpec = spring(dampingRatio = 0.6f, stiffness = Spring.StiffnessMediumLow),
-                        label = "navscale",
-                    )
+                    // 离当前页越近越大，滑动过程连续变化（IT 之家那种图标跟手效果）
+                    val near = (1f - kotlin.math.abs(pos - index)).coerceIn(0f, 1f)
+                    val scale = 1f + 0.16f * near
                     Column(
                         Modifier
                             .weight(1f)

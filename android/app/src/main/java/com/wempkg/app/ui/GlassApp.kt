@@ -19,6 +19,8 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -42,6 +44,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -57,6 +60,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 /** 本地界面偏好（主题模式），只影响这台设备 */
 object UiPrefs {
@@ -221,9 +225,16 @@ fun GlassApp(baseUrl: String) {
     val splashAlpha by animateFloatAsState(if (splashOn) 1f else 0f, tween(420), label = "splash")
 
     GlassTheme {
-        var tab by remember { mutableStateOf(0) }
+        // 四个页面放进横向 Pager：左右滑动切换（对齐 IT 之家的 ViewPager2 行为）
+        val pager = rememberPagerState(pageCount = { 4 })
+        val pageScope = rememberCoroutineScope()
+        // 翻页时底栏一定回到可见（工坊上滑隐藏过的话，切页后得能看到导航）
+        LaunchedEffect(pager.settledPage) { GlassBridge.navVisible = true }
         LaunchedEffect(GlassBridge.requestedTab) {
-            GlassBridge.requestedTab?.let { tab = it; GlassBridge.requestedTab = null }
+            GlassBridge.requestedTab?.let { target ->
+                GlassBridge.requestedTab = null
+                pager.animateScrollToPage(target.coerceIn(0, 3))
+            }
         }
         Box(Modifier.fillMaxSize()) {
             GlassBackdrop()
@@ -231,8 +242,12 @@ fun GlassApp(baseUrl: String) {
                 // 底栏用 overlay，不参与布局：显示/隐藏不再改变内容区高度，
                 // 否则「弹出→内容变矮→滚动位置突变→误判方向→再弹」会自己抖起来
                 Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
+                    HorizontalPager(
+                        state = pager,
+                        modifier = Modifier.fillMaxSize(),
+                    ) { page ->
                     key(serverUrl) {
-                        when (tab) {
+                        when (page) {
                             0 -> BrowseScreen()
                             1 -> JobsScreen()
                             2 -> OutputsScreen()
@@ -253,6 +268,7 @@ fun GlassApp(baseUrl: String) {
                             )
                         }
                     }
+                    }
                     AnimatedVisibility(
                         visible = splashAlpha < 0.02f && GlassBridge.navVisible,
                         modifier = Modifier.align(Alignment.BottomCenter),
@@ -260,8 +276,12 @@ fun GlassApp(baseUrl: String) {
                         exit = fadeOut() + slideOutVertically { it / 2 },
                     ) {
                         GlassNavBar(
-                            selected = tab,
-                            onSelect = { tab = it; GlassBridge.navVisible = true },
+                            selected = pager.currentPage,
+                            progress = pager.currentPage + pager.currentPageOffsetFraction,
+                            onSelect = { target ->
+                                GlassBridge.navVisible = true
+                                pageScope.launch { pager.animateScrollToPage(target) }
+                            },
                             items = listOf(
                                 "◈" to t("工坊", "Workshop"),
                                 "↓" to t("任务", "Jobs"),
