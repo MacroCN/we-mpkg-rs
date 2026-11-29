@@ -6,11 +6,21 @@ interface NativeHost {
     fun openFile(path: String): String
     fun pickFolder()
     fun openSetup()
+    fun importToken(text: String): String
 }
 
 object Native {
     @Volatile
     private var host: NativeHost? = null
+
+    /** 系统目录选择器回来后的回调（Compose 设置页用它把新目录写回服务） */
+    @Volatile
+    var onOutputDir: ((String) -> Unit)? = null
+
+    @JvmStatic
+    fun notifyOutputDir(path: String) {
+        onOutputDir?.invoke(path)
+    }
 
     @JvmStatic
     fun install(h: NativeHost?) {

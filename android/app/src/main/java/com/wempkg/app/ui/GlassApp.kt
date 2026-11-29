@@ -86,6 +86,7 @@ fun GlassApp(baseUrl: String) {
                     when (tab) {
                         0 -> BrowseScreen()
                         1 -> JobsScreen()
+                        2 -> OutputsScreen()
                         else -> SettingsScreen()
                     }
                 }
@@ -95,6 +96,7 @@ fun GlassApp(baseUrl: String) {
                     items = listOf(
                         "◈" to "工坊",
                         "↓" to "任务",
+                        "▤" to "成品",
                         "◍" to "设置",
                     ),
                 )

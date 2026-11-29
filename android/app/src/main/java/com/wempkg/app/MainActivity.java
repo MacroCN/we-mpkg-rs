@@ -432,6 +432,16 @@ public class MainActivity extends ComponentActivity {
                     @Override public void run() { showSetupPanel(); }
                 });
             }
+
+            @Override public String importToken(String text) {
+                if (text == null || text.trim().isEmpty()) return "✘ 凭据为空";
+                try {
+                    NodeRunner.importToken(getApplicationContext(), text);
+                    return "✔ 凭据已导入";
+                } catch (Exception e) {
+                    return "✘ 导入失败: " + e.getMessage();
+                }
+            }
         });
 
         editRemote.setText(getPreferences(MODE_PRIVATE).getString("remote", ""));
@@ -617,6 +627,8 @@ public class MainActivity extends ComponentActivity {
             return;
         }
         callJsPick(path);
+        // Compose 设置页也想知道新目录，直接写回服务
+        com.wempkg.app.ui.Native.notifyOutputDir(path);
     }
 
     /** content://...documents/tree/primary%3ADownload%2Fmpkg → /storage/emulated/0/Download/mpkg */

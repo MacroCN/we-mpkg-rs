@@ -73,6 +73,8 @@ dependencies {
     // 工坊缩略图加载（Compose 版 Figure）
     implementation 'io.coil-kt:coil-compose:2.7.0'
     implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0'
+    // 扫码登录：把 Steam 的 qrChallengeUrl 画成二维码
+    implementation 'com.google.zxing:core:3.5.3'
 }
 
 
