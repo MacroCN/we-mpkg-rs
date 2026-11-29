@@ -122,9 +122,9 @@ object Glass {
 
     /** 玻璃面板填充 */
     /** 底栏：半透明玻璃实底（要能透出底下卡片，但不能糊成一片） */
-    val NavFill: Color get() = if (dark) Color(0x4D14181F) else Color(0x3DFFFFFF)
+    val NavFill: Color get() = if (dark) Color(0x7A14181F) else Color(0x7AFFFFFF)
     val NavEdge: Color get() = if (dark) Color(0x2EFFFFFF) else Color(0x1AFFFFFF)
-    val NavPill: Color get() = if (dark) Color(0x2EFFFFFF) else Color(0x1F3482FF)
+    val NavPill: Color get() = if (dark) Color(0x3DFFFFFF) else Color(0x403482FF)
     val NavShadow: Color get() = if (dark) Color(0x40000000) else Color(0x14000000)
 
     /** 卡片/面板的统一投影色：只做柔和落影，不做四面泛光（泛光就是之前那圈怪阴影） */
@@ -430,11 +430,11 @@ fun GlassNavBar(
                     Modifier
                         .matchParentSize()
                         .graphicsLayer {
-                            renderEffect = BlurEffect(36f, 36f, TileMode.Clamp)
+                            renderEffect = BlurEffect(22f, 22f, TileMode.Clamp)
                         }
                         .drawBehind {
                             val o = barOrigin ?: return@drawBehind
-                            val s = 1.12f
+                            val s = 1.18f
                             // 目标：内容里任意点 q 画到 q' = C_local + s * (q - C_root)
                             // 也就是先平移 (C_local - s*C_root)，再整体放大 s 倍（原点对齐）
                             val t = drawContext.transform
