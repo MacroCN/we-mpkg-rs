@@ -172,7 +172,7 @@ fun GlassApp(baseUrl: String) {
                 ready = true
                 break
             }
-            bootError = "本地服务还没就绪…"
+            bootError = t("本地服务还没就绪…","Local service not ready yet…")
             delay(800)
         }
     }

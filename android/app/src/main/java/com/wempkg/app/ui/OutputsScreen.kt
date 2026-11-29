@@ -113,7 +113,7 @@ fun OutputsScreen() {
         Box(Modifier.weight(1f)) {
             when {
                 error != null -> GlassHint(error!!, Modifier.padding(16.dp)) {
-                    GlassButton("重试", primary = true) { tick++ }
+                    GlassButton(t("重试","Retry"), primary = true) { tick++ }
                 }
                 files.isEmpty() && !loading -> GlassHint(
                     t("还没有成品。任务跑完后 mpkg 会出现在这里","No files yet. mpkg output shows up here after a job finishes") + if (dir.isNotBlank()) "（$dir）" else "。",
