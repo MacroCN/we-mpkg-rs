@@ -1,7 +1,7 @@
 package com.wempkg.app;
 
-import android.app.Activity;
 import android.content.ActivityNotFoundException;
+import androidx.activity.ComponentActivity;
 import android.content.Intent;
 import android.net.Uri;
 import android.os.Bundle;
@@ -23,7 +23,7 @@ import java.io.File;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 
-public class MainActivity extends Activity {
+public class MainActivity extends ComponentActivity {
 
     private static final int PORT = AppPorts.WEB;
     private static final int REQ_PICK_TREE = 7001;
@@ -824,9 +824,19 @@ public class MainActivity extends Activity {
                 android.view.ViewGroup root = (android.view.ViewGroup) web.getParent();
                 if (glass == null || !url.equals(glassUrl)) {
                     if (glass != null) root.removeView(glass);
-                    glass = com.wempkg.app.ui.GlassHost.create(MainActivity.this, url);
-                    root.addView(glass);
-                    glassUrl = url;
+                    try {
+                        glass = com.wempkg.app.ui.GlassHost.create(MainActivity.this, url);
+                        root.addView(glass);
+                        glassUrl = url;
+                    } catch (Throwable t) {
+                        // Compose 起不来时回退到网页界面，至少应用能继续用
+                        glass = null;
+                        glassUrl = null;
+                        status("Compose 界面启动失败，已回退网页: " + t);
+                        web.loadUrl(url);
+                        web.setVisibility(View.VISIBLE);
+                        return;
+                    }
                 }
                 trustedOrigin = originOf(Uri.parse(url));
                 currentPageUrl = url;
