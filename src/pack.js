@@ -484,6 +484,7 @@ function collectAutosizeInfo(projectDir) {
       if (!model || !model.autosize) continue;
       const texs = model.material ? collectMaterial(model.material) : [];
       const rel = path.relative(projectDir, abs).split(path.sep).join('/');
+      texs.puppet = !!model.puppet; // 骨骼/木偶模型的几何来自 mdl，不能按纹理尺寸补偿
       models.set(rel, texs);
     }
   };
@@ -491,23 +492,45 @@ function collectAutosizeInfo(projectDir) {
   return { models };
 }
 
+/** 收集 materials 下每张 .tex 现在的实际像素尺寸（缩放之后），供 autosize 补偿用。 */
+function collectTexDims(projectDir) {
+  const dims = new Map();
+  const walk = (dir) => {
+    let ents;
+    try { ents = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const ent of ents) {
+      const abs = path.join(dir, ent.name);
+      if (ent.isDirectory()) { walk(abs); continue; }
+      if (!ent.name.toLowerCase().endsWith('.tex')) continue;
+      try {
+        const t = tex.parseTex(fs.readFileSync(abs));
+        const w = t.images?.[0]?.mips?.[0]?.width || t.header?.imageWidth || 0;
+        const h = t.images?.[0]?.mips?.[0]?.height || t.header?.imageHeight || 0;
+        if (w > 0 && h > 0) dims.set(ent.name, { w, h });
+      } catch { /* 解析不了就不参与 */ }
+    }
+  };
+  walk(path.join(projectDir, 'materials'));
+  return dims;
+}
+
 /**
- * 纹理降采样后，把引用它的 autosize 图层的 scale 反向放大，保持场景里的显示大小不变。
- * 只处理普通的 "x y z" scale；带 script 的动态 scale 跳过，避免破坏动画。
+ * autosize 图层的几何按「纹理像素尺寸」走：纹理缩了，图层就跟着缩。
+ * 这里直接用「场景里的设计尺寸 / 纹理现在的实际尺寸」把 scale 补回去，
+ * 不依赖转换 outcome（续转、rust 批处理、二次换档都不会再漏）。
+ * puppet 模型（几何来自 mdl）不参与，否则手会被放大两次。
  */
-function compensateAutosizeScale(projectDir, info, outcomes, uniformScale = 1) {
+function compensateAutosizeScale(projectDir, info, outcomes = [], uniformScale = 1) {
   if (!info.models.size) return 0;
-  // 整包统一倍率：所有彩色纹理都按同一比例缩，autosize 图层就按这个倍率的倒数放大回去。
-  // 逐张 outcomes 只能拿到「这一张缩了多少」，续转过的纹理没有 outcome，会漏掉补偿。
+  const texDims = collectTexDims(projectDir);
   const globalFactor = uniformScale > 0 && uniformScale < 1 ? 1 / uniformScale : 1;
   const factors = new Map();
   for (const o of outcomes) {
     if (!o.downsampled || !o.sourceWidth || !o.width) continue;
-    const name = `${path.basename(o.path, '.tex')}.tex`;
     const f = o.sourceWidth / o.width;
-    if (f > 1.0001) factors.set(name, f);
+    if (f > 1.0001) factors.set(`${path.basename(o.path, '.tex')}.tex`, f);
   }
-  if (!factors.size && globalFactor <= 1.0001) return 0;
+  if (!texDims.size && !factors.size && globalFactor <= 1.0001) return 0;
 
   const scenePath = path.join(projectDir, 'scene.json');
   let scene;
@@ -518,11 +541,20 @@ function compensateAutosizeScale(projectDir, info, outcomes, uniformScale = 1) {
     if (typeof obj.image === 'string') {
       const key = obj.image.split('\\').join('/').replace(/^\.\//, '');
       const texs = info.models.get(key);
-      if (texs && texs.length) {
+      if (texs && texs.length && !texs.puppet) {
+        const size = typeof obj.size === 'string' ? obj.size.trim().split(/\s+/).map(Number) : [];
+        const sizeW = size.length >= 2 && Number.isFinite(size[0]) && size[0] > 0 ? size[0] : 0;
         let factor = 1;
-        for (const t of texs) factor = Math.max(factor, factors.get(t) || 1);
-        // 这张图是续转/跳过的（没有 outcome），但整包确实缩过：按统一倍率补
-        if (factor <= 1.0001 && !texs.some((t) => factors.has(t))) factor = globalFactor;
+        if (sizeW) {
+          for (const t of texs) {
+            const d = texDims.get(t);
+            if (d) factor = Math.max(factor, sizeW / d.w);
+          }
+        }
+        if (factor <= 1.0001) {
+          for (const t of texs) factor = Math.max(factor, factors.get(t) || 1);
+          if (factor <= 1.0001 && !texs.some((t) => factors.has(t))) factor = globalFactor;
+        }
         if (factor > 1.0001) {
           if (typeof obj.scale === 'string') {
             const nums = obj.scale.trim().split(/\s+/).map(Number);
@@ -1068,5 +1100,6 @@ module.exports = {
   packFromItemDir, packFromPath, analyze, prepareProjectDir, applyReference,
   detectType, listFiles, flattenSceneVisibility,
   stripAudio, pickMagic, repairSceneCompat, sceneUsesAudioSpectrum, sceneHasAudioReactive,
+  collectAutosizeInfo, compensateAutosizeScale,
 };
 
