@@ -5,7 +5,6 @@ interface NativeHost {
     fun openMpkg(path: String): String
     fun openFile(path: String): String
     fun pickFolder()
-    fun openSetup()
     fun importToken(text: String): String
     fun quitApp()
 
