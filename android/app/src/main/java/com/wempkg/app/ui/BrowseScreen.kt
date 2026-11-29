@@ -74,12 +74,22 @@ fun BrowseScreen() {
     val picked = remember { mutableStateMapOf<String, Set<String>>() }
     val pickedItems = remember { mutableStateMapOf<String, ShopItem>() }
     var showFilters by remember { mutableStateOf(false) }
+    var openGroups by remember { mutableStateOf(setOf("Type", "Age Rating")) }
+    var page by remember { mutableStateOf(1) }
+    var depth by remember { mutableStateOf(1) }
+    var total by remember { mutableStateOf(0) }
+    var needLogin by remember { mutableStateOf(false) }
+    var batchPreset by remember { mutableStateOf("high") }
     var batchBusy by remember { mutableStateOf(false) }
     var tick by remember { mutableStateOf(0) }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
     LaunchedEffect(Unit) {
+        runCatching {
+            val st = Api.get("/api/login/status").str("state")
+            needLogin = st != "ok" && st != "loggedIn" && st != "online"
+        }
         runCatching {
             val res = Api.get("/api/filters")
             val labels = res.objOf("labels")
@@ -127,7 +137,8 @@ fun BrowseScreen() {
             val q = URLEncoder.encode(query, "UTF-8")
             val g = URLEncoder.encode(groupsJson(groups, picked), "UTF-8")
             val d = if (sort == "trend" && days > 0) days else 0
-            val res = Api.get("/api/browse?search=$q&sort=$sort&days=$d&groups=$g&page=1&perPage=30")
+            val res = Api.get("/api/browse?search=$q&sort=$sort&days=$d&groups=$g&page=$page&perPage=30&pages=$depth")
+            total = res.intOf("total")
             val arr = res.arrOf("items")
             items = if (arr == null) emptyList() else (0 until arr.length()).mapNotNull { i ->
                 arr.optJSONObject(i)?.toShopItem()
@@ -144,7 +155,27 @@ fun BrowseScreen() {
         GlassHeader("创意工坊", "we-mpkg-rs") {
             GlassButton(if (loading) "加载中" else "刷新", enabled = !loading) { tick++ }
         }
-        SearchBar(query) { query = it; tick++ }
+        if (needLogin) {
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 4.dp)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(Color(0x1F3482FF))
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("未登录 Steam，工坊可能加载失败", color = Glass.InkDim, fontSize = 11.sp, modifier = Modifier.weight(1f))
+                Text(
+                    "去登录",
+                    color = Glass.Blue,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.clickable { GlassBridge.requestedTab = 3 },
+                )
+            }
+        }
+        SearchBar(query) { query = it; page = 1; tick++ }
         Row(
             Modifier
                 .fillMaxWidth()
@@ -152,7 +183,9 @@ fun BrowseScreen() {
                 .padding(horizontal = 16.dp, vertical = 6.dp),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            SORTS.forEach { (k, label) -> GlassChoiceChip(label, sort == k) { sort = k; tick++ } }
+            SORTS.forEach { (k, label) ->
+                GlassChoiceChip(label, sort == k) { sort = k; page = 1; tick++ }
+            }
             Spacer(Modifier.width(2.dp))
             GlassChoiceChip(
                 if (pickedCount(picked) > 0) "筛选 ·${pickedCount(picked)} ▾" else "筛选 ▾",
@@ -160,14 +193,26 @@ fun BrowseScreen() {
             ) { showFilters = !showFilters }
             if (sort == "trend") {
                 Spacer(Modifier.width(6.dp))
-                DAYS.forEach { (v, label) -> GlassChoiceChip(label, days == v) { days = v; tick++ } }
+                DAYS.forEach { (v, label) ->
+                    GlassChoiceChip(label, days == v) { days = v; page = 1; tick++ }
+                }
             }
         }
-        if (showFilters) FilterPanel(groups, picked, onToggle = { g, t ->
-            val set = picked[g] ?: emptySet()
-            picked[g] = if (t in set) set - t else set + t
-            tick++
-        }, onClear = { picked.clear(); tick++ })
+        if (showFilters) FilterPanel(
+            groups = groups,
+            picked = picked,
+            openGroups = openGroups,
+            onToggleOpen = { name ->
+                openGroups = if (name in openGroups) openGroups - name else openGroups + name
+            },
+            onToggle = { g, t ->
+                val set = picked[g] ?: emptySet()
+                picked[g] = if (t in set) set - t else set + t
+                page = 1
+                tick++
+            },
+            onClear = { picked.clear(); page = 1; tick++ },
+        )
 
         Box(Modifier.weight(1f)) {
             when {
@@ -220,7 +265,15 @@ fun BrowseScreen() {
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Text("已选 ${pickedItems.size} 项", color = Glass.InkDim, fontSize = 12.sp, modifier = Modifier.weight(1f))
+                    Column(Modifier.weight(1f)) {
+                        Text("已选 ${pickedItems.size} 项", color = Glass.InkDim, fontSize = 12.sp)
+                        Spacer(Modifier.height(6.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            listOf("smooth" to "流畅", "balanced" to "均衡", "high" to "高画质").forEach { (k, label) ->
+                                GlassChoiceChip(label, batchPreset == k) { batchPreset = k }
+                            }
+                        }
+                    }
                     GlassButton("清空") { pickedItems.clear() }
                     GlassButton(if (batchBusy) "提交中…" else "打包下载", primary = true, enabled = !batchBusy) {
                         val list = pickedItems.values.toList()
@@ -229,7 +282,7 @@ fun BrowseScreen() {
                             var ok = 0
                             var fail = 0
                             list.forEach { it2 ->
-                                val err = queueJob(it2, isWebItem(it2), "high")
+                                val err = queueJob(it2, isWebItem(it2), batchPreset)
                                 if (err.isEmpty()) ok++ else fail++
                             }
                             batchBusy = false
@@ -242,6 +295,34 @@ fun BrowseScreen() {
                         }
                     }
                 }
+            }
+        }
+
+        // 分页 + 每次加载页数
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            GlassButton("‹ 上一页", enabled = page > 1 && !loading) {
+                page = (page - depth).coerceAtLeast(1)
+                tick++
+            }
+            Column(Modifier.weight(1f)) {
+                Text(
+                    if (total > 0) "第 $page 页起 · 共 $total 条" else "第 $page 页起",
+                    color = Glass.InkFaint,
+                    fontSize = 10.sp,
+                )
+            }
+            listOf(1 to "1 页", 3 to "3 页", 5 to "5 页").forEach { (v, label) ->
+                GlassChoiceChip(label, depth == v) { depth = v; page = 1; tick++ }
+            }
+            GlassButton("下一页 ›", enabled = !loading && items.size >= 30) {
+                page += depth
+                tick++
             }
         }
     }
@@ -341,6 +422,8 @@ private fun SearchBar(value: String, onValueChange: (String) -> Unit) {
 private fun FilterPanel(
     groups: List<FilterGroup>,
     picked: Map<String, Set<String>>,
+    openGroups: Set<String>,
+    onToggleOpen: (String) -> Unit,
     onToggle: (String, String) -> Unit,
     onClear: () -> Unit,
 ) {
@@ -350,9 +433,9 @@ private fun FilterPanel(
             .padding(horizontal = 16.dp, vertical = 4.dp)
             .clip(RoundedCornerShape(22.dp))
             .background(Glass.card)
-            .height(240.dp)
+            .height(260.dp)
             .verticalScroll(rememberScrollState())
-            .padding(14.dp),
+            .padding(horizontal = 14.dp, vertical = 10.dp),
     ) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             Text(if (groups.isEmpty()) "筛选条件加载中…" else "筛选", color = Glass.InkDim, fontSize = 11.sp)
@@ -361,20 +444,39 @@ private fun FilterPanel(
             }
         }
         groups.forEach { g ->
-            Spacer(Modifier.height(12.dp))
-            Text(g.label, color = Glass.InkFaint, fontSize = 10.sp)
-            Spacer(Modifier.height(8.dp))
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
+            val open = g.name in openGroups
+            val n = picked[g.name]?.size ?: 0
+            Spacer(Modifier.height(4.dp))
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable { onToggleOpen(g.name) }
+                    .padding(vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                g.tags.forEach { (label, name) ->
-                    GlassChoiceChip(
-                        label,
-                        picked[g.name]?.contains(name) == true,
-                        Modifier.widthIn(max = 150.dp),
-                    ) { onToggle(g.name, name) }
+                Text(g.label, color = Glass.Ink, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                if (n > 0) {
+                    Spacer(Modifier.width(6.dp))
+                    Text("$n", color = Glass.Blue, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
                 }
+                Spacer(Modifier.weight(1f))
+                Text(if (open) "▴" else "▾", color = Glass.InkFaint, fontSize = 11.sp)
+            }
+            if (open) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    g.tags.forEach { (label, name) ->
+                        GlassChoiceChip(
+                            label,
+                            picked[g.name]?.contains(name) == true,
+                            Modifier.widthIn(max = 150.dp),
+                        ) { onToggle(g.name, name) }
+                    }
+                }
+                Spacer(Modifier.height(6.dp))
             }
         }
     }

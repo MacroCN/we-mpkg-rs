@@ -71,11 +71,25 @@ fun SettingsScreen(
     var remoteToken by remember { mutableStateOf("") }
     var proxyText by remember { mutableStateOf<String?>(null) }
     var proxyMsg by remember { mutableStateOf<String?>(null) }
+    var cdnMsg by remember { mutableStateOf<String?>(null) }
+    var cdnServers by remember { mutableStateOf<List<Triple<String, String, Int>>>(emptyList()) }
+    var cdnTesting by remember { mutableStateOf(false) }
 
     suspend fun refresh() {
         settings = Api.get("/api/settings")
         login = Api.get("/api/login/status")
         loadError = null
+        runCatching {
+            val arr = Api.get("/api/cdn/nodes").arrOf("servers")
+            cdnServers = if (arr == null) emptyList() else (0 until arr.length()).mapNotNull { i ->
+                val o = arr.optJSONObject(i) ?: return@mapNotNull null
+                Triple(
+                    o.str("host"),
+                    if (o.optBoolean("ok", false)) "${o.optInt("latencyMs", 0)} ms" else "✘",
+                    if (o.optBoolean("ok", false)) 1 else 0,
+                )
+            }
+        }
     }
 
     LaunchedEffect(Unit) {
@@ -310,6 +324,19 @@ fun SettingsScreen(
                             busy = false
                         }
                     }
+                    GlassButton("恢复默认", enabled = !busy) {
+                        busy = true
+                        scope.launch {
+                            runCatching { Api.post("/api/settings", JSONObject().put("proxy", "")) }
+                                .onSuccess {
+                                    proxyMsg = "✔ 已恢复跟随系统"
+                                    proxyText = null
+                                    refresh()
+                                }
+                                .onFailure { proxyMsg = "✘ " + it.message }
+                            busy = false
+                        }
+                    }
                     GlassButton("测试", enabled = !busy) {
                         busy = true
                         scope.launch {
@@ -332,7 +359,66 @@ fun SettingsScreen(
                 InfoRow("当前", d.str("outputDir").ifEmpty { "未设置" })
                 InfoRow("默认", d.str("defaultOutputDir"))
                 Spacer(Modifier.height(10.dp))
-                GlassButton("选择目录") { Native.get()?.pickFolder() }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    GlassButton("选择目录") { Native.get()?.pickFolder() }
+                    GlassButton("恢复默认", enabled = !busy) {
+                        val def = d.str("defaultOutputDir")
+                        if (def.isBlank()) {
+                            hint = "当前环境没有默认目录"
+                        } else {
+                            busy = true
+                            scope.launch {
+                                runCatching { Api.post("/api/settings", JSONObject().put("outputDir", def)) }
+                                    .onSuccess { hint = "✔ 已恢复默认目录"; refresh() }
+                                    .onFailure { hint = "✘ " + it.message }
+                                busy = false
+                            }
+                        }
+                    }
+                }
+            }
+
+            // ---- 下载节点 ----
+            GlassPanel(Modifier.fillMaxWidth(), padding = PaddingValues(16.dp)) {
+                SectionTitle("下载节点")
+                Text(
+                    "下载按这里的延迟顺序走，节点失败自动换下一台。",
+                    color = Glass.InkFaint,
+                    fontSize = 11.sp,
+                )
+                Spacer(Modifier.height(8.dp))
+                if (cdnServers.isEmpty()) {
+                    Text("还没有测速结果，点「测速」开始。", color = Glass.InkFaint, fontSize = 11.sp)
+                } else {
+                    cdnServers.take(8).forEach { (host, ms, ok) ->
+                        Row(
+                            Modifier.fillMaxWidth().padding(vertical = 3.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(host, color = Glass.InkDim, fontSize = 11.sp, maxLines = 1, modifier = Modifier.weight(1f))
+                            Text(ms, color = if (ok == 1) Glass.Ok else Glass.Danger, fontSize = 11.sp)
+                        }
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
+                GlassButton(if (cdnTesting) "测速中…" else "测速", enabled = !cdnTesting) {
+                    cdnTesting = true
+                    cdnMsg = "正在测速，可能要点时间…"
+                    scope.launch {
+                        val r = runCatching { Api.post("/api/cdn/test", JSONObject()) }.getOrNull()
+                        cdnMsg = when {
+                            r == null -> "✘ 测速失败"
+                            r.optBoolean("ok", false) -> "✔ 测速完成"
+                            else -> "✘ " + r.str("error").ifEmpty { "测速失败" }
+                        }
+                        runCatching { refresh() }
+                        cdnTesting = false
+                    }
+                }
+                cdnMsg?.let {
+                    Spacer(Modifier.height(8.dp))
+                    Text(it, color = if (it.startsWith("✘")) Glass.Danger else Glass.InkDim, fontSize = 11.sp)
+                }
             }
 
             // ---- 显示 ----
@@ -372,6 +458,21 @@ fun SettingsScreen(
             }
 
             GlassPanel(Modifier.fillMaxWidth(), padding = PaddingValues(16.dp)) {
+                SectionTitle("关于")
+                InfoRow("版本", com.wempkg.app.BuildConfig.VERSION_NAME)
+                InfoRow("项目", "MacroCN/we-mpkg-rs")
+                Spacer(Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    GlassButton("下载页") {
+                        openUrl(context, "https://github.com/MacroCN/we-mpkg-rs/releases")
+                    }
+                    GlassButton("问题反馈") {
+                        openUrl(context, "https://github.com/MacroCN/we-mpkg-rs/issues")
+                    }
+                }
+            }
+
+            GlassPanel(Modifier.fillMaxWidth(), padding = PaddingValues(16.dp)) {
                 SectionTitle("应用")
                 Text("退出后会关闭本地 Node 服务，下载与打包会中断。", color = Glass.InkFaint, fontSize = 11.sp)
                 Spacer(Modifier.height(10.dp))
@@ -383,6 +484,15 @@ fun SettingsScreen(
             }
             Spacer(Modifier.height(8.dp))
         }
+    }
+}
+
+private fun openUrl(context: android.content.Context, url: String) {
+    runCatching {
+        context.startActivity(
+            android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url))
+                .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK),
+        )
     }
 }
 
