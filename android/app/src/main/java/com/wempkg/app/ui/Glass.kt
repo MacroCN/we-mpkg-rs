@@ -244,13 +244,14 @@ fun GlassButton(
                 shape,
             )
             .clickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 22.dp, vertical = 12.dp),
+            .height(36.dp)
+            .padding(horizontal = 16.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(
             text,
             color = if (enabled) Glass.Ink else Glass.InkFaint,
-            fontSize = 14.sp,
+            fontSize = 13.sp,
             fontWeight = FontWeight.SemiBold,
             maxLines = 1,
             softWrap = false,
@@ -285,12 +286,14 @@ fun GlassChoiceChip(
             .clip(shape)
             .background(if (selected) SolidColor(Glass.Blue) else SolidColor(Glass.chipSolid))
             .clickable(onClick = onClick)
-            .padding(horizontal = 14.dp, vertical = 7.dp),
+            .height(36.dp)
+            .padding(horizontal = 14.dp),
+        contentAlignment = Alignment.Center,
     ) {
         Text(
             text,
             color = if (selected) Color.White else Glass.InkDim,
-            fontSize = 12.sp,
+            fontSize = 13.sp,
             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
             maxLines = 1,
             softWrap = false,

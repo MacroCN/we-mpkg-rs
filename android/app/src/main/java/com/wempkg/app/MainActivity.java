@@ -68,6 +68,13 @@ public class MainActivity extends ComponentActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        // 尽早把 Node 拉起来：UI 还在 inflate 的时候后台已经在解包资源、起服务，
+        // 比等 onCreate 末尾再拉能早 1~2 秒连上
+        try {
+            if (!"remote".equals(getPreferences(MODE_PRIVATE).getString("mode", ""))) {
+                NodeRunner.start(getApplicationContext());
+            }
+        } catch (Throwable ignored) { /* 后面还会再拉一次 */ }
         // 启动窗口底色沿用上次网页实际用的主题：主题固定成 Light，靠资源没法自动跟系统，
         // 用 SharedPreferences 记住网页报上来的明暗，冷启动就不会闪一下反色。
         String uiMode = getSharedPreferences("ui_prefs", MODE_PRIVATE).getString("theme", "auto");

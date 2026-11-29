@@ -148,7 +148,13 @@ fun SettingsScreen(
             Modifier
                 .fillMaxSize()
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp, vertical = 4.dp),
+                // 底栏是 overlay，会盖住最后一张卡：留够它的高度，别让最后一行被吞掉
+                .padding(
+                    start = 16.dp,
+                    end = 16.dp,
+                    top = 4.dp,
+                    bottom = if (GlassBridge.navVisible) 96.dp else 16.dp,
+                ),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             // ---- 运行模式（原启动页的职责收进来）----

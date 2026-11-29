@@ -43,6 +43,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -184,6 +185,7 @@ fun GlassApp(baseUrl: String) {
     LaunchedEffect(serverUrl) {
         ready = false
         bootError = null
+        var tries = 0
         while (true) {
             val ok = runCatching { Api.get("/api/settings") }.isSuccess
             if (ok) {
@@ -191,7 +193,8 @@ fun GlassApp(baseUrl: String) {
                 break
             }
             bootError = t("本地服务还没就绪…","Local service not ready yet…")
-            delay(800)
+            // 前 3 秒密集探（常见冷启动就卡在这），后面退到 800ms，别一直空转
+            delay(if (tries++ < 10) 300 else 800)
         }
     }
 
@@ -236,10 +239,15 @@ fun GlassApp(baseUrl: String) {
         val pageScope = rememberCoroutineScope()
         // 翻页时底栏一定回到可见（工坊上滑隐藏过的话，切页后得能看到导航）
         LaunchedEffect(pager.settledPage) { GlassBridge.navVisible = true }
-        LaunchedEffect(GlassBridge.requestedTab) {
-            GlassBridge.requestedTab?.let { target ->
-                GlassBridge.requestedTab = null
-                pager.animateScrollToPage(target.coerceIn(0, 3))
+        // 用 snapshotFlow 收集跳页请求：值没变（比如连着两次都点「下载中心」）也能收到
+        LaunchedEffect(pager) {
+            snapshotFlow { GlassBridge.requestedTab }.collect { target ->
+                if (target != null) {
+                    GlassBridge.requestedTab = null
+                    GlassBridge.navVisible = true
+                    val to = target.coerceIn(0, 3)
+                    if (pager.currentPage != to) pager.animateScrollToPage(to)
+                }
             }
         }
         Box(Modifier.fillMaxSize()) {

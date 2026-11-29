@@ -265,7 +265,12 @@ fun BrowseScreen() {
                     ) {
                         BrowseHeader(needLogin, groups, picked) { tick++ }
                         GlassHint(error!!, Modifier.padding(16.dp)) {
-                            GlassButton(t("重试", "Retry"), primary = true) { store.page = 1; tick++ }
+                            GlassButton(t("重试", "Retry"), primary = true) {
+                                // 连接失败多半是本地服务还没起来/刚重启：让 Java 侧再探一次端口
+                                runCatching { Native.get()?.startLocal() }
+                                store.page = 1
+                                tick++
+                            }
                         }
                     }
                     items.isEmpty() -> Column(
@@ -952,13 +957,16 @@ fun ShopDetail(card: ShopItem, onClose: () -> Unit) {
                 } else {
                     Text(t("打包选项","Pack options"), color = Glass.InkFaint, fontSize = 11.sp)
                     Spacer(Modifier.height(8.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    // 画质档位和「下载原始资源」同一行、同一尺寸，放不下自动换行
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
                         listOf("smooth" to t("流畅","Smooth"), "balanced" to t("均衡","Balanced"), "high" to t("高画质","High")).forEach { (k, label) ->
                             GlassChoiceChip(label, !raw && preset == k) { raw = false; preset = k }
                         }
+                        GlassChoiceChip(t("原始资源","Raw assets"), raw) { raw = true }
                     }
-                    Spacer(Modifier.height(8.dp))
-                    GlassChoiceChip(t("下载原始资源（zip）","Raw resources (zip)"), raw) { raw = true }
                 }
 
                 Spacer(Modifier.height(18.dp))
