@@ -44,7 +44,7 @@ import org.json.JSONObject
 
 /** 设置：登录（扫码/账号密码/凭据导入）、输出目录、运行环境与更新检查 */
 @Composable
-fun SettingsScreen() {
+fun SettingsScreen(currentUrl: String, onServerChange: (String) -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
@@ -60,6 +60,10 @@ fun SettingsScreen() {
     var tokenText by remember { mutableStateOf("") }
     var hint by remember { mutableStateOf<String?>(null) }
     var updateMsg by remember { mutableStateOf<String?>(null) }
+    val isLocal = currentUrl.contains("127.0.0.1")
+    var showRemote by remember { mutableStateOf(!isLocal) }
+    var remoteUrl by remember { mutableStateOf(if (isLocal) "" else currentUrl) }
+    var remoteToken by remember { mutableStateOf("") }
     var proxyText by remember { mutableStateOf<String?>(null) }
     var proxyMsg by remember { mutableStateOf<String?>(null) }
 
@@ -123,6 +127,38 @@ fun SettingsScreen() {
                 .padding(horizontal = 16.dp, vertical = 4.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            // ---- 运行模式（原启动页的职责收进来）----
+            GlassPanel(Modifier.fillMaxWidth(), padding = PaddingValues(16.dp)) {
+                SectionTitle("运行模式")
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    GlassChoiceChip("本地", isLocal && !showRemote) {
+                        showRemote = false
+                        if (!isLocal) {
+                            Native.get()?.startLocal()
+                            onServerChange("http://127.0.0.1:3092")
+                        }
+                    }
+                    GlassChoiceChip("远程", showRemote) { showRemote = true }
+                }
+                Spacer(Modifier.height(10.dp))
+                InfoRow("当前地址", currentUrl)
+                if (showRemote) {
+                    Spacer(Modifier.height(10.dp))
+                    GlassInput(remoteUrl, { remoteUrl = it }, "电脑端地址，如 http://192.168.1.5:3090")
+                    Spacer(Modifier.height(8.dp))
+                    GlassInput(remoteToken, { remoteToken = it }, "远程访问 token（可留空）", password = true)
+                    Spacer(Modifier.height(10.dp))
+                    GlassButton("连接远程", primary = true, enabled = remoteUrl.isNotBlank()) {
+                        val url = remoteUrl.trim()
+                        Native.get()?.startRemote(url, remoteToken.trim())
+                        onServerChange(url)
+                    }
+                } else {
+                    Spacer(Modifier.height(6.dp))
+                    Text("本地模式：手机自己跑 Node + 打包引擎；要连电脑就在上面切「远程」。", color = Glass.InkFaint, fontSize = 11.sp)
+                }
+            }
+
             // ---- 账号 ----
             GlassPanel(Modifier.fillMaxWidth(), padding = PaddingValues(16.dp)) {
                 SectionTitle("Steam 账号")
@@ -321,6 +357,10 @@ fun SettingsScreen() {
                 Text("退出后会关闭本地 Node 服务，下载与打包会中断。", color = Glass.InkFaint, fontSize = 11.sp)
                 Spacer(Modifier.height(10.dp))
                 GlassButton("退出应用") { Native.get()?.quitApp() ?: run { hint = "当前环境不支持退出" } }
+                Spacer(Modifier.height(10.dp))
+                InfoRow("文件访问权限", if (Native.get()?.allFilesAccess() == true) "已授权" else "未授权（只能存应用私有目录）")
+                Spacer(Modifier.height(6.dp))
+                GlassButton("去授权") { Native.get()?.requestAllFiles() }
             }
             Spacer(Modifier.height(8.dp))
         }

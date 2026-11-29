@@ -8,6 +8,13 @@ interface NativeHost {
     fun openSetup()
     fun importToken(text: String): String
     fun quitApp()
+
+    /** 当前应连接的服务地址（本地 127.0.0.1 或上次配置的远程地址） */
+    fun initialUrl(): String
+    fun startLocal()
+    fun startRemote(url: String, token: String)
+    fun allFilesAccess(): Boolean
+    fun requestAllFiles()
 }
 
 object Native {

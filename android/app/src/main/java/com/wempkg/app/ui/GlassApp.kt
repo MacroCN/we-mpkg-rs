@@ -7,6 +7,9 @@ import android.widget.LinearLayout
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.safeDrawing
@@ -19,7 +22,13 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.key
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.delay
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.text.font.FontWeight
@@ -46,6 +55,12 @@ object GlassHost {
 /** 给 Java 的返回键用：详情浮层打开时先关浮层 */
 object GlassBridge {
     var detailId by mutableStateOf<String?>(null)
+    var requestedTab by mutableStateOf<Int?>(null)
+
+    @JvmStatic
+    fun gotoSettings() {
+        requestedTab = 3
+    }
 
     @JvmStatic
     fun onBack(): Boolean {
@@ -76,18 +91,49 @@ fun GlassTheme(content: @Composable () -> Unit) {
 
 @Composable
 fun GlassApp(baseUrl: String) {
-    Api.base = baseUrl.trimEnd('/')
+    var serverUrl by remember { mutableStateOf(baseUrl.trimEnd('/')) }
+    var ready by remember { mutableStateOf(false) }
+    var bootError by remember { mutableStateOf<String?>(null) }
+    Api.base = serverUrl
+
+    // 取消独立启动页后，界面先挂在服务上；Node 冷启动要几秒，这里轮询到能用为止
+    LaunchedEffect(serverUrl) {
+        ready = false
+        bootError = null
+        while (true) {
+            val ok = runCatching { Api.get("/api/settings") }.isSuccess
+            if (ok) {
+                ready = true
+                break
+            }
+            bootError = "本地服务还没就绪…"
+            delay(800)
+        }
+    }
+
     GlassTheme {
         var tab by remember { mutableStateOf(0) }
+        LaunchedEffect(GlassBridge.requestedTab) {
+            GlassBridge.requestedTab?.let { tab = it; GlassBridge.requestedTab = null }
+        }
         Box(Modifier.fillMaxSize()) {
             GlassBackdrop()
             Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
                 Box(Modifier.weight(1f)) {
-                    when (tab) {
-                        0 -> BrowseScreen()
-                        1 -> JobsScreen()
-                        2 -> OutputsScreen()
-                        else -> SettingsScreen()
+                    if (!ready) {
+                        BootScreen(bootError, serverUrl)
+                    } else {
+                        key(serverUrl) {
+                            when (tab) {
+                                0 -> BrowseScreen()
+                                1 -> JobsScreen()
+                                2 -> OutputsScreen()
+                                else -> SettingsScreen(
+                                    currentUrl = serverUrl,
+                                    onServerChange = { serverUrl = it },
+                                )
+                            }
+                        }
                     }
                 }
                 GlassNavBar(
@@ -100,6 +146,21 @@ fun GlassApp(baseUrl: String) {
                         "◍" to "设置",
                     ),
                 )
+            }
+        }
+    }
+}
+
+@Composable
+private fun BootScreen(error: String?, serverUrl: String) {
+    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        GlassPanel(Modifier.fillMaxWidth().padding(32.dp), padding = PaddingValues(20.dp)) {
+            Text("正在连接 we-mpkg-rs", color = Glass.Ink, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+            Spacer(Modifier.height(6.dp))
+            Text(serverUrl, color = Glass.InkFaint, fontSize = 11.sp)
+            if (error != null) {
+                Spacer(Modifier.height(10.dp))
+                Text(error, color = Glass.InkDim, fontSize = 12.sp)
             }
         }
     }

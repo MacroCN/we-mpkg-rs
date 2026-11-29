@@ -427,15 +427,39 @@ public class MainActivity extends ComponentActivity {
                 });
             }
 
-            @Override public void openSetup() {
-                runOnUiThread(new Runnable() {
-                    @Override public void run() { showSetupPanel(); }
-                });
-            }
-
             @Override public void quitApp() {
                 runOnUiThread(new Runnable() {
                     @Override public void run() { MainActivity.this.quitApp(); }
+                });
+            }
+
+            @Override public String initialUrl() {
+                return MainActivity.this.initialUrl();
+            }
+
+            @Override public void startLocal() {
+                runOnUiThread(new Runnable() {
+                    @Override public void run() { MainActivity.this.startLocal(); }
+                });
+            }
+
+            @Override public void startRemote(String url, String token) {
+                runOnUiThread(new Runnable() {
+                    @Override public void run() {
+                        editRemote.setText(url == null ? "" : url);
+                        editRemoteToken.setText(token == null ? "" : token);
+                        MainActivity.this.startRemote();
+                    }
+                });
+            }
+
+            @Override public boolean allFilesAccess() {
+                return android.os.Build.VERSION.SDK_INT < 30 || Environment.isExternalStorageManager();
+            }
+
+            @Override public void requestAllFiles() {
+                runOnUiThread(new Runnable() {
+                    @Override public void run() { requestStorage(); }
                 });
             }
 
@@ -487,18 +511,24 @@ public class MainActivity extends ComponentActivity {
             });
         }
 
-        // 默认直接进本地模式（首次启动也自动起 Node），上次选过远程就恢复远程
-        // 但如果是系统重建（旋屏/被系统回收后回来），先恢复 WebView 现场，绝不重新加载
-        if (savedInstanceState != null && restoreWebState(savedInstanceState)) {
-            if (!portOpen()) startLocal();     // 进程被杀过：页面是旧的，重新起服务
-            return;
-        }
-        if (!onboarded) {
-            status("首次使用：授予权限、选好输出目录后，点「开始使用」进入本地模式");
-            return;
-        }
+        // 3.1.0：启动页取消，直接进 Compose 主界面（模式/凭据/目录全在设置页）。
+        // 本地服务还在起的时候，界面自己轮询 /api/settings 等待，不再挡一层启动页。
+        setupPanel.setVisibility(View.GONE);
         String mode = getPreferences(MODE_PRIVATE).getString("mode", "");
-        if (!"remote".equals(mode)) startLocal();
+        String remoteSaved = getPreferences(MODE_PRIVATE).getString("remote", "");
+        if ("remote".equals(mode) && remoteSaved != null && !remoteSaved.isEmpty()) {
+            startRemote();
+        } else {
+            showWeb(initialUrl());
+            startLocal();
+        }
+    }
+
+    private String initialUrl() {
+        String mode = getPreferences(MODE_PRIVATE).getString("mode", "");
+        String remote = getPreferences(MODE_PRIVATE).getString("remote", "");
+        if ("remote".equals(mode) && remote != null && !remote.isEmpty()) return remote;
+        return "http://127.0.0.1:" + PORT + "/";
     }
 
     private boolean restoreWebState(Bundle saved) {
@@ -506,16 +536,9 @@ public class MainActivity extends ComponentActivity {
         return false;
     }
 
-    /** 切到启动页：隐藏 WebView 但不销毁，回来不重载 */
+    /** 启动页已取消：需要「本地/远程/凭据/目录」时直接跳设置页 */
     private void showSetupPanel() {
-        runOnUiThread(new Runnable() {
-            @Override public void run() {
-                setupPanel.setVisibility(View.VISIBLE);
-                web.setVisibility(View.GONE);
-                if (glass != null) glass.setVisibility(View.GONE);
-                status("启动页：本地 / 远程 / 导入凭据 / 退出都在这里");
-            }
-        });
+        com.wempkg.app.ui.GlassBridge.gotoSettings();
     }
 
     private void startLocal() {
