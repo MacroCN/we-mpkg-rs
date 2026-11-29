@@ -36,8 +36,12 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -503,24 +507,44 @@ private fun BrowseHeader(
                 onChange()
             },
         )
-        Row(
+        // 排序 + 筛选：不横向滚动，放不下就自动折行，始终留在屏幕边界内
+        FlowRow(
             Modifier
                 .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
                 .padding(horizontal = 16.dp, vertical = 6.dp),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+            maxItemsInEachRow = Int.MAX_VALUE,
         ) {
             sorts().forEach { (k, label) ->
                 GlassChoiceChip(label, store.sort == k) { store.sort = k; store.page = 1; onChange() }
             }
-            Spacer(Modifier.width(2.dp))
             GlassChoiceChip(
                 if (pickedCount(picked) > 0) t("筛选 ·${pickedCount(picked)} ▾", "Filters ·${pickedCount(picked)} ▾")
                 else t("筛选 ▾", "Filters ▾"),
                 store.showFilters,
             ) { store.showFilters = !store.showFilters }
-            if (store.sort == "trend") {
-                Spacer(Modifier.width(6.dp))
+        }
+        // 时间范围单独一行：只有选中「热门」才展开，高度+透明度一起过渡
+        AnimatedVisibility(
+            visible = store.sort == "trend",
+            enter = expandVertically(
+                animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing),
+                expandFrom = Alignment.Top,
+            ) + fadeIn(tween(180)),
+            exit = shrinkVertically(
+                animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
+                shrinkTowards = Alignment.Top,
+            ) + fadeOut(tween(120)),
+        ) {
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp)
+                    .padding(bottom = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 daysList().forEach { (v, label) ->
                     GlassChoiceChip(label, store.days == v) { store.days = v; store.page = 1; onChange() }
                 }
