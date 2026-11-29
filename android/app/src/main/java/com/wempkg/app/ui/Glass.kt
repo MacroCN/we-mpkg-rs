@@ -36,6 +36,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
@@ -53,6 +54,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.Dp
+import dev.chrisbanes.haze.HazeState
+import dev.chrisbanes.haze.HazeStyle
+import dev.chrisbanes.haze.HazeTint
+import dev.chrisbanes.haze.hazeEffect
+import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlin.math.cos
@@ -110,10 +116,13 @@ object Glass {
 
     /** 玻璃面板填充 */
     /** 底栏：半透明玻璃实底（要能透出底下卡片，但不能糊成一片） */
-    val NavFill: Color get() = if (dark) Color(0xEB14161C) else Color(0xF7FFFFFF)
-    val NavEdge: Color get() = if (dark) Color(0x30FFFFFF) else Color(0x14000000)
-    val NavPill: Color get() = if (dark) Color(0x2BFFFFFF) else Color(0x1A3482FF)
-    val NavShadow: Color get() = if (dark) Color(0xB3000000) else Color(0x38000000)
+    val NavFill: Color get() = if (dark) Color(0x5914181F) else Color(0x52FFFFFF)
+    val NavEdge: Color get() = if (dark) Color(0x2EFFFFFF) else Color(0x1AFFFFFF)
+    val NavPill: Color get() = if (dark) Color(0x2EFFFFFF) else Color(0x1F3482FF)
+    val NavShadow: Color get() = if (dark) Color(0x66000000) else Color(0x1F000000)
+
+    /** 卡片/面板的统一投影色：只做柔和落影，不做四面泛光（泛光就是之前那圈怪阴影） */
+    val Shadow: Color get() = if (dark) Color(0x40000000) else Color(0x12000000)
 
     val panelFill: Brush get() = if (dark) {
         Brush.verticalGradient(listOf(Color(0x1FFFFFFF), Color(0x14FFFFFF), Color(0x0DFFFFFF)))
@@ -182,11 +191,11 @@ fun GlassPanel(
     Box(
         modifier
             .shadow(
-                if (elevated) 18.dp else 8.dp,
+                if (elevated) 14.dp else 6.dp,
                 shape,
                 clip = false,
-                ambientColor = Color(0x59000000),
-                spotColor = Color(0x7A000000),
+                ambientColor = Color.Transparent,
+                spotColor = Glass.Shadow,
             )
             .clip(shape)
             .background(Glass.panelFill)
@@ -362,6 +371,8 @@ fun GlassNavBar(
     items: List<Pair<String, String>>,
     /** 页面横向滑动时的连续位置（currentPage + offset），药丸跟着手指走 */
     progress: Float = -1f,
+    /** 背景模糊源：底下的内容先被渲染成位图，再模糊后画到这条玻璃上 */
+    haze: HazeState? = null,
 ) {
     if (items.isEmpty()) return
     val padH = 16.dp
@@ -377,27 +388,48 @@ fun GlassNavBar(
         val pos = if (progress >= 0f && !progress.isNaN()) progress else selected.toFloat()
         // 跟手滑动：页面拖到哪，药丸就滑到哪；点 tab 时由 animateScrollToPage 平滑过渡
         val x = gap + seg * pos.coerceIn(0f, (items.size - 1).toFloat())
+        val shape = RoundedCornerShape(30.dp)
+        // 液态玻璃材质：下层内容真实模糊 + 极薄白色染色 + 上缘高光
+        val style = HazeStyle(
+            backgroundColor = if (Glass.dark) Color(0xFF101216) else Color(0xFFF7F8FA),
+            tints = listOf(
+                HazeTint(if (Glass.dark) Color(0x1FFFFFFF) else Color(0xBFFFFFFF), BlendMode.SrcOver),
+            ),
+            blurRadius = 26.dp,
+            noiseFactor = 0.055f,
+        )
         Box(
             Modifier
                 .fillMaxWidth()
                 .height(barH)
                 .shadow(
-                    24.dp,
-                    RoundedCornerShape(30.dp),
+                    20.dp,
+                    shape,
                     clip = false,
-                    ambientColor = Glass.NavShadow,
+                    ambientColor = Color.Transparent,
                     spotColor = Glass.NavShadow,
                 )
-                .clip(RoundedCornerShape(30.dp))
+                .clip(shape)
+                .then(if (haze != null) Modifier.hazeEffect(haze, style) else Modifier)
                 .background(Glass.NavFill)
-                .border(1.dp, Glass.NavEdge, RoundedCornerShape(30.dp)),
+                // 顶部 1dp 高光：玻璃的“刃口”
+                .drawWithContent {
+                    drawContent()
+                    drawLine(
+                        color = if (Glass.dark) Color(0x4DFFFFFF) else Color(0xFFFFFFFF),
+                        start = Offset(size.width * 0.16f, 0.6f),
+                        end = Offset(size.width * 0.84f, 0.6f),
+                        strokeWidth = 1.4f,
+                    )
+                }
+                .border(1.dp, Glass.NavEdge, shape),
         ) {
             Box(
                 Modifier
                     .offset(x = x, y = gap)
                     .width(seg)
                     .height(barH - gap * 2)
-                    .shadow(10.dp, RoundedCornerShape(24.dp), clip = false, ambientColor = Glass.NavShadow, spotColor = Glass.NavShadow)
+                    .shadow(8.dp, RoundedCornerShape(24.dp), clip = false, ambientColor = Color.Transparent, spotColor = Glass.NavShadow)
                     .clip(RoundedCornerShape(24.dp))
                     .background(Glass.NavPill)
                     .border(1.dp, Glass.NavEdge, RoundedCornerShape(24.dp)),
@@ -496,7 +528,7 @@ fun GlassInput(
 
 /** 小工具：实底卡片修饰（Miuix 卡片：大圆角、无描边、轻投影） */
 fun Modifier.miuixCard(radius: Dp = 22.dp): Modifier = this
-    .shadow(6.dp, RoundedCornerShape(radius), clip = false, ambientColor = Color(0x40000000), spotColor = Color(0x66000000))
+    .shadow(5.dp, RoundedCornerShape(radius), clip = false, ambientColor = Color.Transparent, spotColor = Glass.Shadow)
     .clip(RoundedCornerShape(radius))
     .background(Glass.card)
 

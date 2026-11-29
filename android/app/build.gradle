@@ -75,6 +75,8 @@ dependencies {
     implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0'
     // 扫码登录：把 Steam 的 qrChallengeUrl 画成二维码
     implementation 'com.google.zxing:core:3.5.3'
+    // 真·背景模糊（液态玻璃）：把下层内容渲染成 RenderEffect 再画到玻璃层上
+    implementation 'dev.chrisbanes.haze:haze:1.2.2'
 }
 
 

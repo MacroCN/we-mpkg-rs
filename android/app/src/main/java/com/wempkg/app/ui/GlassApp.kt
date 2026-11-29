@@ -50,6 +50,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import dev.chrisbanes.haze.HazeState
+import dev.chrisbanes.haze.hazeSource
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.ComposeView
@@ -227,6 +229,7 @@ fun GlassApp(baseUrl: String) {
     GlassTheme {
         // 四个页面放进横向 Pager：左右滑动切换（对齐 IT 之家的 ViewPager2 行为）
         val pager = rememberPagerState(pageCount = { 4 })
+        val navHaze = remember { HazeState() }
         val pageScope = rememberCoroutineScope()
         // 翻页时底栏一定回到可见（工坊上滑隐藏过的话，切页后得能看到导航）
         LaunchedEffect(pager.settledPage) { GlassBridge.navVisible = true }
@@ -244,7 +247,8 @@ fun GlassApp(baseUrl: String) {
                 Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
                     HorizontalPager(
                         state = pager,
-                        modifier = Modifier.fillMaxSize(),
+                        // hazeSource：把整块内容当作玻璃的背景源，底栏用它做实时背景模糊
+                        modifier = Modifier.fillMaxSize().hazeSource(navHaze),
                     ) { page ->
                     key(serverUrl) {
                         when (page) {
@@ -282,6 +286,7 @@ fun GlassApp(baseUrl: String) {
                                 GlassBridge.navVisible = true
                                 pageScope.launch { pager.animateScrollToPage(target) }
                             },
+                            haze = navHaze,
                             items = listOf(
                                 "◈" to t("工坊", "Workshop"),
                                 "↓" to t("任务", "Jobs"),
