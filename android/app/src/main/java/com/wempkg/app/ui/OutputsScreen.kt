@@ -73,7 +73,7 @@ fun OutputsScreen() {
             }
             sel = sel.filter { n -> files.any { it.name == n } }.toSet()
         } catch (e: Exception) {
-            error = e.message ?: "成品目录读取失败"
+            error = e.message ?: t("成品目录读取失败","Failed to read the output folder")
         } finally {
             loading = false
         }
@@ -81,17 +81,17 @@ fun OutputsScreen() {
 
     Column(Modifier.fillMaxSize()) {
         GlassHeader(
-            "成品库",
-            if (loading) "读取中…" else "共 ${files.size} 个 · 合计 ${sizeText(files.sumOf { it.size })}",
+            t("成品库","Library"),
+            if (loading) t("读取中…","Loading…") else t("共 ${files.size} 个 · 合计 ${sizeText(files.sumOf { it.size })}","${files.size} files · ${sizeText(files.sumOf { it.size })}"),
         ) {
             if (files.isNotEmpty()) {
-                GlassButton(if (selectMode) "完成" else "选择") {
+                GlassButton(if (selectMode) t("完成","Done") else t("选择","Select")) {
                     selectMode = !selectMode
                     if (!selectMode) sel = emptySet()
                 }
                 Spacer(Modifier.width(8.dp))
             }
-            GlassButton("刷新", enabled = !loading) { tick++ }
+            GlassButton(t("刷新","Refresh"), enabled = !loading) { tick++ }
         }
 
         if (selectMode) {
@@ -101,12 +101,12 @@ fun OutputsScreen() {
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 GlassChoiceChip(
-                    if (sel.size == files.size && files.isNotEmpty()) "取消全选" else "全选",
+                    if (sel.size == files.size && files.isNotEmpty()) t("取消全选","Unselect all") else t("全选","Select all"),
                     false,
                 ) {
                     sel = if (sel.size == files.size) emptySet() else files.map { it.name }.toSet()
                 }
-                Text("已选 ${sel.size} 项", color = Glass.InkFaint, fontSize = 11.sp)
+                Text(t("已选 ${sel.size} 项","${sel.size} selected"), color = Glass.InkFaint, fontSize = 11.sp)
             }
         }
 
@@ -116,7 +116,7 @@ fun OutputsScreen() {
                     GlassButton("重试", primary = true) { tick++ }
                 }
                 files.isEmpty() && !loading -> GlassHint(
-                    "还没有成品。任务跑完后 mpkg 会出现在这里" + if (dir.isNotBlank()) "（$dir）" else "。",
+                    t("还没有成品。任务跑完后 mpkg 会出现在这里","No files yet. mpkg output shows up here after a job finishes") + if (dir.isNotBlank()) "（$dir）" else "。",
                     Modifier.padding(16.dp),
                 )
                 else -> LazyColumn(
@@ -133,11 +133,11 @@ fun OutputsScreen() {
                                 sel = if (f.name in sel) sel - f.name else sel + f.name
                             },
                             onImport = {
-                                val msg = Native.get()?.openMpkg("$dir/${f.name}") ?: "当前环境不支持导入"
+                                val msg = Native.get()?.openMpkg("$dir/${f.name}") ?: t("当前环境不支持导入","Not supported here")
                                 Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                             },
                             onOpen = {
-                                val msg = Native.get()?.openFile("$dir/${f.name}") ?: "当前环境不支持打开"
+                                val msg = Native.get()?.openFile("$dir/${f.name}") ?: t("当前环境不支持打开","Not supported here")
                                 Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                             },
                             onDelete = {
@@ -156,9 +156,9 @@ fun OutputsScreen() {
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text("已选 ${sel.size} 项", color = Glass.InkDim, fontSize = 12.sp, modifier = Modifier.weight(1f))
-                GlassButton("清空") { sel = emptySet() }
-                GlassButton(if (busy) "删除中…" else "删除", primary = true, enabled = !busy) {
+                Text(t("已选 ${sel.size} 项","${sel.size} selected"), color = Glass.InkDim, fontSize = 12.sp, modifier = Modifier.weight(1f))
+                GlassButton(t("清空","Clear")) { sel = emptySet() }
+                GlassButton(if (busy) t("删除中…","Deleting…") else t("删除","Delete"), primary = true, enabled = !busy) {
                     confirmDelete = true
                 }
             }
@@ -170,11 +170,11 @@ fun OutputsScreen() {
         AlertDialog(
             onDismissRequest = { if (!busy) confirmDelete = false },
             containerColor = Glass.cardHigh,
-            title = { Text("删除 ${names.size} 个文件？", color = Glass.Ink) },
+            title = { Text(t("删除 ${names.size} 个文件？","Delete ${names.size} file(s)?"), color = Glass.Ink) },
             text = {
                 Text(
-                    "将从输出目录永久删除：" + names.take(3).joinToString("、") +
-                        if (names.size > 3) " 等 ${names.size} 个" else "",
+                    t("将从输出目录永久删除：","Permanently delete from the output folder: ") + names.take(3).joinToString("、") +
+                        if (names.size > 3) t(" 等 ${names.size} 个"," and ${names.size} total") else "",
                     color = Glass.InkDim,
                 )
             },
@@ -191,21 +191,21 @@ fun OutputsScreen() {
                                 val bad = r.arrOf("failed")?.length() ?: 0
                                 Toast.makeText(
                                     context,
-                                    if (bad == 0) "已删除 $ok 个文件" else "删除 $ok 个，失败 $bad 个",
+                                    if (bad == 0) t("已删除 $ok 个文件","Deleted $ok file(s)") else t("删除 $ok 个，失败 $bad 个","Deleted $ok, failed $bad"),
                                     Toast.LENGTH_SHORT,
                                 ).show()
                                 sel = emptySet()
                                 selectMode = false
                                 tick++
                             } catch (e: Exception) {
-                                Toast.makeText(context, e.message ?: "删除失败", Toast.LENGTH_SHORT).show()
+                                Toast.makeText(context, e.message ?: t("删除失败","Delete failed"), Toast.LENGTH_SHORT).show()
                             } finally {
                                 busy = false
                                 confirmDelete = false
                             }
                         }
                     },
-                ) { Text(if (busy) "删除中…" else "删除", color = Glass.Danger) }
+                ) { Text(if (busy) t("删除中…","Deleting…") else t("删除","Delete"), color = Glass.Danger) }
             },
             dismissButton = {
                 TextButton(onClick = { confirmDelete = false }) { Text("取消", color = Glass.InkDim) }
@@ -256,9 +256,9 @@ private fun OutputCard(
             if (!selecting) {
                 Spacer(Modifier.height(10.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    GlassButton("导入", primary = true, onClick = onImport)
-                    GlassButton("打开", onClick = onOpen)
-                    GlassButton("删除", onClick = onDelete)
+                    GlassButton(t("导入","Import"), primary = true, onClick = onImport)
+                    GlassButton(t("打开","Open"), onClick = onOpen)
+                    GlassButton(t("删除","Delete"), onClick = onDelete)
                 }
             }
         }
@@ -266,7 +266,7 @@ private fun OutputCard(
 }
 
 private fun sizeText(bytes: Long): String = when {
-    bytes <= 0 -> "未知大小"
+    bytes <= 0 -> t("未知大小","Unknown size")
     bytes < 1024 * 1024 -> String.format(Locale.US, "%.0f KB", bytes / 1024.0)
     bytes < 1024L * 1024 * 1024 -> String.format(Locale.US, "%.1f MB", bytes / 1024.0 / 1024.0)
     else -> String.format(Locale.US, "%.2f GB", bytes / 1024.0 / 1024.0 / 1024.0)

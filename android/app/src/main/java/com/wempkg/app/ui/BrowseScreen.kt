@@ -55,8 +55,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLEncoder
 
-private val SORTS = listOf("trend" to "热门", "recent" to "最新", "updated" to "更新", "top" to "订阅最多")
-private val DAYS = listOf(7 to "7 天", 30 to "30 天", 90 to "3 个月", 0 to "全部")
+private val SORTS = listOf("trend" to t("热门","Trending"), "recent" to t("最新","Newest"), "updated" to t("更新","Updated"), "top" to t("订阅最多","Most subscribed"))
+private val DAYS = listOf(7 to t("7 天","7 days"), 30 to t("30 天","30 days"), 90 to t("3 个月","3 months"), 0 to t("全部","All"))
 
 /** 详情缓存：同一张卡第二次点开秒开 */
 private val detailCache = HashMap<String, ShopItem>()
@@ -145,15 +145,15 @@ fun BrowseScreen() {
             }
             if (items.isEmpty()) error = res.str("error")
         } catch (e: Exception) {
-            error = e.message ?: "无法连接本地服务"
+            error = e.message ?: t("无法连接本地服务","Can't reach the local service")
         } finally {
             loading = false
         }
     }
 
     Column(Modifier.fillMaxSize()) {
-        GlassHeader("创意工坊", "we-mpkg-rs") {
-            GlassButton(if (loading) "加载中" else "刷新", enabled = !loading) { tick++ }
+        GlassHeader(t("创意工坊","Workshop"), "we-mpkg-rs") {
+            GlassButton(if (loading) t("加载中","Loading…") else t("刷新","Refresh"), enabled = !loading) { tick++ }
         }
         if (needLogin) {
             Row(
@@ -165,9 +165,9 @@ fun BrowseScreen() {
                     .padding(horizontal = 12.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text("未登录 Steam，工坊可能加载失败", color = Glass.InkDim, fontSize = 11.sp, modifier = Modifier.weight(1f))
+                Text(t("未登录 Steam，工坊可能加载失败","Not signed in — Workshop may fail to load"), color = Glass.InkDim, fontSize = 11.sp, modifier = Modifier.weight(1f))
                 Text(
-                    "去登录",
+                    t("去登录","Sign in"),
                     color = Glass.Blue,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.SemiBold,
@@ -188,7 +188,7 @@ fun BrowseScreen() {
             }
             Spacer(Modifier.width(2.dp))
             GlassChoiceChip(
-                if (pickedCount(picked) > 0) "筛选 ·${pickedCount(picked)} ▾" else "筛选 ▾",
+                if (pickedCount(picked) > 0) t("筛选 ·${pickedCount(picked)} ▾","Filters ·${pickedCount(picked)} ▾") else t("筛选 ▾","Filters ▾"),
                 showFilters,
             ) { showFilters = !showFilters }
             if (sort == "trend") {
@@ -217,9 +217,9 @@ fun BrowseScreen() {
         Box(Modifier.weight(1f)) {
             when {
                 error != null && items.isEmpty() -> GlassHint(error!!, Modifier.padding(16.dp)) {
-                    GlassButton("重试", primary = true) { tick++ }
+                    GlassButton(t("重试","Retry"), primary = true) { tick++ }
                 }
-                items.isEmpty() && !loading -> GlassHint("没有符合条件的作品", Modifier.padding(16.dp))
+                items.isEmpty() && !loading -> GlassHint(t("没有符合条件的作品","No matching items"), Modifier.padding(16.dp))
                 else -> LazyVerticalGrid(
                     columns = GridCells.Fixed(2),
                     Modifier.fillMaxSize(),
@@ -239,7 +239,7 @@ fun BrowseScreen() {
                                     val err = queueJob(item, isWebItem(item), "high")
                                     Toast.makeText(
                                         context,
-                                        if (err.isEmpty()) "已加入下载队列：${item.title}" else "提交失败：$err",
+                                        if (err.isEmpty()) t("已加入下载队列：${item.title}","Queued: ${item.title}") else t("提交失败：$err","Failed: $err"),
                                         Toast.LENGTH_SHORT,
                                     ).show()
                                 }
@@ -250,7 +250,7 @@ fun BrowseScreen() {
                 }
             }
             if (loading && items.isNotEmpty()) {
-                Text("刷新中…", color = Glass.InkFaint, fontSize = 11.sp, modifier = Modifier.padding(14.dp))
+                Text(t("刷新中…","Refreshing…"), color = Glass.InkFaint, fontSize = 11.sp, modifier = Modifier.padding(14.dp))
             }
             if (pickedItems.isNotEmpty()) {
                 Row(
@@ -266,16 +266,16 @@ fun BrowseScreen() {
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     Column(Modifier.weight(1f)) {
-                        Text("已选 ${pickedItems.size} 项", color = Glass.InkDim, fontSize = 12.sp)
+                        Text(t("已选 ${pickedItems.size} 项","${pickedItems.size} selected"), color = Glass.InkDim, fontSize = 12.sp)
                         Spacer(Modifier.height(6.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            listOf("smooth" to "流畅", "balanced" to "均衡", "high" to "高画质").forEach { (k, label) ->
+                            listOf("smooth" to t("流畅","Smooth"), "balanced" to t("均衡","Balanced"), "high" to t("高画质","High")).forEach { (k, label) ->
                                 GlassChoiceChip(label, batchPreset == k) { batchPreset = k }
                             }
                         }
                     }
-                    GlassButton("清空") { pickedItems.clear() }
-                    GlassButton(if (batchBusy) "提交中…" else "打包下载", primary = true, enabled = !batchBusy) {
+                    GlassButton(t("清空","Clear")) { pickedItems.clear() }
+                    GlassButton(if (batchBusy) t("提交中…","Submitting…") else t("打包下载","Download"), primary = true, enabled = !batchBusy) {
                         val list = pickedItems.values.toList()
                         batchBusy = true
                         scope.launch {
@@ -289,7 +289,7 @@ fun BrowseScreen() {
                             pickedItems.clear()
                             Toast.makeText(
                                 context,
-                                if (fail == 0) "已加入 $ok 个下载任务" else "成功 $ok 个，失败 $fail 个",
+                                if (fail == 0) t("已加入 $ok 个下载任务","Queued $ok jobs") else t("成功 $ok 个，失败 $fail 个","$ok ok, $fail failed"),
                                 Toast.LENGTH_SHORT,
                             ).show()
                         }
@@ -306,21 +306,21 @@ fun BrowseScreen() {
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            GlassButton("‹ 上一页", enabled = page > 1 && !loading) {
+            GlassButton(t("‹ 上一页","‹ Prev"), enabled = page > 1 && !loading) {
                 page = (page - depth).coerceAtLeast(1)
                 tick++
             }
             Column(Modifier.weight(1f)) {
                 Text(
-                    if (total > 0) "第 $page 页起 · 共 $total 条" else "第 $page 页起",
+                    if (total > 0) t("第 $page 页起 · 共 $total 条","from page $page · $total total") else t("第 $page 页起","from page $page"),
                     color = Glass.InkFaint,
                     fontSize = 10.sp,
                 )
             }
-            listOf(1 to "1 页", 3 to "3 页", 5 to "5 页").forEach { (v, label) ->
+            listOf(1 to t("1 页","1 pg"), 3 to t("3 页","3 pg"), 5 to t("5 页","5 pg")).forEach { (v, label) ->
                 GlassChoiceChip(label, depth == v) { depth = v; page = 1; tick++ }
             }
-            GlassButton("下一页 ›", enabled = !loading && items.size >= 30) {
+            GlassButton(t("下一页 ›","Next ›"), enabled = !loading && items.size >= 30) {
                 page += depth
                 tick++
             }
@@ -405,7 +405,7 @@ private fun SearchBar(value: String, onValueChange: (String) -> Unit) {
         Text("⌕", color = Glass.InkFaint, fontSize = 15.sp)
         Spacer(Modifier.width(8.dp))
         Box(Modifier.weight(1f)) {
-            if (value.isEmpty()) Text("搜索名称 / 作者 / 关键词", color = Glass.InkFaint, fontSize = 13.sp)
+            if (value.isEmpty()) Text(t("搜索名称 / 作者 / 关键词","Search title, author, keyword…"), color = Glass.InkFaint, fontSize = 13.sp)
             BasicTextField(
                 value = value,
                 onValueChange = onValueChange,
@@ -438,9 +438,9 @@ private fun FilterPanel(
             .padding(horizontal = 14.dp, vertical = 10.dp),
     ) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            Text(if (groups.isEmpty()) "筛选条件加载中…" else "筛选", color = Glass.InkDim, fontSize = 11.sp)
+            Text(if (groups.isEmpty()) t("筛选条件加载中…","Loading filters…") else t("筛选","Filters"), color = Glass.InkDim, fontSize = 11.sp)
             if (pickedCount(picked) > 0) {
-                Text("清空", color = Glass.InkDim, fontSize = 11.sp, modifier = Modifier.clickable { onClear() })
+                Text(t("清空","Clear"), color = Glass.InkDim, fontSize = 11.sp, modifier = Modifier.clickable { onClear() })
             }
         }
         groups.forEach { g ->
@@ -455,7 +455,7 @@ private fun FilterPanel(
                     .padding(vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(g.label, color = Glass.Ink, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                Text(if (Lang.en) g.name else g.label, color = Glass.Ink, fontSize = 12.sp, fontWeight = FontWeight.Medium)
                 if (n > 0) {
                     Spacer(Modifier.width(6.dp))
                     Text("$n", color = Glass.Blue, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
@@ -470,7 +470,7 @@ private fun FilterPanel(
                 ) {
                     g.tags.forEach { (label, name) ->
                         GlassChoiceChip(
-                            label,
+                            if (Lang.en) name else label,
                             picked[g.name]?.contains(name) == true,
                             Modifier.widthIn(max = 150.dp),
                         ) { onToggle(g.name, name) }
@@ -546,8 +546,8 @@ private fun ShopCard(
             )
             Spacer(Modifier.height(8.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                QuickBtn(if (picked) "已选" else "选择", picked, onPick)
-                QuickBtn("下载", false, onQuick)
+                QuickBtn(if (picked) t("已选","Selected") else t("选择","Select"), picked, onPick)
+                QuickBtn(t("下载","Get"), false, onQuick)
             }
         }
     }
@@ -577,11 +577,11 @@ private fun isWebItem(item: ShopItem): Boolean =
 private fun typeLabel(item: ShopItem): String {
     val t = item.tags.map { it.lowercase() }
     return when {
-        t.any { it == "web" || it.contains("网页") } -> "网页"
-        t.any { it == "video" || it.contains("视频") } -> "视频"
-        t.any { it == "scene" || it.contains("场景") } -> "场景"
-        t.any { it == "application" || it.contains("应用") } -> "应用"
-        else -> "壁纸"
+        t.any { it == "web" || it.contains("网页") } -> t("网页", "Web")
+        t.any { it == "video" || it.contains("视频") } -> t("视频", "Video")
+        t.any { it == "scene" || it.contains("场景") } -> t("场景", "Scene")
+        t.any { it == "application" || it.contains("应用") } -> t("应用", "App")
+        else -> t("壁纸", "Wallpaper")
     }
 }
 
@@ -595,9 +595,9 @@ private suspend fun queueJob(item: ShopItem, raw: Boolean, preset: String): Stri
             .put("preset", preset)
             .put("preserveAudio", raw)
         val r = Api.post("/api/jobs", body)
-        if (r.has("jobId")) "" else r.str("error").ifEmpty { "提交失败" }
+        if (r.has("jobId")) "" else r.str("error").ifEmpty { t("提交失败","Submit failed") }
     } catch (e: Exception) {
-        e.message ?: "提交失败"
+        e.message ?: t("提交失败","Submit failed")
     }
 }
 
@@ -634,13 +634,13 @@ private fun ShopDetail(card: ShopItem, onClose: () -> Unit) {
                         .aspectRatio(16f / 10f)
                         .background(Color(0xFF0B0C10)),
                 )
-                Box(Modifier.padding(12.dp)) { GlassButton("关闭") { onClose() } }
+                Box(Modifier.padding(12.dp)) { GlassButton(t("关闭","Close")) { onClose() } }
             }
             Column(Modifier.padding(horizontal = 18.dp, vertical = 14.dp)) {
                 Text(item.title, color = Glass.Ink, fontSize = 20.sp, fontWeight = FontWeight.Bold)
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    "订阅 ${item.subscriptions} · ${sizeText(item.fileSize)}" +
+                    t("订阅 ${item.subscriptions} · ${sizeText(item.fileSize)}","Subs ${item.subscriptions} · ${sizeText(item.fileSize)}") +
                         if (item.author.isNotBlank()) " · ${item.author}" else "",
                     color = Glass.InkFaint,
                     fontSize = 12.sp,
@@ -657,18 +657,18 @@ private fun ShopDetail(card: ShopItem, onClose: () -> Unit) {
                 }
 
                 Spacer(Modifier.height(18.dp))
-                Text("打包选项", color = Glass.InkFaint, fontSize = 11.sp)
+                Text(t("打包选项","Pack options"), color = Glass.InkFaint, fontSize = 11.sp)
                 Spacer(Modifier.height(8.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf("smooth" to "流畅", "balanced" to "均衡", "high" to "高画质").forEach { (k, label) ->
+                    listOf("smooth" to t("流畅","Smooth"), "balanced" to t("均衡","Balanced"), "high" to t("高画质","High")).forEach { (k, label) ->
                         GlassChoiceChip(label, !raw && preset == k) { raw = false; preset = k }
                     }
                 }
                 Spacer(Modifier.height(8.dp))
-                GlassChoiceChip("下载原始资源（zip）", raw) { raw = true }
+                GlassChoiceChip(t("下载原始资源（zip）","Raw resources (zip)"), raw) { raw = true }
 
                 Spacer(Modifier.height(18.dp))
-                GlassButton(if (busy) "提交中…" else if (raw) "导出原始资源" else "打包下载", primary = true, enabled = !busy) {
+                GlassButton(if (busy) t("提交中…","Submitting…") else if (raw) t("导出原始资源","Export raw") else t("打包下载","Download"), primary = true, enabled = !busy) {
                     busy = true
                     scope.launch {
                         try {
@@ -679,10 +679,10 @@ private fun ShopDetail(card: ShopItem, onClose: () -> Unit) {
                                 .put("preset", preset)
                                 .put("preserveAudio", raw)
                             val r = Api.post("/api/jobs", body)
-                            val msg = if (r.has("jobId")) "已加入下载队列" else r.str("error").ifEmpty { "提交失败" }
+                            val msg = if (r.has("jobId")) t("已加入下载队列","Queued") else r.str("error").ifEmpty { t("提交失败","Submit failed") }
                             Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                         } catch (e: Exception) {
-                            Toast.makeText(context, e.message ?: "提交失败", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(context, e.message ?: t("提交失败","Submit failed"), Toast.LENGTH_SHORT).show()
                         } finally {
                             busy = false
                         }
@@ -694,7 +694,7 @@ private fun ShopDetail(card: ShopItem, onClose: () -> Unit) {
 }
 
 private fun sizeText(bytes: Long): String = when {
-    bytes <= 0 -> "未知大小"
+    bytes <= 0 -> t("未知大小","Unknown size")
     bytes < 1024 * 1024 -> String.format("%.0f KB", bytes / 1024.0)
     bytes < 1024L * 1024 * 1024 -> String.format("%.1f MB", bytes / 1024.0 / 1024.0)
     else -> String.format("%.2f GB", bytes / 1024.0 / 1024.0 / 1024.0)

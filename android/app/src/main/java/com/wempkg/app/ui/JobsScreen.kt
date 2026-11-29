@@ -78,12 +78,12 @@ fun JobsScreen() {
         val queued = jobs.count { it.state == "queued" }
         val done = jobs.count { it.state == "done" }
         GlassHeader(
-            "下载任务",
-            if (!connected) "连接下载中心…"
-            else "进行中 $running · 排队 $queued · 已完成 $done",
+            t("下载任务","Downloads"),
+            if (!connected) t("连接下载中心…","Connecting to download center…")
+            else t("进行中 $running · 排队 $queued · 已完成 $done","$running running · $queued queued · $done done"),
         ) {
             if (running + queued > 0) {
-                GlassButton("全部暂停") {
+                GlassButton(t("全部暂停","Pause all")) {
                     scope.launch {
                         jobs.filter { it.state == "downloading" || it.state == "packing" || it.state == "queued" }
                             .forEach { runCatching { Api.post("/api/jobs/${it.id}/pause") } }
@@ -91,7 +91,7 @@ fun JobsScreen() {
                 }
                 Spacer(Modifier.width(8.dp))
             }
-            GlassButton("清空已完成") {
+            GlassButton(t("清空已完成","Clear finished")) {
                 scope.launch {
                     jobs.filter { it.state == "done" || it.state == "failed" || it.state == "cancelled" }
                         .forEach { runCatching { Api.post("/api/jobs/${it.id}/forget") } }
@@ -101,7 +101,7 @@ fun JobsScreen() {
         Box(Modifier.weight(1f)) {
             when {
                 error != null && jobs.isEmpty() -> GlassHint(error!!, Modifier.padding(16.dp))
-                jobs.isEmpty() -> GlassHint("还没有任务。去工坊挑一张壁纸吧。", Modifier.padding(16.dp))
+                jobs.isEmpty() -> GlassHint(t("还没有任务。去工坊挑一张壁纸吧。","No jobs yet — pick something in Workshop."), Modifier.padding(16.dp))
                 else -> LazyColumn(
                     Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 16.dp),
@@ -122,9 +122,9 @@ fun JobsScreen() {
                             },
                             onOpen = { mode, path ->
                                 val msg = if (mode == "mpkg") {
-                                    Native.get()?.openMpkg(path) ?: "当前环境不支持导入"
+                                    Native.get()?.openMpkg(path) ?: t("当前环境不支持导入","Not supported here")
                                 } else {
-                                    Native.get()?.openFile(path) ?: "当前环境不支持打开文件"
+                                    Native.get()?.openFile(path) ?: t("当前环境不支持打开文件","Not supported here")
                                 }
                                 Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                             },
@@ -166,34 +166,34 @@ private fun JobCard(
         when (job.state) {
             "done" -> {
                 Spacer(Modifier.height(10.dp))
-                Text(job.outFile.ifEmpty { "成品已导出" }, color = Glass.Ok, fontSize = 11.sp, maxLines = 1)
+                Text(job.outFile.ifEmpty { t("成品已导出","Exported") }, color = Glass.Ok, fontSize = 11.sp, maxLines = 1)
                 if (job.outPath.isNotBlank()) {
                     Spacer(Modifier.height(10.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         if (job.outPath.endsWith(".mpkg")) {
-                            GlassButton("导入壁纸引擎", primary = true) { onOpen("mpkg", job.outPath) }
+                            GlassButton(t("导入壁纸引擎","Import to Wallpaper Engine"), primary = true) { onOpen("mpkg", job.outPath) }
                         }
-                        GlassButton("打开文件") { onOpen("file", job.outPath) }
+                        GlassButton(t("打开文件","Open file")) { onOpen("file", job.outPath) }
                     }
                 }
             }
             "failed", "cancelled" -> {
                 Spacer(Modifier.height(10.dp))
-                GlassButton("重试") { onAction("retry") }
+                GlassButton(t("重试","Retry")) { onAction("retry") }
             }
             else -> {
                 Spacer(Modifier.height(10.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (job.paused) GlassButton("继续") { onAction("resume") }
-                    else GlassButton("暂停") { onAction("pause") }
-                    GlassButton("取消") { onAction("cancel") }
+                    if (job.paused) GlassButton(t("继续","Resume")) { onAction("resume") }
+                    else GlassButton(t("暂停","Pause")) { onAction("pause") }
+                    GlassButton(t("取消","Cancel")) { onAction("cancel") }
                 }
             }
         }
 
         if (expanded) {
             Spacer(Modifier.height(12.dp))
-            Text("日志", color = Glass.InkFaint, fontSize = 11.sp)
+            Text(t("日志","Log"), color = Glass.InkFaint, fontSize = 11.sp)
             Spacer(Modifier.height(6.dp))
             Box(
                 Modifier
@@ -204,7 +204,7 @@ private fun JobCard(
             ) {
                 val tail = job.logs.takeLast(30)
                 Text(
-                    if (tail.isEmpty()) "（暂无日志）" else tail.joinToString("\n"),
+                    if (tail.isEmpty()) t("（暂无日志）","(no log)") else tail.joinToString("\n"),
                     color = Glass.InkDim,
                     fontSize = 10.sp,
                     fontFamily = FontFamily.Monospace,
@@ -235,12 +235,12 @@ private fun ProgressBar(percent: Int) {
 }
 
 private fun stateText(job: Job): String = when (job.state) {
-    "queued" -> "排队中 · ${job.detail}"
-    "downloading" -> "下载中 · ${job.detail}"
-    "packing" -> "打包中 · ${job.detail}"
-    "done" -> "已完成"
-    "failed" -> "失败"
-    "cancelled" -> "已取消"
+    "queued" -> t("排队中", "Queued") + " · ${job.detail}"
+    "downloading" -> t("下载中", "Downloading") + " · ${job.detail}"
+    "packing" -> t("打包中", "Packing") + " · ${job.detail}"
+    "done" -> t("已完成", "Done")
+    "failed" -> t("失败", "Failed")
+    "cancelled" -> t("已取消", "Cancelled")
     else -> "${job.state} · ${job.detail}"
 }
 

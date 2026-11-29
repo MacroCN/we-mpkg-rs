@@ -49,6 +49,8 @@ fun SettingsScreen(
     onServerChange: (String) -> Unit,
     themeMode: String = "auto",
     onThemeMode: (String) -> Unit = {},
+    langEn: Boolean = false,
+    onLang: (Boolean) -> Unit = {},
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -106,11 +108,11 @@ fun SettingsScreen(
             login = r
             if (r.str("state") == "done") {
                 runCatching { settings = Api.get("/api/settings") }
-                hint = "✔ 已登录：" + r.str("accountName").ifEmpty { "未知账号" }
+                hint = "✔ 已登录：" + r.str("accountName").ifEmpty { t("未知账号","Unknown account") }
                 break
             }
             if (r.str("state") == "failed") {
-                hint = "✘ " + r.str("error").ifEmpty { "登录失败" }
+                hint = "✘ " + r.str("error").ifEmpty { t("登录失败","Sign-in failed") }
                 break
             }
         }
@@ -129,10 +131,10 @@ fun SettingsScreen(
     }
 
     Column(Modifier.fillMaxSize()) {
-        GlassHeader("设置", "3.1.0-beta · Compose") {}
+        GlassHeader(t("设置","Settings"), "3.1.0-beta · Compose") {}
         val d = settings
         if (d == null) {
-            GlassHint(loadError ?: "读取中…", Modifier.padding(16.dp)) {
+            GlassHint(loadError ?: t("读取中…","Loading…"), Modifier.padding(16.dp)) {
                 GlassButton("重试", primary = true) {
                     scope.launch { runCatching { refresh() }.onFailure { loadError = it.message } }
                 }
@@ -148,9 +150,9 @@ fun SettingsScreen(
         ) {
             // ---- 运行模式（原启动页的职责收进来）----
             GlassPanel(Modifier.fillMaxWidth(), padding = PaddingValues(16.dp)) {
-                SectionTitle("运行模式")
+                SectionTitle(t("运行模式","Mode"))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    GlassChoiceChip("本地", isLocal && !showRemote) {
+                    GlassChoiceChip(t("本地","Local"), isLocal && !showRemote) {
                         showRemote = false
                         if (!isLocal) {
                             Native.get()?.startLocal()
@@ -160,10 +162,10 @@ fun SettingsScreen(
                     GlassChoiceChip("远程", showRemote) { showRemote = true }
                 }
                 Spacer(Modifier.height(10.dp))
-                InfoRow("当前地址", currentUrl)
+                InfoRow(t("当前地址","Current URL"), currentUrl)
                 if (showRemote) {
                     Spacer(Modifier.height(10.dp))
-                    GlassInput(remoteUrl, { remoteUrl = it }, "电脑端地址，如 http://192.168.1.5:3090")
+                    GlassInput(remoteUrl, { remoteUrl = it }, t("电脑端地址，如 http://192.168.1.5:3090","Remote address, e.g. http://192.168.1.5:3090"))
                     Spacer(Modifier.height(8.dp))
                     GlassInput(remoteToken, { remoteToken = it }, "远程访问 token（可留空）", password = true)
                     Spacer(Modifier.height(10.dp))
@@ -174,30 +176,30 @@ fun SettingsScreen(
                     }
                 } else {
                     Spacer(Modifier.height(6.dp))
-                    Text("本地模式：手机自己跑 Node + 打包引擎；要连电脑就在上面切「远程」。", color = Glass.InkFaint, fontSize = 11.sp)
+                    Text(t("本地模式：手机自己跑 Node + 打包引擎；要连电脑就在上面切「远程」。","Local: the phone runs Node and the packer itself. Switch to Remote to use a PC."), color = Glass.InkFaint, fontSize = 11.sp)
                 }
             }
 
             // ---- 账号 ----
             GlassPanel(Modifier.fillMaxWidth(), padding = PaddingValues(16.dp)) {
-                SectionTitle("Steam 账号")
+                SectionTitle(t("Steam 账号","Steam account"))
                 val loggedIn = d.optBoolean("hasToken", false) || login?.optBoolean("hasToken", false) == true
                 if (loggedIn) {
-                    InfoRow("状态", "已登录")
-                    InfoRow("账号", d.str("accountName").ifEmpty { login?.str("accountName").orEmpty().ifEmpty { "—" } })
+                    InfoRow(t("状态","Status"), t("已登录","Signed in"))
+                    InfoRow(t("账号","Account"), d.str("accountName").ifEmpty { login?.str("accountName").orEmpty().ifEmpty { "—" } })
                     Spacer(Modifier.height(10.dp))
-                    GlassButton("退出登录") {
+                    GlassButton(t("退出登录","Sign out")) {
                         scope.launch {
                             runCatching { Api.post("/api/logout") }
-                                .onSuccess { hint = "已退出登录"; qrUrl = null; refresh() }
+                                .onSuccess { hint = t("已退出登录","Signed out"); qrUrl = null; refresh() }
                                 .onFailure { hint = "✘ " + it.message }
                         }
                     }
                 } else {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        GlassChoiceChip("扫码登录", mode == "qr") { mode = "qr"; hint = null }
-                        GlassChoiceChip("账号密码", mode == "password") { mode = "password"; hint = null }
-                        GlassChoiceChip("导入凭据", mode == "token") { mode = "token"; hint = null }
+                        GlassChoiceChip(t("扫码登录","QR sign-in"), mode == "qr") { mode = "qr"; hint = null }
+                        GlassChoiceChip(t("账号密码","Password sign-in"), mode == "password") { mode = "password"; hint = null }
+                        GlassChoiceChip(t("导入凭据","Import credential"), mode == "token") { mode = "token"; hint = null }
                     }
                     Spacer(Modifier.height(12.dp))
 
@@ -205,7 +207,7 @@ fun SettingsScreen(
                         "qr" -> {
                             val url = qrUrl
                             if (url == null) {
-                                GlassButton("生成登录二维码", primary = true, enabled = !busy) {
+                                GlassButton(t("生成登录二维码","Generate QR"), primary = true, enabled = !busy) {
                                     busy = true
                                     scope.launch {
                                         val r = runCatching { Api.post("/api/login/start") }.getOrNull()
@@ -213,9 +215,9 @@ fun SettingsScreen(
                                         if (u.isNotEmpty()) {
                                             qrUrl = u
                                             login = JSONObject().put("state", "pending")
-                                            hint = "用 Steam App 扫码确认"
+                                            hint = t("用 Steam App 扫码确认","Scan with the Steam app")
                                         } else {
-                                            hint = "✘ " + (r?.str("error").orEmpty().ifEmpty { "生成失败" })
+                                            hint = "✘ " + (r?.str("error").orEmpty().ifEmpty { t("生成失败","Generation failed") })
                                         }
                                         busy = false
                                     }
@@ -235,14 +237,14 @@ fun SettingsScreen(
                         }
 
                         "password" -> {
-                            GlassInput(account, { account = it }, "Steam 账号")
+                            GlassInput(account, { account = it }, t("Steam 账号","Steam account"))
                             Spacer(Modifier.height(8.dp))
-                            GlassInput(password, { password = it }, "密码", password = true)
+                            GlassInput(password, { password = it }, t("密码","Password"), password = true)
                             if (state == "needCode") {
                                 Spacer(Modifier.height(8.dp))
-                                GlassInput(guardCode, { guardCode = it }, "Steam Guard 验证码")
+                                GlassInput(guardCode, { guardCode = it }, t("Steam Guard 验证码","Steam Guard code"))
                                 Spacer(Modifier.height(8.dp))
-                                GlassButton("提交验证码", primary = true, enabled = !busy) {
+                                GlassButton(t("提交验证码","Submit code"), primary = true, enabled = !busy) {
                                     busy = true
                                     scope.launch {
                                         val r = runCatching {
@@ -254,7 +256,7 @@ fun SettingsScreen(
                                 }
                             } else {
                                 Spacer(Modifier.height(10.dp))
-                                GlassButton("登录", primary = true, enabled = !busy) {
+                                GlassButton(t("登录","Sign in"), primary = true, enabled = !busy) {
                                     busy = true
                                     scope.launch {
                                         val r = runCatching {
@@ -269,7 +271,7 @@ fun SettingsScreen(
                                             login = JSONObject()
                                                 .put("state", r.str("state").ifEmpty { if (r.optBoolean("ok", false)) "pending" else "failed" })
                                                 .put("error", r.str("error"))
-                                            hint = if (r.optBoolean("ok", false)) "已提交，按提示确认" else "✘ " + r.str("error")
+                                            hint = if (r.optBoolean("ok", false)) t("已提交，按提示确认","Submitted — confirm on your phone") else "✘ " + r.str("error")
                                         }
                                         busy = false
                                     }
@@ -278,9 +280,9 @@ fun SettingsScreen(
                         }
 
                         else -> {
-                            GlassInput(tokenText, { tokenText = it }, "粘贴 token.json 的内容", singleLine = false, minHeight = 96.dp)
+                            GlassInput(tokenText, { tokenText = it }, t("粘贴 token.json 的内容","Paste the contents of token.json"), singleLine = false, minHeight = 96.dp)
                             Spacer(Modifier.height(10.dp))
-                            GlassButton("导入凭据", primary = true, enabled = tokenText.isNotBlank()) {
+                            GlassButton(t("导入凭据","Import credential"), primary = true, enabled = tokenText.isNotBlank()) {
                                 val msg = Native.get()?.importToken(tokenText.trim()) ?: "当前环境不支持导入"
                                 hint = msg
                                 if (msg.startsWith("✔")) {
@@ -299,9 +301,9 @@ fun SettingsScreen(
 
             // ---- 网络代理 ----
             GlassPanel(Modifier.fillMaxWidth(), padding = PaddingValues(16.dp)) {
-                SectionTitle("网络代理")
-                InfoRow("当前", d.str("proxy").ifEmpty { "跟随系统" })
-                InfoRow("系统代理", d.str("defaultProxy").ifEmpty { "—" })
+                SectionTitle(t("网络代理","Proxy"))
+                InfoRow(t("当前","Current"), d.str("proxy").ifEmpty { t("跟随系统","System") })
+                InfoRow(t("系统代理","System proxy"), d.str("defaultProxy").ifEmpty { "—" })
                 Spacer(Modifier.height(10.dp))
                 GlassInput(
                     proxyText ?: d.str("proxy"),
@@ -310,7 +312,7 @@ fun SettingsScreen(
                 )
                 Spacer(Modifier.height(10.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    GlassButton("保存", primary = true, enabled = !busy) {
+                    GlassButton(t("保存","Save"), primary = true, enabled = !busy) {
                         busy = true
                         scope.launch {
                             val value = proxyText ?: d.str("proxy")
@@ -324,7 +326,7 @@ fun SettingsScreen(
                             busy = false
                         }
                     }
-                    GlassButton("恢复默认", enabled = !busy) {
+                    GlassButton(t("恢复默认","Reset"), enabled = !busy) {
                         busy = true
                         scope.launch {
                             runCatching { Api.post("/api/settings", JSONObject().put("proxy", "")) }
@@ -337,14 +339,14 @@ fun SettingsScreen(
                             busy = false
                         }
                     }
-                    GlassButton("测试", enabled = !busy) {
+                    GlassButton(t("测试","Test"), enabled = !busy) {
                         busy = true
                         scope.launch {
                             val r = runCatching { Api.post("/api/proxy/test", JSONObject()) }.getOrNull()
                             proxyMsg = when {
                                 r == null -> "✘ 测试失败"
                                 r.optBoolean("ok", false) -> "✔ 可用：" + r.str("message")
-                                else -> "✘ " + r.str("error").ifEmpty { r.str("message").ifEmpty { "不可用" } }
+                                else -> "✘ " + r.str("error").ifEmpty { r.str("message").ifEmpty { t("不可用","Unavailable") } }
                             }
                             busy = false
                         }
@@ -355,13 +357,13 @@ fun SettingsScreen(
 
             // ---- 输出目录 ----
             GlassPanel(Modifier.fillMaxWidth(), padding = PaddingValues(16.dp)) {
-                SectionTitle("输出目录")
-                InfoRow("当前", d.str("outputDir").ifEmpty { "未设置" })
-                InfoRow("默认", d.str("defaultOutputDir"))
+                SectionTitle(t("输出目录","Output folder"))
+                InfoRow(t("当前","Current"), d.str("outputDir").ifEmpty { t("未设置","Not set") })
+                InfoRow(t("默认","Default"), d.str("defaultOutputDir"))
                 Spacer(Modifier.height(10.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    GlassButton("选择目录") { Native.get()?.pickFolder() }
-                    GlassButton("恢复默认", enabled = !busy) {
+                    GlassButton(t("选择目录","Choose folder")) { Native.get()?.pickFolder() }
+                    GlassButton(t("恢复默认","Reset"), enabled = !busy) {
                         val def = d.str("defaultOutputDir")
                         if (def.isBlank()) {
                             hint = "当前环境没有默认目录"
@@ -380,15 +382,15 @@ fun SettingsScreen(
 
             // ---- 下载节点 ----
             GlassPanel(Modifier.fillMaxWidth(), padding = PaddingValues(16.dp)) {
-                SectionTitle("下载节点")
+                SectionTitle(t("下载节点","Download nodes"))
                 Text(
-                    "下载按这里的延迟顺序走，节点失败自动换下一台。",
+                    t("下载按这里的延迟顺序走，节点失败自动换下一台。","Downloads follow this latency order and fail over to the next node."),
                     color = Glass.InkFaint,
                     fontSize = 11.sp,
                 )
                 Spacer(Modifier.height(8.dp))
                 if (cdnServers.isEmpty()) {
-                    Text("还没有测速结果，点「测速」开始。", color = Glass.InkFaint, fontSize = 11.sp)
+                    Text(t("还没有测速结果，点「测速」开始。","No results yet — tap Speed test."), color = Glass.InkFaint, fontSize = 11.sp)
                 } else {
                     cdnServers.take(8).forEach { (host, ms, ok) ->
                         Row(
@@ -401,9 +403,9 @@ fun SettingsScreen(
                     }
                 }
                 Spacer(Modifier.height(10.dp))
-                GlassButton(if (cdnTesting) "测速中…" else "测速", enabled = !cdnTesting) {
+                GlassButton(if (cdnTesting) t("测速中…","Testing…") else t("测速","Speed test"), enabled = !cdnTesting) {
                     cdnTesting = true
-                    cdnMsg = "正在测速，可能要点时间…"
+                    cdnMsg = t("正在测速，可能要点时间…","Testing — this can take a while…")
                     scope.launch {
                         val r = runCatching { Api.post("/api/cdn/test", JSONObject()) }.getOrNull()
                         cdnMsg = when {
@@ -423,26 +425,33 @@ fun SettingsScreen(
 
             // ---- 显示 ----
             GlassPanel(Modifier.fillMaxWidth(), padding = PaddingValues(16.dp)) {
-                SectionTitle("显示")
-                Text("界面外观", color = Glass.InkFaint, fontSize = 11.sp)
+                SectionTitle(t("显示","Display"))
+                Text(t("界面外观","Appearance"), color = Glass.InkFaint, fontSize = 11.sp)
                 Spacer(Modifier.height(8.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf("auto" to "跟随系统", "light" to "浅色", "dark" to "深色").forEach { (k, label) ->
+                    listOf("auto" to t("跟随系统","System"), "light" to t("浅色","Light"), "dark" to t("深色","Dark")).forEach { (k, label) ->
                         GlassChoiceChip(label, themeMode == k) { onThemeMode(k) }
                     }
                 }
+                Spacer(Modifier.height(12.dp))
+                Text(t("语言", "Language"), color = Glass.InkFaint, fontSize = 11.sp)
                 Spacer(Modifier.height(8.dp))
-                Text("只影响这台设备的界面颜色，不影响打包结果。", color = Glass.InkFaint, fontSize = 11.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    GlassChoiceChip("中文", !langEn) { onLang(false) }
+                    GlassChoiceChip("English", langEn) { onLang(true) }
+                }
+                Spacer(Modifier.height(8.dp))
+                Text(t("只影响这台设备的界面颜色，不影响打包结果。","Affects this device's UI only — not packing results."), color = Glass.InkFaint, fontSize = 11.sp)
             }
 
             // ---- 运行环境 ----
             GlassPanel(Modifier.fillMaxWidth(), padding = PaddingValues(16.dp)) {
-                SectionTitle("运行环境")
-                InfoRow("平台", d.str("platform"))
-                InfoRow("打包引擎", d.str("engine").ifEmpty { "未就绪" })
-                InfoRow("应用版本", com.wempkg.app.BuildConfig.VERSION_NAME)
+                SectionTitle(t("运行环境","Runtime"))
+                InfoRow(t("平台","Platform"), d.str("platform"))
+                InfoRow(t("打包引擎","Engine"), d.str("engine").ifEmpty { t("未就绪","Not ready") })
+                InfoRow(t("应用版本","App version"), com.wempkg.app.BuildConfig.VERSION_NAME)
                 Spacer(Modifier.height(10.dp))
-                GlassButton("检查更新", enabled = !busy) {
+                GlassButton(t("检查更新","Check update"), enabled = !busy) {
                     busy = true
                     scope.launch {
                         val r = runCatching { Api.get("/api/update/check") }.getOrNull()
@@ -458,29 +467,29 @@ fun SettingsScreen(
             }
 
             GlassPanel(Modifier.fillMaxWidth(), padding = PaddingValues(16.dp)) {
-                SectionTitle("关于")
-                InfoRow("版本", com.wempkg.app.BuildConfig.VERSION_NAME)
-                InfoRow("项目", "MacroCN/we-mpkg-rs")
+                SectionTitle(t("关于","About"))
+                InfoRow(t("版本","Version"), com.wempkg.app.BuildConfig.VERSION_NAME)
+                InfoRow(t("项目","Project"), "MacroCN/we-mpkg-rs")
                 Spacer(Modifier.height(8.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    GlassButton("下载页") {
+                    GlassButton(t("下载页","Releases")) {
                         openUrl(context, "https://github.com/MacroCN/we-mpkg-rs/releases")
                     }
-                    GlassButton("问题反馈") {
+                    GlassButton(t("问题反馈","Issues")) {
                         openUrl(context, "https://github.com/MacroCN/we-mpkg-rs/issues")
                     }
                 }
             }
 
             GlassPanel(Modifier.fillMaxWidth(), padding = PaddingValues(16.dp)) {
-                SectionTitle("应用")
+                SectionTitle(t("应用","App"))
                 Text("退出后会关闭本地 Node 服务，下载与打包会中断。", color = Glass.InkFaint, fontSize = 11.sp)
                 Spacer(Modifier.height(10.dp))
-                GlassButton("退出应用") { Native.get()?.quitApp() ?: run { hint = "当前环境不支持退出" } }
+                GlassButton(t("退出应用","Exit app")) { Native.get()?.quitApp() ?: run { hint = "当前环境不支持退出" } }
                 Spacer(Modifier.height(10.dp))
-                InfoRow("文件访问权限", if (Native.get()?.allFilesAccess() == true) "已授权" else "未授权（只能存应用私有目录）")
+                InfoRow(t("文件访问权限","File access"), if (Native.get()?.allFilesAccess() == true) t("已授权","Granted") else t("未授权（只能存应用私有目录）","Not granted (app-private only)"))
                 Spacer(Modifier.height(6.dp))
-                GlassButton("去授权") { Native.get()?.requestAllFiles() }
+                GlassButton(t("去授权","Grant")) { Native.get()?.requestAllFiles() }
             }
             Spacer(Modifier.height(8.dp))
         }
@@ -500,7 +509,7 @@ private fun openUrl(context: android.content.Context, url: String) {
 private fun QrImage(content: String, modifier: Modifier = Modifier) {
     val bitmap = remember(content) { runCatching { qrBitmap(content, 512) }.getOrNull() }
     if (bitmap == null) {
-        Text("二维码生成失败，请重试", color = Glass.Danger, fontSize = 12.sp)
+        Text(t("二维码生成失败，请重试","QR generation failed, try again"), color = Glass.Danger, fontSize = 12.sp)
         return
     }
     Box(Modifier.clip(RoundedCornerShape(18.dp)).background(Color.White).padding(10.dp)) {
@@ -520,7 +529,7 @@ private fun qrBitmap(content: String, size: Int): Bitmap {
 }
 
 private fun stateText(login: JSONObject?): String = when (login?.str("state")) {
-    "pending" -> "等待手机确认…"
+    "pending" -> t("等待手机确认…","Waiting for phone approval…")
     "needCode" -> "需要在下方填 Steam Guard 验证码"
     "failed" -> "✘ " + (login?.str("error").orEmpty())
     else -> ""

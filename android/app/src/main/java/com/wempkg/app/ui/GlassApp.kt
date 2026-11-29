@@ -57,6 +57,7 @@ import kotlinx.coroutines.delay
 object UiPrefs {
     private const val NAME = "ui_prefs"
     const val KEY_THEME = "theme"
+    const val KEY_LANG = "lang"
 
     fun mode(context: android.content.Context): String =
         context.getSharedPreferences(NAME, android.content.Context.MODE_PRIVATE)
@@ -65,6 +66,15 @@ object UiPrefs {
     fun setMode(context: android.content.Context, mode: String) {
         context.getSharedPreferences(NAME, android.content.Context.MODE_PRIVATE)
             .edit().putString(KEY_THEME, mode).apply()
+    }
+
+    fun lang(context: android.content.Context): String =
+        context.getSharedPreferences(NAME, android.content.Context.MODE_PRIVATE)
+            .getString(KEY_LANG, "zh") ?: "zh"
+
+    fun setLang(context: android.content.Context, lang: String) {
+        context.getSharedPreferences(NAME, android.content.Context.MODE_PRIVATE)
+            .edit().putString(KEY_LANG, lang).apply()
     }
 
     fun isDark(context: android.content.Context, mode: String): Boolean = when (mode) {
@@ -169,6 +179,8 @@ fun GlassApp(baseUrl: String) {
 
     val ctx = LocalContext.current
     var themeMode by remember { mutableStateOf(UiPrefs.mode(ctx)) }
+    var langEn by remember { mutableStateOf(UiPrefs.lang(ctx) == "en") }
+    LaunchedEffect(langEn) { Lang.apply(langEn) }
     val systemDark = isSystemInDarkTheme()
     val dark = when (themeMode) {
         "light" -> false
@@ -221,6 +233,11 @@ fun GlassApp(baseUrl: String) {
                                         UiPrefs.setMode(ctx, it)
                                         themeMode = it
                                     },
+                                    langEn = langEn,
+                                    onLang = {
+                                        UiPrefs.setLang(ctx, if (it) "en" else "zh")
+                                        langEn = it
+                                    },
                                 )
                             }
                         }
@@ -230,10 +247,10 @@ fun GlassApp(baseUrl: String) {
                             selected = tab,
                             onSelect = { tab = it },
                             items = listOf(
-                                "◈" to "工坊",
-                                "↓" to "任务",
-                                "▤" to "成品",
-                                "◍" to "设置",
+                                "◈" to t("工坊", "Workshop"),
+                                "↓" to t("任务", "Jobs"),
+                                "▤" to t("成品", "Library"),
+                                "◍" to t("设置", "Settings"),
                             ),
                         )
                     }
@@ -299,7 +316,8 @@ private fun SplashScreenView(error: String?) {
             )
             Spacer(Modifier.height(6.dp))
             Text(
-                if (error != null) "本地服务启动中…" else "正在准备本地引擎",
+                if (error != null) t("本地服务启动中…", "Starting local service…")
+                else t("正在准备本地引擎", "Preparing local engine"),
                 color = Glass.InkFaint,
                 fontSize = 12.sp,
                 modifier = Modifier.graphicsLayer { alpha = intro.value * pulse },
