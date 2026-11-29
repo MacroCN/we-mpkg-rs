@@ -303,13 +303,14 @@ fun GlassChoiceChip(
             .border(1.dp, if (selected) Color(0x33FFFFFF) else Glass.stroke, shape)
             .clickable(onClick = onClick)
             .height(36.dp)
-            .padding(horizontal = if (dense) 12.dp else 14.dp),
+            .padding(horizontal = if (dense) 11.dp else 14.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(
             text,
             color = if (selected) Color.White else Glass.InkDim,
-            fontSize = 13.sp,
+            // 紧凑模式字号降到 12sp：筛选条必须一行放得下 5 个 chip（带计数也不折行）
+            fontSize = if (dense) 12.sp else 13.sp,
             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
             maxLines = 1,
             softWrap = false,

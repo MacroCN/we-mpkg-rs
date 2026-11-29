@@ -513,8 +513,8 @@ private fun BrowseHeader(
         FlowRow(
             Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                .padding(horizontal = 16.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
             maxItemsInEachRow = Int.MAX_VALUE,
         ) {
@@ -544,9 +544,9 @@ private fun BrowseHeader(
             Row(
                 Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 12.dp)
+                    .padding(horizontal = 16.dp)
                     .padding(bottom = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 daysList().forEach { (v, label) ->
@@ -598,7 +598,7 @@ private fun SearchBar(value: String, onValueChange: (String) -> Unit, onSearch: 
     Row(
         Modifier
             .fillMaxWidth()
-            .padding(horizontal = 12.dp, vertical = 4.dp)
+            .padding(horizontal = 16.dp, vertical = 4.dp)
             .clip(RoundedCornerShape(16.dp))
             .background(Glass.field)
             .padding(horizontal = 14.dp, vertical = 11.dp),
