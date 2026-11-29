@@ -31,6 +31,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
@@ -307,7 +309,7 @@ fun BrowseScreen() {
             }
 
             // 回到顶部
-            AnimatedVisibility(
+            FloatIn(
                 visible = showTop,
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
@@ -331,7 +333,7 @@ fun BrowseScreen() {
             }
 
             // 分页：滑到列表底部才浮出来
-            AnimatedVisibility(
+            FloatIn(
                 visible = atEnd && !loading,
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
@@ -804,4 +806,16 @@ private fun sizeText(bytes: Long): String = when {
     bytes < 1024 * 1024 -> String.format("%.0f KB", bytes / 1024.0)
     bytes < 1024L * 1024 * 1024 -> String.format("%.1f MB", bytes / 1024.0 / 1024.0)
     else -> String.format("%.2f GB", bytes / 1024.0 / 1024.0 / 1024.0)
+}
+
+/** 顶层封装，避开 ColumnScope.AnimatedVisibility 的接收者歧义 */
+@Composable
+private fun FloatIn(
+    visible: Boolean,
+    modifier: Modifier = Modifier,
+    enter: EnterTransition = fadeIn(),
+    exit: ExitTransition = fadeOut(),
+    content: @Composable () -> Unit,
+) {
+    AnimatedVisibility(visible = visible, modifier = modifier, enter = enter, exit = exit) { content() }
 }
