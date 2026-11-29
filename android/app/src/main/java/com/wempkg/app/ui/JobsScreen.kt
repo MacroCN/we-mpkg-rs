@@ -1,6 +1,8 @@
 package com.wempkg.app.ui
 
+import android.widget.Toast
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -27,45 +29,54 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
-/** 下载任务：1.5 秒轮询 /api/jobs，进度条用液态玻璃的流光条 */
+/** 下载任务：订阅 /api/events 的 SSE 快照，展开可看日志、成品可直接导入壁纸引擎 */
 @Composable
 fun JobsScreen() {
     var jobs by remember { mutableStateOf<List<Job>>(emptyList()) }
+    var connected by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
-    var tick by remember { mutableStateOf(0) }
+    var expanded by remember { mutableStateOf<Set<String>>(emptySet()) }
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    LaunchedEffect(tick) {
+    // SSE 断线就重连；首次连接前先用一次普通查询垫底，避免空白
+    LaunchedEffect(Unit) {
+        runCatching {
+            val arr = Api.get("/api/jobs").arrOf("jobs")
+            jobs = if (arr == null) emptyList() else (0 until arr.length()).mapNotNull { arr.optJSONObject(it)?.toJob() }
+        }
         while (true) {
             try {
-                val res = Api.get("/api/jobs")
-                val arr = res.arrOf("jobs")
-                jobs = if (arr == null) emptyList() else (0 until arr.length()).mapNotNull { i ->
-                    arr.optJSONObject(i)?.toJob()
+                jobsEvents().collect { snap ->
+                    connected = true
+                    val err = snap.str("error")
+                    if (err.isNotEmpty()) error = err
+                    val arr = snap.arrOf("jobs")
+                    if (arr != null) {
+                        jobs = (0 until arr.length()).mapNotNull { arr.optJSONObject(it)?.toJob() }
+                    }
                 }
-                error = null
             } catch (e: Exception) {
-                error = e.message ?: "下载中心不可用"
+                error = e.message
             }
+            connected = false
             delay(1500)
         }
     }
 
     Column(Modifier.fillMaxSize()) {
-        GlassHeader("下载任务", "进度与日志由下载中心推送") {
-            GlassButton("刷新") { tick++ }
-        }
+        GlassHeader("下载任务", if (connected) "实时推送中" else "连接下载中心…") {}
         Box(Modifier.weight(1f)) {
             when {
-                error != null -> GlassHint(error!!, Modifier.padding(16.dp)) {
-                    GlassButton("重试", primary = true) { tick++ }
-                }
+                error != null && jobs.isEmpty() -> GlassHint(error!!, Modifier.padding(16.dp))
                 jobs.isEmpty() -> GlassHint("还没有任务。去工坊挑一张壁纸吧。", Modifier.padding(16.dp))
                 else -> LazyColumn(
                     Modifier.fillMaxSize(),
@@ -73,19 +84,27 @@ fun JobsScreen() {
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     items(jobs, key = { it.id }) { job ->
-                        JobCard(job) { action ->
-                            scope.launch {
-                                try {
-                                    val r = Api.post("/api/jobs/${job.id}/$action")
-                                    if (r.str("error").isNotEmpty()) {
-                                        // 错误直接挂在任务卡上由 error 状态体现，这里只刷新
-                                    }
-                                    tick++
-                                } catch (e: Exception) {
-                                    error = e.message
+                        JobCard(
+                            job = job,
+                            expanded = job.id in expanded,
+                            onToggle = {
+                                expanded = if (job.id in expanded) expanded - job.id else expanded + job.id
+                            },
+                            onAction = { action ->
+                                scope.launch {
+                                    runCatching { Api.post("/api/jobs/${job.id}/$action") }
+                                        .onFailure { error = it.message }
                                 }
-                            }
-                        }
+                            },
+                            onOpen = { mode, path ->
+                                val msg = if (mode == "mpkg") {
+                                    Native.get()?.openMpkg(path) ?: "当前环境不支持导入"
+                                } else {
+                                    Native.get()?.openFile(path) ?: "当前环境不支持打开文件"
+                                }
+                                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                            },
+                        )
                     }
                 }
             }
@@ -94,26 +113,45 @@ fun JobsScreen() {
 }
 
 @Composable
-private fun JobCard(job: Job, onAction: (String) -> Unit) {
-    GlassPanel(Modifier.fillMaxWidth()) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f)) {
-                Text(job.title, color = Glass.Ink, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
-                Spacer(Modifier.height(4.dp))
-                Text(stateText(job), color = stateColor(job), fontSize = 11.sp, maxLines = 1)
+private fun JobCard(
+    job: Job,
+    expanded: Boolean,
+    onToggle: () -> Unit,
+    onAction: (String) -> Unit,
+    onOpen: (String, String) -> Unit,
+) {
+    GlassPanel(Modifier.fillMaxWidth(), padding = PaddingValues(14.dp)) {
+        Column(Modifier.fillMaxWidth().clickable(onClick = onToggle)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text(job.title, color = Glass.Ink, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                    Spacer(Modifier.height(4.dp))
+                    Text(stateText(job), color = stateColor(job), fontSize = 11.sp, maxLines = 1)
+                }
+                Text("${job.percent}%", color = Glass.Ink, fontSize = 16.sp, fontWeight = FontWeight.Bold)
             }
-            Text("${job.percent}%", color = Glass.Ink, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+            Spacer(Modifier.height(10.dp))
+            ProgressBar(job.percent)
         }
-        Spacer(Modifier.height(10.dp))
-        ProgressBar(job.percent)
-        if (job.error.isNotBlank()) {
+
+        if (job.error.isNotBlank() && job.state != "done") {
             Spacer(Modifier.height(8.dp))
             Text(job.error, color = Glass.Danger, fontSize = 11.sp, maxLines = 2)
         }
+
         when (job.state) {
             "done" -> {
-                Spacer(Modifier.height(8.dp))
+                Spacer(Modifier.height(10.dp))
                 Text(job.outFile.ifEmpty { "成品已导出" }, color = Glass.Ok, fontSize = 11.sp, maxLines = 1)
+                if (job.outPath.isNotBlank()) {
+                    Spacer(Modifier.height(10.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (job.outPath.endsWith(".mpkg")) {
+                            GlassButton("导入壁纸引擎", primary = true) { onOpen("mpkg", job.outPath) }
+                        }
+                        GlassButton("打开文件") { onOpen("file", job.outPath) }
+                    }
+                }
             }
             "failed", "cancelled" -> {
                 Spacer(Modifier.height(10.dp))
@@ -126,6 +164,28 @@ private fun JobCard(job: Job, onAction: (String) -> Unit) {
                     else GlassButton("暂停") { onAction("pause") }
                     GlassButton("取消") { onAction("cancel") }
                 }
+            }
+        }
+
+        if (expanded) {
+            Spacer(Modifier.height(12.dp))
+            Text("日志", color = Glass.InkFaint, fontSize = 11.sp)
+            Spacer(Modifier.height(6.dp))
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(Color(0x33000000))
+                    .padding(10.dp),
+            ) {
+                val tail = job.logs.takeLast(30)
+                Text(
+                    if (tail.isEmpty()) "（暂无日志）" else tail.joinToString("\n"),
+                    color = Glass.InkDim,
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace,
+                    lineHeight = 15.sp,
+                )
             }
         }
     }
@@ -142,7 +202,7 @@ private fun ProgressBar(percent: Int) {
     ) {
         Box(
             Modifier
-                .fillMaxWidth(percent / 100f.coerceAtLeast(0.02f))
+                .fillMaxWidth((percent / 100f).coerceIn(0f, 1f))
                 .height(8.dp)
                 .clip(RoundedCornerShape(50))
                 .background(Brush.horizontalGradient(listOf(Glass.Cyan, Glass.Violet, Glass.Pink))),
@@ -155,9 +215,9 @@ private fun stateText(job: Job): String = when (job.state) {
     "downloading" -> "下载中 · ${job.detail}"
     "packing" -> "打包中 · ${job.detail}"
     "done" -> "已完成"
-    "failed" -> "失败" + if (job.error.isNotBlank()) " · ${job.error}" else ""
+    "failed" -> "失败"
     "cancelled" -> "已取消"
-    else -> job.state + " · ${job.detail}"
+    else -> "${job.state} · ${job.detail}"
 }
 
 private fun stateColor(job: Job): Color = when (job.state) {

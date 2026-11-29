@@ -380,6 +380,47 @@ public class MainActivity extends ComponentActivity {
             }
         }, "Android");
 
+
+        // Compose 界面通过 NativeHost 调原生能力（导入壁纸引擎/打开成品/选目录/回启动页）
+        com.wempkg.app.ui.Native.install(new com.wempkg.app.ui.NativeHost() {
+            @Override public String openMpkg(String path) {
+                if (path == null || path.trim().isEmpty()) return "✘ 没有拿到 mpkg 路径";
+                File f = new File(path.trim());
+                if (!MpkgProvider.isAllowedFile(MainActivity.this, f)) return "✘ 只允许导入产出目录里的 .mpkg";
+                return sendToWallpaperEngine(f.getAbsolutePath());
+            }
+
+            @Override public String openFile(String path) {
+                if (path == null || path.trim().isEmpty()) return "✘ 没有拿到文件路径";
+                File f = new File(path.trim());
+                if (!MpkgProvider.isAllowedExportFile(MainActivity.this, f)) return "✘ 只允许打开产出目录里的文件";
+                try {
+                    Uri uri = MpkgProvider.uriFor(f);
+                    Intent it = new Intent(Intent.ACTION_VIEW);
+                    it.setDataAndType(uri, MpkgProvider.mimeOf(f.getName()));
+                    it.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+                    startActivity(it);
+                    return "已请求系统打开：" + f.getName();
+                } catch (ActivityNotFoundException e) {
+                    return shareFile(f.getAbsolutePath());
+                } catch (Exception e) {
+                    return "✘ 打开失败: " + e.getMessage();
+                }
+            }
+
+            @Override public void pickFolder() {
+                runOnUiThread(new Runnable() {
+                    @Override public void run() { openTreePicker(); }
+                });
+            }
+
+            @Override public void openSetup() {
+                runOnUiThread(new Runnable() {
+                    @Override public void run() { showSetupPanel(); }
+                });
+            }
+        });
+
         editRemote.setText(getPreferences(MODE_PRIVATE).getString("remote", ""));
         editRemoteToken.setText(getPreferences(MODE_PRIVATE).getString("remoteToken", ""));
 
@@ -1010,6 +1051,7 @@ public class MainActivity extends ComponentActivity {
     protected void onDestroy() {
         // 只有用户明确点「退出」才把 Node 带走；
         // 返回键/退到后台/系统回收都保留进程，下载与打包继续跑
+        com.wempkg.app.ui.Native.install(null);
         if (quitRequested && isFinishing()) {
             NodeRunner.shutdownAndExit(getApplicationContext(), PORT);
         }

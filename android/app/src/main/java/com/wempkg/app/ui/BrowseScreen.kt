@@ -167,6 +167,8 @@ private fun ShopDetail(id: String, onClose: () -> Unit) {
     var item by remember { mutableStateOf<ShopItem?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
+    var preset by remember { mutableStateOf("high") }
+    var raw by remember { mutableStateOf(false) }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
@@ -218,13 +220,28 @@ private fun ShopDetail(id: String, onClose: () -> Unit) {
                         it.tags.take(4).forEach { t -> GlassChip(t) }
                     }
                 }
+                Spacer(Modifier.height(14.dp))
+                Text("打包选项", color = Glass.InkFaint, fontSize = 11.sp)
+                Spacer(Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf("smooth" to "流畅", "balanced" to "均衡", "high" to "高画质").forEach { (k, label) ->
+                        GlassChoiceChip(label, !raw && preset == k) { raw = false; preset = k }
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                GlassChoiceChip("下载原始资源（zip）", raw) { raw = true }
                 Spacer(Modifier.height(16.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    GlassButton(if (busy) "提交中…" else "打包下载", primary = true, enabled = !busy) {
+                    GlassButton(if (busy) "提交中…" else if (raw) "导出原始资源" else "打包下载", primary = true, enabled = !busy) {
                         busy = true
                         scope.launch {
                             try {
-                                val body = JSONObject().put("id", it.id).put("title", it.title)
+                                val body = JSONObject()
+                                    .put("id", it.id)
+                                    .put("title", it.title)
+                                    .put("raw", raw)
+                                    .put("preset", preset)
+                                    .put("preserveAudio", raw)
                                 val r = Api.post("/api/jobs", body)
                                 val msg = if (r.has("jobId")) "已加入下载队列" else (r.str("error").ifEmpty { "提交失败" })
                                 Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()

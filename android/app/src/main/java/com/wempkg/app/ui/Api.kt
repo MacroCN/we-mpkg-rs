@@ -96,6 +96,7 @@ data class Job(
     val outPath: String,
     val paused: Boolean,
     val hasResult: Boolean,
+    val logs: List<String>,
 )
 
 fun JSONObject.toJob(): Job {
@@ -112,5 +113,6 @@ fun JSONObject.toJob(): Job {
         outPath = str("outPath"),
         paused = optBoolean("paused", false),
         hasResult = optBoolean("hasResult", false) || optJSONObject("result") != null,
+        logs = arrOf("log")?.let { a -> (0 until a.length()).map { a.optString(it) } } ?: emptyList(),
     )
 }

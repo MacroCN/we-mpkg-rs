@@ -225,3 +225,25 @@ fun GlassHint(text: String, modifier: Modifier = Modifier, action: (@Composable 
         }
     }
 }
+
+/** 可选择的胶囊（画质档位/模式开关） */
+@Composable
+fun GlassChoiceChip(text: String, selected: Boolean, onClick: () -> Unit) {
+    val shape = RoundedCornerShape(50)
+    Box(
+        Modifier
+            .clip(shape)
+            .background(
+                if (selected) {
+                    Brush.horizontalGradient(listOf(Glass.Cyan.copy(alpha = 0.35f), Glass.Violet.copy(alpha = 0.30f)))
+                } else {
+                    Brush.verticalGradient(listOf(Color(0x14FFFFFF), Color(0x08FFFFFF)))
+                },
+            )
+            .border(1.dp, if (selected) Color(0x59FFFFFF) else Color(0x26FFFFFF), shape)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 11.dp, vertical = 6.dp),
+    ) {
+        Text(text, color = if (selected) Glass.Ink else Glass.InkDim, fontSize = 11.sp)
+    }
+}
