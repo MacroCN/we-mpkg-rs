@@ -1,6 +1,9 @@
 package com.wempkg.app.ui
 
 import android.widget.Toast
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -11,20 +14,31 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.launch
+import org.json.JSONArray
 import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -32,15 +46,20 @@ import java.util.Locale
 
 private data class OutputFile(val name: String, val size: Long, val mtime: Long)
 
-/** 成品库：列出输出目录下的 .mpkg，可直接导入壁纸引擎或交给系统打开 */
+/** 成品库：列出输出目录下的 .mpkg，可导入/打开，支持多选批量删除 */
 @Composable
 fun OutputsScreen() {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var files by remember { mutableStateOf<List<OutputFile>>(emptyList()) }
     var dir by remember { mutableStateOf("") }
     var error by remember { mutableStateOf<String?>(null) }
     var loading by remember { mutableStateOf(true) }
     var tick by remember { mutableStateOf(0) }
+    var selectMode by remember { mutableStateOf(false) }
+    var sel by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var confirmDelete by remember { mutableStateOf(false) }
+    var busy by remember { mutableStateOf(false) }
 
     LaunchedEffect(tick) {
         loading = true
@@ -52,6 +71,7 @@ fun OutputsScreen() {
                 val o = arr.optJSONObject(i) ?: return@mapNotNull null
                 OutputFile(o.str("name"), o.optLong("size", 0L), o.optLong("mtime", 0L))
             }
+            sel = sel.filter { n -> files.any { it.name == n } }.toSet()
         } catch (e: Exception) {
             error = e.message ?: "成品目录读取失败"
         } finally {
@@ -60,42 +80,185 @@ fun OutputsScreen() {
     }
 
     Column(Modifier.fillMaxSize()) {
-        GlassHeader("成品库", if (loading) "读取中…" else "共 ${files.size} 个 mpkg") {
-            GlassButton("刷新") { tick++ }
+        GlassHeader(
+            "成品库",
+            if (loading) "读取中…" else "共 ${files.size} 个 · 合计 ${sizeText(files.sumOf { it.size })}",
+        ) {
+            if (files.isNotEmpty()) {
+                GlassButton(if (selectMode) "完成" else "选择") {
+                    selectMode = !selectMode
+                    if (!selectMode) sel = emptySet()
+                }
+                Spacer(Modifier.width(8.dp))
+            }
+            GlassButton("刷新", enabled = !loading) { tick++ }
         }
+
+        if (selectMode) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 2.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                GlassChoiceChip(
+                    if (sel.size == files.size && files.isNotEmpty()) "取消全选" else "全选",
+                    false,
+                ) {
+                    sel = if (sel.size == files.size) emptySet() else files.map { it.name }.toSet()
+                }
+                Text("已选 ${sel.size} 项", color = Glass.InkFaint, fontSize = 11.sp)
+            }
+        }
+
         Box(Modifier.weight(1f)) {
             when {
                 error != null -> GlassHint(error!!, Modifier.padding(16.dp)) {
                     GlassButton("重试", primary = true) { tick++ }
                 }
-                files.isEmpty() && !loading -> GlassHint("还没有成品。任务跑完后 mpkg 会出现在这里（$dir）。", Modifier.padding(16.dp))
+                files.isEmpty() && !loading -> GlassHint(
+                    "还没有成品。任务跑完后 mpkg 会出现在这里" + if (dir.isNotBlank()) "（$dir）" else "。",
+                    Modifier.padding(16.dp),
+                )
                 else -> LazyColumn(
                     Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 16.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 20.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     items(files, key = { it.name }) { f ->
-                        GlassPanel(Modifier.fillMaxWidth(), padding = PaddingValues(14.dp)) {
-                            Text(f.name, color = Glass.Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 2)
-                            Spacer(Modifier.height(4.dp))
-                            Text(
-                                sizeText(f.size) + " · " + timeText(f.mtime),
-                                color = Glass.InkFaint,
-                                fontSize = 11.sp,
-                            )
-                            Spacer(Modifier.height(10.dp))
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                GlassButton("导入壁纸引擎", primary = true) {
-                                    val msg = Native.get()?.openMpkg("$dir/${f.name}") ?: "当前环境不支持导入"
-                                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
-                                }
-                                GlassButton("打开") {
-                                    val msg = Native.get()?.openFile("$dir/${f.name}") ?: "当前环境不支持打开"
-                                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
-                                }
+                        OutputCard(
+                            file = f,
+                            selecting = selectMode,
+                            selected = f.name in sel,
+                            onSelectToggle = {
+                                sel = if (f.name in sel) sel - f.name else sel + f.name
+                            },
+                            onImport = {
+                                val msg = Native.get()?.openMpkg("$dir/${f.name}") ?: "当前环境不支持导入"
+                                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                            },
+                            onOpen = {
+                                val msg = Native.get()?.openFile("$dir/${f.name}") ?: "当前环境不支持打开"
+                                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                            },
+                            onDelete = {
+                                sel = setOf(f.name)
+                                confirmDelete = true
+                            },
+                        )
+                    }
+                }
+            }
+        }
+
+        if (selectMode && sel.isNotEmpty()) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("已选 ${sel.size} 项", color = Glass.InkDim, fontSize = 12.sp, modifier = Modifier.weight(1f))
+                GlassButton("清空") { sel = emptySet() }
+                GlassButton(if (busy) "删除中…" else "删除", primary = true, enabled = !busy) {
+                    confirmDelete = true
+                }
+            }
+        }
+    }
+
+    if (confirmDelete) {
+        val names = sel.toList()
+        AlertDialog(
+            onDismissRequest = { if (!busy) confirmDelete = false },
+            containerColor = Glass.cardHigh,
+            title = { Text("删除 ${names.size} 个文件？", color = Glass.Ink) },
+            text = {
+                Text(
+                    "将从输出目录永久删除：" + names.take(3).joinToString("、") +
+                        if (names.size > 3) " 等 ${names.size} 个" else "",
+                    color = Glass.InkDim,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = !busy,
+                    onClick = {
+                        busy = true
+                        scope.launch {
+                            try {
+                                val body = JSONObject().put("names", JSONArray(names))
+                                val r = Api.post("/api/outputs/delete", body)
+                                val ok = r.arrOf("deleted")?.length() ?: 0
+                                val bad = r.arrOf("failed")?.length() ?: 0
+                                Toast.makeText(
+                                    context,
+                                    if (bad == 0) "已删除 $ok 个文件" else "删除 $ok 个，失败 $bad 个",
+                                    Toast.LENGTH_SHORT,
+                                ).show()
+                                sel = emptySet()
+                                selectMode = false
+                                tick++
+                            } catch (e: Exception) {
+                                Toast.makeText(context, e.message ?: "删除失败", Toast.LENGTH_SHORT).show()
+                            } finally {
+                                busy = false
+                                confirmDelete = false
                             }
                         }
-                    }
+                    },
+                ) { Text(if (busy) "删除中…" else "删除", color = Glass.Danger) }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmDelete = false }) { Text("取消", color = Glass.InkDim) }
+            },
+        )
+    }
+}
+
+@Composable
+private fun OutputCard(
+    file: OutputFile,
+    selecting: Boolean,
+    selected: Boolean,
+    onSelectToggle: () -> Unit,
+    onImport: () -> Unit,
+    onOpen: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .miuixCard(20.dp)
+            .clickable(enabled = selecting, onClick = onSelectToggle)
+            .padding(14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (selecting) {
+            Box(
+                Modifier
+                    .size(22.dp)
+                    .clip(CircleShape)
+                    .background(if (selected) Glass.Blue else Color.Transparent)
+                    .border(1.5.dp, if (selected) Glass.Blue else Color(0x59FFFFFF), CircleShape),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (selected) Text("✓", color = Color.White, fontSize = 12.sp)
+            }
+            Spacer(Modifier.width(12.dp))
+        }
+        Column(Modifier.weight(1f)) {
+            Text(file.name, color = Glass.Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 2)
+            Spacer(Modifier.height(4.dp))
+            Text(
+                sizeText(file.size) + " · " + timeText(file.mtime),
+                color = Glass.InkFaint,
+                fontSize = 11.sp,
+            )
+            if (!selecting) {
+                Spacer(Modifier.height(10.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    GlassButton("导入", primary = true, onClick = onImport)
+                    GlassButton("打开", onClick = onOpen)
+                    GlassButton("删除", onClick = onDelete)
                 }
             }
         }

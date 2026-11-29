@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -73,7 +74,23 @@ fun JobsScreen() {
     }
 
     Column(Modifier.fillMaxSize()) {
-        GlassHeader("下载任务", if (connected) "实时推送中" else "连接下载中心…") {
+        val running = jobs.count { it.state == "downloading" || it.state == "packing" }
+        val queued = jobs.count { it.state == "queued" }
+        val done = jobs.count { it.state == "done" }
+        GlassHeader(
+            "下载任务",
+            if (!connected) "连接下载中心…"
+            else "进行中 $running · 排队 $queued · 已完成 $done",
+        ) {
+            if (running + queued > 0) {
+                GlassButton("全部暂停") {
+                    scope.launch {
+                        jobs.filter { it.state == "downloading" || it.state == "packing" || it.state == "queued" }
+                            .forEach { runCatching { Api.post("/api/jobs/${it.id}/pause") } }
+                    }
+                }
+                Spacer(Modifier.width(8.dp))
+            }
             GlassButton("清空已完成") {
                 scope.launch {
                     jobs.filter { it.state == "done" || it.state == "failed" || it.state == "cancelled" }
@@ -127,7 +144,7 @@ private fun JobCard(
     onAction: (String) -> Unit,
     onOpen: (String, String) -> Unit,
 ) {
-    GlassPanel(Modifier.fillMaxWidth(), padding = PaddingValues(14.dp)) {
+    Column(Modifier.fillMaxWidth().miuixCard(20.dp).padding(14.dp)) {
         Column(Modifier.fillMaxWidth().clickable(onClick = onToggle)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
@@ -212,7 +229,7 @@ private fun ProgressBar(percent: Int) {
                 .fillMaxWidth((percent / 100f).coerceIn(0f, 1f))
                 .height(6.dp)
                 .clip(RoundedCornerShape(50))
-                .background(Glass.Orange),
+                .background(Glass.Blue),
         )
     }
 }

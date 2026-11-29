@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -36,6 +37,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -67,8 +69,12 @@ fun BrowseScreen() {
     var days by remember { mutableStateOf(7) }
     var groups by remember { mutableStateOf<List<FilterGroup>>(emptyList()) }
     val picked = remember { mutableStateMapOf<String, Set<String>>() }
+    val pickedItems = remember { mutableStateMapOf<String, ShopItem>() }
     var showFilters by remember { mutableStateOf(false) }
+    var batchBusy by remember { mutableStateOf(false) }
     var tick by remember { mutableStateOf(0) }
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
 
     LaunchedEffect(Unit) {
         runCatching {
@@ -151,12 +157,65 @@ fun BrowseScreen() {
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     items(items, key = { it.id }) { item ->
-                        ShopCard(item) { GlassBridge.detailItem = item }
+                        ShopCard(
+                            item = item,
+                            picked = item.id in pickedItems,
+                            onPick = {
+                                if (item.id in pickedItems) pickedItems.remove(item.id) else pickedItems[item.id] = item
+                            },
+                            onQuick = {
+                                scope.launch {
+                                    val err = queueJob(item, isWebItem(item), "high")
+                                    Toast.makeText(
+                                        context,
+                                        if (err.isEmpty()) "已加入下载队列：${item.title}" else "提交失败：$err",
+                                        Toast.LENGTH_SHORT,
+                                    ).show()
+                                }
+                            },
+                            onClick = { GlassBridge.detailItem = item },
+                        )
                     }
                 }
             }
             if (loading && items.isNotEmpty()) {
                 Text("刷新中…", color = Glass.InkFaint, fontSize = 11.sp, modifier = Modifier.padding(14.dp))
+            }
+            if (pickedItems.isNotEmpty()) {
+                Row(
+                    Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 8.dp)
+                        .shadow(16.dp, RoundedCornerShape(24.dp), clip = false)
+                        .clip(RoundedCornerShape(24.dp))
+                        .background(Glass.cardHigh)
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text("已选 ${pickedItems.size} 项", color = Glass.InkDim, fontSize = 12.sp, modifier = Modifier.weight(1f))
+                    GlassButton("清空") { pickedItems.clear() }
+                    GlassButton(if (batchBusy) "提交中…" else "打包下载", primary = true, enabled = !batchBusy) {
+                        val list = pickedItems.values.toList()
+                        batchBusy = true
+                        scope.launch {
+                            var ok = 0
+                            var fail = 0
+                            list.forEach { it2 ->
+                                val err = queueJob(it2, isWebItem(it2), "high")
+                                if (err.isEmpty()) ok++ else fail++
+                            }
+                            batchBusy = false
+                            pickedItems.clear()
+                            Toast.makeText(
+                                context,
+                                if (fail == 0) "已加入 $ok 个下载任务" else "成功 $ok 个，失败 $fail 个",
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                        }
+                    }
+                }
             }
         }
     }
@@ -249,22 +308,51 @@ private fun FilterPanel(
 }
 
 @Composable
-private fun ShopCard(item: ShopItem, onClick: () -> Unit) {
+private fun ShopCard(
+    item: ShopItem,
+    picked: Boolean,
+    onPick: () -> Unit,
+    onQuick: () -> Unit,
+    onClick: () -> Unit,
+) {
     Column(
         Modifier
             .fillMaxWidth()
             .miuixCard(22.dp)
             .clickable(onClick = onClick),
     ) {
-        AsyncImage(
-            model = item.preview,
-            contentDescription = null,
-            contentScale = ContentScale.Crop,
-            modifier = Modifier
-                .fillMaxWidth()
-                .aspectRatio(16f / 10f)
-                .background(Color(0xFF0B0C10)),
-        )
+        Box {
+            AsyncImage(
+                model = item.preview,
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(16f / 10f)
+                    .background(Color(0xFF0B0C10)),
+            )
+            Box(
+                Modifier
+                    .align(Alignment.TopStart)
+                    .padding(8.dp)
+                    .clip(RoundedCornerShape(50))
+                    .background(Color(0xA6000000))
+                    .padding(horizontal = 8.dp, vertical = 3.dp),
+            ) {
+                Text(typeLabel(item), color = Color(0xFFDDE1EA), fontSize = 9.sp)
+            }
+            if (picked) {
+                Box(
+                    Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(8.dp)
+                        .size(20.dp)
+                        .clip(RoundedCornerShape(50))
+                        .background(Glass.Blue),
+                    contentAlignment = Alignment.Center,
+                ) { Text("✓", color = Color.White, fontSize = 11.sp) }
+            }
+        }
         Column(Modifier.padding(10.dp)) {
             Text(
                 item.title,
@@ -281,7 +369,60 @@ private fun ShopCard(item: ShopItem, onClick: () -> Unit) {
                 fontSize = 10.sp,
                 maxLines = 1,
             )
+            Spacer(Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                QuickBtn(if (picked) "已选" else "选择", picked, onPick)
+                QuickBtn("下载", false, onQuick)
+            }
         }
+    }
+}
+
+@Composable
+private fun QuickBtn(text: String, on: Boolean, onClick: () -> Unit) {
+    Box(
+        Modifier
+            .clip(RoundedCornerShape(50))
+            .background(if (on) Glass.Blue else Color(0xFF23232A))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 11.dp, vertical = 5.dp),
+    ) {
+        Text(
+            text,
+            color = if (on) Color.White else Glass.InkDim,
+            fontSize = 10.sp,
+            fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal,
+        )
+    }
+}
+
+private fun isWebItem(item: ShopItem): Boolean =
+    item.tags.any { it.equals("web", true) || it.contains("网页") }
+
+private fun typeLabel(item: ShopItem): String {
+    val t = item.tags.map { it.lowercase() }
+    return when {
+        t.any { it == "web" || it.contains("网页") } -> "网页"
+        t.any { it == "video" || it.contains("视频") } -> "视频"
+        t.any { it == "scene" || it.contains("场景") } -> "场景"
+        t.any { it == "application" || it.contains("应用") } -> "应用"
+        else -> "壁纸"
+    }
+}
+
+/** 提交一条下载任务，成功返回空串 */
+private suspend fun queueJob(item: ShopItem, raw: Boolean, preset: String): String {
+    return try {
+        val body = JSONObject()
+            .put("id", item.id)
+            .put("title", item.title)
+            .put("raw", raw)
+            .put("preset", preset)
+            .put("preserveAudio", raw)
+        val r = Api.post("/api/jobs", body)
+        if (r.has("jobId")) "" else r.str("error").ifEmpty { "提交失败" }
+    } catch (e: Exception) {
+        e.message ?: "提交失败"
     }
 }
 

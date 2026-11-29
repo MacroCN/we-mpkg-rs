@@ -58,6 +58,10 @@ public class MainActivity extends ComponentActivity {
     private int safeBottomPx = 0;
     private int sentTopDp = -1;
     private int sentBottomDp = -1;
+    /** 原生启动动画遮罩：冷启动盖住整屏，服务就绪后淡出 */
+    private View splashView;
+    private long splashShownAt = 0;
+
     /** 启动页（原生 View）原始 padding，insets 时在它基础上叠加 */
     private int setupPadLeft, setupPadTop, setupPadRight, setupPadBottom;
 
@@ -92,6 +96,8 @@ public class MainActivity extends ComponentActivity {
         NodeRunner.prepareInBackground(getApplicationContext());
         // 系统代理/VPN 状态同步给 Node（不写死端口：VPN 走系统路由，系统代理读 LinkProperties）
         SystemProxy.watch(getApplicationContext());
+
+        showNativeSplash();
 
         web = findViewById(R.id.web);
         setupPanel = findViewById(R.id.setupPanel);
@@ -906,6 +912,73 @@ public class MainActivity extends ComponentActivity {
         return sb.toString().trim();
     }
 
+    /** 原生启动动画：盖住整屏，加载过程在它背后完成 */
+    private void showNativeSplash() {
+        try {
+            android.view.ViewGroup root = findViewById(android.R.id.content);
+            splashView = getLayoutInflater().inflate(R.layout.view_splash, root, false);
+            root.addView(splashView, new android.view.ViewGroup.LayoutParams(
+                    android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                    android.view.ViewGroup.LayoutParams.MATCH_PARENT));
+            splashShownAt = android.os.SystemClock.elapsedRealtime();
+
+            final View logo = splashView.findViewById(R.id.splashLogo);
+            final View name = splashView.findViewById(R.id.splashName);
+            final View hint = splashView.findViewById(R.id.splashHint);
+            logo.setScaleX(0.82f);
+            logo.setScaleY(0.82f);
+            logo.setAlpha(0f);
+            name.setAlpha(0f);
+            hint.setAlpha(0f);
+            logo.animate().scaleX(1f).scaleY(1f).alpha(1f).setDuration(460)
+                    .setInterpolator(new android.view.animation.DecelerateInterpolator()).start();
+            name.animate().alpha(1f).setStartDelay(140).setDuration(340).start();
+            hint.animate().alpha(1f).setStartDelay(240).setDuration(340).start();
+
+            android.animation.ObjectAnimator pulse = android.animation.ObjectAnimator
+                    .ofFloat(hint, "alpha", 0.4f, 1f);
+            pulse.setDuration(900);
+            pulse.setStartDelay(620);
+            pulse.setRepeatCount(android.animation.ValueAnimator.INFINITE);
+            pulse.setRepeatMode(android.animation.ValueAnimator.REVERSE);
+            pulse.start();
+
+            // 兜底：跑得慢也别让用户干等，3 秒后点一下可跳过
+            splashView.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    if (android.os.SystemClock.elapsedRealtime() - splashShownAt > 3000) hideNativeSplash();
+                }
+            });
+            new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(new Runnable() {
+                @Override
+                public void run() {
+                    if (splashView != null) {
+                        TextView t = splashView.findViewById(R.id.splashHint);
+                        if (t != null) t.setText("首次启动要解包运行时，稍等片刻…");
+                    }
+                }
+            }, 6000);
+        } catch (Throwable ignored) {
+            splashView = null;
+        }
+    }
+
+    private void hideNativeSplash() {
+        if (splashView == null) return;
+        final View v = splashView;
+        splashView = null;
+        v.animate().alpha(0f).setDuration(280).withEndAction(new Runnable() {
+            @Override
+            public void run() {
+                View parent = (View) v.getParent();
+                if (parent instanceof android.view.ViewGroup) {
+                    ((android.view.ViewGroup) parent).removeView(v);
+                }
+            }
+        }).start();
+    }
+
     /** 当前 WebView 已加载的地址：同地址再「切回网页」时只显示，不重新加载 */
     private void showWeb(final String url) {
         runOnUiThread(new Runnable() {
@@ -937,6 +1010,7 @@ public class MainActivity extends ComponentActivity {
                 currentPageUrl = url;
                 glass.setVisibility(View.VISIBLE);
                 web.setVisibility(View.GONE);
+                hideNativeSplash();
                 status("已连接: " + url);
             }
         });
