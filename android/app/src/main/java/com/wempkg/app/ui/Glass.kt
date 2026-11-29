@@ -1,0 +1,737 @@
+package com.wempkg.app.ui
+
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.material3.Text
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.graphics.BlurEffect
+import androidx.compose.ui.graphics.layer.GraphicsLayer
+import androidx.compose.ui.graphics.layer.drawLayer
+import androidx.compose.ui.graphics.TileMode
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.unit.IntSize
+import kotlin.math.roundToInt
+import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlin.math.cos
+import kotlin.math.sin
+
+/**
+ * Miuix 风格 + 液态玻璃：
+ * - 版式按 Miuix/HyperOS：大圆角（22~32dp）、大标题、胶囊按钮、克制的灰阶层级；
+ * - 玻璃只用在浮层与导航上：半透明 + 上缘高光 + 极细描边，内容卡片保持实底以保证可读性；
+ * - 背景接近纯色，只留两层极淡的冷色光晕给玻璃提供折射层次，不铺彩色渐变。
+ */
+object Glass {
+    /** 当前主题；由 GlassApp 按「跟随系统/浅色/深色」设置写入 */
+    var dark by mutableStateOf(true)
+        private set
+
+    fun applyDark(v: Boolean) {
+        if (dark != v) dark = v
+    }
+
+    val Bg0: Color get() = if (dark) Color(0xFF0B0B0D) else Color(0xFFF4F5F7)
+    val Bg1: Color get() = if (dark) Color(0xFF131316) else Color(0xFFFFFFFF)
+
+    val Ink: Color get() = if (dark) Color(0xFFF7F7FA) else Color(0xFF16171A)
+    val InkDim: Color get() = if (dark) Color(0xFFB7BAC2) else Color(0xFF4C5058)
+    val InkFaint: Color get() = if (dark) Color(0xFF82858F) else Color(0xFF868B94)
+
+    /** Miuix 强调色 */
+    val Blue = Color(0xFF3482FF)
+    val BlueDeep = Color(0xFF2A6BDB)
+
+    /** 供主题/状态复用（保持名字稳定） */
+    val Cyan = Color(0xFF3BA7FF)
+    val Violet = Color(0xFF7C8CFF)
+    val Orange = Color(0xFF3482FF)
+
+    val Danger: Color get() = if (dark) Color(0xFFFF5D6C) else Color(0xFFD92B3C)
+    val Ok: Color get() = if (dark) Color(0xFF3DD68C) else Color(0xFF1F9D5C)
+    /** 提醒色：Web 类型不能打包这类「能用但有坑」的提示 */
+    val Warn: Color get() = if (dark) Color(0xFFFFB84D) else Color(0xFFB46800)
+
+    /** 内容卡片 */
+    val card: Color get() = if (dark) Color(0xFF17171B) else Color(0xFFFFFFFF)
+    val cardHigh: Color get() = if (dark) Color(0xFF1E1E23) else Color(0xFFFFFFFF)
+
+    /** 输入框 / 筛选区 */
+    val field: Color get() = if (dark) Color(0xFF1B1B20) else Color(0xFFEDEFF3)
+
+    /** 极细分隔线 */
+    val line: Color get() = if (dark) Color(0x14FFFFFF) else Color(0x11000000)
+
+    /** 浅色胶囊底（次按钮 / 标签 / 未选中项） */
+    val chip: Color get() = if (dark) Color(0x1FFFFFFF) else Color(0x0F000000)
+    val chipSolid: Color get() = if (dark) Color(0xFF1E1E24) else Color(0xFFE9ECF1)
+
+    /** 玻璃面板填充 */
+    /** 底栏：半透明玻璃实底（要能透出底下卡片，但不能糊成一片） */
+    val NavFill: Color get() = if (dark) Color(0x9E12161C) else Color(0xB8FFFFFF)
+    val NavEdge: Color get() = if (dark) Color(0x2EFFFFFF) else Color(0x1AFFFFFF)
+    val NavPill: Color get() = if (dark) Color(0x3DFFFFFF) else Color(0x403482FF)
+    val NavShadow: Color get() = if (dark) Color(0x40000000) else Color(0x14000000)
+
+    /** 控件统一描边：按钮 / 胶囊 / 输入框 / 卡片都用这一条，避免有的有一圈线、有的没有 */
+    val stroke: Color get() = if (dark) Color(0x33FFFFFF) else Color(0x1A000000)
+    /** 卡片描边：比控件再淡一档，白底卡片上是一条若隐若现的墨线 */
+    val cardEdge: Color get() = if (dark) Color(0x24FFFFFF) else Color(0x12000000)
+
+    /** 卡片/面板的统一投影色：只做柔和落影，不做四面泛光（泛光就是之前那圈怪阴影） */
+    val Shadow: Color get() = if (dark) Color(0x40000000) else Color(0x12000000)
+
+    val panelFill: Brush get() = if (dark) {
+        Brush.verticalGradient(listOf(Color(0x1FFFFFFF), Color(0x14FFFFFF), Color(0x0DFFFFFF)))
+    } else {
+        Brush.verticalGradient(listOf(Color(0xE6FFFFFF), Color(0xCCFFFFFF), Color(0xB3FFFFFF)))
+    }
+
+    /** 玻璃边缘 */
+    val edge: Brush get() = if (dark) {
+        Brush.verticalGradient(listOf(Color(0x40FFFFFF), Color(0x14FFFFFF), Color(0x0AFFFFFF)))
+    } else {
+        Brush.verticalGradient(listOf(Color(0xB3FFFFFF), Color(0x59FFFFFF), Color(0x33FFFFFF)))
+    }
+
+    val highlight: Brush get() = if (dark) {
+        Brush.horizontalGradient(listOf(Color(0x00FFFFFF), Color(0xB3FFFFFF), Color(0x00FFFFFF)))
+    } else {
+        Brush.horizontalGradient(listOf(Color(0x00FFFFFF), Color(0xFFFFFFFF), Color(0x00FFFFFF)))
+    }
+
+    val accent: Brush get() = SolidColor(Blue)
+}
+
+/** 背景：近纯色 + 两层极淡冷光，给玻璃一点折射内容 */
+@Composable
+fun GlassBackdrop() {
+    Box(Modifier.fillMaxSize().background(Glass.Bg0)) {
+        Box(
+            Modifier
+                .fillMaxSize()
+                .background(
+                    Brush.radialGradient(
+                        listOf(
+                            Color(if (Glass.dark) 0x1F3482FF else 0x143482FF),
+                            Color(if (Glass.dark) 0x0A3482FF else 0x083482FF),
+                            Color.Transparent,
+                        ),
+                        center = Offset(120f, -80f),
+                        radius = 1100f,
+                    ),
+                ),
+        )
+        Box(
+            Modifier
+                .fillMaxSize()
+                .background(
+                    Brush.radialGradient(
+                        listOf(Color(if (Glass.dark) 0x147C8CFF else 0x0F7C8CFF), Color.Transparent),
+                        center = Offset(900f, 2100f),
+                        radius = 1000f,
+                    ),
+                ),
+        )
+    }
+}
+
+/** 玻璃浮层：半透明填充 + 上缘高光 + 收边 */
+@Composable
+fun GlassPanel(
+    modifier: Modifier = Modifier,
+    shape: Shape = RoundedCornerShape(28.dp),
+    padding: PaddingValues = PaddingValues(18.dp),
+    elevated: Boolean = false,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    Box(
+        modifier
+            .shadow(
+                if (elevated) 14.dp else 6.dp,
+                shape,
+                clip = false,
+                ambientColor = Color.Transparent,
+                spotColor = Glass.Shadow,
+            )
+            .clip(shape)
+            .background(Glass.panelFill)
+            .border(1.dp, Glass.edge, shape),
+    ) {
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .height(1.dp)
+                .padding(horizontal = 28.dp)
+                .background(Glass.highlight),
+        )
+        Column(Modifier.padding(padding), content = content)
+    }
+}
+
+/** 按钮：Miuix 胶囊，主按钮实底蓝，次按钮浅玻璃 */
+@Composable
+fun GlassButton(
+    text: String,
+    modifier: Modifier = Modifier,
+    primary: Boolean = false,
+    enabled: Boolean = true,
+    onClick: () -> Unit,
+) {
+    val shape = RoundedCornerShape(50)
+    Box(
+        modifier
+            .clip(shape)
+            .background(
+                when {
+                    !enabled -> SolidColor(Glass.chipSolid)
+                    primary -> SolidColor(Glass.Blue)
+                    else -> SolidColor(Glass.chip)
+                },
+            )
+            .border(
+                1.dp,
+                if (primary && enabled) Color(0x33FFFFFF) else Glass.stroke,
+                shape,
+            )
+            .clickable(enabled = enabled, onClick = onClick)
+            .height(36.dp)
+            .padding(horizontal = 16.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text,
+            color = if (enabled) Glass.Ink else Glass.InkFaint,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            softWrap = false,
+        )
+    }
+}
+
+/** 只读标签 */
+@Composable
+fun GlassChip(text: String, modifier: Modifier = Modifier) {
+    Box(
+        modifier
+            .clip(RoundedCornerShape(50))
+            .background(Glass.chip)
+            .border(1.dp, Glass.stroke, RoundedCornerShape(50))
+            .padding(horizontal = 10.dp, vertical = 5.dp),
+    ) {
+        Text(text, color = Glass.InkDim, fontSize = 11.sp)
+    }
+}
+
+/** 可选胶囊：选中 = Miuix 蓝实底 */
+@Composable
+fun GlassChoiceChip(
+    text: String,
+    selected: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    val shape = RoundedCornerShape(50)
+    Box(
+        modifier
+            .clip(shape)
+            .background(if (selected) SolidColor(Glass.Blue) else SolidColor(Glass.chipSolid))
+            // 和 GlassButton 一样有描边：之前选中/未选中有的带线有的不带，看着像两套控件
+            .border(1.dp, if (selected) Color(0x33FFFFFF) else Glass.stroke, shape)
+            .clickable(onClick = onClick)
+            .height(36.dp)
+            .padding(horizontal = 14.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text,
+            color = if (selected) Color.White else Glass.InkDim,
+            fontSize = 13.sp,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+/** 页面大标题：Miuix 的「大标题 + 小副标」 */
+@Composable
+fun GlassHeader(title: String, subtitle: String, trailing: @Composable RowScope.() -> Unit = {}) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(start = 22.dp, end = 20.dp, top = 18.dp, bottom = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Column {
+            Text(
+                title,
+                color = Glass.Ink,
+                fontSize = 28.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = (-0.5).sp,
+            )
+            Text(subtitle, color = Glass.InkFaint, fontSize = 12.sp)
+        }
+        Row(verticalAlignment = Alignment.CenterVertically, content = trailing)
+    }
+}
+
+/** 导航图标：统一 18~20dp 视觉重量，避免用字符时大小不一 */
+@Composable
+fun NavGlyph(kind: Int, tint: Color, modifier: Modifier = Modifier) {
+    Canvas(modifier) {
+        val s = size.minDimension
+        val c = Offset(size.width / 2f, size.height / 2f)
+        val sw = s * 0.1f
+        when (kind) {
+            0 -> {
+                val r = s * 0.33f
+                val path = Path().apply {
+                    moveTo(c.x, c.y - r)
+                    lineTo(c.x + r, c.y)
+                    lineTo(c.x, c.y + r)
+                    lineTo(c.x - r, c.y)
+                    close()
+                }
+                drawPath(path, tint, style = Stroke(width = sw, join = StrokeJoin.Round))
+            }
+            1 -> {
+                drawLine(tint, Offset(c.x, c.y - s * 0.30f), Offset(c.x, c.y + s * 0.12f), sw, StrokeCap.Round)
+                drawLine(tint, Offset(c.x - s * 0.17f, c.y - s * 0.02f), Offset(c.x, c.y + s * 0.15f), sw, StrokeCap.Round)
+                drawLine(tint, Offset(c.x + s * 0.17f, c.y - s * 0.02f), Offset(c.x, c.y + s * 0.15f), sw, StrokeCap.Round)
+                drawLine(tint, Offset(c.x - s * 0.24f, c.y + s * 0.30f), Offset(c.x + s * 0.24f, c.y + s * 0.30f), sw, StrokeCap.Round)
+            }
+            2 -> {
+                for (i in -1..1) {
+                    val y = c.y + i * s * 0.21f
+                    drawLine(tint, Offset(c.x - s * 0.24f, y), Offset(c.x + s * 0.24f, y), sw, StrokeCap.Round)
+                }
+            }
+            else -> {
+                drawCircle(tint, radius = s * 0.16f, center = c, style = Stroke(width = sw))
+                for (i in 0 until 8) {
+                    val a = (Math.PI * i / 4).toFloat()
+                    val x1 = c.x + s * 0.24f * cos(a)
+                    val y1 = c.y + s * 0.24f * sin(a)
+                    val x2 = c.x + s * 0.33f * cos(a)
+                    val y2 = c.y + s * 0.33f * sin(a)
+                    drawLine(tint, Offset(x1, y1), Offset(x2, y2), sw, StrokeCap.Round)
+                }
+            }
+        }
+    }
+}
+
+/** 底部导航：悬浮玻璃胶囊 + 随选中项滑动的药丸 + 按下/拖动的“水滴跟手”反馈（参考 IT 之家） */
+@Composable
+fun GlassNavBar(
+    selected: Int,
+    onSelect: (Int) -> Unit,
+    items: List<Pair<String, String>>,
+    /** 页面横向滑动时的连续位置（currentPage + offsetFraction），药丸跟着手指走 */
+    progress: Float = -1f,
+    /** 底下的内容被录进这一层：底栏把它局部放大 + 模糊后裁进胶囊，就是透镜折射 */
+    lensLayer: GraphicsLayer? = null,
+) {
+    if (items.isEmpty()) return
+    val padH = 16.dp
+    val padV = 8.dp
+    val gap = 6.dp
+    val barH = 62.dp
+    // 胶囊在窗口里的绝对位置：折射层要把整屏内容平移过来才画得对
+    var barOrigin by remember { mutableStateOf<Offset?>(null) }
+    // 药丸在窗口里的绝对位置：药丸内部那层“水滴透镜”要靠它对齐
+    var pillOrigin by remember { mutableStateOf<Offset?>(null) }
+    // 手指实时位置（胶囊内坐标，px）；null = 没按住
+    var fingerX by remember { mutableStateOf<Float?>(null) }
+    var pressed by remember { mutableStateOf(false) }
+    // 拖动速度 → 横向拉长（水流被拖着走的那种形变）
+    var stretch by remember { mutableStateOf(0f) }
+    val pressP by animateFloatAsState(
+        targetValue = if (pressed) 1f else 0f,
+        animationSpec = spring(dampingRatio = 0.5f, stiffness = Spring.StiffnessMediumLow),
+        label = "press",
+    )
+    val haptic = LocalHapticFeedback.current
+    val density = LocalDensity.current
+
+    BoxWithConstraints(
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = padH, vertical = padV),
+    ) {
+        val seg = (maxWidth - gap * 2) / items.size
+        val segPx = with(density) { seg.toPx() }
+        val gapPx = with(density) { gap.toPx() }
+        val pos = if (progress >= 0f && !progress.isNaN()) progress else selected.toFloat()
+        // 静止时药丸跟着翻页进度走；按住时直接以手指为中心
+        val idleCenterPx = with(density) { (gap + seg * pos.coerceIn(0f, (items.size - 1).toFloat()) + seg / 2).toPx() }
+        // 用弹簧去追目标中心：拖动时药丸落后于手指一点点，就是“液体被牵走”的拉扯感
+        val centerPx by animateFloatAsState(
+            targetValue = fingerX ?: idleCenterPx,
+            animationSpec = spring(dampingRatio = 0.66f, stiffness = Spring.StiffnessMediumLow),
+            label = "pillCenter",
+        )
+        val pillCenter = with(density) { centerPx.toDp() }
+        // 按下时整体鼓起来 + 被拖拽时横向拉长，宽度不会超出胶囊
+        val pillW = (seg * (1f + 0.07f * pressP + stretch)).coerceAtMost(maxWidth - gap * 2)
+        val pillX = (pillCenter - pillW / 2).coerceIn(gap, maxWidth - gap - pillW)
+        val pillY = gap - 1.dp * pressP
+        val pillH = barH - gap * 2 + 2.dp * pressP
+        val shape = RoundedCornerShape(30.dp)
+        val blob = RoundedCornerShape(24.dp)
+
+        fun indexAt(x: Float): Int =
+            (((x - gapPx) / segPx).roundToInt()).coerceIn(0, items.size - 1)
+
+        // 液态玻璃材质：下层内容真实模糊 + 极薄白色染色 + 上缘高光
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .height(barH)
+                .onGloballyPositioned { barOrigin = it.positionInRoot() }
+                .shadow(
+                    14.dp,
+                    shape,
+                    clip = false,
+                    ambientColor = Color.Transparent,
+                    spotColor = Glass.NavShadow,
+                )
+                .clip(shape)
+                .background(Glass.NavFill)
+                .drawWithContent {
+                    drawContent()
+                    // 玻璃三层质感：顶部 45% 高度的一层淡白渐变（模拟厚度）
+                    drawRect(
+                        Brush.verticalGradient(
+                            listOf(
+                                Color(if (Glass.dark) 0x1AFFFFFF else 0x33FFFFFF),
+                                Color.Transparent,
+                            ),
+                            0f,
+                            size.height * 0.45f,
+                        ),
+                    )
+                    // 顶部 1dp 亮线：玻璃的“刃口”，只在中间一段，两端淡出
+                    drawLine(
+                        brush = Brush.horizontalGradient(
+                            listOf(
+                                Color.Transparent,
+                                Color(if (Glass.dark) 0x66FFFFFF else 0xFFFFFFFF),
+                                Color.Transparent,
+                            ),
+                            0f,
+                            size.width,
+                        ),
+                        start = Offset(0f, 0.7f),
+                        end = Offset(size.width, 0.7f),
+                        strokeWidth = 1.6f,
+                    )
+                    // 底部内阴影：让胶囊有“沉下去”的一块暗边，不再像平涂纸片
+                    drawLine(
+                        brush = Brush.horizontalGradient(
+                            listOf(
+                                Color.Transparent,
+                                Color(if (Glass.dark) 0x33000000 else 0x1A000000),
+                                Color.Transparent,
+                            ),
+                            0f,
+                            size.width,
+                        ),
+                        start = Offset(0f, size.height - 1f),
+                        end = Offset(size.width, size.height - 1f),
+                        strokeWidth = 2f,
+                    )
+                }
+                // 只留一道极细的外轮廓：之前 bar 一圈 + 药丸一圈像套了两个框
+                .border(
+                    1.dp,
+                    if (Glass.dark) Color(0x2EFFFFFF) else Color(0x0F000000),
+                    shape,
+                ),
+        ) {
+            // 折射层：整屏内容的放大副本，模糊后裁在胶囊里
+            if (lensLayer != null && android.os.Build.VERSION.SDK_INT >= 31) {
+                Box(
+                    Modifier
+                        .matchParentSize()
+                        .graphicsLayer {
+                            renderEffect = BlurEffect(22f, 22f, TileMode.Clamp)
+                        }
+                        .drawBehind {
+                            val o = barOrigin ?: return@drawBehind
+                            val s = 1.18f
+                            val t = drawContext.transform
+                            t.translate(
+                                size.width / 2f - s * (o.x + size.width / 2f),
+                                size.height / 2f - s * (o.y + size.height / 2f),
+                            )
+                            t.scale(s, s, Offset(0f, 0f))
+                            drawLayer(lensLayer)
+                        },
+                )
+            }
+            // 选中药丸 = 一颗水滴：按下鼓起、被拖动时拉长，里面还有一层更强的透镜折射
+            Box(
+                Modifier
+                    .offset(x = pillX, y = pillY)
+                    .width(pillW)
+                    .height(pillH)
+                    .onGloballyPositioned { pillOrigin = it.positionInRoot() }
+                    .clip(blob)
+                    .background(
+                        if (Glass.dark) {
+                            Brush.verticalGradient(listOf(Color(0x3DFFFFFF), Color(0x24FFFFFF)))
+                        } else {
+                            Brush.verticalGradient(listOf(Color(0x5C3482FF), Color(0x3D3482FF)))
+                        },
+                    )
+                    .drawWithContent {
+                        drawContent()
+                        // 水滴上缘的高光随按下加深：按住时像被指尖压出一个亮面
+                        drawLine(
+                            color = Color(if (Glass.dark) 0x5CFFFFFF else 0x80FFFFFF),
+                            start = Offset(size.width * 0.2f, 1f),
+                            end = Offset(size.width * 0.8f, 1f),
+                            strokeWidth = 1f + 1.4f * pressP,
+                        )
+                    },
+            ) {
+                // 药丸内部透镜：比整条底栏更大的放大倍率 + 更细的模糊，才有“贴着内容放大”的镜头感
+                if (lensLayer != null && android.os.Build.VERSION.SDK_INT >= 31) {
+                    Box(
+                        Modifier
+                            .matchParentSize()
+                            .graphicsLayer {
+                                renderEffect = BlurEffect(10f, 10f, TileMode.Clamp)
+                            }
+                            .drawBehind {
+                                val o = pillOrigin ?: return@drawBehind
+                                val s = 1.32f + 0.06f * pressP
+                                val t = drawContext.transform
+                                t.translate(
+                                    size.width / 2f - s * (o.x + size.width / 2f),
+                                    size.height / 2f - s * (o.y + size.height / 2f),
+                                )
+                                t.scale(s, s, Offset(0f, 0f))
+                                drawLayer(lensLayer)
+                            },
+                    )
+                }
+            }
+            Row(
+                Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = gap)
+                    // 按下拖动统一在这里收：谁在手指底下谁亮，松手才真正跳页
+                    .pointerInput(items.size, segPx) {
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false)
+                            // 胶囊左右两端有一段内边距：落在这里不该算点了第一个/最后一个 tab
+                            val barW = size.width.toFloat()
+                            if (down.position.x < gapPx - 2f || down.position.x > barW - gapPx + 2f) {
+                                // 仍然吃掉这次手势，避免穿透到底下内容
+                                do {
+                                    val e = awaitPointerEvent()
+                                    e.changes.forEach { it.consume() }
+                                } while (e.changes.any { it.pressed })
+                                return@awaitEachGesture
+                            }
+                            pressed = true
+                            fingerX = down.position.x
+                            var prevX = down.position.x
+                            var lastIdx = indexAt(prevX)
+                            while (true) {
+                                val ev = awaitPointerEvent()
+                                val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
+                                val x = ch.position.x
+                                fingerX = x
+                                // 位移越大拉得越长，松手/停下时自动缩回
+                                val d = kotlin.math.abs(x - prevX) / segPx
+                                stretch = (stretch * 0.72f + d * 0.55f).coerceIn(0f, 0.16f)
+                                prevX = x
+                                // 切换要过「迟滞阈值」：手指得压过下一格 62% 才算换 tab，
+                                // 否则按下时的轻微横向抖动会把邻居抢走（就是那个误触）
+                                val cells = (x - gapPx) / segPx
+                                val idx = run {
+                                    var i = lastIdx
+                                    while (i < items.size - 1 && cells >= i + 0.62f) i++
+                                    while (i > 0 && cells <= i - 0.62f) i--
+                                    i
+                                }
+                                if (idx != lastIdx) {
+                                    lastIdx = idx
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                }
+                                ch.consume()
+                                if (!ch.pressed) break
+                            }
+                            pressed = false
+                            fingerX = null
+                            stretch = 0f
+                            onSelect(lastIdx)
+                        }
+                    },
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                items.forEachIndexed { index, (_, label) ->
+                    val active = index == selected
+                    // 离当前页越近越大，滑动过程连续变化（IT 之家那种图标跟手效果）
+                    val near = (1f - kotlin.math.abs(pos - index)).coerceIn(0f, 1f)
+                    val scale = 1f + 0.16f * near
+                    Column(
+                        Modifier
+                            .weight(1f)
+                            .fillMaxHeight(),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center,
+                    ) {
+                        NavGlyph(
+                            kind = index,
+                            tint = if (active) Glass.Blue else Glass.InkDim,
+                            modifier = Modifier
+                                .size(21.dp)
+                                .graphicsLayer {
+                                    scaleX = scale
+                                    scaleY = scale
+                                    // 放大时略微上移，像从玻璃里凸出来
+                                    translationY = if (active) -1.5f else 0f
+                                },
+                        )
+                        Spacer(Modifier.height(3.dp))
+                        Text(
+                            label,
+                            fontSize = 10.5.sp,
+                            color = if (active) Glass.Blue else Glass.InkFaint,
+                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** 空态/错误提示 */
+@Composable
+fun GlassHint(text: String, modifier: Modifier = Modifier, action: (@Composable () -> Unit)? = null) {
+    GlassPanel(modifier.fillMaxWidth(), padding = PaddingValues(20.dp)) {
+        Text(text, color = Glass.InkDim, fontSize = 13.sp, lineHeight = 21.sp)
+        if (action != null) {
+            Box(Modifier.padding(top = 12.dp)) { action() }
+        }
+    }
+}
+
+/** 输入框：Miuix 圆角实底 */
+@Composable
+fun GlassInput(
+    value: String,
+    onValueChange: (String) -> Unit,
+    placeholder: String,
+    modifier: Modifier = Modifier,
+    singleLine: Boolean = true,
+    password: Boolean = false,
+    minHeight: Dp = 46.dp,
+) {
+    BasicTextField(
+        value = value,
+        onValueChange = onValueChange,
+        singleLine = singleLine,
+        textStyle = TextStyle(color = Glass.Ink, fontSize = 14.sp, lineHeight = 20.sp),
+        cursorBrush = SolidColor(Glass.Blue),
+        visualTransformation = if (password) PasswordVisualTransformation() else VisualTransformation.None,
+        modifier = modifier,
+        decorationBox = { inner ->
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = minHeight)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(Glass.field)
+                    .border(1.dp, Glass.stroke, RoundedCornerShape(16.dp))
+                    .padding(horizontal = 14.dp, vertical = 11.dp),
+            ) {
+                if (value.isEmpty()) Text(placeholder, color = Glass.InkFaint, fontSize = 14.sp)
+                inner()
+            }
+        },
+    )
+}
+
+/** 小工具：实底卡片修饰（Miuix 卡片：大圆角、无描边、轻投影） */
+fun Modifier.miuixCard(radius: Dp = 22.dp): Modifier = this
+    .shadow(5.dp, RoundedCornerShape(radius), clip = false, ambientColor = Color.Transparent, spotColor = Glass.Shadow)
+    .clip(RoundedCornerShape(radius))
+    .background(Glass.card)
+    .border(1.dp, Glass.cardEdge, RoundedCornerShape(radius))
+
+/** 玻璃卡片修饰：用于需要透出背景的浮层卡片 */
+fun Modifier.miuixGlass(radius: Dp = 26.dp): Modifier = this
+    .clip(RoundedCornerShape(radius))
+    .background(Glass.panelFill)
+    .border(1.dp, Glass.edge, RoundedCornerShape(radius))

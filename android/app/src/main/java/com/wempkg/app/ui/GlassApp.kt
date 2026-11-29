@@ -1,0 +1,408 @@
+package com.wempkg.app.ui
+
+import android.app.Activity
+import android.view.View
+import android.view.ViewGroup
+import android.widget.LinearLayout
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.background
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.lightColorScheme
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
+
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.rememberGraphicsLayer
+import androidx.compose.ui.graphics.layer.drawLayer
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+
+/** 本地界面偏好（主题模式），只影响这台设备 */
+object UiPrefs {
+    private const val NAME = "ui_prefs"
+    const val KEY_THEME = "theme"
+    const val KEY_LANG = "lang"
+
+    fun mode(context: android.content.Context): String =
+        context.getSharedPreferences(NAME, android.content.Context.MODE_PRIVATE)
+            .getString(KEY_THEME, "auto") ?: "auto"
+
+    fun setMode(context: android.content.Context, mode: String) {
+        context.getSharedPreferences(NAME, android.content.Context.MODE_PRIVATE)
+            .edit().putString(KEY_THEME, mode).apply()
+    }
+
+    fun lang(context: android.content.Context): String =
+        context.getSharedPreferences(NAME, android.content.Context.MODE_PRIVATE)
+            .getString(KEY_LANG, "zh") ?: "zh"
+
+    fun setLang(context: android.content.Context, lang: String) {
+        context.getSharedPreferences(NAME, android.content.Context.MODE_PRIVATE)
+            .edit().putString(KEY_LANG, lang).apply()
+    }
+
+    fun isDark(context: android.content.Context, mode: String): Boolean = when (mode) {
+        "light" -> false
+        "dark" -> true
+        else -> (context.resources.configuration.uiMode and
+            android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
+            android.content.res.Configuration.UI_MODE_NIGHT_YES
+    }
+}
+
+/**
+ * Compose 宿主：MainActivity 在服务起来后调用 create() 拿到这个 View，
+ * 用它替换 WebView 作为唯一界面（3.1.0 起网页版下线）。
+ */
+object GlassHost {
+    @JvmStatic
+    fun create(activity: Activity, baseUrl: String): View {
+        val view = ComposeView(activity)
+        view.setContent { GlassApp(baseUrl) }
+        view.layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            0,
+            1f,
+        )
+        view.visibility = View.GONE
+        return view
+    }
+}
+
+/** 给 Java 的返回键用：详情浮层打开时先关浮层 */
+object GlassBridge {
+    var detailId by mutableStateOf<String?>(null)
+    var detailItem by mutableStateOf<ShopItem?>(null)
+    var requestedTab by mutableStateOf<Int?>(null)
+    /** 工坊上滑时隐藏底栏 */
+    var navVisible by mutableStateOf(true)
+
+    @JvmStatic
+    fun gotoSettings() {
+        requestedTab = 3
+    }
+
+    @JvmStatic
+    fun onBack(): Boolean {
+        if (detailItem != null || detailId != null) {
+            detailItem = null
+            detailId = null
+            return true
+        }
+        return false
+    }
+}
+
+@Composable
+fun GlassTheme(content: @Composable () -> Unit) {
+    val scheme = if (Glass.dark) {
+        darkColorScheme(
+            background = Glass.Bg0,
+            surface = Glass.Bg1,
+            primary = Glass.Blue,
+            onPrimary = Color.White,
+            secondary = Glass.Violet,
+            onBackground = Glass.Ink,
+            onSurface = Glass.Ink,
+            error = Glass.Danger,
+        )
+    } else {
+        lightColorScheme(
+            background = Glass.Bg0,
+            surface = Glass.Bg1,
+            primary = Glass.Blue,
+            onPrimary = Color.White,
+            secondary = Glass.Violet,
+            onBackground = Glass.Ink,
+            onSurface = Glass.Ink,
+            error = Glass.Danger,
+        )
+    }
+    MaterialTheme(colorScheme = scheme, content = content)
+}
+
+@Composable
+fun GlassApp(baseUrl: String) {
+    // 传进来的可能是 "http://ip:3092/?token=abc"：拆成 origin + token，否则后面拼路径会拼坏
+    var serverUrl by remember { mutableStateOf(Api.originOf(baseUrl)) }
+    var serverToken by remember { mutableStateOf(Api.tokenOf(baseUrl)) }
+    var ready by remember { mutableStateOf(false) }
+    var bootError by remember { mutableStateOf<String?>(null) }
+    Api.base = serverUrl
+    Api.token = serverToken
+
+    // 取消独立启动页后，界面先挂在服务上；Node 冷启动要几秒，这里轮询到能用为止
+    LaunchedEffect(serverUrl) {
+        ready = false
+        bootError = null
+        var tries = 0
+        while (true) {
+            val ok = runCatching { Api.get("/api/settings") }.isSuccess
+            if (ok) {
+                ready = true
+                break
+            }
+            bootError = t("本地服务还没就绪…","Local service not ready yet…")
+            // 前 3 秒密集探（常见冷启动就卡在这），后面退到 800ms，别一直空转
+            delay(if (tries++ < 10) 300 else 800)
+        }
+    }
+
+    val ctx = LocalContext.current
+    var themeMode by remember { mutableStateOf(UiPrefs.mode(ctx)) }
+    var langEn by remember { mutableStateOf(UiPrefs.lang(ctx) == "en") }
+    LaunchedEffect(langEn) { Lang.apply(langEn) }
+    val systemDark = isSystemInDarkTheme()
+    val dark = when (themeMode) {
+        "light" -> false
+        "dark" -> true
+        else -> systemDark
+    }
+    LaunchedEffect(dark) { Glass.applyDark(dark) }
+
+    // 系统栏图标跟着主题走（浅色主题要深色图标，否则看不见）
+    val rootView = LocalView.current
+    LaunchedEffect(dark) {
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            val act = rootView.context as? android.app.Activity ?: return@LaunchedEffect
+            val c = act.window.insetsController ?: return@LaunchedEffect
+            val mask = android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+            c.setSystemBarsAppearance(if (dark) 0 else mask, mask)
+        }
+    }
+
+    // 启动动画：至少停留一小段，服务就绪后淡出，整个加载过程都在动画下面完成
+    var minElapsed by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        delay(500)
+        minElapsed = true
+    }
+    val splashOn = !(ready && minElapsed)
+    val splashAlpha by animateFloatAsState(if (splashOn) 1f else 0f, tween(420), label = "splash")
+
+    GlassTheme {
+        // 四个页面放进横向 Pager：左右滑动切换（对齐 IT 之家的 ViewPager2 行为）
+        val pager = rememberPagerState(pageCount = { 4 })
+        // 底栏折射用的内容图层：整块内容先录进这一层，底栏再放大+模糊取用
+        val contentLayer = rememberGraphicsLayer()
+        val pageScope = rememberCoroutineScope()
+        // 翻页时底栏一定回到可见（工坊上滑隐藏过的话，切页后得能看到导航）
+        LaunchedEffect(pager.settledPage) { GlassBridge.navVisible = true }
+        // 用 snapshotFlow 收集跳页请求：值没变（比如连着两次都点「下载中心」）也能收到
+        LaunchedEffect(pager) {
+            snapshotFlow { GlassBridge.requestedTab }.collect { target ->
+                if (target != null) {
+                    GlassBridge.requestedTab = null
+                    GlassBridge.navVisible = true
+                    val to = target.coerceIn(0, 3)
+                    if (pager.currentPage != to) pager.animateScrollToPage(to)
+                }
+            }
+        }
+        Box(Modifier.fillMaxSize()) {
+            // 内容录进 GraphicsLayer：底栏要靠它做透镜折射（放大 + 模糊 + 裁进胶囊）。
+            // 必须包含页面自己的底色（GlassBackdrop 和页面背景），否则透明处没像素可折射。
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .drawWithContent {
+                        contentLayer.record {
+                            this@drawWithContent.drawContent()
+                        }
+                        drawLayer(contentLayer)
+                    },
+            ) {
+                GlassBackdrop()
+                // 底栏用 overlay，不参与布局：显示/隐藏不再改变内容区高度，
+                // 否则「弹出→内容变矮→滚动位置突变→误判方向→再弹」会自己抖起来
+                Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
+                    HorizontalPager(
+                        state = pager,
+                        modifier = Modifier.fillMaxSize(),
+                        // 详情浮层打开时锁住横滑，否则手指在详情上划一下会把下面的页面翻走
+                        userScrollEnabled = GlassBridge.detailItem == null,
+                    ) { page ->
+                    key(serverUrl) {
+                        when (page) {
+                            0 -> BrowseScreen()
+                            1 -> JobsScreen()
+                            2 -> OutputsScreen()
+                            else -> SettingsScreen(
+                                currentUrl = serverUrl,
+                                onServerChange = { serverUrl = it },
+                                onToken = { serverToken = it },
+                                themeMode = themeMode,
+                                onThemeMode = {
+                                    UiPrefs.setMode(ctx, it)
+                                    themeMode = it
+                                },
+                                langEn = langEn,
+                                onLang = {
+                                    UiPrefs.setLang(ctx, if (it) "en" else "zh")
+                                    langEn = it
+                                },
+                            )
+                        }
+                    }
+                    }
+                }
+            }
+            if (ready) {
+                // 底栏 / 详情浮层都画在玻璃源之上，否则玻璃会把自己的影子又模糊一遍
+                Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
+                    AnimatedVisibility(
+                        visible = splashAlpha < 0.02f && GlassBridge.navVisible,
+                        modifier = Modifier.align(Alignment.BottomCenter),
+                        enter = fadeIn() + slideInVertically { it / 2 },
+                        exit = fadeOut() + slideOutVertically { it / 2 },
+                    ) {
+                        GlassNavBar(
+                            selected = pager.currentPage,
+                            progress = pager.currentPage + pager.currentPageOffsetFraction,
+                            onSelect = { target ->
+                                GlassBridge.navVisible = true
+                                pageScope.launch { pager.animateScrollToPage(target) }
+                            },
+                            lensLayer = contentLayer,
+                            items = listOf(
+                                "◈" to t("工坊", "Workshop"),
+                                "↓" to t("任务", "Jobs"),
+                                "▤" to t("成品", "Library"),
+                                "◍" to t("设置", "Settings"),
+                            ),
+                        )
+                    }
+                    // 详情页：顶层全屏浮层（不放在 Pager 页面里，页面内部多根节点测量不可靠，
+                    // 会导致详情既不显示又把下面的列表顶开）
+                    GlassBridge.detailItem?.let { item ->
+                        Box(
+                            Modifier
+                                .fillMaxSize()
+                                .background(Glass.Bg0)
+                                .windowInsetsPadding(WindowInsets.safeDrawing),
+                        ) {
+                            ShopDetail(item) { GlassBridge.detailItem = null }
+                        }
+                    }
+                }
+            }
+            if (splashAlpha > 0f) {
+                Box(Modifier.fillMaxSize().graphicsLayer { alpha = splashAlpha }) {
+                    SplashScreenView(bootError)
+                }
+            }
+        }
+    }
+}
+
+/** 启动动画：品牌标 + 呼吸光晕 + 三点进度，盖住 Node 冷启动 */
+@Composable
+private fun SplashScreenView(error: String?) {
+    val intro = remember { Animatable(0f) }
+    LaunchedEffect(Unit) {
+        intro.animateTo(1f, spring(dampingRatio = 0.72f, stiffness = Spring.StiffnessLow))
+    }
+    val pulseT = rememberInfiniteTransition(label = "splash")
+    val pulse by pulseT.animateFloat(
+        initialValue = 0.55f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(900), RepeatMode.Reverse),
+        label = "pulse",
+    )
+
+    Box(Modifier.fillMaxSize().background(Glass.Bg0), contentAlignment = Alignment.Center) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Box(contentAlignment = Alignment.Center) {
+                Box(
+                    Modifier
+                        .height(132.dp)
+                        .width(132.dp)
+                        .graphicsLayer { alpha = 0.30f * pulse }
+                        .clip(RoundedCornerShape(50))
+                        .background(Brush.radialGradient(listOf(Glass.Blue, Color.Transparent))),
+                )
+                Box(
+                    Modifier
+                        .graphicsLayer {
+                            alpha = intro.value
+                            scaleX = 0.82f + 0.18f * intro.value
+                            scaleY = 0.82f + 0.18f * intro.value
+                        }
+                        .clip(RoundedCornerShape(28.dp))
+                        .background(Brush.verticalGradient(listOf(Color(0xFF4A90FF), Glass.BlueDeep)))
+                        .padding(horizontal = 26.dp, vertical = 22.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text("W", color = Color.White, fontSize = 40.sp, fontWeight = FontWeight.Black)
+                }
+            }
+            Spacer(Modifier.height(22.dp))
+            Text(
+                "we-mpkg-rs",
+                color = Glass.Ink,
+                fontSize = 18.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.graphicsLayer { alpha = intro.value },
+            )
+            Spacer(Modifier.height(6.dp))
+            Text(
+                if (error != null) t("本地服务启动中…", "Starting local service…")
+                else t("正在准备本地引擎", "Preparing local engine"),
+                color = Glass.InkFaint,
+                fontSize = 12.sp,
+                modifier = Modifier.graphicsLayer { alpha = intro.value * pulse },
+            )
+        }
+    }
+}

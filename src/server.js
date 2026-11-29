@@ -688,6 +688,29 @@ const server = http.createServer(async (req, res) => {
         .sort((a, b) => b.mtime - a.mtime);
       return json(res, 200, { files });
     }
+    // 成品库删除：只允许删输出目录里、以 .mpkg 结尾的文件；支持批量
+    if (pn === '/api/outputs/delete' && req.method === 'POST') {
+      ensureDirs();
+      const body = await readJsonBody(req);
+      const names = Array.isArray(body.names) ? body.names : (body.name ? [body.name] : []);
+      if (!names.length) return json(res, 400, { error: '缺少要删除的文件名' });
+      const deleted = [];
+      const failed = [];
+      for (const raw of names) {
+        const name = path.basename(String(raw));
+        const full = path.join(config.OUTPUT_DIR, name);
+        if (!name.toLowerCase().endsWith('.mpkg')) { failed.push({ name: String(raw), error: '只能删除 mpkg 成品' }); continue; }
+        if (path.dirname(path.resolve(full)) !== path.resolve(config.OUTPUT_DIR)) { failed.push({ name, error: '路径不合法' }); continue; }
+        try {
+          if (!fs.existsSync(full)) { failed.push({ name, error: '文件不存在' }); continue; }
+          fs.unlinkSync(full);
+          deleted.push(name);
+        } catch (e) {
+          failed.push({ name, error: e.message });
+        }
+      }
+      return json(res, failed.length ? 207 : 200, { ok: failed.length === 0, deleted, failed });
+    }
     if (pn.startsWith('/api/download-local/')) {
       const name = decodeURIComponent(pn.slice('/api/download-local/'.length));
       const file = path.join(config.OUTPUT_DIR, path.basename(name));
@@ -745,13 +768,18 @@ function pruneStaleDownloads(maxAgeMs = 24 * 3600 * 1000) {
 function start(port = config.PORT) {
   mainPort = port;
   ensureDirs();
-  pruneStaleDownloads();
-  // .cache / logs 治理：临时目录、续转计划、日志体积都在这里收口（失败不影响启动）
-  try {
-    require('./cachegc').run({ cacheDir: config.CACHE_DIR, logDir: config.LOG_DIR, logger: (m) => console.log(m) });
-  } catch (e) {
-    console.log(`  ⚠ 缓存治理跳过: ${e.message}`);
-  }
+  // 关键：端口要尽早就绪。缓存回收/日志治理会遍历目录（首次冷启动能吃掉好几秒），
+  // 一律推到 listen 之后在空跑时段做，界面先连上再慢慢收尾。
+  const deferredMaintenance = () => {
+    setImmediate(() => {
+      try { pruneStaleDownloads(); } catch (e) { console.log(`  ⚠ 过期缓存回收跳过: ${e.message}`); }
+      try {
+        require('./cachegc').run({ cacheDir: config.CACHE_DIR, logDir: config.LOG_DIR, logger: (m) => console.log(m) });
+      } catch (e) {
+        console.log(`  ⚠ 缓存治理跳过: ${e.message}`);
+      }
+    });
+  };
   // 下载任务进行中不新建 CM 连接去换社区站 cookie（避免两条会话互相干扰）
   // 任务现在跑在下载中心进程里，因此查它的状态（查不到就不拦，最多是多一次 cookie 刷新）
   workshop.setLoginBusyCheck(async () => {
@@ -803,6 +831,7 @@ function start(port = config.PORT) {
     }
     server.listen(port, host, () => {
       console.log(`\n  we-mpkg 已启动: http://localhost:${port}`);
+      deferredMaintenance();
       if (host !== '127.0.0.1' && host !== '::1' && host !== 'localhost') {
         console.log(`  网络监听地址: ${host}（已启用访问令牌，请用带 ?token= 的地址打开）`);
       }

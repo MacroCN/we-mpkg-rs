@@ -1,7 +1,7 @@
 package com.wempkg.app;
 
-import android.app.Activity;
 import android.content.ActivityNotFoundException;
+import androidx.activity.ComponentActivity;
 import android.content.Intent;
 import android.net.Uri;
 import android.os.Bundle;
@@ -23,12 +23,15 @@ import java.io.File;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 
-public class MainActivity extends Activity {
+public class MainActivity extends ComponentActivity {
 
     private static final int PORT = AppPorts.WEB;
     private static final int REQ_PICK_TREE = 7001;
 
     private WebView web;
+    /** 3.1.0 起主界面是 Compose；WebView 只在未迁移的少数原生流程里留作兜底（默认不加载） */
+    private View glass;
+    private String glassUrl;
     private View setupPanel;
     private TextView txtStatus;
     private EditText editRemote;
@@ -55,17 +58,32 @@ public class MainActivity extends Activity {
     private int safeBottomPx = 0;
     private int sentTopDp = -1;
     private int sentBottomDp = -1;
+    /** 原生启动动画遮罩：冷启动盖住整屏，服务就绪后淡出 */
+    private View splashView;
+    private long splashShownAt = 0;
+
     /** 启动页（原生 View）原始 padding，insets 时在它基础上叠加 */
     private int setupPadLeft, setupPadTop, setupPadRight, setupPadBottom;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        // 尽早把 Node 拉起来：UI 还在 inflate 的时候后台已经在解包资源、起服务，
+        // 比等 onCreate 末尾再拉能早 1~2 秒连上
+        try {
+            if (!"remote".equals(getPreferences(MODE_PRIVATE).getString("mode", ""))) {
+                NodeRunner.start(getApplicationContext());
+            }
+        } catch (Throwable ignored) { /* 后面还会再拉一次 */ }
         // 启动窗口底色沿用上次网页实际用的主题：主题固定成 Light，靠资源没法自动跟系统，
         // 用 SharedPreferences 记住网页报上来的明暗，冷启动就不会闪一下反色。
-        boolean lastDark = getPreferences(MODE_PRIVATE).getBoolean("lastDarkTheme", true);
-        getWindow().setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(
-                lastDark ? 0xFF0F1720 : 0xFFF4F6F9));
+        String uiMode = getSharedPreferences("ui_prefs", MODE_PRIVATE).getString("theme", "auto");
+        boolean sysNight = (getResources().getConfiguration().uiMode
+                & android.content.res.Configuration.UI_MODE_NIGHT_MASK)
+                == android.content.res.Configuration.UI_MODE_NIGHT_YES;
+        boolean lastDark = "dark".equals(uiMode) || ("light".equals(uiMode) ? false : sysNight);
+        int winBg = lastDark ? 0xFF0B0B0D : 0xFFF4F5F7;
+        getWindow().setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(winBg));
         setContentView(R.layout.activity_main);
 
         // 沉浸式状态栏：透明底 + 浅色图标。ROM 默认主题经常给状态栏刷白色，
@@ -89,6 +107,8 @@ public class MainActivity extends Activity {
         NodeRunner.prepareInBackground(getApplicationContext());
         // 系统代理/VPN 状态同步给 Node（不写死端口：VPN 走系统路由，系统代理读 LinkProperties）
         SystemProxy.watch(getApplicationContext());
+
+        showNativeSplash(lastDark);
 
         web = findViewById(R.id.web);
         setupPanel = findViewById(R.id.setupPanel);
@@ -377,6 +397,100 @@ public class MainActivity extends Activity {
             }
         }, "Android");
 
+
+        // Compose 界面通过 NativeHost 调原生能力（导入壁纸引擎/打开成品/选目录/回启动页）
+        com.wempkg.app.ui.Native.install(new com.wempkg.app.ui.NativeHost() {
+            @Override public String openMpkg(String path) {
+                if (path == null || path.trim().isEmpty()) return "✘ 没有拿到 mpkg 路径";
+                File f = new File(path.trim());
+                if (!MpkgProvider.isAllowedFile(MainActivity.this, f)) return "✘ 只允许导入产出目录里的 .mpkg";
+                return sendToWallpaperEngine(f.getAbsolutePath());
+            }
+
+            @Override public String openFile(String path) {
+                if (path == null || path.trim().isEmpty()) return "✘ 没有拿到文件路径";
+                File f = new File(path.trim());
+                if (!MpkgProvider.isAllowedExportFile(MainActivity.this, f)) return "✘ 只允许打开产出目录里的文件";
+                try {
+                    Uri uri = MpkgProvider.uriFor(f);
+                    Intent it = new Intent(Intent.ACTION_VIEW);
+                    it.setDataAndType(uri, MpkgProvider.mimeOf(f.getName()));
+                    it.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+                    startActivity(it);
+                    return "已请求系统打开：" + f.getName();
+                } catch (ActivityNotFoundException e) {
+                    // 没有能直接打开的应用：退回分享面板让用户自己选
+                    try {
+                        Uri uri = MpkgProvider.uriFor(f);
+                        Intent send = new Intent(Intent.ACTION_SEND);
+                        send.setType(MpkgProvider.mimeOf(f.getName()));
+                        send.putExtra(Intent.EXTRA_STREAM, uri);
+                        send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                        Intent chooser = Intent.createChooser(send, getString(R.string.app_name) + " · " + f.getName());
+                        chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                        startActivity(chooser);
+                        return "已打开分享面板（" + f.getName() + "）";
+                    } catch (Exception e2) {
+                        return "✘ 打开失败: " + e2.getMessage();
+                    }
+                } catch (Exception e) {
+                    return "✘ 打开失败: " + e.getMessage();
+                }
+            }
+
+            @Override public void pickFolder() {
+                runOnUiThread(new Runnable() {
+                    @Override public void run() { openTreePicker(); }
+                });
+            }
+
+            @Override public void quitApp() {
+                runOnUiThread(new Runnable() {
+                    @Override public void run() { MainActivity.this.quitApp(); }
+                });
+            }
+
+            @Override public String initialUrl() {
+                return MainActivity.this.initialUrl();
+            }
+
+            @Override public void startLocal() {
+                runOnUiThread(new Runnable() {
+                    @Override public void run() { MainActivity.this.startLocal(); }
+                });
+            }
+
+            @Override public void startRemote(String url, String token) {
+                runOnUiThread(new Runnable() {
+                    @Override public void run() {
+                        editRemote.setText(url == null ? "" : url);
+                        editRemoteToken.setText(token == null ? "" : token);
+                        MainActivity.this.startRemote();
+                    }
+                });
+            }
+
+            @Override public boolean allFilesAccess() {
+                return android.os.Build.VERSION.SDK_INT < 30 || Environment.isExternalStorageManager();
+            }
+
+            @Override public void requestAllFiles() {
+                runOnUiThread(new Runnable() {
+                    @Override public void run() { requestStorage(); }
+                });
+            }
+
+            @Override public String importToken(String text) {
+                if (text == null || text.trim().isEmpty()) return "✘ 凭据为空";
+                try {
+                    NodeRunner.importToken(getApplicationContext(), text);
+                    return "✔ 凭据已导入";
+                } catch (Exception e) {
+                    return "✘ 导入失败: " + e.getMessage();
+                }
+            }
+        });
+
         editRemote.setText(getPreferences(MODE_PRIVATE).getString("remote", ""));
         editRemoteToken.setText(getPreferences(MODE_PRIVATE).getString("remoteToken", ""));
 
@@ -414,43 +528,34 @@ public class MainActivity extends Activity {
             });
         }
 
-        // 默认直接进本地模式（首次启动也自动起 Node），上次选过远程就恢复远程
-        // 但如果是系统重建（旋屏/被系统回收后回来），先恢复 WebView 现场，绝不重新加载
-        if (savedInstanceState != null && restoreWebState(savedInstanceState)) {
-            if (!portOpen()) startLocal();     // 进程被杀过：页面是旧的，重新起服务
-            return;
-        }
-        if (!onboarded) {
-            status("首次使用：授予权限、选好输出目录后，点「开始使用」进入本地模式");
-            return;
-        }
+        // 3.1.0：启动页取消，直接进 Compose 主界面（模式/凭据/目录全在设置页）。
+        // 本地服务还在起的时候，界面自己轮询 /api/settings 等待，不再挡一层启动页。
+        setupPanel.setVisibility(View.GONE);
         String mode = getPreferences(MODE_PRIVATE).getString("mode", "");
-        if (!"remote".equals(mode)) startLocal();
+        String remoteSaved = getPreferences(MODE_PRIVATE).getString("remote", "");
+        if ("remote".equals(mode) && remoteSaved != null && !remoteSaved.isEmpty()) {
+            startRemote();
+        } else {
+            showWeb(initialUrl());
+            startLocal();
+        }
     }
 
-    private static final String WEB_STATE_KEY = "webViewState";
+    private String initialUrl() {
+        String mode = getPreferences(MODE_PRIVATE).getString("mode", "");
+        String remote = getPreferences(MODE_PRIVATE).getString("remote", "");
+        if ("remote".equals(mode) && remote != null && !remote.isEmpty()) return remote;
+        return "http://127.0.0.1:" + PORT + "/";
+    }
 
     private boolean restoreWebState(Bundle saved) {
-        Bundle ws = saved.getBundle(WEB_STATE_KEY);
-        if (ws == null) return false;
-        if (web.restoreState(ws) == null) return false;
-        setupPanel.setVisibility(View.GONE);
-        web.setVisibility(View.VISIBLE);
-        loadedUrl = web.getUrl();     // 回来时按当前地址认，避免重复加载
-        currentPageUrl = loadedUrl == null ? "" : loadedUrl;
-        trustedOrigin = originOf(Uri.parse(currentPageUrl));
-        return true;
+        // 3.1.0：主界面换成 Compose，不再恢复 WebView 现场；走一次正常的连接流程即可
+        return false;
     }
 
-    /** 切到启动页：隐藏 WebView 但不销毁，回来不重载 */
+    /** 启动页已取消：需要「本地/远程/凭据/目录」时直接跳设置页 */
     private void showSetupPanel() {
-        runOnUiThread(new Runnable() {
-            @Override public void run() {
-                setupPanel.setVisibility(View.VISIBLE);
-                web.setVisibility(View.GONE);
-                status("启动页：本地 / 远程 / 导入凭据 / 退出都在这里");
-            }
-        });
+        com.wempkg.app.ui.GlassBridge.gotoSettings();
     }
 
     private void startLocal() {
@@ -568,6 +673,8 @@ public class MainActivity extends Activity {
             return;
         }
         callJsPick(path);
+        // Compose 设置页也想知道新目录，直接写回服务
+        com.wempkg.app.ui.Native.notifyOutputDir(path);
     }
 
     /** content://...documents/tree/primary%3ADownload%2Fmpkg → /storage/emulated/0/Download/mpkg */
@@ -816,24 +923,108 @@ public class MainActivity extends Activity {
         return sb.toString().trim();
     }
 
-    /** 当前 WebView 已加载的地址：同地址再「切回网页」时只显示，不重新加载 */
-    private String loadedUrl = null;
+    /** 原生启动动画：盖住整屏，加载过程在它背后完成 */
+    private void showNativeSplash(boolean dark) {
+        try {
+            android.view.ViewGroup root = findViewById(android.R.id.content);
+            splashView = getLayoutInflater().inflate(R.layout.view_splash, root, false);
+            root.addView(splashView, new android.view.ViewGroup.LayoutParams(
+                    android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                    android.view.ViewGroup.LayoutParams.MATCH_PARENT));
+            splashShownAt = android.os.SystemClock.elapsedRealtime();
+            splashView.setBackgroundColor(dark ? 0xFF0B0B0D : 0xFFF4F5F7);
+            ((TextView) splashView.findViewById(R.id.splashName)).setTextColor(dark ? 0xFFF7F7FA : 0xFF16171A);
+            ((TextView) splashView.findViewById(R.id.splashHint)).setTextColor(dark ? 0xFF82858F : 0xFF868B94);
 
+            final View logo = splashView.findViewById(R.id.splashLogo);
+            final View name = splashView.findViewById(R.id.splashName);
+            final View hint = splashView.findViewById(R.id.splashHint);
+            logo.setScaleX(0.82f);
+            logo.setScaleY(0.82f);
+            logo.setAlpha(0f);
+            name.setAlpha(0f);
+            hint.setAlpha(0f);
+            logo.animate().scaleX(1f).scaleY(1f).alpha(1f).setDuration(460)
+                    .setInterpolator(new android.view.animation.DecelerateInterpolator()).start();
+            name.animate().alpha(1f).setStartDelay(140).setDuration(340).start();
+            hint.animate().alpha(1f).setStartDelay(240).setDuration(340).start();
+
+            android.animation.ObjectAnimator pulse = android.animation.ObjectAnimator
+                    .ofFloat(hint, "alpha", 0.4f, 1f);
+            pulse.setDuration(900);
+            pulse.setStartDelay(620);
+            pulse.setRepeatCount(android.animation.ValueAnimator.INFINITE);
+            pulse.setRepeatMode(android.animation.ValueAnimator.REVERSE);
+            pulse.start();
+
+            // 兜底：跑得慢也别让用户干等，3 秒后点一下可跳过
+            splashView.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    if (android.os.SystemClock.elapsedRealtime() - splashShownAt > 3000) hideNativeSplash();
+                }
+            });
+            new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(new Runnable() {
+                @Override
+                public void run() {
+                    if (splashView != null) {
+                        TextView t = splashView.findViewById(R.id.splashHint);
+                        if (t != null) t.setText("首次启动要解包运行时，稍等片刻…");
+                    }
+                }
+            }, 6000);
+        } catch (Throwable ignored) {
+            splashView = null;
+        }
+    }
+
+    private void hideNativeSplash() {
+        if (splashView == null) return;
+        final View v = splashView;
+        splashView = null;
+        v.animate().alpha(0f).setDuration(280).withEndAction(new Runnable() {
+            @Override
+            public void run() {
+                View parent = (View) v.getParent();
+                if (parent instanceof android.view.ViewGroup) {
+                    ((android.view.ViewGroup) parent).removeView(v);
+                }
+            }
+        }).start();
+    }
+
+    /** 当前 WebView 已加载的地址：同地址再「切回网页」时只显示，不重新加载 */
     private void showWeb(final String url) {
         runOnUiThread(new Runnable() {
             @Override
             public void run() {
                 setupPanel.setVisibility(View.GONE);
-                web.setVisibility(View.VISIBLE);
-                // 从启动页/设置页切回来时不要 reload：页面状态（列表、滚动位置）原样保留
-                if (url.equals(loadedUrl)) {
-                    status("已回到: " + url);
-                    return;
+                /*
+                 * 3.1.0：界面整站换成 Compose（液态玻璃），网页版下线。
+                 * Node 服务地址仍然由 url 决定，界面所有数据走同一套 /api/*。
+                 */
+                android.view.ViewGroup root = (android.view.ViewGroup) web.getParent();
+                if (glass == null || !url.equals(glassUrl)) {
+                    if (glass != null) root.removeView(glass);
+                    try {
+                        glass = com.wempkg.app.ui.GlassHost.create(MainActivity.this, url);
+                        root.addView(glass);
+                        glassUrl = url;
+                    } catch (Throwable t) {
+                        // Compose 起不来时回退到网页界面，至少应用能继续用
+                        glass = null;
+                        glassUrl = null;
+                        status("Compose 界面启动失败，已回退网页: " + t);
+                        web.loadUrl(url);
+                        web.setVisibility(View.VISIBLE);
+                        return;
+                    }
                 }
                 trustedOrigin = originOf(Uri.parse(url));
                 currentPageUrl = url;
-                web.loadUrl(url);
-                loadedUrl = url;
+                glass.setVisibility(View.VISIBLE);
+                web.setVisibility(View.GONE);
+                hideNativeSplash();
                 status("已连接: " + url);
             }
         });
@@ -865,16 +1056,6 @@ public class MainActivity extends Activity {
         });
     }
 
-    @Override
-    protected void onSaveInstanceState(Bundle outState) {
-        super.onSaveInstanceState(outState);
-        if (web != null) {
-            Bundle ws = new Bundle();
-            web.saveState(ws);
-            outState.putBundle(WEB_STATE_KEY, ws);
-        }
-    }
-
     /**
      * 返回键走安卓习惯：浮层 → 抽屉/弹窗（由网页自己消费）→ 退到后台。
      * 不再「隐藏网页回到启动页」、也不再顺手杀进程；页面状态原样保留，不会重新加载。
@@ -886,6 +1067,12 @@ public class MainActivity extends Activity {
     }
 
     private void handleBack() {
+        // 3.1.0：Compose 界面自己管浮层；它不消费时才退到后台
+        if (glass != null && glass.getVisibility() == View.VISIBLE) {
+            if (com.wempkg.app.ui.GlassBridge.onBack()) return;
+            moveTaskToBack(true);
+            return;
+        }
         if (downloadsOpen) {
             web.evaluateJavascript("window.WE_DLC && window.WE_DLC.close()", null);
             downloadsOpen = false;
@@ -1006,6 +1193,7 @@ public class MainActivity extends Activity {
     protected void onDestroy() {
         // 只有用户明确点「退出」才把 Node 带走；
         // 返回键/退到后台/系统回收都保留进程，下载与打包继续跑
+        com.wempkg.app.ui.Native.install(null);
         if (quitRequested && isFinishing()) {
             NodeRunner.shutdownAndExit(getApplicationContext(), PORT);
         }

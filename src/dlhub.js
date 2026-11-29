@@ -328,6 +328,9 @@ function createHub(opts = {}) {
         packPercent: Math.round(packPercent),
         packDone,
         packTotal,
+        // 兼容性预检结果只在 inspect 阶段来一次，之前被整个丢掉，
+        // 于是网页/安卓详情页在打包过程中永远看不到「会不会黑屏」
+        compat: p.compat || prev.compat || null,
         updatedAt: now,
       };
       job.progressAt = now;

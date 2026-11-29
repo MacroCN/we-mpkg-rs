@@ -56,7 +56,9 @@ function normalizeTagGroups(groups) {
   return (Array.isArray(groups) ? groups : [])
     .map((g) => ({
       name: String((g && g.name) || '').trim(),
-      tags: Array.from(new Set((Array.isArray(g && g.tags) ? g.tags : []).map((t) => String(t).trim())))
+      tags: Array.from(new Set((Array.isArray(g && g.tags) ? g.tags : [])
+        // 兼容 { name } 形式（早期安卓端传的就是对象，会被 String() 变成 "[object Object]"）
+        .map((t) => String((t && typeof t === 'object' ? (t.name || t.label || '') : t) || '').trim())))
         .filter((t) => t && !isRemovedTag(t)),
     }))
     .filter((g) => g.name && g.tags.length);
