@@ -402,7 +402,20 @@ public class MainActivity extends ComponentActivity {
                     startActivity(it);
                     return "已请求系统打开：" + f.getName();
                 } catch (ActivityNotFoundException e) {
-                    return shareFile(f.getAbsolutePath());
+                    // 没有能直接打开的应用：退回分享面板让用户自己选
+                    try {
+                        Uri uri = MpkgProvider.uriFor(f);
+                        Intent send = new Intent(Intent.ACTION_SEND);
+                        send.setType(MpkgProvider.mimeOf(f.getName()));
+                        send.putExtra(Intent.EXTRA_STREAM, uri);
+                        send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                        Intent chooser = Intent.createChooser(send, getString(R.string.app_name) + " · " + f.getName());
+                        chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                        startActivity(chooser);
+                        return "已打开分享面板（" + f.getName() + "）";
+                    } catch (Exception e2) {
+                        return "✘ 打开失败: " + e2.getMessage();
+                    }
                 } catch (Exception e) {
                     return "✘ 打开失败: " + e.getMessage();
                 }
