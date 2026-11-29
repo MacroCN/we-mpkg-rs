@@ -59,6 +59,14 @@ fn read_nstring(buf: &[u8], off: usize) -> Result<(String, usize), String> {
     }
 }
 
+fn peek_mip_v4(buf: &[u8], off: usize) -> bool {
+    if off + 9 > buf.len() {
+        return false;
+    }
+    let v = (buf[off] as i32) | ((buf[off + 1] as i32) << 8) | ((buf[off + 2] as i32) << 16) | ((buf[off + 3] as i32) << 24);
+    v == 1 && buf[off + 8] == b'{'
+}
+
 fn i32_at(buf: &[u8], off: usize) -> Result<i32, String> {
     if off + 4 > buf.len() {
         return Err("TEX 数据截断".into());
@@ -118,11 +126,15 @@ pub fn parse(buf: &[u8]) -> Result<Tex, String> {
         }
     }
 
-    let mip_v4 = cm == "TEXB0004" && image_format == 35;
+    // TEXB0004 的 mip 记录有两种写法：imageFormat >= 0（PNG/JPEG/MP4 直通图）带
+    // param1/param2 + conditionJson + param3，属 V4；imageFormat = -1 是老写法 V3。
+    // 个别包会反着写，再按「首 4 字节为 1 且紧跟 '{'」探一次。
+    let mip_v4_hint = cm == "TEXB0004" && image_format >= 0;
     let mut images: Vec<Vec<Mip>> = Vec::new();
     for _ in 0..image_count {
         let mip_count = i32_at(buf, off)?;
         off += 4;
+        let mip_v4 = mip_v4_hint || (cm == "TEXB0004" && peek_mip_v4(buf, off));
         if mip_count < 0 || mip_count > 64 {
             return Err(format!("mip 数异常: {}", mip_count));
         }

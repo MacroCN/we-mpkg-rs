@@ -112,6 +112,16 @@ function checkedSize(width, height, channels) {
  * 解析 .tex
  * @returns {{header:object,container:object,images:Array,framesStart:number,size:number,valid:boolean}}
  */
+/** TEXB0004 的 mip 记录是不是 V4 形态（param1=1, param2, conditionJson） */
+function peekMipV4(buf, off) {
+  try {
+    if (buf.readInt32LE(off) !== 1) return false;
+    return buf[off + 8] === 0x7b; // '{'
+  } catch {
+    return false;
+  }
+}
+
 function parseTex(buf) {
   if (!Buffer.isBuffer(buf) || buf.length < 32) throw new Error('文件太小，不是 TEX');
   const m1 = readNString(buf, 0);
@@ -152,12 +162,17 @@ function parseTex(buf) {
     if (imageFormat === FREE_IMAGE.UNKNOWN && videoMp4 === 1) imageFormat = FREE_IMAGE.MP4;
   }
 
-  // TEXB0004 + MP4 用 V4 的 mip 记录；其余 TEXB0004 按 V3 记录（WE 读侧同样降级）
-  const mipV4 = cm.value === 'TEXB0004' && imageFormat === FREE_IMAGE.MP4;
+  // TEXB0004 有 mip 记录的两种写法：
+  //   imageFormat >= 0（PNG/JPEG/MP4 直通图）多带一段 condition JSON，即 V4 形态
+  //   imageFormat = -1（原始像素 / MP4 老写法）是 V3 形态
+  // 个别包会反着来，所以再按「前 4 字节是 1、紧跟 '{'」探一次。
+  const mipV4Hint = cm.value === 'TEXB0004' && imageFormat !== FREE_IMAGE.UNKNOWN;
   const images = [];
   for (let i = 0; i < imageCount; i++) {
     const mipCount = buf.readInt32LE(off);
     off += 4;
+    // 每张图各自探一次（同 rust 侧 peek_mip_v4）
+    const mipV4 = mipV4Hint || (cm.value === 'TEXB0004' && peekMipV4(buf, off));
     if (mipCount < 0 || mipCount > 64) throw new Error(`mip 数异常: ${mipCount}`);
     const mips = [];
     for (let j = 0; j < mipCount; j++) {
@@ -201,7 +216,7 @@ function parseTex(buf) {
 
 /** 分类：video / mobile / passthrough / dxt / raw / noimages / unknown */
 function classify(tex) {
-  if (tex.container.videoMp4 === 1 || tex.container.imageFormat === FREE_IMAGE.MP4) return 'video';
+  if (videoPayload(tex)) return 'video';
   if (!tex.images.length) return 'noimages';
   if (isMobileCompatible(tex)) return 'mobile';
   if (tex.container.imageFormat >= 0) return 'passthrough';
@@ -549,11 +564,15 @@ function rustPacketJob(buf, opts, info) {
     || tex.container.imageFormat === FREE_IMAGE.JPEG
     || (animated && tex.container.imageFormat === FREE_IMAGE.GIF);
   if (!rustPacket) return null;
+  const mip0 = tex.images[0] && tex.images[0].mips[0];
   return {
     scale,
     framesTail: animated,
     reason: (info && info.reason) || '转换',
     tail: tex.framesStart < buf.length ? buf.subarray(tex.framesStart) : null,
+    // 补偿 autosize 图层 scale 时要用「转之前的真实像素尺寸」
+    sourceWidth: mip0 ? mip0.width : tex.header.imageWidth,
+    sourceHeight: mip0 ? mip0.height : tex.header.imageHeight,
   };
 }
 
@@ -655,7 +674,9 @@ function measureUniformScale(dir, preset, semanticFn, skip, maxFileBytes) {
         if (videoPayload(tex)) continue;
         if (tex.header.flags & TEX_FLAGS.IsGif) continue;
         const kind = classify(tex);
-        if (kind === 'mobile' || kind === 'noimages') continue;
+        // mobile（上次已转好的 RGBA8）也要参与量尺：换档位再转时它们同样是可缩放彩色纹理，
+        // 漏掉它们会让「整包统一倍率」偏小，背景反而没缩。
+        if (kind === 'noimages') continue;
         let semantic = semanticFn(rel);
         // 和 convertTexBuffer 的兜底保持一致：判不出语义就当彩色图
         if (semantic === 'unknown') semantic = 'color';
@@ -851,6 +872,8 @@ function convertTexDir(dir, opts = {}) {
       const outcome = {
         path: p.rel, route: 'convert-image', reason, changed: true,
         width: res.width, height: res.height, downsampled: !!res.downsampled,
+        // 少了这两个，pack 阶段就没法反向放大 autosize 图层的 scale（整层会缩成小块）
+        sourceWidth: p.job.sourceWidth, sourceHeight: p.job.sourceHeight,
         bytesIn: p.size, bytesOut: outBytes,
       };
       outcomes.push(outcome);
@@ -861,7 +884,7 @@ function convertTexDir(dir, opts = {}) {
   if (stats.total) {
     onLog(`  纹理统计: 共 ${stats.total} 条，转换 ${stats.converted}（其中降采样 ${stats.downsampled}），保留 ${stats.kept}，视频 ${stats.video}，超预算 ${stats.budget}，失败 ${stats.failed}${stats.resumed ? `，续转跳过 ${stats.resumed}` : ''}`);
   }
-  return { stats, warnings, outcomes };
+  return { stats, warnings, outcomes, scale };
 }
 
 /** 兼容旧接口：把直通编码图物化成移动端 RGBA8（单文件） */

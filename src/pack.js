@@ -495,8 +495,11 @@ function collectAutosizeInfo(projectDir) {
  * 纹理降采样后，把引用它的 autosize 图层的 scale 反向放大，保持场景里的显示大小不变。
  * 只处理普通的 "x y z" scale；带 script 的动态 scale 跳过，避免破坏动画。
  */
-function compensateAutosizeScale(projectDir, info, outcomes) {
-  if (!info.models.size || !outcomes.length) return 0;
+function compensateAutosizeScale(projectDir, info, outcomes, uniformScale = 1) {
+  if (!info.models.size) return 0;
+  // 整包统一倍率：所有彩色纹理都按同一比例缩，autosize 图层就按这个倍率的倒数放大回去。
+  // 逐张 outcomes 只能拿到「这一张缩了多少」，续转过的纹理没有 outcome，会漏掉补偿。
+  const globalFactor = uniformScale > 0 && uniformScale < 1 ? 1 / uniformScale : 1;
   const factors = new Map();
   for (const o of outcomes) {
     if (!o.downsampled || !o.sourceWidth || !o.width) continue;
@@ -504,7 +507,7 @@ function compensateAutosizeScale(projectDir, info, outcomes) {
     const f = o.sourceWidth / o.width;
     if (f > 1.0001) factors.set(name, f);
   }
-  if (!factors.size) return 0;
+  if (!factors.size && globalFactor <= 1.0001) return 0;
 
   const scenePath = path.join(projectDir, 'scene.json');
   let scene;
@@ -518,6 +521,8 @@ function compensateAutosizeScale(projectDir, info, outcomes) {
       if (texs && texs.length) {
         let factor = 1;
         for (const t of texs) factor = Math.max(factor, factors.get(t) || 1);
+        // 这张图是续转/跳过的（没有 outcome），但整包确实缩过：按统一倍率补
+        if (factor <= 1.0001 && !texs.some((t) => factors.has(t))) factor = globalFactor;
         if (factor > 1.0001) {
           if (typeof obj.scale === 'string') {
             const nums = obj.scale.trim().split(/\s+/).map(Number);
@@ -694,7 +699,7 @@ function adaptForMobile(projectDir, opts = {}) {
   warnings.push(...dropped.warnings);
 
   flattenSceneVisibility(projectDir, { onLog, preservePropertyLayers: opts.preservePropertyLayers });
-  const autoAdjusted = compensateAutosizeScale(projectDir, autosizeInfo, texRes.outcomes);
+  const autoAdjusted = compensateAutosizeScale(projectDir, autosizeInfo, texRes.outcomes, texRes.scale);
   if (autoAdjusted) onLog(`  已补偿 ${autoAdjusted} 个 autosize 图层的缩放，保持原始布局`);
 
   const engine1 = rusttex.info();
