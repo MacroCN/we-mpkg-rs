@@ -508,6 +508,8 @@ private fun BrowseHeader(
             },
         )
         // 排序 + 筛选：不横向滚动，放不下就自动折行，始终留在屏幕边界内
+        // 筛选 + 排序必须挤在同一行：留白收到 12dp、chip 用紧凑内边距、间距 5dp；
+        // 屏幕实在太窄时 FlowRow 仍会折行兜底，不会溢出边界
         FlowRow(
             Modifier
                 .fillMaxWidth()
@@ -516,14 +518,16 @@ private fun BrowseHeader(
             verticalArrangement = Arrangement.spacedBy(6.dp),
             maxItemsInEachRow = Int.MAX_VALUE,
         ) {
-            sorts().forEach { (k, label) ->
-                GlassChoiceChip(label, store.sort == k) { store.sort = k; store.page = 1; onChange() }
-            }
+            // 筛选放首位：它管的是整个列表的过滤，排序只是其中一种
             GlassChoiceChip(
                 if (pickedCount(picked) > 0) t("筛选 ·${pickedCount(picked)} ▾", "Filters ·${pickedCount(picked)} ▾")
                 else t("筛选 ▾", "Filters ▾"),
                 store.showFilters,
+                dense = true,
             ) { store.showFilters = !store.showFilters }
+            sorts().forEach { (k, label) ->
+                GlassChoiceChip(label, store.sort == k, dense = true) { store.sort = k; store.page = 1; onChange() }
+            }
         }
         // 时间范围单独一行：只有选中「热门」才展开，高度+透明度一起过渡
         AnimatedVisibility(

@@ -290,6 +290,8 @@ fun GlassChoiceChip(
     text: String,
     selected: Boolean,
     modifier: Modifier = Modifier,
+    /** 紧凑模式：左右内边距收窄，用于必须挤进一行的筛选条 */
+    dense: Boolean = false,
     onClick: () -> Unit,
 ) {
     val shape = RoundedCornerShape(50)
@@ -301,13 +303,14 @@ fun GlassChoiceChip(
             .border(1.dp, if (selected) Color(0x33FFFFFF) else Glass.stroke, shape)
             .clickable(onClick = onClick)
             .height(36.dp)
-            .padding(horizontal = 14.dp),
+            .padding(horizontal = if (dense) 11.dp else 14.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(
             text,
             color = if (selected) Color.White else Glass.InkDim,
-            fontSize = 13.sp,
+            // 紧凑模式字号降到 12sp：筛选条必须一行放得下 5 个 chip（带计数也不折行）
+            fontSize = if (dense) 12.sp else 13.sp,
             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
             maxLines = 1,
             softWrap = false,
@@ -616,13 +619,13 @@ fun GlassNavBar(
                                 val d = kotlin.math.abs(x - prevX) / segPx
                                 stretch = (stretch * 0.72f + d * 0.55f).coerceIn(0f, 0.16f)
                                 prevX = x
-                                // 切换要过「迟滞阈值」：手指得压过下一格 62% 才算换 tab，
+                                // 切换要过「迟滞阈值」：手指得压过下一格 72% 才算换 tab，
                                 // 否则按下时的轻微横向抖动会把邻居抢走（就是那个误触）
                                 val cells = (x - gapPx) / segPx
                                 val idx = run {
                                     var i = lastIdx
-                                    while (i < items.size - 1 && cells >= i + 0.62f) i++
-                                    while (i > 0 && cells <= i - 0.62f) i--
+                                    while (i < items.size - 1 && cells >= i + 0.72f) i++
+                                    while (i > 0 && cells <= i - 0.72f) i--
                                     i
                                 }
                                 if (idx != lastIdx) {
