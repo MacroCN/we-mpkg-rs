@@ -129,7 +129,7 @@ fun GlassButton(
                     else -> SolidColor(Glass.card)
                 },
             )
-            .border(1.dp, if (primary && enabled) SolidColor(Color(0x2EFFFFFF)) else Glass.line, shape)
+            .border(1.dp, if (primary && enabled) Color(0x2EFFFFFF) else Glass.line, shape)
             .clickable(enabled = enabled, onClick = onClick)
             .padding(horizontal = 18.dp, vertical = 11.dp),
         contentAlignment = Alignment.Center,
