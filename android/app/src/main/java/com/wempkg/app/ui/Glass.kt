@@ -101,7 +101,7 @@ fun GlassBackdrop() {
                 .fillMaxSize()
                 .background(
                     Brush.radialGradient(
-                        listOf(Glass.Orange.copy(alpha = 0.55f), Color.Transparent),
+                        listOf(Glass.Orange.copy(alpha = 0.85f), Glass.Orange.copy(alpha = 0.30f), Color.Transparent),
                         center = Offset(40f, 60f),
                         radius = 900f,
                     ),
@@ -112,7 +112,7 @@ fun GlassBackdrop() {
                 .fillMaxSize()
                 .background(
                     Brush.radialGradient(
-                        listOf(Glass.Violet.copy(alpha = 0.50f), Color.Transparent),
+                        listOf(Glass.Violet.copy(alpha = 0.78f), Glass.Violet.copy(alpha = 0.26f), Color.Transparent),
                         center = Offset(1000f, 500f),
                         radius = 1100f,
                     ),
@@ -123,7 +123,7 @@ fun GlassBackdrop() {
                 .fillMaxSize()
                 .background(
                     Brush.radialGradient(
-                        listOf(Glass.Pink.copy(alpha = 0.38f), Color.Transparent),
+                        listOf(Glass.Pink.copy(alpha = 0.55f), Color.Transparent),
                         center = Offset(200f, 1500f),
                         radius = 900f,
                     ),
@@ -134,7 +134,7 @@ fun GlassBackdrop() {
                 .fillMaxSize()
                 .background(
                     Brush.radialGradient(
-                        listOf(Glass.Cyan.copy(alpha = 0.22f), Color.Transparent),
+                        listOf(Glass.Cyan.copy(alpha = 0.36f), Color.Transparent),
                         center = Offset(900f, 1800f),
                         radius = 800f,
                     ),
@@ -146,7 +146,7 @@ fun GlassBackdrop() {
                 .fillMaxSize()
                 .background(
                     Brush.verticalGradient(
-                        listOf(Color(0x00000000), Color(0x33000000), Color(0x99000000)),
+                        listOf(Color(0x00000000), Color(0x1A000000), Color(0x88000000)),
                     ),
                 ),
         )
@@ -299,13 +299,13 @@ fun GlassNavBar(selected: Int, onSelect: (Int) -> Unit, items: List<Pair<String,
     Row(
         Modifier
             .fillMaxWidth()
-            .padding(horizontal = 18.dp, vertical = 10.dp)
-            .shadow(26.dp, RoundedCornerShape(30.dp), clip = false, ambientColor = Color(0x77000000), spotColor = Color(0x99000000))
-            .clip(RoundedCornerShape(30.dp))
+            .padding(horizontal = 16.dp, vertical = 6.dp)
+            .shadow(18.dp, RoundedCornerShape(26.dp), clip = false, ambientColor = Color(0x66000000), spotColor = Color(0x99000000))
+            .clip(RoundedCornerShape(26.dp))
             .background(Glass.panelFill)
-            .border(1.dp, Glass.edge, RoundedCornerShape(30.dp))
-            .border(0.6.dp, Glass.dispersion, RoundedCornerShape(30.dp))
-            .padding(horizontal = 6.dp, vertical = 7.dp),
+            .border(1.dp, Glass.edge, RoundedCornerShape(26.dp))
+            .border(0.6.dp, Glass.dispersion, RoundedCornerShape(26.dp))
+            .padding(horizontal = 5.dp, vertical = 4.dp),
         horizontalArrangement = Arrangement.SpaceEvenly,
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -325,14 +325,14 @@ fun GlassNavBar(selected: Int, onSelect: (Int) -> Unit, items: List<Pair<String,
                         },
                     )
                     .clickable { onSelect(index) }
-                    .padding(vertical = 8.dp),
+                    .padding(vertical = 5.dp),
                 contentAlignment = Alignment.Center,
             ) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text(glyph, fontSize = 15.sp, color = if (active) Glass.Ink else Glass.InkFaint)
+                    Text(glyph, fontSize = 13.sp, color = if (active) Glass.Ink else Glass.InkFaint)
                     Text(
                         label,
-                        fontSize = 10.sp,
+                        fontSize = 9.sp,
                         color = if (active) Glass.Ink else Glass.InkFaint,
                         fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
                     )
