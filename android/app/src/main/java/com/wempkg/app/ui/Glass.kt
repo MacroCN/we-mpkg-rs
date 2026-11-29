@@ -27,6 +27,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
@@ -123,7 +124,7 @@ fun GlassButton(
         modifier
             .clip(shape)
             .background(if (enabled) fill else Brush.verticalGradient(listOf(Color(0x14FFFFFF), Color(0x08FFFFFF))))
-            .border(1.dp, if (primary) Color(0x66FFFFFF) else Glass.edge, shape)
+            .border(1.dp, if (primary) SolidColor(Color(0x66FFFFFF)) else Glass.edge, shape)
             .clickable(enabled = enabled, onClick = onClick)
             .padding(horizontal = 16.dp, vertical = 11.dp),
         contentAlignment = Alignment.Center,
