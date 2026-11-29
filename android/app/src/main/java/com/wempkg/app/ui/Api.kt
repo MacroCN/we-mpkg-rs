@@ -89,7 +89,22 @@ object Api {
         }
 }
 
-fun JSONObject.str(key: String, def: String = ""): String = optString(key, def)
+/**
+ * JSON 的 null 会被 optString 读成字符串 "null"，直接显示出来就是卡片上的红字 null。
+ * 这里统一按「没有值」处理。
+ */
+fun JSONObject.str(key: String, def: String = ""): String {
+    val v = optString(key, def)
+    return if (v == "null" || v == "undefined") def else v
+}
+
+/** 字节数转人话（任务页/成品页共用） */
+internal fun humanSize(bytes: Long): String = when {
+    bytes <= 0 -> "—"
+    bytes < 1024 * 1024 -> String.format("%.0f KB", bytes / 1024.0)
+    bytes < 1024L * 1024 * 1024 -> String.format("%.1f MB", bytes / 1024.0 / 1024.0)
+    else -> String.format("%.2f GB", bytes / 1024.0 / 1024.0 / 1024.0)
+}
 fun JSONObject.dbl(key: String, def: Double = 0.0): Double = optDouble(key, def)
 fun JSONObject.intOf(key: String, def: Int = 0): Int = optInt(key, def)
 fun JSONObject.objOf(key: String): JSONObject? = optJSONObject(key)
@@ -131,6 +146,13 @@ data class Job(
     val paused: Boolean,
     val hasResult: Boolean,
     val logs: List<String>,
+    val phase: String = "",
+    val speed: Long = 0,
+    val eta: Int = 0,
+    val bytes: Long = 0,
+    val total: Long = 0,
+    val packDone: Int = 0,
+    val packTotal: Int = 0,
 )
 
 fun JSONObject.toJob(): Job {
@@ -148,5 +170,12 @@ fun JSONObject.toJob(): Job {
         paused = optBoolean("paused", false),
         hasResult = optBoolean("hasResult", false) || optJSONObject("result") != null,
         logs = arrOf("log")?.let { a -> (0 until a.length()).map { a.optString(it) } } ?: emptyList(),
+        phase = p?.str("phase").orEmpty(),
+        speed = p?.optLong("speed", 0L) ?: 0L,
+        eta = p?.intOf("eta") ?: 0,
+        bytes = p?.optLong("bytes", 0L) ?: 0L,
+        total = p?.optLong("total", 0L) ?: 0L,
+        packDone = p?.intOf("packDone") ?: 0,
+        packTotal = p?.intOf("packTotal") ?: 0,
     )
 }

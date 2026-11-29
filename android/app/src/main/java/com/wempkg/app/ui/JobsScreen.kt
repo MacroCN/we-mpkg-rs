@@ -161,6 +161,16 @@ private fun JobCard(
             }
             Spacer(Modifier.height(10.dp))
             ProgressBar(job.percent)
+            val info = buildList {
+                if (job.total > 0) add(humanSize(job.bytes) + " / " + humanSize(job.total))
+                if (job.state == "downloading" && job.speed > 0) add(humanSize(job.speed) + "/s")
+                if (job.state == "downloading" && job.eta > 0) add(t("剩 ${job.eta}s", "${job.eta}s left"))
+                if (job.packTotal > 0) add(t("纹理 ${job.packDone}/${job.packTotal}", "tex ${job.packDone}/${job.packTotal}"))
+            }
+            if (info.isNotEmpty()) {
+                Spacer(Modifier.height(5.dp))
+                Text(info.joinToString(" · "), color = Glass.InkFaint, fontSize = 10.sp, maxLines = 1)
+            }
         }
 
         if (job.error.isNotBlank() && job.state != "done") {
@@ -244,13 +254,13 @@ private fun ProgressBar(percent: Int) {
 }
 
 private fun stateText(job: Job): String = when (job.state) {
-    "queued" -> t("排队中", "Queued") + " · ${job.detail}"
-    "downloading" -> t("下载中", "Downloading") + " · ${job.detail}"
-    "packing" -> t("打包中", "Packing") + " · ${job.detail}"
+    "queued" -> t("排队中", "Queued") + if (job.detail.isNotBlank()) " · ${job.detail}" else ""
+    "downloading" -> t("下载中", "Downloading") + if (job.detail.isNotBlank()) " · ${job.detail}" else ""
+    "packing" -> t("打包中", "Packing") + if (job.detail.isNotBlank()) " · ${job.detail}" else ""
     "done" -> t("已完成", "Done")
     "failed" -> t("失败", "Failed")
     "cancelled" -> t("已取消", "Cancelled")
-    else -> "${job.state} · ${job.detail}"
+    else -> job.state + if (job.detail.isNotBlank()) " · ${job.detail}" else ""
 }
 
 private fun stateColor(job: Job): Color = when (job.state) {

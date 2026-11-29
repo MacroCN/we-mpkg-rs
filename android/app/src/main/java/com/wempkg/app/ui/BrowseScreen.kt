@@ -96,6 +96,10 @@ object BrowseStore {
     val picked = mutableStateMapOf<String, Set<String>>()
     val pickedItems = mutableStateMapOf<String, ShopItem>()
     var batchPreset by mutableStateOf("high")
+    /** 列表缓存：从任务/成品页切回来时直接复用，不重新请求（要新数据就下拉刷新） */
+    var items by mutableStateOf<List<ShopItem>?>(null)
+    var total by mutableStateOf(0)
+    var scrollIndex by mutableStateOf(0)
 }
 
 /** 详情缓存：同一张卡第二次点开秒开 */
@@ -105,13 +109,13 @@ private val detailCache = HashMap<String, ShopItem>()
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun BrowseScreen() {
-    var items by remember { mutableStateOf<List<ShopItem>>(emptyList()) }
-    var loading by remember { mutableStateOf(true) }
+    var items by remember { mutableStateOf(BrowseStore.items ?: emptyList()) }
+    var loading by remember { mutableStateOf(BrowseStore.items == null) }
     var error by remember { mutableStateOf<String?>(null) }
     var groups by remember { mutableStateOf<List<FilterGroup>>(emptyList()) }
     val picked = BrowseStore.picked
     val pickedItems = BrowseStore.pickedItems
-    var total by remember { mutableStateOf(0) }
+    var total by remember { mutableStateOf(BrowseStore.total) }
     var needLogin by remember { mutableStateOf(false) }
     var batchBusy by remember { mutableStateOf(false) }
     var tick by remember { mutableStateOf(0) }
@@ -161,6 +165,11 @@ fun BrowseScreen() {
     }
 
     LaunchedEffect(tick) {
+        // 只是切回了工坊（tick 还是 0）并且有缓存：保持列表和滚动位置，不重抓
+        if (tick == 0 && BrowseStore.items != null) {
+            loading = false
+            return@LaunchedEffect
+        }
         loading = true
         error = null
         // 登录态每次刷新都重算：设置页里登录/退出后回到工坊，横幅必须跟着变
@@ -179,6 +188,8 @@ fun BrowseScreen() {
             items = if (arr == null) emptyList() else (0 until arr.length()).mapNotNull { i ->
                 arr.optJSONObject(i)?.toShopItem()
             }
+            BrowseStore.items = items
+            BrowseStore.total = total
             if (items.isEmpty()) {
                 val e = res.str("error").ifEmpty { res.str("warning") }
                 val h = res.str("hint")
@@ -206,12 +217,22 @@ fun BrowseScreen() {
             }
         }.collect { (pos, scrolling, canFwd) ->
             if (!scrolling) return@collect
+            BrowseStore.scrollIndex = gridState.firstVisibleItemIndex
             val d = pos - last
             if (d > 30) GlassBridge.navVisible = false
             else if (d < -30 && canFwd) GlassBridge.navVisible = true
             last = pos
         }
     }
+    // 切回来时回到上次的位置（列表缓存没有重建，scrollToItem 一次就够）
+    var restored by remember { mutableStateOf(false) }
+    LaunchedEffect(items.size) {
+        if (!restored && items.isNotEmpty()) {
+            restored = true
+            if (BrowseStore.scrollIndex > 0) gridState.scrollToItem(BrowseStore.scrollIndex)
+        }
+    }
+
     val showTop by remember {
         derivedStateOf { gridState.firstVisibleItemIndex > 2 || gridState.firstVisibleItemScrollOffset > 240 }
     }
@@ -253,7 +274,8 @@ fun BrowseScreen() {
                         }
                     }
                     else -> LazyVerticalGrid(
-                        columns = GridCells.Fixed(2),
+                        // 宽度自适应：竖屏 2 列，横屏/平板自动 3~5 列
+                        columns = GridCells.Adaptive(minSize = 172.dp),
                         state = gridState,
                         modifier = Modifier.fillMaxSize(),
                         contentPadding = PaddingValues(
@@ -275,36 +297,35 @@ fun BrowseScreen() {
                                     .padding(top = 12.dp, bottom = 6.dp),
                                 horizontalArrangement = Arrangement.Center,
                             ) {
+                                // 紧凑页码条：不显示总数（七位数会把整条撑爆），字号压到 9sp
                                 Row(
                                     Modifier
                                         .clip(RoundedCornerShape(50))
                                         .background(Glass.cardHigh)
-                                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                                        .padding(horizontal = 6.dp, vertical = 4.dp),
                                     verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
                                 ) {
-                                    PageBtn("‹", enabled = store.page > 1) {
+                                    PageBtn("‹", enabled = store.page > 1, size = 30) {
                                         store.page = (store.page - store.depth).coerceAtLeast(1)
                                         tick++
                                         scope.launch { gridState.animateScrollToItem(0) }
                                     }
                                     Text(
-                                        if (total > 0) t("第 ${store.page} 页 · $total 条", "p${store.page} · $total items")
-                                        else t("第 ${store.page} 页", "page ${store.page}"),
-                                        color = Glass.InkFaint,
-                                        fontSize = 10.sp,
+                                        t("第 ${store.page} 页", "p${store.page}"),
+                                        color = Glass.InkDim,
+                                        fontSize = 9.sp,
                                         maxLines = 1,
                                     )
-                                    Text(t("每次","Per load"), color = Glass.InkFaint, fontSize = 9.sp, maxLines = 1)
                                     listOf(1 to 30, 3 to 90, 5 to 150).forEach { (v, n) ->
-                                        GlassChoiceChip(t("$n 条","$n"), store.depth == v) {
+                                        MiniChip(t("$n 条", "$n"), store.depth == v) {
                                             store.depth = v
                                             store.page = 1
                                             tick++
                                             scope.launch { gridState.animateScrollToItem(0) }
                                         }
                                     }
-                                    PageBtn("›", enabled = items.size >= 30 * store.depth) {
+                                    PageBtn("›", enabled = items.size >= 30 * store.depth, size = 30) {
                                         store.page += store.depth
                                         tick++
                                         scope.launch { gridState.animateScrollToItem(0) }
@@ -709,6 +730,7 @@ private fun ShopCard(
                 color = Glass.Ink,
                 fontSize = 13.sp,
                 fontWeight = FontWeight.SemiBold,
+                minLines = 2,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -729,16 +751,36 @@ private fun ShopCard(
 }
 
 @Composable
-private fun PageBtn(text: String, enabled: Boolean, onClick: () -> Unit) {
+private fun PageBtn(text: String, enabled: Boolean, size: Int = 34, onClick: () -> Unit) {
     Box(
         Modifier
-            .size(34.dp)
+            .size(size.dp)
             .clip(RoundedCornerShape(50))
             .background(if (enabled) Glass.chip else Glass.chipSolid)
             .clickable(enabled = enabled, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
-        Text(text, color = if (enabled) Glass.Ink else Glass.InkFaint, fontSize = 15.sp, maxLines = 1)
+        Text(text, color = if (enabled) Glass.Ink else Glass.InkFaint, fontSize = 13.sp, maxLines = 1)
+    }
+}
+
+/** 页码条里的小胶囊：比 GlassChoiceChip 更矮更窄，塞得下 3 个 */
+@Composable
+private fun MiniChip(text: String, on: Boolean, onClick: () -> Unit) {
+    Box(
+        Modifier
+            .clip(RoundedCornerShape(50))
+            .background(if (on) Glass.Blue else Glass.chipSolid)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 7.dp, vertical = 3.dp),
+    ) {
+        Text(
+            text,
+            color = if (on) Color.White else Glass.InkDim,
+            fontSize = 9.sp,
+            maxLines = 1,
+            fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal,
+        )
     }
 }
 
