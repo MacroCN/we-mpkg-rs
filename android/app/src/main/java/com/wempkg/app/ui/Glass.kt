@@ -82,6 +82,8 @@ object Glass {
 
     val Danger: Color get() = if (dark) Color(0xFFFF5D6C) else Color(0xFFD92B3C)
     val Ok: Color get() = if (dark) Color(0xFF3DD68C) else Color(0xFF1F9D5C)
+    /** 提醒色：Web 类型不能打包这类「能用但有坑」的提示 */
+    val Warn: Color get() = if (dark) Color(0xFFFFB84D) else Color(0xFFB46800)
 
     /** 内容卡片 */
     val card: Color get() = if (dark) Color(0xFF17171B) else Color(0xFFFFFFFF)

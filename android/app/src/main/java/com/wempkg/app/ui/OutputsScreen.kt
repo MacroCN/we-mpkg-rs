@@ -116,7 +116,8 @@ fun OutputsScreen() {
                     GlassButton(t("重试","Retry"), primary = true) { tick++ }
                 }
                 files.isEmpty() && !loading -> GlassHint(
-                    t("还没有成品。任务跑完后 mpkg 会出现在这里","No files yet. mpkg output shows up here after a job finishes") + if (dir.isNotBlank()) "（$dir）" else "。",
+                    t("还没有成品。任务跑完后 mpkg 会出现在这里","No files yet. mpkg output shows up here after a job finishes") +
+                        if (dir.isNotBlank()) "（$dir）" else "",
                     Modifier.padding(16.dp),
                 )
                 else -> LazyColumn(
@@ -133,11 +134,13 @@ fun OutputsScreen() {
                                 sel = if (f.name in sel) sel - f.name else sel + f.name
                             },
                             onImport = {
-                                val msg = Native.get()?.openMpkg("$dir/${f.name}") ?: t("当前环境不支持导入","Not supported here")
+                                val path = if (dir.isBlank()) f.name else dir.trimEnd('/') + "/" + f.name
+                                val msg = Native.get()?.openMpkg(path) ?: t("当前环境不支持导入","Not supported here")
                                 Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                             },
                             onOpen = {
-                                val msg = Native.get()?.openFile("$dir/${f.name}") ?: t("当前环境不支持打开","Not supported here")
+                                val path = if (dir.isBlank()) f.name else dir.trimEnd('/') + "/" + f.name
+                                val msg = Native.get()?.openFile(path) ?: t("当前环境不支持打开","Not supported here")
                                 Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                             },
                             onDelete = {

@@ -175,6 +175,10 @@ private fun JobCard(
                         }
                         GlassButton(t("打开文件","Open file")) { onOpen("file", job.outPath) }
                     }
+                } else {
+                    // 远程模式下服务端只回文件名，没有本机绝对路径，导入/打开都没意义
+                    Spacer(Modifier.height(8.dp))
+                    Text(t("成品在服务端保存，远程模式下需在电脑上取。","Output is on the server — fetch it on the PC in remote mode."), color = Glass.InkFaint, fontSize = 10.sp)
                 }
             }
             "failed", "cancelled" -> {

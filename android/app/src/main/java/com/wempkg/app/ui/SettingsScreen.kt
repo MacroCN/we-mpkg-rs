@@ -79,6 +79,8 @@ fun SettingsScreen(
 
     suspend fun refresh() {
         settings = Api.get("/api/settings")
+        // 已登录时把账号回填到输入框（网页版也是这么做的），退出后重新登录不用再手打
+        if (account.isBlank()) account = settings?.str("accountName").orEmpty()
         login = Api.get("/api/login/status")
         loadError = null
         runCatching {
@@ -342,10 +344,15 @@ fun SettingsScreen(
                     GlassButton(t("测试","Test"), enabled = !busy) {
                         busy = true
                         scope.launch {
-                            val r = runCatching { Api.post("/api/proxy/test", JSONObject()) }.getOrNull()
+                            // 必须用输入框里的值测，不能测已保存的那份
+                            val value = proxyText ?: d.str("proxy")
+                            val r = runCatching {
+                                Api.post("/api/proxy/test", JSONObject().put("proxy", value))
+                            }.getOrNull()
                             proxyMsg = when {
                                 r == null -> t("✘ 测试失败","✘ Test failed")
-                                r.optBoolean("ok", false) -> t("✔ 可用：","✔ OK: ") + r.str("message")
+                                r.optBoolean("ok", false) ->
+                                    t("✔ 可用：","✔ OK: ") + "HTTP " + r.intOf("status", 0) + " · " + r.intOf("ms", 0) + " ms"
                                 else -> "✘ " + r.str("error").ifEmpty { r.str("message").ifEmpty { t("不可用","Unavailable") } }
                             }
                             busy = false
