@@ -22,15 +22,26 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Text
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
@@ -55,13 +66,14 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLEncoder
 
-private val SORTS = listOf("trend" to t("热门","Trending"), "recent" to t("最新","Newest"), "updated" to t("更新","Updated"), "top" to t("订阅最多","Most subscribed"))
-private val DAYS = listOf(7 to t("7 天","7 days"), 30 to t("30 天","30 days"), 90 to t("3 个月","3 months"), 0 to t("全部","All"))
+private fun sorts() = listOf("trend" to t("热门","Trending"), "recent" to t("最新","Newest"), "updated" to t("更新","Updated"), "top" to t("订阅最多","Most subscribed"))
+private fun daysList() = listOf(7 to t("7 天","7 days"), 30 to t("30 天","30 days"), 90 to t("3 个月","3 months"), 0 to t("全部","All"))
 
 /** 详情缓存：同一张卡第二次点开秒开 */
 private val detailCache = HashMap<String, ShopItem>()
 
 /** 工坊：大图双列卡片 + 排序 + 完整筛选（与网页版一致） */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun BrowseScreen() {
     var items by remember { mutableStateOf<List<ShopItem>>(emptyList()) }
@@ -87,8 +99,8 @@ fun BrowseScreen() {
 
     LaunchedEffect(Unit) {
         runCatching {
-            val st = Api.get("/api/login/status").str("state")
-            needLogin = st != "ok" && st != "loggedIn" && st != "online"
+            val st = Api.get("/api/login/status")
+            needLogin = !st.optBoolean("hasToken", false)
         }
         runCatching {
             val res = Api.get("/api/filters")
@@ -155,110 +167,206 @@ fun BrowseScreen() {
         }
     }
 
-    Column(Modifier.fillMaxSize()) {
-        GlassHeader(t("创意工坊","Workshop"), "we-mpkg-rs") {
-            GlassButton(if (loading) t("加载中","Loading…") else t("刷新","Refresh"), enabled = !loading) { tick++ }
-        }
-        if (needLogin) {
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 4.dp)
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(Color(0x1F3482FF))
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(t("未登录 Steam，工坊可能加载失败","Not signed in — Workshop may fail to load"), color = Glass.InkDim, fontSize = 11.sp, modifier = Modifier.weight(1f))
-                Text(
-                    t("去登录","Sign in"),
-                    color = Glass.Blue,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.clickable { GlassBridge.requestedTab = 3 },
-                )
-            }
-        }
-        SearchBar(query) { query = it; page = 1; tick++ }
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            SORTS.forEach { (k, label) ->
-                GlassChoiceChip(label, sort == k) { sort = k; page = 1; tick++ }
-            }
-            Spacer(Modifier.width(2.dp))
-            GlassChoiceChip(
-                if (pickedCount(picked) > 0) t("筛选 ·${pickedCount(picked)} ▾","Filters ·${pickedCount(picked)} ▾") else t("筛选 ▾","Filters ▾"),
-                showFilters,
-            ) { showFilters = !showFilters }
-            if (sort == "trend") {
-                Spacer(Modifier.width(6.dp))
-                DAYS.forEach { (v, label) ->
-                    GlassChoiceChip(label, days == v) { days = v; page = 1; tick++ }
-                }
-            }
-        }
-        if (showFilters) FilterPanel(
-            groups = groups,
-            picked = picked,
-            openGroups = openGroups,
-            onToggleOpen = { name ->
-                openGroups = if (name in openGroups) openGroups - name else openGroups + name
-            },
-            onToggle = { g, t ->
-                val set = picked[g] ?: emptySet()
-                picked[g] = if (t in set) set - t else set + t
-                page = 1
-                tick++
-            },
-            onClear = { picked.clear(); page = 1; tick++ },
-        )
+    val gridState = rememberLazyGridState()
 
+    // 上滑隐藏底栏，下滑再出现
+    LaunchedEffect(gridState) {
+        var last = 0
+        snapshotFlow { gridState.firstVisibleItemIndex * 1000 + gridState.firstVisibleItemScrollOffset }
+            .collect { pos ->
+                if (pos > last + 24) GlassBridge.navVisible = false
+                else if (pos < last - 24) GlassBridge.navVisible = true
+                last = pos
+            }
+    }
+    val atEnd by remember { derivedStateOf { !gridState.canScrollForward } }
+    val showTop by remember {
+        derivedStateOf { gridState.firstVisibleItemIndex > 2 || gridState.firstVisibleItemScrollOffset > 240 }
+    }
+
+    Column(Modifier.fillMaxSize()) {
         Box(Modifier.weight(1f)) {
-            when {
-                loading && items.isEmpty() -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Text(t("正在获取创意工坊…", "Loading Workshop…"), color = Glass.InkFaint, fontSize = 12.sp)
-                }
-                error != null && items.isEmpty() -> GlassHint(error!!, Modifier.padding(16.dp)) {
-                    GlassButton(t("重试", "Retry"), primary = true) { tick++ }
-                }
-                items.isEmpty() -> GlassHint(t("没有符合条件的作品","No matching items"), Modifier.padding(16.dp))
-                else -> LazyVerticalGrid(
-                    columns = GridCells.Fixed(2),
-                    Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 4.dp, bottom = 16.dp),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    items(items, key = { it.id }) { item ->
-                        ShopCard(
-                            item = item,
-                            picked = item.id in pickedItems,
-                            onPick = {
-                                if (item.id in pickedItems) pickedItems.remove(item.id) else pickedItems[item.id] = item
-                            },
-                            onQuick = {
-                                scope.launch {
-                                    val err = queueJob(item, isWebItem(item), "high")
-                                    Toast.makeText(
-                                        context,
-                                        if (err.isEmpty()) t("已加入下载队列：${item.title}","Queued: ${item.title}") else t("提交失败：$err","Failed: $err"),
-                                        Toast.LENGTH_SHORT,
-                                    ).show()
+            PullToRefreshBox(
+                isRefreshing = loading && items.isNotEmpty(),
+                onRefresh = { page = 1; tick++ },
+                modifier = Modifier.fillMaxSize(),
+            ) {
+                when {
+                    loading && items.isEmpty() -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Text(t("正在获取创意工坊…", "Loading Workshop…"), color = Glass.InkFaint, fontSize = 12.sp)
+                    }
+                    error != null && items.isEmpty() -> Box(Modifier.padding(16.dp)) {
+                        GlassHint(error!!) { GlassButton(t("重试", "Retry"), primary = true) { tick++ } }
+                    }
+                    items.isEmpty() -> Box(Modifier.padding(16.dp)) {
+                        GlassHint(t("没有符合条件的作品", "No matching items"))
+                    }
+                    else -> LazyVerticalGrid(
+                        columns = GridCells.Fixed(2),
+                        state = gridState,
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 0.dp, bottom = 92.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        item(span = { GridItemSpan(maxLineSpan) }) {
+                            Column(Modifier.fillMaxWidth()) {
+                                GlassHeader(t("创意工坊", "Workshop"), "we-mpkg-rs") { }
+                                if (needLogin) {
+                                    Row(
+                                        Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 16.dp, vertical = 4.dp)
+                                            .clip(RoundedCornerShape(16.dp))
+                                            .background(Color(0x1F3482FF))
+                                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text(
+                                            t("未登录 Steam，工坊可能加载失败", "Not signed in — Workshop may fail to load"),
+                                            color = Glass.InkDim,
+                                            fontSize = 11.sp,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                        Text(
+                                            t("去登录", "Sign in"),
+                                            color = Glass.Blue,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            modifier = Modifier.clickable { GlassBridge.requestedTab = 3 },
+                                        )
+                                    }
                                 }
-                            },
-                            onClick = { GlassBridge.detailItem = item },
-                        )
+                                SearchBar(query) { query = it; page = 1; tick++ }
+                                Row(
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState())
+                                        .padding(horizontal = 16.dp, vertical = 6.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    sorts().forEach { (k, label) ->
+                                        GlassChoiceChip(label, sort == k) { sort = k; page = 1; tick++ }
+                                    }
+                                    Spacer(Modifier.width(2.dp))
+                                    GlassChoiceChip(
+                                        if (pickedCount(picked) > 0) t("筛选 ·${pickedCount(picked)} ▾", "Filters ·${pickedCount(picked)} ▾")
+                                        else t("筛选 ▾", "Filters ▾"),
+                                        showFilters,
+                                    ) { showFilters = !showFilters }
+                                    if (sort == "trend") {
+                                        Spacer(Modifier.width(6.dp))
+                                        daysList().forEach { (v, label) ->
+                                            GlassChoiceChip(label, days == v) { days = v; page = 1; tick++ }
+                                        }
+                                    }
+                                }
+                                if (showFilters) {
+                                    FilterPanel(
+                                        groups = groups,
+                                        picked = picked,
+                                        openGroups = openGroups,
+                                        onToggleOpen = { name ->
+                                            openGroups = if (name in openGroups) openGroups - name else openGroups + name
+                                        },
+                                        onToggle = { g, t2 ->
+                                            val set = picked[g] ?: emptySet()
+                                            picked[g] = if (t2 in set) set - t2 else set + t2
+                                            page = 1
+                                            tick++
+                                        },
+                                        onClear = { picked.clear(); page = 1; tick++ },
+                                    )
+                                }
+                                Spacer(Modifier.height(4.dp))
+                            }
+                        }
+                        items(items, key = { it.id }) { item ->
+                            ShopCard(
+                                item = item,
+                                picked = item.id in pickedItems,
+                                onPick = {
+                                    if (item.id in pickedItems) pickedItems.remove(item.id) else pickedItems[item.id] = item
+                                },
+                                onQuick = {
+                                    scope.launch {
+                                        val err = queueJob(item, isWebItem(item), "high")
+                                        Toast.makeText(
+                                            context,
+                                            if (err.isEmpty()) t("已加入下载队列：${item.title}", "Queued: ${item.title}")
+                                            else t("提交失败：$err", "Failed: $err"),
+                                            Toast.LENGTH_SHORT,
+                                        ).show()
+                                    }
+                                },
+                                onClick = { GlassBridge.detailItem = item },
+                            )
+                        }
                     }
                 }
             }
-            if (loading && items.isNotEmpty()) {
-                Text(t("刷新中…","Refreshing…"), color = Glass.InkFaint, fontSize = 11.sp, modifier = Modifier.padding(14.dp))
+
+            // 回到顶部
+            AnimatedVisibility(
+                visible = showTop,
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(end = 16.dp, bottom = if (pickedItems.isEmpty()) 20.dp else 96.dp),
+                enter = fadeIn() + scaleIn(),
+                exit = fadeOut() + scaleOut(),
+            ) {
+                Box(
+                    Modifier
+                        .size(44.dp)
+                        .shadow(10.dp, RoundedCornerShape(50), clip = false)
+                        .clip(RoundedCornerShape(50))
+                        .background(Glass.cardHigh)
+                        .clickable {
+                            scope.launch { gridState.animateScrollToItem(0) }
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text("↑", color = Glass.Ink, fontSize = 17.sp)
+                }
             }
+
+            // 分页：滑到列表底部才浮出来
+            AnimatedVisibility(
+                visible = atEnd && !loading,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = if (pickedItems.isEmpty()) 14.dp else 96.dp),
+                enter = fadeIn(),
+                exit = fadeOut(),
+            ) {
+                Row(
+                    Modifier
+                        .clip(RoundedCornerShape(50))
+                        .background(Glass.cardHigh)
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    PageBtn("‹", enabled = page > 1) {
+                        page = (page - depth).coerceAtLeast(1)
+                        tick++
+                    }
+                    Text(
+                        if (total > 0) t("$page / $total", "$page / $total") else t("第 $page 页", "page $page"),
+                        color = Glass.InkFaint,
+                        fontSize = 10.sp,
+                        maxLines = 1,
+                    )
+                    listOf(1 to "1", 3 to "3", 5 to "5").forEach { (v, label) ->
+                        GlassChoiceChip(label, depth == v) { depth = v; page = 1; tick++ }
+                    }
+                    PageBtn("›", enabled = items.size >= 30) {
+                        page += depth
+                        tick++
+                    }
+                }
+            }
+
             if (pickedItems.isNotEmpty()) {
                 Row(
                     Modifier
@@ -273,16 +381,20 @@ fun BrowseScreen() {
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     Column(Modifier.weight(1f)) {
-                        Text(t("已选 ${pickedItems.size} 项","${pickedItems.size} selected"), color = Glass.InkDim, fontSize = 12.sp)
+                        Text(t("已选 ${pickedItems.size} 项", "${pickedItems.size} selected"), color = Glass.InkDim, fontSize = 12.sp)
                         Spacer(Modifier.height(6.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            listOf("smooth" to t("流畅","Smooth"), "balanced" to t("均衡","Balanced"), "high" to t("高画质","High")).forEach { (k, label) ->
+                            listOf("smooth" to t("流畅", "Smooth"), "balanced" to t("均衡", "Balanced"), "high" to t("高画质", "High")).forEach { (k, label) ->
                                 GlassChoiceChip(label, batchPreset == k) { batchPreset = k }
                             }
                         }
                     }
-                    GlassButton(t("清空","Clear")) { pickedItems.clear() }
-                    GlassButton(if (batchBusy) t("提交中…","Submitting…") else t("打包下载","Download"), primary = true, enabled = !batchBusy) {
+                    GlassButton(t("清空", "Clear")) { pickedItems.clear() }
+                    GlassButton(
+                        if (batchBusy) t("提交中…", "Submitting…") else t("打包下载", "Download"),
+                        primary = true,
+                        enabled = !batchBusy,
+                    ) {
                         val list = pickedItems.values.toList()
                         batchBusy = true
                         scope.launch {
@@ -296,41 +408,13 @@ fun BrowseScreen() {
                             pickedItems.clear()
                             Toast.makeText(
                                 context,
-                                if (fail == 0) t("已加入 $ok 个下载任务","Queued $ok jobs") else t("成功 $ok 个，失败 $fail 个","$ok ok, $fail failed"),
+                                if (fail == 0) t("已加入 $ok 个下载任务", "Queued $ok jobs")
+                                else t("成功 $ok 个，失败 $fail 个", "$ok ok, $fail failed"),
                                 Toast.LENGTH_SHORT,
                             ).show()
                         }
                     }
                 }
-            }
-        }
-
-        // 分页 + 每次加载页数
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            PageBtn("‹", enabled = page > 1 && !loading) {
-                page = (page - depth).coerceAtLeast(1)
-                tick++
-            }
-            Text(
-                if (total > 0) t("第 $page 页 · 共 $total 条", "p$page · $total total")
-                else t("第 $page 页", "page $page"),
-                color = Glass.InkFaint,
-                fontSize = 10.sp,
-                maxLines = 1,
-                modifier = Modifier.weight(1f),
-            )
-            listOf(1 to t("1 页", "1"), 3 to t("3 页", "3"), 5 to t("5 页", "5")).forEach { (v, label) ->
-                GlassChoiceChip(label, depth == v) { depth = v; page = 1; tick++ }
-            }
-            PageBtn("›", enabled = !loading && items.size >= 30) {
-                page += depth
-                tick++
             }
         }
     }

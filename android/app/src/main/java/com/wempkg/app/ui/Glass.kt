@@ -1,5 +1,6 @@
 package com.wempkg.app.ui
 
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -14,6 +15,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -29,7 +31,12 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.text.TextStyle
@@ -40,6 +47,8 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlin.math.cos
+import kotlin.math.sin
 
 /**
  * Miuix 风格 + 液态玻璃：
@@ -283,6 +292,52 @@ fun GlassHeader(title: String, subtitle: String, trailing: @Composable RowScope.
     }
 }
 
+/** 导航图标：统一 18~20dp 视觉重量，避免用字符时大小不一 */
+@Composable
+fun NavGlyph(kind: Int, tint: Color, modifier: Modifier = Modifier) {
+    Canvas(modifier) {
+        val s = size.minDimension
+        val c = Offset(size.width / 2f, size.height / 2f)
+        val sw = s * 0.1f
+        when (kind) {
+            0 -> {
+                val r = s * 0.33f
+                val path = Path().apply {
+                    moveTo(c.x, c.y - r)
+                    lineTo(c.x + r, c.y)
+                    lineTo(c.x, c.y + r)
+                    lineTo(c.x - r, c.y)
+                    close()
+                }
+                drawPath(path, tint, style = Stroke(width = sw, join = StrokeJoin.Round))
+            }
+            1 -> {
+                drawLine(tint, Offset(c.x, c.y - s * 0.30f), Offset(c.x, c.y + s * 0.12f), sw, StrokeCap.Round)
+                drawLine(tint, Offset(c.x - s * 0.17f, c.y - s * 0.02f), Offset(c.x, c.y + s * 0.15f), sw, StrokeCap.Round)
+                drawLine(tint, Offset(c.x + s * 0.17f, c.y - s * 0.02f), Offset(c.x, c.y + s * 0.15f), sw, StrokeCap.Round)
+                drawLine(tint, Offset(c.x - s * 0.24f, c.y + s * 0.30f), Offset(c.x + s * 0.24f, c.y + s * 0.30f), sw, StrokeCap.Round)
+            }
+            2 -> {
+                for (i in -1..1) {
+                    val y = c.y + i * s * 0.21f
+                    drawLine(tint, Offset(c.x - s * 0.24f, y), Offset(c.x + s * 0.24f, y), sw, StrokeCap.Round)
+                }
+            }
+            else -> {
+                drawCircle(tint, radius = s * 0.16f, center = c, style = Stroke(width = sw))
+                for (i in 0 until 8) {
+                    val a = (Math.PI * i / 4).toFloat()
+                    val x1 = c.x + s * 0.24f * cos(a)
+                    val y1 = c.y + s * 0.24f * sin(a)
+                    val x2 = c.x + s * 0.33f * cos(a)
+                    val y2 = c.y + s * 0.33f * sin(a)
+                    drawLine(tint, Offset(x1, y1), Offset(x2, y2), sw, StrokeCap.Round)
+                }
+            }
+        }
+    }
+}
+
 /** 底部导航：悬浮玻璃胶囊，选中项用蓝色药丸底 */
 @Composable
 fun GlassNavBar(selected: Int, onSelect: (Int) -> Unit, items: List<Pair<String, String>>) {
@@ -298,7 +353,7 @@ fun GlassNavBar(selected: Int, onSelect: (Int) -> Unit, items: List<Pair<String,
         horizontalArrangement = Arrangement.SpaceEvenly,
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        items.forEachIndexed { index, (glyph, label) ->
+        items.forEachIndexed { index, (_, label) ->
             val active = index == selected
             Box(
                 Modifier
@@ -310,10 +365,10 @@ fun GlassNavBar(selected: Int, onSelect: (Int) -> Unit, items: List<Pair<String,
                 contentAlignment = Alignment.Center,
             ) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text(
-                        glyph,
-                        fontSize = 14.sp,
-                        color = if (active) Glass.Blue else Glass.InkFaint,
+                    NavGlyph(
+                        kind = index,
+                        tint = if (active) Glass.Blue else Glass.InkFaint,
+                        modifier = Modifier.size(19.dp),
                     )
                     Text(
                         label,

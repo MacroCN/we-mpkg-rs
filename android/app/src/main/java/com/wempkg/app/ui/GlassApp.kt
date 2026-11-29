@@ -13,6 +13,11 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
@@ -110,6 +115,8 @@ object GlassBridge {
     var detailId by mutableStateOf<String?>(null)
     var detailItem by mutableStateOf<ShopItem?>(null)
     var requestedTab by mutableStateOf<Int?>(null)
+    /** 工坊上滑时隐藏底栏 */
+    var navVisible by mutableStateOf(true)
 
     @JvmStatic
     fun gotoSettings() {
@@ -242,10 +249,14 @@ fun GlassApp(baseUrl: String) {
                             }
                         }
                     }
-                    if (splashAlpha < 0.02f) {
+                    AnimatedVisibility(
+                        visible = splashAlpha < 0.02f && GlassBridge.navVisible,
+                        enter = fadeIn() + slideInVertically { it / 2 },
+                        exit = fadeOut() + slideOutVertically { it / 2 },
+                    ) {
                         GlassNavBar(
                             selected = tab,
-                            onSelect = { tab = it },
+                            onSelect = { tab = it; GlassBridge.navVisible = true },
                             items = listOf(
                                 "◈" to t("工坊", "Workshop"),
                                 "↓" to t("任务", "Jobs"),
