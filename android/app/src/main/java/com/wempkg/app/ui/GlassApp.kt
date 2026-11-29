@@ -81,7 +81,7 @@ fun GlassTheme(content: @Composable () -> Unit) {
         colorScheme = darkColorScheme(
             background = Glass.Bg0,
             surface = Glass.Bg1,
-            primary = Glass.Cyan,
+            primary = Glass.Blue,
             onPrimary = Color(0xFF04121E),
             secondary = Glass.Violet,
             onBackground = Glass.Ink,

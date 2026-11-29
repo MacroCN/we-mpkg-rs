@@ -188,10 +188,9 @@ private fun SearchBar(value: String, onValueChange: (String) -> Unit) {
         Modifier
             .fillMaxWidth()
             .padding(horizontal = 16.dp, vertical = 4.dp)
-            .clip(RoundedCornerShape(14.dp))
-            .background(Glass.card)
-            .border(0.8.dp, Glass.line, RoundedCornerShape(14.dp))
-            .padding(horizontal = 14.dp, vertical = 9.dp),
+            .clip(RoundedCornerShape(16.dp))
+            .background(Glass.field)
+            .padding(horizontal = 14.dp, vertical = 11.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text("⌕", color = Glass.InkFaint, fontSize = 15.sp)
@@ -220,9 +219,8 @@ private fun FilterPanel(
         Modifier
             .fillMaxWidth()
             .padding(horizontal = 16.dp, vertical = 4.dp)
-            .clip(RoundedCornerShape(16.dp))
+            .clip(RoundedCornerShape(22.dp))
             .background(Glass.card)
-            .border(0.8.dp, Glass.line, RoundedCornerShape(16.dp))
             .height(230.dp)
             .verticalScroll(rememberScrollState())
             .padding(12.dp),
@@ -255,9 +253,7 @@ private fun ShopCard(item: ShopItem, onClick: () -> Unit) {
     Column(
         Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
-            .background(Glass.card)
-            .border(0.8.dp, Glass.line, RoundedCornerShape(16.dp))
+            .miuixCard(22.dp)
             .clickable(onClick = onClick),
     ) {
         AsyncImage(
@@ -305,7 +301,7 @@ private fun ShopDetail(card: ShopItem, onClose: () -> Unit) {
             .onSuccess { detailCache[card.id] = it; item = it }
     }
 
-    Box(Modifier.fillMaxSize().background(Color(0xFF0A0A0C))) {
+    Box(Modifier.fillMaxSize().background(Glass.Bg0)) {
         Column(
             Modifier
                 .fillMaxSize()
