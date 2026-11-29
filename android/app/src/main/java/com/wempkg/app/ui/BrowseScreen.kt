@@ -143,7 +143,11 @@ fun BrowseScreen() {
             items = if (arr == null) emptyList() else (0 until arr.length()).mapNotNull { i ->
                 arr.optJSONObject(i)?.toShopItem()
             }
-            if (items.isEmpty()) error = res.str("error")
+            if (items.isEmpty()) {
+                val e = res.str("error").ifEmpty { res.str("warning") }
+                val h = res.str("hint")
+                error = if (e.isEmpty()) null else if (h.isEmpty()) e else "$e\n\n$h"
+            }
         } catch (e: Exception) {
             error = e.message ?: t("无法连接本地服务","Can't reach the local service")
         } finally {
@@ -216,10 +220,13 @@ fun BrowseScreen() {
 
         Box(Modifier.weight(1f)) {
             when {
-                error != null && items.isEmpty() -> GlassHint(error!!, Modifier.padding(16.dp)) {
-                    GlassButton(t("重试","Retry"), primary = true) { tick++ }
+                loading && items.isEmpty() -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Text(t("正在获取创意工坊…", "Loading Workshop…"), color = Glass.InkFaint, fontSize = 12.sp)
                 }
-                items.isEmpty() && !loading -> GlassHint(t("没有符合条件的作品","No matching items"), Modifier.padding(16.dp))
+                error != null && items.isEmpty() -> GlassHint(error!!, Modifier.padding(16.dp)) {
+                    GlassButton(t("重试", "Retry"), primary = true) { tick++ }
+                }
+                items.isEmpty() -> GlassHint(t("没有符合条件的作品","No matching items"), Modifier.padding(16.dp))
                 else -> LazyVerticalGrid(
                     columns = GridCells.Fixed(2),
                     Modifier.fillMaxSize(),
@@ -304,23 +311,24 @@ fun BrowseScreen() {
                 .fillMaxWidth()
                 .padding(horizontal = 16.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            GlassButton(t("‹ 上一页","‹ Prev"), enabled = page > 1 && !loading) {
+            PageBtn("‹", enabled = page > 1 && !loading) {
                 page = (page - depth).coerceAtLeast(1)
                 tick++
             }
-            Column(Modifier.weight(1f)) {
-                Text(
-                    if (total > 0) t("第 $page 页起 · 共 $total 条","from page $page · $total total") else t("第 $page 页起","from page $page"),
-                    color = Glass.InkFaint,
-                    fontSize = 10.sp,
-                )
-            }
-            listOf(1 to t("1 页","1 pg"), 3 to t("3 页","3 pg"), 5 to t("5 页","5 pg")).forEach { (v, label) ->
+            Text(
+                if (total > 0) t("第 $page 页 · 共 $total 条", "p$page · $total total")
+                else t("第 $page 页", "page $page"),
+                color = Glass.InkFaint,
+                fontSize = 10.sp,
+                maxLines = 1,
+                modifier = Modifier.weight(1f),
+            )
+            listOf(1 to t("1 页", "1"), 3 to t("3 页", "3"), 5 to t("5 页", "5")).forEach { (v, label) ->
                 GlassChoiceChip(label, depth == v) { depth = v; page = 1; tick++ }
             }
-            GlassButton(t("下一页 ›","Next ›"), enabled = !loading && items.size >= 30) {
+            PageBtn("›", enabled = !loading && items.size >= 30) {
                 page += depth
                 tick++
             }
@@ -550,6 +558,20 @@ private fun ShopCard(
                 QuickBtn(t("下载","Get"), false, onQuick)
             }
         }
+    }
+}
+
+@Composable
+private fun PageBtn(text: String, enabled: Boolean, onClick: () -> Unit) {
+    Box(
+        Modifier
+            .size(34.dp)
+            .clip(RoundedCornerShape(50))
+            .background(if (enabled) Glass.chip else Glass.chipSolid)
+            .clickable(enabled = enabled, onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(text, color = if (enabled) Glass.Ink else Glass.InkFaint, fontSize = 15.sp, maxLines = 1)
     }
 }
 

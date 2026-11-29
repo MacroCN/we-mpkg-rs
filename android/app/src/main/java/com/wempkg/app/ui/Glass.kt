@@ -193,7 +193,7 @@ fun GlassButton(
             .clip(shape)
             .background(
                 when {
-                    !enabled -> SolidColor(Color(0xFF1F1F24))
+                    !enabled -> SolidColor(Glass.chipSolid)
                     primary -> SolidColor(Glass.Blue)
                     else -> SolidColor(Glass.chip)
                 },
@@ -212,6 +212,8 @@ fun GlassButton(
             color = if (enabled) Glass.Ink else Glass.InkFaint,
             fontSize = 14.sp,
             fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            softWrap = false,
         )
     }
 }
