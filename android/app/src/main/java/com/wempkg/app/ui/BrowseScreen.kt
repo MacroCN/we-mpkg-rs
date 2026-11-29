@@ -82,6 +82,25 @@ fun BrowseScreen() {
     LaunchedEffect(Unit) {
         runCatching {
             val res = Api.get("/api/filters")
+            val labels = res.objOf("labels")
+            val groupLabel = mutableMapOf<String, String>()
+            val tagLabel = mutableMapOf<String, String>()
+            labels?.objOf("groups")?.let { o ->
+                val it = o.keys()
+                while (it.hasNext()) {
+                    val k = it.next()
+                    val v = o.optString(k)
+                    if (v.isNotEmpty()) groupLabel[k] = v
+                }
+            }
+            labels?.objOf("tags")?.let { o ->
+                val it = o.keys()
+                while (it.hasNext()) {
+                    val k = it.next()
+                    val v = o.optString(k)
+                    if (v.isNotEmpty()) tagLabel[k] = v
+                }
+            }
             val arr = res.arrOf("groups")
             groups = if (arr == null) emptyList() else (0 until arr.length()).mapNotNull { i ->
                 val g = arr.optJSONObject(i) ?: return@mapNotNull null
@@ -89,10 +108,14 @@ fun BrowseScreen() {
                 val tags = g.arrOf("tags")?.let { a ->
                     (0 until a.length()).mapNotNull { j ->
                         val t = a.optJSONObject(j) ?: return@mapNotNull null
-                        t.str("label").ifEmpty { t.str("name") } to t.str("name")
+                        val raw = t.str("name")
+                        if (raw.isBlank()) return@mapNotNull null
+                        val zh = tagLabel[raw] ?: TAG_FALLBACK[raw] ?: raw
+                        zh to raw
                     }
                 } ?: emptyList()
-                if (name.isBlank() || tags.isEmpty()) null else FilterGroup(name, tags)
+                if (name.isBlank() || tags.isEmpty()) null
+                else FilterGroup(name, groupLabel[name] ?: GROUP_FALLBACK[name] ?: name, tags)
             }
         }
     }
@@ -242,7 +265,50 @@ private fun groupsJson(groups: List<FilterGroup>, picked: Map<String, Set<String
     return if (out.length() == 0) "" else out.toString()
 }
 
-data class FilterGroup(val name: String, val tags: List<Pair<String, String>>)
+data class FilterGroup(val name: String, val label: String, val tags: List<Pair<String, String>>)
+
+/** 官方中文对照拿不到时的兜底（分组名） */
+private val GROUP_FALLBACK = mapOf(
+    "Type" to "类型",
+    "Age Rating" to "年龄分级",
+    "Genre" to "题材",
+    "Resolution" to "分辨率",
+    "Feature" to "特性",
+)
+
+/** 兜底（标签名）：只覆盖最常见的那批 */
+private val TAG_FALLBACK = mapOf(
+    "Video" to "视频",
+    "Scene" to "场景",
+    "Web" to "网页",
+    "Application" to "应用",
+    "Everyone" to "所有年龄",
+    "Questionable" to "成人内容",
+    "Anime" to "动漫",
+    "Game" to "游戏",
+    "Wallpaper" to "壁纸",
+    "Abstract" to "抽象",
+    "Animal" to "动物",
+    "Cartoon" to "卡通",
+    "CGI" to "CG",
+    "Cyberpunk" to "赛博朋克",
+    "Fantasy" to "奇幻",
+    "Futuristic" to "未来",
+    "Girls" to "女性",
+    "Guys" to "男性",
+    "Landscape" to "风景",
+    "Medieval" to "中世纪",
+    "Memes" to "梗图",
+    "Nature" to "自然",
+    "Pixel art" to "像素",
+    "Relaxing" to "放松",
+    "Sci-fi" to "科幻",
+    "Space" to "太空",
+    "Sports" to "运动",
+    "Technology" to "科技",
+    "Vehicle" to "载具",
+    "4K" to "4K",
+)
 
 @Composable
 private fun SearchBar(value: String, onValueChange: (String) -> Unit) {
@@ -296,7 +362,7 @@ private fun FilterPanel(
         }
         groups.forEach { g ->
             Spacer(Modifier.height(12.dp))
-            Text(g.name, color = Glass.InkFaint, fontSize = 10.sp)
+            Text(g.label, color = Glass.InkFaint, fontSize = 10.sp)
             Spacer(Modifier.height(8.dp))
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
