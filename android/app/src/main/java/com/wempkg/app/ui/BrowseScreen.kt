@@ -863,6 +863,7 @@ private suspend fun queueJob(item: ShopItem, raw: Boolean, preset: String): Stri
 }
 
 /** 详情：先用列表数据秒开，再异步补描述；整屏不透明 */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ShopDetail(card: ShopItem, onClose: () -> Unit) {
     var item by remember(card.id) { mutableStateOf(detailCache[card.id] ?: card) }
