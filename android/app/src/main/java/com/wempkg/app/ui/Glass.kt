@@ -5,18 +5,19 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -24,13 +25,13 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -39,78 +40,159 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
-/** 液态玻璃色板：深蓝黑底 + 冷光高光 + 一点紫粉的虹彩 */
+/**
+ * Liquid Glass（折射玻璃）而不是 glassmorphism（毛玻璃）。
+ * 关键词：玻璃后面要有鲜艳内容、边缘更亮更弯、只有浮层/控件是玻璃，内容本身不透明。
+ */
 object Glass {
-    val Bg0 = Color(0xFF05070C)
-    val Bg1 = Color(0xFF0A1322)
-    val Bg2 = Color(0xFF101E30)
-    val Ink = Color(0xFFF3F7FF)
-    val InkDim = Color(0xFF9EADC4)
-    val InkFaint = Color(0xFF6A7A90)
-    val Cyan = Color(0xFF6ED2FF)
-    val Violet = Color(0xFFA98CFF)
-    val Pink = Color(0xFFFF9FD0)
-    val Danger = Color(0xFFFF7B8C)
-    val Ok = Color(0xFF67E2B4)
+    val Bg0 = Color(0xFF060608)
+    val Bg1 = Color(0xFF0B0B10)
+    val Ink = Color(0xFFFAFAFC)
+    val InkDim = Color(0xFFC3C5CE)
+    val InkFaint = Color(0xFF878A96)
 
-    /** 玻璃体主色：顶部更亮、底部接近透明，模拟折射后的纵向衰减 */
+    val Orange = Color(0xFFFF7A2E)
+    val Pink = Color(0xFFFF2E86)
+    val Violet = Color(0xFF7C5CFF)
+    val Cyan = Color(0xFF21D4D4)
+
+    val Danger = Color(0xFFFF6B7A)
+    val Ok = Color(0xFF4BE3A2)
+
+    /** 玻璃本体：几乎透明、低着色，靠后面的彩色背景透出来 */
     val panelFill = Brush.verticalGradient(
-        listOf(Color(0x2BFFFFFF), Color(0x12FFFFFF), Color(0x08FFFFFF)),
+        listOf(Color(0x16FFFFFF), Color(0x08FFFFFF), Color(0x03FFFFFF)),
     )
 
-    /** 虹彩描边：左冷右暖，角落更亮 */
+    /** 镜面高光边：上缘亮白，斜向衰减，右下带一点点色散 */
     val edge = Brush.linearGradient(
         listOf(
-            Color(0x59FFFFFF),
-            Color(0x2E6ED2FF),
-            Color(0x26A98CFF),
-            Color(0x14FFFFFF),
+            Color(0x8AFFFFFF),
+            Color(0x33FFFFFF),
+            Color(0x1AFF7A2E),
+            Color(0x12FFFFFF),
         ),
     )
+
+    /** 边缘色散（只在边缘轻轻一点，不做彩虹描边） */
+    val dispersion = Brush.linearGradient(
+        listOf(
+            Color(0x0021D4D4),
+            Color(0x2E21D4D4),
+            Color(0x00FFFFFF),
+            Color(0x2AFF2E86),
+            Color(0x00FF7A2E),
+        ),
+    )
+
+    val accent = Brush.horizontalGradient(listOf(Orange, Pink))
 }
 
-/** 背景：深色渐变 + 三团模糊光斑，Compose 的 blur 在 12 以下自动退化为不模糊 */
+/** 背景：近黑底 + 大片鲜艳渐变（玻璃要折射的东西），不是一团糊的模糊圆 */
 @Composable
 fun GlassBackdrop() {
-    Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Glass.Bg0, Glass.Bg1, Glass.Bg0)))) {
-        Blob(Glass.Cyan.copy(alpha = 0.30f), 300.dp, 40.dp, (-90).dp)
-        Blob(Glass.Violet.copy(alpha = 0.24f), 260.dp, 200.dp, 120.dp)
-        Blob(Glass.Pink.copy(alpha = 0.12f), 220.dp, 260.dp, 300.dp)
+    Box(
+        Modifier
+            .fillMaxSize()
+            .background(Brush.verticalGradient(listOf(Color(0xFF070709), Color(0xFF020203)))),
+    ) {
+        Box(
+            Modifier
+                .fillMaxSize()
+                .background(
+                    Brush.radialGradient(
+                        listOf(Glass.Orange.copy(alpha = 0.55f), Color.Transparent),
+                        center = Offset(40f, 60f),
+                        radius = 900f,
+                    ),
+                ),
+        )
+        Box(
+            Modifier
+                .fillMaxSize()
+                .background(
+                    Brush.radialGradient(
+                        listOf(Glass.Violet.copy(alpha = 0.50f), Color.Transparent),
+                        center = Offset(1000f, 500f),
+                        radius = 1100f,
+                    ),
+                ),
+        )
+        Box(
+            Modifier
+                .fillMaxSize()
+                .background(
+                    Brush.radialGradient(
+                        listOf(Glass.Pink.copy(alpha = 0.38f), Color.Transparent),
+                        center = Offset(200f, 1500f),
+                        radius = 900f,
+                    ),
+                ),
+        )
+        Box(
+            Modifier
+                .fillMaxSize()
+                .background(
+                    Brush.radialGradient(
+                        listOf(Glass.Cyan.copy(alpha = 0.22f), Color.Transparent),
+                        center = Offset(900f, 1800f),
+                        radius = 800f,
+                    ),
+                ),
+        )
+        // 底部压暗一点，保证列表文字可读
+        Box(
+            Modifier
+                .fillMaxSize()
+                .background(
+                    Brush.verticalGradient(
+                        listOf(Color(0x00000000), Color(0x33000000), Color(0x99000000)),
+                    ),
+                ),
+        )
     }
 }
 
-@Composable
-private fun Blob(color: Color, size: Dp, x: Dp, y: Dp) {
-    Box(
-        Modifier
-            .offset(x = x, y = y)
-            .size(size)
-            .blur(90.dp)
-            .background(Brush.radialGradient(listOf(color, Color.Transparent)), CircleShape),
-    )
-}
-
-/** 一块玻璃面板：投影 + 内渐变 + 虹彩描边，内容纵向排列 */
+/** 玻璃面板：清透 + 上缘镜面高光 + 边缘细微色散 + 柔和投影 */
 @Composable
 fun GlassPanel(
     modifier: Modifier = Modifier,
-    shape: Shape = RoundedCornerShape(24.dp),
+    shape: Shape = RoundedCornerShape(28.dp),
     padding: PaddingValues = PaddingValues(16.dp),
     elevated: Boolean = false,
     content: @Composable ColumnScope.() -> Unit,
 ) {
-    Column(
+    Box(
         modifier
-            .shadow(if (elevated) 24.dp else 12.dp, shape, clip = false)
+            .shadow(
+                if (elevated) 28.dp else 14.dp,
+                shape,
+                clip = false,
+                ambientColor = Color(0x66000000),
+                spotColor = Color(0x88000000),
+            )
             .clip(shape)
             .background(Glass.panelFill)
             .border(1.dp, Glass.edge, shape)
-            .padding(padding),
-        content = content,
-    )
+            .border(0.6.dp, Glass.dispersion, shape),
+    ) {
+        // 上缘的一道细高光，模拟弧面反射
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .height(1.2.dp)
+                .padding(horizontal = 26.dp)
+                .background(
+                    Brush.horizontalGradient(
+                        listOf(Color(0x00FFFFFF), Color(0xE6FFFFFF), Color(0x00FFFFFF)),
+                    ),
+                ),
+        )
+        Column(Modifier.padding(padding), content = content)
+    }
 }
 
-/** 玻璃按钮：主按钮带冷光渐变，次按钮只留描边 */
+/** 主按钮：暖色渐变玻璃；次按钮：清透描边 */
 @Composable
 fun GlassButton(
     text: String,
@@ -120,18 +202,21 @@ fun GlassButton(
     onClick: () -> Unit,
 ) {
     val shape = RoundedCornerShape(18.dp)
-    val fill = if (primary) {
-        Brush.horizontalGradient(listOf(Glass.Cyan.copy(alpha = 0.85f), Glass.Violet.copy(alpha = 0.80f)))
-    } else {
-        Brush.verticalGradient(listOf(Color(0x22FFFFFF), Color(0x0AFFFFFF)))
-    }
     Box(
         modifier
             .clip(shape)
-            .background(if (enabled) fill else Brush.verticalGradient(listOf(Color(0x14FFFFFF), Color(0x08FFFFFF))))
-            .border(1.dp, if (primary) SolidColor(Color(0x66FFFFFF)) else Glass.edge, shape)
+            .background(
+                when {
+                    !enabled -> Brush.verticalGradient(listOf(Color(0x10FFFFFF), Color(0x08FFFFFF)))
+                    primary -> Brush.horizontalGradient(
+                        listOf(Glass.Orange.copy(alpha = 0.92f), Glass.Pink.copy(alpha = 0.88f)),
+                    )
+                    else -> Brush.verticalGradient(listOf(Color(0x1AFFFFFF), Color(0x06FFFFFF)))
+                },
+            )
+            .border(1.dp, if (primary && enabled) Color(0x99FFFFFF) else Glass.edge, shape)
             .clickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 16.dp, vertical = 11.dp),
+            .padding(horizontal = 18.dp, vertical = 11.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(
@@ -149,41 +234,78 @@ fun GlassChip(text: String, modifier: Modifier = Modifier) {
     Box(
         modifier
             .clip(RoundedCornerShape(50))
-            .background(Color(0x14FFFFFF))
-            .border(1.dp, Color(0x26FFFFFF), RoundedCornerShape(50))
+            .background(Color(0x0FFFFFFF))
+            .border(0.8.dp, Color(0x2EFFFFFF), RoundedCornerShape(50))
             .padding(horizontal = 10.dp, vertical = 4.dp),
     ) {
         Text(text, color = Glass.InkDim, fontSize = 11.sp)
     }
 }
 
-/** 顶部标题区：大标题 + 副标题，右侧可放操作 */
+/** 可选择的胶囊（画质档位/模式开关） */
+@Composable
+fun GlassChoiceChip(text: String, selected: Boolean, onClick: () -> Unit) {
+    val shape = RoundedCornerShape(50)
+    Box(
+        Modifier
+            .clip(shape)
+            .background(
+                if (selected) {
+                    Brush.horizontalGradient(listOf(Glass.Orange.copy(alpha = 0.40f), Glass.Pink.copy(alpha = 0.32f)))
+                } else {
+                    Brush.verticalGradient(listOf(Color(0x12FFFFFF), Color(0x04FFFFFF)))
+                },
+            )
+            .border(1.dp, if (selected) Color(0x8AFFFFFF) else Color(0x24FFFFFF), shape)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+    ) {
+        Text(
+            text,
+            color = if (selected) Glass.Ink else Glass.InkDim,
+            fontSize = 11.sp,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+        )
+    }
+}
+
+/** 顶部标题：大字号、紧字距，副标题小写灰 */
 @Composable
 fun GlassHeader(title: String, subtitle: String, trailing: @Composable RowScope.() -> Unit = {}) {
     Row(
-        Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 14.dp),
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 20.dp, vertical = 14.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
     ) {
         Column {
-            Text(title, color = Glass.Ink, fontSize = 24.sp, fontWeight = FontWeight.Bold)
-            Text(subtitle, color = Glass.InkFaint, fontSize = 12.sp)
+            Text(
+                title,
+                color = Glass.Ink,
+                fontSize = 26.sp,
+                fontWeight = FontWeight.Black,
+                letterSpacing = (-0.4).sp,
+            )
+            Text(subtitle, color = Glass.InkFaint, fontSize = 11.sp, letterSpacing = 0.6.sp)
         }
         Row(verticalAlignment = Alignment.CenterVertically, content = trailing)
     }
 }
 
-/** 底部导航：整条玻璃条 + 选中项的高光胶囊 */
+/** 底部导航：真正浮起来的一条玻璃胶囊 */
 @Composable
 fun GlassNavBar(selected: Int, onSelect: (Int) -> Unit, items: List<Pair<String, String>>) {
     Row(
         Modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 10.dp)
-            .clip(RoundedCornerShape(26.dp))
-            .background(Brush.verticalGradient(listOf(Color(0x26FFFFFF), Color(0x0AFFFFFF))))
-            .border(1.dp, Glass.edge, RoundedCornerShape(26.dp))
-            .padding(6.dp),
+            .padding(horizontal = 18.dp, vertical = 10.dp)
+            .shadow(26.dp, RoundedCornerShape(30.dp), clip = false, ambientColor = Color(0x77000000), spotColor = Color(0x99000000))
+            .clip(RoundedCornerShape(30.dp))
+            .background(Glass.panelFill)
+            .border(1.dp, Glass.edge, RoundedCornerShape(30.dp))
+            .border(0.6.dp, Glass.dispersion, RoundedCornerShape(30.dp))
+            .padding(horizontal = 6.dp, vertical = 7.dp),
         horizontalArrangement = Arrangement.SpaceEvenly,
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -192,11 +314,11 @@ fun GlassNavBar(selected: Int, onSelect: (Int) -> Unit, items: List<Pair<String,
             Box(
                 Modifier
                     .weight(1f)
-                    .clip(RoundedCornerShape(20.dp))
+                    .clip(RoundedCornerShape(24.dp))
                     .background(
                         if (active) {
                             Brush.horizontalGradient(
-                                listOf(Glass.Cyan.copy(alpha = 0.28f), Glass.Violet.copy(alpha = 0.24f)),
+                                listOf(Glass.Orange.copy(alpha = 0.32f), Glass.Pink.copy(alpha = 0.26f)),
                             )
                         } else {
                             Brush.verticalGradient(listOf(Color.Transparent, Color.Transparent))
@@ -210,7 +332,7 @@ fun GlassNavBar(selected: Int, onSelect: (Int) -> Unit, items: List<Pair<String,
                     Text(glyph, fontSize = 15.sp, color = if (active) Glass.Ink else Glass.InkFaint)
                     Text(
                         label,
-                        fontSize = 11.sp,
+                        fontSize = 10.sp,
                         color = if (active) Glass.Ink else Glass.InkFaint,
                         fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
                     )
@@ -220,7 +342,7 @@ fun GlassNavBar(selected: Int, onSelect: (Int) -> Unit, items: List<Pair<String,
     }
 }
 
-/** 空态/错误提示的玻璃卡 */
+/** 空态/错误提示：半透明小卡 */
 @Composable
 fun GlassHint(text: String, modifier: Modifier = Modifier, action: (@Composable () -> Unit)? = null) {
     GlassPanel(modifier.fillMaxWidth(), padding = PaddingValues(18.dp)) {
@@ -231,29 +353,7 @@ fun GlassHint(text: String, modifier: Modifier = Modifier, action: (@Composable 
     }
 }
 
-/** 可选择的胶囊（画质档位/模式开关） */
-@Composable
-fun GlassChoiceChip(text: String, selected: Boolean, onClick: () -> Unit) {
-    val shape = RoundedCornerShape(50)
-    Box(
-        Modifier
-            .clip(shape)
-            .background(
-                if (selected) {
-                    Brush.horizontalGradient(listOf(Glass.Cyan.copy(alpha = 0.35f), Glass.Violet.copy(alpha = 0.30f)))
-                } else {
-                    Brush.verticalGradient(listOf(Color(0x14FFFFFF), Color(0x08FFFFFF)))
-                },
-            )
-            .border(1.dp, if (selected) Color(0x59FFFFFF) else Color(0x26FFFFFF), shape)
-            .clickable(onClick = onClick)
-            .padding(horizontal = 11.dp, vertical = 6.dp),
-    ) {
-        Text(text, color = if (selected) Glass.Ink else Glass.InkDim, fontSize = 11.sp)
-    }
-}
-
-/** 玻璃输入框：占位文案 + 可选密码模式，多行用于贴凭据 */
+/** 玻璃输入框：清透底 + 细描边 */
 @Composable
 fun GlassInput(
     value: String,
@@ -269,7 +369,7 @@ fun GlassInput(
         onValueChange = onValueChange,
         singleLine = singleLine,
         textStyle = TextStyle(color = Glass.Ink, fontSize = 13.sp, lineHeight = 20.sp),
-        cursorBrush = SolidColor(Glass.Cyan),
+        cursorBrush = SolidColor(Glass.Orange),
         visualTransformation = if (password) PasswordVisualTransformation() else VisualTransformation.None,
         modifier = modifier,
         decorationBox = { inner ->
@@ -278,9 +378,9 @@ fun GlassInput(
                     .fillMaxWidth()
                     .heightIn(min = minHeight)
                     .clip(RoundedCornerShape(16.dp))
-                    .background(Brush.verticalGradient(listOf(Color(0x1AFFFFFF), Color(0x08FFFFFF)))
+                    .background(Brush.verticalGradient(listOf(Color(0x10FFFFFF), Color(0x04FFFFFF)))
                     )
-                    .border(1.dp, Color(0x26FFFFFF), RoundedCornerShape(16.dp))
+                    .border(0.8.dp, Color(0x26FFFFFF), RoundedCornerShape(16.dp))
                     .padding(horizontal = 12.dp, vertical = 10.dp),
             ) {
                 if (value.isEmpty()) Text(placeholder, color = Glass.InkFaint, fontSize = 13.sp)

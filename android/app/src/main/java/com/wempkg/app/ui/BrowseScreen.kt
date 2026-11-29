@@ -136,8 +136,8 @@ private fun ShopCard(item: ShopItem, onClick: () -> Unit) {
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier
-                    .size(88.dp)
-                    .clip(RoundedCornerShape(16.dp))
+                    .size(104.dp)
+                    .clip(RoundedCornerShape(20.dp))
                     .background(Color(0x14FFFFFF)),
             )
             Spacer(Modifier.width(12.dp))

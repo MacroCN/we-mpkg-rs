@@ -203,16 +203,16 @@ private fun ProgressBar(percent: Int) {
     Box(
         Modifier
             .fillMaxWidth()
-            .height(8.dp)
+            .height(6.dp)
             .clip(RoundedCornerShape(50))
             .background(Color(0x1AFFFFFF)),
     ) {
         Box(
             Modifier
                 .fillMaxWidth((percent / 100f).coerceIn(0f, 1f))
-                .height(8.dp)
+                .height(6.dp)
                 .clip(RoundedCornerShape(50))
-                .background(Brush.horizontalGradient(listOf(Glass.Cyan, Glass.Violet, Glass.Pink))),
+                .background(Brush.horizontalGradient(listOf(Glass.Orange, Glass.Pink, Glass.Violet))),
         )
     }
 }
