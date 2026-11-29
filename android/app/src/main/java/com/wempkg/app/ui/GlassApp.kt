@@ -228,33 +228,34 @@ fun GlassApp(baseUrl: String) {
         Box(Modifier.fillMaxSize()) {
             GlassBackdrop()
             if (ready) {
-                Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
-                    Box(Modifier.weight(1f)) {
-                        key(serverUrl) {
-                            when (tab) {
-                                0 -> BrowseScreen()
-                                1 -> JobsScreen()
-                                2 -> OutputsScreen()
-                                else -> SettingsScreen(
-                                    currentUrl = serverUrl,
-                                    onServerChange = { serverUrl = it },
-                                    onToken = { serverToken = it },
-                                    themeMode = themeMode,
-                                    onThemeMode = {
-                                        UiPrefs.setMode(ctx, it)
-                                        themeMode = it
-                                    },
-                                    langEn = langEn,
-                                    onLang = {
-                                        UiPrefs.setLang(ctx, if (it) "en" else "zh")
-                                        langEn = it
-                                    },
-                                )
-                            }
+                // 底栏用 overlay，不参与布局：显示/隐藏不再改变内容区高度，
+                // 否则「弹出→内容变矮→滚动位置突变→误判方向→再弹」会自己抖起来
+                Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
+                    key(serverUrl) {
+                        when (tab) {
+                            0 -> BrowseScreen()
+                            1 -> JobsScreen()
+                            2 -> OutputsScreen()
+                            else -> SettingsScreen(
+                                currentUrl = serverUrl,
+                                onServerChange = { serverUrl = it },
+                                onToken = { serverToken = it },
+                                themeMode = themeMode,
+                                onThemeMode = {
+                                    UiPrefs.setMode(ctx, it)
+                                    themeMode = it
+                                },
+                                langEn = langEn,
+                                onLang = {
+                                    UiPrefs.setLang(ctx, if (it) "en" else "zh")
+                                    langEn = it
+                                },
+                            )
                         }
                     }
                     AnimatedVisibility(
                         visible = splashAlpha < 0.02f && GlassBridge.navVisible,
+                        modifier = Modifier.align(Alignment.BottomCenter),
                         enter = fadeIn() + slideInVertically { it / 2 },
                         exit = fadeOut() + slideOutVertically { it / 2 },
                     ) {

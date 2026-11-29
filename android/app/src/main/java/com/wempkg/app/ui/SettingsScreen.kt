@@ -502,7 +502,7 @@ fun SettingsScreen(
                 Spacer(Modifier.height(6.dp))
                 GlassButton(t("去授权","Grant")) { Native.get()?.requestAllFiles() }
             }
-            Spacer(Modifier.height(8.dp))
+            Spacer(Modifier.height(if (GlassBridge.navVisible) 84.dp else 12.dp))
         }
     }
 }

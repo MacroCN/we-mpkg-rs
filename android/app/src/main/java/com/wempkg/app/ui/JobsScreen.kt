@@ -104,7 +104,12 @@ fun JobsScreen() {
                 jobs.isEmpty() -> GlassHint(t("还没有任务。去工坊挑一张壁纸吧。","No jobs yet — pick something in Workshop."), Modifier.padding(16.dp))
                 else -> LazyColumn(
                     Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 16.dp),
+                    contentPadding = PaddingValues(
+                        start = 16.dp,
+                        end = 16.dp,
+                        top = 4.dp,
+                        bottom = if (GlassBridge.navVisible) 96.dp else 16.dp,
+                    ),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     items(jobs, key = { it.id }) { job ->

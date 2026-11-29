@@ -204,19 +204,34 @@ fun BrowseScreen() {
 
     val gridState = rememberLazyGridState()
 
-    // 上滑隐藏底栏，下滑再出现
+    // 上滑隐藏底栏，下滑再出现。
+    // 只认「用户真的在滑」的位移（isScrollInProgress），并且到底后不再因为回弹显示底栏，
+    // 否则快速滑到底的一次回弹就能把底栏弹出来盖住分页条。
     LaunchedEffect(gridState) {
         var last = 0
-        snapshotFlow { gridState.firstVisibleItemIndex * 1000 + gridState.firstVisibleItemScrollOffset }
-            .collect { pos ->
-                if (pos > last + 24) GlassBridge.navVisible = false
-                else if (pos < last - 24) GlassBridge.navVisible = true
-                last = pos
+        snapshotFlow {
+            if (gridState.isScrollInProgress) {
+                Triple(gridState.firstVisibleItemIndex * 1000 + gridState.firstVisibleItemScrollOffset, true, gridState.canScrollForward)
+            } else {
+                Triple(0, false, false)
             }
+        }.collect { (pos, scrolling, canFwd) ->
+            if (!scrolling) return@collect
+            val d = pos - last
+            if (d > 30) GlassBridge.navVisible = false
+            else if (d < -30 && canFwd) GlassBridge.navVisible = true
+            last = pos
+        }
     }
     val atEnd by remember { derivedStateOf { !gridState.canScrollForward } }
     val showTop by remember {
         derivedStateOf { gridState.firstVisibleItemIndex > 2 || gridState.firstVisibleItemScrollOffset > 240 }
+    }
+    // 底栏是 overlay，浮层要自己让开：批量栏 > 底栏 > 什么都没有
+    val floatBottom = when {
+        pickedItems.isNotEmpty() -> 104.dp
+        GlassBridge.navVisible -> 84.dp
+        else -> 14.dp
     }
 
     Column(Modifier.fillMaxSize()) {
@@ -253,7 +268,12 @@ fun BrowseScreen() {
                         columns = GridCells.Fixed(2),
                         state = gridState,
                         modifier = Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(start = 14.dp, end = 14.dp, top = 0.dp, bottom = 92.dp),
+                        contentPadding = PaddingValues(
+                            start = 14.dp,
+                            end = 14.dp,
+                            top = 0.dp,
+                            bottom = if (GlassBridge.navVisible) 98.dp else 26.dp,
+                        ),
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
@@ -299,7 +319,7 @@ fun BrowseScreen() {
                 visible = showTop,
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
-                    .padding(end = 16.dp, bottom = if (pickedItems.isEmpty()) 20.dp else 96.dp),
+                    .padding(end = 16.dp, bottom = floatBottom + 6.dp),
                 enter = fadeIn() + scaleIn(),
                 exit = fadeOut() + scaleOut(),
             ) {
@@ -323,7 +343,7 @@ fun BrowseScreen() {
                 visible = atEnd && !loading,
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
-                    .padding(bottom = if (pickedItems.isEmpty()) 14.dp else 96.dp),
+                    .padding(bottom = floatBottom),
                 enter = fadeIn(),
                 exit = fadeOut(),
             ) {
