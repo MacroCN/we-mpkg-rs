@@ -230,11 +230,22 @@ fun BrowseScreen() {
                     loading && items.isEmpty() -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         Text(t("正在获取创意工坊…", "Loading Workshop…"), color = Glass.InkFaint, fontSize = 12.sp)
                     }
-                    error != null && items.isEmpty() -> Box(Modifier.padding(16.dp)) {
-                        GlassHint(error!!) { GlassButton(t("重试", "Retry"), primary = true) { tick++ } }
+                    error != null && items.isEmpty() -> Column(
+                        Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
+                    ) {
+                        BrowseHeader(needLogin, groups, picked) { tick++ }
+                        GlassHint(error!!, Modifier.padding(16.dp)) {
+                            GlassButton(t("重试", "Retry"), primary = true) { store.page = 1; tick++ }
+                        }
                     }
-                    items.isEmpty() -> Box(Modifier.padding(16.dp)) {
-                        GlassHint(t("没有符合条件的作品。可以减少筛选，或先开加速器再刷新。", "No matching items — try fewer filters, or turn on a VPN and refresh.")) {
+                    items.isEmpty() -> Column(
+                        Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
+                    ) {
+                        BrowseHeader(needLogin, groups, picked) { tick++ }
+                        GlassHint(
+                            t("没有符合条件的作品。可以减少筛选，或先开加速器再刷新。", "No matching items — try fewer filters, or turn on a VPN and refresh."),
+                            Modifier.padding(16.dp),
+                        ) {
                             GlassButton(t("重试", "Retry"), primary = true) { store.page = 1; tick++ }
                         }
                     }
@@ -247,85 +258,7 @@ fun BrowseScreen() {
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         item(span = { GridItemSpan(maxLineSpan) }) {
-                            Column(Modifier.fillMaxWidth()) {
-                                GlassHeader(t("创意工坊", "Workshop"), "we-mpkg-rs") { }
-                                if (needLogin) {
-                                    Row(
-                                        Modifier
-                                            .fillMaxWidth()
-                                            .padding(horizontal = 16.dp, vertical = 4.dp)
-                                            .clip(RoundedCornerShape(16.dp))
-                                            .background(Color(0x1F3482FF))
-                                            .padding(horizontal = 12.dp, vertical = 8.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                    ) {
-                                        Text(
-                                            t("未登录 Steam，工坊可能加载失败", "Not signed in — Workshop may fail to load"),
-                                            color = Glass.InkDim,
-                                            fontSize = 11.sp,
-                                            modifier = Modifier.weight(1f),
-                                        )
-                                        Text(
-                                            t("去登录", "Sign in"),
-                                            color = Glass.Blue,
-                                            fontSize = 11.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                            modifier = Modifier.clickable { GlassBridge.requestedTab = 3 },
-                                        )
-                                    }
-                                }
-                                // 输入只更新草稿，停手 400ms 或按搜索键才真的请求（网页版也是按按钮才搜）
-                                SearchBar(
-                                    value = store.text,
-                                    onValueChange = { store.text = it },
-                                    onSearch = {
-                                        store.query = store.text
-                                        store.page = 1
-                                        tick++
-                                    },
-                                )
-                                Row(
-                                    Modifier
-                                        .fillMaxWidth()
-                                        .horizontalScroll(rememberScrollState())
-                                        .padding(horizontal = 16.dp, vertical = 6.dp),
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                ) {
-                                    sorts().forEach { (k, label) ->
-                                        GlassChoiceChip(label, store.sort == k) { store.sort = k; store.page = 1; tick++ }
-                                    }
-                                    Spacer(Modifier.width(2.dp))
-                                    GlassChoiceChip(
-                                        if (pickedCount(picked) > 0) t("筛选 ·${pickedCount(picked)} ▾", "Filters ·${pickedCount(picked)} ▾")
-                                        else t("筛选 ▾", "Filters ▾"),
-                                        store.showFilters,
-                                    ) { store.showFilters = !store.showFilters }
-                                    if (store.sort == "trend") {
-                                        Spacer(Modifier.width(6.dp))
-                                        daysList().forEach { (v, label) ->
-                                            GlassChoiceChip(label, store.days == v) { store.days = v; store.page = 1; tick++ }
-                                        }
-                                    }
-                                }
-                                if (store.showFilters) {
-                                    FilterPanel(
-                                        groups = groups,
-                                        picked = picked,
-                                        openGroups = store.openGroups,
-                                        onToggleOpen = { name ->
-                                            store.openGroups = if (name in store.openGroups) store.openGroups - name else store.openGroups + name
-                                        },
-                                        onToggle = { g, t2 ->
-                                            val set = picked[g] ?: emptySet()
-                                            picked[g] = if (t2 in set) set - t2 else set + t2
-                                            store.page = 1
-                                            tick++
-                                        },
-                                        onClear = { picked.clear(); store.page = 1; tick++ },
-                                    )
-                                }
-                                Spacer(Modifier.height(4.dp))
-                            }
+                            BrowseHeader(needLogin, groups, picked) { tick++ }
                         }
                         items(items, key = { it.id }) { item ->
                             ShopCard(
@@ -477,6 +410,96 @@ fun BrowseScreen() {
 
     GlassBridge.detailItem?.let { item ->
         ShopDetail(item) { GlassBridge.detailItem = null }
+    }
+}
+
+/** 工坊头部：标题 / 未登录条 / 搜索 / 排序 / 筛选。列表为空时也要显示，否则没法改条件 */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun BrowseHeader(
+    needLogin: Boolean,
+    groups: List<FilterGroup>,
+    picked: MutableMap<String, Set<String>>,
+    onChange: () -> Unit,
+) {
+    val store = BrowseStore
+    Column(Modifier.fillMaxWidth()) {
+        GlassHeader(t("创意工坊", "Workshop"), "we-mpkg-rs") { }
+        if (needLogin) {
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 4.dp)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(Color(0x1F3482FF))
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    t("未登录 Steam，工坊可能加载失败", "Not signed in — Workshop may fail to load"),
+                    color = Glass.InkDim,
+                    fontSize = 11.sp,
+                    modifier = Modifier.weight(1f),
+                )
+                Text(
+                    t("去登录", "Sign in"),
+                    color = Glass.Blue,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.clickable { GlassBridge.requestedTab = 3 },
+                )
+            }
+        }
+        SearchBar(
+            value = store.text,
+            onValueChange = { store.text = it },
+            onSearch = {
+                store.query = store.text
+                store.page = 1
+                onChange()
+            },
+        )
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            sorts().forEach { (k, label) ->
+                GlassChoiceChip(label, store.sort == k) { store.sort = k; store.page = 1; onChange() }
+            }
+            Spacer(Modifier.width(2.dp))
+            GlassChoiceChip(
+                if (pickedCount(picked) > 0) t("筛选 ·${pickedCount(picked)} ▾", "Filters ·${pickedCount(picked)} ▾")
+                else t("筛选 ▾", "Filters ▾"),
+                store.showFilters,
+            ) { store.showFilters = !store.showFilters }
+            if (store.sort == "trend") {
+                Spacer(Modifier.width(6.dp))
+                daysList().forEach { (v, label) ->
+                    GlassChoiceChip(label, store.days == v) { store.days = v; store.page = 1; onChange() }
+                }
+            }
+        }
+        if (store.showFilters) {
+            FilterPanel(
+                groups = groups,
+                picked = picked,
+                openGroups = store.openGroups,
+                onToggleOpen = { name ->
+                    store.openGroups = if (name in store.openGroups) store.openGroups - name else store.openGroups + name
+                },
+                onToggle = { g, tag ->
+                    val set = picked[g] ?: emptySet()
+                    picked[g] = if (tag in set) set - tag else set + tag
+                    store.page = 1
+                    onChange()
+                },
+                onClear = { picked.clear(); store.page = 1; onChange() },
+            )
+        }
+        Spacer(Modifier.height(4.dp))
     }
 }
 

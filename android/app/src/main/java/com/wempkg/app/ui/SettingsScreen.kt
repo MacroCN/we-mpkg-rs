@@ -47,6 +47,7 @@ import org.json.JSONObject
 fun SettingsScreen(
     currentUrl: String,
     onServerChange: (String) -> Unit,
+    onToken: (String) -> Unit = {},
     themeMode: String = "auto",
     onThemeMode: (String) -> Unit = {},
     langEn: Boolean = false,
@@ -173,8 +174,11 @@ fun SettingsScreen(
                     Spacer(Modifier.height(10.dp))
                     GlassButton(t("连接远程","Connect"), primary = true, enabled = remoteUrl.isNotBlank()) {
                         val url = remoteUrl.trim()
-                        Native.get()?.startRemote(url, remoteToken.trim())
-                        onServerChange(url)
+                        // 地址里自带 ?token= 时优先用它，输入框留空也能连
+                        val tok = remoteToken.trim().ifEmpty { Api.tokenOf(url) }
+                        Native.get()?.startRemote(url, tok)
+                        onToken(tok)
+                        onServerChange(Api.originOf(url))
                     }
                 } else {
                     Spacer(Modifier.height(6.dp))

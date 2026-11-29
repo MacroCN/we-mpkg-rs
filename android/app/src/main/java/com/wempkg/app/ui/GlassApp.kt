@@ -164,10 +164,13 @@ fun GlassTheme(content: @Composable () -> Unit) {
 
 @Composable
 fun GlassApp(baseUrl: String) {
-    var serverUrl by remember { mutableStateOf(baseUrl.trimEnd('/')) }
+    // 传进来的可能是 "http://ip:3092/?token=abc"：拆成 origin + token，否则后面拼路径会拼坏
+    var serverUrl by remember { mutableStateOf(Api.originOf(baseUrl)) }
+    var serverToken by remember { mutableStateOf(Api.tokenOf(baseUrl)) }
     var ready by remember { mutableStateOf(false) }
     var bootError by remember { mutableStateOf<String?>(null) }
     Api.base = serverUrl
+    Api.token = serverToken
 
     // 取消独立启动页后，界面先挂在服务上；Node 冷启动要几秒，这里轮询到能用为止
     LaunchedEffect(serverUrl) {
@@ -235,6 +238,7 @@ fun GlassApp(baseUrl: String) {
                                 else -> SettingsScreen(
                                     currentUrl = serverUrl,
                                     onServerChange = { serverUrl = it },
+                                    onToken = { serverToken = it },
                                     themeMode = themeMode,
                                     onThemeMode = {
                                         UiPrefs.setMode(ctx, it)

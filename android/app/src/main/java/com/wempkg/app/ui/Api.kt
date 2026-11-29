@@ -15,13 +15,47 @@ object Api {
     @Volatile
     var base: String = "http://127.0.0.1:3092"
 
+    /**
+     * 远程模式的访问令牌（服务端 WE_MPKG_TOKEN）。
+     * 网页版靠 cookie 记住它，Compose 没有 cookie，只能每次请求带 ?token=（服务端两种都认）。
+     */
+    @Volatile
+    var token: String = ""
+
+    /** 把 "http://ip:3092/?token=abc" 拆成干净 origin（token 单独存） */
+    fun originOf(url: String): String {
+        val u = try {
+            java.net.URI(url.trim())
+        } catch (e: Exception) {
+            return url.trim().trimEnd('/')
+        }
+        val port = if (u.port > 0) ":${u.port}" else ""
+        val host = u.host ?: return url.trim().trimEnd('/')
+        return "${u.scheme ?: "http"}://$host$port"
+    }
+
+    fun tokenOf(url: String): String = try {
+        val q = java.net.URI(url.trim()).rawQuery.orEmpty()
+        q.split('&').firstOrNull { it.startsWith("token=") }?.substringAfter("token=").orEmpty()
+    } catch (e: Exception) {
+        ""
+    }
+
+    private fun isLoopback(b: String) = b.contains("127.0.0.1") || b.contains("localhost") || b.contains("[::1]")
+
     suspend fun get(path: String): JSONObject = call("GET", path, null)
 
     suspend fun post(path: String, body: JSONObject? = null): JSONObject = call("POST", path, body)
 
     private suspend fun call(method: String, path: String, body: JSONObject?): JSONObject =
         withContext(Dispatchers.IO) {
-            val url = URL(base.trimEnd('/') + path)
+            val b = base.trimEnd('/')
+            // 远程（非本机）请求必须带令牌，否则服务端直接 401
+            var full = b + path
+            if (token.isNotEmpty() && !isLoopback(b)) {
+                full += (if (path.contains('?')) "&" else "?") + "token=" + java.net.URLEncoder.encode(token, "UTF-8")
+            }
+            val url = URL(full)
             val conn = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = method
                 connectTimeout = 8000
