@@ -249,6 +249,8 @@ fun GlassApp(baseUrl: String) {
                         state = pager,
                         // hazeSource：把整块内容当作玻璃的背景源，底栏用它做实时背景模糊
                         modifier = Modifier.fillMaxSize().hazeSource(navHaze),
+                        // 详情浮层打开时锁住横滑，否则手指在详情上划一下会把下面的页面翻走
+                        userScrollEnabled = GlassBridge.detailItem == null,
                     ) { page ->
                     key(serverUrl) {
                         when (page) {
@@ -294,6 +296,18 @@ fun GlassApp(baseUrl: String) {
                                 "◍" to t("设置", "Settings"),
                             ),
                         )
+                    }
+                    // 详情页：顶层全屏浮层（不放在 Pager 页面里，页面内部多根节点测量不可靠，
+                    // 会导致详情既不显示又把下面的列表顶开）
+                    GlassBridge.detailItem?.let { item ->
+                        Box(
+                            Modifier
+                                .fillMaxSize()
+                                .background(Glass.Bg0)
+                                .windowInsetsPadding(WindowInsets.safeDrawing),
+                        ) {
+                            ShopDetail(item) { GlassBridge.detailItem = null }
+                        }
                     }
                 }
             }

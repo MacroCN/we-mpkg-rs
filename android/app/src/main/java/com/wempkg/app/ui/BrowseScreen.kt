@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -449,9 +450,6 @@ fun BrowseScreen() {
         }
     }
 
-    GlassBridge.detailItem?.let { item ->
-        ShopDetail(item) { GlassBridge.detailItem = null }
-    }
 }
 
 /** 工坊头部：标题 / 未登录条 / 搜索 / 排序 / 筛选。列表为空时也要显示，否则没法改条件 */
@@ -861,7 +859,7 @@ private suspend fun queueJob(item: ShopItem, raw: Boolean, preset: String): Stri
 
 /** 详情：先用列表数据秒开，再异步补描述；整屏不透明 */
 @Composable
-private fun ShopDetail(card: ShopItem, onClose: () -> Unit) {
+fun ShopDetail(card: ShopItem, onClose: () -> Unit) {
     var item by remember(card.id) { mutableStateOf(detailCache[card.id] ?: card) }
     var busy by remember { mutableStateOf(false) }
     val isWeb = isWebItem(item)
