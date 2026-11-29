@@ -70,9 +70,13 @@ public class MainActivity extends ComponentActivity {
         super.onCreate(savedInstanceState);
         // 启动窗口底色沿用上次网页实际用的主题：主题固定成 Light，靠资源没法自动跟系统，
         // 用 SharedPreferences 记住网页报上来的明暗，冷启动就不会闪一下反色。
-        boolean lastDark = getPreferences(MODE_PRIVATE).getBoolean("lastDarkTheme", true);
-        getWindow().setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(
-                lastDark ? 0xFF0F1720 : 0xFFF4F6F9));
+        String uiMode = getSharedPreferences("ui_prefs", MODE_PRIVATE).getString("theme", "auto");
+        boolean sysNight = (getResources().getConfiguration().uiMode
+                & android.content.res.Configuration.UI_MODE_NIGHT_MASK)
+                == android.content.res.Configuration.UI_MODE_NIGHT_YES;
+        boolean lastDark = "dark".equals(uiMode) || ("light".equals(uiMode) ? false : sysNight);
+        int winBg = lastDark ? 0xFF0B0B0D : 0xFFF4F5F7;
+        getWindow().setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(winBg));
         setContentView(R.layout.activity_main);
 
         // 沉浸式状态栏：透明底 + 浅色图标。ROM 默认主题经常给状态栏刷白色，
@@ -97,7 +101,7 @@ public class MainActivity extends ComponentActivity {
         // 系统代理/VPN 状态同步给 Node（不写死端口：VPN 走系统路由，系统代理读 LinkProperties）
         SystemProxy.watch(getApplicationContext());
 
-        showNativeSplash();
+        showNativeSplash(lastDark);
 
         web = findViewById(R.id.web);
         setupPanel = findViewById(R.id.setupPanel);
@@ -913,7 +917,7 @@ public class MainActivity extends ComponentActivity {
     }
 
     /** 原生启动动画：盖住整屏，加载过程在它背后完成 */
-    private void showNativeSplash() {
+    private void showNativeSplash(boolean dark) {
         try {
             android.view.ViewGroup root = findViewById(android.R.id.content);
             splashView = getLayoutInflater().inflate(R.layout.view_splash, root, false);
@@ -921,6 +925,9 @@ public class MainActivity extends ComponentActivity {
                     android.view.ViewGroup.LayoutParams.MATCH_PARENT,
                     android.view.ViewGroup.LayoutParams.MATCH_PARENT));
             splashShownAt = android.os.SystemClock.elapsedRealtime();
+            splashView.setBackgroundColor(dark ? 0xFF0B0B0D : 0xFFF4F5F7);
+            ((TextView) splashView.findViewById(R.id.splashName)).setTextColor(dark ? 0xFFF7F7FA : 0xFF16171A);
+            ((TextView) splashView.findViewById(R.id.splashHint)).setTextColor(dark ? 0xFF82858F : 0xFF868B94);
 
             final View logo = splashView.findViewById(R.id.splashLogo);
             final View name = splashView.findViewById(R.id.splashName);

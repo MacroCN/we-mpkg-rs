@@ -44,7 +44,12 @@ import org.json.JSONObject
 
 /** 设置：登录（扫码/账号密码/凭据导入）、输出目录、运行环境与更新检查 */
 @Composable
-fun SettingsScreen(currentUrl: String, onServerChange: (String) -> Unit) {
+fun SettingsScreen(
+    currentUrl: String,
+    onServerChange: (String) -> Unit,
+    themeMode: String = "auto",
+    onThemeMode: (String) -> Unit = {},
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
@@ -328,6 +333,20 @@ fun SettingsScreen(currentUrl: String, onServerChange: (String) -> Unit) {
                 InfoRow("默认", d.str("defaultOutputDir"))
                 Spacer(Modifier.height(10.dp))
                 GlassButton("选择目录") { Native.get()?.pickFolder() }
+            }
+
+            // ---- 显示 ----
+            GlassPanel(Modifier.fillMaxWidth(), padding = PaddingValues(16.dp)) {
+                SectionTitle("显示")
+                Text("界面外观", color = Glass.InkFaint, fontSize = 11.sp)
+                Spacer(Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf("auto" to "跟随系统", "light" to "浅色", "dark" to "深色").forEach { (k, label) ->
+                        GlassChoiceChip(label, themeMode == k) { onThemeMode(k) }
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                Text("只影响这台设备的界面颜色，不影响打包结果。", color = Glass.InkFaint, fontSize = 11.sp)
             }
 
             // ---- 运行环境 ----

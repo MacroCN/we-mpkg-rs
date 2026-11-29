@@ -14,6 +14,7 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -29,6 +30,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -43,11 +45,36 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
+
+/** 本地界面偏好（主题模式），只影响这台设备 */
+object UiPrefs {
+    private const val NAME = "ui_prefs"
+    const val KEY_THEME = "theme"
+
+    fun mode(context: android.content.Context): String =
+        context.getSharedPreferences(NAME, android.content.Context.MODE_PRIVATE)
+            .getString(KEY_THEME, "auto") ?: "auto"
+
+    fun setMode(context: android.content.Context, mode: String) {
+        context.getSharedPreferences(NAME, android.content.Context.MODE_PRIVATE)
+            .edit().putString(KEY_THEME, mode).apply()
+    }
+
+    fun isDark(context: android.content.Context, mode: String): Boolean = when (mode) {
+        "light" -> false
+        "dark" -> true
+        else -> (context.resources.configuration.uiMode and
+            android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
+            android.content.res.Configuration.UI_MODE_NIGHT_YES
+    }
+}
 
 /**
  * Compose 宿主：MainActivity 在服务起来后调用 create() 拿到这个 View，
@@ -92,19 +119,30 @@ object GlassBridge {
 
 @Composable
 fun GlassTheme(content: @Composable () -> Unit) {
-    MaterialTheme(
-        colorScheme = darkColorScheme(
+    val scheme = if (Glass.dark) {
+        darkColorScheme(
             background = Glass.Bg0,
             surface = Glass.Bg1,
             primary = Glass.Blue,
-            onPrimary = Color(0xFF04121E),
+            onPrimary = Color.White,
             secondary = Glass.Violet,
             onBackground = Glass.Ink,
             onSurface = Glass.Ink,
             error = Glass.Danger,
-        ),
-        content = content,
-    )
+        )
+    } else {
+        lightColorScheme(
+            background = Glass.Bg0,
+            surface = Glass.Bg1,
+            primary = Glass.Blue,
+            onPrimary = Color.White,
+            secondary = Glass.Violet,
+            onBackground = Glass.Ink,
+            onSurface = Glass.Ink,
+            error = Glass.Danger,
+        )
+    }
+    MaterialTheme(colorScheme = scheme, content = content)
 }
 
 @Composable
@@ -126,6 +164,28 @@ fun GlassApp(baseUrl: String) {
             }
             bootError = "本地服务还没就绪…"
             delay(800)
+        }
+    }
+
+    val ctx = LocalContext.current
+    var themeMode by remember { mutableStateOf(UiPrefs.mode(ctx)) }
+    val systemDark = isSystemInDarkTheme()
+    val dark = when (themeMode) {
+        "light" -> false
+        "dark" -> true
+        else -> systemDark
+    }
+    LaunchedEffect(dark) { Glass.setDark(dark) }
+
+    // 系统栏图标跟着主题走（浅色主题要深色图标，否则看不见）
+    val rootView = LocalView.current
+    LaunchedEffect(dark) {
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            val act = rootView.context as? android.app.Activity ?: return@LaunchedEffect
+            val c = act.window.insetsController ?: return@LaunchedEffect
+            val mask = android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+            c.setSystemBarsAppearance(if (dark) 0 else mask, mask)
         }
     }
 
@@ -156,6 +216,11 @@ fun GlassApp(baseUrl: String) {
                                 else -> SettingsScreen(
                                     currentUrl = serverUrl,
                                     onServerChange = { serverUrl = it },
+                                    themeMode = themeMode,
+                                    onThemeMode = {
+                                        UiPrefs.setMode(ctx, it)
+                                        themeMode = it
+                                    },
                                 )
                             }
                         }

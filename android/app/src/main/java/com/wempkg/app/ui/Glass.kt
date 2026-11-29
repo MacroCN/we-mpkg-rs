@@ -19,6 +19,9 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.Text
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -45,12 +48,20 @@ import androidx.compose.ui.unit.sp
  * - 背景接近纯色，只留两层极淡的冷色光晕给玻璃提供折射层次，不铺彩色渐变。
  */
 object Glass {
-    val Bg0 = Color(0xFF0B0B0D)
-    val Bg1 = Color(0xFF131316)
+    /** 当前主题；由 GlassApp 按「跟随系统/浅色/深色」设置写入 */
+    var dark by mutableStateOf(true)
+        private set
 
-    val Ink = Color(0xFFF7F7FA)
-    val InkDim = Color(0xFFB7BAC2)
-    val InkFaint = Color(0xFF82858F)
+    fun setDark(v: Boolean) {
+        if (dark != v) dark = v
+    }
+
+    val Bg0: Color get() = if (dark) Color(0xFF0B0B0D) else Color(0xFFF4F5F7)
+    val Bg1: Color get() = if (dark) Color(0xFF131316) else Color(0xFFFFFFFF)
+
+    val Ink: Color get() = if (dark) Color(0xFFF7F7FA) else Color(0xFF16171A)
+    val InkDim: Color get() = if (dark) Color(0xFFB7BAC2) else Color(0xFF4C5058)
+    val InkFaint: Color get() = if (dark) Color(0xFF82858F) else Color(0xFF868B94)
 
     /** Miuix 强调色 */
     val Blue = Color(0xFF3482FF)
@@ -59,36 +70,46 @@ object Glass {
     /** 供主题/状态复用（保持名字稳定） */
     val Cyan = Color(0xFF3BA7FF)
     val Violet = Color(0xFF7C8CFF)
-    val Orange = Blue
+    val Orange = Color(0xFF3482FF)
 
-    val Danger = Color(0xFFFF5D6C)
-    val Ok = Color(0xFF3DD68C)
+    val Danger: Color get() = if (dark) Color(0xFFFF5D6C) else Color(0xFFD92B3C)
+    val Ok: Color get() = if (dark) Color(0xFF3DD68C) else Color(0xFF1F9D5C)
 
-    /** 内容卡片：实底，保证阅读 */
-    val card = Color(0xFF17171B)
-    val cardHigh = Color(0xFF1E1E23)
+    /** 内容卡片 */
+    val card: Color get() = if (dark) Color(0xFF17171B) else Color(0xFFFFFFFF)
+    val cardHigh: Color get() = if (dark) Color(0xFF1E1E23) else Color(0xFFFFFFFF)
 
     /** 输入框 / 筛选区 */
-    val field = Color(0xFF1B1B20)
+    val field: Color get() = if (dark) Color(0xFF1B1B20) else Color(0xFFEDEFF3)
 
     /** 极细分隔线 */
-    val line = Color(0x14FFFFFF)
+    val line: Color get() = if (dark) Color(0x14FFFFFF) else Color(0x11000000)
 
-    /** 玻璃面板填充：低白度，压在光晕上就是透的 */
-    val panelFill = Brush.verticalGradient(
-        listOf(Color(0x1FFFFFFF), Color(0x14FFFFFF), Color(0x0DFFFFFF)),
-    )
+    /** 浅色胶囊底（次按钮 / 标签 / 未选中项） */
+    val chip: Color get() = if (dark) Color(0x1FFFFFFF) else Color(0x0F000000)
+    val chipSolid: Color get() = if (dark) Color(0xFF1E1E24) else Color(0xFFE9ECF1)
 
-    /** 玻璃边缘：上缘亮、下缘弱，模拟折射收边 */
-    val edge = Brush.verticalGradient(
-        listOf(Color(0x40FFFFFF), Color(0x14FFFFFF), Color(0x0AFFFFFF)),
-    )
+    /** 玻璃面板填充 */
+    val panelFill: Brush get() = if (dark) {
+        Brush.verticalGradient(listOf(Color(0x1FFFFFFF), Color(0x14FFFFFF), Color(0x0DFFFFFF)))
+    } else {
+        Brush.verticalGradient(listOf(Color(0xE6FFFFFF), Color(0xCCFFFFFF), Color(0xB3FFFFFF)))
+    }
 
-    val highlight = Brush.horizontalGradient(
-        listOf(Color(0x00FFFFFF), Color(0xB3FFFFFF), Color(0x00FFFFFF)),
-    )
+    /** 玻璃边缘 */
+    val edge: Brush get() = if (dark) {
+        Brush.verticalGradient(listOf(Color(0x40FFFFFF), Color(0x14FFFFFF), Color(0x0AFFFFFF)))
+    } else {
+        Brush.verticalGradient(listOf(Color(0xB3FFFFFF), Color(0x59FFFFFF), Color(0x33FFFFFF)))
+    }
 
-    val accent = SolidColor(Blue)
+    val highlight: Brush get() = if (dark) {
+        Brush.horizontalGradient(listOf(Color(0x00FFFFFF), Color(0xB3FFFFFF), Color(0x00FFFFFF)))
+    } else {
+        Brush.horizontalGradient(listOf(Color(0x00FFFFFF), Color(0xFFFFFFFF), Color(0x00FFFFFF)))
+    }
+
+    val accent: Brush get() = SolidColor(Blue)
 }
 
 /** 背景：近纯色 + 两层极淡冷光，给玻璃一点折射内容 */
@@ -100,7 +121,11 @@ fun GlassBackdrop() {
                 .fillMaxSize()
                 .background(
                     Brush.radialGradient(
-                        listOf(Color(0x1F3482FF), Color(0x0A3482FF), Color.Transparent),
+                        listOf(
+                            Color(if (Glass.dark) 0x1F3482FF else 0x143482FF),
+                            Color(if (Glass.dark) 0x0A3482FF else 0x083482FF),
+                            Color.Transparent,
+                        ),
                         center = Offset(120f, -80f),
                         radius = 1100f,
                     ),
@@ -111,7 +136,7 @@ fun GlassBackdrop() {
                 .fillMaxSize()
                 .background(
                     Brush.radialGradient(
-                        listOf(Color(0x147C8CFF), Color.Transparent),
+                        listOf(Color(if (Glass.dark) 0x147C8CFF else 0x0F7C8CFF), Color.Transparent),
                         center = Offset(900f, 2100f),
                         radius = 1000f,
                     ),
@@ -170,7 +195,7 @@ fun GlassButton(
                 when {
                     !enabled -> SolidColor(Color(0xFF1F1F24))
                     primary -> SolidColor(Glass.Blue)
-                    else -> SolidColor(Color(0x1FFFFFFF))
+                    else -> SolidColor(Glass.chip)
                 },
             )
             .border(
@@ -197,7 +222,7 @@ fun GlassChip(text: String, modifier: Modifier = Modifier) {
     Box(
         modifier
             .clip(RoundedCornerShape(50))
-            .background(Color(0x14FFFFFF))
+            .background(Glass.chip)
             .padding(horizontal = 10.dp, vertical = 5.dp),
     ) {
         Text(text, color = Glass.InkDim, fontSize = 11.sp)
@@ -216,7 +241,7 @@ fun GlassChoiceChip(
     Box(
         modifier
             .clip(shape)
-            .background(if (selected) SolidColor(Glass.Blue) else SolidColor(Color(0xFF1E1E24)))
+            .background(if (selected) SolidColor(Glass.Blue) else SolidColor(Glass.chipSolid))
             .clickable(onClick = onClick)
             .padding(horizontal = 14.dp, vertical = 7.dp),
     ) {

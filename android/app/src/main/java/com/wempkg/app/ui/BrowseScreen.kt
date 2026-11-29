@@ -456,7 +456,7 @@ private fun QuickBtn(text: String, on: Boolean, onClick: () -> Unit) {
     Box(
         Modifier
             .clip(RoundedCornerShape(50))
-            .background(if (on) Glass.Blue else Color(0xFF23232A))
+            .background(if (on) Glass.Blue else Glass.chipSolid)
             .clickable(onClick = onClick)
             .padding(horizontal = 11.dp, vertical = 5.dp),
     ) {
