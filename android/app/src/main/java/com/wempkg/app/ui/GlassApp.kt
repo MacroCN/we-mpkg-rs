@@ -50,10 +50,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
-import androidx.compose.ui.unit.IntSize
-import kotlin.math.roundToInt
+
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.rememberGraphicsLayer
+import androidx.compose.ui.graphics.layer.drawLayer
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.ComposeView
@@ -249,7 +249,7 @@ fun GlassApp(baseUrl: String) {
                 Modifier
                     .fillMaxSize()
                     .drawWithContent {
-                        contentLayer.record(this, layoutDirection, IntSize(size.width.roundToInt(), size.height.roundToInt())) {
+                        contentLayer.record {
                             this@drawWithContent.drawContent()
                         }
                         drawLayer(contentLayer)
