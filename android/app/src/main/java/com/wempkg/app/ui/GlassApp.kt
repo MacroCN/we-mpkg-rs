@@ -240,15 +240,17 @@ fun GlassApp(baseUrl: String) {
             }
         }
         Box(Modifier.fillMaxSize()) {
-            GlassBackdrop()
-            if (ready) {
+            // 玻璃源：背景 + 整块页面内容先画成一张位图，底栏再在它上面做实时模糊。
+            // 源必须包含页面自己的底色（GlassBackdrop 和页面背景都在里面），
+            // 只把 Pager 当源的话，页面透明处的像素是空的，玻璃后面什么都模糊不出来。
+            Box(Modifier.fillMaxSize().hazeSource(navHaze)) {
+                GlassBackdrop()
                 // 底栏用 overlay，不参与布局：显示/隐藏不再改变内容区高度，
                 // 否则「弹出→内容变矮→滚动位置突变→误判方向→再弹」会自己抖起来
                 Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
                     HorizontalPager(
                         state = pager,
-                        // hazeSource：把整块内容当作玻璃的背景源，底栏用它做实时背景模糊
-                        modifier = Modifier.fillMaxSize().hazeSource(navHaze),
+                        modifier = Modifier.fillMaxSize(),
                         // 详情浮层打开时锁住横滑，否则手指在详情上划一下会把下面的页面翻走
                         userScrollEnabled = GlassBridge.detailItem == null,
                     ) { page ->
@@ -275,6 +277,11 @@ fun GlassApp(baseUrl: String) {
                         }
                     }
                     }
+                }
+            }
+            if (ready) {
+                // 底栏 / 详情浮层都画在玻璃源之上，否则玻璃会把自己的影子又模糊一遍
+                Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
                     AnimatedVisibility(
                         visible = splashAlpha < 0.02f && GlassBridge.navVisible,
                         modifier = Modifier.align(Alignment.BottomCenter),

@@ -116,7 +116,7 @@ object Glass {
 
     /** 玻璃面板填充 */
     /** 底栏：半透明玻璃实底（要能透出底下卡片，但不能糊成一片） */
-    val NavFill: Color get() = if (dark) Color(0x5914181F) else Color(0x52FFFFFF)
+    val NavFill: Color get() = if (dark) Color(0x4D14181F) else Color(0x3DFFFFFF)
     val NavEdge: Color get() = if (dark) Color(0x2EFFFFFF) else Color(0x1AFFFFFF)
     val NavPill: Color get() = if (dark) Color(0x2EFFFFFF) else Color(0x1F3482FF)
     val NavShadow: Color get() = if (dark) Color(0x66000000) else Color(0x1F000000)
@@ -390,13 +390,15 @@ fun GlassNavBar(
         val x = gap + seg * pos.coerceIn(0f, (items.size - 1).toFloat())
         val shape = RoundedCornerShape(30.dp)
         // 液态玻璃材质：下层内容真实模糊 + 极薄白色染色 + 上缘高光
+        // backgroundColor 必须是透明：它是不透明底色，一旦给实色，
+        // 玻璃就变成「一块白色板子」，底下的内容根本透不过来（看起来就是没生效）
         val style = HazeStyle(
-            backgroundColor = if (Glass.dark) Color(0xFF101216) else Color(0xFFF7F8FA),
+            backgroundColor = Color.Transparent,
             tints = listOf(
-                HazeTint(if (Glass.dark) Color(0x1FFFFFFF) else Color(0xBFFFFFFF), BlendMode.SrcOver),
+                HazeTint(if (Glass.dark) Color(0x1AFFFFFF) else Color(0x33FFFFFF), BlendMode.SrcOver),
             ),
-            blurRadius = 26.dp,
-            noiseFactor = 0.055f,
+            blurRadius = 24.dp,
+            noiseFactor = 0.03f,
         )
         Box(
             Modifier
