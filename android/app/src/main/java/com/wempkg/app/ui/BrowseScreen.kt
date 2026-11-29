@@ -172,6 +172,8 @@ fun BrowseScreen() {
         }
         loading = true
         error = null
+        // 真正重新拉（下拉刷新/翻页/切筛选）就回顶部，别把旧位置恢复出来
+        BrowseStore.scrollIndex = 0
         // 登录态每次刷新都重算：设置页里登录/退出后回到工坊，横幅必须跟着变
         runCatching {
             val cfg = Api.get("/api/config")
