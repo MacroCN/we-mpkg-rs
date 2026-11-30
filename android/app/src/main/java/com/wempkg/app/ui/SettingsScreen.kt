@@ -36,6 +36,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.LifecycleOwner
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.qrcode.QRCodeWriter
 import kotlinx.coroutines.delay
@@ -77,6 +80,8 @@ fun SettingsScreen(
     var cdnMsg by remember { mutableStateOf<String?>(null) }
     var cdnServers by remember { mutableStateOf<List<Triple<String, String, Int>>>(emptyList()) }
     var cdnTesting by remember { mutableStateOf(false) }
+    // 文件访问权限要在回到设置页时重查：去系统设置里授完权，返回后立刻要看到「已授权」
+    var allFiles by remember { mutableStateOf(Native.get()?.allFilesAccess() == true) }
 
     suspend fun refresh() {
         settings = Api.get("/api/settings")
@@ -98,7 +103,21 @@ fun SettingsScreen(
     }
 
     LaunchedEffect(Unit) {
+        allFiles = Native.get()?.allFilesAccess() == true
         runCatching { refresh() }.onFailure { loadError = it.message }
+    }
+
+    // 从系统设置页（文件访问权限、亮度授权之类）切回来时刷新：权限状态和设置项都重新读一遍
+    DisposableEffect(Unit) {
+        val owner = context as? LifecycleOwner
+        val obs = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                allFiles = Native.get()?.allFilesAccess() == true
+                scope.launch { runCatching { refresh() } }
+            }
+        }
+        owner?.lifecycle?.addObserver(obs)
+        onDispose { owner?.lifecycle?.removeObserver(obs) }
     }
 
     // 登录进行中：轮询状态，完成后刷新设置
@@ -508,34 +527,27 @@ fun SettingsScreen(
                 Text(t("只影响这台设备的界面颜色，不影响打包结果。","Affects this device's UI only — not packing results."), color = Glass.InkFaint, fontSize = 11.sp)
             }
 
-            // ---- 运行环境 ----
+            // ---- 运行环境（原「关于」并进来：版本/项目/发布页都放这一块）----
             GlassPanel(Modifier.fillMaxWidth(), padding = PaddingValues(16.dp)) {
                 SectionTitle(t("运行环境","Runtime"))
                 InfoRow(t("平台","Platform"), d.str("platform"))
                 InfoRow(t("打包引擎","Engine"), d.str("engine").ifEmpty { t("未就绪","Not ready") })
-                InfoRow(t("应用版本","App version"), com.wempkg.app.BuildConfig.VERSION_NAME)
-                Spacer(Modifier.height(10.dp))
-                GlassButton(t("检查更新","Check update"), enabled = !busy) {
-                    busy = true
-                    scope.launch {
-                        val r = runCatching { Api.get("/api/update/check") }.getOrNull()
-                        updateMsg = when {
-                            r == null -> t("✘ 检查失败","✘ Check failed")
-                            r.optBoolean("hasUpdate", false) -> t("发现新版本 ","Update available: ") + r.str("latest") + t("（当前 "," (current ") + r.str("current") + t("）",")")
-                            else -> t("已是最新版本 ","Up to date: ") + r.str("current").ifEmpty { com.wempkg.app.BuildConfig.VERSION_NAME }
-                        }
-                        busy = false
-                    }
-                }
-                updateMsg?.let { Spacer(Modifier.height(8.dp)); Text(it, color = Glass.InkDim, fontSize = 11.sp) }
-            }
-
-            GlassPanel(Modifier.fillMaxWidth(), padding = PaddingValues(16.dp)) {
-                SectionTitle(t("关于","About"))
                 InfoRow(t("版本","Version"), com.wempkg.app.BuildConfig.VERSION_NAME)
                 InfoRow(t("项目","Project"), "MacroCN/we-mpkg-rs")
-                Spacer(Modifier.height(8.dp))
+                Spacer(Modifier.height(10.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    GlassButton(t("检查更新","Check update"), enabled = !busy) {
+                        busy = true
+                        scope.launch {
+                            val r = runCatching { Api.get("/api/update/check") }.getOrNull()
+                            updateMsg = when {
+                                r == null -> t("✘ 检查失败","✘ Check failed")
+                                r.optBoolean("hasUpdate", false) -> t("发现新版本 ","Update available: ") + r.str("latest") + t("（当前 "," (current ") + r.str("current") + t("）",")")
+                                else -> t("已是最新版本 ","Up to date: ") + r.str("current").ifEmpty { com.wempkg.app.BuildConfig.VERSION_NAME }
+                            }
+                            busy = false
+                        }
+                    }
                     GlassButton(t("下载页","Releases")) {
                         openUrl(context, "https://github.com/MacroCN/we-mpkg-rs/releases")
                     }
@@ -543,6 +555,7 @@ fun SettingsScreen(
                         openUrl(context, "https://github.com/MacroCN/we-mpkg-rs/issues")
                     }
                 }
+                updateMsg?.let { Spacer(Modifier.height(8.dp)); Text(it, color = Glass.InkDim, fontSize = 11.sp) }
             }
 
             GlassPanel(Modifier.fillMaxWidth(), padding = PaddingValues(16.dp)) {
@@ -551,9 +564,19 @@ fun SettingsScreen(
                 Spacer(Modifier.height(10.dp))
                 GlassButton(t("退出应用","Exit app")) { Native.get()?.quitApp() ?: run { hint = t("当前环境不支持退出","Not supported here") } }
                 Spacer(Modifier.height(10.dp))
-                InfoRow(t("文件访问权限","File access"), if (Native.get()?.allFilesAccess() == true) t("已授权","Granted") else t("未授权（只能存应用私有目录）","Not granted (app-private only)"))
+                InfoRow(
+                    t("文件访问权限","File access"),
+                    if (allFiles) t("已授权","Granted") else t("未授权（只能存应用私有目录）","Not granted (app-private only)"),
+                )
                 Spacer(Modifier.height(6.dp))
-                GlassButton(t("去授权","Grant")) { Native.get()?.requestAllFiles() }
+                GlassButton(t("去授权","Grant")) {
+                    Native.get()?.requestAllFiles()
+                    // 有的 ROM 授权后不会立刻走 onResume，稍后再查一次
+                    scope.launch {
+                        delay(1200)
+                        allFiles = Native.get()?.allFilesAccess() == true
+                    }
+                }
             }
             Spacer(Modifier.height(if (GlassBridge.navVisible) 84.dp else 12.dp))
         }

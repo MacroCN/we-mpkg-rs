@@ -831,6 +831,21 @@ function createServer({ hub, port = DEFAULT_PORT, host = '127.0.0.1', onShutdown
           return;
         }
       }
+      // 关掉播放页：停掉后台补块（省流量），会话静置后由 sweep 回收
+      if (pn === '/api/hub/play/close' && req.method === 'POST') {
+        let body = {};
+        try { body = JSON.parse((await readBody(req)) || '{}') || {}; } catch (e) {
+          return json(res, 400, { error: `请求体不是合法 JSON：${e.message}` });
+        }
+        const vp = require('./videoplay');
+        try {
+          const id = guard.assertItemId(body.id);
+          const ok = vp.pauseSession(id);
+          return json(res, 200, { ok: true, id, paused: ok });
+        } catch (e) {
+          return json(res, 400, { error: e.message });
+        }
+      }
       // 播放缓存管理：列一下占了多大、清单个 / 清全部
       if (pn === '/api/hub/play/cache' && req.method === 'GET') {
         const vp = require('./videoplay');

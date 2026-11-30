@@ -525,6 +525,19 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, item);
     }
     // 视频壁纸在线播放：真正的取流在下载中心（共享那条 Steam 连接），这里只做转发。
+    if (pn === '/api/play/close' && req.method === 'POST') {
+      let body = {};
+      try { body = await readJsonBody(req); } catch (e) { return json(res, 400, { error: `请求体不是合法 JSON：${e.message}` }); }
+      let id;
+      try { id = guard.assertItemId(body.id); } catch (e) { return json(res, 400, { error: e.message }); }
+      try {
+        const h = await hub();
+        const r = await dlhub.hubJson(h.port, 'POST', '/api/hub/play/close', { id }, 15000);
+        return json(res, r.status, r.body);
+      } catch (e) {
+        return json(res, 502, { error: `下载中心不可用：${e.message}` });
+      }
+    }
     if (pn === '/api/play/cache' && req.method === 'GET') {
       try {
         const h = await hub();

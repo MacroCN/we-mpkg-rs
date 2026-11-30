@@ -437,6 +437,8 @@ async function openSession(id) {
   const cur = sessions.get(key);
   if (cur && cur.state === 'ready') {
     cur.lastTouch = Date.now();
+    // 上次关掉播放页时暂停过补块，重新进来接着补
+    if (cur.paused) { cur.paused = false; enqueueFullCache(cur); }
     return cur;
   }
   if (cur && cur.opening) return cur.opening;
@@ -524,7 +526,7 @@ function takeJob(s, prio) {
 }
 
 function pump(s) {
-  if (!s.pend || s.pumping) return;
+  if (!s.pend || s.pumping || s.paused) return;
   s.pumping = true;
   try {
     while (s.pend.size) {
@@ -618,6 +620,7 @@ function prefetch(s, from, n, prio) {
 
 /** 把整个文件剩下的块全排进后台队列：播一遍就攒成完整缓存，下次不用联网 */
 function enqueueFullCache(s) {
+  if (s.paused) return;
   if (!s.pend || !s.chunks.length || s.complete || !s.client || !s.servers) return;
   for (const c of s.chunks) {
     const key = String(c.offset);
@@ -949,6 +952,14 @@ async function sweep() {
     if (s.state === 'opening') continue;
     // 还没缓存完就先不收：让后台缓存一路跑到底（用户明确要「尽量全量缓存」）。
     // 顺手把上一轮失败 / 因为断网漏掉的块重新排上，等网络回来自己就补齐了。
+    // 被关掉的播放页（paused）不再补块：静置 1 分钟后直接收掉会话
+    if (s.paused) {
+      if (now - (s.lastTouch || 0) > 60 * 1000) {
+        sessions.delete(key);
+        await closeSession(s);
+      }
+      continue;
+    }
     if (!s.complete && s.client && s.servers) {
       enqueueFullCache(s);
       continue;
@@ -1056,6 +1067,29 @@ async function serveAudioFallback(id, req, res) {
   res.end(JSON.stringify({ preparing: true }));
 }
 
+/**
+ * 停掉某个条目的后台补块：用户关掉播放页就别再偷偷下流量了。
+ * 已经在飞的分块会自然结束，之后不再排新的；再打开播放时会自动 resume。
+ */
+function pauseSession(id) {
+  const key = String(id);
+  const s = sessions.get(key);
+  if (!s) return false;
+  s.paused = true;
+  if (s.pend) s.pend.clear();
+  return true;
+}
+
+/** 重新开始补块（打开播放页时调用） */
+function resumeSession(id) {
+  const key = String(id);
+  const s = sessions.get(key);
+  if (!s) return false;
+  s.paused = false;
+  enqueueFullCache(s);
+  return true;
+}
+
 /** 播放缓存的统计：列一下 <输出目录>/play 下每个条目占多大、缓存到多少 */
 function cacheList() {
   const root = path.dirname(playDir('0'));
@@ -1114,5 +1148,5 @@ async function clearCache(id) {
 module.exports = {
   openSession, getSession, serveMedia, metaOf, closeSession,
   pickVideoFile, parseRange, playDir, normalizeChunks,
-  serveAudioFallback, cacheList, clearCache,
+  serveAudioFallback, cacheList, clearCache, pauseSession, resumeSession,
 };

@@ -311,7 +311,7 @@ fun GlassChoiceChip(
             color = if (selected) Color.White else Glass.InkDim,
             // 紧凑模式字号降到 12sp：筛选条必须一行放得下 5 个 chip（带计数也不折行）
             fontSize = if (dense) 12.sp else 13.sp,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+            fontWeight = FontWeight.SemiBold,
             maxLines = 1,
             softWrap = false,
             overflow = TextOverflow.Ellipsis,
@@ -550,9 +550,10 @@ fun GlassNavBar(
                     .clip(blob)
                     .background(
                         if (Glass.dark) {
-                            Brush.verticalGradient(listOf(Color(0x3DFFFFFF), Color(0x24FFFFFF)))
+                            // 深色主题也用实一点的品牌蓝：白色药丸在深底上还是会糊，蓝底才有层次
+                            Brush.verticalGradient(listOf(Color(0xD93D82FF), Color(0xBF347BFF)))
                         } else {
-                            Brush.verticalGradient(listOf(Color(0x5C3482FF), Color(0x3D3482FF)))
+                            Brush.verticalGradient(listOf(Color(0xD93D82FF), Color(0xC0347BFF)))
                         },
                     )
                     .drawWithContent {
@@ -657,7 +658,8 @@ fun GlassNavBar(
                     ) {
                         NavGlyph(
                             kind = index,
-                            tint = if (active) Glass.Blue else Glass.InkDim,
+                            // 选中药丸是实心蓝了，图标/文字必须转白，否则蓝压蓝看不见
+                            tint = if (active) Color.White else Glass.InkDim,
                             modifier = Modifier
                                 .size(21.dp)
                                 .graphicsLayer {
@@ -671,7 +673,7 @@ fun GlassNavBar(
                         Text(
                             label,
                             fontSize = 10.5.sp,
-                            color = if (active) Glass.Blue else Glass.InkFaint,
+                            color = if (active) Color.White else Glass.InkFaint,
                             fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
                         )
                     }
