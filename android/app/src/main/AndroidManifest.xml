@@ -10,6 +10,8 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- 应用内更新：下载完直接拉起系统安装器（首次要用户在系统里允许「安装未知应用」） -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <!-- 自定义下载目录（写到 /storage/emulated/0/Download/... ）需要「所有文件访问」；
          这是自己侧载的工具，不走 Play，所以直接用 MANAGE_EXTERNAL_STORAGE。 -->
     <uses-permission
@@ -61,6 +63,13 @@
             android:foregroundServiceType="dataSync" />
 
         <!-- 把成品 mpkg 以 content:// 授权给壁纸引擎（不依赖 androidx FileProvider） -->
+        <!-- 更新包下载后交给安装器：content:// 授权，只放开 update 目录里的 .apk -->
+        <provider
+            android:name=".ApkProvider"
+            android:authorities="com.wempkg.rs.app.apk"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+
         <provider            android:name=".MpkgProvider"
             android:authorities="com.wempkg.rs.app.mpkg"
             android:exported="false"
