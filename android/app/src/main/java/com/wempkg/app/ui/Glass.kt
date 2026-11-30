@@ -554,10 +554,10 @@ fun GlassNavBar(
             shadowDp = 16.dp,
             depth = true,
             edge = 0.45f,
-            refract = 0.10f,
-            refractZoom = 0.97f,
-            chroma = 1.4f,
-            refractBand = 10.dp,
+            refract = 0.06f,
+            refractZoom = 0.98f,
+            chroma = 1.3f,
+            refractBand = 18.dp,
         ) {
             // 药丸在底栏玻璃上的投影。药丸自己 Modifier.shadow 画出的影会被底栏的 clip 裁光，
             // 所以阴影只能画在底栏内容层里：几层外扩圆角矩形由内向外变淡，叠出柔边，再整体下移一点
@@ -568,12 +568,12 @@ fun GlassNavBar(
                     .height(pillH),
             ) {
                 val rad = size.height / 2f
-                val strength = if (Glass.dark) 0.17f else 0.12f
-                for (i in 6 downTo 1) {
-                    val g = i.dp.toPx() * 1.15f
+                val strength = if (Glass.dark) 0.16f else 0.11f
+                for (i in 9 downTo 1) {
+                    val g = i.dp.toPx() * 1.5f
                     drawRoundRect(
-                        color = Color.Black.copy(alpha = strength * (0.055f * (7 - i))),
-                        topLeft = Offset(-g, -g + 3.5.dp.toPx()),
+                        color = Color.Black.copy(alpha = strength * (0.030f * (10 - i))),
+                        topLeft = Offset(-g, -g + 4.dp.toPx()),
                         size = Size(size.width + g * 2f, size.height + g * 2f),
                         cornerRadius = CornerRadius(rad + g),
                     )
@@ -601,10 +601,10 @@ fun GlassNavBar(
                 glow = maxOf(pressP, dragP),
                 // 边缘透镜常驻（凸玻璃的厚边），按下/拖动时再聚一点光
                 edge = 0.9f + 0.1f * maxOf(pressP, dragP),
-                refract = 0.22f + 0.08f * maxOf(pressP, dragP),
+                refract = 0.13f + 0.05f * maxOf(pressP, dragP),
                 refractZoom = 0.94f,
                 chroma = 2.6f,
-                refractBand = 12.dp,
+                refractBand = 20.dp,
             ) {}
             Row(
                 Modifier
@@ -768,16 +768,26 @@ half4 main(float2 p) {
     float2 h = res * 0.5 - float2(radius, radius);
     float2 q = abs(d) - h;
     float sd = length(max(q, float2(0.0, 0.0))) + min(max(q.x, q.y), 0.0) - radius;
-    float inner = -sd;                       // 到刃口的内侧距离
-    float t = clamp(inner / max(band, 1.0), 0.0, 1.0);
-    // 中心整体放大（zoom），外圈再叠一段强扭曲（bend），平方衰减让弯折贴着刃口
-    float e = 1.0 - smoothstep(0.0, 1.0, t);
-    float bend = distort * e * e;
+    float inner = max(-sd, 0.0);             // 到刃口的内侧距离
+    // 不能把 t clamp 在带内：一旦截断，带的外沿就出现斜率跳变，肉眼就是一条「内圈边界线」。
+    // 用高斯衰减，越靠刃口越强，往内平滑趋零，没有可辨认的终点。
+    float t = inner / max(band, 1.0);
+    float bend = distort * exp(-t * t * 1.9);
     float s = zoom - bend;
     float2 sp = clamp(c + d * s, float2(0.0, 0.0), res);
     half4 col = content.eval(sp);
+    // 最外圈做一点平均：放大后的内容与「外面没放大的内容」相邻时本来就会有一条错位线，
+    // 真玻璃在边缘是模糊 + 折射，这里用 3 点平均把这条线揉开，过渡才是连续的
+    float soft = 1.0 - smoothstep(0.0, 0.28, t);
+    if (soft > 0.02) {
+        float2 dx = float2(2.4, 0.0);
+        half4 aa = content.eval(clamp(sp + dx, float2(0.0, 0.0), res));
+        half4 bb = content.eval(clamp(sp - dx, float2(0.0, 0.0), res));
+        half4 avg = (col + aa + bb) / 3.0;
+        col = mix(col, avg, soft * 0.85);
+    }
     // 色散只在很外的一窄条里出现，否则整块发彩
-    float cb = 1.0 - smoothstep(0.0, 0.42, t);
+    float cb = exp(-t * t * 5.5);
     if (cb > 0.002 && chroma > 0.0) {
         float2 dir = normalize(d + float2(0.0001, 0.0001));
         float off = chroma * cb;
@@ -908,18 +918,15 @@ fun LiquidGlass(
                 if (edge > 0.01f) {
                     // 厚边：凸透镜边缘把背景折进来——上缘聚光、中段透明、下缘折暗、最底再回一道亮；
                     // 用一圈宽 stroke 做，宽度就是“玻璃壁厚”
-                    val ringW = (w * 3.2f).coerceAtMost(r * 0.9f)
-                    // 多段色阶 + 更窄的带宽：把「一条硬边」摊成连续过渡
+                    // 壁厚暗示：只用 1.5px 贴边的极淡渐变，不再画宽带——
+                    // 带状渐变会在里面留下一条能看见的亮/暗界线（就是「内圈边界线」）
+                    val ringW = (w * 1.5f).coerceAtMost(r * 0.9f)
                     drawRoundRect(
                         brush = Brush.verticalGradient(
-                            0f to Color.White.copy(alpha = 0.30f * edge),
-                            0.12f to Color.White.copy(alpha = 0.16f * edge),
-                            0.30f to Color.White.copy(alpha = 0.06f * edge),
-                            0.50f to Color.Transparent,
-                            0.70f to Color.Black.copy(alpha = 0.05f * edge),
-                            0.86f to Color.Black.copy(alpha = 0.10f * edge),
-                            0.95f to Color.White.copy(alpha = 0.10f * edge),
-                            1f to Color.White.copy(alpha = 0.26f * edge),
+                            0f to Color.White.copy(alpha = 0.16f * edge),
+                            0.45f to Color.White.copy(alpha = 0.03f * edge),
+                            0.75f to Color.Black.copy(alpha = 0.03f * edge),
+                            1f to Color.White.copy(alpha = 0.12f * edge),
                         ),
                         topLeft = Offset(ringW / 2f, ringW / 2f),
                         size = Size(size.width - ringW, size.height - ringW),
