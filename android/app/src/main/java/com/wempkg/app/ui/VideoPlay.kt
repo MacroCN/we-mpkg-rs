@@ -1,7 +1,19 @@
 package com.wempkg.app.ui
 
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
+import android.content.pm.ActivityInfo
+import android.content.res.Configuration
+import android.os.Build
+import android.view.View
 import android.view.ViewGroup
+import android.view.WindowInsets
+import android.view.WindowInsetsController
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -25,6 +37,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -32,6 +45,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -42,11 +56,21 @@ import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import java.net.URLEncoder
+import kotlin.math.abs
+import kotlin.math.hypot
 
 /** 网页端 player.js 的倍速档位，循环切换 */
 private val SPEEDS = listOf(1.0f, 1.5f, 2.0f, 3.0f)
+
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
+}
 
 /**
  * 视频壁纸在线播放（对齐 we-mpkg 的视频播放模块）。
@@ -55,14 +79,19 @@ private val SPEEDS = listOf(1.0f, 1.5f, 2.0f, 3.0f)
  * 不用等整个 mpkg 下完、打包完。这里直接用 ExoPlayer 播这个 URL，拖动进度条也只补新位置的块。
  * 视频音轨解不了时自动走 /api/play/audio 兜底（后端用 ffmpeg 抽只含音轨的 AAC）。
  *
- * 控制条按网页端 player.html 的手感自绘，不用 ExoPlayer 原生那套：
- * 单击画面切控件、双击左/右半边 ∓/+10 秒并闪提示、倍速按 1.0/1.5/2.0/3.0 循环、音量滑块，
- * 播放中 3 秒不动自动收起。
+ * 控制条和手势按网页端 player.html 的手感自绘，不用 ExoPlayer 原生那套：
+ *   - 单击画面切控件、双击左/右半边 ∓/+10 秒并闪提示；
+ *   - 上下滑：左半屏调亮度、右半屏调音量（和网页端一致），带 HUD 百分比；
+ *   - 倍速按 1.0/1.5/2.0/3.0 循环、音量滑块；
+ *   - 进页面即沉浸全屏，可切出全屏、可切横竖屏；
+ *   - 播放中 3 秒不动自动收起控件。
  */
 @Composable
 fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
     val context = LocalContext.current
-    val prefs = remember { context.getSharedPreferences("ui_prefs", android.content.Context.MODE_PRIVATE) }
+    val view = LocalView.current
+    val scope = rememberCoroutineScope()
+    val prefs = remember { context.getSharedPreferences("ui_prefs", Context.MODE_PRIVATE) }
     var error by remember { mutableStateOf<String?>(null) }
     var buffering by remember { mutableStateOf(true) }
     var cachedPct by remember { mutableStateOf(-1) }
@@ -83,9 +112,16 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
     var dragMs by remember { mutableStateOf(0L) }
     var speed by remember { mutableStateOf(prefs.getFloat("player_speed", 1.0f)) }
     var volume by remember { mutableStateOf(prefs.getFloat("player_volume", 1.0f)) }
-    // 双击快进 / 调音量的临时提示（"+10s"、"音量 60%"），闪一下就没
+    // 画面亮度：网页端用黑色遮罩近似，1 = 不遮，0.15 = 遮掉大半
+    var brightness by remember { mutableStateOf(prefs.getFloat("player_bright", 1.0f)) }
+    // 双击快进 / 调音量亮度的临时提示（"+10s"、"音量 60%"），闪一下就没
     var hud by remember { mutableStateOf("") }
     var hudSeq by remember { mutableStateOf(0) }
+    // 全屏：进播放页先按「全屏」来，按钮可以切回带系统栏
+    var immersive by remember { mutableStateOf(true) }
+    // 双击判定：两次抬起间隔 < 300ms 才算
+    var lastTapAt by remember { mutableStateOf(0L) }
+    var singleTapJob by remember { mutableStateOf<Job?>(null) }
 
     fun playUrl(seg: String): String {
         val b = Api.base.trimEnd('/')
@@ -103,6 +139,110 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
         }
     }
     var audioPlayer by remember { mutableStateOf<ExoPlayer?>(null) }
+
+    fun bump(text: String) {
+        hud = text
+        hudSeq += 1
+    }
+
+    fun seekBy(deltaMs: Long) {
+        val d = video.duration
+        if (d <= 0) return
+        val target = (video.currentPosition + deltaMs).coerceIn(0L, (d - 150).coerceAtLeast(0L))
+        video.seekTo(target)
+        positionMs = target
+        bump((if (deltaMs > 0) "+" else "−") + (abs(deltaMs) / 1000) + "s")
+    }
+
+    fun applySpeed(s: Float) {
+        speed = s
+        // ExoPlayer 没有 playbackRate，倍速走 PlaybackParameters（音画一起变）
+        video.setPlaybackParameters(PlaybackParameters(s))
+        audioPlayer?.setPlaybackParameters(PlaybackParameters(s))
+        prefs.edit().putFloat("player_speed", s).apply()
+    }
+
+    /** 拖动手势里实时改音量：每帧都写 prefs 太贵，松手时再落盘 */
+    fun setVolumeLive(v: Float) {
+        val nv = v.coerceIn(0f, 1f)
+        volume = nv
+        val a = audioPlayer
+        if (a != null) {
+            a.volume = nv
+            video.volume = 0f
+        } else {
+            video.volume = nv
+        }
+        hud = t("音量", "Volume") + " ${(nv * 100).toInt()}%"
+    }
+
+    fun setBrightnessLive(v: Float) {
+        brightness = v.coerceIn(0.15f, 1f)
+        hud = t("亮度", "Brightness") + " ${((brightness - 0.15f) / 0.85f * 100).toInt()}%"
+    }
+
+    fun fmt(ms: Long): String {
+        val total = (ms / 1000).coerceAtLeast(0)
+        return "%d:%02d".format(total / 60, total % 60)
+    }
+
+    // 全屏 / 系统栏：进页面隐藏状态栏和导航栏，退出时还原（不然回到列表还是黑的）
+    fun applyImmersive(on: Boolean) {
+        val act = (view.context as? Context)?.findActivity() ?: return
+        val w = act.window
+        if (Build.VERSION.SDK_INT >= 30) {
+            val c = w.insetsController ?: return
+            if (on) {
+                c.hide(WindowInsets.Type.systemBars())
+                c.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            } else {
+                c.show(WindowInsets.Type.systemBars())
+                c.systemBarsBehavior = WindowInsetsController.BEHAVIOR_DEFAULT
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            w.decorView.systemUiVisibility = if (on) {
+                View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
+                    View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or
+                    View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+                    View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+                    View.SYSTEM_UI_FLAG_FULLSCREEN or
+                    View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+            } else {
+                View.SYSTEM_UI_FLAG_VISIBLE
+            }
+        }
+    }
+
+    DisposableEffect(Unit) {
+        val act = (view.context as? Context)?.findActivity()
+        val originalOrientation = act?.requestedOrientation ?: ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        applyImmersive(true)
+        onDispose {
+            applyImmersive(false)
+            // 退出播放必须转回原来的方向，否则列表页会横着
+            act?.requestedOrientation = originalOrientation
+            singleTapJob?.cancel()
+        }
+    }
+
+    fun toggleOrientation() {
+        val act = (view.context as? Context)?.findActivity() ?: return
+        val landscape = act.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+        act.requestedOrientation = if (landscape) {
+            ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        } else {
+            ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        }
+        bump(t("切换为", "Switch to ") + if (landscape) t("竖屏", "portrait") else t("横屏", "landscape"))
+    }
+
+    fun toggleImmersive() {
+        immersive = !immersive
+        applyImmersive(immersive)
+        controlsVisible = true
+        bump(if (immersive) t("全屏", "Fullscreen") else t("显示系统栏", "Show system bars"))
+    }
 
     DisposableEffect(Unit) {
         val listener = object : Player.Listener {
@@ -208,54 +348,12 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
         }
     }
 
-    fun bump(text: String) {
-        hud = text
-        hudSeq += 1
-    }
-
-    fun seekBy(deltaMs: Long) {
-        val d = video.duration
-        if (d <= 0) return
-        val target = (video.currentPosition + deltaMs).coerceIn(0L, (d - 150).coerceAtLeast(0L))
-        video.seekTo(target)
-        positionMs = target
-        bump((if (deltaMs > 0) "+" else "−") + (Math.abs(deltaMs) / 1000) + "s")
-    }
-
-    fun applySpeed(s: Float) {
-        speed = s
-        // ExoPlayer 没有 playbackRate，倍速走 PlaybackParameters（音画一起变）
-        video.setPlaybackParameters(PlaybackParameters(s))
-        audioPlayer?.setPlaybackParameters(PlaybackParameters(s))
-        prefs.edit().putFloat("player_speed", s).apply()
-    }
-
-    fun applyVolume(v: Float) {
-        val nv = v.coerceIn(0f, 1f)
-        volume = nv
-        // 有音频兜底在播时，控制的是兜底那条音轨
-        val a = audioPlayer
-        if (a != null) {
-            a.volume = nv
-            video.volume = 0f
-        } else {
-            video.volume = nv
-        }
-        prefs.edit().putFloat("player_volume", nv).apply()
-        bump(t("音量", "Volume") + " ${(nv * 100).toInt()}%")
-    }
-
-    fun fmt(ms: Long): String {
-        val total = (ms / 1000).coerceAtLeast(0)
-        return "%d:%02d".format(total / 60, total % 60)
-    }
-
     Box(Modifier.fillMaxSize().background(Color(0xFF000000))) {
         AndroidView(
             factory = { ctx ->
                 PlayerView(ctx).apply {
                     player = video
-                    // 控制条自己画：原生那套在深色画面上偏亮，也做不了双击快进/音量滑块
+                    // 控制条自己画：原生那套在深色画面上偏亮，也做不了双击快进/上滑调音量
                     useController = false
                     setShowNextButton(false)
                     setShowPreviousButton(false)
@@ -268,24 +366,83 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
             modifier = Modifier.fillMaxSize(),
         )
 
-        // 手势层：单击切控件，双击左/右半边 ∓/+10 秒
+        // 亮度遮罩（网页端 p-dim 的等价实现）：不接手势，事件照样往下走
+        if (brightness < 1f) {
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = ((1f - brightness) * 0.9f).coerceIn(0f, 0.78f))),
+            )
+        }
+
+        // 手势层：单击切控件、双击左/右半边 ∓/+10s、左右半边上下滑分别调亮度和音量
         Box(
             Modifier
                 .fillMaxSize()
                 .pointerInput(item.id) {
-                    detectTapGestures(
-                        onTap = {
-                            controlsVisible = !controlsVisible
-                            hud = ""
-                        },
-                        onDoubleTap = { off ->
-                            seekBy(if (off.x < size.width / 2f) -10_000L else 10_000L)
-                        },
-                    )
+                    val slop = 14.dp.toPx()
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        val leftHalf = down.position.x < size.width / 2f
+                        val t0 = System.currentTimeMillis()
+                        val v0 = volume
+                        val b0 = brightness
+                        var moved = 0f
+                        var mode = 0 // 0 未定，1 音量，2 亮度
+                        var upAt = t0
+                        while (true) {
+                            val ev = awaitPointerEvent()
+                            val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
+                            if (!ch.pressed) {
+                                upAt = System.currentTimeMillis()
+                                break
+                            }
+                            val dx = ch.position.x - down.position.x
+                            val dy = ch.position.y - down.position.y
+                            moved = maxOf(moved, hypot(dx, dy))
+                            if (mode == 0 && moved > slop && abs(dy) > abs(dx)) {
+                                mode = if (leftHalf) 2 else 1
+                                controlsVisible = true
+                            }
+                            if (mode != 0) {
+                                ch.consume()
+                                // 半屏多一点走完整个量程，跟网页端 -dy / (h*0.55) 一致
+                                val ratio = -dy / (size.height * 0.55f)
+                                if (mode == 1) setVolumeLive(v0 + ratio) else setBrightnessLive(b0 + ratio)
+                            }
+                        }
+                        // 松手：竖向手势收尾（落盘 + 提示自动消失）
+                        if (mode != 0) {
+                            if (mode == 1) prefs.edit().putFloat("player_volume", volume).apply()
+                            else prefs.edit().putFloat("player_bright", brightness).apply()
+                            hudSeq += 1
+                            return@awaitEachGesture
+                        }
+                        // 拖动过但没走竖向：当滑动忽略，不做点击
+                        if (moved > slop || upAt - t0 > 700) return@awaitEachGesture
+
+                        val now = System.currentTimeMillis()
+                        if (now - lastTapAt < 300) {
+                            // 双击：左退右进 10 秒
+                            lastTapAt = 0
+                            singleTapJob?.cancel()
+                            singleTapJob = null
+                            seekBy(if (leftHalf) -10_000L else 10_000L)
+                        } else {
+                            lastTapAt = now
+                            // 单击：等一小会儿，确认不是双击再切控件
+                            singleTapJob?.cancel()
+                            singleTapJob = scope.launch {
+                                delay(240)
+                                controlsVisible = !controlsVisible
+                                hud = ""
+                            }
+                        }
+                    }
                 },
         )
 
-        // 顶部状态：拉流 / 总大小 / 已缓存百分比
+        // 顶部状态：拉流 / 总大小 / 已缓存百分比 + 全屏、横竖屏
         Row(
             Modifier
                 .fillMaxWidth()
@@ -294,20 +451,28 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
             verticalAlignment = Alignment.Top,
         ) {
             if (controlsVisible) {
-                GlassButton(t("关闭", "Close")) { onClose() }
+                PlayerPill(t("关闭", "Close")) { onClose() }
             } else {
                 Spacer(Modifier.size(1.dp))
             }
             Column(horizontalAlignment = Alignment.End) {
-                Text(
-                    buildString {
-                        append(if (buffering) t("正在拉流…", "Streaming…") else t("在线播放", "Playing"))
-                        if (totalMb.isNotEmpty()) append(" · $totalMb")
-                        if (cachedPct >= 0) append(t(" · 已缓存 $cachedPct%", " · cached $cachedPct%"))
-                    },
-                    color = Color(0xCCFFFFFF),
-                    fontSize = 11.sp,
-                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (controlsVisible) {
+                        PlayerPill(if (immersive) "⤡" else "⤢") { toggleImmersive() }
+                        Spacer(Modifier.width(6.dp))
+                        PlayerPill("⟲") { toggleOrientation() }
+                        Spacer(Modifier.width(8.dp))
+                    }
+                    Text(
+                        buildString {
+                            append(if (buffering) t("正在拉流…", "Streaming…") else t("在线播放", "Playing"))
+                            if (totalMb.isNotEmpty()) append(" · $totalMb")
+                            if (cachedPct >= 0) append(t(" · 已缓存 $cachedPct%", " · cached $cachedPct%"))
+                        },
+                        color = Color(0xCCFFFFFF),
+                        fontSize = 11.sp,
+                    )
+                }
                 // 只有真出问题时才把后端原因和日志摊开，正常播放时不打扰画面
                 val showDebug = backendHint.isNotEmpty() || error != null
                 if (showDebug) {
@@ -364,7 +529,7 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
             }
         }
 
-        // 双击快进 / 音量变化的临时提示
+        // 双击快进 / 音量亮度的临时提示
         if (hud.isNotEmpty()) {
             Text(
                 hud,
@@ -418,28 +583,18 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
                     )
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         // 倍速：1.0 → 1.5 → 2.0 → 3.0 循环，和网页端 pc-speed 一致
-                        Text(
-                            String.format("%.1f×", speed),
-                            color = Color(0xFFFFFFFF),
-                            fontSize = 12.sp,
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(50))
-                                .background(Color(0x33FFFFFF))
-                                .pointerInput(speed) {
-                                    detectTapGestures {
-                                        val i = SPEEDS.indexOfFirst { it == speed }
-                                        applySpeed(SPEEDS[(i + 1) % SPEEDS.size])
-                                        bump(t("倍速", "Speed") + " " + String.format("%.1f×", speed))
-                                    }
-                                }
-                                .padding(horizontal = 10.dp, vertical = 4.dp),
-                        )
+                        PlayerPill(String.format("%.1f×", speed)) {
+                            val i = SPEEDS.indexOfFirst { it == speed }
+                            applySpeed(SPEEDS[(i + 1) % SPEEDS.size])
+                            bump(t("倍速", "Speed") + " " + String.format("%.1f×", speed))
+                        }
                         Spacer(Modifier.width(10.dp))
                         Text(if (volume <= 0.001f) "🔇" else "🔊", color = Color(0xFFFFFFFF), fontSize = 13.sp)
                         Spacer(Modifier.width(6.dp))
                         Slider(
                             value = volume,
-                            onValueChange = { applyVolume(it) },
+                            onValueChange = { setVolumeLive(it) },
+                            onValueChangeFinished = { prefs.edit().putFloat("player_volume", volume).apply(); hudSeq += 1 },
                             valueRange = 0f..1f,
                             modifier = Modifier.width(100.dp).height(26.dp),
                             colors = SliderDefaults.colors(
@@ -464,8 +619,28 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
             ) {
                 Text(e, color = Color(0xFFFFB4B4), fontSize = 13.sp, lineHeight = 20.sp)
                 Spacer(Modifier.height(12.dp))
-                GlassButton(t("返回详情", "Back")) { onClose() }
+                PlayerPill(t("返回详情", "Back")) { onClose() }
             }
         }
     }
+}
+
+/**
+ * 播放页专用药丸按钮：黑底 + 白字 + 白描边。
+ * 画面底色可能很亮也可能很黑，透明玻璃按钮会「融进去」看不见，所以用固定的高对比配色。
+ */
+@Composable
+private fun PlayerPill(text: String, onClick: () -> Unit) {
+    Text(
+        text,
+        color = Color(0xFFFFFFFF),
+        fontSize = 12.sp,
+        fontWeight = FontWeight.Medium,
+        modifier = Modifier
+            .clip(RoundedCornerShape(50))
+            .background(Color(0xB0000000))
+            .border(1.dp, Color(0x40FFFFFF), RoundedCornerShape(50))
+            .pointerInput(text) { detectTapGestures { onClick() } }
+            .padding(horizontal = 12.dp, vertical = 7.dp),
+    )
 }
