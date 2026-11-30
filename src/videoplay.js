@@ -51,6 +51,19 @@ const DETAIL_TIMEOUT_MS = 30 * 1000;  // 单次取壁纸详情超时：Steam 正
 
 const sessions = new Map();
 
+// Steam CDN 的 keep-alive 连接空闲几秒就会被对端关掉，复用旧 socket 会得到
+// "socket hang up"。这类错误不代表节点坏了：清掉闲置连接、原地重试即可。
+// 下载中心（steamjs.depotDownload）就是这么处理的，播放这边之前没做，
+// 结果第一次取块必踩空、还把好节点一个个判死 —— 真机上就是「永远正在拉流」。
+let lastChunkAt = 0;
+const staleSocketError = (err) => /socket hang up|ECONNRESET|EPIPE|ECONNABORTED|Request timed out/i
+  .test(String((err && err.message) || err || ''));
+const dropIdleIfStale = () => {
+  if (Date.now() - lastChunkAt > 2500) {
+    try { require('./cdn').releaseIdleSockets(); } catch { /* ignore */ }
+  }
+};
+
 /** 给 promise 套超时，超时抛带 timeout 标记的错误（底层连接照旧跑，之后再点重试能复用） */
 function withTimeout(p, ms, msg) {
   return new Promise((resolve, reject) => {
@@ -402,6 +415,12 @@ async function openSession(id) {
   if (!s.verified) s.verified = new Set();
   if (!s.activeFg) s.activeFg = 0;
   if (!s.activeBg) s.activeBg = 0;
+  if (!s.logLines) s.logLines = [];
+  if (!s.log) s.log = (line) => {
+    // 环形缓冲：只留最近 12 条，给播放页显示用
+    s.logLines.push(`${new Date().toTimeString().slice(0, 8)} ${line}`);
+    if (s.logLines.length > 12) s.logLines.shift();
+  };
   s.state = 'opening';
   s.lastTouch = Date.now();
   sessions.set(key, s);
@@ -573,11 +592,14 @@ function downloadChunk(s, chunk) {
   const steamjs = require('./steamjs');
   return new Promise((resolve, reject) => {
     let tries = 0;
+    let sameNode = 0;
     let timer = null;
+    let lastErr = null;
     const clear = () => { if (timer) { clearTimeout(timer); timer = null; } };
     const attempt = () => {
       const server = s.picker && s.picker.next();
-      if (!server) { clear(); return reject(new Error('没有可用的内容服务器')); }
+      if (!server) { clear(); return reject(lastErr || new Error('没有可用的内容服务器')); }
+      dropIdleIfStale();
       let settled = false;
       timer = setTimeout(() => {
         if (settled) return;
@@ -593,27 +615,25 @@ function downloadChunk(s, chunk) {
         if (settled) return;
         settled = true;
         clear();
-        if (err) {
-          if (s.picker) s.picker.fail(server);
-          tries += 1;
-          if (tries < CHUNK_RETRY) return attempt();
-          return reject(err);
+        lastChunkAt = Date.now();
+        if (!err && data && data.length && (!chunk.sha || sha1Of(data) === chunk.sha)) {
+          resolve(data);
+          return;
         }
-        // 弱网下 CDN 偶尔会给回一段残缺数据：sha 对不上就当这次失败，换节点重来。
-        // 不做这一步的话脏块会写进稀疏文件并被记成 done，之后每次播放都在同一处花屏。
-        if (!data || !data.length) {
-          if (s.picker) s.picker.fail(server);
-          tries += 1;
-          if (tries < CHUNK_RETRY) return attempt();
-          return reject(new Error('内容分块为空'));
+        // 连接被对端回收：节点没问题，清掉闲置连接原地再来一次，别把它判死
+        if (err && staleSocketError(err) && sameNode < 3) {
+          sameNode += 1;
+          tries += 0;
+          if (s.log) s.log(`分块重连：${server.Host || '?'} 连接已失效（${err.message}），重建连接重试`);
+          return attempt();
         }
-        if (chunk.sha && sha1Of(data) !== chunk.sha) {
-          if (s.picker) s.picker.fail(server);
-          tries += 1;
-          if (tries < CHUNK_RETRY) return attempt();
-          return reject(new Error('内容分块校验失败（CDN 返回的数据不完整）'));
-        }
-        resolve(data);
+        lastErr = err || new Error('内容分块校验失败（CDN 返回的数据不完整）');
+        if (s.log) s.log(`分块重试：${server.Host || '?'} 失败（${lastErr.message}），换下一台节点`);
+        // 数据对不上 sha 也算这台节点这一轮不行
+        if (s.picker) s.picker.fail(server);
+        tries += 1;
+        if (tries < CHUNK_RETRY) return attempt();
+        reject(lastErr);
       });
     };
     attempt();
@@ -732,6 +752,7 @@ async function serveMedia(id, req, res) {
     if (!closed) res.end();
   } catch (e) {
     s.lastError = e && e.message ? e.message : String(e);
+    if (s.log) s.log(`拉流失败：${s.lastError}`);
     // 分块失败时只能断开：浏览器会按原 Range 重试，换个节点接着来
     if (!closed) {
       try { res.destroy(); } catch { /* ignore */ }
@@ -776,6 +797,7 @@ function metaOf(s) {
     caching: !s.complete && !!(s.pend && s.pend.size),
     // 最近一次「边下边播」失败的原因：让播放端能给出真实原因，而不是干转圈
     lastError: s.lastError || '',
+    log: (s.logLines || []).slice(-8),
     file: s.fileRel || '',
   };
 }

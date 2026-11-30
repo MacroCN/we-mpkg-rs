@@ -49,6 +49,8 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
     var cachedPct by remember { mutableStateOf(-1) }
     // 后端最近一次拉流失败的原因（节点/网络问题会写在这里，比播放器泛型报错有用）
     var backendHint by remember { mutableStateOf("") }
+    // 后端最近 8 条拉流日志：看是哪一步失败（节点重连/换节点/校验失败/超时）
+    var backendLog by remember { mutableStateOf(listOf<String>()) }
     var totalMb by remember { mutableStateOf("") }
 
     fun playUrl(seg: String): String {
@@ -114,6 +116,10 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
                     totalMb = String.format("%.1f MB", size / 1048576.0)
                 }
                 backendHint = r.str("lastError")
+                val logs = r.optJSONArray("log")
+                if (logs != null) {
+                    backendLog = (0 until logs.length()).map { logs.optString(it) }
+                }
             }
             delay(3000)
         }
@@ -164,6 +170,13 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
                         maxLines = 2,
                         modifier = Modifier.padding(top = 4.dp),
                     )
+                }
+                if (backendLog.isNotEmpty() && error == null) {
+                    Column(modifier = Modifier.padding(top = 2.dp), horizontalAlignment = Alignment.End) {
+                        backendLog.takeLast(4).forEach { line ->
+                            Text(line, color = Color(0x99FFE0E0), fontSize = 9.sp, maxLines = 1)
+                        }
+                    }
                 }
             }
         }
