@@ -374,6 +374,7 @@ async function prepare(s) {
 
   // meta 里的 manifest 没变就直接用本地分块表，省掉一次 manifest 请求；
   // 但还没下完时要补上下载所需的内容节点（否则续下的分块没地方取）
+  if (s.log) s.log(`prepare：${s.chunks && s.chunks.length && s.manifestId === manifestId ? '复用本地分块表' : '重新取 manifest'}`);
   if (s.chunks && s.chunks.length && s.manifestId === manifestId) {
     if (!s.complete) {
       const servers = await cdn.getOrderedServers(client, { onLog: log });
@@ -438,7 +439,7 @@ async function openSession(id) {
   if (!s.log) s.log = (line) => {
     // 环形缓冲：只留最近 12 条，给播放页显示用
     s.logLines.push(`${new Date().toTimeString().slice(0, 8)} ${line}`);
-    if (s.logLines.length > 12) s.logLines.shift();
+    if (s.logLines.length > 20) s.logLines.shift();
   };
   s.state = 'opening';
   s.lastTouch = Date.now();
@@ -632,6 +633,24 @@ async function diagnose(s) {
       if (s.log) s.log('诊断：depot 解密密钥可用');
     } catch (e) {
       if (s.log) s.log(`诊断：depot 密钥失败（${e.message}${e.eresult !== undefined ? ' EResult=' + e.eresult : ''}）`);
+      // 再看一眼 Steam 到底回了什么：直发一次 ClientGetDepotDecryptionKey 把响应体读出来
+      try {
+        const SteamUser = require('steam-user');
+        const EMsg = SteamUser.EMsg || require('steam-user/enums/EMsg.js');
+        const body = await new Promise((resolve) => {
+          const timer = setTimeout(() => resolve({ timeout: true }), 10000);
+          s.client._send(EMsg.ClientGetDepotDecryptionKey, { depot_id: steamjs.DEPOT_ID, app_id: steamjs.APP_ID }, (b) => {
+            clearTimeout(timer);
+            resolve(b || { empty: true });
+          });
+        });
+        if (s.log) {
+          const keys = Object.keys(body || {}).slice(0, 8).join(',');
+          s.log(`诊断：CM 原始响应 eresult=${body && body.eresult} 字段=${keys}${body && body.timeout ? '（超时无响应）' : ''}`);
+        }
+      } catch (e2) {
+        if (s.log) s.log('诊断：直发请求异常 ' + (e2 && e2.message));
+      }
     }
   } catch (e) {
     if (s.log) s.log('诊断异常：' + (e && e.message));
@@ -889,7 +908,7 @@ function metaOf(s) {
     caching: !s.complete && !!(s.pend && s.pend.size),
     // 最近一次「边下边播」失败的原因：让播放端能给出真实原因，而不是干转圈
     lastError: s.lastError || '',
-    log: (s.logLines || []).slice(-8),
+    log: (s.logLines || []).slice(-12),
     file: s.fileRel || '',
   };
 }
