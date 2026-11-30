@@ -404,12 +404,30 @@ async function prepare(s) {
  * 这里在会话就绪前串行拿到一次，后面各块直接吃缓存。
  */
 async function prewarmKey(client, s) {
+  const steamjs = require('./steamjs');
+  const tryOnce = () => client.getDepotDecryptionKey(steamjs.APP_ID, steamjs.DEPOT_ID);
   try {
-    const steamjs = require('./steamjs');
-    await client.getDepotDecryptionKey(steamjs.APP_ID, steamjs.DEPOT_ID);
+    await tryOnce();
     if (s && s.log) s.log('depot 解密密钥就绪');
+    return true;
   } catch (e) {
     if (s && s.log) s.log(`depot 密钥预热失败（${e.message}${e.eresult !== undefined ? ' EResult=' + e.eresult : ''}）`);
+    // 会话「半死」时 CM 会直接回 Fail：断开重连一次再试（只做一次，避免反复踢登录）
+    if (s && !s.keyReset) {
+      s.keyReset = true;
+      if (s.log) s.log('密钥失败，重连 Steam 后再试一次');
+      await resetClientForPlayback(s);
+      try {
+        const c2 = s.client;
+        await c2.getDepotDecryptionKey(steamjs.APP_ID, steamjs.DEPOT_ID);
+        if (s.log) s.log('重连后 depot 解密密钥就绪');
+        return true;
+      } catch (e2) {
+        if (s.log) s.log(`重连后仍失败（${e2.message}${e2.eresult !== undefined ? ' EResult=' + e2.eresult : ''}）`);
+        if (s.diag) s.diag.push(`重连后密钥仍失败 ${e2.message}${e2.eresult !== undefined ? ' EResult=' + e2.eresult : ''}`);
+      }
+    }
+    return false;
   }
 }
 
@@ -436,6 +454,7 @@ async function openSession(id) {
   if (!s.activeFg) s.activeFg = 0;
   if (!s.activeBg) s.activeBg = 0;
   if (!s.logLines) s.logLines = [];
+  if (!s.diag) s.diag = [];
   if (!s.log) s.log = (line) => {
     // 环形缓冲：只留最近 12 条，给播放页显示用
     s.logLines.push(`${new Date().toTimeString().slice(0, 8)} ${line}`);
@@ -631,8 +650,10 @@ async function diagnose(s) {
     try {
       await s.client.getDepotDecryptionKey(steamjs.APP_ID, steamjs.DEPOT_ID);
       if (s.log) s.log('诊断：depot 解密密钥可用');
+      s.diag.push('depot 密钥可用');
     } catch (e) {
       if (s.log) s.log(`诊断：depot 密钥失败（${e.message}${e.eresult !== undefined ? ' EResult=' + e.eresult : ''}）`);
+      s.diag.push(`depot 密钥失败 ${e.message}${e.eresult !== undefined ? ' EResult=' + e.eresult : ''}`);
       // 再看一眼 Steam 到底回了什么：直发一次 ClientGetDepotDecryptionKey 把响应体读出来
       try {
         const SteamUser = require('steam-user');
@@ -644,9 +665,11 @@ async function diagnose(s) {
             resolve(b || { empty: true });
           });
         });
-        if (s.log) {
+        {
           const keys = Object.keys(body || {}).slice(0, 8).join(',');
-          s.log(`诊断：CM 原始响应 eresult=${body && body.eresult} 字段=${keys}${body && body.timeout ? '（超时无响应）' : ''}`);
+          const line = `CM 原始响应 eresult=${body && body.eresult} 字段=${keys}${body && body.timeout ? '（超时无响应）' : ''}`;
+          if (s.log) s.log('诊断：' + line);
+          s.diag.push(line);
         }
       } catch (e2) {
         if (s.log) s.log('诊断：直发请求异常 ' + (e2 && e2.message));
@@ -909,6 +932,7 @@ function metaOf(s) {
     // 最近一次「边下边播」失败的原因：让播放端能给出真实原因，而不是干转圈
     lastError: s.lastError || '',
     log: (s.logLines || []).slice(-12),
+    diag: (s.diag || []).slice(-3),
     file: s.fileRel || '',
   };
 }

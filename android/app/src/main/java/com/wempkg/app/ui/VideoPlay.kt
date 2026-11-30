@@ -51,6 +51,8 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
     var backendHint by remember { mutableStateOf("") }
     // 后端最近 8 条拉流日志：看是哪一步失败（节点重连/换节点/校验失败/超时）
     var backendLog by remember { mutableStateOf(listOf<String>()) }
+    // 诊断结论单独留一块（不会被滚动日志冲掉），方便一眼看出卡在哪
+    var backendDiag by remember { mutableStateOf(listOf<String>()) }
     var totalMb by remember { mutableStateOf("") }
 
     fun playUrl(seg: String): String {
@@ -116,6 +118,9 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
                     totalMb = String.format("%.1f MB", size / 1048576.0)
                 }
                 backendHint = r.str("lastError")
+                r.optJSONArray("diag")?.let { d ->
+                    backendDiag = (0 until d.length()).map { d.optString(it) }
+                }
                 val logs = r.optJSONArray("log")
                 if (logs != null) {
                     backendLog = (0 until logs.length()).map { logs.optString(it) }
@@ -170,6 +175,13 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
                         maxLines = 2,
                         modifier = Modifier.padding(top = 4.dp),
                     )
+                }
+                if (backendDiag.isNotEmpty() && error == null) {
+                    Column(modifier = Modifier.padding(top = 4.dp), horizontalAlignment = Alignment.End) {
+                        backendDiag.forEach { line ->
+                            Text(line, color = Color(0xFFFF9A9A), fontSize = 10.sp, maxLines = 2)
+                        }
+                    }
                 }
                 if (backendLog.isNotEmpty() && error == null) {
                     Column(modifier = Modifier.padding(top = 2.dp), horizontalAlignment = Alignment.End) {
