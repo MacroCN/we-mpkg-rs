@@ -68,6 +68,8 @@ public class MainActivity extends ComponentActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        // 图片加载器先装好：工坊预览是 GIF/动态 WebP，默认解码器会黑屏
+        com.wempkg.app.ui.ImageLoaderSetup.install(this);
         // 尽早把 Node 拉起来：UI 还在 inflate 的时候后台已经在解包资源、起服务，
         // 比等 onCreate 末尾再拉能早 1~2 秒连上
         try {
