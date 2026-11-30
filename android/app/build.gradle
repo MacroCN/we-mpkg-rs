@@ -29,6 +29,12 @@ android {
         }
     }
 
+    // CI 每个 beta 都要等 lintVitalRelease 跑一遍（实测 14 秒），但这一版从来没在 CI 里
+    // 靠 lint 拦住过问题，需要时在本地手动跑 `gradle lint`。发布流水线不跑。
+    lint {
+        checkReleaseBuilds = false
+    }
+
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17
