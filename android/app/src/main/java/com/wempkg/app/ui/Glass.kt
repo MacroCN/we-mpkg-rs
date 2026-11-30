@@ -79,6 +79,7 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
 import kotlin.math.cos
 import kotlin.math.sin
 
@@ -491,6 +492,8 @@ fun GlassNavBar(
     // 按压强度：按住或拖动时鼓起来，松手弹簧回落。膨胀、透镜、色散全挂在这个值上，
     // 静置时它是 0，所以药丸就是一块平的玻璃，只有刃口反光
     val pressMix = maxOf(pressP, dragP)
+    // 图标/文字单独录一层：药丸的透镜采样的就是这一栏本身
+    val iconLayer = androidx.compose.ui.graphics.rememberGraphicsLayer()
     val haptic = LocalHapticFeedback.current
     val density = LocalDensity.current
     // 双击回顶：上一次点按落在哪一格 + 什么时候（同一格 400ms 内两次算双击）
@@ -541,14 +544,18 @@ fun GlassNavBar(
         val cellDp = with(density) { cellPx.toDp() }
         // 布局宽度固定成一格；按下鼓起 / 拖拽拉长全部交给 graphicsLayer 的 scaleX，
         // 这样拖动时不必逐帧重新布局（重排才是顿挫的来源），只更新绘制层
-        val pillW = cellDp.coerceAtMost(maxWidth - gap * 2)
-        // 按下药丸会横向放大，放大是按中心做的：两边各多出 6% 宽度。
-        // 不留这个余量，药丸贴到最右一格就会鼓出底栏外，右缘被切一刀
-        val pillBleed = pillW * 0.06f
-        val pillX = (pillCenter - pillW / 2)
-            .coerceIn(gap + pillBleed, maxWidth - gap - pillW - pillBleed)
-        val pillY = gap - 1.dp * pressP
-        val pillH = barH - gap * 2 + 2.dp * pressP
+        // 参考观感：静置贴合一格，按下长成盖住约两格、并向上溢出底栏的大玻璃珠。
+        // 尺寸必须按布局真长——用 graphicsLayer 缩放会把折射出来的画面一起放大，
+        // 边界那圈弯折就糊掉了（Kyant 教程里的第一个坑就是缩放 backdrop）。
+        val restW = cellDp.coerceAtMost(maxWidth - gap * 2)
+        val restH = barH - gap * 2
+        val growW = (cellDp * 1.9f).coerceAtMost(maxWidth - gap * 2)
+        val growH = barH * 1.36f
+        val pillW = restW + (growW - restW) * pressMix
+        val pillH = restH + (growH - restH) * pressMix + 2.dp * stretch
+        val pillX = (pillCenter - pillW / 2).coerceIn(gap, (maxWidth - gap - pillW).coerceAtLeast(gap))
+        // 向上偏：底部大致贴住底栏下缘，多出来的高度从顶上冒出去
+        val pillY = (barH - pillH) / 2 - (pillH - restH) * 0.30f
         val shape = RoundedCornerShape(30.dp)
 
         // 三层叠放：底栏玻璃 / 药丸 / 图标层。
@@ -587,24 +594,25 @@ fun GlassNavBar(
             // 之前采样图标层，边缘位移会把字形一粒粒收集到边上：底部亮弧、文字重影都是这么来的。
             LiquidGlass(
                 modifier = Modifier
+                    // zIndex：药丸要盖在图标层之上（图标在玻璃下面才谈得上放大和弯折）
+                    .zIndex(1f)
                     .offset(x = pillX, y = pillY)
                     .width(pillW)
                     .height(pillH)
                     .onGloballyPositioned { pillOrigin = it.positionInRoot() }
                     .graphicsLayer {
                         // 按住才鼓起来：横向鼓、纵向也抬高一点，松手弹回（像手指压住一块软玻璃）
-                        scaleX = 1f + 0.07f * pressP + 0.06f * dragP + stretch
-                        // 纵向别鼓太多：鼓出底栏会把下面的文字切成两截（看着像重影）
-                        scaleY = 1f + 0.03f * pressP + 0.03f * dragP
+                        // 横向拉伸只留给拖动方向的形变，膨胀本身已经由布局尺寸完成
+                        scaleX = 1f + stretch
                     },
-                radius = 24.dp,
-                lens = lensLayer,
+                radius = pillH / 2,
+                lens = iconLayer,
                 // 静置 = 平玻璃（不放大）；鼓起来之后才像凸透镜一样放大
-                lensScale = 1f + 0.05f * pressMix,
+                lensScale = 1f,
                 // 静置不该模糊：平玻璃只是微微压暗，鼓起来才有一点雾度
                 // 模糊会和"透镜放大"打架：糊掉的图标看着像磨砂塑料，不像玻璃。
                 // 只要一点点点雾度，主要靠放大 + 边缘弯折出效果
-                blurPx = 2f * pressMix,
+                blurPx = 5f * pressMix,
                 tint = Glass.glassPillTint,
                 // 鼓得越高，影越深（离底栏更远）
                 shadowDp = 11.dp + 8.dp * pressMix,
@@ -612,22 +620,31 @@ fun GlassNavBar(
                 glow = pressMix,
                 // 手绘边光全部停用（装饰层已经不再画它们，参数留着只是为了不改到处都在用的签名）
                 edge = 0f,
-                rimAlpha = 0f,
+                // 参考图里珠子的边界是一圈柔白高光（顶部最亮、底部次之）
+                rimAlpha = 0.35f + 0.65f * pressMix,
                 // 按住鼓起来才有边缘弯折，单位是像素位移（14px 在 20dp 的带里刚好）
                 // 按 Kyant Backdrop 的语义：band = 弯折带高度（必须 ≤ 圆角半径），
                 // refract = 带内的最大位移。原来 9px 配 26dp 的带，等于只有最外一圈在动、中间全平，
                 // 看着就是"蒙了层膜"。现在带收窄到 14dp，位移和带同量级，弯折才拉得开。
-                refract = with(density) { 10.dp.toPx() } * pressMix,
-                refractZoom = 1f - 0.08f * pressMix,
-                chroma = 0.7f * pressMix,
+                // band = 弯折带高度（≤ 圆角半径），refract = 带内最大位移。
+                // 珠子大、带也宽，弯折才是"整颗珠子都在折光"，而不是边上薄薄一圈
+                refract = with(density) { 18.dp.toPx() } * pressMix,
+                refractZoom = 1f - 0.10f * pressMix,
+                chroma = 1.8f * pressMix,
                 // 法线镜面高光：拐角自然更亮，静置也有，鼓起来更强
                 refractSpec = 0f,
-                refractBand = 14.dp,
+                refractBand = 26.dp,
             ) {}
 
             Row(
                 Modifier
                     .fillMaxSize()
+                    // 录制要在 padding 之前：层尺寸 = 整个底栏、原点 = 底栏左上角，
+                    // 药丸按相对底栏的位置采样就能对齐
+                    .drawWithContent {
+                        iconLayer.record { this@drawWithContent.drawContent() }
+                        drawLayer(iconLayer)
+                    }
                     .padding(horizontal = gap)
                     // 按下拖动统一在这里收：谁在手指底下谁亮，松手才真正跳页
                     // 手势层左缘也要量出来：手指坐标是这层内部的，命中和药丸都换算到窗口坐标
@@ -921,6 +938,20 @@ fun LiquidGlass(
                 // 这里只画两样东西：
                 //  1) 内侧一圈极窄的暗边（玻璃边缘把光折走，是一道暗线而不是亮线）——「有厚度」的唯一线索
                 //  2) 顶面极淡的提亮（光从上表面进来），只在大面积玻璃上有意义，静置几乎看不见
+                // 柔白边：参考图里玻璃珠的边界是一圈亮边（顶部最亮、两侧稍弱、底部回一点），
+                // 加得很轻——它只是"边缘被光照到"，厚度和弯折仍然由 lens 负责
+                if (rimAlpha > 0.01f) drawRoundRect(
+                    brush = Brush.verticalGradient(
+                        0f to Color.White.copy(alpha = 0.72f * rimAlpha),
+                        0.38f to Color.White.copy(alpha = 0.28f * rimAlpha),
+                        0.72f to Color.White.copy(alpha = 0.22f * rimAlpha),
+                        1f to Color.White.copy(alpha = 0.52f * rimAlpha),
+                    ),
+                    topLeft = Offset(w / 2f, w / 2f),
+                    size = Size(size.width - w, size.height - w),
+                    cornerRadius = CornerRadius((r - w / 2f).coerceAtLeast(0f)),
+                    style = Stroke(width = w * 1.3f),
+                )
                 if (depth) drawRoundRect(
                     brush = Brush.verticalGradient(
                         0f to Color.White.copy(alpha = if (Glass.dark) 0.020f else 0.10f),
