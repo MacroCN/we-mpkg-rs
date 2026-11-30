@@ -81,22 +81,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlin.math.cos
 import kotlin.math.sin
-import kotlin.math.abs
-import kotlin.math.roundToInt
-import kotlin.math.floor
-import kotlin.math.exp
-import kotlin.math.PI
-import kotlin.math.round
-import androidx.compose.runtime.rememberCoroutineScope
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.CoroutineStart
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.flow.first
-import androidx.compose.animation.core.Animatable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.snapshotFlow
-import androidx.compose.runtime.withFrameNanos
 
 /**
  * Miuix 风格 + 液态玻璃：
@@ -446,277 +430,96 @@ fun NavGlyph(kind: Int, tint: Color, modifier: Modifier = Modifier) {
     }
 }
 
-/**
- * 底栏拖动核（照搬 BiliPai 的 DampedDragAnimation 结构，去掉它的 pager 联动）：
- * - 位移是一个以"槽位"为单位的连续小数（0..n-1），拖动时按 delta/cell 累加到目标，
- *   用 spring(1f, 1000f) 临界阻尼跟手：不跳格、不台阶、松手时保留速度落到最近槽
- * - 速度只驱形变：scaleX = base/(1 - v/10*0.75)、scaleY = base*(1 - v/10*0.25)，clamp ±0.2
- *   （v 是"槽位/秒"），位置弹簧本身不被速度拉扯，所以没有拖尾/顿挫
- * - 按下放大 spring(0.6/0.7, 250)，松手先等位移进入 2.5% 范围再收缩
- * - 落地 wobble：松手（或点按切页）时给一次 spring(0.65, 300) 的反冲，scaleX(+s)、scaleY(-1.4s)
- */
-private class DockMotion(private val scope: CoroutineScope, slots: Int) {
-    private val range = (slots - 1).coerceAtLeast(1).toFloat()
-    // 位移：临界阻尼 + 高刚度 = 跟手但不毛刺
-    private val posSpec = spring<Float>(dampingRatio = 1f, stiffness = 1000f, visibilityThreshold = 0.001f)
-    private val pressSpec = spring<Float>(dampingRatio = 1f, stiffness = 1000f, visibilityThreshold = 0.001f)
-    private val sxSpec = spring<Float>(dampingRatio = 0.6f, stiffness = 250f, visibilityThreshold = 0.001f)
-    private val sySpec = spring<Float>(dampingRatio = 0.7f, stiffness = 250f, visibilityThreshold = 0.001f)
-    private val velSpec = spring<Float>(dampingRatio = 0.5f, stiffness = 300f, visibilityThreshold = 0.01f)
-    private val wobSpec = spring<Float>(dampingRatio = 0.65f, stiffness = 300f, visibilityThreshold = 0.001f)
-
-    val pos = Animatable(0f, 0.001f)
-    val press = Animatable(0f, 0.001f)
-    val sx = Animatable(1f, 0.001f)
-    val sy = Animatable(1f, 0.001f)
-    // 速度是普通 state：位置弹簧每帧在同步 block 里直接写，不走 suspend
-    var velPx by mutableStateOf(0f)
-        private set
-    val vel = Animatable(0f, 0.01f)
-    val wobble = Animatable(0f, 0.001f)
-
-    var target = 0f
-        private set
-    var dragging by mutableStateOf(false)
-        private set
-    private var pressedScale = 1f
-    private var posJob: Job? = null
-    private var relJob: Job? = null
-    private var pressJob: Job? = null
-    private var lastSlot = 0
-    private var lastTick = 0L
-    private var hapticOrigin = 0f
-    private var hapticActive = false
-
-    fun snapTo(slot: Float) {
-        val v = slot.coerceIn(0f, range)
-        target = v
-        posJob?.cancel()
-        relJob?.cancel()
-        posJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
-            pos.snapTo(v)
-            vel.snapTo(0f); velPx = 0f
-        }
-    }
-
-    /** 跟随页面横滑：直接对齐，不走弹簧（pager 自己已经在动画） */
-    suspend fun followPager(slot: Float) {
-        val v = slot.coerceIn(0f, range)
-        target = v
-        posJob?.cancel(); relJob?.cancel(); pressJob?.cancel()
-        val p = sin(PI * (v - floor(v))).toFloat().coerceIn(0f, 1f)
-        val sc = 1f + (pressedScale - 1f) * p
-        pos.snapTo(v)
-        press.snapTo(p)
-        sx.snapTo(sc)
-        sy.snapTo(sc)
-    }
-
-    fun beginDrag(slot: Float) {
-        dragging = true
-        relJob?.cancel()
-        posJob?.cancel()
-        posJob = scope.launch(start = CoroutineStart.UNDISPATCHED) { pos.snapTo(pos.value) }
-        target = pos.value
-        pressedScale = 1.04f
-        hapticOrigin = slot.coerceIn(0f, range)
-        lastSlot = hapticOrigin.roundToInt()
-        hapticActive = false
-        lastTick = 0L
-        press()
-    }
-
-    private fun press() {
-        pressJob?.cancel()
-        pressJob = scope.launch {
-            launch { press.animateTo(1f, pressSpec) }
-            launch { sx.animateTo(pressedScale, sxSpec) }
-            launch { sy.animateTo(pressedScale, sySpec) }
-        }
-    }
-
-    /** 拖动：deltaPx 换算成槽位小数累加到目标；返回是否过格（需要震动） */
-    fun drag(deltaPx: Float, cellPx: Float, nowMs: Long): Boolean {
-        val next = (target + deltaPx / cellPx.coerceAtLeast(1f)).coerceIn(0f, range)
-        if (next == target) return hapticTick(next, nowMs)
-        target = next
-        // 每次重定向都带上当前速度：弹簧不会从静止重新起步（这才是"顿挫"的根）
-        val v0 = pos.velocity / cellPx.coerceAtLeast(1f)
-        posJob?.cancel()
-        posJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
-            pos.animateTo(next, posSpec, initialVelocity = v0 * cellPx) {
-                // 位置弹簧有解析速度，直接发布给形变层，不再用指针时间戳差分（那是抖动源）
-                velPx = (this.velocity / cellPx.coerceAtLeast(1f)).coerceIn(-30f, 30f)
-            }
-        }
-        return hapticTick(next, nowMs)
-    }
-
-    /** BiliPai 的过格策略：起步先过 touch slop；半槽两侧各 8% 滞回；两次反馈至少隔 50ms */
-    private fun hapticTick(v: Float, nowMs: Long): Boolean {
-        if (!hapticActive) {
-            if (abs(v - hapticOrigin) <= 0.12f) return false
-            hapticActive = true
-        }
-        val n = when {
-            v > lastSlot + 0.58f || v < lastSlot - 0.58f -> v.roundToInt()
-            else -> lastSlot
-        }
-        val crossed = n != lastSlot
-        lastSlot = n
-        if (!crossed) return false
-        if (lastTick != 0L && nowMs - lastTick < 50L) return false
-        lastTick = nowMs
-        return true
-    }
-
-    fun endDrag(): Int {
-        dragging = false
-        val slot = target.roundToInt().coerceIn(0, range.toInt())
-        // 松手只把目标对齐到最近槽，弹簧带着当前速度滑过去，不从零起步
-        val v0 = pos.velocity
-        posJob?.cancel()
-        posJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
-            pos.animateTo(slot.toFloat(), posSpec, initialVelocity = v0) {
-                velPx = 0f // 落地阶段不再加形变
-            }
-        }
-        release(afterLand = true)
-        return slot
-    }
-
-    /** 点按切页：从当前位置弹簧滑到目标槽，并给一次反冲 */
-    fun select(slot: Int) {
-        dragging = false
-        val v0 = pos.velocity
-        target = slot.toFloat()
-        posJob?.cancel()
-        posJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
-            pos.animateTo(slot.toFloat(), posSpec, initialVelocity = v0)
-        }
-        recoil()
-    }
-
-    private fun recoil(speed: Float = 1.5f) {
-        relJob?.cancel()
-        relJob = scope.launch {
-            wobble.snapTo(0f)
-            // BiliPai: 初速 = -(1.8 + 0.5 * tanh(2*speed/3))，回落到 0 的欠阻尼弹簧
-            val initV = -(1.8f + 0.5f * (1f - 2f / (exp(2f * speed / 3f) + 1f)))
-            wobble.animateTo(0f, wobSpec, initialVelocity = initV)
-        }
-    }
-
-    fun release(afterLand: Boolean) {
-        relJob?.cancel()
-        relJob = scope.launch {
-            if (afterLand) {
-                withFrameNanos { }
-                val thr = (range * 0.025f).coerceAtLeast(0.001f)
-                snapshotFlow { abs(pos.value - target) }.first { it < thr }
-            }
-            pressJob?.cancel()
-            velPx = 0f
-            launch { press.animateTo(0f, pressSpec) }
-            launch { sx.animateTo(1f, sxSpec) }
-            launch { sy.animateTo(1f, sySpec) }
-            launch { vel.animateTo(0f, velSpec) }
-            // 落地反冲：收缩和回弹叠在一起，才有"水滴落回"的那一下
-            recoil(1.2f)
-        }
-    }
-
-    fun cancel() {
-        dragging = false
-        posJob?.cancel(); relJob?.cancel(); pressJob?.cancel()
-        scope.launch {
-            pos.snapTo(target); press.snapTo(0f); sx.snapTo(1f); sy.snapTo(1f); vel.snapTo(0f); wobble.snapTo(0f)
-        }
-    }
-
-    /** 形变合成：按下放大 + 速度拉长 + 落地反冲 */
-    fun scaleX(): Float {
-        val base = sx.value
-        val v = velPx
-        val stretch = (v / 10f * 0.75f).coerceIn(-0.2f, 0.2f)
-        val w = wobble.value.coerceIn(-0.18f, 0.18f)
-        return base / (1f - stretch) * (1f + w)
-    }
-    fun scaleY(): Float {
-        val base = sy.value
-        val v = velPx
-        val stretch = (v / 10f * 0.25f).coerceIn(-0.2f, 0.2f)
-        val w = wobble.value.coerceIn(-0.18f, 0.18f)
-        return base * (1f - stretch) * (1f - w * 1.4f)
-    }
-}
-
-/** 底部导航：悬浮液态玻璃胶囊 + 连续槽位的液态指示器（动效对齐 BiliPai FloatingBottomBar） */
+/** 底部导航：悬浮玻璃胶囊 + 随选中项滑动的药丸 + 按下/拖动的“水滴跟手”反馈（参考 IT 之家） */
 @Composable
 fun GlassNavBar(
     selected: Int,
     onSelect: (Int) -> Unit,
     items: List<Pair<String, String>>,
-    /** 页面横向滑动时的连续位置（currentPage + offsetFraction） */
+    /** 页面横向滑动时的连续位置（currentPage + offsetFraction），药丸跟着手指走 */
     progress: Float = -1f,
     /** 底下的内容被录进这一层：底栏把它局部放大 + 模糊后裁进胶囊，就是透镜折射 */
     lensLayer: GraphicsLayer? = null,
-    /** 双击某个 tab：回到顶部（当前页再点一次也算） */
-    onDoubleTap: (Int) -> Unit = {},
 ) {
     if (items.isEmpty()) return
     val padH = 26.dp
     val padV = 8.dp
     val gap = 6.dp
     val barH = 62.dp
-    val n = items.size
+    // 胶囊在窗口里的绝对位置：折射层要把整屏内容平移过来才画得对
     var barOrigin by remember { mutableStateOf<Offset?>(null) }
+    // 药丸在窗口里的绝对位置：药丸内部那层“水滴透镜”要靠它对齐
+    var pillOrigin by remember { mutableStateOf<Offset?>(null) }
+    // 按住时药丸该停在哪一格（-1 = 没按住）：只用于「松手落到哪一页 + 过格震动」
+    var hoverIdx by remember { mutableStateOf(-1) }
+    var pressed by remember { mutableStateOf(false) }
+    // 按住拖动时药丸的连续位置（胶囊坐标 px）：跟手指连续走，不跳格，这样拖动才是顺的
+    var dragPx by remember { mutableStateOf<Float?>(null) }
+    // 拖动速度（px/s）→ 横向拉长（水流被拖着走的那种形变）
+    var dragVel by remember { mutableStateOf(0f) }
+    var stretch by remember { mutableStateOf(0f) }
+    // 过格震动的节流时间戳（BiliPai 的做法：同一次拖动里两次 tick 至少隔 50ms，不然是嗡嗡一片）
+    var lastTickMs by remember { mutableStateOf(0L) }
+    // 四个图标的真实中心（窗口坐标）：命中和药丸都以它为准，不再靠 dp 公式推算
     val iconCx = remember { mutableStateListOf<Float>() }
+    // 手势层的左缘（窗口坐标）：手指坐标是这一层内的，换算成窗口坐标才好比
     var rowLeftX by remember { mutableStateOf(0f) }
-    val scope = rememberCoroutineScope()
-    val motion = remember(n) { DockMotion(scope, n) }
+    val pressP by animateFloatAsState(
+        targetValue = if (pressed) 1f else 0f,
+        animationSpec = spring(dampingRatio = 0.5f, stiffness = Spring.StiffnessMediumLow),
+        label = "press",
+    )
     val haptic = LocalHapticFeedback.current
     val density = LocalDensity.current
-    // 外部翻页（横滑/点按）时同步指示器；正在拖动时不被 pager 抢走
-    LaunchedEffect(motion) {
-        snapshotFlow { progress }.collect { p ->
-            if (p.isNaN() || p < 0f) return@collect
-            if (motion.dragging) return@collect
-            val settled = abs(p - round(p)) < 0.001f
-            if (settled) {
-                if (motion.target != round(p)) motion.select(p.roundToInt().coerceIn(0, n - 1))
-            } else {
-                motion.followPager(p.coerceIn(0f, (n - 1).toFloat()))
-            }
-        }
-    }
-    LaunchedEffect(selected) {
-        if (!motion.dragging && abs(motion.target - selected) > 0.01f) motion.select(selected)
-    }
 
     BoxWithConstraints(
         Modifier
             .fillMaxWidth()
             .padding(horizontal = padH, vertical = padV),
     ) {
-        val seg = (maxWidth - gap * 2) / n
+        val seg = (maxWidth - gap * 2) / items.size
+        val pos = if (progress >= 0f && !progress.isNaN()) progress else selected.toFloat()
+        // 静止时药丸跟着翻页进度走；按住时直接以手指为中心
+        // 中心优先用图标实测位置（相对胶囊左缘），没测到再退回 dp 公式
         fun measuredCenter(i: Int): Float {
             val ox = barOrigin?.x ?: 0f
             val c = iconCx.getOrNull(i)
             return if (c != null) c - ox
             else with(density) { (gap + seg * i + seg / 2).toPx() }
         }
-        val cellPx = if (n > 1 && iconCx.size >= n) {
-            (measuredCenter(n - 1) - measuredCenter(0)) / (n - 1)
+        val pc = pos.coerceIn(0f, (items.size - 1).toFloat())
+        val pc0 = pc.toInt()
+        val pc1 = (pc0 + 1).coerceAtMost(items.size - 1)
+        val pcFrac = pc - pc0
+        val idleCenterPx = measuredCenter(pc0) * (1f - pcFrac) + measuredCenter(pc1) * pcFrac
+        // 拖拽时药丸跟手指连续走（BiliPai 的做法：位置是连续的槽位小数，不是一格一格跳）；
+        // 松手才落回最近的图标中心，这样既不会顿挫，落点又永远精确在图标上
+        val targetCenterPx = dragPx ?: idleCenterPx
+        val centerPx by animateFloatAsState(
+            targetValue = targetCenterPx,
+            animationSpec = if (dragPx != null) {
+                // 跟手弹簧：临界阻尼 + 高刚度，只抹掉手指抖动的毛刺，不制造台阶感
+                spring(dampingRatio = 0.9f, stiffness = 900f)
+            } else {
+                tween(durationMillis = 240, easing = FastOutSlowInEasing)
+            },
+            label = "pillCenter",
+        )
+        val pillCenter = with(density) { centerPx.toDp() }
+        // 一格的真实宽度：图标中心间距（实测），没测到用公式
+        val cellPx = if (items.size > 1 && iconCx.size >= items.size) {
+            (measuredCenter(items.size - 1) - measuredCenter(0)) / (items.size - 1)
         } else with(density) { seg.toPx() }
         val cellDp = with(density) { cellPx.toDp() }
-        // 指示器中心 = 首格中心 + 槽位 * 格宽（全部在绘制阶段读 Animatable，不触发重组）
-        val firstC = measuredCenter(0)
+        // 布局宽度固定成一格；按下鼓起 / 拖拽拉长全部交给 graphicsLayer 的 scaleX，
+        // 这样拖动时不必逐帧重新布局（重排才是顿挫的来源），只更新绘制层
         val pillW = cellDp.coerceAtMost(maxWidth - gap * 2)
-        val pillH = barH - gap * 2
+        val pillX = (pillCenter - pillW / 2).coerceIn(gap, maxWidth - gap - pillW)
+        val pillY = gap - 1.dp * pressP
+        val pillH = barH - gap * 2 + 2.dp * pressP
         val shape = RoundedCornerShape(30.dp)
 
-        // 液态玻璃外壳
+        // 液态玻璃外壳：真实背景模糊 + 极薄染色 + 刃口高光（结构和 BiliPai 的 liquid glass 一致）
         LiquidGlass(
             modifier = Modifier
                 .fillMaxWidth()
@@ -728,117 +531,132 @@ fun GlassNavBar(
             blurPx = 44f,
             shadowDp = 12.dp,
         ) {
-            // 指示器：位置/形变全部在 graphicsLayer 里按帧读取
-            Box(
-                Modifier
-                    .offset(x = with(density) { firstC.toDp() } - pillW / 2, y = gap)
+            // 选中药丸 = 又一层更厚的玻璃：放大倍率再高一档，像贴着底下的内容看过去
+            LiquidGlass(
+                modifier = Modifier
+                    .offset(x = pillX, y = pillY)
                     .width(pillW)
-                    .height(pillH + 2.dp)
+                    .height(pillH)
+                    .onGloballyPositioned { pillOrigin = it.positionInRoot() }
                     .graphicsLayer {
-                        val cx = firstC + motion.pos.value * cellPx
-                        translationX = cx - (firstC + pillW.toPx() / 2f)
-                        scaleX = motion.scaleX()
-                        scaleY = motion.scaleY()
-                        translationY = -1.dp.toPx() * motion.press.value
-                    }
-            ) {
-                LiquidGlass(
-                    modifier = Modifier.fillMaxSize(),
-                    radius = 24.dp,
-                    lens = lensLayer,
-                    lensScale = 1.30f + 0.05f * motion.press.value,
-                    blurPx = 16f,
-                    tint = Glass.glassPillTint,
-                    shadowDp = 0.dp,
-                ) {}
-            }
+                        scaleX = 1f + 0.05f * pressP + stretch
+                        scaleY = 1f + 0.02f * pressP
+                    },
+                radius = 24.dp,
+                lens = lensLayer,
+                lensScale = 1.30f + 0.05f * pressP,
+                blurPx = 16f,
+                tint = Glass.glassPillTint,
+                shadowDp = 3.dp,
+            ) {}
             Row(
                 Modifier
                     .fillMaxSize()
                     .padding(horizontal = gap)
+                    // 按下拖动统一在这里收：谁在手指底下谁亮，松手才真正跳页
+                    // 手势层左缘也要量出来：手指坐标是这层内部的，命中和药丸都换算到窗口坐标
                     .onGloballyPositioned { rowLeftX = it.positionInRoot().x }
-                    .pointerInput(n) {
+                    .pointerInput(items.size) {
                         awaitEachGesture {
                             val down = awaitFirstDown(requireUnconsumed = false)
-                            val slop = viewConfiguration.touchSlop
+                            val n = items.size
+                            // 兜底：图标还没量到时，按这一层自身宽度等分
+                            val fallbackCell = size.width.toFloat() / n.coerceAtLeast(1)
                             fun cx(i: Int): Float =
-                                iconCx.getOrNull(i) ?: (rowLeftX + (size.width / n) * (i + 0.5f))
+                                iconCx.getOrNull(i) ?: (rowLeftX + fallbackCell * (i + 0.5f))
+                            // 直接跟「图标真实中心」比距离，不再经 dp 公式换算出格子
+                            fun pick(px: Float, from: Int): Int {
+                                var i = from.coerceIn(0, n - 1)
+                                while (i < n - 1 && px >= cx(i) + (cx(i + 1) - cx(i)) * 0.72f) i++
+                                while (i > 0 && px <= cx(i) - (cx(i) - cx(i - 1)) * 0.72f) i--
+                                return i
+                            }
+                            pressed = true
+                            val bx = barOrigin?.x ?: 0f
+                            val loC = measuredCenter(0)
+                            val hiC = measuredCenter(n - 1)
                             val pressX = rowLeftX + down.position.x
-                            // 起手以"离哪个图标最近"为基准槽位
-                            var lastSlot = (0 until n).minByOrNull { abs(pressX - cx(it)) } ?: 0
-                            var started = false
-                            var moved = false
+                            // 起手直接取最近的那个图标做基准
+                            var lastIdx = (0 until n).minByOrNull { kotlin.math.abs(pressX - cx(it)) } ?: 0
+                            hoverIdx = lastIdx
+                            // 纯点按不动药丸（保持"落点精确在图标上"）；只有真的拖起来才切到连续跟手
+                            dragPx = null
+                            dragVel = 0f
                             var prevX = down.position.x
-                            var downT = down.uptimeMillis
-                            motion.beginDrag(if (motion.dragging) motion.target else lastSlot.toFloat())
+                            var prevT = down.uptimeMillis
                             while (true) {
                                 val ev = awaitPointerEvent()
                                 val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
                                 val x = ch.position.x
-                                val dx = x - prevX
+                                val dt = (ch.uptimeMillis - prevT).coerceAtLeast(1)
+                                // 速度只用来做横向形变：换算成 px/s 再平滑，避免逐帧抖动直接进形变
+                                val v = (x - prevX) / dt * 1000f
+                                dragVel = dragVel * 0.65f + v * 0.35f
+                                stretch = (stretch * 0.7f + (dragVel / 6000f).coerceIn(-0.10f, 0.10f) * 0.3f)
                                 prevX = x
-                                if (!started) {
-                                    val tot = ch.position - down.position
-                                    if (tot.getDistance() > slop) {
-                                        started = true
-                                        moved = true
-                                        ch.consume()
-                                    }
-                                } else {
-                                    if (dx != 0f) {
-                                        ch.consume()
-                                        val tick = motion.drag(dx, cellPx, ch.uptimeMillis)
-                                        if (tick) haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                prevT = ch.uptimeMillis
+                                // 位置：拖过 3dp 才开始连续跟手，之后只做边界夹紧
+                                if (dragPx == null && kotlin.math.abs(x - down.position.x) > 8f) {
+                                    dragPx = ((rowLeftX + x) - bx).coerceIn(loC, hiC)
+                                }
+                                if (dragPx != null) {
+                                    dragPx = ((rowLeftX + x) - bx).coerceIn(loC, hiC)
+                                }
+                                // 换页判定仍然是过格 72%（不改变药丸的连续运动，只决定松手落到哪一页）
+                                val idx = pick(rowLeftX + x, lastIdx)
+                                if (idx != lastIdx) {
+                                    lastIdx = idx
+                                    hoverIdx = idx
+                                    if (ch.uptimeMillis - lastTickMs >= 50L) {
+                                        lastTickMs = ch.uptimeMillis
+                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                     }
                                 }
+                                ch.consume()
                                 if (!ch.pressed) break
                             }
-                            val wasDrag = started
-                            val slot = motion.endDrag()
-                            motion.snapTo(slot.toFloat())
-                            if (wasDrag) {
-                                onSelect(slot)
-                            } else {
-                                val now = down.uptimeMillis
-                                val sameSlot = slot == lastSlot
-                                if (sameSlot && now - lastTapMs < 400L && lastTapSlot == slot) {
-                                    lastTapMs = 0L
-                                    onDoubleTap(slot)
-                                } else {
-                                    lastTapMs = now
-                                    lastTapSlot = slot
-                                    motion.select(slot)
-                                    if (slot != lastSlot) onSelect(slot)
-                                }
-                            }
+                            pressed = false
+                            hoverIdx = -1
+                            dragPx = null
+                            dragVel = 0f
+                            stretch = 0f
+                            onSelect(lastIdx)
                         }
                     },
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 items.forEachIndexed { index, (_, label) ->
                     val active = index == selected
-                    val near = (1f - abs(progress - index).coerceIn(0f, 1f)).let { if (progress.isNaN() || progress < 0f) (if (active) 1f else 0f) else it }
+                    // 离当前页越近越大，滑动过程连续变化（IT 之家那种图标跟手效果）
+                    val near = (1f - kotlin.math.abs(pos - index)).coerceIn(0f, 1f)
+                    val scale = 1f + 0.16f * near
                     Column(
                         Modifier
                             .weight(1f)
                             .fillMaxHeight()
+                            // 记下这一格图标的真实中心（窗口坐标），药丸和命中都用它
                             .onGloballyPositioned { co ->
                                 val c = co.positionInRoot().x + co.size.width / 2f
+                                // 只在真的变了才写状态：每帧都写会触发无谓的重复布局（抖动风险）
                                 if (iconCx.size > index) {
-                                    if (abs(iconCx[index] - c) > 0.5f) iconCx[index] = c
-                                } else iconCx.add(c)
+                                    if (kotlin.math.abs(iconCx[index] - c) > 0.5f) iconCx[index] = c
+                                } else {
+                                    iconCx.add(c)
+                                }
                             },
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.Center,
                     ) {
                         NavGlyph(
                             kind = index,
-                            tint = if (active) (if (Glass.dark) Color.White else Color(0xFF0B0B0F)) else (if (Glass.dark) Color(0xFFC9CCD4) else Color(0xFF2B2E36)),
+                            // 选中药丸是浅灰透明白：浅色主题用深墨字，深色主题用白字，两边都读得清
+                            tint = if (active) (if (Glass.dark) Color.White else Glass.Ink) else Glass.InkDim,
                             modifier = Modifier
                                 .size(23.dp)
                                 .graphicsLayer {
-                                    val sc = 1f + 0.14f * near
-                                    scaleX = sc; scaleY = sc
+                                    scaleX = scale
+                                    scaleY = scale
+                                    // 放大时略微上移，像从玻璃里凸出来
                                     translationY = if (active) -1.5f else 0f
                                 },
                         )
@@ -846,8 +664,8 @@ fun GlassNavBar(
                         Text(
                             label,
                             fontSize = 10.5.sp,
-                            color = if (active) (if (Glass.dark) Color.White else Color(0xFF0B0B0F)) else (if (Glass.dark) Color(0xFFB9BCC5) else Color(0xFF34373F)),
-                            fontWeight = if (active) FontWeight.Bold else FontWeight.SemiBold,
+                            color = if (active) (if (Glass.dark) Color.White else Glass.Ink) else Glass.InkFaint,
+                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
                         )
                     }
                 }
@@ -855,9 +673,6 @@ fun GlassNavBar(
         }
     }
 }
-
-private var lastTapMs = 0L
-private var lastTapSlot = -1
 
 /**
  * 液态玻璃面：底下的真实内容先模糊，再压一层极薄染色，最后描一圈刃口高光。

@@ -41,12 +41,6 @@ import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.core.spring
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.animateDpAsState
-import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.slideOutVertically
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.expandVertically
@@ -125,7 +119,7 @@ object BrowseStore {
 private val detailCache = HashMap<String, ShopItem>()
 
 /** 工坊：大图双列卡片 + 排序 + 完整筛选（与网页版一致） */
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun BrowseScreen() {
     var items by remember { mutableStateOf(BrowseStore.items ?: emptyList()) }
@@ -281,27 +275,9 @@ fun BrowseScreen() {
             if (!scrolling) return@collect
             BrowseStore.scrollIndex = gridState.firstVisibleItemIndex
             val d = pos - last
-            if (d > 30) {
-                GlassBridge.navVisible = false
-                GlassBridge.chromeVisible = false
-            } else if (d < -30 && canFwd) {
-                GlassBridge.navVisible = true
-                GlassBridge.chromeVisible = true
-            }
+            if (d > 30) GlassBridge.navVisible = false
+            else if (d < -30 && canFwd) GlassBridge.navVisible = true
             last = pos
-        }
-    }
-    // 头部（标题）已经滚出屏幕 → 搜索框吸顶固定；列表回到顶部附近再放回去
-    val headerGone by remember {
-        derivedStateOf { gridState.firstVisibleItemIndex > 0 }
-    }
-    // 双击底栏 tab → 回到顶端
-    LaunchedEffect(GlassBridge.scrollTop) {
-        val req = GlassBridge.scrollTop ?: return@LaunchedEffect
-        if (req == 0) {
-            GlassBridge.scrollTop = null
-            GlassBridge.chromeVisible = true
-            gridState.animateScrollToItem(0)
         }
     }
     // 切回来时回到上次的位置（列表缓存没有重建，scrollToItem 一次就够）
@@ -313,6 +289,9 @@ fun BrowseScreen() {
         }
     }
 
+    val showTop by remember {
+        derivedStateOf { gridState.firstVisibleItemIndex > 2 || gridState.firstVisibleItemScrollOffset > 240 }
+    }
     // 底栏是 overlay，浮层要自己让开：批量栏 > 底栏 > 什么都没有
     val floatBottom = when {
         pickedItems.isNotEmpty() -> 104.dp
@@ -375,11 +354,55 @@ fun BrowseScreen() {
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        // 头部（标题 + 搜索 + 筛选）作为悬浮层画在列表之上，列表只留出它的高度
                         item(span = { GridItemSpan(maxLineSpan) }) {
-                            Column(Modifier.fillMaxWidth()) {
-                                GlassHeader(t("创意工坊", "Workshop"), "we-mpkg-rs") { }
-                                Spacer(Modifier.height(112.dp))
+                            BrowseHeader(needLogin, groups, picked) { tick++ }
+                        }
+                        item(span = { GridItemSpan(maxLineSpan) }) {
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = 10.dp, bottom = 8.dp),
+                                horizontalArrangement = Arrangement.Center,
+                            ) {
+                                // 紧凑页码条：不显示总数（七位数会把整条撑爆），字号压到 9sp
+                                // 也是一颗悬浮玻璃胶囊，跟搜索框/筛选条同一套材质
+                                LiquidGlass(
+                                    radius = 50.dp,
+                                    blurPx = 36f,
+                                    shadowDp = 5.dp,
+                                ) {
+                                Row(
+                                    Modifier
+                                        .padding(horizontal = 6.dp, vertical = 5.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    PageBtn("‹", enabled = store.page > 1, size = 30) {
+                                        store.page = (store.page - store.depth).coerceAtLeast(1)
+                                        tick++
+                                        scope.launch { gridState.animateScrollToItem(0) }
+                                    }
+                                    Text(
+                                        t("第 ${store.page} 页", "p${store.page}"),
+                                        color = Glass.InkDim,
+                                        fontSize = 9.sp,
+                                        maxLines = 1,
+                                    )
+                                    listOf(1 to 30, 3 to 90, 5 to 150).forEach { (v, n) ->
+                                        MiniChip(t("$n 条", "$n"), store.depth == v) {
+                                            store.depth = v
+                                            store.page = 1
+                                            tick++
+                                            scope.launch { gridState.animateScrollToItem(0) }
+                                        }
+                                    }
+                                    PageBtn("›", enabled = items.size >= 30 * store.depth, size = 30) {
+                                        store.page += store.depth
+                                        tick++
+                                        scope.launch { gridState.animateScrollToItem(0) }
+                                    }
+                                }
+                                }
                             }
                         }
                         items(items, key = { it.id }) { item ->
@@ -422,98 +445,30 @@ fun BrowseScreen() {
                 }
             }
 
-            // 页码条：悬浮在底栏上方，跟筛选条一起上滑隐藏、下滑出现
-            if (items.isNotEmpty() && error == null) {
-                FloatIn(
-                    visible = GlassBridge.chromeVisible,
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .padding(bottom = floatBottom + 2.dp),
-                    enter = fadeIn() + slideInVertically { it / 3 },
-                    exit = fadeOut() + slideOutVertically { it / 3 },
-                ) {
-                    LiquidGlass(radius = 50.dp, blurPx = 36f, shadowDp = 5.dp) {
-                        Row(
-                            Modifier.padding(horizontal = 6.dp, vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        ) {
-                            PageBtn("‹", enabled = store.page > 1, size = 30) {
-                                store.page = (store.page - store.depth).coerceAtLeast(1)
-                                tick++
-                                scope.launch { gridState.animateScrollToItem(0) }
-                            }
-                            Text(t("第 ${store.page} 页", "p${store.page}"), color = Glass.InkDim, fontSize = 9.sp, maxLines = 1)
-                            listOf(1 to 30, 3 to 90, 5 to 150).forEach { (v, n) ->
-                                MiniChip(t("$n 条", "$n"), store.depth == v) {
-                                    store.depth = v; store.page = 1; tick++
-                                    scope.launch { gridState.animateScrollToItem(0) }
-                                }
-                            }
-                            PageBtn("›", enabled = items.size >= 30 * store.depth, size = 30) {
-                                store.page += store.depth; tick++
-                                scope.launch { gridState.animateScrollToItem(0) }
-                            }
-                        }
-                    }
-                }
-            }
-            // ───── 悬浮控件层：搜索框吸顶、筛选条与页码条随滚动显隐 ─────
-            val chromeAlpha by animateFloatAsState(if (GlassBridge.chromeVisible) 1f else 0f, tween(220), label = "chrome")
-            val searchY by animateDpAsState(if (headerGone) 0.dp else 78.dp, spring(dampingRatio = 0.9f, stiffness = 500f), label = "searchY")
-            val filterH by animateDpAsState(if (GlassBridge.chromeVisible) 44.dp else 0.dp, spring(dampingRatio = 0.9f, stiffness = 500f), label = "filterH")
-            Column(
-                Modifier
-                    .align(Alignment.TopCenter)
-                    .fillMaxWidth()
-                    .padding(top = searchY),
+            // 回到顶部
+            FloatIn(
+                visible = showTop,
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(end = 16.dp, bottom = floatBottom + 6.dp),
+                enter = fadeIn() + scaleIn(),
+                exit = fadeOut() + scaleOut(),
             ) {
-                SearchBar(
-                    value = store.text,
-                    onValueChange = { store.text = it },
-                    onSearch = { store.query = store.text; store.page = 1; tick++ },
-                )
-                // 筛选条：上滑淡出并收起，下滑展开
-                Column(Modifier.fillMaxWidth().height(filterH).graphicsLayer { alpha = chromeAlpha }) {
-                    FlowRow(
-                        Modifier.fillMaxWidth().padding(horizontal = 14.dp),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        GlassChoiceChip(
-                            if (pickedCount(picked) > 0) t("筛选 ·${pickedCount(picked)} ▾", "Filters ·${pickedCount(picked)} ▾")
-                            else t("筛选 ▾", "Filters ▾"),
-                            store.showFilters, dense = true,
-                        ) { store.showFilters = !store.showFilters }
-                        sorts().forEach { (k, label) ->
-                            GlassChoiceChip(label, store.sort == k, dense = true) { store.sort = k; store.page = 1; tick++ }
-                        }
-                    }
-                }
-                AnimatedVisibility(
-                    visible = store.sort == "trend",
-                    enter = expandVertically(tween(240, easing = FastOutSlowInEasing), expandFrom = Alignment.Top) + fadeIn(tween(180)),
-                    exit = shrinkVertically(tween(200, easing = FastOutSlowInEasing), shrinkTowards = Alignment.Top) + fadeOut(tween(120)),
+                Box(
+                    Modifier
+                        .size(44.dp)
+                        .shadow(10.dp, RoundedCornerShape(50), clip = false)
+                        .clip(RoundedCornerShape(50))
+                        .background(Glass.cardHigh)
+                        .clickable {
+                            scope.launch { gridState.animateScrollToItem(0) }
+                        },
+                    contentAlignment = Alignment.Center,
                 ) {
-                    Row(
-                        Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 4.dp),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        daysList().forEach { (v, label) ->
-                            GlassChoiceChip(label, store.days == v, dense = true) { store.days = v; store.page = 1; tick++ }
-                        }
-                    }
-                }
-                if (store.showFilters) {
-                    FilterPanel(groups, picked, store.openGroups, { name ->
-                        store.openGroups = if (name in store.openGroups) store.openGroups - name else store.openGroups + name
-                    }, { g, tag ->
-                        val set = picked[g] ?: emptySet()
-                        picked[g] = if (tag in set) set - tag else set + tag
-                        store.page = 1; tick++
-                    }, { picked.clear(); store.page = 1; tick++ })
+                    Text("↑", color = Glass.Ink, fontSize = 17.sp)
                 }
             }
+
             if (pickedItems.isNotEmpty()) {
                 Column(
                     Modifier
@@ -632,6 +587,80 @@ private fun BrowseHeader(
                 )
             }
         }
+        SearchBar(
+            value = store.text,
+            onValueChange = { store.text = it },
+            onSearch = {
+                store.query = store.text
+                store.page = 1
+                onChange()
+            },
+        )
+        // 排序 + 筛选：不横向滚动，放不下就自动折行，始终留在屏幕边界内
+        // 筛选 + 排序必须挤在同一行：留白收到 12dp、chip 用紧凑内边距、间距 5dp；
+        // 屏幕实在太窄时 FlowRow 仍会折行兜底，不会溢出边界
+        FlowRow(
+            Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+            maxItemsInEachRow = Int.MAX_VALUE,
+        ) {
+            // 筛选放首位：它管的是整个列表的过滤，排序只是其中一种
+            GlassChoiceChip(
+                if (pickedCount(picked) > 0) t("筛选 ·${pickedCount(picked)} ▾", "Filters ·${pickedCount(picked)} ▾")
+                else t("筛选 ▾", "Filters ▾"),
+                store.showFilters,
+                dense = true,
+            ) { store.showFilters = !store.showFilters }
+            sorts().forEach { (k, label) ->
+                GlassChoiceChip(label, store.sort == k, dense = true) { store.sort = k; store.page = 1; onChange() }
+            }
+        }
+        // 时间范围单独一行：只有选中「热门」才展开，高度+透明度一起过渡
+        AnimatedVisibility(
+            visible = store.sort == "trend",
+            enter = expandVertically(
+                animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing),
+                expandFrom = Alignment.Top,
+            ) + fadeIn(tween(180)),
+            exit = shrinkVertically(
+                animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
+                shrinkTowards = Alignment.Top,
+            ) + fadeOut(tween(120)),
+        ) {
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp)
+                    .padding(bottom = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                daysList().forEach { (v, label) ->
+                    GlassChoiceChip(label, store.days == v) { store.days = v; store.page = 1; onChange() }
+                }
+            }
+        }
+        if (store.showFilters) {
+            FilterPanel(
+                groups = groups,
+                picked = picked,
+                openGroups = store.openGroups,
+                onToggleOpen = { name ->
+                    store.openGroups = if (name in store.openGroups) store.openGroups - name else store.openGroups + name
+                },
+                onToggle = { g, tag ->
+                    val set = picked[g] ?: emptySet()
+                    picked[g] = if (tag in set) set - tag else set + tag
+                    store.page = 1
+                    onChange()
+                },
+                onClear = { picked.clear(); store.page = 1; onChange() },
+            )
+        }
+        Spacer(Modifier.height(4.dp))
     }
 }
 
