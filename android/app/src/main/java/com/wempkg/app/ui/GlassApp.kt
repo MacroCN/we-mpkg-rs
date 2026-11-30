@@ -74,6 +74,7 @@ object UiPrefs {
     private const val NAME = "ui_prefs"
     const val KEY_THEME = "theme"
     const val KEY_LANG = "lang"
+    const val KEY_CHANNEL = "update_channel"
 
     fun mode(context: android.content.Context): String =
         context.getSharedPreferences(NAME, android.content.Context.MODE_PRIVATE)
@@ -91,6 +92,16 @@ object UiPrefs {
     fun setLang(context: android.content.Context, lang: String) {
         context.getSharedPreferences(NAME, android.content.Context.MODE_PRIVATE)
             .edit().putString(KEY_LANG, lang).apply()
+    }
+
+    /** 更新通道：stable / beta */
+    fun channel(context: android.content.Context): String =
+        context.getSharedPreferences(NAME, android.content.Context.MODE_PRIVATE)
+            .getString(KEY_CHANNEL, "stable") ?: "stable"
+
+    fun setChannel(context: android.content.Context, channel: String) {
+        context.getSharedPreferences(NAME, android.content.Context.MODE_PRIVATE)
+            .edit().putString(KEY_CHANNEL, channel).apply()
     }
 
     fun isDark(context: android.content.Context, mode: String): Boolean = when (mode) {

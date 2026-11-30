@@ -8,7 +8,9 @@ const net = require('./net');
 
 const OWNER = 'MacroCN';
 const REPO = 'we-mpkg-rs';
-const API = `https://api.github.com/repos/${OWNER}/${REPO}/releases/latest`;
+const API_LATEST = `https://api.github.com/repos/${OWNER}/${REPO}/releases/latest`;
+// beta 通道要翻列表：latest 只会给正式版，预发布全被挡在外面
+const API_LIST = `https://api.github.com/repos/${OWNER}/${REPO}/releases?per_page=30`;
 
 let cached = null; // { at, data }
 const TTL_MS = 6 * 60 * 60 * 1000;
@@ -61,29 +63,58 @@ function pickAssets(assets) {
   };
 }
 
-async function check({ force = false } = {}) {
-  const current = currentVersion();
-  if (!force && cached && Date.now() - cached.at < TTL_MS) return cached.data;
+function toRelease(j) {
+  return {
+    tag: j.tag_name,
+    name: j.name,
+    version: String(j.tag_name || '').replace(/^v/i, ''),
+    url: j.html_url,
+    notes: j.body || '',
+    publishedAt: j.published_at,
+    prerelease: !!j.prerelease,
+    assets: pickAssets(j.assets),
+  };
+}
+
+async function fetchStable() {
+  const body = await net.getText(API_LATEST, { timeout: 12000, cookie: false });
+  return toRelease(JSON.parse(body));
+}
+
+async function fetchBeta() {
+  const body = await net.getText(API_LIST, { timeout: 12000, cookie: false });
+  const list = JSON.parse(body);
+  if (!Array.isArray(list)) throw new Error('releases list unavailable');
+  const betas = list.filter((r) => r.prerelease || /-beta\./i.test(r.tag_name || ''));
+  let best = null;
+  betas.forEach((r) => {
+    const v = String(r.tag_name || '').replace(/^v/i, '');
+    if (!best || compare(v, best.version) > 0) best = toRelease(r);
+  });
+  return best;
+}
+
+/**
+ * @param channel 'stable' 只查正式版；'beta' 在预发布里取版本最高的那个（并顺带把正式版信息给出）
+ * @param current 客户端自己报的版本（安卓传 BuildConfig.VERSION_NAME），不传才退回 package.json
+ */
+async function check({ force = false, channel = 'stable', current: clientVersion = null } = {}) {
+  const current = String(clientVersion || currentVersion());
+  const ch = channel === 'beta' ? 'beta' : 'stable';
+  if (!force && cached && cached.channel === ch && cached.current === current && Date.now() - cached.at < TTL_MS) {
+    return cached.data;
+  }
 
   let release = null;
   let error = null;
   try {
-    const body = await net.getText(API, { timeout: 12000, cookie: false });
-    const j = JSON.parse(body);
-    release = {
-      tag: j.tag_name,
-      name: j.name,
-      version: String(j.tag_name || '').replace(/^v/i, ''),
-      url: j.html_url,
-      notes: j.body || '',
-      publishedAt: j.published_at,
-      assets: pickAssets(j.assets),
-    };
+    release = ch === 'beta' ? await fetchBeta() : await fetchStable();
   } catch (e) {
     error = require('./errors').humanizeMessage(e);
   }
 
   const data = {
+    channel: ch,
     current,
     latest: release ? release.version : null,
     hasUpdate: !!(release && compare(release.version, current) > 0),
@@ -93,7 +124,7 @@ async function check({ force = false } = {}) {
     error,
   };
   // 只缓存成功结果；一次网络抖动不能把错误状态锁 6 小时
-  if (!error) cached = { at: Date.now(), data };
+  if (!error) cached = { at: Date.now(), data, channel: ch, current };
   return data;
 }
 

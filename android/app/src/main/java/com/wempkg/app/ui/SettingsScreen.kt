@@ -71,6 +71,10 @@ fun SettingsScreen(
     var tokenText by remember { mutableStateOf("") }
     var hint by remember { mutableStateOf<String?>(null) }
     var updateMsg by remember { mutableStateOf<String?>(null) }
+    // 更新通道：稳定 / Beta（存本机偏好，默认稳定）
+    var channel by remember { mutableStateOf(UiPrefs.channel(context)) }
+    // 检查到的新版本包：{version, apkUrl, pageUrl}，拿到就显示「下载更新」
+    var pending by remember { mutableStateOf<Triple<String, String, String>?>(null) }
     val isLocal = currentUrl.contains("127.0.0.1")
     var showRemote by remember { mutableStateOf(!isLocal) }
     var remoteUrl by remember { mutableStateOf(if (isLocal) "" else currentUrl) }
@@ -535,27 +539,59 @@ fun SettingsScreen(
                 InfoRow(t("版本","Version"), com.wempkg.app.BuildConfig.VERSION_NAME)
                 InfoRow(t("项目","Project"), "MacroCN/we-mpkg-rs")
                 Spacer(Modifier.height(10.dp))
+                // 更新通道：稳定版只收正式发布；Beta 直接拿最新的预发布包
+                Text(t("更新通道","Update channel"), color = Glass.InkFaint, fontSize = 11.sp)
+                Spacer(Modifier.height(6.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    GlassChoiceChip(t("稳定版","Stable"), channel == "stable", dense = true) {
+                        channel = "stable"; UiPrefs.setChannel(context, "stable"); updateMsg = null; pending = null
+                    }
+                    GlassChoiceChip(t("Beta 版","Beta"), channel == "beta", dense = true) {
+                        channel = "beta"; UiPrefs.setChannel(context, "beta"); updateMsg = null; pending = null
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     GlassButton(t("检查更新","Check update"), enabled = !busy) {
                         busy = true
                         scope.launch {
-                            val r = runCatching { Api.get("/api/update/check") }.getOrNull()
+                            val cur = com.wempkg.app.BuildConfig.VERSION_NAME
+                            val r = runCatching {
+                                Api.get("/api/update/check?force=1&channel=" + channel + "&current=" + cur)
+                            }.getOrNull()
+                            val apk = r?.objOf("release")?.objOf("assets")?.objOf("apk")
+                            pending = if (r != null && r.optBoolean("hasUpdate", false) && apk != null) {
+                                Triple(r.str("latest"), apk.str("url"), r.objOf("release")?.str("url") ?: "")
+                            } else null
                             updateMsg = when {
                                 r == null -> t("✘ 检查失败","✘ Check failed")
-                                r.optBoolean("hasUpdate", false) -> t("发现新版本 ","Update available: ") + r.str("latest") + t("（当前 "," (current ") + r.str("current") + t("）",")")
-                                else -> t("已是最新版本 ","Up to date: ") + r.str("current").ifEmpty { com.wempkg.app.BuildConfig.VERSION_NAME }
+                                r.optBoolean("hasUpdate", false) && apk == null ->
+                                    t("发现 ","Update available: ") + r.str("latest") + t("，但该版本没有 APK 包"," but no APK asset")
+                                r.optBoolean("hasUpdate", false) ->
+                                    t("发现新版本 ","Update available: ") + r.str("latest") + t("（当前 "," (current ") + r.str("current") + t("）",")")
+                                else -> t("已是最新版本 ","Up to date: ") + cur
                             }
                             busy = false
                         }
                     }
                     GlassButton(t("下载页","Releases")) {
-                        openUrl(context, "https://github.com/MacroCN/we-mpkg-rs/releases")
+                        openUrl(context, pending?.third ?: "https://github.com/MacroCN/we-mpkg-rs/releases")
                     }
                     GlassButton(t("问题反馈","Issues")) {
                         openUrl(context, "https://github.com/MacroCN/we-mpkg-rs/issues")
                     }
                 }
                 updateMsg?.let { Spacer(Modifier.height(8.dp)); Text(it, color = Glass.InkDim, fontSize = 11.sp) }
+                // 直接下更新包：走系统下载管理器，下完点通知就能安装
+                pending?.let { (ver, apkUrl, _) ->
+                    Spacer(Modifier.height(10.dp))
+                    GlassButton(t("下载 ${ver} 安装包","Download ${ver} APK"), primary = true) {
+                        val name = "we-mpkg-rs-android-$ver.apk"
+                        val ok = downloadApk(context, apkUrl, name)
+                        updateMsg = if (ok) t("已开始下载，完成后点通知安装","Downloading — tap the notification when done")
+                        else t("✘ 下载失败，可去下载页手动获取","✘ Download failed, use the Releases page")
+                    }
+                }
             }
 
             GlassPanel(Modifier.fillMaxWidth(), padding = PaddingValues(16.dp)) {
@@ -582,6 +618,23 @@ fun SettingsScreen(
         }
     }
 }
+
+/**
+ * 用系统 DownloadManager 直接拉 APK：不需要额外权限，写到公共下载目录，
+ * 完成后通知栏点一下就能进安装器（比让用户去浏览器里再找链接省事）。
+ */
+private fun downloadApk(context: android.content.Context, url: String, fileName: String): Boolean = runCatching {
+    val dm = context.getSystemService(android.content.Context.DOWNLOAD_SERVICE) as android.app.DownloadManager
+    val req = android.app.DownloadManager.Request(android.net.Uri.parse(url))
+        .setTitle(fileName)
+        .setDescription("we-mpkg-rs update")
+        .setMimeType("application/vnd.android.package-archive")
+        .setNotificationVisibility(android.app.DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+        .setDestinationInExternalPublicDir(android.os.Environment.DIRECTORY_DOWNLOADS, fileName)
+        .setAllowedOverRoaming(false)
+    dm.enqueue(req)
+    true
+}.getOrDefault(false)
 
 private fun openUrl(context: android.content.Context, url: String) {
     runCatching {

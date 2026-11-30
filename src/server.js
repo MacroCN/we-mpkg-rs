@@ -461,7 +461,11 @@ const server = http.createServer(async (req, res) => {
     }
     if (pn === '/api/update/check') {
       try {
-        const data = await require('./update').check({ force: u.searchParams.get('force') === '1' });
+        const data = await require('./update').check({
+          force: u.searchParams.get('force') === '1',
+          channel: u.searchParams.get('channel') || 'stable',
+          current: u.searchParams.get('current') || null,
+        });
         return json(res, 200, data);
       } catch (e) {
         return json(res, 500, { error: e.message });
