@@ -60,6 +60,8 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -177,6 +179,7 @@ fun GlassTheme(content: @Composable () -> Unit) {
     MaterialTheme(colorScheme = scheme, content = content)
 }
 
+@OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
 @Composable
 fun GlassApp(baseUrl: String) {
     // 传进来的可能是 "http://ip:3092/?token=abc"：拆成 origin + token，否则后面拼路径会拼坏
@@ -245,6 +248,13 @@ fun GlassApp(baseUrl: String) {
         val pageScope = rememberCoroutineScope()
         // 翻页时底栏一定回到可见（工坊上滑隐藏过的话，切页后得能看到导航）
         LaunchedEffect(pager.settledPage) { GlassBridge.navVisible = true }
+        // 切页必须收起输入法：之前搜索框拿着焦点不放，滑到别的页键盘还杵在下面
+        val focusManager = LocalFocusManager.current
+        val keyboard = LocalSoftwareKeyboardController.current
+        LaunchedEffect(pager.currentPage) {
+            focusManager.clearFocus(force = true)
+            keyboard?.hide()
+        }
         // 用 snapshotFlow 收集跳页请求：值没变（比如连着两次都点「下载中心」）也能收到
         LaunchedEffect(pager) {
             snapshotFlow { GlassBridge.requestedTab }.collect { target ->

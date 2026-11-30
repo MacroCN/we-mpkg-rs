@@ -68,6 +68,9 @@ import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.unit.IntSize
 import kotlin.math.roundToInt
 import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.foundation.layout.BoxScope
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.ui.input.pointer.pointerInput
@@ -135,6 +138,37 @@ object Glass {
     val NavEdge: Color get() = if (dark) Color(0x2EFFFFFF) else Color(0x1AFFFFFF)
     val NavPill: Color get() = if (dark) Color(0x3DFFFFFF) else Color(0x403482FF)
     val NavShadow: Color get() = if (dark) Color(0x40000000) else Color(0x14000000)
+
+    /**
+     * 液态玻璃的三个色层（对齐 BiliPai / iOS26 的做法）：
+     * - glassTint：极薄的染色，只负责把底下模糊内容"提"起来，不糊白
+     * - glassRim：刃口高光，上亮下暗，玻璃的厚度感全靠这圈线
+     * - glassPill：选中胶囊比底栏再厚一档，能做出一层叠一层的透镜
+     */
+    val glassTint: Brush get() = if (dark) {
+        Brush.verticalGradient(listOf(Color(0x33FFFFFF), Color(0x1FFFFFFF), Color(0x14FFFFFF)))
+    } else {
+        Brush.verticalGradient(listOf(Color(0x52FFFFFF), Color(0x38FFFFFF), Color(0x1FFFFFFF)))
+    }
+
+    val glassPillTint: Brush get() = if (dark) {
+        Brush.verticalGradient(listOf(Color(0x59FFFFFF), Color(0x2EFFFFFF), Color(0x1FFFFFFF)))
+    } else {
+        Brush.verticalGradient(listOf(Color(0x66FFFFFF), Color(0x47FFFFFF), Color(0x2EFFFFFF)))
+    }
+
+    val glassRim: Brush get() = if (dark) {
+        Brush.verticalGradient(listOf(Color(0x99FFFFFF), Color(0x1AFFFFFF), Color(0x4DFFFFFF)))
+    } else {
+        Brush.verticalGradient(listOf(Color(0xD9FFFFFF), Color(0x1FFFFFFF), Color(0x73FFFFFF)))
+    }
+
+    /** 玻璃里的可读性压色：只压中间一条，边缘保持通透 */
+    val glassScrim: Brush get() = if (dark) {
+        Brush.verticalGradient(listOf(Color(0x14FFFFFF), Color(0x0AFFFFFF), Color(0x14FFFFFF)))
+    } else {
+        Brush.verticalGradient(listOf(Color(0x1FFFFFFF), Color(0x0FFFFFFF), Color(0x1FFFFFFF)))
+    }
 
     /** 控件统一描边：按钮 / 胶囊 / 输入框 / 卡片都用这一条，避免有的有一圈线、有的没有 */
     val stroke: Color get() = if (dark) Color(0x33FFFFFF) else Color(0x1A000000)
@@ -301,9 +335,13 @@ fun GlassChoiceChip(
     Box(
         modifier
             .clip(shape)
-            .background(if (selected) SolidColor(Glass.Blue) else SolidColor(Glass.chipSolid))
-            // 和 GlassButton 一样有描边：之前选中/未选中有的带线有的不带，看着像两套控件
-            .border(1.dp, if (selected) Color(0x33FFFFFF) else Glass.stroke, shape)
+            // 未选中也走玻璃：透明底 + 一圈极细刃口，和搜索框/底栏是同一套材质
+            .background(if (selected) SolidColor(Glass.Blue) else Glass.glassTint)
+            .border(
+                1.dp,
+                if (selected) Color(0x33FFFFFF) else (if (Glass.dark) Color(0x2EFFFFFF) else Color(0x33000000)),
+                shape,
+            )
             .clickable(onClick = onClick)
             .height(36.dp)
             .padding(horizontal = if (dense) 11.dp else 14.dp),
@@ -480,162 +518,37 @@ fun GlassNavBar(
         val pillY = gap - 1.dp * pressP
         val pillH = barH - gap * 2 + 2.dp * pressP
         val shape = RoundedCornerShape(30.dp)
-        val blob = RoundedCornerShape(24.dp)
 
-        // 液态玻璃材质：下层内容真实模糊 + 极薄白色染色 + 上缘高光
-        Box(
-            Modifier
+        // 液态玻璃外壳：真实背景模糊 + 极薄染色 + 刃口高光（结构和 BiliPai 的 liquid glass 一致）
+        LiquidGlass(
+            modifier = Modifier
                 .fillMaxWidth()
                 .height(barH)
-                .onGloballyPositioned { barOrigin = it.positionInRoot() }
-                .shadow(
-                    14.dp,
-                    shape,
-                    clip = false,
-                    ambientColor = Color.Transparent,
-                    spotColor = Glass.NavShadow,
-                )
-                .clip(shape)
-                .background(Glass.NavFill)
-                .drawWithContent {
-                    drawContent()
-                    // 玻璃三层质感：顶部 45% 高度的一层淡白渐变（模拟厚度）
-                    drawRect(
-                        Brush.verticalGradient(
-                            listOf(
-                                Color(if (Glass.dark) 0x1AFFFFFF else 0x33FFFFFF),
-                                Color.Transparent,
-                            ),
-                            0f,
-                            size.height * 0.45f,
-                        ),
-                    )
-                    // 顶部 1dp 亮线：玻璃的“刃口”，只在中间一段，两端淡出
-                    drawLine(
-                        brush = Brush.horizontalGradient(
-                            listOf(
-                                Color.Transparent,
-                                Color(if (Glass.dark) 0x66FFFFFF else 0xFFFFFFFF),
-                                Color.Transparent,
-                            ),
-                            0f,
-                            size.width,
-                        ),
-                        start = Offset(0f, 0.7f),
-                        end = Offset(size.width, 0.7f),
-                        strokeWidth = 1.6f,
-                    )
-                    // 底部内阴影：让胶囊有“沉下去”的一块暗边，不再像平涂纸片
-                    drawLine(
-                        brush = Brush.horizontalGradient(
-                            listOf(
-                                Color.Transparent,
-                                Color(if (Glass.dark) 0x33000000 else 0x1A000000),
-                                Color.Transparent,
-                            ),
-                            0f,
-                            size.width,
-                        ),
-                        start = Offset(0f, size.height - 1f),
-                        end = Offset(size.width, size.height - 1f),
-                        strokeWidth = 2f,
-                    )
-                }
-                // 只留一道极细的外轮廓：之前 bar 一圈 + 药丸一圈像套了两个框
-                .border(
-                    1.dp,
-                    if (Glass.dark) Color(0x2EFFFFFF) else Color(0x0F000000),
-                    shape,
-                ),
+                .onGloballyPositioned { barOrigin = it.positionInRoot() },
+            radius = 30.dp,
+            lens = lensLayer,
+            lensScale = 1.14f,
+            blurPx = 44f,
+            shadowDp = 12.dp,
         ) {
-            // 折射层：整屏内容的放大副本，模糊后裁在胶囊里
-            if (lensLayer != null && android.os.Build.VERSION.SDK_INT >= 31) {
-                Box(
-                    Modifier
-                        .matchParentSize()
-                        .graphicsLayer {
-                            renderEffect = BlurEffect(22f, 22f, TileMode.Clamp)
-                        }
-                        .drawBehind {
-                            val o = barOrigin ?: return@drawBehind
-                            val s = 1.18f
-                            val t = drawContext.transform
-                            t.translate(
-                                size.width / 2f - s * (o.x + size.width / 2f),
-                                size.height / 2f - s * (o.y + size.height / 2f),
-                            )
-                            t.scale(s, s, Offset(0f, 0f))
-                            drawLayer(lensLayer)
-                        },
-                )
-            }
-            // 选中药丸 = 一颗水滴：按下鼓起、被拖动时拉长，里面还有一层更强的透镜折射
-            Box(
-                Modifier
+            // 选中药丸 = 又一层更厚的玻璃：放大倍率再高一档，像贴着底下的内容看过去
+            LiquidGlass(
+                modifier = Modifier
                     .offset(x = pillX, y = pillY)
                     .width(pillW)
                     .height(pillH)
                     .onGloballyPositioned { pillOrigin = it.positionInRoot() }
-                    // 形变只在绘制阶段做：scaleX 读的是状态，跳到 draw 阶段，不触发重组/重排
                     .graphicsLayer {
-                        scaleX = 1f + 0.07f * pressP + stretch
+                        scaleX = 1f + 0.05f * pressP + stretch
                         scaleY = 1f + 0.02f * pressP
-                    }
-                    .clip(blob)
-                    // 药丸自身就是浅灰半透明玻璃：之前底下垫一层品牌蓝，边缘透出来就是那道蓝边
-                    .background(
-                        Brush.verticalGradient(
-                            if (Glass.dark) listOf(Color(0x4DFFFFFF), Color(0x2EFFFFFF))
-                            else listOf(Color(0xB8F7F8FA), Color(0x8CE4E7EC)),
-                        ),
-                    )
-                    .drawWithContent {
-                        drawContent()
-                        // 水滴上缘的高光随按下加深：按住时像被指尖压出一个亮面
-                        drawLine(
-                            color = Color(if (Glass.dark) 0x5CFFFFFF else 0x80FFFFFF),
-                            start = Offset(size.width * 0.2f, 1f),
-                            end = Offset(size.width * 0.8f, 1f),
-                            strokeWidth = 1f + 1.4f * pressP,
-                        )
                     },
-            ) {
-                // 药丸内部透镜：比整条底栏更大的放大倍率 + 更细的模糊，才有“贴着内容放大”的镜头感
-                if (lensLayer != null && android.os.Build.VERSION.SDK_INT >= 31) {
-                    Box(
-                        Modifier
-                            .matchParentSize()
-                            .graphicsLayer {
-                                renderEffect = BlurEffect(10f, 10f, TileMode.Clamp)
-                            }
-                            .drawBehind {
-                                val o = pillOrigin ?: return@drawBehind
-                                val s = 1.32f + 0.06f * pressP
-                                val t = drawContext.transform
-                                t.translate(
-                                    size.width / 2f - s * (o.x + size.width / 2f),
-                                    size.height / 2f - s * (o.y + size.height / 2f),
-                                )
-                                t.scale(s, s, Offset(0f, 0f))
-                                drawLayer(lensLayer)
-                            },
-                    )
-                }
-                // 透镜会把下方的内容一起放进来，不压一层就只剩内容本身：
-                // 压一层半透明浅灰，保留折射感，同时把选中态托出来（不用高饱和色）
-                Box(
-                    Modifier
-                        .matchParentSize()
-                        .background(
-                            Brush.verticalGradient(
-                                listOf(
-                                    Color(if (Glass.dark) 0x33FFFFFF else 0x99FFFFFF),
-                                    Color(if (Glass.dark) 0x1AFFFFFF else 0x66E4E7EC),
-                                ),
-                            ),
-                        ),
-                )
-            }
+                radius = 24.dp,
+                lens = lensLayer,
+                lensScale = 1.30f + 0.05f * pressP,
+                blurPx = 16f,
+                tint = Glass.glassPillTint,
+                shadowDp = 3.dp,
+            ) {}
             Row(
                 Modifier
                     .fillMaxSize()
@@ -739,7 +652,7 @@ fun GlassNavBar(
                             // 选中药丸是浅灰透明白：浅色主题用深墨字，深色主题用白字，两边都读得清
                             tint = if (active) (if (Glass.dark) Color.White else Glass.Ink) else Glass.InkDim,
                             modifier = Modifier
-                                .size(21.dp)
+                                .size(23.dp)
                                 .graphicsLayer {
                                     scaleX = scale
                                     scaleY = scale
@@ -758,6 +671,83 @@ fun GlassNavBar(
                 }
             }
         }
+    }
+}
+
+/**
+ * 液态玻璃面：底下的真实内容先模糊，再压一层极薄染色，最后描一圈刃口高光。
+ *
+ * 和 BiliPai 的 liquid glass 同一套结构（backdrop blur → tint → rim → 内容），
+ * 只是把它的 miuix blur 换成本工程已经在用的 BlurEffect + GraphicsLayer 折射，
+ * 这样不引第三方库，Android 12 以下自动退化成「半透明 + 刃口」也不会崩。
+ *
+ * @param lens 底下的内容图层（页面自己 record 出来的），传了就做真实模糊
+ * @param lensScale 折射放大倍率：胶囊 > 底栏 > 面板
+ */
+@Composable
+fun LiquidGlass(
+    modifier: Modifier = Modifier,
+    radius: Dp = 22.dp,
+    lens: GraphicsLayer? = null,
+    lensScale: Float = 1.06f,
+    blurPx: Float = 46f,
+    tint: Brush? = null,
+    shadowDp: Dp = 10.dp,
+    content: @Composable BoxScope.() -> Unit,
+) {
+    val shape = RoundedCornerShape(radius)
+    val density = LocalDensity.current
+    var origin by remember { mutableStateOf(Offset.Zero) }
+    Box(
+        modifier
+            .onGloballyPositioned { co ->
+                val p = co.positionInRoot()
+                if (kotlin.math.abs(p.x - origin.x) > 0.5f || kotlin.math.abs(p.y - origin.y) > 0.5f) origin = p
+            }
+            .shadow(
+                shadowDp,
+                shape,
+                clip = false,
+                ambientColor = Color.Transparent,
+                spotColor = Glass.NavShadow,
+            )
+            .clip(shape)
+            .drawWithContent {
+                drawContent()
+                // 刃口：一圈 1dp 的渐变描边，顶上最亮、中间几乎没有、底下回一点
+                val w = with(density) { 1.1.dp.toPx() }
+                val r = with(density) { radius.toPx() }
+                drawRoundRect(
+                    brush = Glass.glassRim,
+                    topLeft = Offset(w / 2f, w / 2f),
+                    size = Size(size.width - w, size.height - w),
+                    cornerRadius = CornerRadius((r - w / 2f).coerceAtLeast(0f)),
+                    style = Stroke(width = w),
+                )
+            },
+    ) {
+        if (lens != null && android.os.Build.VERSION.SDK_INT >= 31) {
+            Box(
+                Modifier
+                    .matchParentSize()
+                    .graphicsLayer {
+                        renderEffect = BlurEffect(blurPx, blurPx, TileMode.Clamp)
+                    }
+                    .drawBehind {
+                        val o = origin
+                        val s = lensScale
+                        val t = drawContext.transform
+                        t.translate(
+                            size.width / 2f - s * (o.x + size.width / 2f),
+                            size.height / 2f - s * (o.y + size.height / 2f),
+                        )
+                        t.scale(s, s, Offset(0f, 0f))
+                        drawLayer(lens)
+                    },
+            )
+        }
+        Box(Modifier.matchParentSize().background(tint ?: Glass.glassTint))
+        content()
     }
 }
 

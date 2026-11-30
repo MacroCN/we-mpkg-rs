@@ -1,6 +1,7 @@
 package com.wempkg.app.ui
 
 import android.widget.Toast
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -61,6 +62,11 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
@@ -355,15 +361,19 @@ fun BrowseScreen() {
                             Row(
                                 Modifier
                                     .fillMaxWidth()
-                                    .padding(top = 12.dp, bottom = 6.dp),
+                                    .padding(top = 10.dp, bottom = 8.dp),
                                 horizontalArrangement = Arrangement.Center,
                             ) {
                                 // 紧凑页码条：不显示总数（七位数会把整条撑爆），字号压到 9sp
+                                // 也是一颗悬浮玻璃胶囊，跟搜索框/筛选条同一套材质
+                                LiquidGlass(
+                                    radius = 50.dp,
+                                    blurPx = 36f,
+                                    shadowDp = 5.dp,
+                                ) {
                                 Row(
                                     Modifier
-                                        .clip(RoundedCornerShape(50))
-                                        .background(Glass.cardHigh)
-                                        .padding(horizontal = 6.dp, vertical = 4.dp),
+                                        .padding(horizontal = 6.dp, vertical = 5.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                                 ) {
@@ -391,6 +401,7 @@ fun BrowseScreen() {
                                         tick++
                                         scope.launch { gridState.animateScrollToItem(0) }
                                     }
+                                }
                                 }
                             }
                         }
@@ -670,62 +681,118 @@ private fun groupsJson(groups: List<FilterGroup>, picked: Map<String, Set<String
 
 data class FilterGroup(val name: String, val label: String, val tags: List<Pair<String, String>>)
 
+/** 手绘放大镜：之前用 "⌕" 字形，换字体/换字号就糊，跟其它图标也不是一个风格 */
+@Composable
+fun GlassSearchIcon(tint: Color = Glass.InkDim, size: androidx.compose.ui.unit.Dp = 17.dp) {
+    Canvas(Modifier.size(size)) {
+        val sw = 1.7.dp.toPx()
+        val r = this.size.minDimension * 0.33f
+        val c = Offset(this.size.width * 0.42f, this.size.height * 0.42f)
+        drawCircle(tint, radius = r, center = c, style = Stroke(sw))
+        drawLine(
+            tint,
+            start = Offset(c.x + r * 0.70f, c.y + r * 0.70f),
+            end = Offset(this.size.width - sw, this.size.height - sw),
+            strokeWidth = sw,
+            cap = StrokeCap.Round,
+        )
+    }
+}
+
+/** 手绘叉号：清空按钮用，字号可控、不会被字体渲染成一小坨 */
+@Composable
+fun GlassCloseIcon(tint: Color = Glass.InkFaint, size: androidx.compose.ui.unit.Dp = 13.dp) {
+    Canvas(Modifier.size(size)) {
+        val sw = 1.5.dp.toPx()
+        val i = this.size.width * 0.28f
+        drawLine(tint, Offset(i, i), Offset(this.size.width - i, this.size.height - i), sw, StrokeCap.Round)
+        drawLine(tint, Offset(this.size.width - i, i), Offset(i, this.size.height - i), sw, StrokeCap.Round)
+    }
+}
+
+@OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
 @Composable
 private fun SearchBar(value: String, onValueChange: (String) -> Unit, onSearch: () -> Unit) {
     val focus = LocalFocusManager.current
-    Row(
-        Modifier
+    val keyboard = LocalSoftwareKeyboardController.current
+    LiquidGlass(
+        modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 4.dp)
-            .clip(RoundedCornerShape(16.dp))
-            .background(Glass.field)
-            .padding(horizontal = 14.dp, vertical = 11.dp),
-        verticalAlignment = Alignment.CenterVertically,
+            .padding(horizontal = 14.dp, vertical = 5.dp),
+        radius = 24.dp,
+        blurPx = 40f,
+        shadowDp = 5.dp,
     ) {
-        Text("⌕", color = Glass.InkFaint, fontSize = 15.sp)
-        Spacer(Modifier.width(8.dp))
-        Box(Modifier.weight(1f)) {
-            if (value.isEmpty()) Text(t("搜索名称 / 作者 / 关键词","Search title, author, keyword…"), color = Glass.InkFaint, fontSize = 13.sp)
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .height(46.dp)
+                .padding(start = 15.dp, end = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            GlassSearchIcon()
+            Spacer(Modifier.width(10.dp))
             BasicTextField(
                 value = value,
                 onValueChange = onValueChange,
                 singleLine = true,
-                textStyle = TextStyle(color = Glass.Ink, fontSize = 13.sp),
+                textStyle = TextStyle(color = Glass.Ink, fontSize = 13.5.sp),
+                cursorBrush = SolidColor(Glass.Blue),
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                 keyboardActions = KeyboardActions(onSearch = {
                     focus.clearFocus()
+                    keyboard?.hide()
                     onSearch()
                 }),
-                modifier = Modifier.fillMaxWidth(),
+                // 提示文字画在输入框内部同一坐标系里：之前提示与光标各画一处，
+                // 光标看起来永远偏左半个字，就是一上来就觉得"初始位置不对"
+                decorationBox = { inner ->
+                    Box(Modifier.fillMaxWidth()) {
+                        if (value.isEmpty()) {
+                            Text(
+                                t("搜索名称 / 作者 / 关键词", "Search title, author, keyword…"),
+                                color = Glass.InkFaint,
+                                fontSize = 13.5.sp,
+                            )
+                        }
+                        inner()
+                    }
+                },
+                modifier = Modifier.weight(1f),
             )
-        }
-        if (value.isNotEmpty()) {
-            Text(
-                "✕",
-                color = Glass.InkFaint,
-                fontSize = 12.sp,
-                modifier = Modifier
+            if (value.isNotEmpty()) {
+                Box(
+                    Modifier
+                        .size(22.dp)
+                        .clip(RoundedCornerShape(50))
+                        .clickable {
+                            onValueChange("")
+                            onSearch()
+                        },
+                    contentAlignment = Alignment.Center,
+                ) { GlassCloseIcon() }
+                Spacer(Modifier.width(4.dp))
+            } else {
+                Spacer(Modifier.width(4.dp))
+            }
+            Box(
+                Modifier
+                    .clip(RoundedCornerShape(50))
                     .clickable {
-                        onValueChange("")
+                        focus.clearFocus()
+                        keyboard?.hide()
                         onSearch()
                     }
-                    .padding(horizontal = 6.dp),
-            )
+                    .padding(horizontal = 12.dp, vertical = 7.dp),
+            ) {
+                Text(
+                    t("搜索", "Search"),
+                    color = Glass.Blue,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
         }
-        Spacer(Modifier.width(6.dp))
-        Text(
-            t("搜索","Search"),
-            color = Glass.Blue,
-            fontSize = 12.sp,
-            fontWeight = FontWeight.SemiBold,
-            modifier = Modifier
-                .clip(RoundedCornerShape(50))
-                .clickable {
-                    focus.clearFocus()
-                    onSearch()
-                }
-                .padding(horizontal = 10.dp, vertical = 4.dp),
-        )
     }
 }
 
@@ -739,15 +806,20 @@ private fun FilterPanel(
     onToggle: (String, String) -> Unit,
     onClear: () -> Unit,
 ) {
+    LiquidGlass(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 14.dp, vertical = 4.dp),
+        radius = 24.dp,
+        blurPx = 44f,
+        shadowDp = 8.dp,
+    ) {
     Column(
         Modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 4.dp)
-            .clip(RoundedCornerShape(22.dp))
-            .background(Glass.card)
             .heightIn(max = 360.dp)
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 14.dp, vertical = 10.dp),
+            .padding(horizontal = 14.dp, vertical = 12.dp),
     ) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             Text(if (groups.isEmpty()) t("筛选条件加载中…","Loading filters…") else t("筛选","Filters"), color = Glass.InkDim, fontSize = 11.sp)
@@ -800,6 +872,7 @@ private fun FilterPanel(
                 Spacer(Modifier.height(6.dp))
             }
         }
+    }
     }
 }
 
