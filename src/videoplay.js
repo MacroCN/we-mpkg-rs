@@ -39,8 +39,9 @@ const MIME = {
 const CHUNK_CONCURRENCY = 8;   // 同时下载的分块上限。单块要等一个完整 RTT，弱网下串行等于 RTT×块数
 const FG_LANES = 6;            // 「播放现在就要」的块最多同时开几路，剩下的才给后台缓存
 const BG_LANES = 3;            // 后台全量缓存自己的上限，前台一有请求立刻让位
-const CHUNK_RETRY = 6;         // 单块失败换节点的次数（弱网丢包多，多给两次）
-const CHUNK_TIMEOUT_MS = 20 * 1000; // 单块超过这么久没回就当节点卡住，换一个重试
+const CHUNK_RETRY = 4;         // 单块失败换节点的次数（弱网丢包多，多给两次）
+const CHUNK_TIMEOUT_MS = 12 * 1000; // 单块超过这么久没回就当节点卡住，换一个重试
+const FIRST_BYTE_TIMEOUT_MS = 45 * 1000; // 播放要求的第一段数据上限：超了就让播放器报错，而不是一直转圈
 const READAHEAD_CHUNKS = 10;   // 播到某块时往后预取多少块（≈10MB，够一次解码窗口）
 const SEEK_AHEAD_CHUNKS = 32;  // 拖动进度条后一次预取多少块，大文件少回跳
 const IDLE_CLOSE_MS = 20 * 60 * 1000; // 会话闲置这么久就关文件句柄（磁盘状态留着；没下完的不算闲置）
@@ -712,9 +713,13 @@ async function serveMedia(id, req, res) {
   res.writeHead(range ? 206 : 200, headers);
   if (req.method === 'HEAD') return res.end();
 
+  // 只能认 res 的 close / req 的 aborted。
+  // 注意：GET 没有请求体，Node 14+ 在消息解析完就会给 req 发 'close'，
+  // 之前用它当「客户端断开」，结果流刚开始就被当成已关闭，一个字节都不往外写
+  // —— 现象就是未缓存视频永远停在“正在拉流”，而已缓存的（走 createReadStream）正常。
   let closed = false;
-  req.on('close', () => { closed = true; });
   res.on('close', () => { closed = true; });
+  req.on('aborted', () => { closed = true; });
 
   try {
     if (s.complete) {
@@ -726,6 +731,7 @@ async function serveMedia(id, req, res) {
     await streamRange(s, res, start, end, () => closed);
     if (!closed) res.end();
   } catch (e) {
+    s.lastError = e && e.message ? e.message : String(e);
     // 分块失败时只能断开：浏览器会按原 Range 重试，换个节点接着来
     if (!closed) {
       try { res.destroy(); } catch { /* ignore */ }
@@ -768,6 +774,8 @@ function metaOf(s) {
     bytes: Math.min(s.bytesDone, s.size),
     complete: !!s.complete,
     caching: !s.complete && !!(s.pend && s.pend.size),
+    // 最近一次「边下边播」失败的原因：让播放端能给出真实原因，而不是干转圈
+    lastError: s.lastError || '',
     file: s.fileRel || '',
   };
 }

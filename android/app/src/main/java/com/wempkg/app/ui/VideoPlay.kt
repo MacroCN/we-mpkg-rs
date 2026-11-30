@@ -47,6 +47,8 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
     var error by remember { mutableStateOf<String?>(null) }
     var buffering by remember { mutableStateOf(true) }
     var cachedPct by remember { mutableStateOf(-1) }
+    // 后端最近一次拉流失败的原因（节点/网络问题会写在这里，比播放器泛型报错有用）
+    var backendHint by remember { mutableStateOf("") }
     var totalMb by remember { mutableStateOf("") }
 
     fun playUrl(seg: String): String {
@@ -111,6 +113,7 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
                     cachedPct = ((bytes * 100) / size).toInt()
                     totalMb = String.format("%.1f MB", size / 1048576.0)
                 }
+                backendHint = r.str("lastError")
             }
             delay(3000)
         }
@@ -141,15 +144,28 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
             verticalAlignment = Alignment.CenterVertically,
         ) {
             GlassButton(t("关闭", "Close")) { onClose() }
-            Text(
-                buildString {
-                    append(if (buffering) t("正在拉流…", "Streaming…") else t("在线播放", "Playing"))
-                    if (totalMb.isNotEmpty()) append(" · $totalMb")
-                    if (cachedPct >= 0) append(t(" · 已缓存 $cachedPct%", " · cached $cachedPct%"))
-                },
-                color = Color(0xCCFFFFFF),
-                fontSize = 11.sp,
-            )
+            Column(horizontalAlignment = Alignment.End) {
+                Text(
+                    buildString {
+                        append(if (buffering) t("正在拉流…", "Streaming…") else t("在线播放", "Playing"))
+                        if (totalMb.isNotEmpty()) append(" · $totalMb")
+                        if (cachedPct >= 0) append(t(" · 已缓存 $cachedPct%", " · cached $cachedPct%"))
+                    },
+                    color = Color(0xCCFFFFFF),
+                    fontSize = 11.sp,
+                )
+                // 后端拉流失败时把真实原因带出来（节点卡住/校验失败/超时），
+                // 否则界面只有播放器那句看不懂的 error code
+                if (backendHint.isNotEmpty() && error == null) {
+                    Text(
+                        backendHint,
+                        color = Color(0xFFFFB4B4),
+                        fontSize = 10.sp,
+                        maxLines = 2,
+                        modifier = Modifier.padding(top = 4.dp),
+                    )
+                }
+            }
         }
 
         val e = error

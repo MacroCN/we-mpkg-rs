@@ -564,7 +564,10 @@ const server = http.createServer(async (req, res) => {
             res.end(`下载中心不可用：${e.message}`);
           } else { try { res.destroy(); } catch { /* ignore */ } }
         });
-        req.on('close', () => { try { proxy.destroy(); } catch { /* ignore */ } });
+        // GET 没有请求体，req 的 'close' 在消息读完时就触发了（Node 14+），
+        // 拿它当“客户端断开”会在响应还没发出去时就把 upstream 拆掉 —— 只能认 res/aborted
+        res.on('close', () => { try { proxy.destroy(); } catch { /* ignore */ } });
+        req.on('aborted', () => { try { proxy.destroy(); } catch { /* ignore */ } });
         proxy.end();
         return;
       } catch (e) {
