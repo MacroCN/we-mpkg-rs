@@ -8,7 +8,12 @@ const net = require('./net');
 
 const OWNER = 'MacroCN';
 const REPO = 'we-mpkg-rs';
-const API = `https://api.github.com/repos/${OWNER}/${REPO}/releases/latest`;
+const API_LATEST = `https://api.github.com/repos/${OWNER}/${REPO}/releases/latest`;
+// beta 通道要翻列表：latest 只会给正式版，预发布全被挡在外面
+const API_LIST = `https://api.github.com/repos/${OWNER}/${REPO}/releases?per_page=30`;
+// 匿名访问 api.github.com 很容易吃 403（限流），应用内检查更新不能赌运气。
+// releases.atom 是公开网页源，不用 token、不限流，正式版和预发布都在里面。
+const FEED = `https://github.com/${OWNER}/${REPO}/releases.atom`;
 
 let cached = null; // { at, data }
 const TTL_MS = 6 * 60 * 60 * 1000;
@@ -44,7 +49,44 @@ function compare(a, b) {
   if (A.pre === B.pre) return 0;
   if (!A.pre) return 1;   // 正式版高于同版本号的 prerelease
   if (!B.pre) return -1;
-  return A.pre.localeCompare(B.pre, 'en', { numeric: true }) > 0 ? 1 : -1;
+  return comparePre(A.pre, B.pre);
+}
+
+/**
+ * 预发布段比较：beta.9 vs beta.11 必须按数字 9 < 11。
+ * 不能用 localeCompare({numeric:true})：安卓里跑的 Node 是 small-icu 构建，
+ * numeric collation 不生效，退化成字符串比较 → "beta.10" < "beta.9"，
+ * 结果就是新版 App 检查更新反而报一个更旧的 beta（实测报 beta.9）。
+ */
+function comparePre(a, b) {
+  const A = String(a).split(/[.\-_]/);
+  const B = String(b).split(/[.\-_]/);
+  const n = Math.max(A.length, B.length);
+  for (let i = 0; i < n; i++) {
+    const x = A[i] || '';
+    const y = B[i] || '';
+    if (x === y) continue;
+    const nx = /^\d+$/.test(x) ? parseInt(x, 10) : NaN;
+    const ny = /^\d+$/.test(y) ? parseInt(y, 10) : NaN;
+    if (!isNaN(nx) && !isNaN(ny)) {
+      if (nx !== ny) return nx > ny ? 1 : -1;
+      continue;
+    }
+    return x > y ? 1 : -1;
+  }
+  return 0;
+}
+
+/** 只比核心版本号 */
+function coreCompare(a, b) {
+  const A = parseVer(a).core;
+  const B = parseVer(b).core;
+  for (let i = 0; i < Math.max(A.length, B.length); i++) {
+    const x = A[i] || 0;
+    const y = B[i] || 0;
+    if (x !== y) return x > y ? 1 : -1;
+  }
+  return 0;
 }
 
 function pickAssets(assets) {
@@ -61,39 +103,232 @@ function pickAssets(assets) {
   };
 }
 
-async function check({ force = false } = {}) {
-  const current = currentVersion();
-  if (!force && cached && Date.now() - cached.at < TTL_MS) return cached.data;
+function toRelease(j) {
+  return {
+    tag: j.tag_name,
+    name: j.name,
+    version: String(j.tag_name || '').replace(/^v/i, ''),
+    url: j.html_url,
+    notes: j.body || '',
+    publishedAt: j.published_at,
+    prerelease: !!j.prerelease,
+    assets: pickAssets(j.assets),
+  };
+}
+
+function decodeXml(s) {
+  return String(s || '')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&amp;/g, '&');
+}
+
+/** 按发布命名规则拼出 APK 直链（workflow 固定叫 we-mpkg-rs-android-<version>.apk） */
+function assetsForTag(tag, version) {
+  const name = `we-mpkg-rs-android-${version}.apk`;
+  const url = `https://github.com/${OWNER}/${REPO}/releases/download/${encodeURIComponent(tag)}/${name}`;
+  const list = [{ name, size: null, url }];
+  return { all: list, apk: list[0], portable: null, src: null };
+}
+
+/** 网络抖动很常见（尤其手机挂着本地代理时），一次 CONNECT 超时不该直接判定「检查失败」 */
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+async function getTextRetry(url, opt, tries = 3) {
+  let last = null;
+  for (let i = 0; i < tries; i++) {
+    try {
+      return await net.getText(url, opt);
+    } catch (e) {
+      last = e;
+      if (i < tries - 1) await sleep(350 + i * 250);
+    }
+  }
+  throw last;
+}
+
+async function fetchFeed() {
+  const body = await getTextRetry(FEED, { timeout: 12000, cookie: false });
+  const entries = [];
+  const re = /<entry>([\s\S]*?)<\/entry>/g;
+  let m;
+  while ((m = re.exec(body))) {
+    const e = m[1];
+    const idm = /<id>tag:github\.com,2008:Repository\/\d+\/([^<]+)<\/id>/.exec(e);
+    if (!idm) continue;
+    const tag = idm[1].trim();
+    const version = tag.replace(/^v/i, '');
+    const link = /<link[^>]*href="([^"]+)"/.exec(e);
+    const notes = /<content[^>]*>([\s\S]*?)<\/content>/.exec(e);
+    const updated = /<updated>([^<]+)<\/updated>/.exec(e);
+    entries.push({
+      tag,
+      name: tag,
+      version,
+      url: link ? link[1] : `https://github.com/${OWNER}/${REPO}/releases/tag/${tag}`,
+      notes: decodeXml(notes ? notes[1] : ''),
+      publishedAt: updated ? updated[1] : '',
+      prerelease: /-/.test(version),
+      assets: assetsForTag(tag, version),
+    });
+  }
+  if (!entries.length) throw new Error('releases.atom 里没有解析到版本');
+  return entries;
+}
+
+function newest(list) {
+  let best = null;
+  list.forEach((r) => { if (!best || compare(r.version, best.version) > 0) best = r; });
+  return best;
+}
+
+/**
+ * 正式版：github.com/<o>/<r>/releases/latest 会 302 到最新正式版的 tag 页，
+ * 页面 meta[property=og:url] 就是 .../releases/tag/vX.Y.Z。这是公开网页，无限流。
+ * 之所以不能用 atom：release feed 只给最近 10 条，beta 发多了正式版会被挤出去，
+ * 然后稳定通道就查不到任何正式版（表现为「未检测到更新」）。
+ */
+async function fetchStableHtml() {
+  const html = await getTextRetry(`https://github.com/${OWNER}/${REPO}/releases/latest`, { timeout: 15000, cookie: false }, 2);
+  const m = /<meta property="og:url" content="[^"]*\/releases\/tag\/([^"\/]+)"/.exec(html);
+  if (!m) throw new Error('releases/latest 页面里没解析到版本号');
+  const tag = m[1];
+  const version = tag.replace(/^v/i, '');
+  return {
+    tag,
+    name: tag,
+    version,
+    url: `https://github.com/${OWNER}/${REPO}/releases/tag/${tag}`,
+    notes: '',
+    publishedAt: '',
+    prerelease: /-/.test(version),
+    assets: assetsForTag(tag, version),
+  };
+}
+
+async function fetchStable() {
+  const body = await net.getText(API_LATEST, { timeout: 12000, cookie: false });
+  return toRelease(JSON.parse(body));
+}
+
+async function fetchBeta() {
+  const body = await net.getText(API_LIST, { timeout: 12000, cookie: false });
+  const list = JSON.parse(body);
+  if (!Array.isArray(list)) throw new Error('releases list unavailable');
+  const betas = list.filter((r) => r.prerelease || /-beta\./i.test(r.tag_name || ''));
+  let best = null;
+  betas.forEach((r) => {
+    const v = String(r.tag_name || '').replace(/^v/i, '');
+    if (!best || compare(v, best.version) > 0) best = toRelease(r);
+  });
+  return best;
+}
+
+/**
+ * @param channel 'stable' 只查正式版；'beta' 在预发布里取版本最高的那个（并顺带把正式版信息给出）
+ * @param current 客户端自己报的版本（安卓传 BuildConfig.VERSION_NAME），不传才退回 package.json
+ */
+/**
+ * 是否算「有新版本」。
+ * 常规就是比版本号；但 beta 通道要多一层容错：老包的 versionName 只有 x.y.z（没带 -beta.N），
+ * 按语义会被判成「正式版高于同核心的 beta」，结果永远查不到测试版。用户既然选了 beta 通道，
+ * 就把同核心/更高核心的 beta 也算作可用更新。
+ */
+function isNewer(latest, current, channel) {
+  if (!latest) return false;
+  if (compare(latest, current) > 0) return true;
+  if (channel !== 'beta') return false;
+  if (parseVer(current).pre) return false;          // 自己已经带着 beta 标记，按正常比较
+  if (!parseVer(latest).pre) return false;
+  return coreCompare(latest, current) >= 0;
+}
+
+async function check({ force = false, channel = 'stable', current: clientVersion = null } = {}) {
+  const current = String(clientVersion || currentVersion());
+  const declared = channel === 'beta' ? 'beta' : 'stable';
+  // 自己就是测试版时一律按 beta 查：正式版不可能比同核心的 beta 新，
+  // 否则装着 beta.N 的人停在稳定通道，只会看到「已是最新」，实际新 beta 一直在发
+  const ch = /-/.test(current) ? 'beta' : declared;
+  if (!force && cached && cached.channel === ch && cached.current === current && Date.now() - cached.at < TTL_MS) {
+    return cached.data;
+  }
 
   let release = null;
   let error = null;
-  try {
-    const body = await net.getText(API, { timeout: 12000, cookie: false });
-    const j = JSON.parse(body);
-    release = {
-      tag: j.tag_name,
-      name: j.name,
-      version: String(j.tag_name || '').replace(/^v/i, ''),
-      url: j.html_url,
-      notes: j.body || '',
-      publishedAt: j.published_at,
-      assets: pickAssets(j.assets),
-    };
-  } catch (e) {
-    error = require('./errors').humanizeMessage(e);
+  // 另一个通道的最新版：用来在「已是最新」时给出可行动提示
+  // （稳定通道里躺着 beta 版、或者 beta 通道里刚出了正式版，光说一句「已是最新」会让人以为没发布）
+  let feedCache = null;
+  // atom 里两个通道的最新（beta 一定在前 10 条里；正式版可能被挤出去，只用来做「另一通道」提示）
+  try { feedCache = await fetchFeed(); } catch { feedCache = null; }
+
+  if (ch === 'stable') {
+    // atom 只有 9KB，先试它；正式版被 beta 挤出前 10 条时再走 releases/latest 网页（150KB）
+    let atomErr = null;
+    try {
+      release = feedCache ? newest(feedCache.filter((r) => !r.prerelease)) : null;
+      if (!release) throw new Error('atom 里没有正式版条目');
+      error = null;
+    } catch (e1) {
+      atomErr = e1;
+      try {
+        release = await fetchStableHtml();
+        error = null;
+      } catch (e2) {
+        try {
+          release = await fetchStable();
+          error = null;
+        } catch (e3) {
+          error = require('./errors').humanizeMessage(e2)
+            || require('./errors').humanizeMessage(e3)
+            || require('./errors').humanizeMessage(atomErr);
+        }
+      }
+    }
+  } else {
+    try {
+      release = feedCache ? newest(feedCache.filter((r) => r.prerelease)) : null;
+      if (!release) throw new Error('atom 源里没有预发布版本');
+      error = null;
+    } catch (e1) {
+      try {
+        release = await fetchBeta();
+        error = null;
+      } catch (e2) {
+        error = require('./errors').humanizeMessage(e2) || require('./errors').humanizeMessage(e1);
+      }
+    }
   }
 
+  let stableLatest = null;
+  let betaLatest = null;
+  if (feedCache) {
+    const st = newest(feedCache.filter((r) => !r.prerelease));
+    const bt = newest(feedCache.filter((r) => r.prerelease));
+    stableLatest = st ? st.version : null;
+    betaLatest = bt ? bt.version : null;
+  } else if (ch === 'stable') {
+    stableLatest = release ? release.version : null;
+  } else {
+    betaLatest = release ? release.version : null;
+  }
+  if (ch === 'stable' && !stableLatest && release) stableLatest = release.version;
+  if (ch === 'beta' && !betaLatest && release) betaLatest = release.version;
+
   const data = {
+    channel: ch,
     current,
     latest: release ? release.version : null,
-    hasUpdate: !!(release && compare(release.version, current) > 0),
+    stableLatest,
+    betaLatest,
+    hasUpdate: !!(release && isNewer(release.version, current, ch)),
     release,
     platform: process.platform,
     checkedAt: new Date().toISOString(),
     error,
   };
   // 只缓存成功结果；一次网络抖动不能把错误状态锁 6 小时
-  if (!error) cached = { at: Date.now(), data };
+  if (!error) cached = { at: Date.now(), data, channel: ch, current };
   return data;
 }
 

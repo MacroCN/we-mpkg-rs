@@ -3,6 +3,10 @@ name: Release
 # 打一个 v 开头的 tag（例如 v3.0.0）就自动构建安卓 APK 并按需要发布。
 # 本分支只做移动端：不再产出 Windows 绿色版与源码包。
 # 也可以手动触发，填写一个已存在的 tag。
+#
+# 构建与发布放在同一个 job 里：原来拆成 android + release 两个 job，要二次 checkout、
+# 走一圈 upload/download artifact、发布 job 还要再排一次队，实测 17 秒纯开销。
+# 同 job 里直接发 Release，APK 一条链路到底，也少了跨 job 传包这个易错环节。
 on:
   push:
     tags:
@@ -13,9 +17,9 @@ on:
         description: '要发布的 tag（必须已存在，如 v3.0.0）'
         required: true
       publish_beta:
-        description: 'beta tag 是否也发布到 Releases（默认否：beta 只留 Actions 产物，测得更快）'
+        description: 'beta tag 是否发布为预发布 Release（手动触发时用；打 tag 触发的一律自动发预发布）'
         type: boolean
-        default: false
+        default: true
 
 permissions:
   contents: write
@@ -31,11 +35,13 @@ env:
 
 jobs:
   android:
-    name: Android APK
+    name: Android APK & Release
     runs-on: ubuntu-latest
     steps:
+      # 手动触发时按输入的 tag 取源码，tag 触发时就是该 tag 本身
       - uses: actions/checkout@v7
         with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
           fetch-depth: 1
 
       - uses: actions/setup-node@v7
@@ -48,37 +54,30 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      # actions/cache 解包时会改文件属主/时间；镜像自带 SDK 属 root，跑在 runner 用户下会
-      # 报 "Cannot change mode/utime: Operation not permitted"，最后 tar exit 2 整份缓存作废。
-      # 先改属主再恢复，缓存才真的能用。
-      - name: Make SDK dir writable
-        run: sudo chown -R "$(id -u):$(id -g)" "$ANDROID_HOME"
+      - name: Resolve version
+        run: |
+          tag="${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
+          echo "VERSION=${tag#v}" >> "$GITHUB_ENV"
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+          case "$tag" in *beta*) echo "IS_BETA=1" >> "$GITHUB_ENV" ;; *) echo "IS_BETA=0" >> "$GITHUB_ENV" ;; esac
+          # beta 一律发成预发布 Release：应用内「Beta 通道」靠 /releases 列表 + asset 直链做升级，
+          # 没有 Release 就没有可下载的包。手动触发仍可用 publish_beta 关掉。
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            if [ "${{ inputs.publish_beta }}" = "true" ]; then echo "PUBLISH_BETA=true" >> "$GITHUB_ENV"; else echo "PUBLISH_BETA=false" >> "$GITHUB_ENV"; fi
+          else
+            echo "PUBLISH_BETA=true" >> "$GITHUB_ENV"
+          fi
 
-      # NDK + build-tools + platform 加起来几百 MB，按版本号做 key 缓存
-      - name: Cache Android SDK components
-        uses: actions/cache@v5
-        with:
-          # ubuntu runner 的 SDK 固定在 /usr/local/lib/android/sdk（env 上下文里取不到 ANDROID_HOME）
-          path: |
-            /usr/local/lib/android/sdk/ndk/${{ env.ANDROID_NDK_VERSION }}
-            /usr/local/lib/android/sdk/build-tools/${{ env.ANDROID_BUILD_TOOLS }}
-            /usr/local/lib/android/sdk/platforms/android-36
-          # key 带 -v3：v2 那份是在 root 属主的 SDK 目录上恢复失败后写的，内容不可靠，换 key 重存
-          # 不再用 restore-keys 前缀回退：前缀可能命中别的版本的不完整归档，恢复了也用不了
-          key: android-sdk-${{ runner.os }}-ndk${{ env.ANDROID_NDK_VERSION }}-bt${{ env.ANDROID_BUILD_TOOLS }}-api36-v3
-
+      # 曾经为 NDK/build-tools 做过 actions/cache，并为了能恢复先 sudo chown 整个 SDK 目录。
+      # 实测这套组合一次都没命中过（日志里始终是 "Cache not found for input keys: android-sdk-...v3"，
+      # 保存阶段又因属主问题失败），却每轮白付 17~53 秒 chown + 27~41 秒保存尝试。
+      # 直接让 sdkmanager 装缺的组件更划算：组件已在 runner 缓存过，装一遍只要 22 秒左右。
       - name: Install NDK & build-tools
         run: |
           SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f | head -1)
           echo "sdkmanager: $SDKMANAGER"
           yes | "$SDKMANAGER" --licenses > /dev/null || true
           "$SDKMANAGER" "ndk;${ANDROID_NDK_VERSION}" "build-tools;${ANDROID_BUILD_TOOLS}" "platforms;android-36"
-
-      - name: Resolve version
-        run: |
-          tag="${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
-          echo "VERSION=${tag#v}" >> "$GITHUB_ENV"
-          echo "TAG=$tag" >> "$GITHUB_ENV"
 
       - name: Install dependencies
         run: npm ci
@@ -134,6 +133,14 @@ jobs:
           cp .cache/toolchain/ffmpeg-android/ffmpeg android/app/src/main/jniLibs/arm64-v8a/libffmpeg.so
           ls -lh android/app/src/main/jniLibs/arm64-v8a/libffmpeg.so
 
+      # rust-tex 只在 rust/ 改动时才需要重编，实测每轮 13~20 秒基本都花在从头编译依赖。
+      # 仓库里绝大多数提交只动 Kotlin/JS，缓存命中后 cargo 只剩 ~3 秒。
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust/tex-cli
+          shared-key: tex-cli-android-arm64
+
       - name: Build rust-tex (android arm64)
         run: |
           rustup target add aarch64-linux-android
@@ -174,7 +181,30 @@ jobs:
           gradle-version: '8.14.8'
 
       - name: Gradle assembleRelease
-        run: gradle -p android assembleRelease --no-daemon --console=plain
+        # 把 tag 里的完整版本号（含 -beta.N）写进 versionName，应用内比较才不会把 beta 包当成正式版。
+        # 先试配置缓存（省掉每次约 10 秒的配置阶段）；万一插件不兼容就退回普通构建，
+        # 不让一个纯优化项把发布打挂。
+        #
+        # --profile 是为了查 processReleaseManifestForPackage 那 27~30 秒：
+        # 一个清单合并任务比编译 Kotlin 还久，明显有别的活算在它头上。
+        # 报告见下方 artifact，定位完这条就可以删。
+        run: |
+          BUILD="gradle -p android assembleRelease --no-daemon --console=plain --profile -PappVersionName=${VERSION}"
+          if $BUILD --configuration-cache; then
+            echo "配置缓存可用"
+          else
+            echo "::warning::配置缓存不兼容，退回普通构建重试"
+            $BUILD
+          fi
+
+      - name: Upload Gradle profile
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: gradle-profile
+          if-no-files-found: warn
+          retention-days: 7
+          path: android/build/reports/profile/
 
       - name: Align 16 KB & sign with release key
         env:
@@ -198,46 +228,12 @@ jobs:
           node tools/zipalign16.js "dist/we-mpkg-rs-android-${VERSION}.apk" --check
           ls -lh "dist/we-mpkg-rs-android-${VERSION}.apk"
 
+      # Release 挂了也还能从 Actions 产物里把包捡回来
       - uses: actions/upload-artifact@v7
         with:
           name: android
           if-no-files-found: error
           path: dist/we-mpkg-rs-android-*.apk
-
-  release:
-    name: Publish release
-    runs-on: ubuntu-latest
-    needs: [android]
-    if: ${{ always() && needs.android.result == 'success' }}
-    steps:
-      # 需要仓库里的 release-notes/RELEASE-NOTES-<版本>.txt 作正文，所以要先 checkout
-      - uses: actions/checkout@v5
-        with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.sha }}
-          fetch-depth: 1
-
-      - uses: actions/download-artifact@v8
-        with:
-          path: artifacts
-
-      - name: Collect assets
-        run: |
-          mkdir -p dist
-          find artifacts -type f -exec cp {} dist/ \;
-          ls -lh dist
-
-      - name: Resolve tag
-        run: |
-          tag="${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
-          echo "TAG=$tag" >> "$GITHUB_ENV"
-          echo "VERSION=${tag#v}" >> "$GITHUB_ENV"
-          case "$tag" in *beta*) echo "IS_BETA=1" >> "$GITHUB_ENV" ;; *) echo "IS_BETA=0" >> "$GITHUB_ENV" ;; esac
-          # beta 默认不建 Release：只走 Actions 的 android artifact，省掉发布环节的时间
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.publish_beta }}" = "true" ]; then
-            echo "PUBLISH_BETA=true" >> "$GITHUB_ENV"
-          else
-            echo "PUBLISH_BETA=false" >> "$GITHUB_ENV"
-          fi
 
       - name: Prepare release body
         run: |
@@ -246,8 +242,6 @@ jobs:
           # 正文优先用仓库里的 release-notes/RELEASE-NOTES-<版本>.txt（人工写好发版说明），没有就用 CI 生成的简短模板
           if [ -f "release-notes/RELEASE-NOTES-${VERSION}.txt" ]; then
             cp "release-notes/RELEASE-NOTES-${VERSION}.txt" "dist/RELEASE-NOTES-${VERSION}.txt"
-          else
-            :
           fi
           rm -f dist/发布说明-*.txt
           if [ -s "dist/RELEASE-NOTES-${VERSION}.txt" ]; then
@@ -266,34 +260,19 @@ jobs:
           } >> dist/release-body.md
           echo "正文前几行："; head -n 5 dist/release-body.md
 
+      # 正式版和 beta 只差 prerelease / make_latest 两个字段，用一个步骤表达即可。
+      # 以前拆成两个 action-gh-release，等于把 fail_on_unmatched_files 的坑复制了两遍
+      # （v3.0.5 / v3.0.6 都栽在这）。
       - uses: softprops/action-gh-release@v3
-        if: ${{ env.IS_BETA == '0' }}
+        if: ${{ env.IS_BETA == '0' || env.PUBLISH_BETA == 'true' }}
         with:
           tag_name: ${{ env.TAG }}
           name: we-mpkg-rs ${{ env.VERSION }}
           # 带 - 的 tag（如 v2.4.0-beta.1）发布为预发布，避免 /releases/latest 把 beta 推给正式版用户
-          prerelease: ${{ contains(env.TAG, '-') }}
-          make_latest: ${{ contains(env.TAG, '-') && 'false' || 'true' }}
+          prerelease: ${{ env.IS_BETA == '1' }}
+          make_latest: ${{ env.IS_BETA == '1' && 'false' || 'true' }}
           # 正文由上一步从 RELEASE-NOTES-<版本>.txt 拼出来，再附上下载说明
           body_path: dist/release-body.md
-          # 只挂 APK：发版说明已经写在 body 里，再挂一份 txt 附件没有意义；
-          # 之前 files 里带 dist/RELEASE-NOTES-*.txt，仓库没有该文件时
-          # fail_on_unmatched_files 会直接把这一步打挂（v3.0.5 / v3.0.6 都栽在这）。
-          files: dist/we-mpkg-rs-android-*.apk
-          fail_on_unmatched_files: true
-
-      # beta 版本只构建安卓 APK：单独一步，避免 fail_on_unmatched_files 因附件不匹配报错
-      # 默认不发布（PUBLISH_BETA=false），APK 留在本次 run 的 android artifact 里；需要发 Release 时手动触发并勾选 publish_beta
-      - uses: softprops/action-gh-release@v3
-        if: ${{ env.IS_BETA == '1' && env.PUBLISH_BETA == 'true' }}
-        with:
-          tag_name: ${{ env.TAG }}
-          name: we-mpkg-rs ${{ env.VERSION }}
-          prerelease: true
-          make_latest: 'false'
-          body_path: dist/release-body.md
-          # 只挂 APK：发版说明已经写在 body 里，再挂一份 txt 附件没有意义；
-          # 之前 files 里带 dist/RELEASE-NOTES-*.txt，仓库没有该文件时
-          # fail_on_unmatched_files 会直接把这一步打挂（v3.0.5 / v3.0.6 都栽在这）。
+          # 只挂 APK：发版说明已经写在 body 里，再挂一份 txt 附件没有意义
           files: dist/we-mpkg-rs-android-*.apk
           fail_on_unmatched_files: true

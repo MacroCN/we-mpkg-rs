@@ -8,9 +8,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.spring
-import androidx.compose.animation.core.tween
+import androidx.compose.animation.core.snap
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -52,6 +51,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.asComposeRenderEffect
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -152,16 +152,19 @@ object Glass {
     }
 
     val glassPillTint: Brush get() = if (dark) {
-        Brush.verticalGradient(listOf(Color(0x59FFFFFF), Color(0x2EFFFFFF), Color(0x1FFFFFFF)))
+        // 深色底上染色一高就成浅灰板，边缘再叠描边就成了「圆环」；压到能看出选中即可
+        Brush.verticalGradient(listOf(Color(0x22FFFFFF), Color(0x14FFFFFF), Color(0x0DFFFFFF)))
     } else {
-        Brush.verticalGradient(listOf(Color(0x66FFFFFF), Color(0x47FFFFFF), Color(0x2EFFFFFF)))
+        Brush.verticalGradient(listOf(Color(0x5AFFFFFF), Color(0x3AFFFFFF), Color(0x24FFFFFF)))
     }
 
-    val glassRim: Brush get() = if (dark) {
-        Brush.verticalGradient(listOf(Color(0x99FFFFFF), Color(0x1AFFFFFF), Color(0x4DFFFFFF)))
+    val glassRimColors: List<Color> get() = if (dark) {
+        listOf(Color(0x99FFFFFF), Color(0x1AFFFFFF), Color(0x4DFFFFFF))
     } else {
-        Brush.verticalGradient(listOf(Color(0xD9FFFFFF), Color(0x1FFFFFFF), Color(0x73FFFFFF)))
+        listOf(Color(0xD9FFFFFF), Color(0x1FFFFFFF), Color(0x73FFFFFF))
     }
+
+    val glassRim: Brush get() = Brush.verticalGradient(glassRimColors)
 
     /** 玻璃里的可读性压色：只压中间一条，边缘保持通透 */
     val glassScrim: Brush get() = if (dark) {
@@ -440,6 +443,8 @@ fun GlassNavBar(
     progress: Float = -1f,
     /** 底下的内容被录进这一层：底栏把它局部放大 + 模糊后裁进胶囊，就是透镜折射 */
     lensLayer: GraphicsLayer? = null,
+    /** 双击同一格：回到该页顶部 */
+    onDoubleTap: (Int) -> Unit = {},
 ) {
     if (items.isEmpty()) return
     val padH = 26.dp
@@ -450,6 +455,8 @@ fun GlassNavBar(
     var barOrigin by remember { mutableStateOf<Offset?>(null) }
     // 药丸在窗口里的绝对位置：药丸内部那层“水滴透镜”要靠它对齐
     var pillOrigin by remember { mutableStateOf<Offset?>(null) }
+    // 底栏（玻璃 + 图标 + 文字）整体录成的层：胶囊镜片采样的底层就是导航栏本身
+    val navLayer = androidx.compose.ui.graphics.rememberGraphicsLayer()
     // 按住时药丸该停在哪一格（-1 = 没按住）：只用于「松手落到哪一页 + 过格震动」
     var hoverIdx by remember { mutableStateOf(-1) }
     var pressed by remember { mutableStateOf(false) }
@@ -457,7 +464,9 @@ fun GlassNavBar(
     var dragPx by remember { mutableStateOf<Float?>(null) }
     // 拖动速度（px/s）→ 横向拉长（水流被拖着走的那种形变）
     var dragVel by remember { mutableStateOf(0f) }
-    var stretch by remember { mutableStateOf(0f) }
+    // 横向形变的目标值：拖动时按速度给，松手归零；实际绘制值由弹簧过渡，
+    // 以前松手直接把 stretch 置 0，宽度会「啪」一下弹回，这是顿挫感的主要来源之一
+    var stretchTarget by remember { mutableStateOf(0f) }
     // 过格震动的节流时间戳（BiliPai 的做法：同一次拖动里两次 tick 至少隔 50ms，不然是嗡嗡一片）
     var lastTickMs by remember { mutableStateOf(0L) }
     // 四个图标的真实中心（窗口坐标）：命中和药丸都以它为准，不再靠 dp 公式推算
@@ -469,8 +478,26 @@ fun GlassNavBar(
         animationSpec = spring(dampingRatio = 0.5f, stiffness = Spring.StiffnessMediumLow),
         label = "press",
     )
+    // 形变平滑：松手回弹走弹簧，而不是瞬间归零
+    val stretch by animateFloatAsState(
+        targetValue = stretchTarget,
+        animationSpec = spring(dampingRatio = 0.85f, stiffness = 320f),
+        label = "stretch",
+    )
+    // 拖动强度（0=没拖，1=正在拖）：药丸跟着手指就鼓一点，这是「膨胀」的第二个来源
+    val dragP by animateFloatAsState(
+        targetValue = if (dragPx != null) 1f else 0f,
+        animationSpec = spring(dampingRatio = 0.75f, stiffness = 380f),
+        label = "dragP",
+    )
+    // 按压强度：按住或拖动时鼓起来，松手弹簧回落。膨胀、透镜、色散全挂在这个值上，
+    // 静置时它是 0，所以药丸就是一块平的玻璃，只有刃口反光
+    val pressMix = maxOf(pressP, dragP)
     val haptic = LocalHapticFeedback.current
     val density = LocalDensity.current
+    // 双击回顶：上一次点按落在哪一格 + 什么时候（同一格 400ms 内两次算双击）
+    var lastTapSlot by remember { mutableStateOf(-1) }
+    var lastTapMs by remember { mutableStateOf(0L) }
 
     BoxWithConstraints(
         Modifier
@@ -495,13 +522,16 @@ fun GlassNavBar(
         // 拖拽时药丸跟手指连续走（BiliPai 的做法：位置是连续的槽位小数，不是一格一格跳）；
         // 松手才落回最近的图标中心，这样既不会顿挫，落点又永远精确在图标上
         val targetCenterPx = dragPx ?: idleCenterPx
+        val pagerDriving = dragPx == null && progress >= 0f && !progress.isNaN()
         val centerPx by animateFloatAsState(
             targetValue = targetCenterPx,
-            animationSpec = if (dragPx != null) {
-                // 跟手弹簧：临界阻尼 + 高刚度，只抹掉手指抖动的毛刺，不制造台阶感
-                spring(dampingRatio = 0.9f, stiffness = 900f)
-            } else {
-                tween(durationMillis = 240, easing = FastOutSlowInEasing)
+            animationSpec = when {
+                // 按住拖动：临界阻尼 + 更高刚度，只抹掉手指抖动，几乎不滞后
+                dragPx != null -> spring(dampingRatio = 1f, stiffness = 1200f)
+                // 页面本身在横向滑动：progress 是连续的，直接跟，别再叠一层 240ms 缓动（那正是拖尾/顿的来源）
+                pagerDriving -> snap()
+                // 松手落位 / 点按切页：临界阻尼弹簧，快速贴住且不过冲，比 240ms 线性缓动利落
+                else -> spring(dampingRatio = 1f, stiffness = 520f, visibilityThreshold = 0.02f)
             },
             label = "pillCenter",
         )
@@ -511,14 +541,33 @@ fun GlassNavBar(
             (measuredCenter(items.size - 1) - measuredCenter(0)) / (items.size - 1)
         } else with(density) { seg.toPx() }
         val cellDp = with(density) { cellPx.toDp() }
-        // 布局宽度固定成一格；按下鼓起 / 拖拽拉长全部交给 graphicsLayer 的 scaleX，
-        // 这样拖动时不必逐帧重新布局（重排才是顿挫的来源），只更新绘制层
+        // Apple HIG《Materials / Liquid Glass》：玻璃是承载控件的功能层，控件本身在玻璃之上；
+        // 选中指示器是一枚贴合一格的胶囊，按压只轻微放大（不是长成盖住两格的大珠子）。
         val pillW = cellDp.coerceAtMost(maxWidth - gap * 2)
-        val pillX = (pillCenter - pillW / 2).coerceIn(gap, maxWidth - gap - pillW)
-        val pillY = gap - 1.dp * pressP
-        val pillH = barH - gap * 2 + 2.dp * pressP
+        val pillH = barH - gap * 2
+        val pillX = (pillCenter - pillW / 2).coerceIn(gap, (maxWidth - gap - pillW).coerceAtLeast(gap))
+        val pillY = gap
         val shape = RoundedCornerShape(30.dp)
 
+        // 三层叠放：底栏玻璃 / 药丸 / 图标层。
+        // 药丸必须独立一层：塞在底栏 content 里会被底栏的 clip 裁掉阴影，
+        // 边缘也只能和底栏共用同一条边界，永远凸不起来。
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .height(barH),
+        ) {
+            // 把「底栏玻璃 + 图标/文字」整体录成一层：胶囊的透镜采样的就是它。
+            // 图标和文字固定在导航栏上、不跟着胶囊动，胶囊只是压在上面的一块玻璃。
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .height(barH)
+                    .drawWithContent {
+                        navLayer.record { this@drawWithContent.drawContent() }
+                        drawLayer(navLayer)
+                    },
+            ) {
         // 液态玻璃外壳：真实背景模糊 + 极薄染色 + 刃口高光（结构和 BiliPai 的 liquid glass 一致）
         LiquidGlass(
             modifier = Modifier
@@ -527,28 +576,23 @@ fun GlassNavBar(
                 .onGloballyPositioned { barOrigin = it.positionInRoot() },
             radius = 30.dp,
             lens = lensLayer,
-            lensScale = 1.14f,
-            blurPx = 44f,
-            shadowDp = 12.dp,
-        ) {
-            // 选中药丸 = 又一层更厚的玻璃：放大倍率再高一档，像贴着底下的内容看过去
-            LiquidGlass(
-                modifier = Modifier
-                    .offset(x = pillX, y = pillY)
-                    .width(pillW)
-                    .height(pillH)
-                    .onGloballyPositioned { pillOrigin = it.positionInRoot() }
-                    .graphicsLayer {
-                        scaleX = 1f + 0.05f * pressP + stretch
-                        scaleY = 1f + 0.02f * pressP
-                    },
-                radius = 24.dp,
-                lens = lensLayer,
-                lensScale = 1.30f + 0.05f * pressP,
-                blurPx = 16f,
-                tint = Glass.glassPillTint,
-                shadowDp = 3.dp,
-            ) {}
+            lensScale = 1.18f,
+            blurPx = 48f,
+            shadowDp = 16.dp,
+            depth = true,
+            // 手画的厚边/扫光交给法线高光推导，这里只留极淡的壁厚暗示
+            edge = 0f,
+            rimAlpha = 0.30f,
+            // 底栏本身是条扁凸玻璃，常驻一点边缘弯折；单位是像素位移
+            refract = 3.5f,
+            refractZoom = 0.99f,
+            chroma = 0.6f,
+            refractSpec = 0f,
+            refractBand = 16.dp,
+        ) {}
+
+
+
             Row(
                 Modifier
                     .fillMaxSize()
@@ -584,6 +628,7 @@ fun GlassNavBar(
                             dragVel = 0f
                             var prevX = down.position.x
                             var prevT = down.uptimeMillis
+                            var lastX = down.position.x
                             while (true) {
                                 val ev = awaitPointerEvent()
                                 val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
@@ -592,9 +637,10 @@ fun GlassNavBar(
                                 // 速度只用来做横向形变：换算成 px/s 再平滑，避免逐帧抖动直接进形变
                                 val v = (x - prevX) / dt * 1000f
                                 dragVel = dragVel * 0.65f + v * 0.35f
-                                stretch = (stretch * 0.7f + (dragVel / 6000f).coerceIn(-0.10f, 0.10f) * 0.3f)
+                                stretchTarget = (dragVel / 6000f).coerceIn(-0.10f, 0.10f)
                                 prevX = x
                                 prevT = ch.uptimeMillis
+                                lastX = x
                                 // 位置：拖过 3dp 才开始连续跟手，之后只做边界夹紧
                                 if (dragPx == null && kotlin.math.abs(x - down.position.x) > 8f) {
                                     dragPx = ((rowLeftX + x) - bx).coerceIn(loC, hiC)
@@ -615,21 +661,30 @@ fun GlassNavBar(
                                 ch.consume()
                                 if (!ch.pressed) break
                             }
+                            // 点按判定用总位移，不看 dragPx（8px 起手是给药丸跟手的，手指轻抖就超标）
+                            val wasDrag = kotlin.math.abs(lastX - down.position.x) > 42f
                             pressed = false
                             hoverIdx = -1
                             dragPx = null
                             dragVel = 0f
-                            stretch = 0f
-                            onSelect(lastIdx)
+                            stretchTarget = 0f
+                            if (!wasDrag && lastIdx == lastTapSlot && down.uptimeMillis - lastTapMs < 450L) {
+                                lastTapMs = 0L
+                                lastTapSlot = -1
+                                onDoubleTap(lastIdx)
+                            } else {
+                                if (!wasDrag) {
+                                    lastTapSlot = lastIdx
+                                    lastTapMs = down.uptimeMillis
+                                }
+                                onSelect(lastIdx)
+                            }
                         }
                     },
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 items.forEachIndexed { index, (_, label) ->
                     val active = index == selected
-                    // 离当前页越近越大，滑动过程连续变化（IT 之家那种图标跟手效果）
-                    val near = (1f - kotlin.math.abs(pos - index)).coerceIn(0f, 1f)
-                    val scale = 1f + 0.16f * near
                     Column(
                         Modifier
                             .weight(1f)
@@ -650,29 +705,134 @@ fun GlassNavBar(
                         NavGlyph(
                             kind = index,
                             // 选中药丸是浅灰透明白：浅色主题用深墨字，深色主题用白字，两边都读得清
-                            tint = if (active) (if (Glass.dark) Color.White else Glass.Ink) else Glass.InkDim,
-                            modifier = Modifier
-                                .size(23.dp)
-                                .graphicsLayer {
-                                    scaleX = scale
-                                    scaleY = scale
-                                    // 放大时略微上移，像从玻璃里凸出来
-                                    translationY = if (active) -1.5f else 0f
-                                },
+                            // 选中用近纯黑/纯白，未选中也压到能一眼看清（之前用 InkDim 在玻璃上发灰）
+                            tint = if (active) (if (Glass.dark) Color.White else Color(0xFF0A0A0C))
+                            else (if (Glass.dark) Color(0xFFC6C9D2) else Color(0xFF33363D)),
+                            modifier = Modifier.size(23.dp),
                         )
                         Spacer(Modifier.height(3.dp))
                         Text(
                             label,
                             fontSize = 10.5.sp,
-                            color = if (active) (if (Glass.dark) Color.White else Glass.Ink) else Glass.InkFaint,
-                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                            color = if (active) (if (Glass.dark) Color.White else Color(0xFF0A0A0C))
+                            else (if (Glass.dark) Color(0xFFB9BCC6) else Color(0xFF41444C)),
+                            fontWeight = if (active) FontWeight.Bold else FontWeight.SemiBold,
                         )
                     }
                 }
             }
+            }
+
+            // 药丸：压在整条底栏之上的一块玻璃。它的底层是「导航栏」（玻璃 + 图标 + 文字），
+            // 所以镜片采样的就是 navLayer——折射的是导航栏本身，不是页面背景。
+            // 图标/文字固定在导航栏上，不跟胶囊一起动，胶囊只是盖在上面。
+            LiquidGlass(
+                modifier = Modifier
+                    .offset(x = pillX, y = pillY)
+                    .width(pillW)
+                    .height(pillH)
+                    .onGloballyPositioned { pillOrigin = it.positionInRoot() }
+                    .graphicsLayer {
+                        // 按压反馈克制：横向 5%、纵向 3%
+                        scaleX = 1f + 0.05f * pressP + 0.04f * dragP + stretch
+                        scaleY = 1f + 0.03f * pressP
+                    },
+                radius = pillH / 2,
+                lens = navLayer,
+                // 录的层以底栏左上角为原点，胶囊相对它偏移 (pillX, pillY)
+                lensOrigin = Offset(with(density) { pillX.toPx() }, with(density) { pillY.toPx() }),
+                // regular 变体是「模糊 + 提亮保可读性」，不是放大镜
+                lensScale = 1f,
+                blurPx = 0f,
+                tint = Glass.glassPillTint,
+                shadowDp = 8.dp + 4.dp * pressMix,
+                depth = true,
+                glow = pressMix,
+                // 只有一条边缘高光，强度跟着按压走
+                rimAlpha = 0.55f + 0.45f * pressMix,
+                // 边缘微折：带 12dp、位移 6dp，只在最外一圈把背景轻轻折一下
+                refract = with(density) { 6.dp.toPx() } * pressMix,
+                refractZoom = 1f,
+                chroma = 0.5f * pressMix,
+                refractBand = 12.dp,
+            ) {}
         }
     }
 }
+
+/**
+ * 边缘折射着色器。做法参考三处开源实现：
+ *  - Kyant0/AndroidLiquidGlass：圆角矩形算内法线，位移沿法线走，而不是以中心做径向缩放
+ *  - skydoves/Cloudy：折射、色散、阴影、高光拆成独立可调项
+ *  - liquid-glass-js：specular 高光由同一个表面法线推导（而不是手画一条扫光）
+ *
+ * 只在 Android 13+ 用；shader 编译失败或旧设备退回「模糊 + 渐变边」。
+ */
+private val LENS_AGSL = """
+uniform shader content;
+uniform float2 res;
+uniform float radius;
+uniform float band;
+uniform float shift;
+uniform float chroma;
+uniform float zoom;
+
+half4 main(float2 p) {
+    float2 c = res * 0.5;
+    float2 d = p - c;
+    // 变量名不能叫 half：它是 AGSL 的类型关键字，上一版就是因此编译失败（日志已证实）
+    float2 hh = res * 0.5 - float2(radius, radius);
+    float2 q = abs(d) - hh;
+
+    // 圆角矩形的内法线：角落指向角点，直边指向最近的边。
+    // 位移必须沿法线走（Kyant0/AndroidLiquidGlass 的做法），不能以中心做径向缩放，
+    // 否则就是「整块内容被缩小」，边缘还会和外面撞出一条错位线。
+    float2 nrm = float2(0.0, 0.0);
+    if (q.x > 0.0 || q.y > 0.0) {
+        nrm = normalize(max(q, float2(0.0001, 0.0001)));
+    } else if (q.x > q.y) {
+        if (d.x > 0.0) { nrm = float2(1.0, 0.0); } else { nrm = float2(-1.0, 0.0); }
+    } else {
+        if (d.y > 0.0) { nrm = float2(0.0, 1.0); } else { nrm = float2(0.0, -1.0); }
+    }
+
+    float sdf = length(max(q, float2(0.0, 0.0))) + min(max(q.x, q.y), 0.0) - radius;
+    float inner = max(-sdf, 0.0);
+    float t = inner / max(band, 1.0);
+    float fall = exp(-t * t * 1.9);
+
+    float2 sp = c + d * zoom - nrm * (shift * fall);
+    sp = clamp(sp, float2(0.0, 0.0), res);
+    half4 col = content.eval(sp);
+
+    // 最外圈 3 点平均：位移后的内容与未位移内容相邻处本来就有接缝，先揉开
+    float soft = 1.0 - smoothstep(0.0, 0.28, t);
+    if (soft > 0.02) {
+        float2 tang = normalize(float2(-nrm.y, nrm.x) + float2(0.0001, 0.0001));
+        // 3 点平均只用来吃掉接缝，权重不能大：大了就变成"边缘糊一片"，
+        // 看着像反光/拖影，而不是干净的折射
+        half4 sa = content.eval(clamp(sp + tang * 1.3, float2(0.0, 0.0), res));
+        half4 sb = content.eval(clamp(sp - tang * 1.3, float2(0.0, 0.0), res));
+        col = mix(col, (col + sa + sb) / 3.0, soft * 0.18);
+    }
+
+    // 色散沿法线，方向与位移一致（不同波长折射角不同，方向必然相同）
+    float cb = exp(-t * t * 5.5);
+    if (cb > 0.002 && chroma > 0.0) {
+        float off = chroma * cb;
+        half4 cr = content.eval(clamp(sp - nrm * off, float2(0.0, 0.0), res));
+        half4 cbl = content.eval(clamp(sp + nrm * off, float2(0.0, 0.0), res));
+        col.r = mix(col.r, cr.r, 0.6);
+        col.b = mix(col.b, cbl.b, 0.6);
+    }
+
+    // 这里刻意不加任何白色高光：玻璃的亮部靠表面 tint 和背景本身的亮度体现。
+// 手加 pow(dot(nrm,light)) 出来的白，在深色底上就是一圈白边（之前几版"发光环/像反光"的主因）。
+// spec 参数保留在签名里（底栏/药丸会传 0），但 shader 不再消费它。
+
+    return col;
+}
+""".trimIndent()
 
 /**
  * 液态玻璃面：底下的真实内容先模糊，再压一层极薄染色，最后描一圈刃口高光。
@@ -693,6 +853,26 @@ fun LiquidGlass(
     blurPx: Float = 46f,
     tint: Brush? = null,
     shadowDp: Dp = 10.dp,
+    /** 更强的立体感：叠第二层柔影 + 顶部高光带 + 底部暗收边（底栏/药丸这种会浮起来的用） */
+    depth: Boolean = false,
+    /** 0~1：边缘被照亮（按下/拖动时手指压住玻璃，刃口和表面光斑一起变亮） */
+    glow: Float = 0f,
+    /** 0~1：边缘透镜（凸玻璃的厚边：上缘聚光、下缘折暗、再叠一圈方向性扫光） */
+    edge: Float = 0f,
+    /** 采样图层的原点覆盖：lens 若是「局部坐标」录的层（原点不在窗口 0,0），传它相对自己的偏移 */
+    lensOrigin: Offset? = null,
+    /** 边缘弯折：沿边法线的最大位移（px），0 = 不做折射 */
+    refract: Float = 0f,
+    /** 中心放大：<1 把采样点往内收（画面变大），1 = 不放大 */
+    refractZoom: Float = 1f,
+    /** 边缘色散像素（R/B 反向偏移），一般 1~3px */
+    chroma: Float = 0f,
+    /** 边缘镜面高光强度（由法线推导，0 = 不要） */
+    refractSpec: Float = 0f,
+    /** 边缘扭曲带宽度 */
+    refractBand: Dp = 12.dp,
+    /** 刃口描边强度倍率：静置的药丸要压到 0.4 左右，否则在深色底上是一圈发光的环 */
+    rimAlpha: Float = 1f,
     content: @Composable BoxScope.() -> Unit,
 ) {
     val shape = RoundedCornerShape(radius)
@@ -704,6 +884,7 @@ fun LiquidGlass(
                 val p = co.positionInRoot()
                 if (kotlin.math.abs(p.x - origin.x) > 0.5f || kotlin.math.abs(p.y - origin.y) > 0.5f) origin = p
             }
+            // 近影：贴边、颜色略深，负责把玻璃“压”在内容上（层次感的底子）
             .shadow(
                 shadowDp,
                 shape,
@@ -711,40 +892,113 @@ fun LiquidGlass(
                 ambientColor = Color.Transparent,
                 spotColor = Glass.NavShadow,
             )
+            // 远影：更大更淡，制造离地高度（只叠一层的话看着像贴纸，不像浮起来的玻璃）
+            .then(
+                if (depth) Modifier.shadow(
+                    shadowDp * 2.0f,
+                    shape,
+                    clip = false,
+                    ambientColor = Glass.NavShadow.copy(alpha = 0.28f),
+                    spotColor = Color.Transparent,
+                ) else Modifier,
+            )
             .clip(shape)
             .drawWithContent {
                 drawContent()
-                // 刃口：一圈 1dp 的渐变描边，顶上最亮、中间几乎没有、底下回一点
-                val w = with(density) { 1.1.dp.toPx() }
+                val w = with(density) { 1.2.dp.toPx() }
                 val r = with(density) { radius.toPx() }
-                drawRoundRect(
-                    brush = Glass.glassRim,
+                val cr = CornerRadius(r)
+                // 玻璃的边界不靠"描边"表达。手绘的刃口/扫光/亮斑不管怎么调，只要闭合一圈就是发光环，
+                // 这也是 iOS / Kyant Backdrop 那套里根本没有 rim 的原因：只有 lens 的弯折 + 厚度暗示。
+                //
+                // 这里只画两样东西：
+                //  1) 内侧一圈极窄的暗边（玻璃边缘把光折走，是一道暗线而不是亮线）——「有厚度」的唯一线索
+                //  2) 顶面极淡的提亮（光从上表面进来），只在大面积玻璃上有意义，静置几乎看不见
+                // 柔白边：参考图里玻璃珠的边界是一圈亮边（顶部最亮、两侧稍弱、底部回一点），
+                // 加得很轻——它只是"边缘被光照到"，厚度和弯折仍然由 lens 负责
+                if (rimAlpha > 0.01f) drawRoundRect(
+                    brush = Brush.verticalGradient(
+                        0f to Color.White.copy(alpha = 0.72f * rimAlpha),
+                        0.38f to Color.White.copy(alpha = 0.28f * rimAlpha),
+                        0.72f to Color.White.copy(alpha = 0.22f * rimAlpha),
+                        1f to Color.White.copy(alpha = 0.52f * rimAlpha),
+                    ),
                     topLeft = Offset(w / 2f, w / 2f),
                     size = Size(size.width - w, size.height - w),
                     cornerRadius = CornerRadius((r - w / 2f).coerceAtLeast(0f)),
-                    style = Stroke(width = w),
+                    style = Stroke(width = w * 1.3f),
+                )
+                if (depth) drawRoundRect(
+                    brush = Brush.verticalGradient(
+                        0f to Color.White.copy(alpha = if (Glass.dark) 0.020f else 0.10f),
+                        0.30f to Color.Transparent,
+                        0.72f to Color.Transparent,
+                        1f to Color.Black.copy(alpha = if (Glass.dark) 0.22f else 0.12f),
+                    ),
+                    topLeft = Offset(w, w),
+                    size = Size(size.width - w * 2f, size.height - w * 2f),
+                    cornerRadius = CornerRadius((r - w).coerceAtLeast(0f)),
+                    style = Stroke(width = w * 1.4f),
                 )
             },
     ) {
         if (lens != null && android.os.Build.VERSION.SDK_INT >= 31) {
+            val lensShader = if (refract > 0f && android.os.Build.VERSION.SDK_INT >= 33) {
+                remember {
+                    runCatching { android.graphics.RuntimeShader(LENS_AGSL) }
+                        .onFailure { android.util.Log.e("LiquidGlass", "AGSL 编译失败", it) }
+                        .getOrNull()
+                }
+            } else null
+            val radiusPx = with(density) { radius.toPx() }
+            val bandPx = with(density) { refractBand.toPx() }
+            // 两层嵌套，而不是 createChainEffect：
+            // 外层（着色器）的 "content" 绑定的是自己的子节点，所以必须真的有一个子节点在画东西。
+            // 以前模糊和着色器挂在同一层、内容只有 drawBehind，链式效果拿不到输入，整块直接画空
+            // ——表现就是「边缘透镜完全没生效」。
             Box(
                 Modifier
                     .matchParentSize()
                     .graphicsLayer {
-                        renderEffect = BlurEffect(blurPx, blurPx, TileMode.Clamp)
-                    }
-                    .drawBehind {
-                        val o = origin
-                        val s = lensScale
-                        val t = drawContext.transform
-                        t.translate(
-                            size.width / 2f - s * (o.x + size.width / 2f),
-                            size.height / 2f - s * (o.y + size.height / 2f),
-                        )
-                        t.scale(s, s, Offset(0f, 0f))
-                        drawLayer(lens)
+                        val sh = lensShader
+                        var fx: androidx.compose.ui.graphics.RenderEffect? = null
+                        if (sh != null && size.width > 0f && size.height > 0f) {
+                            fx = runCatching {
+                                sh.setFloatUniform("res", size.width, size.height)
+                                sh.setFloatUniform("radius", radiusPx)
+                                sh.setFloatUniform("band", bandPx)
+                                sh.setFloatUniform("shift", refract)
+                                sh.setFloatUniform("zoom", refractZoom)
+                                sh.setFloatUniform("chroma", chroma)
+                                android.graphics.RenderEffect
+                                    .createRuntimeShaderEffect(sh, "content")
+                                    .asComposeRenderEffect()
+                            }.onFailure {
+                                android.util.Log.e("LiquidGlass", "边缘折射 effect 创建失败", it)
+                            }.getOrNull()
+                        }
+                        renderEffect = fx
                     },
-            )
+            ) {
+                Box(
+                    Modifier
+                        .matchParentSize()
+                        .graphicsLayer {
+                            renderEffect = if (blurPx > 0.5f) BlurEffect(blurPx, blurPx, TileMode.Clamp) else null
+                        }
+                        .drawBehind {
+                            val o = lensOrigin ?: origin
+                            val s = lensScale
+                            val t = drawContext.transform
+                            t.translate(
+                                size.width / 2f - s * (o.x + size.width / 2f),
+                                size.height / 2f - s * (o.y + size.height / 2f),
+                            )
+                            t.scale(s, s, Offset(0f, 0f))
+                            drawLayer(lens)
+                        },
+                )
+            }
         }
         Box(Modifier.matchParentSize().background(tint ?: Glass.glassTint))
         content()

@@ -71,6 +71,14 @@ fun SettingsScreen(
     var tokenText by remember { mutableStateOf("") }
     var hint by remember { mutableStateOf<String?>(null) }
     var updateMsg by remember { mutableStateOf<String?>(null) }
+    // 更新通道：稳定 / Beta（存本机偏好，默认稳定）
+    var channel by remember { mutableStateOf(UiPrefs.channel(context)) }
+    // 检查到的新版本包：{version, apkUrl, pageUrl}，拿到就显示「下载更新」
+    var pending by remember { mutableStateOf<Triple<String, String, String>?>(null) }
+    // 应用内下载：自己下（不走系统下载器），带百分比
+    var dlBusy by remember { mutableStateOf(false) }
+    var dlPct by remember { mutableStateOf(0) }
+    var dlSize by remember { mutableStateOf("") }
     val isLocal = currentUrl.contains("127.0.0.1")
     var showRemote by remember { mutableStateOf(!isLocal) }
     var remoteUrl by remember { mutableStateOf(if (isLocal) "" else currentUrl) }
@@ -535,27 +543,114 @@ fun SettingsScreen(
                 InfoRow(t("版本","Version"), com.wempkg.app.BuildConfig.VERSION_NAME)
                 InfoRow(t("项目","Project"), "MacroCN/we-mpkg-rs")
                 Spacer(Modifier.height(10.dp))
+                // 更新通道：稳定版只收正式发布；Beta 直接拿最新的预发布包
+                Text(t("更新通道","Update channel"), color = Glass.InkFaint, fontSize = 11.sp)
+                Spacer(Modifier.height(6.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    GlassChoiceChip(t("稳定版","Stable"), channel == "stable", dense = true) {
+                        channel = "stable"; UiPrefs.setChannel(context, "stable"); updateMsg = null; pending = null
+                    }
+                    GlassChoiceChip(t("Beta 版","Beta"), channel == "beta", dense = true) {
+                        channel = "beta"; UiPrefs.setChannel(context, "beta"); updateMsg = null; pending = null
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     GlassButton(t("检查更新","Check update"), enabled = !busy) {
                         busy = true
                         scope.launch {
-                            val r = runCatching { Api.get("/api/update/check") }.getOrNull()
+                            val cur = com.wempkg.app.BuildConfig.VERSION_NAME
+                            val r = runCatching {
+                                Api.get("/api/update/check?force=1&channel=" + channel + "&current=" + cur)
+                            }.getOrNull()
+                            val apk = r?.objOf("release")?.objOf("assets")?.objOf("apk")
+                            pending = if (r != null && r.optBoolean("hasUpdate", false) && apk != null) {
+                                Triple(r.str("latest"), apk.str("url"), r.objOf("release")?.str("url") ?: "")
+                            } else null
+                            val err = r?.str("error") ?: ""
                             updateMsg = when {
-                                r == null -> t("✘ 检查失败","✘ Check failed")
-                                r.optBoolean("hasUpdate", false) -> t("发现新版本 ","Update available: ") + r.str("latest") + t("（当前 "," (current ") + r.str("current") + t("）",")")
-                                else -> t("已是最新版本 ","Up to date: ") + r.str("current").ifEmpty { com.wempkg.app.BuildConfig.VERSION_NAME }
+                                r == null -> t("✘ 检查失败：连不上本地服务","✘ Check failed: local service unreachable")
+                                err.isNotEmpty() -> t("✘ 检查失败：","✘ Check failed: ") + err
+                                r.optBoolean("hasUpdate", false) && apk == null ->
+                                    t("发现 ","Update available: ") + r.str("latest") + t("，但该版本没有 APK 包"," but no APK asset")
+                                r.optBoolean("hasUpdate", false) ->
+                                    t("发现新版本 ","Update available: ") + r.str("latest") + t("（当前 "," (current ") + r.str("current") + t("）",")")
+                                // 稳定通道里躺着 beta：不说清楚会以为仓库没发布
+                                channel == "stable" && cur.contains("-") && r.str("betaLatest").isNotEmpty() ->
+                                    t(
+                                        "稳定通道最新 ${r.str("stableLatest")}；Beta 通道有 ${r.str("betaLatest")}，切到 Beta 再检查",
+                                        "Stable latest is ${r.str("stableLatest")}; Beta has ${r.str("betaLatest")} — switch to Beta to get it",
+                                    )
+                                else -> {
+                                    val chName = if (channel == "stable") t("稳定通道","stable") else t("Beta 通道","beta")
+                                    t("已是最新：","Up to date: ") + r.str("latest").ifEmpty { cur } +
+                                        t("（当前 ","(current ") + cur + " / " + chName + "）"
+                                }
                             }
                             busy = false
                         }
                     }
                     GlassButton(t("下载页","Releases")) {
-                        openUrl(context, "https://github.com/MacroCN/we-mpkg-rs/releases")
+                        openUrl(context, pending?.third ?: "https://github.com/MacroCN/we-mpkg-rs/releases")
                     }
                     GlassButton(t("问题反馈","Issues")) {
                         openUrl(context, "https://github.com/MacroCN/we-mpkg-rs/issues")
                     }
                 }
                 updateMsg?.let { Spacer(Modifier.height(8.dp)); Text(it, color = Glass.InkDim, fontSize = 11.sp) }
+                // 直接下更新包：走系统下载管理器，下完点通知就能安装
+                pending?.let { (ver, apkUrl, _) ->
+                    Spacer(Modifier.height(10.dp))
+                    GlassButton(
+                        if (dlBusy) t("下载中 ","Downloading ") + (if (dlPct >= 0) "$dlPct%" else dlSize)
+                        else t("下载 ${ver} 安装包","Download ${ver} APK"),
+                        primary = true,
+                        enabled = !dlBusy,
+                    ) {
+                        dlBusy = true
+                        dlPct = 0
+                        dlSize = ""
+                        scope.launch {
+                            val name = "we-mpkg-rs-android-$ver.apk"
+                            val f = UpdateInstaller.download(context, apkUrl, name) { pct, done, total ->
+                                dlPct = pct
+                                dlSize = if (total > 0) {
+                                    "%.1f/%.1f MB".format(done / 1048576.0, total / 1048576.0)
+                                } else {
+                                    "%.1f MB".format(done / 1048576.0)
+                                }
+                            }
+                            dlBusy = false
+                            if (f == null) {
+                                updateMsg = t("✘ 下载失败，可去下载页手动获取","✘ Download failed, use the Releases page")
+                            } else {
+                                val ok = UpdateInstaller.install(context, f)
+                                updateMsg = if (ok) t("已下载完成，正在打开安装器","Downloaded — opening installer")
+                                else t("已下载完成，请在系统里允许「安装未知应用」后重试","Downloaded — allow installing unknown apps, then retry")
+                            }
+                        }
+                    }
+                    if (dlBusy) {
+                        Spacer(Modifier.height(8.dp))
+                        Box(
+                            Modifier
+                                .fillMaxWidth()
+                                .height(4.dp)
+                                .clip(RoundedCornerShape(2.dp))
+                                .background(Color(0x22FFFFFF)),
+                        ) {
+                            Box(
+                                Modifier
+                                    .fillMaxWidth((dlPct.coerceIn(0, 100) / 100f))
+                                    .height(4.dp)
+                                    .clip(RoundedCornerShape(2.dp))
+                                    .background(Glass.Blue),
+                            )
+                        }
+                        Spacer(Modifier.height(4.dp))
+                        Text(dlSize, color = Glass.InkFaint, fontSize = 10.sp)
+                    }
+                }
             }
 
             GlassPanel(Modifier.fillMaxWidth(), padding = PaddingValues(16.dp)) {

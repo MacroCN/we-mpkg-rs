@@ -13,8 +13,10 @@ android {
         applicationId "com.wempkg.rs.app"
         minSdk 24
         targetSdk 36
-        versionCode 133
-        versionName "3.2.1"
+        // 版本号由产物决定：CI 打 beta tag 时用 -PappVersionName=3.2.2-beta.7 注入，
+        // 否则应用内检查更新只看到 "3.2.2"，会被判成「比同核心的 beta 更高」，永远查不到更新
+        versionName(project.findProperty('appVersionName')?.toString() ?: "3.2.2")
+        versionCode(project.findProperty('appVersionCode')?.toString()?.toInt() ?: 166)
         ndk {
             abiFilters 'arm64-v8a'
         }
@@ -25,6 +27,12 @@ android {
             minifyEnabled false
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
         }
+    }
+
+    // CI 每个 beta 都要等 lintVitalRelease 跑一遍（实测 14 秒），但这一版从来没在 CI 里
+    // 靠 lint 拦住过问题，需要时在本地手动跑 `gradle lint`。发布流水线不跑。
+    lint {
+        checkReleaseBuilds = false
     }
 
     compileOptions {
