@@ -488,8 +488,6 @@ fun GlassNavBar(
         animationSpec = spring(dampingRatio = 0.75f, stiffness = 380f),
         label = "dragP",
     )
-    // 底栏图标/文字单独录一层：药丸的透镜就是采样这一层（放大它），这样玻璃压在图标上时才有折射
-    val iconLayer = androidx.compose.ui.graphics.rememberGraphicsLayer()
     // 按压强度：按住或拖动时鼓起来，松手弹簧回落。膨胀、透镜、色散全挂在这个值上，
     // 静置时它是 0，所以药丸就是一块平的玻璃，只有刃口反光
     val pressMix = maxOf(pressP, dragP)
@@ -584,15 +582,52 @@ fun GlassNavBar(
         ) {}
 
 
+            // 药丸：压在底栏玻璃之上、图标层之下。
+            // 采样的是「页面内容层」——真实玻璃下面是页面本身，不是这一栏的图标。
+            // 之前采样图标层，边缘位移会把字形一粒粒收集到边上：底部亮弧、文字重影都是这么来的。
+            LiquidGlass(
+                modifier = Modifier
+                    .offset(x = pillX, y = pillY)
+                    .width(pillW)
+                    .height(pillH)
+                    .onGloballyPositioned { pillOrigin = it.positionInRoot() }
+                    .graphicsLayer {
+                        // 按住才鼓起来：横向鼓、纵向也抬高一点，松手弹回（像手指压住一块软玻璃）
+                        scaleX = 1f + 0.07f * pressP + 0.06f * dragP + stretch
+                        // 纵向别鼓太多：鼓出底栏会把下面的文字切成两截（看着像重影）
+                        scaleY = 1f + 0.03f * pressP + 0.03f * dragP
+                    },
+                radius = 24.dp,
+                lens = lensLayer,
+                // 静置 = 平玻璃（不放大）；鼓起来之后才像凸透镜一样放大
+                lensScale = 1f + 0.05f * pressMix,
+                // 静置不该模糊：平玻璃只是微微压暗，鼓起来才有一点雾度
+                // 模糊会和"透镜放大"打架：糊掉的图标看着像磨砂塑料，不像玻璃。
+                // 只要一点点点雾度，主要靠放大 + 边缘弯折出效果
+                blurPx = 2f * pressMix,
+                tint = Glass.glassPillTint,
+                // 鼓得越高，影越深（离底栏更远）
+                shadowDp = 11.dp + 8.dp * pressMix,
+                depth = true,
+                glow = pressMix,
+                // 手绘边光全部停用（装饰层已经不再画它们，参数留着只是为了不改到处都在用的签名）
+                edge = 0f,
+                rimAlpha = 0f,
+                // 按住鼓起来才有边缘弯折，单位是像素位移（14px 在 20dp 的带里刚好）
+                // 按 Kyant Backdrop 的语义：band = 弯折带高度（必须 ≤ 圆角半径），
+                // refract = 带内的最大位移。原来 9px 配 26dp 的带，等于只有最外一圈在动、中间全平，
+                // 看着就是"蒙了层膜"。现在带收窄到 14dp，位移和带同量级，弯折才拉得开。
+                refract = with(density) { 10.dp.toPx() } * pressMix,
+                refractZoom = 1f - 0.08f * pressMix,
+                chroma = 0.7f * pressMix,
+                // 法线镜面高光：拐角自然更亮，静置也有，鼓起来更强
+                refractSpec = 0f,
+                refractBand = 14.dp,
+            ) {}
+
             Row(
                 Modifier
                     .fillMaxSize()
-                    // 记录要在 padding 之前：层尺寸才是整个底栏，原点也正好是底栏左上角，
-                    // 药丸用相对底栏的 offset 就能对齐采样
-                    .drawWithContent {
-                        iconLayer.record { this@drawWithContent.drawContent() }
-                        drawLayer(iconLayer)
-                    }
                     .padding(horizontal = gap)
                     // 按下拖动统一在这里收：谁在手指底下谁亮，松手才真正跳页
                     // 手势层左缘也要量出来：手指坐标是这层内部的，命中和药丸都换算到窗口坐标
@@ -728,48 +763,6 @@ fun GlassNavBar(
                     }
                 }
             }
-            // 药丸：独立一层，排在图标层之上。透镜采样的是「图标层」而不是页面内容，
-            // 所以盖住图标时看到的是放大后的图标/文字，玻璃才真的压在底栏上
-            LiquidGlass(
-                modifier = Modifier
-                    .offset(x = pillX, y = pillY)
-                    .width(pillW)
-                    .height(pillH)
-                    .onGloballyPositioned { pillOrigin = it.positionInRoot() }
-                    .graphicsLayer {
-                        // 按住才鼓起来：横向鼓、纵向也抬高一点，松手弹回（像手指压住一块软玻璃）
-                        scaleX = 1f + 0.07f * pressP + 0.06f * dragP + stretch
-                        // 纵向别鼓太多：鼓出底栏会把下面的文字切成两截（看着像重影）
-                        scaleY = 1f + 0.03f * pressP + 0.03f * dragP
-                    },
-                radius = 24.dp,
-                lens = iconLayer,
-                // 静置 = 平玻璃（不放大）；鼓起来之后才像凸透镜一样放大
-                lensScale = 1f + 0.05f * pressMix,
-                lensOrigin = Offset(with(density) { pillX.toPx() }, with(density) { pillY.toPx() }),
-                // 静置不该模糊：平玻璃只是微微压暗，鼓起来才有一点雾度
-                // 模糊会和"透镜放大"打架：糊掉的图标看着像磨砂塑料，不像玻璃。
-                // 只要一点点点雾度，主要靠放大 + 边缘弯折出效果
-                blurPx = 2f * pressMix,
-                tint = Glass.glassPillTint,
-                // 鼓得越高，影越深（离底栏更远）
-                shadowDp = 11.dp + 8.dp * pressMix,
-                depth = true,
-                glow = pressMix,
-                // 手绘边光全部停用（装饰层已经不再画它们，参数留着只是为了不改到处都在用的签名）
-                edge = 0f,
-                rimAlpha = 0f,
-                // 按住鼓起来才有边缘弯折，单位是像素位移（14px 在 20dp 的带里刚好）
-                // 按 Kyant Backdrop 的语义：band = 弯折带高度（必须 ≤ 圆角半径），
-                // refract = 带内的最大位移。原来 9px 配 26dp 的带，等于只有最外一圈在动、中间全平，
-                // 看着就是"蒙了层膜"。现在带收窄到 14dp，位移和带同量级，弯折才拉得开。
-                refract = with(density) { 10.dp.toPx() } * pressMix,
-                refractZoom = 1f - 0.08f * pressMix,
-                chroma = 0.7f * pressMix,
-                // 法线镜面高光：拐角自然更亮，静置也有，鼓起来更强
-                refractSpec = 0f,
-                refractBand = 14.dp,
-            ) {}
         }
     }
 }
