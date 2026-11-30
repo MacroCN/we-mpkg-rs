@@ -259,6 +259,13 @@ fun BrowseScreen() {
     }
 
     val gridState = rememberLazyGridState()
+    // 底栏双击本页：回到顶部
+    LaunchedEffect(GlassBridge.scrollTop) {
+        if (GlassBridge.scrollTop) {
+            GlassBridge.scrollTop = false
+            runCatching { gridState.animateScrollToItem(0) }
+        }
+    }
 
     // 上滑隐藏底栏，下滑再出现。
     // 只认「用户真的在滑」的位移（isScrollInProgress），并且到底后不再因为回弹显示底栏，
@@ -289,9 +296,6 @@ fun BrowseScreen() {
         }
     }
 
-    val showTop by remember {
-        derivedStateOf { gridState.firstVisibleItemIndex > 2 || gridState.firstVisibleItemScrollOffset > 240 }
-    }
     // 底栏是 overlay，浮层要自己让开：批量栏 > 底栏 > 什么都没有
     val floatBottom = when {
         pickedItems.isNotEmpty() -> 104.dp
@@ -442,30 +446,6 @@ fun BrowseScreen() {
                             )
                         }
                     }
-                }
-            }
-
-            // 回到顶部
-            FloatIn(
-                visible = showTop,
-                modifier = Modifier
-                    .align(Alignment.BottomEnd)
-                    .padding(end = 16.dp, bottom = floatBottom + 6.dp),
-                enter = fadeIn() + scaleIn(),
-                exit = fadeOut() + scaleOut(),
-            ) {
-                Box(
-                    Modifier
-                        .size(44.dp)
-                        .shadow(10.dp, RoundedCornerShape(50), clip = false)
-                        .clip(RoundedCornerShape(50))
-                        .background(Glass.cardHigh)
-                        .clickable {
-                            scope.launch { gridState.animateScrollToItem(0) }
-                        },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text("↑", color = Glass.Ink, fontSize = 17.sp)
                 }
             }
 

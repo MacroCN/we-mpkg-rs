@@ -130,6 +130,8 @@ object GlassBridge {
     var navVisible by mutableStateOf(true)
     /** 正在在线播放的条目：放最外层渲染，避开 safeDrawing padding 留下的白边 */
     var playingItem by mutableStateOf<ShopItem?>(null)
+    /** 双击底栏 tab：让当前页回到顶部（页面自己消费后清空） */
+    var scrollTop by mutableStateOf(false)
 
     @JvmStatic
     fun gotoSettings() {
@@ -324,6 +326,7 @@ fun GlassApp(baseUrl: String) {
                         exit = fadeOut() + slideOutVertically { it / 2 },
                     ) {
                         GlassNavBar(
+                            onDoubleTap = { if (it == pager.currentPage) GlassBridge.scrollTop = true },
                             selected = pager.currentPage,
                             progress = pager.currentPage + pager.currentPageOffsetFraction,
                             onSelect = { target ->

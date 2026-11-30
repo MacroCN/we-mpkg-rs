@@ -440,6 +440,8 @@ fun GlassNavBar(
     progress: Float = -1f,
     /** 底下的内容被录进这一层：底栏把它局部放大 + 模糊后裁进胶囊，就是透镜折射 */
     lensLayer: GraphicsLayer? = null,
+    /** 双击同一格：回到该页顶部 */
+    onDoubleTap: (Int) -> Unit = {},
 ) {
     if (items.isEmpty()) return
     val padH = 26.dp
@@ -471,6 +473,9 @@ fun GlassNavBar(
     )
     val haptic = LocalHapticFeedback.current
     val density = LocalDensity.current
+    // 双击回顶：上一次点按落在哪一格 + 什么时候（同一格 400ms 内两次算双击）
+    var lastTapSlot by remember { mutableStateOf(-1) }
+    var lastTapMs by remember { mutableStateOf(0L) }
 
     BoxWithConstraints(
         Modifier
@@ -615,12 +620,23 @@ fun GlassNavBar(
                                 ch.consume()
                                 if (!ch.pressed) break
                             }
+                            val wasDrag = dragPx != null
                             pressed = false
                             hoverIdx = -1
                             dragPx = null
                             dragVel = 0f
                             stretch = 0f
-                            onSelect(lastIdx)
+                            if (!wasDrag && lastIdx == lastTapSlot && down.uptimeMillis - lastTapMs < 400L) {
+                                lastTapMs = 0L
+                                lastTapSlot = -1
+                                onDoubleTap(lastIdx)
+                            } else {
+                                if (!wasDrag) {
+                                    lastTapSlot = lastIdx
+                                    lastTapMs = down.uptimeMillis
+                                }
+                                onSelect(lastIdx)
+                            }
                         }
                     },
                 verticalAlignment = Alignment.CenterVertically,
@@ -650,7 +666,9 @@ fun GlassNavBar(
                         NavGlyph(
                             kind = index,
                             // 选中药丸是浅灰透明白：浅色主题用深墨字，深色主题用白字，两边都读得清
-                            tint = if (active) (if (Glass.dark) Color.White else Glass.Ink) else Glass.InkDim,
+                            // 选中用近纯黑/纯白，未选中也压到能一眼看清（之前用 InkDim 在玻璃上发灰）
+                            tint = if (active) (if (Glass.dark) Color.White else Color(0xFF0A0A0C))
+                            else (if (Glass.dark) Color(0xFFC6C9D2) else Color(0xFF33363D)),
                             modifier = Modifier
                                 .size(23.dp)
                                 .graphicsLayer {
@@ -664,8 +682,9 @@ fun GlassNavBar(
                         Text(
                             label,
                             fontSize = 10.5.sp,
-                            color = if (active) (if (Glass.dark) Color.White else Glass.Ink) else Glass.InkFaint,
-                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                            color = if (active) (if (Glass.dark) Color.White else Color(0xFF0A0A0C))
+                            else (if (Glass.dark) Color(0xFFB9BCC6) else Color(0xFF41444C)),
+                            fontWeight = if (active) FontWeight.Bold else FontWeight.SemiBold,
                         )
                     }
                 }
