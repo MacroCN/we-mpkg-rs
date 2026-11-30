@@ -97,7 +97,12 @@ object UiPrefs {
     /** 更新通道：stable / beta */
     fun channel(context: android.content.Context): String =
         context.getSharedPreferences(NAME, android.content.Context.MODE_PRIVATE)
-            .getString(KEY_CHANNEL, "stable") ?: "stable"
+            // 装着 beta 包的人默认就在 beta 通道：否则稳定通道里永远只有正式版，
+            // 检查更新只会回一句「已是最新」，看着像仓库没发布
+            .getString(
+                KEY_CHANNEL,
+                if (com.wempkg.app.BuildConfig.VERSION_NAME.contains("-")) "beta" else "stable",
+            ) ?: "stable"
 
     fun setChannel(context: android.content.Context, channel: String) {
         context.getSharedPreferences(NAME, android.content.Context.MODE_PRIVATE)

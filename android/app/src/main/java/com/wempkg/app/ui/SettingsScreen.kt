@@ -567,13 +567,25 @@ fun SettingsScreen(
                             pending = if (r != null && r.optBoolean("hasUpdate", false) && apk != null) {
                                 Triple(r.str("latest"), apk.str("url"), r.objOf("release")?.str("url") ?: "")
                             } else null
+                            val err = r?.str("error") ?: ""
                             updateMsg = when {
-                                r == null -> t("✘ 检查失败","✘ Check failed")
+                                r == null -> t("✘ 检查失败：连不上本地服务","✘ Check failed: local service unreachable")
+                                err.isNotEmpty() -> t("✘ 检查失败：","✘ Check failed: ") + err
                                 r.optBoolean("hasUpdate", false) && apk == null ->
                                     t("发现 ","Update available: ") + r.str("latest") + t("，但该版本没有 APK 包"," but no APK asset")
                                 r.optBoolean("hasUpdate", false) ->
                                     t("发现新版本 ","Update available: ") + r.str("latest") + t("（当前 "," (current ") + r.str("current") + t("）",")")
-                                else -> t("已是最新版本 ","Up to date: ") + cur
+                                // 稳定通道里躺着 beta：不说清楚会以为仓库没发布
+                                channel == "stable" && cur.contains("-") && r.str("betaLatest").isNotEmpty() ->
+                                    t(
+                                        "稳定通道最新 ${r.str("stableLatest")}；Beta 通道有 ${r.str("betaLatest")}，切到 Beta 再检查",
+                                        "Stable latest is ${r.str("stableLatest")}; Beta has ${r.str("betaLatest")} — switch to Beta to get it",
+                                    )
+                                else -> {
+                                    val chName = if (channel == "stable") t("稳定通道","stable") else t("Beta 通道","beta")
+                                    t("已是最新：","Up to date: ") + r.str("latest").ifEmpty { cur } +
+                                        t("（当前 ","(current ") + cur + " / " + chName + "）"
+                                }
                             }
                             busy = false
                         }

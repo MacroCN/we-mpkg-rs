@@ -108,8 +108,23 @@ function assetsForTag(tag, version) {
   return { all: list, apk: list[0], portable: null, src: null };
 }
 
+/** 网络抖动很常见（尤其手机挂着本地代理时），一次 CONNECT 超时不该直接判定「检查失败」 */
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+async function getTextRetry(url, opt, tries = 3) {
+  let last = null;
+  for (let i = 0; i < tries; i++) {
+    try {
+      return await net.getText(url, opt);
+    } catch (e) {
+      last = e;
+      if (i < tries - 1) await sleep(350 + i * 250);
+    }
+  }
+  throw last;
+}
+
 async function fetchFeed() {
-  const body = await net.getText(FEED, { timeout: 12000, cookie: false });
+  const body = await getTextRetry(FEED, { timeout: 12000, cookie: false });
   const entries = [];
   const re = /<entry>([\s\S]*?)<\/entry>/g;
   let m;
@@ -141,6 +156,30 @@ function newest(list) {
   let best = null;
   list.forEach((r) => { if (!best || compare(r.version, best.version) > 0) best = r; });
   return best;
+}
+
+/**
+ * 正式版：github.com/<o>/<r>/releases/latest 会 302 到最新正式版的 tag 页，
+ * 页面 meta[property=og:url] 就是 .../releases/tag/vX.Y.Z。这是公开网页，无限流。
+ * 之所以不能用 atom：release feed 只给最近 10 条，beta 发多了正式版会被挤出去，
+ * 然后稳定通道就查不到任何正式版（表现为「未检测到更新」）。
+ */
+async function fetchStableHtml() {
+  const html = await getTextRetry(`https://github.com/${OWNER}/${REPO}/releases/latest`, { timeout: 15000, cookie: false }, 2);
+  const m = /<meta property="og:url" content="[^"]*\/releases\/tag\/([^"\/]+)"/.exec(html);
+  if (!m) throw new Error('releases/latest 页面里没解析到版本号');
+  const tag = m[1];
+  const version = tag.replace(/^v/i, '');
+  return {
+    tag,
+    name: tag,
+    version,
+    url: `https://github.com/${OWNER}/${REPO}/releases/tag/${tag}`,
+    notes: '',
+    publishedAt: '',
+    prerelease: /-/.test(version),
+    assets: assetsForTag(tag, version),
+  };
 }
 
 async function fetchStable() {
@@ -182,33 +221,81 @@ function isNewer(latest, current, channel) {
 
 async function check({ force = false, channel = 'stable', current: clientVersion = null } = {}) {
   const current = String(clientVersion || currentVersion());
-  const ch = channel === 'beta' ? 'beta' : 'stable';
+  const declared = channel === 'beta' ? 'beta' : 'stable';
+  // 自己就是测试版时一律按 beta 查：正式版不可能比同核心的 beta 新，
+  // 否则装着 beta.N 的人停在稳定通道，只会看到「已是最新」，实际新 beta 一直在发
+  const ch = /-/.test(current) ? 'beta' : declared;
   if (!force && cached && cached.channel === ch && cached.current === current && Date.now() - cached.at < TTL_MS) {
     return cached.data;
   }
 
   let release = null;
   let error = null;
-  try {
-    // 先走 atom（无需鉴权、不限流），失败再回退 API
-    const feed = await fetchFeed();
-    release = ch === 'beta'
-      ? newest(feed.filter((r) => r.prerelease))
-      : newest(feed.filter((r) => !r.prerelease));
-    if (!release) throw new Error('atom 源里没有对应通道的版本');
-  } catch (e1) {
+  // 另一个通道的最新版：用来在「已是最新」时给出可行动提示
+  // （稳定通道里躺着 beta 版、或者 beta 通道里刚出了正式版，光说一句「已是最新」会让人以为没发布）
+  let feedCache = null;
+  // atom 里两个通道的最新（beta 一定在前 10 条里；正式版可能被挤出去，只用来做「另一通道」提示）
+  try { feedCache = await fetchFeed(); } catch { feedCache = null; }
+
+  if (ch === 'stable') {
+    // atom 只有 9KB，先试它；正式版被 beta 挤出前 10 条时再走 releases/latest 网页（150KB）
+    let atomErr = null;
     try {
-      release = ch === 'beta' ? await fetchBeta() : await fetchStable();
+      release = feedCache ? newest(feedCache.filter((r) => !r.prerelease)) : null;
+      if (!release) throw new Error('atom 里没有正式版条目');
       error = null;
-    } catch (e2) {
-      error = require('./errors').humanizeMessage(e2) || require('./errors').humanizeMessage(e1);
+    } catch (e1) {
+      atomErr = e1;
+      try {
+        release = await fetchStableHtml();
+        error = null;
+      } catch (e2) {
+        try {
+          release = await fetchStable();
+          error = null;
+        } catch (e3) {
+          error = require('./errors').humanizeMessage(e2)
+            || require('./errors').humanizeMessage(e3)
+            || require('./errors').humanizeMessage(atomErr);
+        }
+      }
+    }
+  } else {
+    try {
+      release = feedCache ? newest(feedCache.filter((r) => r.prerelease)) : null;
+      if (!release) throw new Error('atom 源里没有预发布版本');
+      error = null;
+    } catch (e1) {
+      try {
+        release = await fetchBeta();
+        error = null;
+      } catch (e2) {
+        error = require('./errors').humanizeMessage(e2) || require('./errors').humanizeMessage(e1);
+      }
     }
   }
+
+  let stableLatest = null;
+  let betaLatest = null;
+  if (feedCache) {
+    const st = newest(feedCache.filter((r) => !r.prerelease));
+    const bt = newest(feedCache.filter((r) => r.prerelease));
+    stableLatest = st ? st.version : null;
+    betaLatest = bt ? bt.version : null;
+  } else if (ch === 'stable') {
+    stableLatest = release ? release.version : null;
+  } else {
+    betaLatest = release ? release.version : null;
+  }
+  if (ch === 'stable' && !stableLatest && release) stableLatest = release.version;
+  if (ch === 'beta' && !betaLatest && release) betaLatest = release.version;
 
   const data = {
     channel: ch,
     current,
     latest: release ? release.version : null,
+    stableLatest,
+    betaLatest,
     hasUpdate: !!(release && isNewer(release.version, current, ch)),
     release,
     platform: process.platform,
