@@ -49,7 +49,32 @@ function compare(a, b) {
   if (A.pre === B.pre) return 0;
   if (!A.pre) return 1;   // 正式版高于同版本号的 prerelease
   if (!B.pre) return -1;
-  return A.pre.localeCompare(B.pre, 'en', { numeric: true }) > 0 ? 1 : -1;
+  return comparePre(A.pre, B.pre);
+}
+
+/**
+ * 预发布段比较：beta.9 vs beta.11 必须按数字 9 < 11。
+ * 不能用 localeCompare({numeric:true})：安卓里跑的 Node 是 small-icu 构建，
+ * numeric collation 不生效，退化成字符串比较 → "beta.10" < "beta.9"，
+ * 结果就是新版 App 检查更新反而报一个更旧的 beta（实测报 beta.9）。
+ */
+function comparePre(a, b) {
+  const A = String(a).split(/[.\-_]/);
+  const B = String(b).split(/[.\-_]/);
+  const n = Math.max(A.length, B.length);
+  for (let i = 0; i < n; i++) {
+    const x = A[i] || '';
+    const y = B[i] || '';
+    if (x === y) continue;
+    const nx = /^\d+$/.test(x) ? parseInt(x, 10) : NaN;
+    const ny = /^\d+$/.test(y) ? parseInt(y, 10) : NaN;
+    if (!isNaN(nx) && !isNaN(ny)) {
+      if (nx !== ny) return nx > ny ? 1 : -1;
+      continue;
+    }
+    return x > y ? 1 : -1;
+  }
+  return 0;
 }
 
 /** 只比核心版本号 */
