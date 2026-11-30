@@ -152,16 +152,19 @@ object Glass {
     }
 
     val glassPillTint: Brush get() = if (dark) {
-        Brush.verticalGradient(listOf(Color(0x59FFFFFF), Color(0x2EFFFFFF), Color(0x1FFFFFFF)))
+        // 深色底上染色一高就成浅灰板，边缘再叠描边就成了「圆环」；压到能看出选中即可
+        Brush.verticalGradient(listOf(Color(0x2EFFFFFF), Color(0x1CFFFFFF), Color(0x12FFFFFF)))
     } else {
-        Brush.verticalGradient(listOf(Color(0x66FFFFFF), Color(0x47FFFFFF), Color(0x2EFFFFFF)))
+        Brush.verticalGradient(listOf(Color(0x5AFFFFFF), Color(0x3AFFFFFF), Color(0x24FFFFFF)))
     }
 
-    val glassRim: Brush get() = if (dark) {
-        Brush.verticalGradient(listOf(Color(0x99FFFFFF), Color(0x1AFFFFFF), Color(0x4DFFFFFF)))
+    val glassRimColors: List<Color> get() = if (dark) {
+        listOf(Color(0x99FFFFFF), Color(0x1AFFFFFF), Color(0x4DFFFFFF))
     } else {
-        Brush.verticalGradient(listOf(Color(0xD9FFFFFF), Color(0x1FFFFFFF), Color(0x73FFFFFF)))
+        listOf(Color(0xD9FFFFFF), Color(0x1FFFFFFF), Color(0x73FFFFFF))
     }
+
+    val glassRim: Brush get() = Brush.verticalGradient(glassRimColors)
 
     /** 玻璃里的可读性压色：只压中间一条，边缘保持通透 */
     val glassScrim: Brush get() = if (dark) {
@@ -746,14 +749,15 @@ fun GlassNavBar(
                 shadowDp = 11.dp + 8.dp * pressMix,
                 depth = true,
                 glow = pressMix,
-                // 边缘高光静置只留一点反光；弯折/色散/放大全部只在鼓起来时出现
-                edge = 0.12f + 0.20f * pressMix,
+                // 静置只留极淡一点刃口；弯折/色散/放大/高光都挂在按住上
+                edge = 0.05f + 0.16f * pressMix,
+                rimAlpha = 0.42f + 0.5f * pressMix,
                 // 按住鼓起来才有边缘弯折，单位是像素位移（14px 在 20dp 的带里刚好）
                 refract = 14f * pressMix,
                 refractZoom = 1f - 0.05f * pressMix,
                 chroma = 2.4f * pressMix,
                 // 法线镜面高光：拐角自然更亮，静置也有，鼓起来更强
-                refractSpec = 0.55f + 0.35f * pressMix,
+                refractSpec = 0.16f + 0.55f * pressMix,
                 refractBand = 20.dp,
             ) {}
         }
@@ -830,7 +834,7 @@ half4 main(float2 p) {
     float2 lightDir = normalize(float2(-0.55, -1.0));
     float lam = clamp(dot(nrm, lightDir), 0.0, 1.0);
     float rim = exp(-t * t * 3.2);
-    float hi = spec * pow(lam, 3.0) * rim;
+    float hi = spec * pow(lam, 4.0) * rim;
     col.r += half(hi * 0.62);
     col.g += half(hi * 0.66);
     col.b += half(hi * 0.74);
@@ -951,8 +955,9 @@ fun LiquidGlass(
                         size = Size(size.width, size.height),
                         cornerRadius = cr,
                     )
-                    // 内侧一圈细高光（inset）：贴着刃口往内 1px，强化厚玻璃的壁厚
-                    drawRoundRect(
+                    // 内侧一圈细高光（inset）：只在该亮的时候画（按下/拖动）。
+                    // 静置也画的话会和刃口叠成两条平行亮线，看着就是「一圈发光的环」而不是玻璃。
+                    if (glow > 0.02f) drawRoundRect(
                         brush = Brush.verticalGradient(
                             0f to Color.White.copy(alpha = if (Glass.dark) 0.16f else 0.55f),
                             0.5f to Color.White.copy(alpha = 0.05f),
@@ -1012,7 +1017,9 @@ fun LiquidGlass(
                 }
                 // 刃口：一圈 1dp 的渐变描边，顶上最亮、中间几乎没有、底下回一点
                 drawRoundRect(
-                    brush = Glass.glassRim,
+                    brush = if (rimAlpha >= 0.999f) Glass.glassRim else Brush.verticalGradient(
+                        Glass.glassRimColors.map { it.copy(alpha = it.alpha * rimAlpha) },
+                    ),
                     topLeft = Offset(w / 2f, w / 2f),
                     size = Size(size.width - w, size.height - w),
                     cornerRadius = CornerRadius((r - w / 2f).coerceAtLeast(0f)),
