@@ -38,6 +38,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
+import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
@@ -150,7 +151,7 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
     // 初始音量/倍速（记住上次用的，和网页端存 localStorage 一个意思）
     LaunchedEffect(Unit) {
         video.volume = volume
-        video.playbackRate = speed
+        video.setPlaybackParameters(PlaybackParameters(speed))
     }
 
     // 进度刷新：拖进度条时别跟它抢，松手才真正 seek
@@ -223,7 +224,9 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
 
     fun applySpeed(s: Float) {
         speed = s
-        video.playbackRate = s
+        // ExoPlayer 没有 playbackRate，倍速走 PlaybackParameters（音画一起变）
+        video.setPlaybackParameters(PlaybackParameters(s))
+        audioPlayer?.setPlaybackParameters(PlaybackParameters(s))
         prefs.edit().putFloat("player_speed", s).apply()
     }
 
