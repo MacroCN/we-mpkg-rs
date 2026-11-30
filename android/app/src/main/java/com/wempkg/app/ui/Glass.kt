@@ -450,8 +450,9 @@ fun GlassNavBar(
 
         // 按格子中心分界，但把中线往左挪一点（+0.48 而不是 +0.5）：
         // 图标正好画在格心，取整时 0.5 会向上取到右邻格，点「工坊」就会落到「任务」
+        // pointerInput 挂在 padding 内侧，x 已经是胶囊内容坐标，不能再减 gapPx（之前减了 → 整格偏左，点到图标旁边就选错）
         fun indexAt(x: Float): Int =
-            (((x - gapPx) / segPx + 0.48f).toInt()).coerceIn(0, items.size - 1)
+            (((x / segPx) + 0.48f).toInt()).coerceIn(0, items.size - 1)
 
         // 液态玻璃材质：下层内容真实模糊 + 极薄白色染色 + 上缘高光
         Box(
@@ -588,6 +589,20 @@ fun GlassNavBar(
                             },
                     )
                 }
+                // 透镜会把下方的浅色内容一起放进来，单靠底色仍是白的：
+                // 在透镜之上再压一层品牌蓝，既保留折射感又是明确的高亮选中态
+                Box(
+                    Modifier
+                        .matchParentSize()
+                        .background(
+                            Brush.verticalGradient(
+                                listOf(
+                                    Color(if (Glass.dark) 0xCC2F6BFF else 0xCC3D82FF),
+                                    Color(if (Glass.dark) 0xB32A5FE0 else 0xB3347BFF),
+                                ),
+                            ),
+                        ),
+                )
             }
             Row(
                 Modifier
@@ -599,7 +614,7 @@ fun GlassNavBar(
                             val down = awaitFirstDown(requireUnconsumed = false)
                             // 胶囊左右两端有一段内边距：落在这里不该算点了第一个/最后一个 tab
                             val barW = size.width.toFloat()
-                            if (down.position.x < gapPx - 2f || down.position.x > barW - gapPx + 2f) {
+                            if (down.position.x < 0f || down.position.x > barW) {
                                 // 仍然吃掉这次手势，避免穿透到底下内容
                                 do {
                                     val e = awaitPointerEvent()
@@ -608,21 +623,22 @@ fun GlassNavBar(
                                 return@awaitEachGesture
                             }
                             pressed = true
-                            fingerX = down.position.x
+                            // 药丸位置用的是胶囊坐标（含内边距），手指坐标是格子坐标，换算时补上 gap
+                            fingerX = down.position.x + gapPx
                             var prevX = down.position.x
                             var lastIdx = indexAt(prevX)
                             while (true) {
                                 val ev = awaitPointerEvent()
                                 val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
                                 val x = ch.position.x
-                                fingerX = x
+                                fingerX = x + gapPx
                                 // 位移越大拉得越长，松手/停下时自动缩回
                                 val d = kotlin.math.abs(x - prevX) / segPx
                                 stretch = (stretch * 0.72f + d * 0.55f).coerceIn(0f, 0.16f)
                                 prevX = x
                                 // 切换要过「迟滞阈值」：手指得压过下一格 72% 才算换 tab，
                                 // 否则按下时的轻微横向抖动会把邻居抢走（就是那个误触）
-                                val cells = (x - gapPx) / segPx
+                                val cells = x / segPx
                                 val idx = run {
                                     var i = lastIdx
                                     while (i < items.size - 1 && cells >= i + 0.72f) i++
