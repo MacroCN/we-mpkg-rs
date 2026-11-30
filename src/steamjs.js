@@ -566,7 +566,10 @@ async function downloadItem({ id, outDir, refreshToken, client: extClient, onLog
 }
 
 module.exports = {
-  APP_ID, TOKEN_FILE,
+  // videoplay 取域名/分块时要用这两个常量：只导 APP_ID 会让 downloadChunk 收到
+  // depot_id=undefined → Steam 的 GetDepotDecryptionKey 直接回 Fail(EResult=2)，
+  // 表现就是「分块重试：xxx 失败（Fail）」/「depot 密钥预热失败」。
+  APP_ID, DEPOT_ID, TOKEN_FILE,
   readToken, saveToken, clearToken,
   qrLogin, passwordLogin, connect,
   createQrSession, awaitQrSession,

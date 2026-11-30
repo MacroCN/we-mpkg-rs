@@ -1,0 +1,1118 @@
+'use strict';
+/**
+ * 视频壁纸「在线播放」：不打包、不进下载中心，直接抽 manifest 里的 mp4 边下边播。
+ *
+ * 为什么不是「先下完再播」：WE 的视频壁纸动辄几百 MB，等下载 + 打包完成再播体验很差。
+ * Steam 内容 CDN 是按 chunk（通常 1 MB）给数据的，chunk 自带 offset 与 sha，
+ * 所以可以只拉播放器真正要的那几块：
+ *   - moov 在文件头 → 从 0 顺序往下拉，播到哪下到哪；
+ *   - moov 在文件尾 → 播放器会先要尾部几 KB，只补那几个 chunk，再回跳；
+ *   - 用户拖动进度条 → 只补新位置对应的 chunk。
+ *
+ * 缓存策略（弱网优先，2.5.3 起）：
+ *   1. 播放要的块走前台（FG_LANES 路并行），并且往后预读 READAHEAD_CHUNKS 块，
+ *      拖动后一次预取 SEEK_AHEAD_CHUNKS 块 —— 把「一块一个 RTT」的串行等待摊平。
+ *   2. 会话一就绪就把整个文件剩下的块排进后台队列（BG_LANES 路），
+ *      播一遍的同时就攒成完整文件；没播完的部分也会在后台继续补齐。
+ *   3. 没下完的会话不会被闲置回收，网络恢复后 sweep 会把漏掉的块重新排上。
+ *
+ * 落盘在 <输出目录>/play/<itemId>/：
+ *   video.mp4   稀疏文件，按 chunk 的 offset 直接写
+ *   meta.json   manifest 摘要 + 已完成的 chunk offset，进程重启后能续
+ *
+ * 连接复用：Steam 不允许同一个 refresh token 同时开两条 CM 会话（第二条取 manifest 会 403），
+ * 所以这里不自己 connect，一律借用下载中心进程里的共享 client（packjob.getSharedClient）。
+ */
+
+const crypto = require('crypto');
+const fs = require('fs');
+const fsp = require('fs').promises;
+const path = require('path');
+const { config } = require('./config');
+
+const VIDEO_EXT = new Set(['.mp4', '.webm', '.mkv', '.mov', '.m4v', '.avi', '.wmv']);
+const MIME = {
+  '.mp4': 'video/mp4', '.m4v': 'video/mp4', '.mov': 'video/quicktime',
+  '.webm': 'video/webm', '.mkv': 'video/x-matroska', '.avi': 'video/x-msvideo', '.wmv': 'video/x-ms-wmv',
+};
+
+const CHUNK_CONCURRENCY = 8;   // 同时下载的分块上限。单块要等一个完整 RTT，弱网下串行等于 RTT×块数
+const FG_LANES = 6;            // 「播放现在就要」的块最多同时开几路，剩下的才给后台缓存
+const BG_LANES = 3;            // 后台全量缓存自己的上限，前台一有请求立刻让位
+const CHUNK_RETRY = 4;         // 单块失败换节点的次数（弱网丢包多，多给两次）
+const CHUNK_TIMEOUT_MS = 12 * 1000; // 单块超过这么久没回就当节点卡住，换一个重试
+const FIRST_BYTE_TIMEOUT_MS = 45 * 1000; // 播放要求的第一段数据上限：超了就让播放器报错，而不是一直转圈
+const READAHEAD_CHUNKS = 10;   // 播到某块时往后预取多少块（≈10MB，够一次解码窗口）
+const SEEK_AHEAD_CHUNKS = 32;  // 拖动进度条后一次预取多少块，大文件少回跳
+const IDLE_CLOSE_MS = 20 * 60 * 1000; // 会话闲置这么久就关文件句柄（磁盘状态留着；没下完的不算闲置）
+const SWEEP_MS = 5 * 60 * 1000;
+const OPEN_TIMEOUT_MS = 100 * 1000;   // 开播放会话总超时：覆盖「取详情 30s + 重连 30s + 再取 30s」+ 余量
+const DETAIL_TIMEOUT_MS = 30 * 1000;  // 单次取壁纸详情超时：Steam 正常 <30s，超了说明 CM 连接半死（socket 还在但不回包）
+
+const sessions = new Map();
+
+// Steam CDN 的 keep-alive 连接空闲几秒就会被对端关掉，复用旧 socket 会得到
+// "socket hang up"。这类错误不代表节点坏了：清掉闲置连接、原地重试即可。
+// 下载中心（steamjs.depotDownload）就是这么处理的，播放这边之前没做，
+// 结果第一次取块必踩空、还把好节点一个个判死 —— 真机上就是「永远正在拉流」。
+let lastChunkAt = 0;
+const staleSocketError = (err) => /socket hang up|ECONNRESET|EPIPE|ECONNABORTED|Request timed out/i
+  .test(String((err && err.message) || err || ''));
+const dropIdleIfStale = () => {
+  if (Date.now() - lastChunkAt > 2500) {
+    try { require('./cdn').releaseIdleSockets(); } catch { /* ignore */ }
+  }
+};
+
+/** 给 promise 套超时，超时抛带 timeout 标记的错误（底层连接照旧跑，之后再点重试能复用） */
+function withTimeout(p, ms, msg) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      const err = new Error(msg || 'timeout');
+      err.timeout = true;
+      reject(err);
+    }, ms);
+    p.then((v) => { clearTimeout(timer); resolve(v); },
+      (e) => { clearTimeout(timer); reject(e); });
+  });
+}
+
+/**
+ * 播放缓存放在输出目录旁边：<输出目录>/play/<条目 id>。
+ * 和 mpkg 成品同一块地方，用户在文件管理器里能直接看到、整个删掉；
+ * 换输出目录时缓存也跟着走（OUTPUT_DIR 是运行时读的，不是启动时算死的）。
+ */
+function playDir(id) {
+  return path.join(config.OUTPUT_DIR, 'play', String(id));
+}
+
+/** 2.5.0/2.5.1 的缓存在 .cache/play，首次访问时挪过去；跨盘 rename 失败就放弃（重新拉） */
+function adoptLegacy(s, dir) {
+  const legacy = path.join(config.CACHE_DIR, 'play', String(s.id));
+  if (fs.existsSync(dir) || !fs.existsSync(legacy)) return;
+  try {
+    fs.mkdirSync(path.dirname(dir), { recursive: true });
+    fs.renameSync(legacy, dir);
+  } catch {
+    try { fs.cpSync(legacy, dir, { recursive: true }); } catch { /* 忽略：当作没缓存 */ }
+  }
+}
+
+function metaPath(dir) {
+  return path.join(dir, 'meta.json');
+}
+
+function isVideoName(name) {
+  return VIDEO_EXT.has(path.extname(String(name || '').toLowerCase()));
+}
+
+function isDirEntry(f) {
+  return (parseInt(f && f.flags, 10) || 0) & 64;
+}
+
+/** protobuf 的数字字段可能是 number / 数字字符串 / Long，统一转成 number */
+function num(v) {
+  if (v == null) return 0;
+  if (typeof v === 'number') return v;
+  if (typeof v === 'string') return parseInt(v, 10) || 0;
+  if (typeof v === 'object') {
+    if (typeof v.toNumber === 'function') return v.toNumber();
+    if ('low' in v) return (v.low >>> 0) + (v.high || 0) * 4294967296;
+  }
+  return parseInt(String(v), 10) || 0;
+}
+
+/** 分块 sha 统一成 40 位小写 hex（protobuf 里 bytes 出来可能是 Buffer 或 base64） */
+function shaHex(v) {
+  if (Buffer.isBuffer(v)) return v.length === 20 ? v.toString('hex') : '';
+  const s = String(v == null ? '' : v);
+  if (/^[0-9a-f]{40}$/i.test(s)) return s.toLowerCase();
+  if (s.length >= 20 && /^[A-Za-z0-9+/=]+$/.test(s)) {
+    const b = Buffer.from(s, 'base64');
+    if (b.length === 20) return b.toString('hex');
+  }
+  return '';
+}
+
+/**
+ * 把 manifest 里的文件分块规整成 {offset, size, sha}。
+ *
+ * 注意字段名：Steam 的 ContentManifestPayload.ChunkData 里没有 `size`，
+ * 块长度叫 `cb_original` / `cb_compressed`（protobufjs 出来后可能是 cbOriginal，
+ * 也可能保留下划线）。少了这层兼容就会把分块全部当成 0 字节滤掉。
+ * 有些 manifest 干脆不写逐块长度，这时用相邻 offset 的差推算，最后一块补到文件末尾。
+ */
+function normalizeChunks(file) {
+  const list = (file && file.chunks ? file.chunks : [])
+    .map((c) => ({
+      offset: num(c.offset),
+      size: num(c.cbOriginal != null ? c.cbOriginal
+        : c.cb_original != null ? c.cb_original
+          : c.cbCompressed != null ? c.cbCompressed
+            : c.cb_compressed != null ? c.cb_compressed : c.size),
+      sha: shaHex(c.sha),
+    }))
+    .filter((c) => c.sha)
+    .sort((a, b) => a.offset - b.offset);
+  const total = num(file && file.size)
+    || (list.length ? list[list.length - 1].offset + list[list.length - 1].size : 0);
+  for (let i = 0; i < list.length; i++) {
+    if (!list[i].size) {
+      const next = i + 1 < list.length ? list[i + 1].offset : total;
+      list[i].size = Math.max(0, next - list[i].offset);
+    }
+  }
+  return list.filter((c) => c.size > 0 && c.sha);
+}
+
+/** manifest 里挑一个视频文件；多个时取体积最大的（WE 偶尔会带预览短片） */
+function pickVideoFile(files) {
+  const vids = (files || []).filter((f) => f && !isDirEntry(f) && isVideoName(f.filename));
+  if (!vids.length) return null;
+  return vids.slice().sort((a, b) => (Number(b.size) || 0) - (Number(a.size) || 0))[0];
+}
+
+function readMeta(dir) {
+  try {
+    const j = JSON.parse(fs.readFileSync(metaPath(dir), 'utf8'));
+    if (j && Array.isArray(j.chunks) && j.chunks.length && Number(j.size) > 0) return j;
+  } catch { /* 没有或坏了 */ }
+  return null;
+}
+
+function writeMetaNow(s) {
+  const dir = playDir(s.id);
+  const data = {
+    itemId: s.id,
+    manifestId: s.manifestId,
+    fileRel: s.fileRel,
+    fileName: s.fileName,
+    size: s.size,
+    title: s.title || '',
+    preview: s.preview || '',
+    chunks: s.chunks,
+    done: Array.from(s.done),
+    updatedAt: Date.now(),
+  };
+  const tmp = metaPath(dir) + '.tmp';
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(data));
+    fs.renameSync(tmp, metaPath(dir));
+  } catch { /* 写不进去不影响播放 */ }
+}
+
+function saveSoon(s) {
+  if (s.saveTimer) return;
+  s.saveTimer = setTimeout(() => {
+    s.saveTimer = null;
+    writeMetaNow(s);
+  }, 500);
+}
+
+/** 按区间找分块下标（chunks 已按 offset 升序） */
+function chunkIndexAt(chunks, pos) {
+  let lo = 0;
+  let hi = chunks.length - 1;
+  let ans = chunks.length;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (chunks[mid].offset + chunks[mid].size > pos) { ans = mid; hi = mid - 1; } else lo = mid + 1;
+  }
+  return ans;
+}
+
+/** 单条 Range 头；不支持多段（浏览器会另发请求） */
+function parseRange(header, size) {
+  if (!header) return null;
+  const raw = String(header).trim();
+  const m = /^bytes=(\d*)-(\d*)$/.exec(raw);
+  if (!m) return 'bad';
+  const [, a, b] = m;
+  if (!a && !b) return 'bad';
+  let start;
+  let end;
+  if (!a) {
+    const n = parseInt(b, 10);
+    if (!n) return 'bad';
+    start = Math.max(0, size - n);
+    end = size - 1;
+  } else {
+    start = parseInt(a, 10);
+    end = b === '' ? size - 1 : parseInt(b, 10);
+    if (start > end || start >= size) return 'bad';
+    end = Math.min(end, size - 1);
+  }
+  return { start, end, partial: true };
+}
+
+function mimeOf(fileRel) {
+  return MIME[path.extname(String(fileRel || '').toLowerCase())] || 'video/mp4';
+}
+
+/** 分块的 sha1（manifest 里给的就是 sha1，40 位 hex） */
+function sha1Of(buf) {
+  return crypto.createHash('sha1').update(buf).digest('hex');
+}
+
+function needLoginError() {
+  const e = new Error('还没有登录 Steam：在线播放要先用你的账号取内容，请先在设置里登录（或导入 Steam 凭据）');
+  e.needLogin = true;
+  return e;
+}
+
+async function fetchManifest(client, manifestId, servers, s) {
+  const steamjs = require('./steamjs');
+  let lastErr = null;
+  for (const server of servers) {
+    try {
+      return await steamjs.getManifestFrom(client, manifestId, server);
+    } catch (e) {
+      lastErr = e;
+    }
+  }
+  throw new Error(`取内容 manifest 失败（账号是否拥有 Wallpaper Engine 431960？）: ${lastErr ? lastErr.message : '无可用节点'}`);
+}
+
+/** 用 manifest 里的文件信息初始化会话 */
+async function setupFromFile(s, file, manifestId, servers, client) {
+  const dir = playDir(s.id);
+  fs.mkdirSync(dir, { recursive: true });
+  const rel = String(file.filename || '').replace(/\\/g, '/');
+  const chunks = normalizeChunks(file);
+  if (!chunks.length) throw new Error('manifest 里这个视频没有可下载的分块');
+
+  // 换了 manifest（条目被作者更新）就把旧缓存清掉重来
+  if (s.fh) { try { await s.fh.close(); } catch { /* ignore */ } s.fh = null; }
+  if (s.filePath) { try { fs.rmSync(s.filePath, { force: true }); } catch { /* ignore */ } }
+
+  s.fileRel = rel;
+  s.fileName = 'video' + (path.extname(rel).toLowerCase() || '.mp4');
+  s.filePath = path.join(dir, s.fileName);
+  s.size = num(file.size) || chunks.reduce((n, c) => n + c.size, 0);
+  s.chunks = chunks;
+  s.manifestId = String(manifestId);
+  s.done = new Set();
+  s.verified = new Set();
+  s.bytesDone = 0;
+  s.complete = false;
+  s.client = client;
+  s.servers = servers;
+  s.picker = new (require('./cdn').ServerPicker)(servers);
+
+  s.fh = await fsp.open(s.filePath, 'w+');
+  await s.fh.truncate(s.size);
+  writeMetaNow(s);
+}
+
+/** 读磁盘上的 meta 续上会话；文件对不上就返回 false 交给重新准备 */
+async function hydrateFromMeta(s, meta) {
+  const dir = playDir(s.id);
+  const filePath = path.join(dir, meta.fileName || 'video.mp4');
+  let st = null;
+  try { st = fs.statSync(filePath); } catch { /* ignore */ }
+  const valid = st && st.isFile() && st.size === Number(meta.size);
+  s.fileRel = meta.fileRel;
+  s.fileName = meta.fileName;
+  s.filePath = filePath;
+  s.size = Number(meta.size);
+  s.chunks = meta.chunks.map((c) => ({ offset: parseInt(c.offset, 10), size: parseInt(c.size, 10), sha: String(c.sha) }));
+  s.manifestId = meta.manifestId || '';
+  s.title = meta.title || s.title;
+  s.preview = meta.preview || s.preview;
+  s.done = new Set((meta.done || []).map(String));
+  // 磁盘上这些块的成色未知（可能是杀进程/断电留下的），播放时再逐个校验
+  s.verified = new Set();
+  s.bytesDone = s.chunks.filter((c) => s.done.has(String(c.offset))).reduce((n, c) => n + c.size, 0);
+  s.complete = s.done.size >= s.chunks.length;
+  if (!valid) { s.done = new Set(); s.bytesDone = 0; s.complete = false; }
+  if (s.done.size) {
+    try {
+      s.fh = await fsp.open(filePath, valid ? 'r+' : 'w+');
+      if (!valid) await s.fh.truncate(s.size);
+    } catch { s.fh = null; s.done = new Set(); s.bytesDone = 0; s.complete = false; }
+  }
+  return valid;
+}
+
+async function prepare(s) {
+  const dir = playDir(s.id);
+  adoptLegacy(s, dir);
+  fs.mkdirSync(dir, { recursive: true });
+  const meta = readMeta(dir);
+  if (meta) {
+    await hydrateFromMeta(s, meta);
+    if (s.complete) return; // 已经整份缓存好了，完全不需要联网
+  }
+
+  const steamjs = require('./steamjs');
+  const packjob = require('./packjob');
+  const cdn = require('./cdn');
+  const token = steamjs.readToken();
+  if (!token || !token.refreshToken) throw needLoginError();
+
+  const log = () => {};
+  // 用共享连接取详情。这里设一个宽松的 30s 超时：Steam 正常响应远快于这个，
+  // 但手机上切网（Wi-Fi↔5G↔VPN）容易让 CM 连接「半死」——socket 还在、请求却一直不回包，
+  // 之前无超时就会卡死在「正在连接 Steam」。超时就主动断开重连、再试一次。
+  let client = await packjob.getSharedClient(log);
+  let details;
+  try {
+    details = await withTimeout(steamjs.getPublishedFileDetails(client, [s.id]), DETAIL_TIMEOUT_MS, '取壁纸详情超时');
+  } catch (e) {
+    if (!e.timeout) throw e;
+    try { packjob.resetSharedClient(); } catch { /* ignore */ }
+    client = await packjob.getSharedClient(log);
+    details = await withTimeout(steamjs.getPublishedFileDetails(client, [s.id]), DETAIL_TIMEOUT_MS, '取壁纸详情超时');
+  }
+  const d = details && details[0];
+  if (!d) throw new Error('条目不存在、不可见，或详情接口异常');
+  s.title = s.title || d.title || '';
+  s.preview = s.preview || d.preview_url || '';
+
+  const manifestId = String(d.hcontent_file || '');
+  if (!manifestId) throw new Error('条目没有内容 manifest（可能不是标准工坊物品）');
+
+  // meta 里的 manifest 没变就直接用本地分块表，省掉一次 manifest 请求；
+  // 但还没下完时要补上下载所需的内容节点（否则续下的分块没地方取）
+  if (s.log) s.log(`prepare：${s.chunks && s.chunks.length && s.manifestId === manifestId ? '复用本地分块表' : '重新取 manifest'}`);
+  if (s.chunks && s.chunks.length && s.manifestId === manifestId) {
+    if (!s.complete) {
+      const servers = await cdn.getOrderedServers(client, { onLog: log });
+      if (!servers.length) throw new Error('拿不到 Steam 内容服务器列表');
+      await prewarmKey(client, s);
+      s.client = client;
+      s.servers = servers;
+      s.picker = new cdn.ServerPicker(servers);
+    }
+    return;
+  }
+
+  const servers = await cdn.getOrderedServers(client, { onLog: log });
+  if (!servers.length) throw new Error('拿不到 Steam 内容服务器列表');
+  await prewarmKey(client, s);
+  const manifest = await fetchManifest(client, manifestId, servers, s);
+  const file = pickVideoFile(manifest && manifest.files);
+  if (!file) throw new Error('这个条目里没有视频文件，不是视频壁纸');
+  await setupFromFile(s, file, manifestId, servers, client);
+}
+
+/**
+ * 预热 depot 解密密钥。
+ * steam-user 的 downloadChunk 每次都要 key + CDN token，第一次是同步发 CM 请求；
+ * 播放一开就是 8 路并发取块，等于 8 个请求同时打上去，很容易被 CM 回一个 Fail，
+ * 之前真机上「分块重试：xxx 失败（Fail）」成片出现就是这么来的。
+ * 这里在会话就绪前串行拿到一次，后面各块直接吃缓存。
+ */
+async function prewarmKey(client, s) {
+  const steamjs = require('./steamjs');
+  const tryOnce = () => client.getDepotDecryptionKey(steamjs.APP_ID, steamjs.DEPOT_ID);
+  try {
+    await tryOnce();
+    if (s && s.log) s.log('depot 解密密钥就绪');
+    return true;
+  } catch (e) {
+    if (s && s.log) s.log(`depot 密钥预热失败（${e.message}${e.eresult !== undefined ? ' EResult=' + e.eresult : ''}）`);
+    // 会话「半死」时 CM 会直接回 Fail：断开重连一次再试（只做一次，避免反复踢登录）
+    if (s && !s.keyReset) {
+      s.keyReset = true;
+      if (s.log) s.log('密钥失败，重连 Steam 后再试一次');
+      await resetClientForPlayback(s);
+      try {
+        const c2 = s.client;
+        await c2.getDepotDecryptionKey(steamjs.APP_ID, steamjs.DEPOT_ID);
+        if (s.log) s.log('重连后 depot 解密密钥就绪');
+        return true;
+      } catch (e2) {
+        if (s.log) s.log(`重连后仍失败（${e2.message}${e2.eresult !== undefined ? ' EResult=' + e2.eresult : ''}）`);
+        if (s.diag) s.diag.push(`重连后密钥仍失败 ${e2.message}${e2.eresult !== undefined ? ' EResult=' + e2.eresult : ''}`);
+      }
+    }
+    return false;
+  }
+}
+
+/** 打开（或复用）某个条目的播放会话 */
+async function openSession(id) {
+  const key = String(id);
+  const cur = sessions.get(key);
+  if (cur && cur.state === 'ready') {
+    cur.lastTouch = Date.now();
+    return cur;
+  }
+  if (cur && cur.opening) return cur.opening;
+
+  const s = cur || {
+    id: key, state: 'opening', title: '', preview: '', size: 0,
+    chunks: [], done: new Set(), verified: new Set(), inflight: new Map(), pend: new Map(), bytesDone: 0,
+    activeFg: 0, activeBg: 0, pumping: false,
+    complete: false, fh: null, lastTouch: Date.now(),
+  };
+  // 老会话（同进程复用）也补齐调度字段
+  if (!s.pend) s.pend = new Map();
+  if (!s.inflight) s.inflight = new Map();
+  if (!s.verified) s.verified = new Set();
+  if (!s.activeFg) s.activeFg = 0;
+  if (!s.activeBg) s.activeBg = 0;
+  if (!s.logLines) s.logLines = [];
+  if (!s.diag) s.diag = [];
+  if (!s.log) s.log = (line) => {
+    // 环形缓冲：只留最近 12 条，给播放页显示用
+    s.logLines.push(`${new Date().toTimeString().slice(0, 8)} ${line}`);
+    if (s.logLines.length > 20) s.logLines.shift();
+  };
+  s.state = 'opening';
+  s.lastTouch = Date.now();
+  sessions.set(key, s);
+  const opening = withTimeout(prepare(s), OPEN_TIMEOUT_MS,
+    '连接 Steam 超时（网络或加速器问题），点重试再试一次')
+    .then(() => {
+      s.state = 'ready';
+      s.opening = null;
+      // 一就绪就开始后台全量缓存：不占前台带宽，但播完这遍文件就齐了
+      enqueueFullCache(s);
+      // 已经「整份缓存」的老文件也要过一遍 sha：坏块剔掉重新下，别让花屏留在盘上
+      if (s.complete) bgVerify(s);
+      return s;
+    })
+    .catch((e) => {
+      s.state = 'error';
+      s.opening = null;
+      sessions.delete(key);
+      if (s.fh) { try { s.fh.close(); } catch { /* ignore */ } s.fh = null; }
+      throw e;
+    });
+  s.opening = opening;
+  return opening;
+}
+
+function getSession(id) {
+  return sessions.get(String(id)) || null;
+}
+
+/**
+ * 分块调度器：前台 / 后台两条道，共用一个并发闸。
+ *
+ * 为什么不是「await 一块、再 await 下一块」：
+ *   一块 1MB，弱网下拿到一块要等一整个 RTT（几十到几百毫秒），串行下载的总耗时是 RTT×块数。
+ *   几百 MB 的高分辨率视频就是上千次 RTT —— 这才是「大视频一卡一卡」的真正原因。
+ *   所以：播放要的块高优并行、后面几块提前排上（READAHEAD + SEEK_AHEAD），
+ *   空闲带宽拿去把整个文件缓存下来（prio 0）。看完一次就是完整本地文件，第二次本地直读。
+ */
+function makeJob(chunk, prio) {
+  return { chunk, prio, waiters: [] };
+}
+
+function waitJob(job) {
+  return new Promise((resolve, reject) => job.waiters.push({ resolve, reject }));
+}
+
+function settleJob(job, err) {
+  const ws = job.waiters || [];
+  job.waiters = [];
+  for (const w of ws) { if (err) w.reject(err); else w.resolve(); }
+}
+
+/** 同优先级里取 offset 最小的：顺序读盘最省，也让「播一遍」变成「连续缓存」 */
+function takeJob(s, prio) {
+  let best = null;
+  for (const job of s.pend.values()) {
+    if (job.prio !== prio) continue;
+    if (!best || job.chunk.offset < best.chunk.offset) best = job;
+  }
+  if (best) s.pend.delete(String(best.chunk.offset));
+  return best;
+}
+
+function pump(s) {
+  if (!s.pend || s.pumping) return;
+  s.pumping = true;
+  try {
+    while (s.pend.size) {
+      if (s.activeFg + s.activeBg >= CHUNK_CONCURRENCY) break;
+      let job = s.activeFg < FG_LANES ? takeJob(s, 1) : null;
+      if (!job && s.activeBg < BG_LANES) job = takeJob(s, 0);
+      if (!job) break;
+      runJob(s, job);
+    }
+  } finally {
+    s.pumping = false;
+  }
+}
+
+function runJob(s, job) {
+  const fg = job.prio === 1;
+  if (fg) s.activeFg += 1; else s.activeBg += 1;
+  const key = String(job.chunk.offset);
+  const chunk = job.chunk;
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    if (fg) s.activeFg -= 1; else s.activeBg -= 1;
+    pump(s);
+  };
+
+  if (s.done.has(key)) { settleJob(job, null); release(); return; }
+
+  s.inflight.set(key, job);
+  downloadChunk(s, chunk)
+    .then(async (data) => {
+      if (!data || !data.length) throw new Error('内容分块为空');
+      if (!s.fh) s.fh = await fsp.open(s.filePath, 'r+');
+      await s.fh.write(data, 0, data.length, chunk.offset);
+      s.done.add(key);
+      s.verified.add(key);   // downloadChunk 已校验过 sha，从磁盘再读时不用重复算
+      s.bytesDone += chunk.size;
+      if (s.done.size >= s.chunks.length) {
+        s.complete = true;
+        // 队列里剩下的（理论上已全被 done 覆盖）也要放行，别让等着的请求永远挂住
+        for (const j of s.pend.values()) settleJob(j, null);
+        s.pend.clear();
+      }
+      saveSoon(s);
+      settleJob(job, null);
+    })
+    .catch((e) => { settleJob(job, e); })
+    .finally(() => {
+      s.inflight.delete(key);
+      release();
+    });
+}
+
+/** 要一块数据：已在飞就等它，已在队列就提优先级，都没有就排上 */
+function requestChunk(s, chunk, prio) {
+  const key = String(chunk.offset);
+  if (s.done.has(key)) return Promise.resolve();
+  const flying = s.inflight && s.inflight.get(key);
+  if (flying) return waitJob(flying);
+  const queued = s.pend.get(key);
+  if (queued) {
+    if (prio > queued.prio) { queued.prio = prio; pump(s); }
+    return waitJob(queued);
+  }
+  const job = makeJob(chunk, prio);
+  s.pend.set(key, job);
+  pump(s);
+  return waitJob(job);
+}
+
+function ensureChunk(s, chunk, prio) {
+  return requestChunk(s, chunk, prio == null ? 1 : prio);
+}
+
+/** 只排队不等待：把 [from, from+n) 的分块提前排上，下标自动截断 */
+function prefetch(s, from, n, prio) {
+  if (!s.pend || s.complete) return;
+  const upto = Math.min(s.chunks.length, from + n);
+  for (let i = Math.max(0, from); i < upto; i++) {
+    const c = s.chunks[i];
+    if (!c) continue;
+    const key = String(c.offset);
+    if (s.done.has(key) || (s.inflight && s.inflight.has(key))) continue;
+    const q = s.pend.get(key);
+    if (q) { if (prio > q.prio) q.prio = prio; continue; }
+    s.pend.set(key, makeJob(c, prio));
+  }
+  pump(s);
+}
+
+/** 把整个文件剩下的块全排进后台队列：播一遍就攒成完整缓存，下次不用联网 */
+function enqueueFullCache(s) {
+  if (!s.pend || !s.chunks.length || s.complete || !s.client || !s.servers) return;
+  for (const c of s.chunks) {
+    const key = String(c.offset);
+    if (s.done.has(key) || s.pend.has(key) || (s.inflight && s.inflight.has(key))) continue;
+    s.pend.set(key, makeJob(c, 0));
+  }
+  pump(s);
+}
+
+/**
+ * 第一次取块彻底失败时做一次自查，把结论写进播放页日志。
+ * steam-user 的 downloadChunk 在失败时只会给一句 eresult 名字（比如 "Fail"），
+ * 看不出是解密密钥、CDN token 还是节点字段的问题，这里逐项探一遍。
+ */
+async function diagnose(s) {
+  if (s.diagDone) return;
+  s.diagDone = true;
+  try {
+    const steamjs = require('./steamjs');
+    const logged = !!(s.client && s.client.steamID);
+    if (s.log) s.log(`诊断：客户端${logged ? '已登录' : '未登录'}，候选节点 ${s.servers ? s.servers.length : 0} 个`);
+    if (s.servers && s.servers[0] && s.log) {
+      const srv = s.servers[0];
+      s.log(`节点字段 ${Object.keys(srv).join(',')} · host=${srv.Host} tokenauth=${srv.usetokenauth}`);
+    }
+    if (s.chunks && s.chunks[0] && s.log) {
+      const c = s.chunks[0];
+      s.log(`首块 sha(${typeof c.sha})=${String(c.sha).slice(0, 10)} size=${c.size}`);
+    }
+    try {
+      await s.client.getDepotDecryptionKey(steamjs.APP_ID, steamjs.DEPOT_ID);
+      if (s.log) s.log('诊断：depot 解密密钥可用');
+      s.diag.push('depot 密钥可用');
+    } catch (e) {
+      if (s.log) s.log(`诊断：depot 密钥失败（${e.message}${e.eresult !== undefined ? ' EResult=' + e.eresult : ''}）`);
+      s.diag.push(`depot 密钥失败 ${e.message}${e.eresult !== undefined ? ' EResult=' + e.eresult : ''}`);
+      // 再看一眼 Steam 到底回了什么：直发一次 ClientGetDepotDecryptionKey 把响应体读出来
+      try {
+        const SteamUser = require('steam-user');
+        const EMsg = SteamUser.EMsg || require('steam-user/enums/EMsg.js');
+        const body = await new Promise((resolve) => {
+          const timer = setTimeout(() => resolve({ timeout: true }), 10000);
+          s.client._send(EMsg.ClientGetDepotDecryptionKey, { depot_id: steamjs.DEPOT_ID, app_id: steamjs.APP_ID }, (b) => {
+            clearTimeout(timer);
+            resolve(b || { empty: true });
+          });
+        });
+        {
+          const keys = Object.keys(body || {}).slice(0, 8).join(',');
+          const line = `CM 原始响应 eresult=${body && body.eresult} 字段=${keys}${body && body.timeout ? '（超时无响应）' : ''}`;
+          if (s.log) s.log('诊断：' + line);
+          s.diag.push(line);
+        }
+      } catch (e2) {
+        if (s.log) s.log('诊断：直发请求异常 ' + (e2 && e2.message));
+      }
+    }
+  } catch (e) {
+    if (s.log) s.log('诊断异常：' + (e && e.message));
+  }
+}
+
+function chunkOnce(s, chunk) {
+  const steamjs = require('./steamjs');
+  return new Promise((resolve, reject) => {
+    let tries = 0;
+    let sameNode = 0;
+    let timer = null;
+    let lastErr = null;
+    const clear = () => { if (timer) { clearTimeout(timer); timer = null; } };
+    const attempt = () => {
+      const server = s.picker && s.picker.next();
+      if (!server) { clear(); return reject(lastErr || new Error('没有可用的内容服务器')); }
+      dropIdleIfStale();
+      let settled = false;
+      timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        clear();
+        // 弱网下长时间没回音 = 这个节点走不通，换一个接着来
+        if (s.picker) s.picker.fail(server);
+        tries += 1;
+        if (tries < CHUNK_RETRY) return attempt();
+        reject(new Error('内容分块下载超时（当前网络太慢）'));
+      }, CHUNK_TIMEOUT_MS);
+      s.client.downloadChunk(steamjs.APP_ID, steamjs.DEPOT_ID, chunk.sha, server, (err, data) => {
+        if (settled) return;
+        settled = true;
+        clear();
+        lastChunkAt = Date.now();
+        if (!err && data && data.length && (!chunk.sha || sha1Of(data) === chunk.sha)) {
+          resolve(data);
+          return;
+        }
+        // 连接被对端回收：节点没问题，清掉闲置连接原地再来一次，别把它判死
+        if (err && staleSocketError(err) && sameNode < 3) {
+          sameNode += 1;
+          tries += 0;
+          if (s.log) s.log(`分块重连：${server.Host || '?'} 连接已失效（${err.message}），重建连接重试`);
+          return attempt();
+        }
+        lastErr = err || new Error('内容分块校验失败（CDN 返回的数据不完整）');
+        if (s.log) s.log(`分块重试：${server.Host || '?'} 失败（${lastErr.message}），换下一台节点`);
+        // 数据对不上 sha 也算这台节点这一轮不行
+        if (s.picker) s.picker.fail(server);
+        tries += 1;
+        if (tries < CHUNK_RETRY) return attempt();
+        if (s.log) s.log(`分块彻底失败：${lastErr && lastErr.message}${lastErr && lastErr.eresult !== undefined ? ' EResult=' + lastErr.eresult : ''}`);
+        diagnose(s).catch(() => {});
+        reject(lastErr);
+      });
+    };
+    attempt();
+  });
+}
+
+/**
+ * 重连一次再取块。
+ * steam-user 拉 depot 密钥走的是 CM 长连接；手机切网/挂加速器时这条连接会「半死」
+ * —— Web API（取详情、manifest）还通，CM 请求却被回一个 Fail(EResult=2)，
+ * 于是分块全挂、界面永远在拉流。这里在整块彻底失败后强制重连一次，再取一遍。
+ */
+async function resetClientForPlayback(s) {
+  try {
+    const packjob = require('./packjob');
+    const cdn = require('./cdn');
+    packjob.resetSharedClient();
+    const client = await packjob.getSharedClient(() => {});
+    s.client = client;
+    await prewarmKey(client, s);
+    const servers = await cdn.getOrderedServers(client, {});
+    if (servers.length) {
+      s.servers = servers;
+      s.picker = new cdn.ServerPicker(servers);
+    }
+    if (s.log) s.log(`已重连 Steam 并重新排序节点（${servers.length} 个）`);
+  } catch (e) {
+    if (s.log) s.log(`重连 Steam 失败：${e && e.message}`);
+  }
+}
+
+function downloadChunk(s, chunk) {
+  return chunkOnce(s, chunk).catch(async (e) => {
+    // CM 连接「半死」只会回 eresult（"Fail"），这里给一次重连补救的机会
+    if (s.clientReset) {
+      if (s.resetPending) { try { await s.resetPending; } catch { /* ignore */ } }
+      throw e;
+    }
+    s.clientReset = true;
+    if (s.log) s.log(`分块获取失败（${e && e.message}），重连 Steam 后重试`);
+    s.resetPending = resetClientForPlayback(s);
+    await s.resetPending;
+    return chunkOnce(s, chunk);
+  });
+}
+
+async function readAt(s, pos, len) {
+  // 用 r+ 打开：同一句柄后面还要按 chunk 写入，别开成只读
+  if (!s.fh) s.fh = await fsp.open(s.filePath, 'r+');
+  const buf = Buffer.allocUnsafe(len);
+  const r = await s.fh.read(buf, 0, len, pos);
+  return buf.subarray(0, r.bytesRead);
+}
+
+/** 等响应流把缓冲吐出去（write 返回 false 时用，避免内存被没发走的分块撑爆） */
+function drain(res) {
+  return new Promise((resolve) => {
+    const done = () => { res.off('drain', done); res.off('close', done); resolve(); };
+    res.once('drain', done);
+    res.once('close', done);
+  });
+}
+
+/** 把 [start,end] 按分块边下边写出去 */
+async function streamRange(s, res, start, end, isClosed) {
+  let pos = start;
+  let idx = chunkIndexAt(s.chunks, start);
+  // 开门就把一批块排上：第一块还在路上时，后面几块已经在并行下载
+  prefetch(s, idx, SEEK_AHEAD_CHUNKS, 1);
+  while (pos <= end && !isClosed()) {
+    const c = s.chunks[idx];
+    if (!c) break;
+    const key = String(c.offset);
+    if (!s.done.has(key)) await ensureChunk(s, c, 1);
+    prefetch(s, idx + 1, READAHEAD_CHUNKS, 1);
+    const chunkBuf = await readChunkVerified(s, c);
+    if (isClosed()) return;
+    // 在整块里切出这一小段：播放器常按 64KB 一个 Range 来要，但读盘按整块更划算
+    const from = Math.max(pos, c.offset) - c.offset;
+    const to = Math.min(end, c.offset + c.size - 1) - c.offset;
+    if (to >= from) {
+      if (!res.write(chunkBuf.subarray(from, to + 1))) await drain(res);
+      pos = c.offset + to + 1;
+    }
+    idx += 1;
+  }
+}
+
+/**
+ * 读一整块并校验 sha。
+ *
+ * 磁盘上已有的块（上次没下完 / 来自 2.5.0 的老缓存）不一定可信：
+ * 进程被杀、断电、CDN 给过脏数据都可能留下坏块。这里读一次、算一次 sha，
+ * 对不上就把这块从 done 里剔掉重新下 —— 代价是每块多一次 sha1（1MB 约几毫秒），
+ * 换来的是「宁可慢一点，也不把人卡在花屏上」。
+ */
+async function readChunkVerified(s, c) {
+  const key = String(c.offset);
+  let buf = await readAt(s, c.offset, c.size);
+  if (s.verified.has(key)) return buf;
+  if (buf.length === c.size && sha1Of(buf) === c.sha) {
+    s.verified.add(key);
+    return buf;
+  }
+  // 坏块：抹掉重新拉
+  s.done.delete(key);
+  s.bytesDone = Math.max(0, s.bytesDone - c.size);
+  saveSoon(s);
+  await ensureChunk(s, c, 1);
+  buf = await readAt(s, c.offset, c.size);
+  if (buf.length === c.size && sha1Of(buf) === c.sha) {
+    s.verified.add(key);
+    return buf;
+  }
+  throw new Error('内容分块反复校验失败，当前网络给回的数据不可信');
+}
+
+/** 响应一个媒体请求（支持 Range / HEAD，边下边播的核心入口） */
+async function serveMedia(id, req, res) {
+  const s = await openSession(id);
+  s.lastTouch = Date.now();
+  const total = s.size;
+  const range = parseRange(req.headers.range, total);
+  if (range === 'bad') {
+    res.writeHead(416, { 'Content-Range': `bytes */${total}`, 'Accept-Ranges': 'bytes' });
+    return res.end();
+  }
+  const start = range ? range.start : 0;
+  const end = range ? range.end : total - 1;
+  const headers = {
+    'Content-Type': mimeOf(s.fileRel),
+    'Content-Length': String(end - start + 1),
+    'Accept-Ranges': 'bytes',
+    'Cache-Control': 'private, max-age=600',
+  };
+  if (range) headers['Content-Range'] = `bytes ${start}-${end}/${total}`;
+  res.writeHead(range ? 206 : 200, headers);
+  if (req.method === 'HEAD') return res.end();
+
+  // 只能认 res 的 close / req 的 aborted。
+  // 注意：GET 没有请求体，Node 14+ 在消息解析完就会给 req 发 'close'，
+  // 之前用它当「客户端断开」，结果流刚开始就被当成已关闭，一个字节都不往外写
+  // —— 现象就是未缓存视频永远停在“正在拉流”，而已缓存的（走 createReadStream）正常。
+  let closed = false;
+  res.on('close', () => { closed = true; });
+  req.on('aborted', () => { closed = true; });
+
+  try {
+    if (s.complete) {
+      fs.createReadStream(s.filePath, { start, end }).on('error', () => {
+        try { res.destroy(); } catch { /* ignore */ }
+      }).pipe(res);
+      return;
+    }
+    await streamRange(s, res, start, end, () => closed);
+    if (!closed) res.end();
+  } catch (e) {
+    s.lastError = e && e.message ? e.message : String(e);
+    if (s.log) s.log(`拉流失败：${s.lastError}`);
+    if (s.diag) s.diag.push(`拉流失败：${s.lastError}`);
+    // 分块失败时只能断开：浏览器会按原 Range 重试，换个节点接着来
+    if (!closed) {
+      try { res.destroy(); } catch { /* ignore */ }
+    }
+  }
+}
+
+/** 后台把整份缓存过的文件逐块校验一遍；发现坏块就剔掉重新下 */
+async function bgVerify(s) {
+  if (s.verifying) return;
+  s.verifying = true;
+  try {
+    for (const c of s.chunks.slice()) {
+      if (!sessions.has(s.id)) return; // 会话被关了就别继续读盘
+      const key = String(c.offset);
+      if (s.verified.has(key) || !s.done.has(key)) continue;
+      let buf;
+      try { buf = await readAt(s, c.offset, c.size); } catch { return; }
+      if (buf.length === c.size && sha1Of(buf) === c.sha) { s.verified.add(key); continue; }
+      // 坏块：撤销 done，重新排队；这时 complete 也要退回去，UI 才显示「后台缓存中」
+      s.done.delete(key);
+      s.bytesDone = Math.max(0, s.bytesDone - c.size);
+      s.complete = false;
+      saveSoon(s);
+      requestChunk(s, c, 0).catch(() => {});
+    }
+  } finally {
+    s.verifying = false;
+  }
+}
+
+/** 给页面用的状态摘要 */
+function metaOf(s) {
+  return {
+    ok: true,
+    id: s.id,
+    title: s.title || '',
+    preview: s.preview || '',
+    size: s.size,
+    bytes: Math.min(s.bytesDone, s.size),
+    complete: !!s.complete,
+    caching: !s.complete && !!(s.pend && s.pend.size),
+    // 最近一次「边下边播」失败的原因：让播放端能给出真实原因，而不是干转圈
+    lastError: s.lastError || '',
+    log: (s.logLines || []).slice(-12),
+    diag: (s.diag || []).slice(-3),
+    file: s.fileRel || '',
+  };
+}
+
+async function closeSession(s) {
+  if (s.fh) { try { await s.fh.close(); } catch { /* ignore */ } s.fh = null; }
+  if (s.saveTimer) { clearTimeout(s.saveTimer); s.saveTimer = null; writeMetaNow(s); }
+}
+
+async function sweep() {
+  const now = Date.now();
+  for (const [key, s] of sessions) {
+    if (s.state === 'opening') continue;
+    // 还没缓存完就先不收：让后台缓存一路跑到底（用户明确要「尽量全量缓存」）。
+    // 顺手把上一轮失败 / 因为断网漏掉的块重新排上，等网络回来自己就补齐了。
+    if (!s.complete && s.client && s.servers) {
+      enqueueFullCache(s);
+      continue;
+    }
+    if (now - (s.lastTouch || 0) < IDLE_CLOSE_MS) continue;
+    sessions.delete(key);
+    await closeSession(s);
+  }
+}
+
+const sweeper = setInterval(sweep, SWEEP_MS);
+if (sweeper.unref) sweeper.unref();
+
+// ---------- 音频兜底：视频里的音轨平台解不了时，用内置 ffmpeg 抽成 AAC ----------
+// 原生播放器（Media3）硬解失败会先回退软解；软解也解不了音轨时（少数 vorbis/opus/ac3 之类），
+// 客户端来要这一份「只含音轨」的 m4a，画面照常播、声音从这条流走。
+const audioJobs = new Map();
+
+/** 单文件按 Range 输出（音频兜底专用，内容已经在本地） */
+function serveFileRange(req, res, file, contentType) {
+  let st = null;
+  try { st = fs.statSync(file); } catch { /* ignore */ }
+  if (!st || !st.isFile() || st.size <= 0) {
+    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+    return res.end('Not Found');
+  }
+  const total = st.size;
+  const range = parseRange(req.headers.range, total);
+  if (range === 'bad') {
+    res.writeHead(416, { 'Content-Range': `bytes */${total}`, 'Accept-Ranges': 'bytes' });
+    return res.end();
+  }
+  const start = range ? range.start : 0;
+  const end = range ? range.end : total - 1;
+  const headers = {
+    'Content-Type': contentType,
+    'Content-Length': String(end - start + 1),
+    'Accept-Ranges': 'bytes',
+    'Cache-Control': 'private, max-age=600',
+  };
+  if (range) headers['Content-Range'] = `bytes ${start}-${end}/${total}`;
+  res.writeHead(range ? 206 : 200, headers);
+  if (req.method === 'HEAD') return res.end();
+  fs.createReadStream(file, { start, end })
+    .on('error', () => { try { res.destroy(); } catch { /* ignore */ } })
+    .pipe(res);
+}
+
+function startAudioJob(id, filePath, out) {
+  const done = () => audioJobs.delete(id);
+  audioJobs.set(id, true);
+  let cp = null;
+  try {
+    const ffmpeg = require('./video').findFfmpeg();
+    if (!ffmpeg) { done(); return; }
+    const tmp = `${out}.${Date.now()}.tmp`;
+    cp = require('child_process').spawn(ffmpeg, [
+      '-y', '-loglevel', 'error',
+      '-i', filePath,
+      '-vn', '-map', '0:a:0',
+      '-c:a', 'aac', '-b:a', '192k',
+      '-f', 'mp4', tmp,
+    ], { windowsHide: true });
+    cp.on('error', () => {
+      try { fs.rmSync(tmp, { force: true }); } catch { /* ignore */ }
+      done();
+    });
+    cp.on('close', (code) => {
+      try {
+        if (code === 0) fs.renameSync(tmp, out);
+        else fs.rmSync(tmp, { force: true });
+      } catch { /* ignore */ }
+      done();
+    });
+  } catch {
+    done();
+  }
+}
+
+/**
+ * GET /api/play/audio?id=…
+ * - 已经抽过：按 Range 直接给 m4a
+ * - 视频还没缓存完整 / 正在抽：202 + { preparing: true }，客户端过几秒再来
+ */
+async function serveAudioFallback(id, req, res) {
+  const s = await openSession(id);
+  s.lastTouch = Date.now();
+  const out = path.join(playDir(id), 'audio.m4a');
+  let ready = false;
+  try {
+    const st = fs.statSync(out);
+    ready = st.isFile() && st.size > 0;
+  } catch { ready = false; }
+  if (ready) return serveFileRange(req, res, out, 'audio/mp4');
+  const preparing = {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+  };
+  if (!s.complete) {
+    res.writeHead(202, preparing);
+    return res.end(JSON.stringify({ preparing: true, reason: 'cache-incomplete' }));
+  }
+  if (!audioJobs.has(id)) startAudioJob(id, s.filePath, out);
+  res.writeHead(202, preparing);
+  res.end(JSON.stringify({ preparing: true }));
+}
+
+/** 播放缓存的统计：列一下 <输出目录>/play 下每个条目占多大、缓存到多少 */
+function cacheList() {
+  const root = path.dirname(playDir('0'));
+  let names = [];
+  try { names = fs.readdirSync(root); } catch { return { root, total: 0, items: [] }; }
+  const items = [];
+  let total = 0;
+  for (const name of names) {
+    const dir = path.join(root, name);
+    let st;
+    try { st = fs.statSync(dir); } catch { continue; }
+    if (!st.isDirectory()) continue;
+    let bytes = 0;
+    let meta = {};
+    try { meta = JSON.parse(fs.readFileSync(path.join(dir, 'meta.json'), 'utf8')); } catch { /* ignore */ }
+    for (const f of ['video.mp4', 'audio.m4a', 'meta.json']) {
+      try { bytes += fs.statSync(path.join(dir, f)).size; } catch { /* ignore */ }
+    }
+    // 稀疏文件的 st.size 是逻辑长度（预分配过），真实占用要看「下完的分块」加总
+    const chunks = Array.isArray(meta.chunks) ? meta.chunks : [];
+    const done = new Set((meta.done || []).map((o) => String(o)));
+    let doneBytes = 0;
+    for (const c of chunks) if (done.has(String(c.offset))) doneBytes += Number(c.size) || 0;
+    const totalBytes = Number(meta.size) || 0;
+    items.push({
+      id: name,
+      title: meta.title || '',
+      size: totalBytes,
+      bytes: doneBytes,
+      complete: chunks.length > 0 && doneBytes >= totalBytes,
+      updatedAt: Number(meta.updatedAt) || st.mtimeMs || 0,
+    });
+    total += Math.max(bytes, doneBytes);
+  }
+  items.sort((a, b) => b.updatedAt - a.updatedAt);
+  return { root, total, items };
+}
+
+/** 删掉某个条目的播放缓存（在用的先把会话关掉、句柄释放再删） */
+async function clearCache(id) {
+  if (id !== undefined && id !== null) {
+    const key = String(id);
+    const s = sessions.get(key);
+    if (s) { try { await closeSession(s); } catch { /* ignore */ } sessions.delete(key); }
+    fs.rmSync(playDir(key), { recursive: true, force: true });
+    return true;
+  }
+  for (const [key, s] of Array.from(sessions)) {
+    try { await closeSession(s); } catch { /* ignore */ }
+    sessions.delete(key);
+  }
+  fs.rmSync(path.dirname(playDir('0')), { recursive: true, force: true });
+  return true;
+}
+
+module.exports = {
+  openSession, getSession, serveMedia, metaOf, closeSession,
+  pickVideoFile, parseRange, playDir, normalizeChunks,
+  serveAudioFallback, cacheList, clearCache,
+};

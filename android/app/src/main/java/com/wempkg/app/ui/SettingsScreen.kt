@@ -397,6 +397,53 @@ fun SettingsScreen(
                 }
             }
 
+            // ---- 播放缓存（在线播放时边下边播落盘的视频，会一直占空间）----
+            GlassPanel(Modifier.fillMaxWidth(), padding = PaddingValues(16.dp)) {
+                SectionTitle(t("播放缓存","Play cache"))
+                var cacheLoad by remember { mutableStateOf(true) }
+                var cacheBytes by remember { mutableStateOf(0L) }
+                var cacheCount by remember { mutableStateOf(0) }
+                var cacheBusy by remember { mutableStateOf(false) }
+
+                suspend fun loadCache() {
+                    val r = runCatching { Api.get("/api/play/cache") }.getOrNull()
+                    cacheLoad = false
+                    if (r == null) return
+                    cacheBytes = r.optLong("total", 0L)
+                    cacheCount = r.optJSONArray("items")?.length() ?: 0
+                }
+
+                LaunchedEffect(d.str("outputDir")) { loadCache() }
+
+                InfoRow(
+                    t("已占用","Used"),
+                    if (cacheLoad) t("读取中…","Loading…") else String.format("%.1f MB · %d 个视频", cacheBytes / 1048576.0, cacheCount),
+                )
+                Text(
+                    t("在线播放过的视频会完整缓存在输出目录的 play 下，方便下次秒开；清掉不影响已打包的 mpkg。","Videos you streamed are cached under play/ in the output folder for instant replay. Clearing does not touch packed mpkg files."),
+                    color = Glass.InkFaint,
+                    fontSize = 11.sp,
+                    modifier = Modifier.padding(top = 4.dp),
+                )
+                Spacer(Modifier.height(10.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    GlassButton(t("刷新","Refresh"), enabled = !cacheBusy) {
+                        cacheBusy = true
+                        scope.launch { loadCache(); cacheBusy = false }
+                    }
+                    GlassButton(t("清理全部","Clear all"), enabled = !cacheBusy && cacheCount > 0) {
+                        cacheBusy = true
+                        scope.launch {
+                            runCatching { Api.post("/api/play/cache", JSONObject().put("all", true)) }
+                                .onSuccess { hint = t("✔ 播放缓存已清空","✔ Play cache cleared") }
+                                .onFailure { hint = "✘ " + it.message }
+                            loadCache()
+                            cacheBusy = false
+                        }
+                    }
+                }
+            }
+
             // ---- 下载节点 ----
             GlassPanel(Modifier.fillMaxWidth(), padding = PaddingValues(16.dp)) {
                 SectionTitle(t("下载节点","Download nodes"))

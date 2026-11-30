@@ -126,6 +126,8 @@ object GlassBridge {
     var requestedTab by mutableStateOf<Int?>(null)
     /** 工坊上滑时隐藏底栏 */
     var navVisible by mutableStateOf(true)
+    /** 正在在线播放的条目：放最外层渲染，避开 safeDrawing padding 留下的白边 */
+    var playingItem by mutableStateOf<ShopItem?>(null)
 
     @JvmStatic
     fun gotoSettings() {
@@ -134,6 +136,10 @@ object GlassBridge {
 
     @JvmStatic
     fun onBack(): Boolean {
+        if (playingItem != null) {
+            playingItem = null
+            return true
+        }
         if (detailItem != null || detailId != null) {
             detailItem = null
             detailId = null
@@ -336,6 +342,10 @@ fun GlassApp(baseUrl: String) {
                         }
                     }
                 }
+            }
+            // 在线播放：画在最外层（不吃 safeDrawing padding），整屏铺满、不挡系统栏
+            GlassBridge.playingItem?.let { item ->
+                VideoPlayScreen(item) { GlassBridge.playingItem = null }
             }
             if (splashAlpha > 0f) {
                 Box(Modifier.fillMaxSize().graphicsLayer { alpha = splashAlpha }) {

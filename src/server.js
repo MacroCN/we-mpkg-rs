@@ -524,6 +524,77 @@ const server = http.createServer(async (req, res) => {
       const item = await workshop.getItemDetail(id);
       return json(res, 200, item);
     }
+    // 视频壁纸在线播放：真正的取流在下载中心（共享那条 Steam 连接），这里只做转发。
+    if (pn === '/api/play/cache' && req.method === 'GET') {
+      try {
+        const h = await hub();
+        const r = await dlhub.hubJson(h.port, 'GET', '/api/hub/play/cache', undefined, 30000);
+        return json(res, r.status, r.body);
+      } catch (e) {
+        return json(res, 502, { error: `下载中心不可用：${e.message}` });
+      }
+    }
+    if (pn === '/api/play/cache' && req.method === 'POST') {
+      let body = {};
+      try { body = await readJsonBody(req); } catch (e) { return json(res, 400, { error: `请求体不是合法 JSON：${e.message}` }); }
+      try {
+        const h = await hub();
+        const r = await dlhub.hubJson(h.port, 'POST', '/api/hub/play/cache', body, 30000);
+        return json(res, r.status, r.body);
+      } catch (e) {
+        return json(res, 502, { error: `下载中心不可用：${e.message}` });
+      }
+    }
+    if (pn === '/api/play/meta') {
+      let id;
+      try { id = guard.assertItemId(u.searchParams.get('id')); } catch (e) { return json(res, 400, { error: e.message }); }
+      try {
+        const h = await hub();
+        const r = await dlhub.hubJson(h.port, 'GET', `/api/hub/play/meta?id=${encodeURIComponent(id)}`, undefined, 110000);
+        return json(res, r.status, r.body);
+      } catch (e) {
+        return json(res, 502, { error: `下载中心不可用：${e.message}` });
+      }
+    }
+    if ((pn === '/api/play/video' || pn === '/api/play/audio') && (req.method === 'GET' || req.method === 'HEAD')) {
+      let id;
+      try { id = guard.assertItemId(u.searchParams.get('id')); } catch (e) { return json(res, 400, { error: e.message }); }
+      const tail = pn === '/api/play/video' ? 'video' : 'audio';
+      try {
+        const h = await hub();
+        const headers = {};
+        for (const k of ['range', 'if-range', 'accept', 'user-agent']) {
+          if (req.headers[k]) headers[k] = req.headers[k];
+        }
+        const proxy = http.request({
+          host: '127.0.0.1', port: h.port,
+          path: `/api/hub/play/${tail}?id=${encodeURIComponent(id)}`,
+          method: req.method, headers,
+        }, (up) => {
+          const out = {};
+          for (const k of ['content-type', 'content-length', 'content-range', 'accept-ranges', 'cache-control']) {
+            if (up.headers[k]) out[k.replace(/(^|-)(\w)/g, (m) => m.toUpperCase())] = up.headers[k];
+          }
+          res.writeHead(up.statusCode || 502, out);
+          up.pipe(res);
+        });
+        proxy.on('error', (e) => {
+          if (!res.headersSent) {
+            res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8' });
+            res.end(`下载中心不可用：${e.message}`);
+          } else { try { res.destroy(); } catch { /* ignore */ } }
+        });
+        // GET 没有请求体，req 的 'close' 在消息读完时就触发了（Node 14+），
+        // 拿它当“客户端断开”会在响应还没发出去时就把 upstream 拆掉 —— 只能认 res/aborted
+        res.on('close', () => { try { proxy.destroy(); } catch { /* ignore */ } });
+        req.on('aborted', () => { try { proxy.destroy(); } catch { /* ignore */ } });
+        proxy.end();
+        return;
+      } catch (e) {
+        res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8' });
+        return res.end(`下载中心不可用：${e.message}`);
+      }
+    }
     // 任务事件流：主服务按 SSE 转发下载中心的 /api/hub/events，页面用 EventSource 订阅，
     // 不再每秒轮询 /api/jobs。hub 断开时流会结束，浏览器 EventSource 自动重连。
     if (pn === '/api/events' && req.method === 'GET') {

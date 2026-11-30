@@ -785,6 +785,74 @@ function createServer({ hub, port = DEFAULT_PORT, host = '127.0.0.1', onShutdown
         if (!job || !job.result || !job.result.outFile) { res.writeHead(404); return res.end('Not Found'); }
         return sendFile(res, job.result.outFile);
       }
+      // 视频壁纸在线播放：直接抽 manifest 里的 mp4，按 Range 边下边播。
+      // 必须跑在下载中心这条共享 Steam 连接上：播放与下载不会各自开一条会话
+      // （Steam 不允许同一 refresh token 同时开两条 CM 会话）。
+      if (pn === '/api/hub/play/meta' && req.method === 'GET') {
+        let id;
+        try { id = guard.assertItemId(u.searchParams.get('id')); } catch (e) { return json(res, 400, { error: e.message }); }
+        const vp = require('./videoplay');
+        try {
+          const s = await vp.openSession(id);
+          return json(res, 200, vp.metaOf(s));
+        } catch (e) {
+          return json(res, e.needLogin ? 401 : 502, { error: e.message, needLogin: !!e.needLogin });
+        }
+      }
+      if (pn === '/api/hub/play/video' && (req.method === 'GET' || req.method === 'HEAD')) {
+        let id;
+        try { id = guard.assertItemId(u.searchParams.get('id')); } catch (e) { return json(res, 400, { error: e.message }); }
+        const vp = require('./videoplay');
+        try {
+          return await vp.serveMedia(id, req, res);
+        } catch (e) {
+          if (!res.headersSent) {
+            res.writeHead(e.needLogin ? 401 : 502, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+            return res.end(JSON.stringify({ error: e.message, needLogin: !!e.needLogin }));
+          }
+          try { res.destroy(); } catch { /* ignore */ }
+          return;
+        }
+      }
+      // 音频兜底：视频音轨平台解不了时，原生播放器来这里取「只含音轨」的 AAC；
+      // 用内置 ffmpeg 抽（视频还没缓存完就先回 202，客户端过几秒再来）。
+      if (pn === '/api/hub/play/audio' && (req.method === 'GET' || req.method === 'HEAD')) {
+        let id;
+        try { id = guard.assertItemId(u.searchParams.get('id')); } catch (e) { return json(res, 400, { error: e.message }); }
+        const vp = require('./videoplay');
+        try {
+          return await vp.serveAudioFallback(id, req, res);
+        } catch (e) {
+          if (!res.headersSent) {
+            res.writeHead(e.needLogin ? 401 : 502, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+            return res.end(JSON.stringify({ error: e.message, needLogin: !!e.needLogin }));
+          }
+          try { res.destroy(); } catch { /* ignore */ }
+          return;
+        }
+      }
+      // 播放缓存管理：列一下占了多大、清单个 / 清全部
+      if (pn === '/api/hub/play/cache' && req.method === 'GET') {
+        const vp = require('./videoplay');
+        try { return json(res, 200, vp.cacheList()); } catch (e) {
+          return json(res, 500, { error: e.message });
+        }
+      }
+      if (pn === '/api/hub/play/cache' && req.method === 'POST') {
+        let body = {};
+        try { body = JSON.parse((await readBody(req)) || '{}') || {}; } catch (e) {
+          return json(res, 400, { error: `请求体不是合法 JSON：${e.message}` });
+        }
+        const vp = require('./videoplay');
+        try {
+          const all = body.all === true;
+          const id = all ? undefined : guard.assertItemId(body.id);
+          await vp.clearCache(id);
+          return json(res, 200, { ok: true, cleared: all ? 'all' : id });
+        } catch (e) {
+          return json(res, 400, { error: e.message });
+        }
+      }
       if (pn === '/api/hub/cdn' && req.method === 'GET') {
         const cdn = require('./cdn');
         const cached = cdn.loadCached();
