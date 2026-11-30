@@ -763,9 +763,9 @@ fun GlassNavBar(
                 // 按 Kyant Backdrop 的语义：band = 弯折带高度（必须 ≤ 圆角半径），
                 // refract = 带内的最大位移。原来 9px 配 26dp 的带，等于只有最外一圈在动、中间全平，
                 // 看着就是"蒙了层膜"。现在带收窄到 14dp，位移和带同量级，弯折才拉得开。
-                refract = with(density) { 13.dp.toPx() } * pressMix,
+                refract = with(density) { 10.dp.toPx() } * pressMix,
                 refractZoom = 1f - 0.08f * pressMix,
-                chroma = 1.2f * pressMix,
+                chroma = 0.7f * pressMix,
                 // 法线镜面高光：拐角自然更亮，静置也有，鼓起来更强
                 refractSpec = 0f,
                 refractBand = 14.dp,
@@ -827,7 +827,7 @@ half4 main(float2 p) {
         // 看着像反光/拖影，而不是干净的折射
         half4 sa = content.eval(clamp(sp + tang * 1.3, float2(0.0, 0.0), res));
         half4 sb = content.eval(clamp(sp - tang * 1.3, float2(0.0, 0.0), res));
-        col = mix(col, (col + sa + sb) / 3.0, soft * 0.40);
+        col = mix(col, (col + sa + sb) / 3.0, soft * 0.18);
     }
 
     // 色散沿法线，方向与位移一致（不同波长折射角不同，方向必然相同）
