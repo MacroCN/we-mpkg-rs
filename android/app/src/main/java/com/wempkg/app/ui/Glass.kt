@@ -51,6 +51,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.asComposeRenderEffect
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -553,6 +554,7 @@ fun GlassNavBar(
             shadowDp = 16.dp,
             depth = true,
             edge = 0.45f,
+            refract = 0.10f,
         ) {
             // 药丸在底栏玻璃上的投影。药丸自己 Modifier.shadow 画出的影会被底栏的 clip 裁光，
             // 所以阴影只能画在底栏内容层里：几层外扩圆角矩形由内向外变淡，叠出柔边，再整体下移一点
@@ -596,6 +598,7 @@ fun GlassNavBar(
                 glow = maxOf(pressP, dragP),
                 // 边缘透镜常驻（凸玻璃的厚边），按下/拖动时再聚一点光
                 edge = 0.9f + 0.1f * maxOf(pressP, dragP),
+                refract = 0.20f + 0.06f * maxOf(pressP, dragP),
             ) {}
             Row(
                 Modifier
@@ -740,6 +743,40 @@ fun GlassNavBar(
 }
 
 /**
+ * 边缘折射用的 AGSL 着色器：圆角矩形有向距离场，越靠刃口把采样点向内收得越多，
+ * 于是边缘一带有真实的放大/弯折（凸透镜的厚边），并带一点 R/B 色散。
+ * 只在 Android 13+ 用；编译失败或旧设备直接退回「模糊 + 渐变边」。
+ */
+private val LENS_AGSL = """
+uniform shader content;
+uniform float2 res;
+uniform float radius;
+uniform float edgePx;
+uniform float strength;
+
+half4 main(float2 p) {
+    float2 c = res * 0.5;
+    float2 d = p - c;
+    float2 h = res * 0.5 - float2(radius, radius);
+    float2 q = abs(d) - h;
+    float sd = length(max(q, float2(0.0, 0.0))) + min(max(q.x, q.y), 0.0) - radius;
+    float t = clamp((-sd) / max(edgePx, 1.0), 0.0, 1.0);
+    float bend = strength * (1.0 - smoothstep(0.0, 1.0, t));
+    float2 sp = clamp(c + d * (1.0 - bend), float2(0.0, 0.0), res);
+    half4 col = content.eval(sp);
+    if (bend > 0.004) {
+        float off = bend * 2.2;
+        float2 dir = normalize(d + float2(0.0001, 0.0001));
+        half rr = content.eval(clamp(sp + dir * off, float2(0.0, 0.0), res)).r;
+        half bb = content.eval(clamp(sp - dir * off, float2(0.0, 0.0), res)).b;
+        col.r = mix(col.r, rr, 0.65);
+        col.b = mix(col.b, bb, 0.65);
+    }
+    return col;
+}
+""".trimIndent()
+
+/**
  * 液态玻璃面：底下的真实内容先模糊，再压一层极薄染色，最后描一圈刃口高光。
  *
  * 和 BiliPai 的 liquid glass 同一套结构（backdrop blur → tint → rim → 内容），
@@ -764,6 +801,8 @@ fun LiquidGlass(
     glow: Float = 0f,
     /** 0~1：边缘透镜（凸玻璃的厚边：上缘聚光、下缘折暗、再叠一圈方向性扫光） */
     edge: Float = 0f,
+    /** 0~1：真实折射强度（AGSL 把边缘背景放大 + 色散）；0 = 只画渐变边 */
+    refract: Float = 0f,
     content: @Composable BoxScope.() -> Unit,
 ) {
     val shape = RoundedCornerShape(radius)
@@ -849,14 +888,18 @@ fun LiquidGlass(
                 if (edge > 0.01f) {
                     // 厚边：凸透镜边缘把背景折进来——上缘聚光、中段透明、下缘折暗、最底再回一道亮；
                     // 用一圈宽 stroke 做，宽度就是“玻璃壁厚”
-                    val ringW = (w * 5.5f).coerceAtMost(r * 0.9f)
+                    val ringW = (w * 3.2f).coerceAtMost(r * 0.9f)
+                    // 多段色阶 + 更窄的带宽：把「一条硬边」摊成连续过渡
                     drawRoundRect(
                         brush = Brush.verticalGradient(
-                            0f to Color.White.copy(alpha = 0.42f * edge),
-                            0.28f to Color.White.copy(alpha = 0.10f * edge),
-                            0.62f to Color.Black.copy(alpha = 0.13f * edge),
-                            0.90f to Color.White.copy(alpha = 0.13f * edge),
-                            1f to Color.White.copy(alpha = 0.36f * edge),
+                            0f to Color.White.copy(alpha = 0.30f * edge),
+                            0.12f to Color.White.copy(alpha = 0.16f * edge),
+                            0.30f to Color.White.copy(alpha = 0.06f * edge),
+                            0.50f to Color.Transparent,
+                            0.70f to Color.Black.copy(alpha = 0.05f * edge),
+                            0.86f to Color.Black.copy(alpha = 0.10f * edge),
+                            0.95f to Color.White.copy(alpha = 0.10f * edge),
+                            1f to Color.White.copy(alpha = 0.26f * edge),
                         ),
                         topLeft = Offset(ringW / 2f, ringW / 2f),
                         size = Size(size.width - ringW, size.height - ringW),
@@ -866,12 +909,12 @@ fun LiquidGlass(
                     // 扫光：一圈方向性反射，左上那段最亮（光源在左上），右下补一点
                     drawRoundRect(
                         brush = Brush.sweepGradient(
-                            0f to Color.White.copy(alpha = 0.60f * edge),
-                            0.14f to Color.White.copy(alpha = 0.10f * edge),
-                            0.42f to Color.White.copy(alpha = 0.02f * edge),
-                            0.62f to Color.White.copy(alpha = 0.20f * edge),
-                            0.82f to Color.White.copy(alpha = 0.06f * edge),
-                            1f to Color.White.copy(alpha = 0.60f * edge),
+                            0f to Color.White.copy(alpha = 0.42f * edge),
+                            0.14f to Color.White.copy(alpha = 0.07f * edge),
+                            0.42f to Color.White.copy(alpha = 0.015f * edge),
+                            0.62f to Color.White.copy(alpha = 0.13f * edge),
+                            0.82f to Color.White.copy(alpha = 0.04f * edge),
+                            1f to Color.White.copy(alpha = 0.42f * edge),
                         ),
                         topLeft = Offset(w / 2f, w / 2f),
                         size = Size(size.width - w, size.height - w),
@@ -881,9 +924,9 @@ fun LiquidGlass(
                     // 厚边过曝线：贴着刃口内侧 1px 的亮线，把边缘“切”出来
                     drawRoundRect(
                         brush = Brush.verticalGradient(
-                            0f to Color.White.copy(alpha = 0.70f * edge),
-                            0.5f to Color.White.copy(alpha = 0.16f * edge),
-                            1f to Color.White.copy(alpha = 0.45f * edge),
+                            0f to Color.White.copy(alpha = 0.50f * edge),
+                            0.5f to Color.White.copy(alpha = 0.10f * edge),
+                            1f to Color.White.copy(alpha = 0.32f * edge),
                         ),
                         topLeft = Offset(w * 1.8f, w * 1.8f),
                         size = Size(size.width - w * 3.6f, size.height - w * 3.6f),
@@ -927,11 +970,43 @@ fun LiquidGlass(
             },
     ) {
         if (lens != null && android.os.Build.VERSION.SDK_INT >= 31) {
+            // 13+ 才谈得上「边缘透镜」：RuntimeShader 把圆角矩形边缘的背景整段放大并做色散。
+            // 之前只画渐变带，边界必然是一条硬线——这就是「边缘过渡生硬」的来源。
+            val lensShader = if (refract > 0f && android.os.Build.VERSION.SDK_INT >= 33) {
+                remember {
+                    runCatching { android.graphics.RuntimeShader(LENS_AGSL) }.getOrNull()
+                }
+            } else null
+            val radiusPx = with(density) { radius.toPx() }
+            val edgePx = with(density) { 16.dp.toPx() }
             Box(
                 Modifier
                     .matchParentSize()
                     .graphicsLayer {
-                        renderEffect = BlurEffect(blurPx, blurPx, TileMode.Clamp)
+                        var ae: android.graphics.RenderEffect? = android.graphics.RenderEffect.createBlurEffect(
+                            blurPx,
+                            blurPx,
+                            android.graphics.Shader.TileMode.CLAMP,
+                        )
+                        val sh = lensShader
+                        if (sh != null && size.width > 0f && size.height > 0f) {
+                            runCatching {
+                                sh.setFloatUniform("res", size.width, size.height)
+                                sh.setFloatUniform("radius", radiusPx)
+                                sh.setFloatUniform("edgePx", edgePx)
+                                sh.setFloatUniform("strength", refract)
+                                // 先模糊再折射：createChainEffect(outer, inner)
+                                ae = android.graphics.RenderEffect.createChainEffect(
+                                    android.graphics.RenderEffect.createRuntimeShaderEffect(sh, "content"),
+                                    android.graphics.RenderEffect.createBlurEffect(
+                                        blurPx,
+                                        blurPx,
+                                        android.graphics.Shader.TileMode.CLAMP,
+                                    ),
+                                )
+                            }
+                        }
+                        renderEffect = ae?.asComposeRenderEffect()
                     }
                     .drawBehind {
                         val o = origin

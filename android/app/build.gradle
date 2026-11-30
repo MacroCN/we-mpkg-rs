@@ -16,7 +16,7 @@ android {
         // 版本号由产物决定：CI 打 beta tag 时用 -PappVersionName=3.2.2-beta.7 注入，
         // 否则应用内检查更新只看到 "3.2.2"，会被判成「比同核心的 beta 更高」，永远查不到更新
         versionName(project.findProperty('appVersionName')?.toString() ?: "3.2.2")
-        versionCode(project.findProperty('appVersionCode')?.toString()?.toInt() ?: 145)
+        versionCode(project.findProperty('appVersionCode')?.toString()?.toInt() ?: 146)
         ndk {
             abiFilters 'arm64-v8a'
         }
