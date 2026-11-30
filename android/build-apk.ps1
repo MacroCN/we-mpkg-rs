@@ -87,7 +87,7 @@ Write-Host ("    libwempkg-node.so {0:N1} MB" -f ((Get-Item $shimSo).Length / 1K
 Write-Host "[3/5] 同步 JS 工程到 assets"
 if (Test-Path $assetsDir) { Remove-Item $assetsDir -Recurse -Force }
 New-Item -ItemType Directory -Path $assetsDir -Force | Out-Null
-foreach ($item in @('bin', 'src', 'public', 'package.json')) {
+foreach ($item in @('bin', 'src', 'package.json')) {
     $src = Join-Path $projRoot $item
     if (Test-Path $src) { Copy-Item -LiteralPath $src -Destination $assetsDir -Recurse -Force }
 }

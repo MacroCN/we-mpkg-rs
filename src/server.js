@@ -235,17 +235,14 @@ async function readJsonBody(req, fallback = {}) {
   }
 }
 
-function serveStatic(req, res, pathname) {
-  const rel = pathname === '/' ? '/index.html' : pathname;
-  const safe = path.normalize(path.join(config.PUBLIC_DIR, decodeURIComponent(rel)));
-  const publicRoot = path.resolve(config.PUBLIC_DIR);
-  if (safe !== publicRoot && !safe.startsWith(publicRoot + path.sep)) {
-    res.writeHead(403); return res.end('Forbidden');
-  }
-  fs.stat(safe, (err, st) => {
-    if (err || !st.isFile()) { res.writeHead(404); return res.end('Not Found'); }
-    res.writeHead(200, { 'Content-Type': MIME[path.extname(safe).toLowerCase()] || 'application/octet-stream' });
-    fs.createReadStream(safe).pipe(res);
+/**
+ * 3.2 起网页界面（public/）整体下线：这个端口只提供 /api/*，浏览器直接访问根路径给一句说明。
+ * 安卓端界面是 Compose，PC 端只走 CLI，不再有浏览器 UI。
+ */
+function noUi(res) {
+  return json(res, 404, {
+    error: 'web 界面已移除（3.2 起）',
+    hint: '这个端口只提供 /api/*；打包请用 node bin/wempkg.js 的命令行参数',
   });
 }
 
@@ -818,7 +815,7 @@ const server = http.createServer(async (req, res) => {
         return res.end(`下载中心不可用：${e.message}`);
       }
     }
-    return serveStatic(req, res, pn);
+    return noUi(res);
   } catch (e) {
     // 请求本身有问题（畸形 JSON、id 不合法等）回 400，别报成服务器错误
     if (e && e.statusCode === 400 && !res.headersSent) return json(res, 400, { error: e.message });
