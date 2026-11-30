@@ -67,6 +67,14 @@ fn peek_mip_v4(buf: &[u8], off: usize) -> bool {
     v == 1 && buf[off + 8] == b'{'
 }
 
+/// 严格版：param1=1、param2=2、紧跟 '{'
+fn peek_mip_v4_strict(buf: &[u8], off: usize) -> bool {
+    if off + 9 > buf.len() { return false; }
+    let a = i32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]);
+    let b = i32::from_le_bytes([buf[off + 4], buf[off + 5], buf[off + 6], buf[off + 7]]);
+    a == 1 && b == 2 && buf[off + 8] == b'{'
+}
+
 fn i32_at(buf: &[u8], off: usize) -> Result<i32, String> {
     if off + 4 > buf.len() {
         return Err("TEX 数据截断".into());
@@ -74,7 +82,45 @@ fn i32_at(buf: &[u8], off: usize) -> Result<i32, String> {
     Ok(i32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]))
 }
 
+/// mip 记录的布局：Auto 用结构探测，V3/V4 强制指定（自动解析失败时兜底重试）
+#[derive(Clone, Copy, PartialEq)]
+enum MipLayout {
+    Auto,
+    V3,
+    V4,
+}
+
 pub fn parse(buf: &[u8]) -> Result<Tex, String> {
+    // 依次尝试：结构探测 -> 强制 V3 -> 强制 V4。
+    // imageFormat >= 0 不代表一定带 condition 包裹（大量 TEXB0004 直通图仍是 V3 记录），
+    // 以前用 hint 强制 V4 会把宽度当 param1、把 lz4 读成乱码，导致整张直通大图转换失败、
+    // 原样留成 PNG 直通，手机 GPU 读不出（表现为「元素丢失」）。
+    let mut last = None;
+    for mode in [MipLayout::Auto, MipLayout::V3, MipLayout::V4] {
+        match parse_with(buf, mode) {
+            Ok(t) => {
+                if payload_image_ok(buf, &t) { return Ok(t); }
+                last = Some("直通图载荷与 imageFormat 不符（mip 布局探测错误）".to_string());
+            }
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(last.unwrap_or_else(|| "TEX 解析失败".into()))
+}
+
+/// 直通图载荷 magic 是否与 imageFormat 相符；压缩过/原始像素不判
+fn payload_image_ok(buf: &[u8], t: &Tex) -> bool {
+    if t.image_format < 0 { return true; }
+    let mip = match t.images.first().and_then(|ms| ms.first()) { Some(m) => m, None => return true };
+    if mip.lz4 == 1 || mip.start + 2 > buf.len() { return true; }
+    match t.image_format {
+        13 | 25 => buf[mip.start] == 0x89 && buf[mip.start + 1] == 0x50, // PNG / GIF
+        2 => buf[mip.start] == 0xFF && buf[mip.start + 1] == 0xD8,       // JPEG
+        _ => true,
+    }
+}
+
+fn parse_with(buf: &[u8], layout: MipLayout) -> Result<Tex, String> {
     if buf.len() < 32 {
         return Err("文件太小，不是 TEX".into());
     }
@@ -134,7 +180,12 @@ pub fn parse(buf: &[u8]) -> Result<Tex, String> {
     for _ in 0..image_count {
         let mip_count = i32_at(buf, off)?;
         off += 4;
-        let mip_v4 = mip_v4_hint || (cm == "TEXB0004" && peek_mip_v4(buf, off));
+        let mip_v4 = cm == "TEXB0004"
+            && match layout {
+                MipLayout::V4 => true,
+                MipLayout::V3 => false,
+                MipLayout::Auto => peek_mip_v4(buf, off) || (mip_v4_hint && peek_mip_v4_strict(buf, off)),
+            };
         if mip_count < 0 || mip_count > 64 {
             return Err(format!("mip 数异常: {}", mip_count));
         }

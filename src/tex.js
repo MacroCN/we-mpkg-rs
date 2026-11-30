@@ -122,7 +122,16 @@ function peekMipV4(buf, off) {
   }
 }
 
-function parseTex(buf) {
+/** 严格版：param1=1、param2=2、紧接着 '{'。只在结构探测没命中、但 hint 声称是 V4 时用 */
+function peekMipV4Strict(buf, off) {
+  try {
+    return buf.readInt32LE(off) === 1 && buf.readInt32LE(off + 4) === 2 && buf[off + 8] === 0x7b;
+  } catch {
+    return false;
+  }
+}
+
+function parseTexLayout(buf, mode) {
   if (!Buffer.isBuffer(buf) || buf.length < 32) throw new Error('文件太小，不是 TEX');
   const m1 = readNString(buf, 0);
   if (m1.value !== 'TEXV0005') throw new Error(`不是 TEX 文件（magic1=${m1.value}）`);
@@ -167,12 +176,19 @@ function parseTex(buf) {
   //   imageFormat = -1（原始像素 / MP4 老写法）是 V3 形态
   // 个别包会反着来，所以再按「前 4 字节是 1、紧跟 '{'」探一次。
   const mipV4Hint = cm.value === 'TEXB0004' && imageFormat !== FREE_IMAGE.UNKNOWN;
+  // 注意：imageFormat >= 0 不等于「一定带 condition 包裹」。实测有大量包
+  // （ImageMagick/WE 老版本导出的 TEXB0004 直通图）就是 imageFormat=13 但 mip
+  // 记录仍是 V3 形态（w,h,lz4,decomp,len）。以前 hint 直接 OR 上去会把这类包
+  // 的宽度当成 param1、把 lz4 读成乱码 -> 解析失败 -> 纹理原样保留 -> 手机上整张
+  // 大图失效（表现为「元素丢失」）。所以一律先按结构探测，探测不中才信 hint。
   const images = [];
   for (let i = 0; i < imageCount; i++) {
     const mipCount = buf.readInt32LE(off);
     off += 4;
     // 每张图各自探一次（同 rust 侧 peek_mip_v4）
-    const mipV4 = mipV4Hint || (cm.value === 'TEXB0004' && peekMipV4(buf, off));
+    const mipV4 = cm.value === 'TEXB0004'
+      && (mode === 'v4' ? true : mode === 'v3' ? false
+        : (peekMipV4(buf, off) || (mipV4Hint && peekMipV4Strict(buf, off))));
     if (mipCount < 0 || mipCount > 64) throw new Error(`mip 数异常: ${mipCount}`);
     const mips = [];
     for (let j = 0; j < mipCount; j++) {
@@ -212,6 +228,39 @@ function parseTex(buf) {
     container: { magic: cm.value, imageFormat, videoMp4 },
     images, framesStart: off, size: buf.length, valid: true,
   };
+}
+
+/** 直通图载荷 magic 是否与 imageFormat 相符（用来确认布局探测没选错） */
+function payloadLooksImage(buf, mip, imageFormat) {
+  if (imageFormat < 0 || !mip || mip.lz4 === 1) return true; // 压缩过/原始像素不判
+  const o = mip.offset;
+  if (imageFormat === FREE_IMAGE.PNG || imageFormat === FREE_IMAGE.GIF) {
+    return buf[o] === 0x89 && buf[o + 1] === 0x50;
+  }
+  if (imageFormat === FREE_IMAGE.JPEG) return buf[o] === 0xFF && buf[o + 1] === 0xD8;
+  return true;
+}
+
+/**
+ * 自动解析：先按结构探测，命中不了再试 V3 / V4 两种布局，
+ * 并用「载荷是不是 PNG/JPEG」兜底确认。宁可多解析两次，也不能把直通大图误判成坏包。
+ */
+function parseTex(buf) {
+  let lastErr = null;
+  for (const mode of [null, 'v3', 'v4']) {
+    try {
+      const t = parseTexLayout(buf, mode);
+      const mip = t.images[0] && t.images[0].mips[0];
+      if (mip && !payloadLooksImage(buf, mip, t.container.imageFormat)) {
+        lastErr = new Error('直通图载荷与 imageFormat 不符（mip 布局探测错误）');
+        continue;
+      }
+      return t;
+    } catch (e) {
+      lastErr = e;
+    }
+  }
+  throw lastErr || new Error('TEX 解析失败');
 }
 
 /** 分类：video / mobile / passthrough / dxt / raw / noimages / unknown */
