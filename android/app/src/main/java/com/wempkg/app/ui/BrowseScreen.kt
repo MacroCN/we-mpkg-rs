@@ -131,44 +131,54 @@ fun BrowseScreen() {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
+    // 解析逻辑单独拎出来：本地缓存与线上结果共用（缓存先上屏，冷启动不再干等网络）
+    val applyFilters: (JSONObject) -> Unit = { res ->
+        val labels = res.objOf("labels")
+        val groupLabel = mutableMapOf<String, String>()
+        val tagLabel = mutableMapOf<String, String>()
+        labels?.objOf("groups")?.let { o ->
+            val it = o.keys()
+            while (it.hasNext()) {
+                val k = it.next()
+                val v = o.optString(k)
+                if (v.isNotEmpty()) groupLabel[k] = v
+            }
+        }
+        labels?.objOf("tags")?.let { o ->
+            val it = o.keys()
+            while (it.hasNext()) {
+                val k = it.next()
+                val v = o.optString(k)
+                if (v.isNotEmpty()) tagLabel[k] = v
+            }
+        }
+        val arr = res.arrOf("groups")
+        groups = if (arr == null) emptyList() else (0 until arr.length()).mapNotNull { i ->
+            val g = arr.optJSONObject(i) ?: return@mapNotNull null
+            val name = g.str("name")
+            val tags = g.arrOf("tags")?.let { a ->
+                (0 until a.length()).mapNotNull { j ->
+                    val t = a.optJSONObject(j) ?: return@mapNotNull null
+                    val raw = t.str("name")
+                    if (raw.isBlank()) return@mapNotNull null
+                    val zh = tagLabel[raw] ?: tagZh(raw)
+                    zh to raw
+                }
+            } ?: emptyList()
+            if (name.isBlank() || tags.isEmpty()) null
+            else FilterGroup(name, groupLabel[name] ?: GROUP_ZH[name] ?: name, tags)
+        }
+    }
+
     LaunchedEffect(Unit) {
+        val prefs = context.getSharedPreferences("ui_prefs", android.content.Context.MODE_PRIVATE)
+        runCatching {
+            prefs.getString("filters_json", null)?.let { applyFilters(JSONObject(it)) }
+        }
         runCatching {
             val res = Api.get("/api/filters")
-            val labels = res.objOf("labels")
-            val groupLabel = mutableMapOf<String, String>()
-            val tagLabel = mutableMapOf<String, String>()
-            labels?.objOf("groups")?.let { o ->
-                val it = o.keys()
-                while (it.hasNext()) {
-                    val k = it.next()
-                    val v = o.optString(k)
-                    if (v.isNotEmpty()) groupLabel[k] = v
-                }
-            }
-            labels?.objOf("tags")?.let { o ->
-                val it = o.keys()
-                while (it.hasNext()) {
-                    val k = it.next()
-                    val v = o.optString(k)
-                    if (v.isNotEmpty()) tagLabel[k] = v
-                }
-            }
-            val arr = res.arrOf("groups")
-            groups = if (arr == null) emptyList() else (0 until arr.length()).mapNotNull { i ->
-                val g = arr.optJSONObject(i) ?: return@mapNotNull null
-                val name = g.str("name")
-                val tags = g.arrOf("tags")?.let { a ->
-                    (0 until a.length()).mapNotNull { j ->
-                        val t = a.optJSONObject(j) ?: return@mapNotNull null
-                        val raw = t.str("name")
-                        if (raw.isBlank()) return@mapNotNull null
-                        val zh = tagLabel[raw] ?: tagZh(raw)
-                        zh to raw
-                    }
-                } ?: emptyList()
-                if (name.isBlank() || tags.isEmpty()) null
-                else FilterGroup(name, groupLabel[name] ?: GROUP_ZH[name] ?: name, tags)
-            }
+            applyFilters(res)
+            runCatching { prefs.edit().putString("filters_json", res.toString()).apply() }
         }
     }
 

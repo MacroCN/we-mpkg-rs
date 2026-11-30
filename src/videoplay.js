@@ -638,7 +638,7 @@ async function diagnose(s) {
   }
 }
 
-function downloadChunk(s, chunk) {
+function chunkOnce(s, chunk) {
   const steamjs = require('./steamjs');
   return new Promise((resolve, reject) => {
     let tries = 0;
@@ -689,6 +689,46 @@ function downloadChunk(s, chunk) {
       });
     };
     attempt();
+  });
+}
+
+/**
+ * 重连一次再取块。
+ * steam-user 拉 depot 密钥走的是 CM 长连接；手机切网/挂加速器时这条连接会「半死」
+ * —— Web API（取详情、manifest）还通，CM 请求却被回一个 Fail(EResult=2)，
+ * 于是分块全挂、界面永远在拉流。这里在整块彻底失败后强制重连一次，再取一遍。
+ */
+async function resetClientForPlayback(s) {
+  try {
+    const packjob = require('./packjob');
+    const cdn = require('./cdn');
+    packjob.resetSharedClient();
+    const client = await packjob.getSharedClient(() => {});
+    s.client = client;
+    await prewarmKey(client, s);
+    const servers = await cdn.getOrderedServers(client, {});
+    if (servers.length) {
+      s.servers = servers;
+      s.picker = new cdn.ServerPicker(servers);
+    }
+    if (s.log) s.log(`已重连 Steam 并重新排序节点（${servers.length} 个）`);
+  } catch (e) {
+    if (s.log) s.log(`重连 Steam 失败：${e && e.message}`);
+  }
+}
+
+function downloadChunk(s, chunk) {
+  return chunkOnce(s, chunk).catch(async (e) => {
+    // CM 连接「半死」只会回 eresult（"Fail"），这里给一次重连补救的机会
+    if (s.clientReset) {
+      if (s.resetPending) { try { await s.resetPending; } catch { /* ignore */ } }
+      throw e;
+    }
+    s.clientReset = true;
+    if (s.log) s.log(`分块获取失败（${e && e.message}），重连 Steam 后重试`);
+    s.resetPending = resetClientForPlayback(s);
+    await s.resetPending;
+    return chunkOnce(s, chunk);
   });
 }
 
