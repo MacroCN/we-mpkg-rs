@@ -961,6 +961,7 @@ fun LiquidGlass(
                         size = Size(size.width, size.height),
                         cornerRadius = cr,
                     )
+                }
                 if (edge > 0.01f) {
                     // 真实玻璃的"边"不是一圈等宽的线：只有受光的那段弧被点亮，
                     // 两侧和底部边缘几乎看不见。所以这里全部改用扫描渐变，大部分角度 alpha=0。
