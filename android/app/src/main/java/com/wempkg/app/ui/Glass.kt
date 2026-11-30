@@ -886,6 +886,8 @@ fun LiquidGlass(
     refractSpec: Float = 0f,
     /** 边缘扭曲带宽度 */
     refractBand: Dp = 12.dp,
+    /** 刃口描边强度倍率：静置的药丸要压到 0.4 左右，否则在深色底上是一圈发光的环 */
+    rimAlpha: Float = 1f,
     content: @Composable BoxScope.() -> Unit,
 ) {
     val shape = RoundedCornerShape(radius)
