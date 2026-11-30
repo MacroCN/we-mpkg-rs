@@ -12,7 +12,6 @@
 const fs = require('fs');
 const path = require('path');
 const zip = require('./zip');
-const pkgformat = require('./pkgformat');
 
 function safeName(s) {
   return String(s || '').replace(/[\\/:*?"<>|\r\n\t]/g, '_').replace(/\s+/g, ' ').trim().slice(0, 80) || 'raw';
