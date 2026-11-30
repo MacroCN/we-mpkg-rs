@@ -11,6 +11,9 @@ const REPO = 'we-mpkg-rs';
 const API_LATEST = `https://api.github.com/repos/${OWNER}/${REPO}/releases/latest`;
 // beta 通道要翻列表：latest 只会给正式版，预发布全被挡在外面
 const API_LIST = `https://api.github.com/repos/${OWNER}/${REPO}/releases?per_page=30`;
+// 匿名访问 api.github.com 很容易吃 403（限流），应用内检查更新不能赌运气。
+// releases.atom 是公开网页源，不用 token、不限流，正式版和预发布都在里面。
+const FEED = `https://github.com/${OWNER}/${REPO}/releases.atom`;
 
 let cached = null; // { at, data }
 const TTL_MS = 6 * 60 * 60 * 1000;
@@ -76,6 +79,58 @@ function toRelease(j) {
   };
 }
 
+function decodeXml(s) {
+  return String(s || '')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&amp;/g, '&');
+}
+
+/** 按发布命名规则拼出 APK 直链（workflow 固定叫 we-mpkg-rs-android-<version>.apk） */
+function assetsForTag(tag, version) {
+  const name = `we-mpkg-rs-android-${version}.apk`;
+  const url = `https://github.com/${OWNER}/${REPO}/releases/download/${encodeURIComponent(tag)}/${name}`;
+  const list = [{ name, size: null, url }];
+  return { all: list, apk: list[0], portable: null, src: null };
+}
+
+async function fetchFeed() {
+  const body = await net.getText(FEED, { timeout: 12000, cookie: false });
+  const entries = [];
+  const re = /<entry>([\s\S]*?)<\/entry>/g;
+  let m;
+  while ((m = re.exec(body))) {
+    const e = m[1];
+    const idm = /<id>tag:github\.com,2008:Repository\/\d+\/([^<]+)<\/id>/.exec(e);
+    if (!idm) continue;
+    const tag = idm[1].trim();
+    const version = tag.replace(/^v/i, '');
+    const link = /<link[^>]*href="([^"]+)"/.exec(e);
+    const notes = /<content[^>]*>([\s\S]*?)<\/content>/.exec(e);
+    const updated = /<updated>([^<]+)<\/updated>/.exec(e);
+    entries.push({
+      tag,
+      name: tag,
+      version,
+      url: link ? link[1] : `https://github.com/${OWNER}/${REPO}/releases/tag/${tag}`,
+      notes: decodeXml(notes ? notes[1] : ''),
+      publishedAt: updated ? updated[1] : '',
+      prerelease: /-/.test(version),
+      assets: assetsForTag(tag, version),
+    });
+  }
+  if (!entries.length) throw new Error('releases.atom 里没有解析到版本');
+  return entries;
+}
+
+function newest(list) {
+  let best = null;
+  list.forEach((r) => { if (!best || compare(r.version, best.version) > 0) best = r; });
+  return best;
+}
+
 async function fetchStable() {
   const body = await net.getText(API_LATEST, { timeout: 12000, cookie: false });
   return toRelease(JSON.parse(body));
@@ -108,9 +163,19 @@ async function check({ force = false, channel = 'stable', current: clientVersion
   let release = null;
   let error = null;
   try {
-    release = ch === 'beta' ? await fetchBeta() : await fetchStable();
-  } catch (e) {
-    error = require('./errors').humanizeMessage(e);
+    // 先走 atom（无需鉴权、不限流），失败再回退 API
+    const feed = await fetchFeed();
+    release = ch === 'beta'
+      ? newest(feed.filter((r) => r.prerelease))
+      : newest(feed.filter((r) => !r.prerelease));
+    if (!release) throw new Error('atom 源里没有对应通道的版本');
+  } catch (e1) {
+    try {
+      release = ch === 'beta' ? await fetchBeta() : await fetchStable();
+      error = null;
+    } catch (e2) {
+      error = require('./errors').humanizeMessage(e2) || require('./errors').humanizeMessage(e1);
+    }
   }
 
   const data = {
