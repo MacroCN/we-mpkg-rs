@@ -12,11 +12,15 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -30,7 +34,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -212,7 +218,32 @@ private fun JobCard(
 
         if (expanded) {
             Spacer(Modifier.height(12.dp))
-            Text(t("日志","Log"), color = Glass.InkFaint, fontSize = 11.sp)
+            val clipboard = LocalClipboardManager.current
+            val context = LocalContext.current
+            val logScroll = rememberScrollState()
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(t("日志","Log"), color = Glass.InkFaint, fontSize = 11.sp)
+                Text(
+                    t("复制","Copy"),
+                    color = Glass.Blue,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable {
+                            val all = job.logs.joinToString("\n")
+                            if (all.isNotBlank()) {
+                                clipboard.setText(AnnotatedString(all))
+                                Toast.makeText(context, t("已复制日志","Log copied"), Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                )
+            }
             Spacer(Modifier.height(6.dp))
             Box(
                 Modifier
@@ -221,14 +252,30 @@ private fun JobCard(
                     .background(Color(0x33000000))
                     .padding(10.dp),
             ) {
-                val tail = job.logs.takeLast(30)
-                Text(
-                    if (tail.isEmpty()) t("（暂无日志）","(no log)") else tail.joinToString("\n"),
-                    color = Glass.InkDim,
-                    fontSize = 10.sp,
-                    fontFamily = FontFamily.Monospace,
-                    lineHeight = 15.sp,
-                )
+                if (job.logs.isEmpty()) {
+                    Text(t("（暂无日志）","(no log)"), color = Glass.InkDim, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+                } else {
+                    // 新日志到达就自动跟到底部；日志长时内部单独滚动，不把整张卡片顶长
+                    LaunchedEffect(job.logs.size, logScroll.maxValue) {
+                        if (logScroll.maxValue > 0) logScroll.scrollTo(logScroll.maxValue)
+                    }
+                    SelectionContainer {
+                        Column(
+                            Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 220.dp)
+                                .verticalScroll(logScroll),
+                        ) {
+                            Text(
+                                job.logs.joinToString("\n"),
+                                color = Glass.InkDim,
+                                fontSize = 10.sp,
+                                fontFamily = FontFamily.Monospace,
+                                lineHeight = 15.sp,
+                            )
+                        }
+                    }
+                }
             }
         }
     }
