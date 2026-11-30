@@ -117,6 +117,8 @@ fun BrowseScreen() {
     var items by remember { mutableStateOf(BrowseStore.items ?: emptyList()) }
     var loading by remember { mutableStateOf(BrowseStore.items == null) }
     var error by remember { mutableStateOf<String?>(null) }
+    // 冷启动时本地 Node 还没起来：这不算错误，是「正在初始化」，等后端就绪自动刷新一次
+    var warming by remember { mutableStateOf(false) }
     var groups by remember { mutableStateOf<List<FilterGroup>>(emptyList()) }
     val picked = BrowseStore.picked
     val pickedItems = BrowseStore.pickedItems
@@ -198,6 +200,7 @@ fun BrowseScreen() {
             }
             BrowseStore.items = items
             BrowseStore.total = total
+            warming = false
             // warning 只是「这次抓取有点异常」，不能当致命错误弹大卡片（筛选无结果也会走到这里）
             warning = res.str("warning").ifEmpty { null }
             if (items.isEmpty()) {
@@ -206,9 +209,34 @@ fun BrowseScreen() {
                 error = if (e.isEmpty()) null else if (h.isEmpty()) e else "$e\n\n$h"
             }
         } catch (e: Exception) {
-            error = e.message ?: t("无法连接本地服务","Can't reach the local service")
+            val msg = e.message ?: t("无法连接本地服务","Can't reach the local service")
+            error = msg
+            // 端口都还没开：冷启动刚打开 App 就是这个样子，别把 connection refused 甩给用户
+            warming = items.isEmpty() && (
+                msg.contains("Failed to connect", true) ||
+                    msg.contains("ECONNREFUSED", true) ||
+                    msg.contains("refused", true) ||
+                    msg.contains("无法连接", true)
+                )
         } finally {
             loading = false
+        }
+    }
+
+    // 初始化态：每 400ms 探一次本地服务，通了就自动刷新一次列表（最多等 60 秒）
+    LaunchedEffect(warming) {
+        if (!warming) return@LaunchedEffect
+        var tries = 0
+        while (warming && tries < 150) {
+            delay(400)
+            tries++
+            val up = runCatching { Api.get("/api/config") }.isSuccess
+            if (up) {
+                warming = false
+                store.page = 1
+                tick++
+                break
+            }
         }
     }
 
@@ -262,18 +290,23 @@ fun BrowseScreen() {
             ) {
                 when {
                     loading && items.isEmpty() -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        Text(t("正在获取创意工坊…", "Loading Workshop…"), color = Glass.InkFaint, fontSize = 12.sp)
+                        Text(t("正在初始化，请稍后…", "Starting up, hang on…"), color = Glass.InkFaint, fontSize = 12.sp)
                     }
                     error != null && items.isEmpty() -> Column(
                         Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
                     ) {
                         BrowseHeader(needLogin, groups, picked) { tick++ }
-                        GlassHint(error!!, Modifier.padding(16.dp)) {
-                            GlassButton(t("重试", "Retry"), primary = true) {
-                                // 连接失败多半是本地服务还没起来/刚重启：让 Java 侧再探一次端口
-                                runCatching { Native.get()?.startLocal() }
-                                store.page = 1
-                                tick++
+                        GlassHint(
+                            if (warming) t("正在初始化，请稍后…", "Starting up, hang on…") else error!!,
+                            Modifier.padding(16.dp),
+                        ) {
+                            if (!warming) {
+                                GlassButton(t("重试", "Retry"), primary = true) {
+                                    // 连接失败多半是本地服务还没起来/刚重启：让 Java 侧再探一次端口
+                                    runCatching { Native.get()?.startLocal() }
+                                    store.page = 1
+                                    tick++
+                                }
                             }
                         }
                     }
