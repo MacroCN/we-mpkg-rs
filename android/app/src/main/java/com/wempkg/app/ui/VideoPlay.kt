@@ -110,6 +110,10 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
     LaunchedEffect(item.id) {
         while (true) {
             val r = runCatching { Api.get("/api/play/meta?id=${item.id}") }.getOrNull()
+            if (r != null && !r.has("size")) {
+                val e = r.str("error")
+                if (e.isNotEmpty()) backendHint = e
+            }
             if (r != null && r.has("size")) {
                 val size = r.optLong("size", 0L)
                 val bytes = r.optLong("bytes", 0L)
@@ -167,7 +171,7 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
                 )
                 // 后端拉流失败时把真实原因带出来（节点卡住/校验失败/超时），
                 // 否则界面只有播放器那句看不懂的 error code
-                if (backendHint.isNotEmpty() && error == null) {
+                if (backendHint.isNotEmpty()) {
                     Text(
                         backendHint,
                         color = Color(0xFFFFB4B4),
@@ -176,7 +180,7 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
                         modifier = Modifier.padding(top = 4.dp),
                     )
                 }
-                if (backendDiag.isNotEmpty() && error == null) {
+                if (backendDiag.isNotEmpty()) {
                     Column(modifier = Modifier.padding(top = 4.dp), horizontalAlignment = Alignment.End) {
                         backendDiag.forEach { line ->
                             Text(line, color = Color(0xFFFF9A9A), fontSize = 10.sp, maxLines = 2)

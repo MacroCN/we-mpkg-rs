@@ -887,6 +887,7 @@ async function serveMedia(id, req, res) {
   } catch (e) {
     s.lastError = e && e.message ? e.message : String(e);
     if (s.log) s.log(`拉流失败：${s.lastError}`);
+    if (s.diag) s.diag.push(`拉流失败：${s.lastError}`);
     // 分块失败时只能断开：浏览器会按原 Range 重试，换个节点接着来
     if (!closed) {
       try { res.destroy(); } catch { /* ignore */ }
