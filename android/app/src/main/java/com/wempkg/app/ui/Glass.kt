@@ -31,6 +31,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.Composable
@@ -414,6 +415,10 @@ fun GlassNavBar(
     var pressed by remember { mutableStateOf(false) }
     // 拖动速度 → 横向拉长（水流被拖着走的那种形变）
     var stretch by remember { mutableStateOf(0f) }
+    // 四个图标的真实中心（窗口坐标）：命中和药丸都以它为准，不再靠 dp 公式推算
+    val iconCx = remember { mutableStateListOf<Float>() }
+    // 手势层的左缘（窗口坐标）：手指坐标是这一层内的，换算成窗口坐标才好比
+    var rowLeftX by remember { mutableStateOf(0f) }
     val pressP by animateFloatAsState(
         targetValue = if (pressed) 1f else 0f,
         animationSpec = spring(dampingRatio = 0.5f, stiffness = Spring.StiffnessMediumLow),
@@ -432,7 +437,18 @@ fun GlassNavBar(
         val gapPx = with(density) { gap.toPx() }
         val pos = if (progress >= 0f && !progress.isNaN()) progress else selected.toFloat()
         // 静止时药丸跟着翻页进度走；按住时直接以手指为中心
-        val idleCenterPx = with(density) { (gap + seg * pos.coerceIn(0f, (items.size - 1).toFloat()) + seg / 2).toPx() }
+        // 中心优先用图标实测位置（相对胶囊左缘），没测到再退回 dp 公式
+        fun measuredCenter(i: Int): Float {
+            val ox = barOrigin?.x ?: 0f
+            val c = iconCx.getOrNull(i)
+            return if (c != null) c - ox
+            else with(density) { (gap + seg * i + seg / 2).toPx() }
+        }
+        val pc = pos.coerceIn(0f, (items.size - 1).toFloat())
+        val pc0 = pc.toInt()
+        val pc1 = (pc0 + 1).coerceAtMost(items.size - 1)
+        val pcFrac = pc - pc0
+        val idleCenterPx = measuredCenter(pc0) * (1f - pcFrac) + measuredCenter(pc1) * pcFrac
         // 用弹簧去追目标中心：拖动时药丸落后于手指一点点，就是“液体被牵走”的拉扯感
         val centerPx by animateFloatAsState(
             targetValue = fingerX ?: idleCenterPx,
@@ -549,13 +565,12 @@ fun GlassNavBar(
                     .height(pillH)
                     .onGloballyPositioned { pillOrigin = it.positionInRoot() }
                     .clip(blob)
+                    // 药丸自身就是浅灰半透明玻璃：之前底下垫一层品牌蓝，边缘透出来就是那道蓝边
                     .background(
-                        if (Glass.dark) {
-                            // 深色主题也用实一点的品牌蓝：白色药丸在深底上还是会糊，蓝底才有层次
-                            Brush.verticalGradient(listOf(Color(0xD93D82FF), Color(0xBF347BFF)))
-                        } else {
-                            Brush.verticalGradient(listOf(Color(0xD93D82FF), Color(0xC0347BFF)))
-                        },
+                        Brush.verticalGradient(
+                            if (Glass.dark) listOf(Color(0x4DFFFFFF), Color(0x2EFFFFFF))
+                            else listOf(Color(0xB8F7F8FA), Color(0x8CE4E7EC)),
+                        ),
                     )
                     .drawWithContent {
                         drawContent()
@@ -597,8 +612,8 @@ fun GlassNavBar(
                         .background(
                             Brush.verticalGradient(
                                 listOf(
-                                    Color(if (Glass.dark) 0x52FFFFFF else 0xE6F7F8FA),
-                                    Color(if (Glass.dark) 0x33FFFFFF else 0xC9E9EBEF),
+                                    Color(if (Glass.dark) 0x33FFFFFF else 0x99FFFFFF),
+                                    Color(if (Glass.dark) 0x1AFFFFFF else 0x66E4E7EC),
                                 ),
                             ),
                         ),
@@ -609,47 +624,41 @@ fun GlassNavBar(
                     .fillMaxSize()
                     .padding(horizontal = gap)
                     // 按下拖动统一在这里收：谁在手指底下谁亮，松手才真正跳页
-                    .pointerInput(items.size, segPx) {
+                    // 手势层左缘也要量出来：手指坐标是这层内部的，命中和药丸都换算到窗口坐标
+                    .onGloballyPositioned { rowLeftX = it.positionInRoot().x }
+                    .pointerInput(items.size) {
                         awaitEachGesture {
                             val down = awaitFirstDown(requireUnconsumed = false)
-                            // 胶囊左右两端有一段内边距：落在这里不该算点了第一个/最后一个 tab
-                            val barW = size.width.toFloat()
-                            // 用这个手势节点自己的宽度来分格：图标就是在这块宽度里等分居中的，
-                            // 两边完全同一套坐标，不可能错位（之前按外层 maxWidth - 2*gap 算，差一个内边距）
                             val n = items.size
-                            val cell = barW / n
-                            fun cellAt(x: Float): Int = ((x / cell) + 0.5f).toInt().coerceIn(0, n - 1)
-                            if (down.position.x < 0f || down.position.x > barW) {
-                                // 仍然吃掉这次手势，避免穿透到底下内容
-                                do {
-                                    val e = awaitPointerEvent()
-                                    e.changes.forEach { it.consume() }
-                                } while (e.changes.any { it.pressed })
-                                return@awaitEachGesture
+                            // 兜底：图标还没量到时，按这一层自身宽度等分
+                            val fallbackCell = size.width.toFloat() / n.coerceAtLeast(1)
+                            fun cx(i: Int): Float =
+                                iconCx.getOrNull(i) ?: (rowLeftX + fallbackCell * (i + 0.5f))
+                            // 直接跟「图标真实中心」比距离，不再经 dp 公式换算出格子
+                            fun pick(px: Float, from: Int): Int {
+                                var i = from.coerceIn(0, n - 1)
+                                while (i < n - 1 && px >= cx(i) + (cx(i + 1) - cx(i)) * 0.72f) i++
+                                while (i > 0 && px <= cx(i) - (cx(i) - cx(i - 1)) * 0.72f) i--
+                                return i
                             }
+                            val bx = barOrigin?.x ?: 0f
                             pressed = true
-                            // 药丸位置用的是胶囊坐标（含内边距），手指坐标是格子坐标，换算时补上 gap
-                            fingerX = down.position.x + gapPx
+                            fingerX = rowLeftX + down.position.x - bx
+                            val pressX = rowLeftX + down.position.x
+                            // 起手直接取最近的那个图标做基准
+                            var lastIdx = (0 until n).minByOrNull { kotlin.math.abs(pressX - cx(it)) } ?: 0
                             var prevX = down.position.x
-                            var lastIdx = cellAt(prevX)
                             while (true) {
                                 val ev = awaitPointerEvent()
                                 val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
                                 val x = ch.position.x
-                                fingerX = x + gapPx
+                                fingerX = rowLeftX + x - bx
                                 // 位移越大拉得越长，松手/停下时自动缩回
-                                val d = kotlin.math.abs(x - prevX) / cell
+                                val d = kotlin.math.abs(x - prevX) / fallbackCell
                                 stretch = (stretch * 0.72f + d * 0.55f).coerceIn(0f, 0.16f)
                                 prevX = x
-                                // 切换要过「迟滞阈值」：手指得压过下一格 72% 才算换 tab，
-                                // 否则按下时的轻微横向抖动会把邻居抢走（就是那个误触）
-                                val cells = x / cell
-                                val idx = run {
-                                    var i = lastIdx
-                                    while (i < items.size - 1 && cells >= i + 0.72f) i++
-                                    while (i > 0 && cells <= i - 0.72f) i--
-                                    i
-                                }
+                                // 手指得压过下一格 72% 才算换 tab，避免按下时轻微抖动抢走邻居
+                                val idx = pick(rowLeftX + x, lastIdx)
                                 if (idx != lastIdx) {
                                     lastIdx = idx
                                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
@@ -673,7 +682,12 @@ fun GlassNavBar(
                     Column(
                         Modifier
                             .weight(1f)
-                            .fillMaxHeight(),
+                            .fillMaxHeight()
+                            // 记下这一格图标的真实中心（窗口坐标），药丸和命中都用它
+                            .onGloballyPositioned { co ->
+                                val c = co.positionInRoot().x + co.size.width / 2f
+                                if (iconCx.size > index) iconCx[index] = c else iconCx.add(c)
+                            },
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.Center,
                     ) {
