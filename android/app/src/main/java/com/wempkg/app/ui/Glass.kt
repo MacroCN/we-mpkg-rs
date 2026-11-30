@@ -485,6 +485,8 @@ fun GlassNavBar(
         animationSpec = spring(dampingRatio = 0.75f, stiffness = 380f),
         label = "dragP",
     )
+    // 底栏图标/文字单独录一层：药丸的透镜就是采样这一层（放大它），这样玻璃压在图标上时才有折射
+    val iconLayer = androidx.compose.ui.graphics.rememberGraphicsLayer()
     val haptic = LocalHapticFeedback.current
     val density = LocalDensity.current
     // 双击回顶：上一次点按落在哪一格 + 什么时候（同一格 400ms 内两次算双击）
@@ -568,37 +570,16 @@ fun GlassNavBar(
             refractBand = 18.dp,
         ) {}
 
-            // 药丸：独立一层，影和边都不再被底栏裁掉
-            LiquidGlass(
-                modifier = Modifier
-                    .offset(x = pillX, y = pillY)
-                    .width(pillW)
-                    .height(pillH)
-                    .onGloballyPositioned { pillOrigin = it.positionInRoot() }
-                    .graphicsLayer {
-                        // 按下微鼓；拖动时再鼓一档并略矮胖一点（手指拖着走时的形变）
-                        scaleX = 1f + 0.07f * pressP + 0.09f * dragP + stretch
-                        scaleY = 1f + 0.04f * pressP + 0.06f * dragP
-                    },
-                radius = 24.dp,
-                lens = lensLayer,
-                lensScale = 1.30f + 0.10f * pressP + 0.06f * dragP,
-                blurPx = 16f,
-                tint = Glass.glassPillTint,
-                shadowDp = 12.dp,
-                depth = true,
-                glow = maxOf(pressP, dragP),
-                // 边缘透镜常驻（凸玻璃的厚边），按下/拖动时再聚一点光
-                edge = 0.85f + 0.1f * maxOf(pressP, dragP),
-                refract = 0.13f + 0.05f * maxOf(pressP, dragP),
-                refractZoom = 0.96f,
-                chroma = 2.2f,
-                refractBand = 16.dp,
-            ) {}
 
             Row(
                 Modifier
                     .fillMaxSize()
+                    // 记录要在 padding 之前：层尺寸才是整个底栏，原点也正好是底栏左上角，
+                    // 药丸用相对底栏的 offset 就能对齐采样
+                    .drawWithContent {
+                        iconLayer.record { this@drawWithContent.drawContent() }
+                        drawLayer(iconLayer)
+                    }
                     .padding(horizontal = gap)
                     // 按下拖动统一在这里收：谁在手指底下谁亮，松手才真正跳页
                     // 手势层左缘也要量出来：手指坐标是这层内部的，命中和药丸都换算到窗口坐标
@@ -734,6 +715,35 @@ fun GlassNavBar(
                     }
                 }
             }
+            // 药丸：独立一层，排在图标层之上。透镜采样的是「图标层」而不是页面内容，
+            // 所以盖住图标时看到的是放大后的图标/文字，玻璃才真的压在底栏上
+            LiquidGlass(
+                modifier = Modifier
+                    .offset(x = pillX, y = pillY)
+                    .width(pillW)
+                    .height(pillH)
+                    .onGloballyPositioned { pillOrigin = it.positionInRoot() }
+                    .graphicsLayer {
+                        // 按下微鼓；拖动时再鼓一档并略矮胖一点（手指拖着走时的形变）
+                        scaleX = 1f + 0.07f * pressP + 0.09f * dragP + stretch
+                        scaleY = 1f + 0.04f * pressP + 0.06f * dragP
+                    },
+                radius = 24.dp,
+                lens = iconLayer,
+                lensScale = 1.08f + 0.03f * pressP,
+                lensOrigin = Offset(with(density) { pillX.toPx() }, with(density) { pillY.toPx() }),
+                blurPx = 8f,
+                tint = Glass.glassPillTint,
+                shadowDp = 12.dp,
+                depth = true,
+                glow = maxOf(pressP, dragP),
+                // 边缘透镜常驻（凸玻璃的厚边），按下/拖动时再聚一点光
+                edge = 0.85f + 0.1f * maxOf(pressP, dragP),
+                refract = 0.13f + 0.05f * maxOf(pressP, dragP),
+                refractZoom = 0.96f,
+                chroma = 2.2f,
+                refractBand = 16.dp,
+            ) {}
         }
     }
 }
@@ -815,6 +825,8 @@ fun LiquidGlass(
     glow: Float = 0f,
     /** 0~1：边缘透镜（凸玻璃的厚边：上缘聚光、下缘折暗、再叠一圈方向性扫光） */
     edge: Float = 0f,
+    /** 采样图层的原点覆盖：lens 若是「局部坐标」录的层（原点不在窗口 0,0），传它相对自己的偏移 */
+    lensOrigin: Offset? = null,
     /** 0~1：边缘扭曲强度（AGSL，集中在外圈）；0 = 只画渐变边 */
     refract: Float = 0f,
     /** 中心放大：<1 把采样点往内收（画面变大），1 = 不放大 */
@@ -1028,7 +1040,7 @@ fun LiquidGlass(
                         renderEffect = ae?.asComposeRenderEffect()
                     }
                     .drawBehind {
-                        val o = origin
+                        val o = lensOrigin ?: origin
                         val s = lensScale
                         val t = drawContext.transform
                         t.translate(
