@@ -541,6 +541,14 @@ fun GlassNavBar(
         val pillH = barH - gap * 2 + 2.dp * pressP
         val shape = RoundedCornerShape(30.dp)
 
+        // 三层叠放：底栏玻璃 / 药丸 / 图标层。
+        // 药丸必须独立一层：塞在底栏 content 里会被底栏的 clip 裁掉阴影，
+        // 边缘也只能和底栏共用同一条边界，永远凸不起来。
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .height(barH),
+        ) {
         // 液态玻璃外壳：真实背景模糊 + 极薄染色 + 刃口高光（结构和 BiliPai 的 liquid glass 一致）
         LiquidGlass(
             modifier = Modifier
@@ -558,28 +566,9 @@ fun GlassNavBar(
             refractZoom = 0.98f,
             chroma = 1.3f,
             refractBand = 18.dp,
-        ) {
-            // 药丸在底栏玻璃上的投影。药丸自己 Modifier.shadow 画出的影会被底栏的 clip 裁光，
-            // 所以阴影只能画在底栏内容层里：几层外扩圆角矩形由内向外变淡，叠出柔边，再整体下移一点
-            Canvas(
-                Modifier
-                    .offset(x = pillX, y = pillY)
-                    .width(pillW)
-                    .height(pillH),
-            ) {
-                val rad = size.height / 2f
-                val strength = if (Glass.dark) 0.16f else 0.11f
-                for (i in 9 downTo 1) {
-                    val g = i.dp.toPx() * 1.5f
-                    drawRoundRect(
-                        color = Color.Black.copy(alpha = strength * (0.030f * (10 - i))),
-                        topLeft = Offset(-g, -g + 4.dp.toPx()),
-                        size = Size(size.width + g * 2f, size.height + g * 2f),
-                        cornerRadius = CornerRadius(rad + g),
-                    )
-                }
-            }
-            // 选中药丸 = 又一层更厚的玻璃：放大倍率再高一档，像贴着底下的内容看过去
+        ) {}
+
+            // 药丸：独立一层，影和边都不再被底栏裁掉
             LiquidGlass(
                 modifier = Modifier
                     .offset(x = pillX, y = pillY)
@@ -593,19 +582,20 @@ fun GlassNavBar(
                     },
                 radius = 24.dp,
                 lens = lensLayer,
-                lensScale = 1.34f + 0.10f * pressP + 0.06f * dragP,
+                lensScale = 1.30f + 0.10f * pressP + 0.06f * dragP,
                 blurPx = 16f,
                 tint = Glass.glassPillTint,
-                shadowDp = 10.dp,
+                shadowDp = 12.dp,
                 depth = true,
                 glow = maxOf(pressP, dragP),
                 // 边缘透镜常驻（凸玻璃的厚边），按下/拖动时再聚一点光
-                edge = 0.9f + 0.1f * maxOf(pressP, dragP),
+                edge = 0.85f + 0.1f * maxOf(pressP, dragP),
                 refract = 0.13f + 0.05f * maxOf(pressP, dragP),
-                refractZoom = 0.94f,
-                chroma = 2.6f,
-                refractBand = 20.dp,
+                refractZoom = 0.96f,
+                chroma = 2.2f,
+                refractBand = 16.dp,
             ) {}
+
             Row(
                 Modifier
                     .fillMaxSize()
