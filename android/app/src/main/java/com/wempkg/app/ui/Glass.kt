@@ -772,70 +772,73 @@ private val LENS_AGSL = """
 uniform shader content;
 uniform float2 res;
 uniform float radius;
-uniform float band;      // 边缘弯折带宽度（px）
-uniform float shift;     // 边缘最大位移（px），沿边法线方向
-uniform float chroma;    // 边缘色散像素
-uniform float zoom;      // 中心放大：<1 把采样点内收
-uniform float spec;      // 边缘镜面高光强度（由法线算，光源在左上）
+uniform float band;
+uniform float shift;
+uniform float chroma;
+uniform float zoom;
+uniform float spec;
 
-// 圆角矩形的内法线（指向最近的那条边/角）。参考 Kyant 的 AndroidLiquidGlass 与
-// liquid-glass-js 的做法：位移方向必须沿表面法线，而不是以中心为原点做整体缩放——
-// 径向缩放看起来是「整块内容被缩小」，边缘还会和外面撞出一条错位线；沿法线推才是镜头边缘的弯折。
 half4 main(float2 p) {
     float2 c = res * 0.5;
     float2 d = p - c;
-    float2 hh = res * 0.5 - float2(radius, radius);
-    float2 q = abs(d) - hh;
+    float2 half = res * 0.5 - float2(radius, radius);
+    float2 q = abs(d) - half;
 
+    // 圆角矩形的内法线：角落指向角点，直边指向最近的边。
+    // 位移必须沿法线走（Kyant0/AndroidLiquidGlass 的做法），不能以中心做径向缩放，
+    // 否则就是「整块内容被缩小」，边缘还会和外面撞出一条错位线。
     float2 nrm = float2(0.0, 0.0);
     if (q.x > 0.0 || q.y > 0.0) {
-        // 角落：法线指向角点外侧
         nrm = normalize(max(q, float2(0.0001, 0.0001)));
     } else if (q.x > q.y) {
-        nrm = float2(d.x > 0.0 ? 1.0 : -1.0, 0.0);
+        if (d.x > 0.0) { nrm = float2(1.0, 0.0); } else { nrm = float2(-1.0, 0.0); }
     } else {
-        nrm = float2(0.0, d.y > 0.0 ? 1.0 : -1.0);
+        if (d.y > 0.0) { nrm = float2(0.0, 1.0); } else { nrm = float2(0.0, -1.0); }
     }
 
-    float sd = length(max(q, float2(0.0, 0.0))) + min(max(q.x, q.y), 0.0) - radius;
-    float inner = max(-sd, 0.0);
+    float sdf = length(max(q, float2(0.0, 0.0))) + min(max(q.x, q.y), 0.0) - radius;
+    float inner = max(-sdf, 0.0);
     float t = inner / max(band, 1.0);
-    float e = exp(-t * t * 1.9);
+    float fall = exp(-t * t * 1.9);
 
-    // 中心先按 zoom 采样（透镜内部的放大），边缘再沿法线往里推（外圈弯折）
-    float2 sp = c + d * zoom;
-    sp -= nrm * (shift * e);
+    float2 sp = c + d * zoom - nrm * (shift * fall);
     sp = clamp(sp, float2(0.0, 0.0), res);
-
     half4 col = content.eval(sp);
 
-    // 最外圈做 3 点平均：位移后与未位移的内容相邻处本来就有接缝，先揉开
+    // 最外圈 3 点平均：位移后的内容与未位移内容相邻处本来就有接缝，先揉开
     float soft = 1.0 - smoothstep(0.0, 0.28, t);
     if (soft > 0.02) {
         float2 tang = normalize(float2(-nrm.y, nrm.x) + float2(0.0001, 0.0001));
-        half4 aa = content.eval(clamp(sp + tang * 2.4, float2(0.0, 0.0), res));
-        half4 bb = content.eval(clamp(sp - tang * 2.4, float2(0.0, 0.0), res));
-        col = mix(col, (col + aa + bb) / 3.0, soft * 0.85);
+        half4 sa = content.eval(clamp(sp + tang * 2.4, float2(0.0, 0.0), res));
+        half4 sb = content.eval(clamp(sp - tang * 2.4, float2(0.0, 0.0), res));
+        col = mix(col, (col + sa + sb) / 3.0, soft * 0.85);
     }
 
-    // 色散同样沿法线：真实色差就是折射角不同，方向必然跟位移一致
+    // 色散沿法线，方向与位移一致（不同波长折射角不同，方向必然相同）
     float cb = exp(-t * t * 5.5);
     if (cb > 0.002 && chroma > 0.0) {
         float off = chroma * cb;
-        half rr = content.eval(clamp(sp - nrm * off, float2(0.0, 0.0), res)).r;
-        half bb2 = content.eval(clamp(sp + nrm * off, float2(0.0, 0.0), res)).b;
-        col.r = mix(col.r, rr, 0.6);
-        col.b = mix(col.b, bb2, 0.6);
+        half4 cr = content.eval(clamp(sp - nrm * off, float2(0.0, 0.0), res));
+        half4 cbl = content.eval(clamp(sp + nrm * off, float2(0.0, 0.0), res));
+        col.r = mix(col.r, cr.r, 0.6);
+        col.b = mix(col.b, cbl.b, 0.6);
     }
-    // 镜面高光：法线与光源夹角越小越亮。以前是手画的扫光渐变，永远贴不上形状；
-    // 从同一条法线推出来，拐角自然更亮、上下边缘自然分强弱（liquid-glass-js / Kyant 都是这么做的）
+
+    // 镜面高光由同一条法线推导（liquid-glass-js 的做法）：光源固定在左上，
+    // 拐角自然更亮、上缘比下缘亮，形状变了高光也跟着变，不是贴上去的一条光带
     float2 lightDir = normalize(float2(-0.55, -1.0));
-    float lambert = clamp(dot(nrm, lightDir), 0.0, 1.0);
-    float rim = exp(-t * t * 3.2) * (1.0 - smoothstep(0.0, 0.10, t) * 0.35);
-    col.rgb += half3(0.62, 0.66, 0.72) * half(spec * pow(lambert, 3.0) * rim);
-    // 底边内壁再补一点极弱的反射，避免下沿完全发死
-    float bot = clamp(-nrm.y, 0.0, 1.0) * exp(-t * t * 2.4);
-    col.rgb += half3(0.10, 0.10, 0.12) * half(spec * bot);
+    float lam = clamp(dot(nrm, lightDir), 0.0, 1.0);
+    float rim = exp(-t * t * 3.2);
+    float hi = spec * pow(lam, 3.0) * rim;
+    col.r += half(hi * 0.62);
+    col.g += half(hi * 0.66);
+    col.b += half(hi * 0.74);
+
+    // 下沿内壁补一点极弱反射，避免底边发死
+    float bot = clamp(-nrm.y, 0.0, 1.0) * exp(-t * t * 2.4) * spec * 0.18;
+    col.r += half(bot);
+    col.g += half(bot);
+    col.b += half(bot * 1.2);
 
     return col;
 }
@@ -1042,59 +1045,63 @@ fun LiquidGlass(
             },
     ) {
         if (lens != null && android.os.Build.VERSION.SDK_INT >= 31) {
-            // 13+ 才谈得上「边缘透镜」：RuntimeShader 把圆角矩形边缘的背景整段放大并做色散。
-            // 之前只画渐变带，边界必然是一条硬线——这就是「边缘过渡生硬」的来源。
             val lensShader = if (refract > 0f && android.os.Build.VERSION.SDK_INT >= 33) {
                 remember {
-                    runCatching { android.graphics.RuntimeShader(LENS_AGSL) }.getOrNull()
+                    runCatching { android.graphics.RuntimeShader(LENS_AGSL) }
+                        .onFailure { android.util.Log.e("LiquidGlass", "AGSL 编译失败", it) }
+                        .getOrNull()
                 }
             } else null
             val radiusPx = with(density) { radius.toPx() }
-            val edgePx = with(density) { refractBand.toPx() }
+            val bandPx = with(density) { refractBand.toPx() }
+            // 两层嵌套，而不是 createChainEffect：
+            // 外层（着色器）的 "content" 绑定的是自己的子节点，所以必须真的有一个子节点在画东西。
+            // 以前模糊和着色器挂在同一层、内容只有 drawBehind，链式效果拿不到输入，整块直接画空
+            // ——表现就是「边缘透镜完全没生效」。
             Box(
                 Modifier
                     .matchParentSize()
                     .graphicsLayer {
-                        var ae: android.graphics.RenderEffect? = android.graphics.RenderEffect.createBlurEffect(
-                            blurPx,
-                            blurPx,
-                            android.graphics.Shader.TileMode.CLAMP,
-                        )
                         val sh = lensShader
+                        var fx: androidx.compose.ui.graphics.RenderEffect? = null
                         if (sh != null && size.width > 0f && size.height > 0f) {
-                            runCatching {
+                            fx = runCatching {
                                 sh.setFloatUniform("res", size.width, size.height)
                                 sh.setFloatUniform("radius", radiusPx)
-                                sh.setFloatUniform("band", edgePx)
+                                sh.setFloatUniform("band", bandPx)
                                 sh.setFloatUniform("shift", refract)
                                 sh.setFloatUniform("zoom", refractZoom)
                                 sh.setFloatUniform("chroma", chroma)
                                 sh.setFloatUniform("spec", refractSpec)
-                                // 先模糊再折射：createChainEffect(outer, inner)
-                                ae = android.graphics.RenderEffect.createChainEffect(
-                                    android.graphics.RenderEffect.createRuntimeShaderEffect(sh, "content"),
-                                    android.graphics.RenderEffect.createBlurEffect(
-                                        blurPx,
-                                        blurPx,
-                                        android.graphics.Shader.TileMode.CLAMP,
-                                    ),
-                                )
-                            }
+                                android.graphics.RenderEffect
+                                    .createRuntimeShaderEffect(sh, "content")
+                                    .asComposeRenderEffect()
+                            }.onFailure {
+                                android.util.Log.e("LiquidGlass", "边缘折射 effect 创建失败", it)
+                            }.getOrNull()
                         }
-                        renderEffect = ae?.asComposeRenderEffect()
-                    }
-                    .drawBehind {
-                        val o = lensOrigin ?: origin
-                        val s = lensScale
-                        val t = drawContext.transform
-                        t.translate(
-                            size.width / 2f - s * (o.x + size.width / 2f),
-                            size.height / 2f - s * (o.y + size.height / 2f),
-                        )
-                        t.scale(s, s, Offset(0f, 0f))
-                        drawLayer(lens)
+                        renderEffect = fx
                     },
-            )
+            ) {
+                Box(
+                    Modifier
+                        .matchParentSize()
+                        .graphicsLayer {
+                            renderEffect = if (blurPx > 0.5f) BlurEffect(blurPx, blurPx, TileMode.Clamp) else null
+                        }
+                        .drawBehind {
+                            val o = lensOrigin ?: origin
+                            val s = lensScale
+                            val t = drawContext.transform
+                            t.translate(
+                                size.width / 2f - s * (o.x + size.width / 2f),
+                                size.height / 2f - s * (o.y + size.height / 2f),
+                            )
+                            t.scale(s, s, Offset(0f, 0f))
+                            drawLayer(lens)
+                        },
+                )
+            }
         }
         Box(Modifier.matchParentSize().background(tint ?: Glass.glassTint))
         content()
