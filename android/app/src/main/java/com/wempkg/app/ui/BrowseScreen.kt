@@ -125,7 +125,7 @@ object BrowseStore {
 private val detailCache = HashMap<String, ShopItem>()
 
 /** 工坊：大图双列卡片 + 排序 + 完整筛选（与网页版一致） */
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun BrowseScreen() {
     var items by remember { mutableStateOf(BrowseStore.items ?: emptyList()) }
@@ -471,7 +471,7 @@ fun BrowseScreen() {
                 SearchBar(
                     value = store.text,
                     onValueChange = { store.text = it },
-                    onSearch = { store.query = store.text; store.page = 1; onChange() },
+                    onSearch = { store.query = store.text; store.page = 1; tick++ },
                 )
                 // 筛选条：上滑淡出并收起，下滑展开
                 Column(Modifier.fillMaxWidth().height(filterH).graphicsLayer { alpha = chromeAlpha }) {
@@ -486,7 +486,7 @@ fun BrowseScreen() {
                             store.showFilters, dense = true,
                         ) { store.showFilters = !store.showFilters }
                         sorts().forEach { (k, label) ->
-                            GlassChoiceChip(label, store.sort == k, dense = true) { store.sort = k; store.page = 1; onChange() }
+                            GlassChoiceChip(label, store.sort == k, dense = true) { store.sort = k; store.page = 1; tick++ }
                         }
                     }
                 }
@@ -500,7 +500,7 @@ fun BrowseScreen() {
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         daysList().forEach { (v, label) ->
-                            GlassChoiceChip(label, store.days == v, dense = true) { store.days = v; store.page = 1; onChange() }
+                            GlassChoiceChip(label, store.days == v, dense = true) { store.days = v; store.page = 1; tick++ }
                         }
                     }
                 }
@@ -510,8 +510,8 @@ fun BrowseScreen() {
                     }, { g, tag ->
                         val set = picked[g] ?: emptySet()
                         picked[g] = if (tag in set) set - tag else set + tag
-                        store.page = 1; onChange()
-                    }, { picked.clear(); store.page = 1; onChange() })
+                        store.page = 1; tick++
+                    }, { picked.clear(); store.page = 1; tick++ })
                 }
             }
             if (pickedItems.isNotEmpty()) {
