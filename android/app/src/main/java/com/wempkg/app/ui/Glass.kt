@@ -574,13 +574,13 @@ fun GlassNavBar(
             shadowDp = 16.dp,
             depth = true,
             // 手画的厚边/扫光交给法线高光推导，这里只留极淡的壁厚暗示
-            edge = 0.16f,
+            edge = 0f,
             // 底栏本身是条扁凸玻璃，常驻一点边缘弯折；单位是像素位移
             refract = 3.5f,
             refractZoom = 0.99f,
             chroma = 1.1f,
-            refractSpec = 0.28f,
-            refractBand = 22.dp,
+            refractSpec = 0f,
+            refractBand = 16.dp,
         ) {}
 
 
@@ -738,36 +738,37 @@ fun GlassNavBar(
                     .onGloballyPositioned { pillOrigin = it.positionInRoot() }
                     .graphicsLayer {
                         // 按住才鼓起来：横向鼓、纵向也抬高一点，松手弹回（像手指压住一块软玻璃）
-                        scaleX = 1f + 0.10f * pressP + 0.08f * dragP + stretch
+                        scaleX = 1f + 0.07f * pressP + 0.06f * dragP + stretch
                         // 纵向别鼓太多：鼓出底栏会把下面的文字切成两截（看着像重影）
                         scaleY = 1f + 0.03f * pressP + 0.03f * dragP
                     },
                 radius = 24.dp,
                 lens = iconLayer,
                 // 静置 = 平玻璃（不放大）；鼓起来之后才像凸透镜一样放大
-                lensScale = 1f + 0.16f * pressMix,
+                lensScale = 1f + 0.05f * pressMix,
                 lensOrigin = Offset(with(density) { pillX.toPx() }, with(density) { pillY.toPx() }),
                 // 静置不该模糊：平玻璃只是微微压暗，鼓起来才有一点雾度
                 // 模糊会和"透镜放大"打架：糊掉的图标看着像磨砂塑料，不像玻璃。
                 // 只要一点点点雾度，主要靠放大 + 边缘弯折出效果
-                blurPx = 4f * pressMix,
+                blurPx = 2f * pressMix,
                 tint = Glass.glassPillTint,
                 // 鼓得越高，影越深（离底栏更远）
                 shadowDp = 11.dp + 8.dp * pressMix,
                 depth = true,
                 glow = pressMix,
-                // 静置只留极淡一点刃口；弯折/色散/放大/高光都挂在按住上
-                edge = 0.08f + 0.14f * pressMix,
-                rimAlpha = 0.65f + 0.35f * pressMix,
+                // 手绘边光全部停用（装饰层已经不再画它们，参数留着只是为了不改到处都在用的签名）
+                edge = 0f,
+                rimAlpha = 0f,
                 // 按住鼓起来才有边缘弯折，单位是像素位移（14px 在 20dp 的带里刚好）
-                // 位移必须明显小于带宽度：位移一大就会把隔壁图标"搬"进药丸里，
-                // 看起来像贴上去的第二份图标（反光/重影），而不是平滑的折射
-                refract = 9f * pressMix,
-                refractZoom = 1f - 0.10f * pressMix,
-                chroma = 1.4f * pressMix,
+                // 按 Kyant Backdrop 的语义：band = 弯折带高度（必须 ≤ 圆角半径），
+                // refract = 带内的最大位移。原来 9px 配 26dp 的带，等于只有最外一圈在动、中间全平，
+                // 看着就是"蒙了层膜"。现在带收窄到 14dp，位移和带同量级，弯折才拉得开。
+                refract = with(density) { 13.dp.toPx() } * pressMix,
+                refractZoom = 1f - 0.08f * pressMix,
+                chroma = 1.2f * pressMix,
                 // 法线镜面高光：拐角自然更亮，静置也有，鼓起来更强
-                refractSpec = 0.10f + 0.12f * pressMix,
-                refractBand = 26.dp,
+                refractSpec = 0f,
+                refractBand = 14.dp,
             ) {}
         }
     }
@@ -789,7 +790,6 @@ uniform float band;
 uniform float shift;
 uniform float chroma;
 uniform float zoom;
-uniform float spec;
 
 half4 main(float2 p) {
     float2 c = res * 0.5;
@@ -840,21 +840,9 @@ half4 main(float2 p) {
         col.b = mix(col.b, cbl.b, 0.6);
     }
 
-    // 镜面高光由同一条法线推导（liquid-glass-js 的做法）：光源固定在左上，
-    // 拐角自然更亮、上缘比下缘亮，形状变了高光也跟着变，不是贴上去的一条光带
-    float2 lightDir = normalize(float2(-0.55, -1.0));
-    float lam = clamp(dot(nrm, lightDir), 0.0, 1.0);
-    float rim = exp(-t * t * 5.0);
-    float hi = spec * pow(lam, 6.0) * rim;
-    col.r += half(hi * 0.62);
-    col.g += half(hi * 0.66);
-    col.b += half(hi * 0.74);
-
-    // 下沿内壁补一点极弱反射，避免底边发死
-    float bot = clamp(-nrm.y, 0.0, 1.0) * exp(-t * t * 2.4) * spec * 0.18;
-    col.r += half(bot);
-    col.g += half(bot);
-    col.b += half(bot * 1.2);
+    // 这里刻意不加任何白色高光：玻璃的亮部靠表面 tint 和背景本身的亮度体现。
+// 手加 pow(dot(nrm,light)) 出来的白，在深色底上就是一圈白边（之前几版"发光环/像反光"的主因）。
+// spec 参数保留在签名里（底栏/药丸会传 0），但 shader 不再消费它。
 
     return col;
 }
@@ -931,127 +919,27 @@ fun LiquidGlass(
             .clip(shape)
             .drawWithContent {
                 drawContent()
-                val w = with(density) { 1.1.dp.toPx() }
+                val w = with(density) { 1.2.dp.toPx() }
                 val r = with(density) { radius.toPx() }
                 val cr = CornerRadius(r)
-                if (depth) {
-                    // 顶部高光带：光从上面打下来，玻璃上表面最亮、往下迅速衰减
-                    // 静置只留很淡的一层（0.10 在深色底上就是药丸顶部一条白带）；
-                    // 光打下来的强度主要跟着按住走
-                    val topA = (if (Glass.dark) 0.030f else 0.18f) + 0.05f * glow
-                    drawRoundRect(
-                        brush = Brush.verticalGradient(
-                            0f to Color.White.copy(alpha = topA),
-                            0.42f to Color.White.copy(alpha = if (Glass.dark) 0.02f else 0.06f),
-                            0.85f to Color.Transparent,
-                        ),
-                        size = Size(size.width, size.height),
-                        cornerRadius = cr,
-                    )
-                    // 透镜凸起：左上角一团柔和亮斑，让表面看起来是拱起来的而不是平的
-                    drawRoundRect(
-                        brush = Brush.radialGradient(
-                            colors = listOf(
-                                Color.White.copy(alpha = (if (Glass.dark) 0.06f else 0.12f) + 0.20f * glow),
-                                Color.Transparent,
-                            ),
-                            center = Offset(size.width * 0.26f, size.height * 0.18f),
-                            radius = (size.width * 0.55f).coerceAtLeast(1f),
-                        ),
-                        size = Size(size.width, size.height),
-                        cornerRadius = cr,
-                    )
-                    // 底部收暗：光线打不到的底面，给边缘一点体积感（没有它就是一块平板）
-                    drawRoundRect(
-                        brush = Brush.verticalGradient(
-                            0.55f to Color.Transparent,
-                            1f to Color.Black.copy(alpha = if (Glass.dark) 0.16f else 0.10f),
-                        ),
-                        size = Size(size.width, size.height),
-                        cornerRadius = cr,
-                    )
-                }
-                if (edge > 0.01f) {
-                    // 真实玻璃的"边"不是一圈等宽的线：只有受光的那段弧被点亮，
-                    // 两侧和底部边缘几乎看不见。所以这里全部改用扫描渐变，大部分角度 alpha=0。
-                    // 扫描角约定：0=右(3点) 0.25=下 0.5=左 0.75=上 0.625≈左上（光源方向）
-                    fun wh(a: Float) = Color.White.copy(alpha = a * edge)
-                    drawRoundRect(
-                        brush = Brush.sweepGradient(
-                            0f to wh(0f),
-                            0.08f to wh(0.22f),
-                            0.16f to wh(0.05f),
-                            0.28f to wh(0f),
-                            0.46f to wh(0f),
-                            0.56f to wh(0.10f),
-                            0.63f to wh(0.46f),
-                            0.69f to wh(0.30f),
-                            0.78f to wh(0.06f),
-                            0.90f to wh(0f),
-                            1f to wh(0f),
-                        ),
-                        topLeft = Offset(w / 2f, w / 2f),
-                        size = Size(size.width - w, size.height - w),
-                        cornerRadius = CornerRadius((r - w / 2f).coerceAtLeast(0f)),
-                        style = Stroke(width = w * 1.6f),
-                    )
-                }
-                // 刃口：同样只在上方受光弧存在。用 verticalGradient 画整圈等于给药丸套一个白环，
-                // 深色底上就是"发光圆环"，所以改成扫描渐变 + rimAlpha 控制（静置很淡、按住才亮起来）
-                drawRoundRect(
-                        brush = Brush.sweepGradient(
-                            0f to Color.White.copy(alpha = 0f * rimAlpha),
-                            0.07f to Color.White.copy(alpha = 0.16f * rimAlpha),
-                            0.15f to Color.White.copy(alpha = 0.03f * rimAlpha),
-                            0.30f to Color.White.copy(alpha = 0f * rimAlpha),
-                            0.48f to Color.White.copy(alpha = 0f * rimAlpha),
-                            0.57f to Color.White.copy(alpha = 0.08f * rimAlpha),
-                            0.65f to Color.White.copy(alpha = 0.34f * rimAlpha),
-                            0.71f to Color.White.copy(alpha = 0.20f * rimAlpha),
-                            0.80f to Color.White.copy(alpha = 0.04f * rimAlpha),
-                            0.92f to Color.White.copy(alpha = 0f * rimAlpha),
-                            1f to Color.White.copy(alpha = 0f * rimAlpha),
-                        ),
-                    topLeft = Offset(w / 2f, w / 2f),
-                    size = Size(size.width - w, size.height - w),
-                    cornerRadius = CornerRadius((r - w / 2f).coerceAtLeast(0f)),
-                    style = Stroke(width = w),
+                // 玻璃的边界不靠"描边"表达。手绘的刃口/扫光/亮斑不管怎么调，只要闭合一圈就是发光环，
+                // 这也是 iOS / Kyant Backdrop 那套里根本没有 rim 的原因：只有 lens 的弯折 + 厚度暗示。
+                //
+                // 这里只画两样东西：
+                //  1) 内侧一圈极窄的暗边（玻璃边缘把光折走，是一道暗线而不是亮线）——「有厚度」的唯一线索
+                //  2) 顶面极淡的提亮（光从上表面进来），只在大面积玻璃上有意义，静置几乎看不见
+                if (depth) drawRoundRect(
+                    brush = Brush.verticalGradient(
+                        0f to Color.White.copy(alpha = if (Glass.dark) 0.020f else 0.10f),
+                        0.30f to Color.Transparent,
+                        0.72f to Color.Transparent,
+                        1f to Color.Black.copy(alpha = if (Glass.dark) 0.22f else 0.12f),
+                    ),
+                    topLeft = Offset(w, w),
+                    size = Size(size.width - w * 2f, size.height - w * 2f),
+                    cornerRadius = CornerRadius((r - w).coerceAtLeast(0f)),
+                    style = Stroke(width = w * 1.4f),
                 )
-                if (glow > 0.01f) {
-                    // 按住时也不画"整圈描边"——那会立刻变成一个描出来的白环。
-                    // 只用两样东西表达"被手指照亮"：一小片镜面反光（填充，不是线）+ 顶端一段细弧。
-                    drawRoundRect(
-                        brush = Brush.radialGradient(
-                            colors = listOf(
-                                Color.White.copy(alpha = 0.12f * glow),
-                                Color.White.copy(alpha = 0.02f * glow),
-                                Color.Transparent,
-                            ),
-                            center = Offset(size.width * 0.28f, size.height * 0.06f),
-                            radius = (size.width * 0.55f).coerceAtLeast(1f),
-                        ),
-                        size = Size(size.width, size.height),
-                        cornerRadius = cr,
-                    )
-                    fun gh(a: Float) = Color.White.copy(alpha = a * glow)
-                    drawRoundRect(
-                        brush = Brush.sweepGradient(
-                            0f to gh(0f),
-                            0.10f to gh(0f),
-                            0.55f to gh(0f),
-                            0.62f to gh(0.30f),
-                            0.68f to gh(0.62f),
-                            0.74f to gh(0.30f),
-                            0.80f to gh(0f),
-                            0.95f to gh(0f),
-                            1f to gh(0f),
-                        ),
-                        topLeft = Offset(w / 2f, w / 2f),
-                        size = Size(size.width - w, size.height - w),
-                        cornerRadius = CornerRadius((r - w / 2f).coerceAtLeast(0f)),
-                        style = Stroke(width = w * 1.1f),
-                    )
-                }
             },
     ) {
         if (lens != null && android.os.Build.VERSION.SDK_INT >= 31) {
@@ -1082,7 +970,6 @@ fun LiquidGlass(
                                 sh.setFloatUniform("shift", refract)
                                 sh.setFloatUniform("zoom", refractZoom)
                                 sh.setFloatUniform("chroma", chroma)
-                                sh.setFloatUniform("spec", refractSpec)
                                 android.graphics.RenderEffect
                                     .createRuntimeShaderEffect(sh, "content")
                                     .asComposeRenderEffect()
