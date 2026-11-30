@@ -412,11 +412,13 @@ fun GlassNavBar(
     var barOrigin by remember { mutableStateOf<Offset?>(null) }
     // 药丸在窗口里的绝对位置：药丸内部那层“水滴透镜”要靠它对齐
     var pillOrigin by remember { mutableStateOf<Offset?>(null) }
-    // 按住时药丸该停在哪一格（-1 = 没按住）。药丸永远吸附到图标中心，不跟手指的亚像素位置，
-    // 否则轻点时药丸会停在指腹偏一点的地方，看着就像"图标偏移"
+    // 按住时药丸该停在哪一格（-1 = 没按住）：只用于「松手落到哪一页 + 过格震动」
     var hoverIdx by remember { mutableStateOf(-1) }
     var pressed by remember { mutableStateOf(false) }
-    // 拖动速度 → 横向拉长（水流被拖着走的那种形变）
+    // 按住拖动时药丸的连续位置（胶囊坐标 px）：跟手指连续走，不跳格，这样拖动才是顺的
+    var dragPx by remember { mutableStateOf<Float?>(null) }
+    // 拖动速度（px/s）→ 横向拉长（水流被拖着走的那种形变）
+    var dragVel by remember { mutableStateOf(0f) }
     var stretch by remember { mutableStateOf(0f) }
     // 四个图标的真实中心（窗口坐标）：命中和药丸都以它为准，不再靠 dp 公式推算
     val iconCx = remember { mutableStateListOf<Float>() }
@@ -450,14 +452,14 @@ fun GlassNavBar(
         val pc1 = (pc0 + 1).coerceAtMost(items.size - 1)
         val pcFrac = pc - pc0
         val idleCenterPx = measuredCenter(pc0) * (1f - pcFrac) + measuredCenter(pc1) * pcFrac
-        // 用弹簧去追目标中心：拖动时药丸落后于手指一点点，就是“液体被牵走”的拉扯感
-        val targetCenterPx = if (hoverIdx in items.indices) measuredCenter(hoverIdx) else idleCenterPx
-        // 换 tab 用短 tween（240ms）直接到位：之前用软弹簧，1 秒左右才追上目标，
-        // 中途看着就像药丸停在两个图标中间；按住拖动时才用弹簧做跟手的软感
+        // 拖拽时药丸跟手指连续走（BiliPai 的做法：位置是连续的槽位小数，不是一格一格跳）；
+        // 松手才落回最近的图标中心，这样既不会顿挫，落点又永远精确在图标上
+        val targetCenterPx = dragPx ?: idleCenterPx
         val centerPx by animateFloatAsState(
             targetValue = targetCenterPx,
-            animationSpec = if (hoverIdx >= 0) {
-                spring(dampingRatio = 0.6f, stiffness = Spring.StiffnessLow)
+            animationSpec = if (dragPx != null) {
+                // 跟手弹簧：临界阻尼 + 高刚度，只抹掉手指抖动的毛刺，不制造台阶感
+                spring(dampingRatio = 0.9f, stiffness = 900f)
             } else {
                 tween(durationMillis = 240, easing = FastOutSlowInEasing)
             },
@@ -469,8 +471,9 @@ fun GlassNavBar(
             (measuredCenter(items.size - 1) - measuredCenter(0)) / (items.size - 1)
         } else with(density) { seg.toPx() }
         val cellDp = with(density) { cellPx.toDp() }
-        // 按下时整体鼓起来 + 被拖拽时横向拉长，宽度不会超出胶囊
-        val pillW = (cellDp * (1f + 0.07f * pressP + stretch)).coerceAtMost(maxWidth - gap * 2)
+        // 布局宽度固定成一格；按下鼓起 / 拖拽拉长全部交给 graphicsLayer 的 scaleX，
+        // 这样拖动时不必逐帧重新布局（重排才是顿挫的来源），只更新绘制层
+        val pillW = cellDp.coerceAtMost(maxWidth - gap * 2)
         val pillX = (pillCenter - pillW / 2).coerceIn(gap, maxWidth - gap - pillW)
         val pillY = gap - 1.dp * pressP
         val pillH = barH - gap * 2 + 2.dp * pressP
@@ -571,6 +574,11 @@ fun GlassNavBar(
                     .width(pillW)
                     .height(pillH)
                     .onGloballyPositioned { pillOrigin = it.positionInRoot() }
+                    // 形变只在绘制阶段做：scaleX 读的是状态，跳到 draw 阶段，不触发重组/重排
+                    .graphicsLayer {
+                        scaleX = 1f + 0.07f * pressP + stretch
+                        scaleY = 1f + 0.02f * pressP
+                    }
                     .clip(blob)
                     // 药丸自身就是浅灰半透明玻璃：之前底下垫一层品牌蓝，边缘透出来就是那道蓝边
                     .background(
@@ -649,20 +657,37 @@ fun GlassNavBar(
                                 return i
                             }
                             pressed = true
+                            val bx = barOrigin?.x ?: 0f
+                            val loC = measuredCenter(0)
+                            val hiC = measuredCenter(n - 1)
                             val pressX = rowLeftX + down.position.x
                             // 起手直接取最近的那个图标做基准
                             var lastIdx = (0 until n).minByOrNull { kotlin.math.abs(pressX - cx(it)) } ?: 0
                             hoverIdx = lastIdx
+                            // 纯点按不动药丸（保持"落点精确在图标上"）；只有真的拖起来才切到连续跟手
+                            dragPx = null
+                            dragVel = 0f
                             var prevX = down.position.x
+                            var prevT = down.uptimeMillis
                             while (true) {
                                 val ev = awaitPointerEvent()
                                 val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
                                 val x = ch.position.x
-                                // 位移越大拉得越长，松手/停下时自动缩回
-                                val d = kotlin.math.abs(x - prevX) / fallbackCell
-                                stretch = (stretch * 0.72f + d * 0.55f).coerceIn(0f, 0.16f)
+                                val dt = (ch.uptimeMillis - prevT).coerceAtLeast(1)
+                                // 速度只用来做横向形变：换算成 px/s 再平滑，避免逐帧抖动直接进形变
+                                val v = (x - prevX) / dt * 1000f
+                                dragVel = dragVel * 0.65f + v * 0.35f
+                                stretch = (stretch * 0.7f + (dragVel / 6000f).coerceIn(-0.10f, 0.10f) * 0.3f)
                                 prevX = x
-                                // 手指得压过下一格 72% 才算换 tab，避免按下时轻微抖动抢走邻居
+                                prevT = ch.uptimeMillis
+                                // 位置：拖过 3dp 才开始连续跟手，之后只做边界夹紧
+                                if (dragPx == null && kotlin.math.abs(x - down.position.x) > 8f) {
+                                    dragPx = ((rowLeftX + x) - bx).coerceIn(loC, hiC)
+                                }
+                                if (dragPx != null) {
+                                    dragPx = ((rowLeftX + x) - bx).coerceIn(loC, hiC)
+                                }
+                                // 换页判定仍然是过格 72%（不改变药丸的连续运动，只决定松手落到哪一页）
                                 val idx = pick(rowLeftX + x, lastIdx)
                                 if (idx != lastIdx) {
                                     lastIdx = idx
@@ -674,6 +699,8 @@ fun GlassNavBar(
                             }
                             pressed = false
                             hoverIdx = -1
+                            dragPx = null
+                            dragVel = 0f
                             stretch = 0f
                             onSelect(lastIdx)
                         }
