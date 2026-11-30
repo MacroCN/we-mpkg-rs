@@ -589,6 +589,7 @@ fun GlassNavBar(
                             dragVel = 0f
                             var prevX = down.position.x
                             var prevT = down.uptimeMillis
+                            var lastX = down.position.x
                             while (true) {
                                 val ev = awaitPointerEvent()
                                 val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
@@ -600,6 +601,7 @@ fun GlassNavBar(
                                 stretch = (stretch * 0.7f + (dragVel / 6000f).coerceIn(-0.10f, 0.10f) * 0.3f)
                                 prevX = x
                                 prevT = ch.uptimeMillis
+                                lastX = x
                                 // 位置：拖过 3dp 才开始连续跟手，之后只做边界夹紧
                                 if (dragPx == null && kotlin.math.abs(x - down.position.x) > 8f) {
                                     dragPx = ((rowLeftX + x) - bx).coerceIn(loC, hiC)
@@ -620,13 +622,14 @@ fun GlassNavBar(
                                 ch.consume()
                                 if (!ch.pressed) break
                             }
-                            val wasDrag = dragPx != null
+                            // 点按判定用总位移，不看 dragPx（8px 起手是给药丸跟手的，手指轻抖就超标）
+                            val wasDrag = kotlin.math.abs(lastX - down.position.x) > 42f
                             pressed = false
                             hoverIdx = -1
                             dragPx = null
                             dragVel = 0f
                             stretch = 0f
-                            if (!wasDrag && lastIdx == lastTapSlot && down.uptimeMillis - lastTapMs < 400L) {
+                            if (!wasDrag && lastIdx == lastTapSlot && down.uptimeMillis - lastTapMs < 450L) {
                                 lastTapMs = 0L
                                 lastTapSlot = -1
                                 onDoubleTap(lastIdx)

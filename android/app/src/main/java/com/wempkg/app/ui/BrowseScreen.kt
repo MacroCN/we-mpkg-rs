@@ -260,11 +260,9 @@ fun BrowseScreen() {
 
     val gridState = rememberLazyGridState()
     // 底栏双击本页：回到顶部
-    LaunchedEffect(GlassBridge.scrollTop) {
-        if (GlassBridge.scrollTop) {
-            GlassBridge.scrollTop = false
-            runCatching { gridState.animateScrollToItem(0) }
-        }
+    // 这里 key 是自增计数：动画过程中 key 不会再变，Rolling 动画不会被重组打断
+    LaunchedEffect(GlassBridge.scrollTopTick) {
+        if (GlassBridge.scrollTopTick > 0) runCatching { gridState.animateScrollToItem(0) }
     }
 
     // 上滑隐藏底栏，下滑再出现。
