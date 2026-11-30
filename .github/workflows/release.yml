@@ -174,7 +174,8 @@ jobs:
           gradle-version: '8.14.8'
 
       - name: Gradle assembleRelease
-        run: gradle -p android assembleRelease --no-daemon --console=plain
+        # 把 tag 里的完整版本号（含 -beta.N）写进 versionName，应用内比较才不会把 beta 包当成正式版
+        run: gradle -p android assembleRelease --no-daemon --console=plain -PappVersionName="${VERSION}"
 
       - name: Align 16 KB & sign with release key
         env:

@@ -52,6 +52,18 @@ function compare(a, b) {
   return A.pre.localeCompare(B.pre, 'en', { numeric: true }) > 0 ? 1 : -1;
 }
 
+/** 只比核心版本号 */
+function coreCompare(a, b) {
+  const A = parseVer(a).core;
+  const B = parseVer(b).core;
+  for (let i = 0; i < Math.max(A.length, B.length); i++) {
+    const x = A[i] || 0;
+    const y = B[i] || 0;
+    if (x !== y) return x > y ? 1 : -1;
+  }
+  return 0;
+}
+
 function pickAssets(assets) {
   const list = (assets || []).map((a) => ({
     name: a.name,
@@ -153,6 +165,21 @@ async function fetchBeta() {
  * @param channel 'stable' 只查正式版；'beta' 在预发布里取版本最高的那个（并顺带把正式版信息给出）
  * @param current 客户端自己报的版本（安卓传 BuildConfig.VERSION_NAME），不传才退回 package.json
  */
+/**
+ * 是否算「有新版本」。
+ * 常规就是比版本号；但 beta 通道要多一层容错：老包的 versionName 只有 x.y.z（没带 -beta.N），
+ * 按语义会被判成「正式版高于同核心的 beta」，结果永远查不到测试版。用户既然选了 beta 通道，
+ * 就把同核心/更高核心的 beta 也算作可用更新。
+ */
+function isNewer(latest, current, channel) {
+  if (!latest) return false;
+  if (compare(latest, current) > 0) return true;
+  if (channel !== 'beta') return false;
+  if (parseVer(current).pre) return false;          // 自己已经带着 beta 标记，按正常比较
+  if (!parseVer(latest).pre) return false;
+  return coreCompare(latest, current) >= 0;
+}
+
 async function check({ force = false, channel = 'stable', current: clientVersion = null } = {}) {
   const current = String(clientVersion || currentVersion());
   const ch = channel === 'beta' ? 'beta' : 'stable';
@@ -182,7 +209,7 @@ async function check({ force = false, channel = 'stable', current: clientVersion
     channel: ch,
     current,
     latest: release ? release.version : null,
-    hasUpdate: !!(release && compare(release.version, current) > 0),
+    hasUpdate: !!(release && isNewer(release.version, current, ch)),
     release,
     platform: process.platform,
     checkedAt: new Date().toISOString(),
