@@ -487,6 +487,9 @@ fun GlassNavBar(
     )
     // 底栏图标/文字单独录一层：药丸的透镜就是采样这一层（放大它），这样玻璃压在图标上时才有折射
     val iconLayer = androidx.compose.ui.graphics.rememberGraphicsLayer()
+    // 按压强度：按住或拖动时鼓起来，松手弹簧回落。膨胀、透镜、色散全挂在这个值上，
+    // 静置时它是 0，所以药丸就是一块平的玻璃，只有刃口反光
+    val pressMix = maxOf(pressP, dragP)
     val haptic = LocalHapticFeedback.current
     val density = LocalDensity.current
     // 双击回顶：上一次点按落在哪一格 + 什么时候（同一格 400ms 内两次算双击）
@@ -724,24 +727,27 @@ fun GlassNavBar(
                     .height(pillH)
                     .onGloballyPositioned { pillOrigin = it.positionInRoot() }
                     .graphicsLayer {
-                        // 按下微鼓；拖动时再鼓一档并略矮胖一点（手指拖着走时的形变）
-                        scaleX = 1f + 0.07f * pressP + 0.09f * dragP + stretch
-                        scaleY = 1f + 0.04f * pressP + 0.06f * dragP
+                        // 按住才鼓起来：横向鼓、纵向也抬高一点，松手弹回（像手指压住一块软玻璃）
+                        scaleX = 1f + 0.12f * pressP + 0.10f * dragP + stretch
+                        scaleY = 1f + 0.07f * pressP + 0.07f * dragP
                     },
                 radius = 24.dp,
                 lens = iconLayer,
-                lensScale = 1.08f + 0.03f * pressP,
+                // 静置 = 平玻璃（不放大）；鼓起来之后才像凸透镜一样放大
+                lensScale = 1f + 0.10f * pressMix,
                 lensOrigin = Offset(with(density) { pillX.toPx() }, with(density) { pillY.toPx() }),
-                blurPx = 8f,
+                // 静置不该模糊：平玻璃只是微微压暗，鼓起来才有一点雾度
+                blurPx = 12f * pressMix,
                 tint = Glass.glassPillTint,
-                shadowDp = 12.dp,
+                // 鼓得越高，影越深（离底栏更远）
+                shadowDp = 11.dp + 8.dp * pressMix,
                 depth = true,
-                glow = maxOf(pressP, dragP),
-                // 边缘透镜常驻（凸玻璃的厚边），按下/拖动时再聚一点光
-                edge = 0.85f + 0.1f * maxOf(pressP, dragP),
-                refract = 0.13f + 0.05f * maxOf(pressP, dragP),
-                refractZoom = 0.96f,
-                chroma = 2.2f,
+                glow = pressMix,
+                // 边缘高光静置只留一点反光；扭曲/色散/放大全部只在鼓起来时出现
+                edge = 0.30f + 0.62f * pressMix,
+                refract = 0.20f * pressMix,
+                refractZoom = 1f - 0.08f * pressMix,
+                chroma = 2.6f * pressMix,
                 refractBand = 16.dp,
             ) {}
         }
