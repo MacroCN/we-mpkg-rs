@@ -8,9 +8,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.spring
-import androidx.compose.animation.core.tween
+import androidx.compose.animation.core.snap
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -459,7 +458,9 @@ fun GlassNavBar(
     var dragPx by remember { mutableStateOf<Float?>(null) }
     // 拖动速度（px/s）→ 横向拉长（水流被拖着走的那种形变）
     var dragVel by remember { mutableStateOf(0f) }
-    var stretch by remember { mutableStateOf(0f) }
+    // 横向形变的目标值：拖动时按速度给，松手归零；实际绘制值由弹簧过渡，
+    // 以前松手直接把 stretch 置 0，宽度会「啪」一下弹回，这是顿挫感的主要来源之一
+    var stretchTarget by remember { mutableStateOf(0f) }
     // 过格震动的节流时间戳（BiliPai 的做法：同一次拖动里两次 tick 至少隔 50ms，不然是嗡嗡一片）
     var lastTickMs by remember { mutableStateOf(0L) }
     // 四个图标的真实中心（窗口坐标）：命中和药丸都以它为准，不再靠 dp 公式推算
@@ -470,6 +471,12 @@ fun GlassNavBar(
         targetValue = if (pressed) 1f else 0f,
         animationSpec = spring(dampingRatio = 0.5f, stiffness = Spring.StiffnessMediumLow),
         label = "press",
+    )
+    // 形变平滑：松手回弹走弹簧，而不是瞬间归零
+    val stretch by animateFloatAsState(
+        targetValue = stretchTarget,
+        animationSpec = spring(dampingRatio = 0.85f, stiffness = 320f),
+        label = "stretch",
     )
     val haptic = LocalHapticFeedback.current
     val density = LocalDensity.current
@@ -500,13 +507,16 @@ fun GlassNavBar(
         // 拖拽时药丸跟手指连续走（BiliPai 的做法：位置是连续的槽位小数，不是一格一格跳）；
         // 松手才落回最近的图标中心，这样既不会顿挫，落点又永远精确在图标上
         val targetCenterPx = dragPx ?: idleCenterPx
+        val pagerDriving = dragPx == null && progress >= 0f && !progress.isNaN()
         val centerPx by animateFloatAsState(
             targetValue = targetCenterPx,
-            animationSpec = if (dragPx != null) {
-                // 跟手弹簧：临界阻尼 + 高刚度，只抹掉手指抖动的毛刺，不制造台阶感
-                spring(dampingRatio = 0.9f, stiffness = 900f)
-            } else {
-                tween(durationMillis = 240, easing = FastOutSlowInEasing)
+            animationSpec = when {
+                // 按住拖动：临界阻尼 + 更高刚度，只抹掉手指抖动，几乎不滞后
+                dragPx != null -> spring(dampingRatio = 1f, stiffness = 1200f)
+                // 页面本身在横向滑动：progress 是连续的，直接跟，别再叠一层 240ms 缓动（那正是拖尾/顿的来源）
+                pagerDriving -> snap()
+                // 松手落位 / 点按切页：临界阻尼弹簧，快速贴住且不过冲，比 240ms 线性缓动利落
+                else -> spring(dampingRatio = 1f, stiffness = 520f, visibilityThreshold = 0.02f)
             },
             label = "pillCenter",
         )
@@ -598,7 +608,7 @@ fun GlassNavBar(
                                 // 速度只用来做横向形变：换算成 px/s 再平滑，避免逐帧抖动直接进形变
                                 val v = (x - prevX) / dt * 1000f
                                 dragVel = dragVel * 0.65f + v * 0.35f
-                                stretch = (stretch * 0.7f + (dragVel / 6000f).coerceIn(-0.10f, 0.10f) * 0.3f)
+                                stretchTarget = (dragVel / 6000f).coerceIn(-0.10f, 0.10f)
                                 prevX = x
                                 prevT = ch.uptimeMillis
                                 lastX = x
@@ -628,7 +638,7 @@ fun GlassNavBar(
                             hoverIdx = -1
                             dragPx = null
                             dragVel = 0f
-                            stretch = 0f
+                            stretchTarget = 0f
                             if (!wasDrag && lastIdx == lastTapSlot && down.uptimeMillis - lastTapMs < 450L) {
                                 lastTapMs = 0L
                                 lastTapSlot = -1
