@@ -455,6 +455,8 @@ fun GlassNavBar(
     var barOrigin by remember { mutableStateOf<Offset?>(null) }
     // 药丸在窗口里的绝对位置：药丸内部那层“水滴透镜”要靠它对齐
     var pillOrigin by remember { mutableStateOf<Offset?>(null) }
+    // 底栏（玻璃 + 图标 + 文字）整体录成的层：胶囊镜片采样的底层就是导航栏本身
+    val navLayer = androidx.compose.ui.graphics.rememberGraphicsLayer()
     // 按住时药丸该停在哪一格（-1 = 没按住）：只用于「松手落到哪一页 + 过格震动」
     var hoverIdx by remember { mutableStateOf(-1) }
     var pressed by remember { mutableStateOf(false) }
@@ -555,6 +557,17 @@ fun GlassNavBar(
                 .fillMaxWidth()
                 .height(barH),
         ) {
+            // 把「底栏玻璃 + 图标/文字」整体录成一层：胶囊的透镜采样的就是它。
+            // 图标和文字固定在导航栏上、不跟着胶囊动，胶囊只是压在上面的一块玻璃。
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .height(barH)
+                    .drawWithContent {
+                        navLayer.record { this@drawWithContent.drawContent() }
+                        drawLayer(navLayer)
+                    },
+            ) {
         // 液态玻璃外壳：真实背景模糊 + 极薄染色 + 刃口高光（结构和 BiliPai 的 liquid glass 一致）
         LiquidGlass(
             modifier = Modifier
@@ -579,37 +592,6 @@ fun GlassNavBar(
         ) {}
 
 
-            // 药丸：选中指示器的玻璃胶囊，压在底栏玻璃之上、图标之下。
-            // 图标永远在玻璃上面（HIG：内容不放进 Liquid Glass 里），所以采样的是页面背景，
-            // 玻璃里不会出现第二份字形。
-            LiquidGlass(
-                modifier = Modifier
-                    .offset(x = pillX, y = pillY)
-                    .width(pillW)
-                    .height(pillH)
-                    .onGloballyPositioned { pillOrigin = it.positionInRoot() }
-                    .graphicsLayer {
-                        // 按压反馈克制：横向 5%、纵向 3%
-                        scaleX = 1f + 0.05f * pressP + 0.04f * dragP + stretch
-                        scaleY = 1f + 0.03f * pressP
-                    },
-                radius = pillH / 2,
-                lens = lensLayer,
-                // regular 变体是「模糊 + 提亮保可读性」，不是放大镜
-                lensScale = 1f,
-                blurPx = 0f,
-                tint = Glass.glassPillTint,
-                shadowDp = 8.dp + 4.dp * pressMix,
-                depth = true,
-                glow = pressMix,
-                // 只有一条边缘高光，强度跟着按压走
-                rimAlpha = 0.55f + 0.45f * pressMix,
-                // 边缘微折：带 12dp、位移 6dp，只在最外一圈把背景轻轻折一下
-                refract = with(density) { 6.dp.toPx() } * pressMix,
-                refractZoom = 1f,
-                chroma = 0.5f * pressMix,
-                refractBand = 12.dp,
-            ) {}
 
             Row(
                 Modifier
@@ -703,9 +685,6 @@ fun GlassNavBar(
             ) {
                 items.forEachIndexed { index, (_, label) ->
                     val active = index == selected
-                    // 离当前页越近越大，滑动过程连续变化（IT 之家那种图标跟手效果）
-                    val near = (1f - kotlin.math.abs(pos - index)).coerceIn(0f, 1f)
-                    val scale = 1f + 0.16f * near
                     Column(
                         Modifier
                             .weight(1f)
@@ -729,14 +708,7 @@ fun GlassNavBar(
                             // 选中用近纯黑/纯白，未选中也压到能一眼看清（之前用 InkDim 在玻璃上发灰）
                             tint = if (active) (if (Glass.dark) Color.White else Color(0xFF0A0A0C))
                             else (if (Glass.dark) Color(0xFFC6C9D2) else Color(0xFF33363D)),
-                            modifier = Modifier
-                                .size(23.dp)
-                                .graphicsLayer {
-                                    scaleX = scale
-                                    scaleY = scale
-                                    // 放大时略微上移，像从玻璃里凸出来
-                                    translationY = if (active) -1.5f else 0f
-                                },
+                            modifier = Modifier.size(23.dp),
                         )
                         Spacer(Modifier.height(3.dp))
                         Text(
@@ -749,6 +721,41 @@ fun GlassNavBar(
                     }
                 }
             }
+            }
+
+            // 药丸：压在整条底栏之上的一块玻璃。它的底层是「导航栏」（玻璃 + 图标 + 文字），
+            // 所以镜片采样的就是 navLayer——折射的是导航栏本身，不是页面背景。
+            // 图标/文字固定在导航栏上，不跟胶囊一起动，胶囊只是盖在上面。
+            LiquidGlass(
+                modifier = Modifier
+                    .offset(x = pillX, y = pillY)
+                    .width(pillW)
+                    .height(pillH)
+                    .onGloballyPositioned { pillOrigin = it.positionInRoot() }
+                    .graphicsLayer {
+                        // 按压反馈克制：横向 5%、纵向 3%
+                        scaleX = 1f + 0.05f * pressP + 0.04f * dragP + stretch
+                        scaleY = 1f + 0.03f * pressP
+                    },
+                radius = pillH / 2,
+                lens = navLayer,
+                // 录的层以底栏左上角为原点，胶囊相对它偏移 (pillX, pillY)
+                lensOrigin = Offset(with(density) { pillX.toPx() }, with(density) { pillY.toPx() }),
+                // regular 变体是「模糊 + 提亮保可读性」，不是放大镜
+                lensScale = 1f,
+                blurPx = 0f,
+                tint = Glass.glassPillTint,
+                shadowDp = 8.dp + 4.dp * pressMix,
+                depth = true,
+                glow = pressMix,
+                // 只有一条边缘高光，强度跟着按压走
+                rimAlpha = 0.55f + 0.45f * pressMix,
+                // 边缘微折：带 12dp、位移 6dp，只在最外一圈把背景轻轻折一下
+                refract = with(density) { 6.dp.toPx() } * pressMix,
+                refractZoom = 1f,
+                chroma = 0.5f * pressMix,
+                refractBand = 12.dp,
+            ) {}
         }
     }
 }
