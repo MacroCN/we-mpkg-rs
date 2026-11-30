@@ -589,16 +589,16 @@ fun GlassNavBar(
                             },
                     )
                 }
-                // 透镜会把下方的浅色内容一起放进来，单靠底色仍是白的：
-                // 在透镜之上再压一层品牌蓝，既保留折射感又是明确的高亮选中态
+                // 透镜会把下方的内容一起放进来，不压一层就只剩内容本身：
+                // 压一层半透明浅灰，保留折射感，同时把选中态托出来（不用高饱和色）
                 Box(
                     Modifier
                         .matchParentSize()
                         .background(
                             Brush.verticalGradient(
                                 listOf(
-                                    Color(if (Glass.dark) 0xCC2F6BFF else 0xCC3D82FF),
-                                    Color(if (Glass.dark) 0xB32A5FE0 else 0xB3347BFF),
+                                    Color(if (Glass.dark) 0x52FFFFFF else 0xE6F7F8FA),
+                                    Color(if (Glass.dark) 0x33FFFFFF else 0xC9E9EBEF),
                                 ),
                             ),
                         ),
@@ -614,6 +614,11 @@ fun GlassNavBar(
                             val down = awaitFirstDown(requireUnconsumed = false)
                             // 胶囊左右两端有一段内边距：落在这里不该算点了第一个/最后一个 tab
                             val barW = size.width.toFloat()
+                            // 用这个手势节点自己的宽度来分格：图标就是在这块宽度里等分居中的，
+                            // 两边完全同一套坐标，不可能错位（之前按外层 maxWidth - 2*gap 算，差一个内边距）
+                            val n = items.size
+                            val cell = barW / n
+                            fun cellAt(x: Float): Int = ((x / cell) + 0.5f).toInt().coerceIn(0, n - 1)
                             if (down.position.x < 0f || down.position.x > barW) {
                                 // 仍然吃掉这次手势，避免穿透到底下内容
                                 do {
@@ -626,19 +631,19 @@ fun GlassNavBar(
                             // 药丸位置用的是胶囊坐标（含内边距），手指坐标是格子坐标，换算时补上 gap
                             fingerX = down.position.x + gapPx
                             var prevX = down.position.x
-                            var lastIdx = indexAt(prevX)
+                            var lastIdx = cellAt(prevX)
                             while (true) {
                                 val ev = awaitPointerEvent()
                                 val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
                                 val x = ch.position.x
                                 fingerX = x + gapPx
                                 // 位移越大拉得越长，松手/停下时自动缩回
-                                val d = kotlin.math.abs(x - prevX) / segPx
+                                val d = kotlin.math.abs(x - prevX) / cell
                                 stretch = (stretch * 0.72f + d * 0.55f).coerceIn(0f, 0.16f)
                                 prevX = x
                                 // 切换要过「迟滞阈值」：手指得压过下一格 72% 才算换 tab，
                                 // 否则按下时的轻微横向抖动会把邻居抢走（就是那个误触）
-                                val cells = x / segPx
+                                val cells = x / cell
                                 val idx = run {
                                     var i = lastIdx
                                     while (i < items.size - 1 && cells >= i + 0.72f) i++
@@ -674,8 +679,8 @@ fun GlassNavBar(
                     ) {
                         NavGlyph(
                             kind = index,
-                            // 选中药丸是实心蓝了，图标/文字必须转白，否则蓝压蓝看不见
-                            tint = if (active) Color.White else Glass.InkDim,
+                            // 选中药丸是浅灰透明白：浅色主题用深墨字，深色主题用白字，两边都读得清
+                            tint = if (active) (if (Glass.dark) Color.White else Glass.Ink) else Glass.InkDim,
                             modifier = Modifier
                                 .size(21.dp)
                                 .graphicsLayer {
@@ -689,7 +694,7 @@ fun GlassNavBar(
                         Text(
                             label,
                             fontSize = 10.5.sp,
-                            color = if (active) Color.White else Glass.InkFaint,
+                            color = if (active) (if (Glass.dark) Color.White else Glass.Ink) else Glass.InkFaint,
                             fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
                         )
                     }
