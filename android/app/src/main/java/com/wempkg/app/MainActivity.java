@@ -77,19 +77,22 @@ public class MainActivity extends ComponentActivity {
                 NodeRunner.start(getApplicationContext());
             }
         } catch (Throwable ignored) { /* 后面还会再拉一次 */ }
-        // 启动窗口底色沿用上次网页实际用的主题：主题固定成 Light，靠资源没法自动跟系统，
-        // 用 SharedPreferences 记住网页报上来的明暗，冷启动就不会闪一下反色。
+        // 启动窗口底色必须和首帧一致，否则冷启动会闪一下反色。
+        // 主题模式的唯一来源是 ui_prefs/theme（Compose 主界面与网页兜底共用）：
+        // auto 跟随系统 uiMode，light/dark 按用户显式选择。
         String uiMode = getSharedPreferences("ui_prefs", MODE_PRIVATE).getString("theme", "auto");
         boolean sysNight = (getResources().getConfiguration().uiMode
                 & android.content.res.Configuration.UI_MODE_NIGHT_MASK)
                 == android.content.res.Configuration.UI_MODE_NIGHT_YES;
         boolean lastDark = "dark".equals(uiMode) || ("light".equals(uiMode) ? false : sysNight);
+        // 深/浅底色取 Compose 的 Glass.Bg0，两层必须同值
         int winBg = lastDark ? 0xFF0B0B0D : 0xFFF4F5F7;
         getWindow().setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(winBg));
         setContentView(R.layout.activity_main);
 
-        // 沉浸式状态栏：透明底 + 浅色图标。ROM 默认主题经常给状态栏刷白色，
-        // 这里显式清掉浅色图标标记，让状态栏跟着深色页面走
+        // 沉浸式状态栏：透明底 + 图标明暗跟主题走。
+        // 浅色主题要「深色图标」（打开 LIGHT_* 标记），深色主题反过来；这里写死某一档，
+        // 浅色下白色图标就看不见了。
         android.view.Window win = getWindow();
         win.setStatusBarColor(android.graphics.Color.TRANSPARENT);
         win.setNavigationBarColor(android.graphics.Color.TRANSPARENT);
@@ -97,12 +100,16 @@ public class MainActivity extends ComponentActivity {
             win.setDecorFitsSystemWindows(false);
             android.view.WindowInsetsController c = win.getInsetsController();
             if (c != null) {
-                c.setSystemBarsAppearance(0,
-                        android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
-                                | android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS);
+                int mask = android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                        | android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+                c.setSystemBarsAppearance(lastDark ? 0 : mask, mask);
             }
         } else {
-            win.getDecorView().setSystemUiVisibility(0);
+            int flags = android.view.View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+            if (android.os.Build.VERSION.SDK_INT >= 26) {
+                flags |= android.view.View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+            }
+            win.getDecorView().setSystemUiVisibility(lastDark ? 0 : flags);
         }
         requestNotifPermission();
         // 进页面就开始准备 JS 工程（首次/升级要解包 zip），等用户点「本地模式」时通常已经就绪
@@ -209,7 +216,8 @@ public class MainActivity extends ComponentActivity {
                 return true;
             }
         });
-        web.setBackgroundColor(0xFF0F1720);
+        // WebView 底色先按当前主题铺好：加载过程中露出的白底比反色更刺眼
+        web.setBackgroundColor(winBg);
 
         // targetSdk 36 默认启用预测性返回，onBackPressed 不再被调用，必须注册 OnBackInvokedCallback，
         // 否则返回键会直接交给系统 finish 掉 Activity（页面内返回失效）
@@ -348,19 +356,16 @@ public class MainActivity extends ComponentActivity {
             }
 
             /**
-             * 网页切深浅色：同步状态栏/导航栏图标的明暗与 WebView 底色。
-             * 不接这一步的话，浅色主题下白色状态栏图标会看不见。
+             * 网页切深浅色：只同步状态栏/导航栏图标与 WebView 底色。
+             * 主题「模式」的持久化是 setThemeMode 的事，这里不要把明暗结果再写进
+             * lastDarkTheme 之类的另一个 key —— 那样会多出第二份主题状态。
              */
             @android.webkit.JavascriptInterface
             public void setTheme(final boolean dark) {
                 if (!canUseBridge()) return;
-                // 记下网页当前的明暗，下次冷启动的窗口底色照着来（避免闪一下反色）
-                try {
-                    getPreferences(MODE_PRIVATE).edit().putBoolean("lastDarkTheme", dark).apply();
-                } catch (Throwable ignore) { /* 存储失败不影响本次切换 */ }
                 runOnUiThread(new Runnable() {
                     @Override public void run() {
-                        if (web != null) web.setBackgroundColor(dark ? 0xFF0F1720 : 0xFFF4F6F9);
+                        if (web != null) web.setBackgroundColor(dark ? 0xFF0B0B0D : 0xFFF4F5F7);
                         android.view.Window win = getWindow();
                         if (android.os.Build.VERSION.SDK_INT >= 30) {
                             android.view.WindowInsetsController c = win.getInsetsController();
@@ -382,9 +387,34 @@ public class MainActivity extends ComponentActivity {
             }
 
             /**
+             * 网页读主题模式。原生 ui_prefs/theme 是唯一来源，
+             * 网页不再自己维护一份 localStorage 模式（只当浏览器模式的备份）。
+             */
+            @android.webkit.JavascriptInterface
+            public String getThemeMode() {
+                String mode = getSharedPreferences("ui_prefs", MODE_PRIVATE)
+                        .getString("theme", "auto");
+                return ("light".equals(mode) || "dark".equals(mode)) ? mode : "auto";
+            }
+
+            /**
+             * 网页选主题模式：写回 ui_prefs，Compose 主界面与网页兜底从此共用一套选择。
+             * 只接受 auto/light/dark 三态，其他值忽略，避免脏值把主界面主题弄坏。
+             */
+            @android.webkit.JavascriptInterface
+            public void setThemeMode(String mode) {
+                if (!canUseBridge()) return;
+                if (!"auto".equals(mode) && !"light".equals(mode) && !"dark".equals(mode)) return;
+                try {
+                    getSharedPreferences("ui_prefs", MODE_PRIVATE).edit()
+                            .putString("theme", mode).apply();
+                } catch (Throwable ignore) { /* 存储失败不影响本次切换 */ }
+            }
+
+            /**
              * 系统当前是不是夜间模式。
-             * 应用的 windowBackground / 主题是固定的深色，WebView 里 prefers-color-scheme
-             * 会一直报浅色，所以「跟随系统」这条必须由原生把真实 uiMode 告诉网页。
+             * WebView 里的 prefers-color-scheme 取决于原生主题（固定 Light），
+             * 跟系统 uiMode 不是一回事，所以「跟随系统」这条必须由原生把真实 uiMode 告诉网页。
              */
             @android.webkit.JavascriptInterface
             public boolean isNightMode() {

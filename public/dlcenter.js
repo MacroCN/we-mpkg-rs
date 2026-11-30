@@ -301,7 +301,8 @@
 
   function toastInline(msg) {
     if (!foot) return;
-    foot.innerHTML = `<span style="color:var(--err)">${J.esc(msg)}</span>`;
+    // 走 .dlc-err 类而不是内联 style：颜色统一由 CSS 的 --err 决定
+    foot.innerHTML = `<span class="dlc-err">${J.esc(msg)}</span>`;
     setTimeout(() => { if (foot) render(); }, 3000);
   }
 

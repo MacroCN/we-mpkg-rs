@@ -111,8 +111,10 @@ object Glass {
     /** 供主题/状态复用（保持名字稳定） */
     val Cyan = Color(0xFF3BA7FF)
     val Violet = Color(0xFF7C8CFF)
-    val Orange = Color(0xFF3482FF)
+    /** 琥珀色，与 Warn 深色档同值；之前误写成 Blue，导致 Orange 和 Blue 完全一样 */
+    val Orange = Color(0xFFFFB84D)
 
+    /** 状态色：深浅两档都不跟随 Bg0 单独取色，值本身要能直接在浅底上用 */
     val Danger: Color get() = if (dark) Color(0xFFFF5D6C) else Color(0xFFD92B3C)
     val Ok: Color get() = if (dark) Color(0xFF3DD68C) else Color(0xFF1F9D5C)
     /** 提醒色：Web 类型不能打包这类「能用但有坑」的提示 */

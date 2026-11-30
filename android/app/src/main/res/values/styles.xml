@@ -1,7 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- 边到边 + 透明状态栏：页面自己的深色背景一直铺到屏幕顶部，
-         状态栏只保留浅色图标（App 整体是深色主题，所以 Light 主题只用来继承控件默认样式） -->
+    <!-- 边到边 + 透明状态栏：页面自己的底色一直铺到屏幕顶部。
+         windowLightStatusBar=false 只是资源层的默认（深色档的白色图标），
+         实际明暗由 MainActivity 按 ui_prefs/theme 在 onCreate 里覆盖，两处不要各写一套。 -->
     <style name="AppTheme" parent="@android:style/Theme.Material.Light.NoActionBar">
         <item name="android:windowBackground">@color/window_bg</item>
         <item name="android:statusBarColor">@android:color/transparent</item>

@@ -2957,7 +2957,7 @@ test('cachegc 的临时目录保留份数容得下 3 并发', () => {
   assert.ok(cachegc.DEFAULT.tempKeepNewest >= 4, `tempKeepNewest=${cachegc.DEFAULT.tempKeepNewest}，至少要 4`);
 });
 
-test('深浅色：三态切换、跟随系统、颜色全部走语义令牌', () => {
+test('深浅色：单一主题来源、三态切换、颜色全部走语义令牌', () => {
   const root = path.join(__dirname, '..');
   const html = fs.readFileSync(path.join(root, 'public', 'index.html'), 'utf8');
   for (const id of ['themeBtn', 'tab-display']) {
@@ -2967,22 +2967,40 @@ test('深浅色：三态切换、跟随系统、颜色全部走语义令牌', ()
   for (const v of ['auto', 'light', 'dark']) {
     assert.ok(html.includes(`name="themeMode" value="${v}"`), `缺少 ${v} 单选`);
   }
-  // 首屏防闪：data-theme 必须在样式表之前定好
-  const bootAt = html.indexOf("prefers-color-scheme");
+
+  // 首屏防闪：引导脚本必须在样式表之前同步执行，且两页共用同一份实现
+  const bootAt = html.indexOf('theme-boot.js');
   const cssAt = html.indexOf('style.css?v=');
   assert.ok(bootAt > 0 && bootAt < cssAt, '主题引导脚本要排在样式表之前');
+  const dl = fs.readFileSync(path.join(root, 'public', 'downloads.html'), 'utf8');
+  assert.ok(dl.includes('theme-boot.js'), '下载页要和主界面用同一份引导脚本');
+  assert.ok(dl.indexOf('theme-boot.js') < dl.indexOf('.css?v='), '下载页引导脚本也要排在样式表之前');
+  assert.ok(dl.includes('name="theme-color"'), '下载页也要声明 theme-color');
+
+  const boot = fs.readFileSync(path.join(root, 'public', 'theme-boot.js'), 'utf8');
+  assert.ok(boot.includes("matchMedia('(prefers-color-scheme: dark)')"), '要监听系统深浅色变化');
+  assert.ok(boot.includes('Android.isNightMode'), '引导脚本的「跟随系统」要问原生，否则加载瞬间会闪');
+  assert.ok(boot.includes('Android.getThemeMode'), '模式要优先读原生 ui_prefs，不能只认 localStorage');
+  assert.ok(boot.includes("'#0f1720'") && boot.includes("'#f4f5f7'"), '引导脚本的两档底色要和 CSS/原生同值');
+  assert.ok(boot.includes('return true;'), '引导脚本兜底必须是深色，和 app.js 保持一致');
 
   const js = fs.readFileSync(path.join(root, 'public', 'app.js'), 'utf8');
-  for (const q of ['function applyTheme', 'function initTheme', 'function cycleTheme', 'function resolveTheme', 'THEME_MODE_KEY']) {
+  for (const q of [
+    'function applyTheme', 'function initTheme', 'function cycleTheme', 'function resolveTheme',
+    'THEME_MODE_KEY', 'function readStoredThemeMode', 'function persistThemeMode',
+  ]) {
     assert.ok(js.includes(q), `app.js 缺少 ${q}`);
   }
-  assert.ok(js.includes("matchMedia('(prefers-color-scheme: dark)')"), '要监听系统深浅色变化');
   assert.ok(js.includes('Android.setTheme'), '安卓端要同步状态栏图标');
+  assert.ok(js.includes('Android.setThemeMode'), '网页切模式要回写原生，不能两边各存一份');
+  assert.ok(js.includes('__THEME_BOOT'), 'app.js 不能再重复挂引导脚本已挂的系统监听');
+  assert.ok(js.includes("'#f4f5f7'"), 'app.js 的浅色 theme-color 要和 CSS/原生同值');
   assert.ok(/const SETTINGS_TABS = \['account', 'network', 'output', 'display', 'about'\]/.test(js), '设置 tab 顺序要含 display');
 
   // 颜色令牌：两套主题 + 组件里不许再出现硬编码色值（令牌区之后）
   const css = fs.readFileSync(path.join(root, 'public', 'style.css'), 'utf8');
   assert.ok(/:root\[data-theme="light"\]/.test(css), '缺少浅色令牌块');
+  assert.ok(css.includes('--bg: #f4f5f7;'), '浅色底要和 Compose 的 Glass.Bg0 同值');
   const marker = css.indexOf('/* ---- theme tokens end ---- */');
   assert.ok(marker > 0, '缺少令牌区结束标记');
   const body = css.slice(marker);
@@ -2992,17 +3010,42 @@ test('深浅色：三态切换、跟随系统、颜色全部走语义令牌', ()
     const text = fs.readFileSync(path.join(root, 'public', f), 'utf8');
     assert.strictEqual((text.match(/#[0-9a-fA-F]{3,8}/g) || []).length, 0, `${f} 还有硬编码颜色`);
   }
-  // 安卓原生侧要接主题
+  // 进度条只有一套色：终点必须走 --bar-b，不能再出现 --ok 当终点
+  for (const f of ['style.css', 'dlcenter.css', 'downloads.css']) {
+    const text = fs.readFileSync(path.join(root, 'public', f), 'utf8');
+    assert.ok(!text.includes('var(--bar-a), var(--ok)'), `${f}: 进度条终点要统一成 --bar-b`);
+  }
+  const dlCss = fs.readFileSync(path.join(root, 'public', 'downloads.css'), 'utf8');
+  assert.ok(!dlCss.includes('.bar > i.pack'), 'downloads.css 不要再重复 style.css 里的打包层规则');
+
+  // 安卓原生侧：主题模式只存 ui_prefs/theme 一处，网页通过桥读写同一份
   const java = fs.readFileSync(path.join(root, 'android', 'app', 'src', 'main', 'java', 'com', 'wempkg', 'app', 'MainActivity.java'), 'utf8');
   assert.ok(java.includes('public void setTheme(final boolean dark)'), 'MainActivity 要提供 setTheme 桥');
-  // 「跟随系统」：安卓主题固定，WebView 的 prefers-color-scheme 恒为浅色，必须由原生报 uiMode
+  assert.ok(java.includes('public String getThemeMode()'), 'MainActivity 要提供读主题模式的桥');
+  assert.ok(java.includes('public void setThemeMode(String mode)'), 'MainActivity 要提供写主题模式的桥');
+  assert.ok(!java.includes('"lastDarkTheme"'), '不要再往第二个 key 存主题状态');
+  assert.ok(!java.includes('0xFFF4F6F9') && !java.includes('0xFF0F1720'), '原生底色只能是 #0B0B0D / #F4F5F7');
   assert.ok(java.includes('public boolean isNightMode()'), 'MainActivity 要提供 isNightMode 桥');
   assert.ok(java.includes('UI_MODE_NIGHT_MASK'), '要读系统 uiMode');
   assert.ok(java.includes('onConfigurationChanged'), '系统切深浅色要通知网页');
   assert.ok(js.includes('window.Android.isNightMode'), 'app.js 的跟随系统要优先问原生');
-  assert.ok(html.includes('Android.isNightMode'), '首屏引导脚本也要问原生，否则加载瞬间会闪');
   const manifest = fs.readFileSync(path.join(root, 'android', 'app', 'src', 'main', 'AndroidManifest.xml'), 'utf8');
   assert.ok(/configChanges="[^"]*uiMode/.test(manifest), 'Activity 要接 uiMode，切深浅色时不重建 WebView');
+
+  // Compose 层：色板只有 Glass 一处定义，页面里不许再散装同义色
+  const glass = fs.readFileSync(path.join(root, 'android', 'app', 'src', 'main', 'java', 'com', 'wempkg', 'app', 'ui', 'Glass.kt'), 'utf8');
+  assert.ok(/val Bg0: Color get\(\) = if \(dark\) Color\(0xFF0B0B0D\) else Color\(0xFFF4F5F7\)/.test(glass), 'Glass.Bg0 两档要和 window 底色同值');
+  assert.ok(!/val Orange = Color\(0xFF3482FF\)/.test(glass), 'Orange 不能和 Blue 同值');
+  assert.ok(/val Orange = Color\(0xFFFFB84D\)/.test(glass), 'Orange 要取琥珀色');
+  const uiDir = path.join(root, 'android', 'app', 'src', 'main', 'java', 'com', 'wempkg', 'app', 'ui');
+  for (const f of fs.readdirSync(uiDir).filter((x) => x.endsWith('.kt'))) {
+    const text = fs.readFileSync(path.join(uiDir, f), 'utf8');
+    assert.ok(!/0xFF4A90FF|0xFF4C8DFF/.test(text), `${f}: 散装蓝色要统一用 Glass.Blue / BlueDeep`);
+    assert.ok(!/0xFF0B0C10/.test(text), `${f}: 比 Bg0 还深一档的占位底色要改用 Glass.Bg0`);
+  }
+  const layout = fs.readFileSync(path.join(root, 'android', 'app', 'src', 'main', 'res', 'layout', 'activity_main.xml'), 'utf8');
+  assert.ok(!layout.includes('#0F1A24'), '启动布局不要再写旧蓝黑 #0F1A24');
+  assert.ok(layout.includes('@android:color/transparent'), '根布局要透明，底色交给 window（跟随主题）');
 });
 
 test('关于页显示当前版本，启动时自动检查更新并提示', () => {

@@ -3,20 +3,25 @@
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:orientation="vertical"
-    android:background="#0F1A24">
+    android:background="@android:color/transparent">
+    <!-- 根布局不铺底色：底色由 window 决定（#0B0B0D / #F4F5F7，随 ui_prefs 的明暗），
+         写死深色会让浅色主题下整屏压成深色。3.1.0 起主界面是 Compose，这里只留兜底面板。 -->
 
+    <!-- 原生兜底配置页（本地/远程切换、首次导入）：它不跟随 Compose 主题切换，
+         所以自己铺一层深色底，颜色取 Glass 深色令牌的同一组值，别另起一套。 -->
     <LinearLayout
         android:id="@+id/setupPanel"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:orientation="vertical"
+        android:background="#0B0B0D"
         android:padding="20dp">
 
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:text="we-mpkg"
-            android:textColor="#F0F4F8"
+            android:textColor="#F7F7FA"
             android:textSize="22sp"
             android:textStyle="bold" />
 
@@ -25,7 +30,7 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="6dp"
             android:text="浏览创意工坊、下载并打包 mpkg。本地模式需先导入登录凭据；也可连电脑用远程模式。"
-            android:textColor="#8FA3B8"
+            android:textColor="#B7BAC2"
             android:textSize="13sp" />
 
         <!-- 首次使用向导：权限 → 输出目录 → 登录/加速器提醒；「开始使用」后才自动进本地模式 -->
@@ -35,14 +40,14 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="16dp"
             android:orientation="vertical"
-            android:background="#12242F"
+            android:background="#17171B"
             android:padding="14dp">
 
             <TextView
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:text="首次使用，先做三件事"
-                android:textColor="#6EE7FF"
+                android:textColor="#3BA7FF"
                 android:textSize="15sp"
                 android:textStyle="bold" />
 
@@ -52,7 +57,7 @@
                 android:layout_height="wrap_content"
                 android:layout_marginTop="10dp"
                 android:text="① 文件访问权限：未授予，mpkg 只能存到应用私有目录"
-                android:textColor="#F0B060"
+                android:textColor="#FFB84D"
                 android:textSize="13sp" />
 
             <Button
@@ -67,7 +72,7 @@
                 android:layout_height="wrap_content"
                 android:layout_marginTop="10dp"
                 android:text="② 输出目录：默认 下载/mpkg，可改到别的文件夹"
-                android:textColor="#8FA3B8"
+                android:textColor="#B7BAC2"
                 android:textSize="13sp" />
 
             <Button
@@ -81,7 +86,7 @@
                 android:layout_height="wrap_content"
                 android:layout_marginTop="10dp"
                 android:text="③ 登录与网络：进界面后到「设置 → 账号」登录 Steam；国内网络建议先打开加速器（如 Watt Toolkit / Steam++），否则创意工坊与下载容易连不上。"
-                android:textColor="#8FA3B8"
+                android:textColor="#B7BAC2"
                 android:textSize="13sp" />
 
             <Button
@@ -104,7 +109,7 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="20dp"
             android:text="电脑端地址（远程模式，含下载）"
-            android:textColor="#8FA3B8"
+            android:textColor="#B7BAC2"
             android:textSize="13sp" />
 
         <EditText
@@ -113,14 +118,14 @@
             android:layout_height="wrap_content"
             android:hint="192.168.1.10:3090"
             android:inputType="textUri"
-            android:textColor="#F0F4F8"
-            android:textColorHint="#4A637A" />
+            android:textColor="#F7F7FA"
+            android:textColorHint="#82858F" />
 
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:text="访问令牌（电脑端设置了 WE_MPKG_TOKEN 时填写）"
-            android:textColor="#8FA3B8"
+            android:textColor="#B7BAC2"
             android:textSize="13sp" />
 
         <EditText
@@ -129,8 +134,8 @@
             android:layout_height="wrap_content"
             android:hint="留空表示电脑端未启用令牌"
             android:inputType="textPassword"
-            android:textColor="#F0F4F8"
-            android:textColorHint="#4A637A" />
+            android:textColor="#F7F7FA"
+            android:textColorHint="#82858F" />
 
         <Button
             android:id="@+id/btnRemote"
@@ -151,7 +156,7 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="20dp"
             android:text="登录凭据（在电脑上执行 run.bat steamjs token 得到）"
-            android:textColor="#8FA3B8"
+            android:textColor="#B7BAC2"
             android:textSize="13sp" />
 
         <EditText
@@ -161,8 +166,8 @@
             android:hint="粘贴 Base64 凭据"
             android:inputType="textMultiLine"
             android:maxLines="3"
-            android:textColor="#F0F4F8"
-            android:textColorHint="#4A637A" />
+            android:textColor="#F7F7FA"
+            android:textColorHint="#82858F" />
 
         <Button
             android:id="@+id/btnToken"
@@ -177,7 +182,7 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="12dp"
             android:text="退出应用（同时关闭后台服务）"
-            android:textColor="#8FA3B8" />
+            android:textColor="#B7BAC2" />
 
         <TextView
             android:id="@+id/txtStatus"
@@ -185,7 +190,7 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="16dp"
             android:text=""
-            android:textColor="#9FE8C0"
+            android:textColor="#3DD68C"
             android:textSize="12sp" />
     </LinearLayout>
 

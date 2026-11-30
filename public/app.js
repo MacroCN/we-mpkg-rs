@@ -814,6 +814,31 @@ const THEME_ICONS = {
 const THEME_MODE_KEY = 'themeMode';
 
 /**
+ * 读当前主题模式。
+ * 原生是唯一权威来源（Compose 主界面和网页兜底共用 ui_prefs/theme），有桥就读它；
+ * 纯浏览器（远程模式、独立下载页）才退回 localStorage。
+ */
+function readStoredThemeMode() {
+  if (window.Android && typeof window.Android.getThemeMode === 'function') {
+    try {
+      const m = window.Android.getThemeMode();
+      if (/^(auto|light|dark)$/.test(m || '')) return m;
+    } catch { /* 桥异常时退回 localStorage */ }
+  }
+  let mode = 'auto';
+  try { mode = localStorage.getItem(THEME_MODE_KEY) || 'auto'; } catch { /* ignore */ }
+  return /^(auto|light|dark)$/.test(mode) ? mode : 'auto';
+}
+
+/** 写主题模式：localStorage 存一份给浏览器模式，同时回写原生（避免两边各记一套）。 */
+function persistThemeMode(mode) {
+  try { localStorage.setItem(THEME_MODE_KEY, mode); } catch { /* 隐私模式 */ }
+  if (window.Android && typeof window.Android.setThemeMode === 'function') {
+    try { window.Android.setThemeMode(mode); } catch { /* ignore */ }
+  }
+}
+
+/**
  * 系统当前是不是深色。
  * 安卓壳里必须问原生：应用主题固定，WebView 的 prefers-color-scheme 恒为浅色，
  * 只看 matchMedia 的话「跟随系统」永远不会生效。浏览器里（没有桥）才走 matchMedia。
@@ -849,7 +874,7 @@ function applyTheme(mode, opts = {}) {
   root.setAttribute('data-theme-mode', mode);
   // 手机浏览器地址栏 / 安卓状态栏附近的底色跟着变
   const meta = document.querySelector('meta[name="theme-color"]');
-  if (meta) meta.setAttribute('content', eff === 'dark' ? '#0f1720' : '#f4f6f9');
+  if (meta) meta.setAttribute('content', eff === 'dark' ? '#0f1720' : '#f4f5f7');
   const btn = $('themeBtn');
   if (btn) {
     btn.innerHTML = mode === 'auto' ? THEME_ICONS.auto : (eff === 'dark' ? THEME_ICONS.dark : THEME_ICONS.light);
@@ -860,9 +885,7 @@ function applyTheme(mode, opts = {}) {
   document.querySelectorAll('input[name="themeMode"]').forEach((el) => {
     el.checked = el.value === mode;
   });
-  if (persist) {
-    try { localStorage.setItem(THEME_MODE_KEY, mode); } catch { /* 隐私模式 */ }
-  }
+  if (persist) persistThemeMode(mode);
   // 安卓：状态栏/导航栏图标明暗 + WebView 底色
   if (window.Android && typeof window.Android.setTheme === 'function') {
     try { window.Android.setTheme(eff === 'dark'); } catch { /* ignore */ }
@@ -876,9 +899,10 @@ function cycleTheme() {
 }
 
 function initTheme() {
-  let mode = 'auto';
-  try { mode = localStorage.getItem(THEME_MODE_KEY) || 'auto'; } catch { /* ignore */ }
-  applyTheme(mode, { persist: false });
+  applyTheme(readStoredThemeMode(), { persist: false });
+  // theme-boot.js 已经为「没有原生桥」的页面挂过系统深浅色监听，
+  // 这里再挂一次就会出现两个监听同时重绘（重复 applyTheme），所以直接返回。
+  if (window.__THEME_BOOT) return;
   if (window.matchMedia) {
     const mq = window.matchMedia('(prefers-color-scheme: dark)');
     const onChange = () => {

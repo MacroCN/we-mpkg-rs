@@ -568,7 +568,7 @@ private fun BrowseHeader(
                     .fillMaxWidth()
                     .padding(horizontal = 16.dp, vertical = 4.dp)
                     .clip(RoundedCornerShape(16.dp))
-                    .background(Color(0x1F3482FF))
+                    .background(Glass.Blue.copy(alpha = 0.12f))
                     .padding(horizontal = 12.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -905,7 +905,8 @@ private fun ShopCard(
                 modifier = Modifier
                     .fillMaxWidth()
                     .aspectRatio(16f / 10f)
-                    .background(Color(0xFF0B0C10)),
+                    // 预览图占位底：跟 Bg0 走，写死黑色在浅色主题下会留一块黑
+                    .background(Glass.Bg0),
             )
             // 多选态：左上角显示勾选框，类型徽标让位（两个都放左上会叠在一起）
             if (selectMode) {
@@ -1127,7 +1128,8 @@ fun ShopDetail(card: ShopItem, onClose: () -> Unit) {
                 modifier = Modifier
                     .fillMaxWidth()
                     .aspectRatio(16f / 10f)
-                    .background(Color(0xFF0B0C10)),
+                    // 预览图占位底：跟 Bg0 走，写死黑色在浅色主题下会留一块黑
+                    .background(Glass.Bg0),
             )
             Column(Modifier.padding(horizontal = 18.dp, vertical = 14.dp)) {
                 // 顶栏：关闭 + 在线播放放在图片下方的文字区，

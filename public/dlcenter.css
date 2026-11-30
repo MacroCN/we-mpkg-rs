@@ -114,8 +114,8 @@
 .dlc-job.st-done .badge { color: var(--ok); border-color: var(--ok-edge); }
 .dlc-job.st-failed .badge { color: var(--err); border-color: var(--err-edge); }
 
-/* 复用主样式里的 .bar，这里只调高度 */
-.dlc-job .bar { height: 6px; margin: 7px 0 6px; background: var(--bg-3); border-radius: 999px; overflow: hidden; }
+/* 复用主样式里的 .bar，这里只调高度；颜色一律跟主样式走 */
+.dlc-job .bar { height: 6px; margin: 7px 0 6px; background: var(--track); border-radius: 999px; overflow: hidden; }
 .dlc-phase {
   display: flex; justify-content: space-between; gap: 8px;
   font-size: 11px; color: var(--dim);
@@ -157,7 +157,7 @@
 .dlc-acts button.primary-act {
   border-color: var(--accent);
   color: var(--dl-progress-ink);
-  background: linear-gradient(90deg, var(--bar-a), var(--ok));
+  background: linear-gradient(90deg, var(--bar-a), var(--bar-b));
   font-weight: 600;
 }
 .dlc-acts .tag { font-size: 11px; color: var(--dim); }

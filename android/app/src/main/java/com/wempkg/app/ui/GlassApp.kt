@@ -400,7 +400,7 @@ private fun SplashScreenView(error: String?) {
                             scaleY = 0.82f + 0.18f * intro.value
                         }
                         .clip(RoundedCornerShape(28.dp))
-                        .background(Brush.verticalGradient(listOf(Color(0xFF4A90FF), Glass.BlueDeep)))
+                        .background(Brush.verticalGradient(listOf(Glass.Blue, Glass.BlueDeep)))
                         .padding(horizontal = 26.dp, vertical = 22.dp),
                     contentAlignment = Alignment.Center,
                 ) {

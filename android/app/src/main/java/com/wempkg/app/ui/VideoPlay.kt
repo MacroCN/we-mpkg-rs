@@ -724,7 +724,7 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
                     valueRange = 0f..(durationMs.coerceAtLeast(1L)).toFloat(),
                     colors = SliderDefaults.colors(
                         thumbColor = Color(0xFFFFFFFF),
-                        activeTrackColor = Color(0xFF4C8DFF),
+                        activeTrackColor = Glass.Blue,
                         inactiveTrackColor = Color(0x44FFFFFF),
                     ),
                 )
@@ -756,7 +756,7 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
                             modifier = Modifier.width(100.dp).height(26.dp),
                             colors = SliderDefaults.colors(
                                 thumbColor = Color(0xFFFFFFFF),
-                                activeTrackColor = Color(0xFF4C8DFF),
+                                activeTrackColor = Glass.Blue,
                                 inactiveTrackColor = Color(0x44FFFFFF),
                             ),
                         )

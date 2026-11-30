@@ -1,7 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <color name="ic_launcher_background">#0B0B0D</color>
-    <!-- 启动窗口底色：主题固定成 Light，资源层跟不了系统；
-         冷启动时由 MainActivity 按上次网页实际用的明暗覆盖（见 onCreate / setTheme 桥）。 -->
+    <!-- 启动窗口底色（深色档）：与 Compose 的 Glass.Bg0 深色同值。
+         浅色档 #F4F5F7 由 MainActivity 按 ui_prefs/theme 覆盖（见 onCreate），
+         资源层只能给一个静态默认值，所以这里只写深色档。 -->
     <color name="window_bg">#0B0B0D</color>
 </resources>

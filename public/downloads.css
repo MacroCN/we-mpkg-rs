@@ -65,7 +65,7 @@
 .bar {
   height: 8px;
   border-radius: 999px;
-  background: var(--hairline);
+  background: var(--track);
   overflow: hidden;
   position: relative;
 }
@@ -73,29 +73,11 @@
   display: block;
   height: 100%;
   border-radius: 999px;
-  background: linear-gradient(90deg, var(--bar-a), var(--ok));
+  background: linear-gradient(90deg, var(--bar-a), var(--bar-b));
   transition: width 0.4s ease;
 }
-/* 打包层：叠在下载层之上的深色条 */
-.bar > i.pack {
-  position: absolute;
-  left: 0;
-  top: 0;
-  height: 100%;
-  background: linear-gradient(90deg, var(--pack-a), var(--pack-b));
-  box-shadow: inset 0 0 0 1px var(--pack-edge);
-  transition: width 0.4s ease;
-  z-index: 1;
-}
-.bar.indeterminate > i:not(.pack) {
-  width: 34% !important;
-  animation: dl-slide 1.2s ease-in-out infinite;
-}
-.bar.layered > i:not(.pack) { opacity: 0.5; }
-@keyframes dl-slide {
-  0%   { transform: translateX(-100%); }
-  100% { transform: translateX(300%); }
-}
+/* 打包层 / 不确定态 / 分层淡化三条规则与 style.css 完全相同，
+   这里不再重复一份：downloads.html 已经引入了 style.css。 */
 
 .dl-meta { font-size: 12px; color: var(--dim); margin-top: 8px; font-variant-numeric: tabular-nums; }
 .dl-err { font-size: 12px; color: var(--err); margin-top: 8px; word-break: break-all; }

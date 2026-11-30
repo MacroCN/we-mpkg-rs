@@ -67,23 +67,25 @@
   /* 状态色（浅底纹 + 边框） */
   --neutral-bg: rgba(148, 163, 184, 0.08);
   --neutral-edge: rgba(148, 163, 184, 0.3);
-  --ok-bg: rgba(34, 197, 94, 0.08);
-  --ok-edge: rgba(34, 197, 94, 0.35);
-  --warn-bg: rgba(245, 158, 11, 0.08);
-  --warn-edge: rgba(245, 158, 11, 0.35);
-  --err-bg: rgba(239, 68, 68, 0.1);
-  --err-edge: rgba(239, 68, 68, 0.45);
+  /* 底纹/描边一律由上面的实色派生（同一个基色，只改 alpha），
+     否则「--err 是粉红、--err-edge 是大红」这种两套红会一直对不上 */
+  --ok-bg: rgba(52, 211, 153, 0.08);
+  --ok-edge: rgba(52, 211, 153, 0.35);
+  --warn-bg: rgba(245, 165, 36, 0.08);
+  --warn-edge: rgba(245, 165, 36, 0.35);
+  --err-bg: rgba(239, 95, 107, 0.1);
+  --err-edge: rgba(239, 95, 107, 0.45);
   --err-edge-strong: rgba(239, 95, 107, 0.75);
 
-  /* 类型徽标 */
+  /* 类型徽标：描边同样取实色的 alpha，深浅两套都是同一个基色 */
   --type-web: #c4b5fd;
   --type-video: #93c5fd;
   --type-scene: #86efac;
   --type-app: #fcd34d;
-  --type-edge-web: rgba(167, 139, 250, 0.6);
-  --type-edge-video: rgba(96, 165, 250, 0.55);
-  --type-edge-scene: rgba(52, 211, 153, 0.5);
-  --type-edge-app: rgba(245, 158, 11, 0.5);
+  --type-edge-web: rgba(196, 181, 253, 0.6);
+  --type-edge-video: rgba(147, 197, 253, 0.55);
+  --type-edge-scene: rgba(134, 239, 172, 0.5);
+  --type-edge-app: rgba(252, 211, 77, 0.5);
 
   /* 更新提示条 */
   --band-a: #123342;
@@ -100,10 +102,11 @@
 }
 
 /* 浅色：同一套语义令牌换一套值，组件规则一行都不用改。
-   对比度按 WCAG AA 挑过：正文 ≥ 4.5:1，强调色改用深青（#2dd4bf 在白底只有 ~2:1）。 */
+   对比度按 WCAG AA 挑过：正文 ≥ 4.5:1，强调色改用深青（#2dd4bf 在白底只有 ~2:1）。
+   浅色底 #f4f5f7 与原生 Compose 的 Glass.Bg0（浅色）同一个值，WebView 兜底界面不会和主界面差一档。 */
 :root[data-theme="light"] {
   color-scheme: light;
-  --bg: #f4f6f9;
+  --bg: #f4f5f7;
   --bg-2: #ffffff;
   --bg-3: #eef2f7;
   --line: #d8e1ea;
@@ -157,7 +160,8 @@
   --info-bg: rgba(14, 116, 144, 0.1);
   --info-edge: rgba(14, 116, 144, 0.4);
   --bar-a: #0891b2;
-  --bar-b: #16a34a;
+  /* 进度条终点跟 --ok 同值：三处进度条（详情/浮层/独立页）都从这里取色 */
+  --bar-b: #15803d;
   /* 打包进度层：浅色界面下也保持深色，明显区别于下载层 */
   --pack-a: #12303a;
   --pack-b: #0d4650;
@@ -165,8 +169,8 @@
 
   --neutral-bg: rgba(100, 116, 139, 0.08);
   --neutral-edge: rgba(100, 116, 139, 0.28);
-  --ok-bg: rgba(22, 163, 74, 0.09);
-  --ok-edge: rgba(22, 163, 74, 0.35);
+  --ok-bg: rgba(21, 128, 61, 0.09);
+  --ok-edge: rgba(21, 128, 61, 0.35);
   --warn-bg: rgba(180, 83, 9, 0.09);
   --warn-edge: rgba(180, 83, 9, 0.35);
   --err-bg: rgba(185, 28, 28, 0.09);
@@ -190,21 +194,16 @@
   --dl-progress-ink: #ffffff;
   --dl-log-fg: #4a5b6b;
   --dl-log-bg: rgba(15, 23, 32, 0.05);
-
-  --radius: 14px;
 }
 /* ---- theme tokens end ---- */
 
-/* ---- 布局令牌：间距/字号/触控尺寸集中在这里，组件只用变量 ---- */
+/* ---- 布局令牌：只保留组件真正引用的尺寸。
+   字号/间距目前直接写在组件里，没有对应的 --fs-* / --gap 令牌，
+   要做令牌化得一次性全量替换，不要留半套「定义了却没人用」的变量。 ---- */
 :root {
   --gutter: 14px;          /* 页面左右留白，随断点变 */
-  --gap: 8px;
   --tap: 40px;             /* 触控最小尺寸；手机档提到 44 */
   --container: 1280px;     /* 桌面内容最大宽度 */
-  --fs-xs: 12px;
-  --fs-sm: 13px;
-  --fs-base: 15px;
-  --fs-lg: 17px;
 }
 
 
@@ -694,11 +693,12 @@ hr { border: none; border-top: 1px solid var(--line); margin: 16px 0; }
   cursor: pointer;
 }
 
-/* 详情页进度条（2.0.1：下载中心进度） */
+/* 详情页进度条（2.0.1：下载中心进度）。三处进度条共用这一套外观：
+   轨道 --track、进度 --bar-a→--bar-b；容器只允许改高度/间距，不许改颜色。 */
 .bar {
   height: 8px;
   border-radius: 999px;
-  background: var(--hairline);
+  background: var(--track);
   overflow: hidden;
   margin: 8px 0 4px;
   position: relative;
