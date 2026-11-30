@@ -420,6 +420,8 @@ fun GlassNavBar(
     // 拖动速度（px/s）→ 横向拉长（水流被拖着走的那种形变）
     var dragVel by remember { mutableStateOf(0f) }
     var stretch by remember { mutableStateOf(0f) }
+    // 过格震动的节流时间戳（BiliPai 的做法：同一次拖动里两次 tick 至少隔 50ms，不然是嗡嗡一片）
+    var lastTickMs by remember { mutableStateOf(0L) }
     // 四个图标的真实中心（窗口坐标）：命中和药丸都以它为准，不再靠 dp 公式推算
     val iconCx = remember { mutableStateListOf<Float>() }
     // 手势层的左缘（窗口坐标）：手指坐标是这一层内的，换算成窗口坐标才好比
@@ -692,7 +694,10 @@ fun GlassNavBar(
                                 if (idx != lastIdx) {
                                     lastIdx = idx
                                     hoverIdx = idx
-                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    if (ch.uptimeMillis - lastTickMs >= 50L) {
+                                        lastTickMs = ch.uptimeMillis
+                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    }
                                 }
                                 ch.consume()
                                 if (!ch.pressed) break
