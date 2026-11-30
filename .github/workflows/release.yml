@@ -133,6 +133,14 @@ jobs:
           cp .cache/toolchain/ffmpeg-android/ffmpeg android/app/src/main/jniLibs/arm64-v8a/libffmpeg.so
           ls -lh android/app/src/main/jniLibs/arm64-v8a/libffmpeg.so
 
+      # rust-tex 只在 rust/ 改动时才需要重编，实测每轮 13~20 秒基本都花在从头编译依赖。
+      # 仓库里绝大多数提交只动 Kotlin/JS，缓存命中后 cargo 只剩 ~3 秒。
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust/tex-cli
+          shared-key: tex-cli-android-arm64
+
       - name: Build rust-tex (android arm64)
         run: |
           rustup target add aarch64-linux-android
@@ -176,14 +184,27 @@ jobs:
         # 把 tag 里的完整版本号（含 -beta.N）写进 versionName，应用内比较才不会把 beta 包当成正式版。
         # 先试配置缓存（省掉每次约 10 秒的配置阶段）；万一插件不兼容就退回普通构建，
         # 不让一个纯优化项把发布打挂。
+        #
+        # --profile 是为了查 processReleaseManifestForPackage 那 27~30 秒：
+        # 一个清单合并任务比编译 Kotlin 还久，明显有别的活算在它头上。
+        # 报告见下方 artifact，定位完这条就可以删。
         run: |
-          BUILD="gradle -p android assembleRelease --no-daemon --console=plain -PappVersionName=${VERSION}"
+          BUILD="gradle -p android assembleRelease --no-daemon --console=plain --profile -PappVersionName=${VERSION}"
           if $BUILD --configuration-cache; then
             echo "配置缓存可用"
           else
             echo "::warning::配置缓存不兼容，退回普通构建重试"
             $BUILD
           fi
+
+      - name: Upload Gradle profile
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: gradle-profile
+          if-no-files-found: warn
+          retention-days: 7
+          path: android/build/reports/profile/
 
       - name: Align 16 KB & sign with release key
         env:
