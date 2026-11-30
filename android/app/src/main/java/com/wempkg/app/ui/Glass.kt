@@ -781,8 +781,9 @@ uniform float spec;
 half4 main(float2 p) {
     float2 c = res * 0.5;
     float2 d = p - c;
-    float2 half = res * 0.5 - float2(radius, radius);
-    float2 q = abs(d) - half;
+    // 变量名不能叫 half：它是 AGSL 的类型关键字，上一版就是因此编译失败（日志已证实）
+    float2 hh = res * 0.5 - float2(radius, radius);
+    float2 q = abs(d) - hh;
 
     // 圆角矩形的内法线：角落指向角点，直边指向最近的边。
     // 位移必须沿法线走（Kyant0/AndroidLiquidGlass 的做法），不能以中心做径向缩放，
