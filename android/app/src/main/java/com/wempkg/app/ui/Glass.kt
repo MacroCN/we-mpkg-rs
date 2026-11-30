@@ -8,7 +8,9 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -410,8 +412,9 @@ fun GlassNavBar(
     var barOrigin by remember { mutableStateOf<Offset?>(null) }
     // 药丸在窗口里的绝对位置：药丸内部那层“水滴透镜”要靠它对齐
     var pillOrigin by remember { mutableStateOf<Offset?>(null) }
-    // 手指实时位置（胶囊内坐标，px）；null = 没按住
-    var fingerX by remember { mutableStateOf<Float?>(null) }
+    // 按住时药丸该停在哪一格（-1 = 没按住）。药丸永远吸附到图标中心，不跟手指的亚像素位置，
+    // 否则轻点时药丸会停在指腹偏一点的地方，看着就像"图标偏移"
+    var hoverIdx by remember { mutableStateOf(-1) }
     var pressed by remember { mutableStateOf(false) }
     // 拖动速度 → 横向拉长（水流被拖着走的那种形变）
     var stretch by remember { mutableStateOf(0f) }
@@ -433,8 +436,6 @@ fun GlassNavBar(
             .padding(horizontal = padH, vertical = padV),
     ) {
         val seg = (maxWidth - gap * 2) / items.size
-        val segPx = with(density) { seg.toPx() }
-        val gapPx = with(density) { gap.toPx() }
         val pos = if (progress >= 0f && !progress.isNaN()) progress else selected.toFloat()
         // 静止时药丸跟着翻页进度走；按住时直接以手指为中心
         // 中心优先用图标实测位置（相对胶囊左缘），没测到再退回 dp 公式
@@ -450,25 +451,31 @@ fun GlassNavBar(
         val pcFrac = pc - pc0
         val idleCenterPx = measuredCenter(pc0) * (1f - pcFrac) + measuredCenter(pc1) * pcFrac
         // 用弹簧去追目标中心：拖动时药丸落后于手指一点点，就是“液体被牵走”的拉扯感
+        val targetCenterPx = if (hoverIdx in items.indices) measuredCenter(hoverIdx) else idleCenterPx
+        // 换 tab 用短 tween（240ms）直接到位：之前用软弹簧，1 秒左右才追上目标，
+        // 中途看着就像药丸停在两个图标中间；按住拖动时才用弹簧做跟手的软感
         val centerPx by animateFloatAsState(
-            targetValue = fingerX ?: idleCenterPx,
-            animationSpec = spring(dampingRatio = 0.66f, stiffness = Spring.StiffnessMediumLow),
+            targetValue = targetCenterPx,
+            animationSpec = if (hoverIdx >= 0) {
+                spring(dampingRatio = 0.6f, stiffness = Spring.StiffnessLow)
+            } else {
+                tween(durationMillis = 240, easing = FastOutSlowInEasing)
+            },
             label = "pillCenter",
         )
         val pillCenter = with(density) { centerPx.toDp() }
+        // 一格的真实宽度：图标中心间距（实测），没测到用公式
+        val cellPx = if (items.size > 1 && iconCx.size >= items.size) {
+            (measuredCenter(items.size - 1) - measuredCenter(0)) / (items.size - 1)
+        } else with(density) { seg.toPx() }
+        val cellDp = with(density) { cellPx.toDp() }
         // 按下时整体鼓起来 + 被拖拽时横向拉长，宽度不会超出胶囊
-        val pillW = (seg * (1f + 0.07f * pressP + stretch)).coerceAtMost(maxWidth - gap * 2)
+        val pillW = (cellDp * (1f + 0.07f * pressP + stretch)).coerceAtMost(maxWidth - gap * 2)
         val pillX = (pillCenter - pillW / 2).coerceIn(gap, maxWidth - gap - pillW)
         val pillY = gap - 1.dp * pressP
         val pillH = barH - gap * 2 + 2.dp * pressP
         val shape = RoundedCornerShape(30.dp)
         val blob = RoundedCornerShape(24.dp)
-
-        // 按格子中心分界，但把中线往左挪一点（+0.48 而不是 +0.5）：
-        // 图标正好画在格心，取整时 0.5 会向上取到右邻格，点「工坊」就会落到「任务」
-        // pointerInput 挂在 padding 内侧，x 已经是胶囊内容坐标，不能再减 gapPx（之前减了 → 整格偏左，点到图标旁边就选错）
-        fun indexAt(x: Float): Int =
-            (((x / segPx) + 0.48f).toInt()).coerceIn(0, items.size - 1)
 
         // 液态玻璃材质：下层内容真实模糊 + 极薄白色染色 + 上缘高光
         Box(
@@ -641,18 +648,16 @@ fun GlassNavBar(
                                 while (i > 0 && px <= cx(i) - (cx(i) - cx(i - 1)) * 0.72f) i--
                                 return i
                             }
-                            val bx = barOrigin?.x ?: 0f
                             pressed = true
-                            fingerX = rowLeftX + down.position.x - bx
                             val pressX = rowLeftX + down.position.x
                             // 起手直接取最近的那个图标做基准
                             var lastIdx = (0 until n).minByOrNull { kotlin.math.abs(pressX - cx(it)) } ?: 0
+                            hoverIdx = lastIdx
                             var prevX = down.position.x
                             while (true) {
                                 val ev = awaitPointerEvent()
                                 val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
                                 val x = ch.position.x
-                                fingerX = rowLeftX + x - bx
                                 // 位移越大拉得越长，松手/停下时自动缩回
                                 val d = kotlin.math.abs(x - prevX) / fallbackCell
                                 stretch = (stretch * 0.72f + d * 0.55f).coerceIn(0f, 0.16f)
@@ -661,13 +666,14 @@ fun GlassNavBar(
                                 val idx = pick(rowLeftX + x, lastIdx)
                                 if (idx != lastIdx) {
                                     lastIdx = idx
+                                    hoverIdx = idx
                                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                 }
                                 ch.consume()
                                 if (!ch.pressed) break
                             }
                             pressed = false
-                            fingerX = null
+                            hoverIdx = -1
                             stretch = 0f
                             onSelect(lastIdx)
                         }
@@ -686,7 +692,12 @@ fun GlassNavBar(
                             // 记下这一格图标的真实中心（窗口坐标），药丸和命中都用它
                             .onGloballyPositioned { co ->
                                 val c = co.positionInRoot().x + co.size.width / 2f
-                                if (iconCx.size > index) iconCx[index] = c else iconCx.add(c)
+                                // 只在真的变了才写状态：每帧都写会触发无谓的重复布局（抖动风险）
+                                if (iconCx.size > index) {
+                                    if (kotlin.math.abs(iconCx[index] - c) > 0.5f) iconCx[index] = c
+                                } else {
+                                    iconCx.add(c)
+                                }
                             },
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.Center,
