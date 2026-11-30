@@ -153,7 +153,7 @@ object Glass {
 
     val glassPillTint: Brush get() = if (dark) {
         // 深色底上染色一高就成浅灰板，边缘再叠描边就成了「圆环」；压到能看出选中即可
-        Brush.verticalGradient(listOf(Color(0x2EFFFFFF), Color(0x1CFFFFFF), Color(0x12FFFFFF)))
+        Brush.verticalGradient(listOf(Color(0x22FFFFFF), Color(0x14FFFFFF), Color(0x0DFFFFFF)))
     } else {
         Brush.verticalGradient(listOf(Color(0x5AFFFFFF), Color(0x3AFFFFFF), Color(0x24FFFFFF)))
     }
@@ -544,7 +544,11 @@ fun GlassNavBar(
         // 布局宽度固定成一格；按下鼓起 / 拖拽拉长全部交给 graphicsLayer 的 scaleX，
         // 这样拖动时不必逐帧重新布局（重排才是顿挫的来源），只更新绘制层
         val pillW = cellDp.coerceAtMost(maxWidth - gap * 2)
-        val pillX = (pillCenter - pillW / 2).coerceIn(gap, maxWidth - gap - pillW)
+        // 按下药丸会横向放大，放大是按中心做的：两边各多出 6% 宽度。
+        // 不留这个余量，药丸贴到最右一格就会鼓出底栏外，右缘被切一刀
+        val pillBleed = pillW * 0.06f
+        val pillX = (pillCenter - pillW / 2)
+            .coerceIn(gap + pillBleed, maxWidth - gap - pillW - pillBleed)
         val pillY = gap - 1.dp * pressP
         val pillH = barH - gap * 2 + 2.dp * pressP
         val shape = RoundedCornerShape(30.dp)
@@ -734,13 +738,14 @@ fun GlassNavBar(
                     .onGloballyPositioned { pillOrigin = it.positionInRoot() }
                     .graphicsLayer {
                         // 按住才鼓起来：横向鼓、纵向也抬高一点，松手弹回（像手指压住一块软玻璃）
-                        scaleX = 1f + 0.12f * pressP + 0.10f * dragP + stretch
-                        scaleY = 1f + 0.07f * pressP + 0.07f * dragP
+                        scaleX = 1f + 0.10f * pressP + 0.08f * dragP + stretch
+                        // 纵向别鼓太多：鼓出底栏会把下面的文字切成两截（看着像重影）
+                        scaleY = 1f + 0.03f * pressP + 0.03f * dragP
                     },
                 radius = 24.dp,
                 lens = iconLayer,
                 // 静置 = 平玻璃（不放大）；鼓起来之后才像凸透镜一样放大
-                lensScale = 1f + 0.12f * pressMix,
+                lensScale = 1f + 0.16f * pressMix,
                 lensOrigin = Offset(with(density) { pillX.toPx() }, with(density) { pillY.toPx() }),
                 // 静置不该模糊：平玻璃只是微微压暗，鼓起来才有一点雾度
                 // 模糊会和"透镜放大"打架：糊掉的图标看着像磨砂塑料，不像玻璃。
@@ -755,12 +760,14 @@ fun GlassNavBar(
                 edge = 0.08f + 0.14f * pressMix,
                 rimAlpha = 0.65f + 0.35f * pressMix,
                 // 按住鼓起来才有边缘弯折，单位是像素位移（14px 在 20dp 的带里刚好）
-                refract = 20f * pressMix,
-                refractZoom = 1f - 0.06f * pressMix,
-                chroma = 3.2f * pressMix,
+                // 位移必须明显小于带宽度：位移一大就会把隔壁图标"搬"进药丸里，
+                // 看起来像贴上去的第二份图标（反光/重影），而不是平滑的折射
+                refract = 9f * pressMix,
+                refractZoom = 1f - 0.10f * pressMix,
+                chroma = 1.4f * pressMix,
                 // 法线镜面高光：拐角自然更亮，静置也有，鼓起来更强
-                refractSpec = 0.20f + 0.45f * pressMix,
-                refractBand = 22.dp,
+                refractSpec = 0.10f + 0.12f * pressMix,
+                refractBand = 26.dp,
             ) {}
         }
     }
@@ -816,9 +823,11 @@ half4 main(float2 p) {
     float soft = 1.0 - smoothstep(0.0, 0.28, t);
     if (soft > 0.02) {
         float2 tang = normalize(float2(-nrm.y, nrm.x) + float2(0.0001, 0.0001));
-        half4 sa = content.eval(clamp(sp + tang * 2.4, float2(0.0, 0.0), res));
-        half4 sb = content.eval(clamp(sp - tang * 2.4, float2(0.0, 0.0), res));
-        col = mix(col, (col + sa + sb) / 3.0, soft * 0.85);
+        // 3 点平均只用来吃掉接缝，权重不能大：大了就变成"边缘糊一片"，
+        // 看着像反光/拖影，而不是干净的折射
+        half4 sa = content.eval(clamp(sp + tang * 1.3, float2(0.0, 0.0), res));
+        half4 sb = content.eval(clamp(sp - tang * 1.3, float2(0.0, 0.0), res));
+        col = mix(col, (col + sa + sb) / 3.0, soft * 0.40);
     }
 
     // 色散沿法线，方向与位移一致（不同波长折射角不同，方向必然相同）
@@ -835,8 +844,8 @@ half4 main(float2 p) {
     // 拐角自然更亮、上缘比下缘亮，形状变了高光也跟着变，不是贴上去的一条光带
     float2 lightDir = normalize(float2(-0.55, -1.0));
     float lam = clamp(dot(nrm, lightDir), 0.0, 1.0);
-    float rim = exp(-t * t * 3.2);
-    float hi = spec * pow(lam, 4.0) * rim;
+    float rim = exp(-t * t * 5.0);
+    float hi = spec * pow(lam, 6.0) * rim;
     col.r += half(hi * 0.62);
     col.g += half(hi * 0.66);
     col.b += half(hi * 0.74);
@@ -929,7 +938,7 @@ fun LiquidGlass(
                     // 顶部高光带：光从上面打下来，玻璃上表面最亮、往下迅速衰减
                     // 静置只留很淡的一层（0.10 在深色底上就是药丸顶部一条白带）；
                     // 光打下来的强度主要跟着按住走
-                    val topA = (if (Glass.dark) 0.038f else 0.20f) + 0.14f * glow
+                    val topA = (if (Glass.dark) 0.030f else 0.18f) + 0.05f * glow
                     drawRoundRect(
                         brush = Brush.verticalGradient(
                             0f to Color.White.copy(alpha = topA),
@@ -1014,12 +1023,12 @@ fun LiquidGlass(
                     drawRoundRect(
                         brush = Brush.radialGradient(
                             colors = listOf(
-                                Color.White.copy(alpha = 0.30f * glow),
-                                Color.White.copy(alpha = 0.06f * glow),
+                                Color.White.copy(alpha = 0.12f * glow),
+                                Color.White.copy(alpha = 0.02f * glow),
                                 Color.Transparent,
                             ),
-                            center = Offset(size.width * 0.30f, size.height * 0.10f),
-                            radius = (size.width * 0.85f).coerceAtLeast(1f),
+                            center = Offset(size.width * 0.28f, size.height * 0.06f),
+                            radius = (size.width * 0.55f).coerceAtLeast(1f),
                         ),
                         size = Size(size.width, size.height),
                         cornerRadius = cr,
