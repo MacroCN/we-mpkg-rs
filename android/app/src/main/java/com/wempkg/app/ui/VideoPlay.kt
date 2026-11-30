@@ -4,8 +4,11 @@ import android.app.Activity
 import android.app.PictureInPictureParams
 import android.content.Context
 import android.content.ContextWrapper
+import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
+import android.net.Uri
+import android.provider.Settings
 import android.os.Build
 import android.util.Rational
 import android.view.View
@@ -59,6 +62,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
@@ -133,6 +139,8 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
     var immersive by remember { mutableStateOf(true) }
     // 小窗（画中画）里不该再画控件和状态文字
     var pipMode by remember { mutableStateOf(false) }
+    // 改整机亮度要 WRITE_SETTINGS（属于特殊权限，只能跳设置页让用户自己开）
+    var askedWriteSettings by remember { mutableStateOf(false) }
     // 双击判定：两次抬起间隔 < 300ms 才算
     var lastTapAt by remember { mutableStateOf(0L) }
     var singleTapJob by remember { mutableStateOf<Job?>(null) }
@@ -193,10 +201,43 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
     fun setBrightnessLive(v: Float) {
         brightness = v.coerceIn(0.05f, 1f)
         val act = activity
-        if (act != null) {
+        if (act == null) return
+        if (Settings.System.canWrite(context)) {
+            // 有权限：直接改整机亮度（先把模式切成手动，否则屏幕会自动跳回自动亮度）
+            runCatching {
+                Settings.System.putInt(
+                    context.contentResolver,
+                    Settings.System.SCREEN_BRIGHTNESS_MODE,
+                    Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL,
+                )
+                Settings.System.putInt(
+                    context.contentResolver,
+                    Settings.System.SCREEN_BRIGHTNESS,
+                    (brightness * 255f).toInt().coerceIn(1, 255),
+                )
+            }.onFailure {
+                hud = t("改亮度失败：", "Brightness failed: ") + (it.message ?: "")
+                return
+            }
+        } else {
+            // 没授权：先用窗口亮度顶上（这次滑动依然看得见效果），并跳一次设置页
             val lp = act.window.attributes
             lp.screenBrightness = brightness
             act.window.attributes = lp
+            if (!askedWriteSettings) {
+                askedWriteSettings = true
+                runCatching {
+                    context.startActivity(
+                        Intent(
+                            Settings.ACTION_MANAGE_WRITE_SETTINGS,
+                            Uri.parse("package:${context.packageName}"),
+                        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    )
+                }
+                hud = t("改整机亮度需要「修改系统设置」权限，去设置里允许后即可", "Allow “Modify system settings” to change system brightness")
+                hudSeq += 1
+                return
+            }
         }
         hud = t("亮度", "Brightness") + " ${(brightness * 100).toInt()}%"
     }
@@ -206,40 +247,41 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
         return "%d:%02d".format(total / 60, total % 60)
     }
 
-    // 全屏 / 系统栏：进页面隐藏状态栏和导航栏，退出时还原（不然回到列表还是黑的）
+    // 全屏 / 系统栏：进页面隐藏状态栏和导航栏，退出时还原
+    // 用 WindowCompat/WindowInsetsControllerCompat（Android 15 起强制 edge-to-edge，旧的 SYSTEM_UI_FLAG 已弃用）
     fun applyImmersive(on: Boolean) {
         val act = activity ?: return
         val w = act.window
-        // 光靠 insetsController 在某些 ROM 上会被后面的布局/主题刷新顶回来，
-        // 状态栏这条老 flag 一起加上，最稳
+        WindowCompat.setDecorFitsSystemWindows(w, false)
+        val c = WindowCompat.getInsetsController(w, w.decorView)
         if (on) {
+            // FLAG_FULLSCREEN 兜底：有些 ROM 上单靠 hide() 会被后续的布局/焦点刷新顶回来
             w.addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
+            c.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            c.hide(WindowInsetsCompat.Type.systemBars())
         } else {
             w.clearFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
-        }
-        if (Build.VERSION.SDK_INT >= 30) {
-            val c = w.insetsController ?: return
-            if (on) {
-                c.hide(WindowInsets.Type.systemBars())
-                c.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-            } else {
-                c.show(WindowInsets.Type.systemBars())
-                c.systemBarsBehavior = WindowInsetsController.BEHAVIOR_DEFAULT
-            }
-        } else if (!on) {
-            @Suppress("DEPRECATION")
-            w.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_VISIBLE
+            c.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_DEFAULT
+            c.show(WindowInsetsCompat.Type.systemBars())
         }
     }
 
     DisposableEffect(Unit) {
         val originalOrientation = activity?.requestedOrientation ?: ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         applyImmersive(true)
-        // 进播放页先把窗口亮度交给我们管，退出时还给系统
+        // 进播放页先接管亮度：能改系统就用系统亮度，不能就先用窗口亮度顶着
+        val canWrite = Settings.System.canWrite(context)
+        val originalSysBrightness = runCatching {
+            Settings.System.getInt(context.contentResolver, Settings.System.SCREEN_BRIGHTNESS)
+        }.getOrDefault(-1)
         activity?.let { act ->
-            val lp = act.window.attributes
-            lp.screenBrightness = brightness.coerceIn(0.01f, 1f)
-            act.window.attributes = lp
+            if (canWrite) {
+                setBrightnessLive(brightness)
+            } else {
+                val lp = act.window.attributes
+                lp.screenBrightness = brightness.coerceIn(0.01f, 1f)
+                act.window.attributes = lp
+            }
         }
         // 系统栏可能被权限弹窗/切后台顶回来，重新拿到焦点时补一次
         val focus = View.OnFocusChangeListener { _, hasFocus -> if (hasFocus && immersive) applyImmersive(true) }
@@ -249,7 +291,16 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
             applyImmersive(false)
             // 退出播放必须转回原来的方向，否则列表页会横着
             activity?.requestedOrientation = originalOrientation
-            // 亮度还给系统（-1 = 跟随系统设置）
+            // 亮度还原：系统亮度写回进页面时的值，窗口亮度交回系统（-1）
+            if (canWrite && originalSysBrightness > 0) {
+                runCatching {
+                    Settings.System.putInt(
+                        context.contentResolver,
+                        Settings.System.SCREEN_BRIGHTNESS,
+                        originalSysBrightness,
+                    )
+                }
+            }
             activity?.let { act ->
                 val lp = act.window.attributes
                 lp.screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
@@ -287,9 +338,10 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
         }
         controlsVisible = false
         runCatching {
-            act.enterPictureInPictureMode(
-                PictureInPictureParams.Builder().setAspectRatio(ratio).build()
-            )
+            val builder = PictureInPictureParams.Builder().setAspectRatio(ratio)
+            // 31+ 才有：拖边缘缩放时画面跟着等比缩，不出黑边（系统侧才允许拉边改大小，app 只能开这个开关）
+            if (Build.VERSION.SDK_INT >= 31) builder.setSeamlessResizeEnabled(true)
+            act.enterPictureInPictureMode(builder.build())
         }.onFailure { bump(t("小窗不可用：", "PiP unavailable: ") + (it.message ?: "")) }
     }
 

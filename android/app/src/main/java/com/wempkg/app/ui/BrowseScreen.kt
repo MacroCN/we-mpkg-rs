@@ -945,8 +945,6 @@ fun ShopDetail(card: ShopItem, onClose: () -> Unit) {
     var raw by remember(card.id) { mutableStateOf(isWeb) }
     var jobId by remember(card.id) { mutableStateOf<String?>(null) }
     var job by remember(card.id) { mutableStateOf<DJob?>(null) }
-    // 在线播放：不打包，直接播 /api/play/video（边下边播）
-    var playing by remember(card.id) { mutableStateOf(false) }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
@@ -1005,7 +1003,7 @@ fun ShopDetail(card: ShopItem, onClose: () -> Unit) {
                     GlassButton(t("关闭","Close")) { onClose() }
                     // 网页类型没有可抽的 mp4，只有视频/场景类才有得播
                     if (!isWeb) {
-                        GlassButton(t("在线播放","Play online"), primary = true) { playing = true }
+                        GlassButton(t("在线播放","Play online"), primary = true) { GlassBridge.playingItem = item }
                     }
                 }
                 Spacer(Modifier.height(14.dp))
@@ -1141,10 +1139,6 @@ fun ShopDetail(card: ShopItem, onClose: () -> Unit) {
                     }
                 }
             }
-        }
-        // 在线播放：整屏盖在详情上，退出回详情（不回列表，播放不动任务）
-        if (playing) {
-            VideoPlayScreen(item) { playing = false }
         }
     }
 }
