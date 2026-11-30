@@ -740,25 +740,27 @@ fun GlassNavBar(
                 radius = 24.dp,
                 lens = iconLayer,
                 // 静置 = 平玻璃（不放大）；鼓起来之后才像凸透镜一样放大
-                lensScale = 1f + 0.10f * pressMix,
+                lensScale = 1f + 0.12f * pressMix,
                 lensOrigin = Offset(with(density) { pillX.toPx() }, with(density) { pillY.toPx() }),
                 // 静置不该模糊：平玻璃只是微微压暗，鼓起来才有一点雾度
-                blurPx = 12f * pressMix,
+                // 模糊会和"透镜放大"打架：糊掉的图标看着像磨砂塑料，不像玻璃。
+                // 只要一点点点雾度，主要靠放大 + 边缘弯折出效果
+                blurPx = 4f * pressMix,
                 tint = Glass.glassPillTint,
                 // 鼓得越高，影越深（离底栏更远）
                 shadowDp = 11.dp + 8.dp * pressMix,
                 depth = true,
                 glow = pressMix,
                 // 静置只留极淡一点刃口；弯折/色散/放大/高光都挂在按住上
-                edge = 0.05f + 0.16f * pressMix,
-                rimAlpha = 0.42f + 0.5f * pressMix,
+                edge = 0.08f + 0.14f * pressMix,
+                rimAlpha = 0.65f + 0.35f * pressMix,
                 // 按住鼓起来才有边缘弯折，单位是像素位移（14px 在 20dp 的带里刚好）
-                refract = 14f * pressMix,
-                refractZoom = 1f - 0.05f * pressMix,
-                chroma = 2.4f * pressMix,
+                refract = 20f * pressMix,
+                refractZoom = 1f - 0.06f * pressMix,
+                chroma = 3.2f * pressMix,
                 // 法线镜面高光：拐角自然更亮，静置也有，鼓起来更强
-                refractSpec = 0.16f + 0.55f * pressMix,
-                refractBand = 20.dp,
+                refractSpec = 0.20f + 0.45f * pressMix,
+                refractBand = 22.dp,
             ) {}
         }
     }
@@ -927,7 +929,7 @@ fun LiquidGlass(
                     // 顶部高光带：光从上面打下来，玻璃上表面最亮、往下迅速衰减
                     // 静置只留很淡的一层（0.10 在深色底上就是药丸顶部一条白带）；
                     // 光打下来的强度主要跟着按住走
-                    val topA = (if (Glass.dark) 0.045f else 0.22f) + 0.26f * glow
+                    val topA = (if (Glass.dark) 0.038f else 0.20f) + 0.14f * glow
                     drawRoundRect(
                         brush = Brush.verticalGradient(
                             0f to Color.White.copy(alpha = topA),
@@ -959,20 +961,6 @@ fun LiquidGlass(
                         size = Size(size.width, size.height),
                         cornerRadius = cr,
                     )
-                    // 内侧一圈细高光（inset）：只在该亮的时候画（按下/拖动）。
-                    // 静置也画的话会和刃口叠成两条平行亮线，看着就是「一圈发光的环」而不是玻璃。
-                    if (glow > 0.02f) drawRoundRect(
-                        brush = Brush.verticalGradient(
-                            0f to Color.White.copy(alpha = if (Glass.dark) 0.16f else 0.55f),
-                            0.5f to Color.White.copy(alpha = 0.05f),
-                            1f to Color.White.copy(alpha = 0.02f),
-                        ),
-                        topLeft = Offset(w * 2f, w * 2f),
-                        size = Size(size.width - w * 4f, size.height - w * 4f),
-                        cornerRadius = CornerRadius((r - w * 2f).coerceAtLeast(0f)),
-                        style = Stroke(width = w),
-                    )
-                }
                 if (edge > 0.01f) {
                     // 真实玻璃的"边"不是一圈等宽的线：只有受光的那段弧被点亮，
                     // 两侧和底部边缘几乎看不见。所以这里全部改用扫描渐变，大部分角度 alpha=0。
@@ -1020,28 +1008,38 @@ fun LiquidGlass(
                     style = Stroke(width = w),
                 )
                 if (glow > 0.01f) {
-                    // 按下/拖动：刃口再压一道更宽更亮的光边（手指把边缘照亮的观感）
+                    // 按住时也不画"整圈描边"——那会立刻变成一个描出来的白环。
+                    // 只用两样东西表达"被手指照亮"：一小片镜面反光（填充，不是线）+ 顶端一段细弧。
                     drawRoundRect(
-                        brush = Brush.verticalGradient(
-                            0f to Color.White.copy(alpha = 0.80f * glow),
-                            0.45f to Color.White.copy(alpha = 0.28f * glow),
-                            1f to Color.White.copy(alpha = 0.55f * glow),
+                        brush = Brush.radialGradient(
+                            colors = listOf(
+                                Color.White.copy(alpha = 0.30f * glow),
+                                Color.White.copy(alpha = 0.06f * glow),
+                                Color.Transparent,
+                            ),
+                            center = Offset(size.width * 0.30f, size.height * 0.10f),
+                            radius = (size.width * 0.85f).coerceAtLeast(1f),
+                        ),
+                        size = Size(size.width, size.height),
+                        cornerRadius = cr,
+                    )
+                    fun gh(a: Float) = Color.White.copy(alpha = a * glow)
+                    drawRoundRect(
+                        brush = Brush.sweepGradient(
+                            0f to gh(0f),
+                            0.10f to gh(0f),
+                            0.55f to gh(0f),
+                            0.62f to gh(0.30f),
+                            0.68f to gh(0.62f),
+                            0.74f to gh(0.30f),
+                            0.80f to gh(0f),
+                            0.95f to gh(0f),
+                            1f to gh(0f),
                         ),
                         topLeft = Offset(w / 2f, w / 2f),
                         size = Size(size.width - w, size.height - w),
                         cornerRadius = CornerRadius((r - w / 2f).coerceAtLeast(0f)),
-                        style = Stroke(width = w * 1.8f),
-                    )
-                    // 内侧再收一道（壁厚被点亮）
-                    drawRoundRect(
-                        brush = Brush.verticalGradient(
-                            0f to Color.White.copy(alpha = 0.5f * glow),
-                            1f to Color.White.copy(alpha = 0.18f * glow),
-                        ),
-                        topLeft = Offset(w * 3f, w * 3f),
-                        size = Size(size.width - w * 6f, size.height - w * 6f),
-                        cornerRadius = CornerRadius((r - w * 3f).coerceAtLeast(0f)),
-                        style = Stroke(width = w),
+                        style = Stroke(width = w * 1.1f),
                     )
                 }
             },
