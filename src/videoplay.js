@@ -378,6 +378,7 @@ async function prepare(s) {
     if (!s.complete) {
       const servers = await cdn.getOrderedServers(client, { onLog: log });
       if (!servers.length) throw new Error('拿不到 Steam 内容服务器列表');
+      await prewarmKey(client, s);
       s.client = client;
       s.servers = servers;
       s.picker = new cdn.ServerPicker(servers);
@@ -387,10 +388,28 @@ async function prepare(s) {
 
   const servers = await cdn.getOrderedServers(client, { onLog: log });
   if (!servers.length) throw new Error('拿不到 Steam 内容服务器列表');
+  await prewarmKey(client, s);
   const manifest = await fetchManifest(client, manifestId, servers, s);
   const file = pickVideoFile(manifest && manifest.files);
   if (!file) throw new Error('这个条目里没有视频文件，不是视频壁纸');
   await setupFromFile(s, file, manifestId, servers, client);
+}
+
+/**
+ * 预热 depot 解密密钥。
+ * steam-user 的 downloadChunk 每次都要 key + CDN token，第一次是同步发 CM 请求；
+ * 播放一开就是 8 路并发取块，等于 8 个请求同时打上去，很容易被 CM 回一个 Fail，
+ * 之前真机上「分块重试：xxx 失败（Fail）」成片出现就是这么来的。
+ * 这里在会话就绪前串行拿到一次，后面各块直接吃缓存。
+ */
+async function prewarmKey(client, s) {
+  try {
+    const steamjs = require('./steamjs');
+    await client.getDepotDecryptionKey(steamjs.APP_ID, steamjs.DEPOT_ID);
+    if (s && s.log) s.log('depot 解密密钥就绪');
+  } catch (e) {
+    if (s && s.log) s.log(`depot 密钥预热失败（${e.message}${e.eresult !== undefined ? ' EResult=' + e.eresult : ''}）`);
+  }
 }
 
 /** 打开（或复用）某个条目的播放会话 */
@@ -588,6 +607,37 @@ function enqueueFullCache(s) {
   pump(s);
 }
 
+/**
+ * 第一次取块彻底失败时做一次自查，把结论写进播放页日志。
+ * steam-user 的 downloadChunk 在失败时只会给一句 eresult 名字（比如 "Fail"），
+ * 看不出是解密密钥、CDN token 还是节点字段的问题，这里逐项探一遍。
+ */
+async function diagnose(s) {
+  if (s.diagDone) return;
+  s.diagDone = true;
+  try {
+    const steamjs = require('./steamjs');
+    const logged = !!(s.client && s.client.steamID);
+    if (s.log) s.log(`诊断：客户端${logged ? '已登录' : '未登录'}，候选节点 ${s.servers ? s.servers.length : 0} 个`);
+    if (s.servers && s.servers[0] && s.log) {
+      const srv = s.servers[0];
+      s.log(`节点字段 ${Object.keys(srv).join(',')} · host=${srv.Host} tokenauth=${srv.usetokenauth}`);
+    }
+    if (s.chunks && s.chunks[0] && s.log) {
+      const c = s.chunks[0];
+      s.log(`首块 sha(${typeof c.sha})=${String(c.sha).slice(0, 10)} size=${c.size}`);
+    }
+    try {
+      await s.client.getDepotDecryptionKey(steamjs.APP_ID, steamjs.DEPOT_ID);
+      if (s.log) s.log('诊断：depot 解密密钥可用');
+    } catch (e) {
+      if (s.log) s.log(`诊断：depot 密钥失败（${e.message}${e.eresult !== undefined ? ' EResult=' + e.eresult : ''}）`);
+    }
+  } catch (e) {
+    if (s.log) s.log('诊断异常：' + (e && e.message));
+  }
+}
+
 function downloadChunk(s, chunk) {
   const steamjs = require('./steamjs');
   return new Promise((resolve, reject) => {
@@ -633,6 +683,8 @@ function downloadChunk(s, chunk) {
         if (s.picker) s.picker.fail(server);
         tries += 1;
         if (tries < CHUNK_RETRY) return attempt();
+        if (s.log) s.log(`分块彻底失败：${lastErr && lastErr.message}${lastErr && lastErr.eresult !== undefined ? ' EResult=' + lastErr.eresult : ''}`);
+        diagnose(s).catch(() => {});
         reject(lastErr);
       });
     };

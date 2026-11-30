@@ -173,7 +173,7 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
                 }
                 if (backendLog.isNotEmpty() && error == null) {
                     Column(modifier = Modifier.padding(top = 2.dp), horizontalAlignment = Alignment.End) {
-                        backendLog.takeLast(4).forEach { line ->
+                        backendLog.takeLast(6).forEach { line ->
                             Text(line, color = Color(0x99FFE0E0), fontSize = 9.sp, maxLines = 1)
                         }
                     }
