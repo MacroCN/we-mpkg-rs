@@ -478,6 +478,12 @@ fun GlassNavBar(
         animationSpec = spring(dampingRatio = 0.85f, stiffness = 320f),
         label = "stretch",
     )
+    // 拖动强度（0=没拖，1=正在拖）：药丸跟着手指就鼓一点，这是「膨胀」的第二个来源
+    val dragP by animateFloatAsState(
+        targetValue = if (dragPx != null) 1f else 0f,
+        animationSpec = spring(dampingRatio = 0.75f, stiffness = 380f),
+        label = "dragP",
+    )
     val haptic = LocalHapticFeedback.current
     val density = LocalDensity.current
     // 双击回顶：上一次点按落在哪一格 + 什么时候（同一格 400ms 内两次算双击）
@@ -542,8 +548,8 @@ fun GlassNavBar(
                 .onGloballyPositioned { barOrigin = it.positionInRoot() },
             radius = 30.dp,
             lens = lensLayer,
-            lensScale = 1.14f,
-            blurPx = 44f,
+            lensScale = 1.18f,
+            blurPx = 48f,
             shadowDp = 12.dp,
             depth = true,
         ) {
@@ -555,16 +561,18 @@ fun GlassNavBar(
                     .height(pillH)
                     .onGloballyPositioned { pillOrigin = it.positionInRoot() }
                     .graphicsLayer {
-                        scaleX = 1f + 0.05f * pressP + stretch
-                        scaleY = 1f + 0.02f * pressP
+                        // 按下微鼓；拖动时再鼓一档并略矮胖一点（手指拖着走时的形变）
+                        scaleX = 1f + 0.07f * pressP + 0.09f * dragP + stretch
+                        scaleY = 1f + 0.04f * pressP + 0.06f * dragP
                     },
                 radius = 24.dp,
                 lens = lensLayer,
-                lensScale = 1.30f + 0.05f * pressP,
+                lensScale = 1.34f + 0.10f * pressP + 0.06f * dragP,
                 blurPx = 16f,
                 tint = Glass.glassPillTint,
                 shadowDp = 3.dp,
                 depth = true,
+                glow = maxOf(pressP, dragP),
             ) {}
             Row(
                 Modifier
@@ -729,6 +737,8 @@ fun LiquidGlass(
     shadowDp: Dp = 10.dp,
     /** 更强的立体感：叠第二层柔影 + 顶部高光带 + 底部暗收边（底栏/药丸这种会浮起来的用） */
     depth: Boolean = false,
+    /** 0~1：边缘被照亮（按下/拖动时手指压住玻璃，刃口和表面光斑一起变亮） */
+    glow: Float = 0f,
     content: @Composable BoxScope.() -> Unit,
 ) {
     val shape = RoundedCornerShape(radius)
@@ -766,11 +776,25 @@ fun LiquidGlass(
                 val cr = CornerRadius(r)
                 if (depth) {
                     // 顶部高光带：光从上面打下来，玻璃上表面最亮、往下迅速衰减
+                    val topA = (if (Glass.dark) 0.10f else 0.34f) + 0.22f * glow
                     drawRoundRect(
                         brush = Brush.verticalGradient(
-                            0f to Color.White.copy(alpha = if (Glass.dark) 0.10f else 0.34f),
+                            0f to Color.White.copy(alpha = topA),
                             0.42f to Color.White.copy(alpha = if (Glass.dark) 0.02f else 0.06f),
                             0.85f to Color.Transparent,
+                        ),
+                        size = Size(size.width, size.height),
+                        cornerRadius = cr,
+                    )
+                    // 透镜凸起：左上角一团柔和亮斑，让表面看起来是拱起来的而不是平的
+                    drawRoundRect(
+                        brush = Brush.radialGradient(
+                            colors = listOf(
+                                Color.White.copy(alpha = (if (Glass.dark) 0.06f else 0.12f) + 0.20f * glow),
+                                Color.Transparent,
+                            ),
+                            center = Offset(size.width * 0.26f, size.height * 0.18f),
+                            radius = (size.width * 0.55f).coerceAtLeast(1f),
                         ),
                         size = Size(size.width, size.height),
                         cornerRadius = cr,
@@ -805,6 +829,31 @@ fun LiquidGlass(
                     cornerRadius = CornerRadius((r - w / 2f).coerceAtLeast(0f)),
                     style = Stroke(width = w),
                 )
+                if (glow > 0.01f) {
+                    // 按下/拖动：刃口再压一道更宽更亮的光边（手指把边缘照亮的观感）
+                    drawRoundRect(
+                        brush = Brush.verticalGradient(
+                            0f to Color.White.copy(alpha = 0.80f * glow),
+                            0.45f to Color.White.copy(alpha = 0.28f * glow),
+                            1f to Color.White.copy(alpha = 0.55f * glow),
+                        ),
+                        topLeft = Offset(w / 2f, w / 2f),
+                        size = Size(size.width - w, size.height - w),
+                        cornerRadius = CornerRadius((r - w / 2f).coerceAtLeast(0f)),
+                        style = Stroke(width = w * 1.8f),
+                    )
+                    // 内侧再收一道（壁厚被点亮）
+                    drawRoundRect(
+                        brush = Brush.verticalGradient(
+                            0f to Color.White.copy(alpha = 0.5f * glow),
+                            1f to Color.White.copy(alpha = 0.18f * glow),
+                        ),
+                        topLeft = Offset(w * 3f, w * 3f),
+                        size = Size(size.width - w * 6f, size.height - w * 6f),
+                        cornerRadius = CornerRadius((r - w * 3f).coerceAtLeast(0f)),
+                        style = Stroke(width = w),
+                    )
+                }
             },
     ) {
         if (lens != null && android.os.Build.VERSION.SDK_INT >= 31) {
