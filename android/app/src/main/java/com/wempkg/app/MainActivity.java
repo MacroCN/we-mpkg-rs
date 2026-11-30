@@ -610,6 +610,7 @@ public class MainActivity extends ComponentActivity {
         if (com.wempkg.app.ui.GlassBridge.onBack()) return;
         moveTaskToBack(true);
     }
+    /**
      * 远程模式要访问 192.168.x.x 这类地址，属于「本地网络」。Android 16 的本地网络保护
      * 目前是 opt-in（后续版本会强制），届时需要附近设备权限；这里先按需申请，拒绝不阻塞。
      */
