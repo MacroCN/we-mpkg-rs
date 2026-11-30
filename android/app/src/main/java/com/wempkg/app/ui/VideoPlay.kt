@@ -63,6 +63,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.LifecycleOwner
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.media3.common.MediaItem
@@ -73,7 +76,10 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
 import kotlin.math.cos
 import kotlin.math.sin
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.net.URLEncoder
@@ -161,6 +167,16 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
         }
     }
     var audioPlayer by remember { mutableStateOf<ExoPlayer?>(null) }
+
+    /** 彻底停播（退到后台 / 关掉小窗时用）：停 ExoPlayer，音频兜底也停 */
+    fun stopAllPlayback() {
+        runCatching { if (video.isPlaying) video.pause() }
+        runCatching { video.stop() }
+        runCatching { audioPlayer?.pause() }
+        runCatching { audioPlayer?.stop() }
+        playing = false
+        buffering = false
+    }
 
     fun bump(text: String) {
         hud = text
@@ -345,13 +361,41 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
         }.onFailure { bump(t("小窗不可用：", "PiP unavailable: ") + (it.message ?: "")) }
     }
 
+    // 退到后台立刻停播；进小窗不算（进小窗要接着放），关小窗才停
+    DisposableEffect(Unit) {
+        val owner = context as? LifecycleOwner
+        val obs = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) {
+                // 进小窗、退后台、关小窗都会走到这里，而且进小窗那一瞬 isInPictureInPictureMode
+                // 可能还没置位，所以延后 700ms 再判一次：确实不在小窗、也不在前台才停
+                CoroutineScope(Dispatchers.Main + SupervisorJob()).launch {
+                    delay(700)
+                    val inPip = activity?.isInPictureInPictureMode == true
+                    val resumed = (context as? LifecycleOwner)?.lifecycle
+                        ?.currentState?.isAtLeast(Lifecycle.State.RESUMED) == true
+                    if (!inPip && !resumed) stopAllPlayback()
+                }
+            }
+        }
+        owner?.lifecycle?.addObserver(obs)
+        onDispose { owner?.lifecycle?.removeObserver(obs) }
+    }
+
     // 小窗进出：进去就藏控件，出来再让单击手势正常接管
     LaunchedEffect(Unit) {
         while (true) {
             val p = activity?.isInPictureInPictureMode == true
             if (p != pipMode) {
+                // 从小窗退出且页面不在前台（用户关掉小窗）：停播，别在后台放声音
+                val leavingPip = pipMode && !p
                 pipMode = p
                 if (p) controlsVisible = false
+                if (leavingPip) {
+                    val lifecycle = (context as? LifecycleOwner)?.lifecycle
+                    if (lifecycle == null || !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                        stopAllPlayback()
+                    }
+                }
             }
             delay(600)
         }
@@ -405,6 +449,10 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
             video.release()
             audioPlayer?.release()
             audioPlayer = null
+            // 关掉播放页就通知后端停掉后台补块，不然会一直下完整个文件白耗流量
+            CoroutineScope(Dispatchers.IO + SupervisorJob()).launch {
+                runCatching { Api.post("/api/play/close", org.json.JSONObject().put("id", item.id)) }
+            }
         }
     }
 

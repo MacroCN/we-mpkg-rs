@@ -1,9 +1,12 @@
 package com.wempkg.app.ui
 
 import android.widget.Toast
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -59,6 +62,11 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
@@ -353,15 +361,19 @@ fun BrowseScreen() {
                             Row(
                                 Modifier
                                     .fillMaxWidth()
-                                    .padding(top = 12.dp, bottom = 6.dp),
+                                    .padding(top = 10.dp, bottom = 8.dp),
                                 horizontalArrangement = Arrangement.Center,
                             ) {
                                 // 紧凑页码条：不显示总数（七位数会把整条撑爆），字号压到 9sp
+                                // 也是一颗悬浮玻璃胶囊，跟搜索框/筛选条同一套材质
+                                LiquidGlass(
+                                    radius = 50.dp,
+                                    blurPx = 36f,
+                                    shadowDp = 5.dp,
+                                ) {
                                 Row(
                                     Modifier
-                                        .clip(RoundedCornerShape(50))
-                                        .background(Glass.cardHigh)
-                                        .padding(horizontal = 6.dp, vertical = 4.dp),
+                                        .padding(horizontal = 6.dp, vertical = 5.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                                 ) {
@@ -390,12 +402,19 @@ fun BrowseScreen() {
                                         scope.launch { gridState.animateScrollToItem(0) }
                                     }
                                 }
+                                }
                             }
                         }
                         items(items, key = { it.id }) { item ->
                             ShopCard(
                                 item = item,
                                 picked = item.id in pickedItems,
+                                // 有选中了就是多选态：单击卡片 = 勾选/取消，不再进详情
+                                selectMode = pickedItems.isNotEmpty(),
+                                onLongPress = {
+                                    // 长按进多选并勾上这一张
+                                    pickedItems[item.id] = item
+                                },
                                 onPick = {
                                     if (item.id in pickedItems) pickedItems.remove(item.id) else pickedItems[item.id] = item
                                 },
@@ -451,7 +470,7 @@ fun BrowseScreen() {
             }
 
             if (pickedItems.isNotEmpty()) {
-                Row(
+                Column(
                     Modifier
                         .align(Alignment.BottomCenter)
                         .fillMaxWidth()
@@ -460,41 +479,68 @@ fun BrowseScreen() {
                         .clip(RoundedCornerShape(24.dp))
                         .background(Glass.cardHigh)
                         .padding(horizontal = 14.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Column(Modifier.weight(1f)) {
-                        Text(t("已选 ${pickedItems.size} 项", "${pickedItems.size} selected"), color = Glass.InkDim, fontSize = 12.sp)
-                        Spacer(Modifier.height(6.dp))
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            listOf("smooth" to t("流畅", "Smooth"), "balanced" to t("均衡", "Balanced"), "high" to t("高画质", "High")).forEach { (k, label) ->
-                                GlassChoiceChip(label, store.batchPreset == k) { store.batchPreset = k }
-                            }
+                    // 第一行：数量 + 两个图标键（清空 / 打包下载）
+                    // 之前数量文字和画质胶囊挤同一行，文字被压成"已选 6 项"只剩一点点宽
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            t("已选 ${pickedItems.size} 项", "${pickedItems.size} selected"),
+                            color = Glass.Ink,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Box(
+                            Modifier
+                                .size(34.dp)
+                                .clip(RoundedCornerShape(50))
+                                .background(Glass.chipSolid)
+                                .border(1.dp, Glass.stroke, RoundedCornerShape(50))
+                                .clickable { pickedItems.clear() },
+                            contentAlignment = Alignment.Center,
+                        ) { Text("✕", color = Glass.InkDim, fontSize = 13.sp) }
+                        Spacer(Modifier.width(8.dp))
+                        Box(
+                            Modifier
+                                .size(38.dp)
+                                .clip(RoundedCornerShape(50))
+                                .background(if (batchBusy) Glass.chipSolid else Glass.Blue)
+                                .clickable(enabled = !batchBusy) {
+                                    val list = pickedItems.values.toList()
+                                    batchBusy = true
+                                    scope.launch {
+                                        var ok = 0
+                                        var fail = 0
+                                        list.forEach { it2 ->
+                                            val err = queueJob(it2, isWebItem(it2), store.batchPreset)
+                                            if (err.isEmpty()) ok++ else fail++
+                                        }
+                                        batchBusy = false
+                                        pickedItems.clear()
+                                        Toast.makeText(
+                                            context,
+                                            if (fail == 0) t("已加入 $ok 个下载任务", "Queued $ok jobs")
+                                            else t("成功 $ok 个，失败 $fail 个", "$ok ok, $fail failed"),
+                                            Toast.LENGTH_SHORT,
+                                        ).show()
+                                    }
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                if (batchBusy) "…" else "↓",
+                                color = Color.White,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Bold,
+                            )
                         }
                     }
-                    GlassButton(t("清空", "Clear")) { pickedItems.clear() }
-                    GlassButton(
-                        if (batchBusy) t("提交中…", "Submitting…") else t("打包下载", "Download"),
-                        primary = true,
-                        enabled = !batchBusy,
-                    ) {
-                        val list = pickedItems.values.toList()
-                        batchBusy = true
-                        scope.launch {
-                            var ok = 0
-                            var fail = 0
-                            list.forEach { it2 ->
-                                val err = queueJob(it2, isWebItem(it2), store.batchPreset)
-                                if (err.isEmpty()) ok++ else fail++
-                            }
-                            batchBusy = false
-                            pickedItems.clear()
-                            Toast.makeText(
-                                context,
-                                if (fail == 0) t("已加入 $ok 个下载任务", "Queued $ok jobs")
-                                else t("成功 $ok 个，失败 $fail 个", "$ok ok, $fail failed"),
-                                Toast.LENGTH_SHORT,
-                            ).show()
+                    Spacer(Modifier.height(8.dp))
+                    // 第二行：画质档位独占一行，不再和文字抢宽度
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf("smooth" to t("流畅", "Smooth"), "balanced" to t("均衡", "Balanced"), "high" to t("高画质", "High")).forEach { (k, label) ->
+                            GlassChoiceChip(label, store.batchPreset == k) { store.batchPreset = k }
                         }
                     }
                 }
@@ -635,62 +681,118 @@ private fun groupsJson(groups: List<FilterGroup>, picked: Map<String, Set<String
 
 data class FilterGroup(val name: String, val label: String, val tags: List<Pair<String, String>>)
 
+/** 手绘放大镜：之前用 "⌕" 字形，换字体/换字号就糊，跟其它图标也不是一个风格 */
+@Composable
+fun GlassSearchIcon(tint: Color = Glass.InkDim, size: androidx.compose.ui.unit.Dp = 17.dp) {
+    Canvas(Modifier.size(size)) {
+        val sw = 1.7.dp.toPx()
+        val r = this.size.minDimension * 0.33f
+        val c = Offset(this.size.width * 0.42f, this.size.height * 0.42f)
+        drawCircle(tint, radius = r, center = c, style = Stroke(sw))
+        drawLine(
+            tint,
+            start = Offset(c.x + r * 0.70f, c.y + r * 0.70f),
+            end = Offset(this.size.width - sw, this.size.height - sw),
+            strokeWidth = sw,
+            cap = StrokeCap.Round,
+        )
+    }
+}
+
+/** 手绘叉号：清空按钮用，字号可控、不会被字体渲染成一小坨 */
+@Composable
+fun GlassCloseIcon(tint: Color = Glass.InkFaint, size: androidx.compose.ui.unit.Dp = 13.dp) {
+    Canvas(Modifier.size(size)) {
+        val sw = 1.5.dp.toPx()
+        val i = this.size.width * 0.28f
+        drawLine(tint, Offset(i, i), Offset(this.size.width - i, this.size.height - i), sw, StrokeCap.Round)
+        drawLine(tint, Offset(this.size.width - i, i), Offset(i, this.size.height - i), sw, StrokeCap.Round)
+    }
+}
+
+@OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
 @Composable
 private fun SearchBar(value: String, onValueChange: (String) -> Unit, onSearch: () -> Unit) {
     val focus = LocalFocusManager.current
-    Row(
-        Modifier
+    val keyboard = LocalSoftwareKeyboardController.current
+    LiquidGlass(
+        modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 4.dp)
-            .clip(RoundedCornerShape(16.dp))
-            .background(Glass.field)
-            .padding(horizontal = 14.dp, vertical = 11.dp),
-        verticalAlignment = Alignment.CenterVertically,
+            .padding(horizontal = 14.dp, vertical = 5.dp),
+        radius = 24.dp,
+        blurPx = 40f,
+        shadowDp = 5.dp,
     ) {
-        Text("⌕", color = Glass.InkFaint, fontSize = 15.sp)
-        Spacer(Modifier.width(8.dp))
-        Box(Modifier.weight(1f)) {
-            if (value.isEmpty()) Text(t("搜索名称 / 作者 / 关键词","Search title, author, keyword…"), color = Glass.InkFaint, fontSize = 13.sp)
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .height(46.dp)
+                .padding(start = 15.dp, end = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            GlassSearchIcon()
+            Spacer(Modifier.width(10.dp))
             BasicTextField(
                 value = value,
                 onValueChange = onValueChange,
                 singleLine = true,
-                textStyle = TextStyle(color = Glass.Ink, fontSize = 13.sp),
+                textStyle = TextStyle(color = Glass.Ink, fontSize = 13.5.sp),
+                cursorBrush = SolidColor(Glass.Blue),
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                 keyboardActions = KeyboardActions(onSearch = {
                     focus.clearFocus()
+                    keyboard?.hide()
                     onSearch()
                 }),
-                modifier = Modifier.fillMaxWidth(),
+                // 提示文字画在输入框内部同一坐标系里：之前提示与光标各画一处，
+                // 光标看起来永远偏左半个字，就是一上来就觉得"初始位置不对"
+                decorationBox = { inner ->
+                    Box(Modifier.fillMaxWidth()) {
+                        if (value.isEmpty()) {
+                            Text(
+                                t("搜索名称 / 作者 / 关键词", "Search title, author, keyword…"),
+                                color = Glass.InkFaint,
+                                fontSize = 13.5.sp,
+                            )
+                        }
+                        inner()
+                    }
+                },
+                modifier = Modifier.weight(1f),
             )
-        }
-        if (value.isNotEmpty()) {
-            Text(
-                "✕",
-                color = Glass.InkFaint,
-                fontSize = 12.sp,
-                modifier = Modifier
+            if (value.isNotEmpty()) {
+                Box(
+                    Modifier
+                        .size(22.dp)
+                        .clip(RoundedCornerShape(50))
+                        .clickable {
+                            onValueChange("")
+                            onSearch()
+                        },
+                    contentAlignment = Alignment.Center,
+                ) { GlassCloseIcon() }
+                Spacer(Modifier.width(4.dp))
+            } else {
+                Spacer(Modifier.width(4.dp))
+            }
+            Box(
+                Modifier
+                    .clip(RoundedCornerShape(50))
                     .clickable {
-                        onValueChange("")
+                        focus.clearFocus()
+                        keyboard?.hide()
                         onSearch()
                     }
-                    .padding(horizontal = 6.dp),
-            )
+                    .padding(horizontal = 12.dp, vertical = 7.dp),
+            ) {
+                Text(
+                    t("搜索", "Search"),
+                    color = Glass.Blue,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
         }
-        Spacer(Modifier.width(6.dp))
-        Text(
-            t("搜索","Search"),
-            color = Glass.Blue,
-            fontSize = 12.sp,
-            fontWeight = FontWeight.SemiBold,
-            modifier = Modifier
-                .clip(RoundedCornerShape(50))
-                .clickable {
-                    focus.clearFocus()
-                    onSearch()
-                }
-                .padding(horizontal = 10.dp, vertical = 4.dp),
-        )
     }
 }
 
@@ -704,15 +806,20 @@ private fun FilterPanel(
     onToggle: (String, String) -> Unit,
     onClear: () -> Unit,
 ) {
+    LiquidGlass(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 14.dp, vertical = 4.dp),
+        radius = 24.dp,
+        blurPx = 44f,
+        shadowDp = 8.dp,
+    ) {
     Column(
         Modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 4.dp)
-            .clip(RoundedCornerShape(22.dp))
-            .background(Glass.card)
             .heightIn(max = 360.dp)
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 14.dp, vertical = 10.dp),
+            .padding(horizontal = 14.dp, vertical = 12.dp),
     ) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             Text(if (groups.isEmpty()) t("筛选条件加载中…","Loading filters…") else t("筛选","Filters"), color = Glass.InkDim, fontSize = 11.sp)
@@ -766,12 +873,16 @@ private fun FilterPanel(
             }
         }
     }
+    }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun ShopCard(
     item: ShopItem,
     picked: Boolean,
+    selectMode: Boolean,
+    onLongPress: () -> Unit,
     onPick: () -> Unit,
     onQuick: () -> Unit,
     onClick: () -> Unit,
@@ -780,7 +891,11 @@ private fun ShopCard(
         Modifier
             .fillMaxWidth()
             .miuixCard(22.dp)
-            .clickable(onClick = onClick),
+            // 长按进入多选；多选态下单击卡片就是勾选，不再是打开详情
+            .combinedClickable(
+                onClick = { if (selectMode) onPick() else onClick() },
+                onLongClick = { if (!picked) onLongPress() },
+            ),
     ) {
         Box {
             AsyncImage(
@@ -792,29 +907,38 @@ private fun ShopCard(
                     .aspectRatio(16f / 10f)
                     .background(Color(0xFF0B0C10)),
             )
-            Box(
-                Modifier
-                    .align(Alignment.TopStart)
-                    .padding(8.dp)
-                    .clip(RoundedCornerShape(50))
-                    .background(typeBadgeColor(item))
-                    .padding(horizontal = 8.dp, vertical = 3.dp),
-            ) {
-                Text(typeLabel(item), color = Color(0xFFDDE1EA), fontSize = 9.sp)
-            }
-            if (picked) {
+            // 多选态：左上角显示勾选框，类型徽标让位（两个都放左上会叠在一起）
+            if (selectMode) {
                 Box(
                     Modifier
-                        .align(Alignment.TopEnd)
+                        .align(Alignment.TopStart)
                         .padding(8.dp)
-                        .size(20.dp)
+                        .size(22.dp)
                         .clip(RoundedCornerShape(50))
-                        .background(Glass.Blue),
+                        .background(if (picked) Glass.Blue else Color(0x66000000))
+                        .border(
+                            1.dp,
+                            if (picked) Color(0x33FFFFFF) else Color(0x66FFFFFF),
+                            RoundedCornerShape(50),
+                        ),
                     contentAlignment = Alignment.Center,
-                ) { Text("✓", color = Color.White, fontSize = 11.sp) }
+                ) {
+                    if (picked) Text("✓", color = Color.White, fontSize = 12.sp)
+                }
+            } else {
+                Box(
+                    Modifier
+                        .align(Alignment.TopStart)
+                        .padding(8.dp)
+                        .clip(RoundedCornerShape(50))
+                        .background(typeBadgeColor(item))
+                        .padding(horizontal = 8.dp, vertical = 3.dp),
+                ) {
+                    Text(typeLabel(item), color = Color(0xFFDDE1EA), fontSize = 9.sp)
+                }
             }
         }
-        Column(Modifier.padding(10.dp)) {
+        Column(Modifier.padding(horizontal = 10.dp, vertical = 9.dp)) {
             Text(
                 item.title,
                 color = Glass.Ink,
@@ -824,17 +948,27 @@ private fun ShopCard(
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
-            Spacer(Modifier.height(3.dp))
-            Text(
-                sizeText(item.fileSize) + if (item.subscriptions > 0) " · ${item.subscriptions}" else "",
-                color = Glass.InkFaint,
-                fontSize = 10.sp,
-                maxLines = 1,
-            )
-            Spacer(Modifier.height(8.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                QuickBtn(if (picked) t("已选","Selected") else t("选择","Select"), picked, onPick)
-                QuickBtn(t("下载","Get"), false, onQuick)
+            Spacer(Modifier.height(4.dp))
+            // 大小 / 订阅数一行，右侧一个小圆形下载键：省掉原来"选择 / 下载"那一整行
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    sizeText(item.fileSize) + if (item.subscriptions > 0) " · ${item.subscriptions}" else "",
+                    color = Glass.InkFaint,
+                    fontSize = 10.sp,
+                    maxLines = 1,
+                    modifier = Modifier.weight(1f),
+                )
+                Box(
+                    Modifier
+                        .size(26.dp)
+                        .clip(RoundedCornerShape(50))
+                        .background(Glass.chipSolid)
+                        .border(1.dp, Glass.stroke, RoundedCornerShape(50))
+                        .clickable(onClick = onQuick),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text("↓", color = Glass.Ink, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                }
             }
         }
     }

@@ -13,8 +13,8 @@ android {
         applicationId "com.wempkg.rs.app"
         minSdk 24
         targetSdk 36
-        versionCode 118
-        versionName "3.2.0"
+        versionCode 133
+        versionName "3.2.1"
         ndk {
             abiFilters 'arm64-v8a'
         }
@@ -74,6 +74,8 @@ dependencies {
     implementation 'androidx.core:core-ktx:1.13.1'
     // 工坊缩略图加载（Compose 版 Figure）
     implementation 'io.coil-kt:coil-compose:2.7.0'
+    // 工坊预览大量是 GIF/动态 WebP：不加这个解码器 Coil 只会解出第一帧或直接黑屏
+    implementation 'io.coil-kt:coil-gif:2.7.0'
     implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0'
     // 扫码登录：把 Steam 的 qrChallengeUrl 画成二维码
     implementation 'com.google.zxing:core:3.5.3'

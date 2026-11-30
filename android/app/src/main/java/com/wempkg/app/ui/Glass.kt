@@ -8,7 +8,9 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -31,6 +33,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.Composable
@@ -65,6 +68,9 @@ import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.unit.IntSize
 import kotlin.math.roundToInt
 import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.foundation.layout.BoxScope
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.ui.input.pointer.pointerInput
@@ -132,6 +138,37 @@ object Glass {
     val NavEdge: Color get() = if (dark) Color(0x2EFFFFFF) else Color(0x1AFFFFFF)
     val NavPill: Color get() = if (dark) Color(0x3DFFFFFF) else Color(0x403482FF)
     val NavShadow: Color get() = if (dark) Color(0x40000000) else Color(0x14000000)
+
+    /**
+     * 液态玻璃的三个色层（对齐 BiliPai / iOS26 的做法）：
+     * - glassTint：极薄的染色，只负责把底下模糊内容"提"起来，不糊白
+     * - glassRim：刃口高光，上亮下暗，玻璃的厚度感全靠这圈线
+     * - glassPill：选中胶囊比底栏再厚一档，能做出一层叠一层的透镜
+     */
+    val glassTint: Brush get() = if (dark) {
+        Brush.verticalGradient(listOf(Color(0x33FFFFFF), Color(0x1FFFFFFF), Color(0x14FFFFFF)))
+    } else {
+        Brush.verticalGradient(listOf(Color(0x52FFFFFF), Color(0x38FFFFFF), Color(0x1FFFFFFF)))
+    }
+
+    val glassPillTint: Brush get() = if (dark) {
+        Brush.verticalGradient(listOf(Color(0x59FFFFFF), Color(0x2EFFFFFF), Color(0x1FFFFFFF)))
+    } else {
+        Brush.verticalGradient(listOf(Color(0x66FFFFFF), Color(0x47FFFFFF), Color(0x2EFFFFFF)))
+    }
+
+    val glassRim: Brush get() = if (dark) {
+        Brush.verticalGradient(listOf(Color(0x99FFFFFF), Color(0x1AFFFFFF), Color(0x4DFFFFFF)))
+    } else {
+        Brush.verticalGradient(listOf(Color(0xD9FFFFFF), Color(0x1FFFFFFF), Color(0x73FFFFFF)))
+    }
+
+    /** 玻璃里的可读性压色：只压中间一条，边缘保持通透 */
+    val glassScrim: Brush get() = if (dark) {
+        Brush.verticalGradient(listOf(Color(0x14FFFFFF), Color(0x0AFFFFFF), Color(0x14FFFFFF)))
+    } else {
+        Brush.verticalGradient(listOf(Color(0x1FFFFFFF), Color(0x0FFFFFFF), Color(0x1FFFFFFF)))
+    }
 
     /** 控件统一描边：按钮 / 胶囊 / 输入框 / 卡片都用这一条，避免有的有一圈线、有的没有 */
     val stroke: Color get() = if (dark) Color(0x33FFFFFF) else Color(0x1A000000)
@@ -298,9 +335,13 @@ fun GlassChoiceChip(
     Box(
         modifier
             .clip(shape)
-            .background(if (selected) SolidColor(Glass.Blue) else SolidColor(Glass.chipSolid))
-            // 和 GlassButton 一样有描边：之前选中/未选中有的带线有的不带，看着像两套控件
-            .border(1.dp, if (selected) Color(0x33FFFFFF) else Glass.stroke, shape)
+            // 未选中也走玻璃：透明底 + 一圈极细刃口，和搜索框/底栏是同一套材质
+            .background(if (selected) SolidColor(Glass.Blue) else Glass.glassTint)
+            .border(
+                1.dp,
+                if (selected) Color(0x33FFFFFF) else (if (Glass.dark) Color(0x2EFFFFFF) else Color(0x33000000)),
+                shape,
+            )
             .clickable(onClick = onClick)
             .height(36.dp)
             .padding(horizontal = if (dense) 11.dp else 14.dp),
@@ -311,7 +352,7 @@ fun GlassChoiceChip(
             color = if (selected) Color.White else Glass.InkDim,
             // 紧凑模式字号降到 12sp：筛选条必须一行放得下 5 个 chip（带计数也不折行）
             fontSize = if (dense) 12.sp else 13.sp,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+            fontWeight = FontWeight.SemiBold,
             maxLines = 1,
             softWrap = false,
             overflow = TextOverflow.Ellipsis,
@@ -409,11 +450,20 @@ fun GlassNavBar(
     var barOrigin by remember { mutableStateOf<Offset?>(null) }
     // 药丸在窗口里的绝对位置：药丸内部那层“水滴透镜”要靠它对齐
     var pillOrigin by remember { mutableStateOf<Offset?>(null) }
-    // 手指实时位置（胶囊内坐标，px）；null = 没按住
-    var fingerX by remember { mutableStateOf<Float?>(null) }
+    // 按住时药丸该停在哪一格（-1 = 没按住）：只用于「松手落到哪一页 + 过格震动」
+    var hoverIdx by remember { mutableStateOf(-1) }
     var pressed by remember { mutableStateOf(false) }
-    // 拖动速度 → 横向拉长（水流被拖着走的那种形变）
+    // 按住拖动时药丸的连续位置（胶囊坐标 px）：跟手指连续走，不跳格，这样拖动才是顺的
+    var dragPx by remember { mutableStateOf<Float?>(null) }
+    // 拖动速度（px/s）→ 横向拉长（水流被拖着走的那种形变）
+    var dragVel by remember { mutableStateOf(0f) }
     var stretch by remember { mutableStateOf(0f) }
+    // 过格震动的节流时间戳（BiliPai 的做法：同一次拖动里两次 tick 至少隔 50ms，不然是嗡嗡一片）
+    var lastTickMs by remember { mutableStateOf(0L) }
+    // 四个图标的真实中心（窗口坐标）：命中和药丸都以它为准，不再靠 dp 公式推算
+    val iconCx = remember { mutableStateListOf<Float>() }
+    // 手势层的左缘（窗口坐标）：手指坐标是这一层内的，换算成窗口坐标才好比
+    var rowLeftX by remember { mutableStateOf(0f) }
     val pressP by animateFloatAsState(
         targetValue = if (pressed) 1f else 0f,
         animationSpec = spring(dampingRatio = 0.5f, stiffness = Spring.StiffnessMediumLow),
@@ -428,215 +478,147 @@ fun GlassNavBar(
             .padding(horizontal = padH, vertical = padV),
     ) {
         val seg = (maxWidth - gap * 2) / items.size
-        val segPx = with(density) { seg.toPx() }
-        val gapPx = with(density) { gap.toPx() }
         val pos = if (progress >= 0f && !progress.isNaN()) progress else selected.toFloat()
         // 静止时药丸跟着翻页进度走；按住时直接以手指为中心
-        val idleCenterPx = with(density) { (gap + seg * pos.coerceIn(0f, (items.size - 1).toFloat()) + seg / 2).toPx() }
-        // 用弹簧去追目标中心：拖动时药丸落后于手指一点点，就是“液体被牵走”的拉扯感
+        // 中心优先用图标实测位置（相对胶囊左缘），没测到再退回 dp 公式
+        fun measuredCenter(i: Int): Float {
+            val ox = barOrigin?.x ?: 0f
+            val c = iconCx.getOrNull(i)
+            return if (c != null) c - ox
+            else with(density) { (gap + seg * i + seg / 2).toPx() }
+        }
+        val pc = pos.coerceIn(0f, (items.size - 1).toFloat())
+        val pc0 = pc.toInt()
+        val pc1 = (pc0 + 1).coerceAtMost(items.size - 1)
+        val pcFrac = pc - pc0
+        val idleCenterPx = measuredCenter(pc0) * (1f - pcFrac) + measuredCenter(pc1) * pcFrac
+        // 拖拽时药丸跟手指连续走（BiliPai 的做法：位置是连续的槽位小数，不是一格一格跳）；
+        // 松手才落回最近的图标中心，这样既不会顿挫，落点又永远精确在图标上
+        val targetCenterPx = dragPx ?: idleCenterPx
         val centerPx by animateFloatAsState(
-            targetValue = fingerX ?: idleCenterPx,
-            animationSpec = spring(dampingRatio = 0.66f, stiffness = Spring.StiffnessMediumLow),
+            targetValue = targetCenterPx,
+            animationSpec = if (dragPx != null) {
+                // 跟手弹簧：临界阻尼 + 高刚度，只抹掉手指抖动的毛刺，不制造台阶感
+                spring(dampingRatio = 0.9f, stiffness = 900f)
+            } else {
+                tween(durationMillis = 240, easing = FastOutSlowInEasing)
+            },
             label = "pillCenter",
         )
         val pillCenter = with(density) { centerPx.toDp() }
-        // 按下时整体鼓起来 + 被拖拽时横向拉长，宽度不会超出胶囊
-        val pillW = (seg * (1f + 0.07f * pressP + stretch)).coerceAtMost(maxWidth - gap * 2)
+        // 一格的真实宽度：图标中心间距（实测），没测到用公式
+        val cellPx = if (items.size > 1 && iconCx.size >= items.size) {
+            (measuredCenter(items.size - 1) - measuredCenter(0)) / (items.size - 1)
+        } else with(density) { seg.toPx() }
+        val cellDp = with(density) { cellPx.toDp() }
+        // 布局宽度固定成一格；按下鼓起 / 拖拽拉长全部交给 graphicsLayer 的 scaleX，
+        // 这样拖动时不必逐帧重新布局（重排才是顿挫的来源），只更新绘制层
+        val pillW = cellDp.coerceAtMost(maxWidth - gap * 2)
         val pillX = (pillCenter - pillW / 2).coerceIn(gap, maxWidth - gap - pillW)
         val pillY = gap - 1.dp * pressP
         val pillH = barH - gap * 2 + 2.dp * pressP
         val shape = RoundedCornerShape(30.dp)
-        val blob = RoundedCornerShape(24.dp)
 
-        // 按格子中心分界，但把中线往左挪一点（+0.48 而不是 +0.5）：
-        // 图标正好画在格心，取整时 0.5 会向上取到右邻格，点「工坊」就会落到「任务」
-        fun indexAt(x: Float): Int =
-            (((x - gapPx) / segPx + 0.48f).toInt()).coerceIn(0, items.size - 1)
-
-        // 液态玻璃材质：下层内容真实模糊 + 极薄白色染色 + 上缘高光
-        Box(
-            Modifier
+        // 液态玻璃外壳：真实背景模糊 + 极薄染色 + 刃口高光（结构和 BiliPai 的 liquid glass 一致）
+        LiquidGlass(
+            modifier = Modifier
                 .fillMaxWidth()
                 .height(barH)
-                .onGloballyPositioned { barOrigin = it.positionInRoot() }
-                .shadow(
-                    14.dp,
-                    shape,
-                    clip = false,
-                    ambientColor = Color.Transparent,
-                    spotColor = Glass.NavShadow,
-                )
-                .clip(shape)
-                .background(Glass.NavFill)
-                .drawWithContent {
-                    drawContent()
-                    // 玻璃三层质感：顶部 45% 高度的一层淡白渐变（模拟厚度）
-                    drawRect(
-                        Brush.verticalGradient(
-                            listOf(
-                                Color(if (Glass.dark) 0x1AFFFFFF else 0x33FFFFFF),
-                                Color.Transparent,
-                            ),
-                            0f,
-                            size.height * 0.45f,
-                        ),
-                    )
-                    // 顶部 1dp 亮线：玻璃的“刃口”，只在中间一段，两端淡出
-                    drawLine(
-                        brush = Brush.horizontalGradient(
-                            listOf(
-                                Color.Transparent,
-                                Color(if (Glass.dark) 0x66FFFFFF else 0xFFFFFFFF),
-                                Color.Transparent,
-                            ),
-                            0f,
-                            size.width,
-                        ),
-                        start = Offset(0f, 0.7f),
-                        end = Offset(size.width, 0.7f),
-                        strokeWidth = 1.6f,
-                    )
-                    // 底部内阴影：让胶囊有“沉下去”的一块暗边，不再像平涂纸片
-                    drawLine(
-                        brush = Brush.horizontalGradient(
-                            listOf(
-                                Color.Transparent,
-                                Color(if (Glass.dark) 0x33000000 else 0x1A000000),
-                                Color.Transparent,
-                            ),
-                            0f,
-                            size.width,
-                        ),
-                        start = Offset(0f, size.height - 1f),
-                        end = Offset(size.width, size.height - 1f),
-                        strokeWidth = 2f,
-                    )
-                }
-                // 只留一道极细的外轮廓：之前 bar 一圈 + 药丸一圈像套了两个框
-                .border(
-                    1.dp,
-                    if (Glass.dark) Color(0x2EFFFFFF) else Color(0x0F000000),
-                    shape,
-                ),
+                .onGloballyPositioned { barOrigin = it.positionInRoot() },
+            radius = 30.dp,
+            lens = lensLayer,
+            lensScale = 1.14f,
+            blurPx = 44f,
+            shadowDp = 12.dp,
         ) {
-            // 折射层：整屏内容的放大副本，模糊后裁在胶囊里
-            if (lensLayer != null && android.os.Build.VERSION.SDK_INT >= 31) {
-                Box(
-                    Modifier
-                        .matchParentSize()
-                        .graphicsLayer {
-                            renderEffect = BlurEffect(22f, 22f, TileMode.Clamp)
-                        }
-                        .drawBehind {
-                            val o = barOrigin ?: return@drawBehind
-                            val s = 1.18f
-                            val t = drawContext.transform
-                            t.translate(
-                                size.width / 2f - s * (o.x + size.width / 2f),
-                                size.height / 2f - s * (o.y + size.height / 2f),
-                            )
-                            t.scale(s, s, Offset(0f, 0f))
-                            drawLayer(lensLayer)
-                        },
-                )
-            }
-            // 选中药丸 = 一颗水滴：按下鼓起、被拖动时拉长，里面还有一层更强的透镜折射
-            Box(
-                Modifier
+            // 选中药丸 = 又一层更厚的玻璃：放大倍率再高一档，像贴着底下的内容看过去
+            LiquidGlass(
+                modifier = Modifier
                     .offset(x = pillX, y = pillY)
                     .width(pillW)
                     .height(pillH)
                     .onGloballyPositioned { pillOrigin = it.positionInRoot() }
-                    .clip(blob)
-                    .background(
-                        if (Glass.dark) {
-                            Brush.verticalGradient(listOf(Color(0x3DFFFFFF), Color(0x24FFFFFF)))
-                        } else {
-                            Brush.verticalGradient(listOf(Color(0x5C3482FF), Color(0x3D3482FF)))
-                        },
-                    )
-                    .drawWithContent {
-                        drawContent()
-                        // 水滴上缘的高光随按下加深：按住时像被指尖压出一个亮面
-                        drawLine(
-                            color = Color(if (Glass.dark) 0x5CFFFFFF else 0x80FFFFFF),
-                            start = Offset(size.width * 0.2f, 1f),
-                            end = Offset(size.width * 0.8f, 1f),
-                            strokeWidth = 1f + 1.4f * pressP,
-                        )
+                    .graphicsLayer {
+                        scaleX = 1f + 0.05f * pressP + stretch
+                        scaleY = 1f + 0.02f * pressP
                     },
-            ) {
-                // 药丸内部透镜：比整条底栏更大的放大倍率 + 更细的模糊，才有“贴着内容放大”的镜头感
-                if (lensLayer != null && android.os.Build.VERSION.SDK_INT >= 31) {
-                    Box(
-                        Modifier
-                            .matchParentSize()
-                            .graphicsLayer {
-                                renderEffect = BlurEffect(10f, 10f, TileMode.Clamp)
-                            }
-                            .drawBehind {
-                                val o = pillOrigin ?: return@drawBehind
-                                val s = 1.32f + 0.06f * pressP
-                                val t = drawContext.transform
-                                t.translate(
-                                    size.width / 2f - s * (o.x + size.width / 2f),
-                                    size.height / 2f - s * (o.y + size.height / 2f),
-                                )
-                                t.scale(s, s, Offset(0f, 0f))
-                                drawLayer(lensLayer)
-                            },
-                    )
-                }
-            }
+                radius = 24.dp,
+                lens = lensLayer,
+                lensScale = 1.30f + 0.05f * pressP,
+                blurPx = 16f,
+                tint = Glass.glassPillTint,
+                shadowDp = 3.dp,
+            ) {}
             Row(
                 Modifier
                     .fillMaxSize()
                     .padding(horizontal = gap)
                     // 按下拖动统一在这里收：谁在手指底下谁亮，松手才真正跳页
-                    .pointerInput(items.size, segPx) {
+                    // 手势层左缘也要量出来：手指坐标是这层内部的，命中和药丸都换算到窗口坐标
+                    .onGloballyPositioned { rowLeftX = it.positionInRoot().x }
+                    .pointerInput(items.size) {
                         awaitEachGesture {
                             val down = awaitFirstDown(requireUnconsumed = false)
-                            // 胶囊左右两端有一段内边距：落在这里不该算点了第一个/最后一个 tab
-                            val barW = size.width.toFloat()
-                            if (down.position.x < gapPx - 2f || down.position.x > barW - gapPx + 2f) {
-                                // 仍然吃掉这次手势，避免穿透到底下内容
-                                do {
-                                    val e = awaitPointerEvent()
-                                    e.changes.forEach { it.consume() }
-                                } while (e.changes.any { it.pressed })
-                                return@awaitEachGesture
+                            val n = items.size
+                            // 兜底：图标还没量到时，按这一层自身宽度等分
+                            val fallbackCell = size.width.toFloat() / n.coerceAtLeast(1)
+                            fun cx(i: Int): Float =
+                                iconCx.getOrNull(i) ?: (rowLeftX + fallbackCell * (i + 0.5f))
+                            // 直接跟「图标真实中心」比距离，不再经 dp 公式换算出格子
+                            fun pick(px: Float, from: Int): Int {
+                                var i = from.coerceIn(0, n - 1)
+                                while (i < n - 1 && px >= cx(i) + (cx(i + 1) - cx(i)) * 0.72f) i++
+                                while (i > 0 && px <= cx(i) - (cx(i) - cx(i - 1)) * 0.72f) i--
+                                return i
                             }
                             pressed = true
-                            fingerX = down.position.x
+                            val bx = barOrigin?.x ?: 0f
+                            val loC = measuredCenter(0)
+                            val hiC = measuredCenter(n - 1)
+                            val pressX = rowLeftX + down.position.x
+                            // 起手直接取最近的那个图标做基准
+                            var lastIdx = (0 until n).minByOrNull { kotlin.math.abs(pressX - cx(it)) } ?: 0
+                            hoverIdx = lastIdx
+                            // 纯点按不动药丸（保持"落点精确在图标上"）；只有真的拖起来才切到连续跟手
+                            dragPx = null
+                            dragVel = 0f
                             var prevX = down.position.x
-                            var lastIdx = indexAt(prevX)
+                            var prevT = down.uptimeMillis
                             while (true) {
                                 val ev = awaitPointerEvent()
                                 val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
                                 val x = ch.position.x
-                                fingerX = x
-                                // 位移越大拉得越长，松手/停下时自动缩回
-                                val d = kotlin.math.abs(x - prevX) / segPx
-                                stretch = (stretch * 0.72f + d * 0.55f).coerceIn(0f, 0.16f)
+                                val dt = (ch.uptimeMillis - prevT).coerceAtLeast(1)
+                                // 速度只用来做横向形变：换算成 px/s 再平滑，避免逐帧抖动直接进形变
+                                val v = (x - prevX) / dt * 1000f
+                                dragVel = dragVel * 0.65f + v * 0.35f
+                                stretch = (stretch * 0.7f + (dragVel / 6000f).coerceIn(-0.10f, 0.10f) * 0.3f)
                                 prevX = x
-                                // 切换要过「迟滞阈值」：手指得压过下一格 72% 才算换 tab，
-                                // 否则按下时的轻微横向抖动会把邻居抢走（就是那个误触）
-                                val cells = (x - gapPx) / segPx
-                                val idx = run {
-                                    var i = lastIdx
-                                    while (i < items.size - 1 && cells >= i + 0.72f) i++
-                                    while (i > 0 && cells <= i - 0.72f) i--
-                                    i
+                                prevT = ch.uptimeMillis
+                                // 位置：拖过 3dp 才开始连续跟手，之后只做边界夹紧
+                                if (dragPx == null && kotlin.math.abs(x - down.position.x) > 8f) {
+                                    dragPx = ((rowLeftX + x) - bx).coerceIn(loC, hiC)
                                 }
+                                if (dragPx != null) {
+                                    dragPx = ((rowLeftX + x) - bx).coerceIn(loC, hiC)
+                                }
+                                // 换页判定仍然是过格 72%（不改变药丸的连续运动，只决定松手落到哪一页）
+                                val idx = pick(rowLeftX + x, lastIdx)
                                 if (idx != lastIdx) {
                                     lastIdx = idx
-                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    hoverIdx = idx
+                                    if (ch.uptimeMillis - lastTickMs >= 50L) {
+                                        lastTickMs = ch.uptimeMillis
+                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    }
                                 }
                                 ch.consume()
                                 if (!ch.pressed) break
                             }
                             pressed = false
-                            fingerX = null
+                            hoverIdx = -1
+                            dragPx = null
+                            dragVel = 0f
                             stretch = 0f
                             onSelect(lastIdx)
                         }
@@ -651,15 +633,26 @@ fun GlassNavBar(
                     Column(
                         Modifier
                             .weight(1f)
-                            .fillMaxHeight(),
+                            .fillMaxHeight()
+                            // 记下这一格图标的真实中心（窗口坐标），药丸和命中都用它
+                            .onGloballyPositioned { co ->
+                                val c = co.positionInRoot().x + co.size.width / 2f
+                                // 只在真的变了才写状态：每帧都写会触发无谓的重复布局（抖动风险）
+                                if (iconCx.size > index) {
+                                    if (kotlin.math.abs(iconCx[index] - c) > 0.5f) iconCx[index] = c
+                                } else {
+                                    iconCx.add(c)
+                                }
+                            },
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.Center,
                     ) {
                         NavGlyph(
                             kind = index,
-                            tint = if (active) Glass.Blue else Glass.InkDim,
+                            // 选中药丸是浅灰透明白：浅色主题用深墨字，深色主题用白字，两边都读得清
+                            tint = if (active) (if (Glass.dark) Color.White else Glass.Ink) else Glass.InkDim,
                             modifier = Modifier
-                                .size(21.dp)
+                                .size(23.dp)
                                 .graphicsLayer {
                                     scaleX = scale
                                     scaleY = scale
@@ -671,13 +664,90 @@ fun GlassNavBar(
                         Text(
                             label,
                             fontSize = 10.5.sp,
-                            color = if (active) Glass.Blue else Glass.InkFaint,
+                            color = if (active) (if (Glass.dark) Color.White else Glass.Ink) else Glass.InkFaint,
                             fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
                         )
                     }
                 }
             }
         }
+    }
+}
+
+/**
+ * 液态玻璃面：底下的真实内容先模糊，再压一层极薄染色，最后描一圈刃口高光。
+ *
+ * 和 BiliPai 的 liquid glass 同一套结构（backdrop blur → tint → rim → 内容），
+ * 只是把它的 miuix blur 换成本工程已经在用的 BlurEffect + GraphicsLayer 折射，
+ * 这样不引第三方库，Android 12 以下自动退化成「半透明 + 刃口」也不会崩。
+ *
+ * @param lens 底下的内容图层（页面自己 record 出来的），传了就做真实模糊
+ * @param lensScale 折射放大倍率：胶囊 > 底栏 > 面板
+ */
+@Composable
+fun LiquidGlass(
+    modifier: Modifier = Modifier,
+    radius: Dp = 22.dp,
+    lens: GraphicsLayer? = null,
+    lensScale: Float = 1.06f,
+    blurPx: Float = 46f,
+    tint: Brush? = null,
+    shadowDp: Dp = 10.dp,
+    content: @Composable BoxScope.() -> Unit,
+) {
+    val shape = RoundedCornerShape(radius)
+    val density = LocalDensity.current
+    var origin by remember { mutableStateOf(Offset.Zero) }
+    Box(
+        modifier
+            .onGloballyPositioned { co ->
+                val p = co.positionInRoot()
+                if (kotlin.math.abs(p.x - origin.x) > 0.5f || kotlin.math.abs(p.y - origin.y) > 0.5f) origin = p
+            }
+            .shadow(
+                shadowDp,
+                shape,
+                clip = false,
+                ambientColor = Color.Transparent,
+                spotColor = Glass.NavShadow,
+            )
+            .clip(shape)
+            .drawWithContent {
+                drawContent()
+                // 刃口：一圈 1dp 的渐变描边，顶上最亮、中间几乎没有、底下回一点
+                val w = with(density) { 1.1.dp.toPx() }
+                val r = with(density) { radius.toPx() }
+                drawRoundRect(
+                    brush = Glass.glassRim,
+                    topLeft = Offset(w / 2f, w / 2f),
+                    size = Size(size.width - w, size.height - w),
+                    cornerRadius = CornerRadius((r - w / 2f).coerceAtLeast(0f)),
+                    style = Stroke(width = w),
+                )
+            },
+    ) {
+        if (lens != null && android.os.Build.VERSION.SDK_INT >= 31) {
+            Box(
+                Modifier
+                    .matchParentSize()
+                    .graphicsLayer {
+                        renderEffect = BlurEffect(blurPx, blurPx, TileMode.Clamp)
+                    }
+                    .drawBehind {
+                        val o = origin
+                        val s = lensScale
+                        val t = drawContext.transform
+                        t.translate(
+                            size.width / 2f - s * (o.x + size.width / 2f),
+                            size.height / 2f - s * (o.y + size.height / 2f),
+                        )
+                        t.scale(s, s, Offset(0f, 0f))
+                        drawLayer(lens)
+                    },
+            )
+        }
+        Box(Modifier.matchParentSize().background(tint ?: Glass.glassTint))
+        content()
     }
 }
 
