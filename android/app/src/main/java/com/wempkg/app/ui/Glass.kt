@@ -545,6 +545,7 @@ fun GlassNavBar(
             lensScale = 1.14f,
             blurPx = 44f,
             shadowDp = 12.dp,
+            depth = true,
         ) {
             // 选中药丸 = 又一层更厚的玻璃：放大倍率再高一档，像贴着底下的内容看过去
             LiquidGlass(
@@ -563,6 +564,7 @@ fun GlassNavBar(
                 blurPx = 16f,
                 tint = Glass.glassPillTint,
                 shadowDp = 3.dp,
+                depth = true,
             ) {}
             Row(
                 Modifier
@@ -725,6 +727,8 @@ fun LiquidGlass(
     blurPx: Float = 46f,
     tint: Brush? = null,
     shadowDp: Dp = 10.dp,
+    /** 更强的立体感：叠第二层柔影 + 顶部高光带 + 底部暗收边（底栏/药丸这种会浮起来的用） */
+    depth: Boolean = false,
     content: @Composable BoxScope.() -> Unit,
 ) {
     val shape = RoundedCornerShape(radius)
@@ -736,6 +740,7 @@ fun LiquidGlass(
                 val p = co.positionInRoot()
                 if (kotlin.math.abs(p.x - origin.x) > 0.5f || kotlin.math.abs(p.y - origin.y) > 0.5f) origin = p
             }
+            // 近影：贴边、颜色略深，负责把玻璃“压”在内容上（层次感的底子）
             .shadow(
                 shadowDp,
                 shape,
@@ -743,12 +748,56 @@ fun LiquidGlass(
                 ambientColor = Color.Transparent,
                 spotColor = Glass.NavShadow,
             )
+            // 远影：更大更淡，制造离地高度（只叠一层的话看着像贴纸，不像浮起来的玻璃）
+            .then(
+                if (depth) Modifier.shadow(
+                    shadowDp * 2.6f,
+                    shape,
+                    clip = false,
+                    ambientColor = Glass.NavShadow.copy(alpha = 0.28f),
+                    spotColor = Color.Transparent,
+                ) else Modifier,
+            )
             .clip(shape)
             .drawWithContent {
                 drawContent()
-                // 刃口：一圈 1dp 的渐变描边，顶上最亮、中间几乎没有、底下回一点
                 val w = with(density) { 1.1.dp.toPx() }
                 val r = with(density) { radius.toPx() }
+                val cr = CornerRadius(r)
+                if (depth) {
+                    // 顶部高光带：光从上面打下来，玻璃上表面最亮、往下迅速衰减
+                    drawRoundRect(
+                        brush = Brush.verticalGradient(
+                            0f to Color.White.copy(alpha = if (Glass.dark) 0.10f else 0.34f),
+                            0.42f to Color.White.copy(alpha = if (Glass.dark) 0.02f else 0.06f),
+                            0.85f to Color.Transparent,
+                        ),
+                        size = Size(size.width, size.height),
+                        cornerRadius = cr,
+                    )
+                    // 底部收暗：光线打不到的底面，给边缘一点体积感（没有它就是一块平板）
+                    drawRoundRect(
+                        brush = Brush.verticalGradient(
+                            0.55f to Color.Transparent,
+                            1f to Color.Black.copy(alpha = if (Glass.dark) 0.16f else 0.10f),
+                        ),
+                        size = Size(size.width, size.height),
+                        cornerRadius = cr,
+                    )
+                    // 内侧一圈细高光（inset）：贴着刃口往内 1px，强化厚玻璃的壁厚
+                    drawRoundRect(
+                        brush = Brush.verticalGradient(
+                            0f to Color.White.copy(alpha = if (Glass.dark) 0.16f else 0.55f),
+                            0.5f to Color.White.copy(alpha = 0.05f),
+                            1f to Color.White.copy(alpha = 0.02f),
+                        ),
+                        topLeft = Offset(w * 2f, w * 2f),
+                        size = Size(size.width - w * 4f, size.height - w * 4f),
+                        cornerRadius = CornerRadius((r - w * 2f).coerceAtLeast(0f)),
+                        style = Stroke(width = w),
+                    )
+                }
+                // 刃口：一圈 1dp 的渐变描边，顶上最亮、中间几乎没有、底下回一点
                 drawRoundRect(
                     brush = Glass.glassRim,
                     topLeft = Offset(w / 2f, w / 2f),
