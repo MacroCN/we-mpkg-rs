@@ -1,16 +1,20 @@
 package com.wempkg.app.ui
 
 import android.app.Activity
+import android.app.PictureInPictureParams
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.os.Build
+import android.util.Rational
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowInsetsController
+import android.view.WindowManager
 import androidx.compose.foundation.background
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -42,7 +46,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
@@ -56,6 +65,8 @@ import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
+import kotlin.math.cos
+import kotlin.math.sin
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -91,6 +102,7 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
     val context = LocalContext.current
     val view = LocalView.current
     val scope = rememberCoroutineScope()
+    val activity = remember(view) { (view.context as Context).findActivity() }
     val prefs = remember { context.getSharedPreferences("ui_prefs", Context.MODE_PRIVATE) }
     var error by remember { mutableStateOf<String?>(null) }
     var buffering by remember { mutableStateOf(true) }
@@ -112,13 +124,15 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
     var dragMs by remember { mutableStateOf(0L) }
     var speed by remember { mutableStateOf(prefs.getFloat("player_speed", 1.0f)) }
     var volume by remember { mutableStateOf(prefs.getFloat("player_volume", 1.0f)) }
-    // 画面亮度：网页端用黑色遮罩近似，1 = 不遮，0.15 = 遮掉大半
+    // 画面亮度：直接改本窗口的 screenBrightness（真降背光，不是盖一层黑），1 = 系统亮度
     var brightness by remember { mutableStateOf(prefs.getFloat("player_bright", 1.0f)) }
     // 双击快进 / 调音量亮度的临时提示（"+10s"、"音量 60%"），闪一下就没
     var hud by remember { mutableStateOf("") }
     var hudSeq by remember { mutableStateOf(0) }
     // 全屏：进播放页先按「全屏」来，按钮可以切回带系统栏
     var immersive by remember { mutableStateOf(true) }
+    // 小窗（画中画）里不该再画控件和状态文字
+    var pipMode by remember { mutableStateOf(false) }
     // 双击判定：两次抬起间隔 < 300ms 才算
     var lastTapAt by remember { mutableStateOf(0L) }
     var singleTapJob by remember { mutableStateOf<Job?>(null) }
@@ -177,8 +191,14 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
     }
 
     fun setBrightnessLive(v: Float) {
-        brightness = v.coerceIn(0.15f, 1f)
-        hud = t("亮度", "Brightness") + " ${((brightness - 0.15f) / 0.85f * 100).toInt()}%"
+        brightness = v.coerceIn(0.05f, 1f)
+        val act = activity
+        if (act != null) {
+            val lp = act.window.attributes
+            lp.screenBrightness = brightness
+            act.window.attributes = lp
+        }
+        hud = t("亮度", "Brightness") + " ${(brightness * 100).toInt()}%"
     }
 
     fun fmt(ms: Long): String {
@@ -188,8 +208,15 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
 
     // 全屏 / 系统栏：进页面隐藏状态栏和导航栏，退出时还原（不然回到列表还是黑的）
     fun applyImmersive(on: Boolean) {
-        val act = (view.context as? Context)?.findActivity() ?: return
+        val act = activity ?: return
         val w = act.window
+        // 光靠 insetsController 在某些 ROM 上会被后面的布局/主题刷新顶回来，
+        // 状态栏这条老 flag 一起加上，最稳
+        if (on) {
+            w.addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
+        } else {
+            w.clearFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
+        }
         if (Build.VERSION.SDK_INT >= 30) {
             val c = w.insetsController ?: return
             if (on) {
@@ -199,35 +226,41 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
                 c.show(WindowInsets.Type.systemBars())
                 c.systemBarsBehavior = WindowInsetsController.BEHAVIOR_DEFAULT
             }
-        } else {
+        } else if (!on) {
             @Suppress("DEPRECATION")
-            w.decorView.systemUiVisibility = if (on) {
-                View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
-                    View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or
-                    View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
-                    View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
-                    View.SYSTEM_UI_FLAG_FULLSCREEN or
-                    View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
-            } else {
-                View.SYSTEM_UI_FLAG_VISIBLE
-            }
+            w.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_VISIBLE
         }
     }
 
     DisposableEffect(Unit) {
-        val act = (view.context as? Context)?.findActivity()
-        val originalOrientation = act?.requestedOrientation ?: ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        val originalOrientation = activity?.requestedOrientation ?: ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         applyImmersive(true)
+        // 进播放页先把窗口亮度交给我们管，退出时还给系统
+        activity?.let { act ->
+            val lp = act.window.attributes
+            lp.screenBrightness = brightness.coerceIn(0.01f, 1f)
+            act.window.attributes = lp
+        }
+        // 系统栏可能被权限弹窗/切后台顶回来，重新拿到焦点时补一次
+        val focus = View.OnFocusChangeListener { _, hasFocus -> if (hasFocus && immersive) applyImmersive(true) }
+        view.onFocusChangeListener = focus
         onDispose {
+            view.onFocusChangeListener = null
             applyImmersive(false)
             // 退出播放必须转回原来的方向，否则列表页会横着
-            act?.requestedOrientation = originalOrientation
+            activity?.requestedOrientation = originalOrientation
+            // 亮度还给系统（-1 = 跟随系统设置）
+            activity?.let { act ->
+                val lp = act.window.attributes
+                lp.screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+                act.window.attributes = lp
+            }
             singleTapJob?.cancel()
         }
     }
 
     fun toggleOrientation() {
-        val act = (view.context as? Context)?.findActivity() ?: return
+        val act = activity ?: return
         val landscape = act.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
         act.requestedOrientation = if (landscape) {
             ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
@@ -235,6 +268,41 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
             ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         }
         bump(t("切换为", "Switch to ") + if (landscape) t("竖屏", "portrait") else t("横屏", "landscape"))
+    }
+
+    /** 进小窗：把当前这一帧连控件一起交给系统画中画窗口，画中画里自动收起控件 */
+    fun enterPip() {
+        val act = activity ?: return
+        if (Build.VERSION.SDK_INT < 26) {
+            bump(t("系统版本不支持小窗", "PiP not supported"))
+            return
+        }
+        val vs = video.videoSize
+        // 比例必须落在系统允许的 [0.42, 2.39]，竖屏视频要夹一下，否则直接抛异常
+        val ratio = if (vs.width > 0 && vs.height > 0) {
+            val r = (vs.width.toFloat() / vs.height.toFloat()).coerceIn(0.42f, 2.39f)
+            Rational((r * 1000).toInt(), 1000)
+        } else {
+            Rational(16, 9)
+        }
+        controlsVisible = false
+        runCatching {
+            act.enterPictureInPictureMode(
+                PictureInPictureParams.Builder().setAspectRatio(ratio).build()
+            )
+        }.onFailure { bump(t("小窗不可用：", "PiP unavailable: ") + (it.message ?: "")) }
+    }
+
+    // 小窗进出：进去就藏控件，出来再让单击手势正常接管
+    LaunchedEffect(Unit) {
+        while (true) {
+            val p = activity?.isInPictureInPictureMode == true
+            if (p != pipMode) {
+                pipMode = p
+                if (p) controlsVisible = false
+            }
+            delay(600)
+        }
     }
 
     fun toggleImmersive() {
@@ -366,15 +434,6 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
             modifier = Modifier.fillMaxSize(),
         )
 
-        // 亮度遮罩（网页端 p-dim 的等价实现）：不接手势，事件照样往下走
-        if (brightness < 1f) {
-            Box(
-                Modifier
-                    .fillMaxSize()
-                    .background(Color.Black.copy(alpha = ((1f - brightness) * 0.9f).coerceIn(0f, 0.78f))),
-            )
-        }
-
         // 手势层：单击切控件、双击左/右半边 ∓/+10s、左右半边上下滑分别调亮度和音量
         Box(
             Modifier
@@ -442,61 +501,59 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
                 },
         )
 
-        // 顶部状态：拉流 / 总大小 / 已缓存百分比 + 全屏、横竖屏
-        Row(
+        // 左上：关闭；右上：全屏 / 横竖屏 / 小窗（按播放器习惯放右上角，拇指够得到）
+        if (controlsVisible) {
+            Box(Modifier.align(Alignment.TopStart).padding(12.dp)) {
+                PlayerPill(t("关闭", "Close")) { onClose() }
+            }
+        }
+
+        Column(
             Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 12.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.Top,
+                .align(Alignment.TopEnd)
+                .padding(12.dp),
+            horizontalAlignment = Alignment.End,
         ) {
             if (controlsVisible) {
-                PlayerPill(t("关闭", "Close")) { onClose() }
-            } else {
-                Spacer(Modifier.size(1.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    PlayerIconButton(if (immersive) PlayerIcon.COLLAPSE else PlayerIcon.EXPAND) { toggleImmersive() }
+                    PlayerIconButton(PlayerIcon.ROTATE) { toggleOrientation() }
+                    PlayerIconButton(PlayerIcon.PIP) { enterPip() }
+                }
+                Spacer(Modifier.height(6.dp))
             }
-            Column(horizontalAlignment = Alignment.End) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    if (controlsVisible) {
-                        PlayerPill(if (immersive) "⤡" else "⤢") { toggleImmersive() }
-                        Spacer(Modifier.width(6.dp))
-                        PlayerPill("⟲") { toggleOrientation() }
-                        Spacer(Modifier.width(8.dp))
-                    }
+            if (!pipMode) Text(
+                buildString {
+                    append(if (buffering) t("正在拉流…", "Streaming…") else t("在线播放", "Playing"))
+                    if (totalMb.isNotEmpty()) append(" · $totalMb")
+                    if (cachedPct >= 0) append(t(" · 已缓存 $cachedPct%", " · cached $cachedPct%"))
+                },
+                color = Color(0xCCFFFFFF),
+                fontSize = 11.sp,
+            )
+            // 只有真出问题时才把后端原因和日志摊开，正常播放时不打扰画面
+            val showDebug = backendHint.isNotEmpty() || error != null
+            if (showDebug) {
+                if (backendHint.isNotEmpty()) {
                     Text(
-                        buildString {
-                            append(if (buffering) t("正在拉流…", "Streaming…") else t("在线播放", "Playing"))
-                            if (totalMb.isNotEmpty()) append(" · $totalMb")
-                            if (cachedPct >= 0) append(t(" · 已缓存 $cachedPct%", " · cached $cachedPct%"))
-                        },
-                        color = Color(0xCCFFFFFF),
-                        fontSize = 11.sp,
+                        backendHint,
+                        color = Color(0xFFFFB4B4),
+                        fontSize = 10.sp,
+                        maxLines = 2,
+                        modifier = Modifier.padding(top = 4.dp),
                     )
                 }
-                // 只有真出问题时才把后端原因和日志摊开，正常播放时不打扰画面
-                val showDebug = backendHint.isNotEmpty() || error != null
-                if (showDebug) {
-                    if (backendHint.isNotEmpty()) {
-                        Text(
-                            backendHint,
-                            color = Color(0xFFFFB4B4),
-                            fontSize = 10.sp,
-                            maxLines = 2,
-                            modifier = Modifier.padding(top = 4.dp),
-                        )
-                    }
-                    if (backendDiag.isNotEmpty()) {
-                        Column(modifier = Modifier.padding(top = 4.dp), horizontalAlignment = Alignment.End) {
-                            backendDiag.forEach { line ->
-                                Text(line, color = Color(0xFFFF9A9A), fontSize = 10.sp, maxLines = 2)
-                            }
+                if (backendDiag.isNotEmpty()) {
+                    Column(modifier = Modifier.padding(top = 4.dp), horizontalAlignment = Alignment.End) {
+                        backendDiag.forEach { line ->
+                            Text(line, color = Color(0xFFFF9A9A), fontSize = 10.sp, maxLines = 2)
                         }
                     }
-                    if (backendLog.isNotEmpty()) {
-                        Column(modifier = Modifier.padding(top = 2.dp), horizontalAlignment = Alignment.End) {
-                            backendLog.takeLast(6).forEach { line ->
-                                Text(line, color = Color(0x99FFE0E0), fontSize = 9.sp, maxLines = 1)
-                            }
+                }
+                if (backendLog.isNotEmpty()) {
+                    Column(modifier = Modifier.padding(top = 2.dp), horizontalAlignment = Alignment.End) {
+                        backendLog.takeLast(6).forEach { line ->
+                            Text(line, color = Color(0x99FFE0E0), fontSize = 9.sp, maxLines = 1)
                         }
                     }
                 }
@@ -643,4 +700,93 @@ private fun PlayerPill(text: String, onClick: () -> Unit) {
             .pointerInput(text) { detectTapGestures { onClick() } }
             .padding(horizontal = 12.dp, vertical = 7.dp),
     )
+}
+
+/** 右上角三个控件的图标：手绘，保证在按钮正中且大小一致（字符图标各机型差异太大） */
+private enum class PlayerIcon { EXPAND, COLLAPSE, ROTATE, PIP }
+
+@Composable
+private fun PlayerIconButton(kind: PlayerIcon, onClick: () -> Unit) {
+    Box(
+        Modifier
+            .size(42.dp)
+            .clip(CircleShape)
+            .background(Color(0xB0000000))
+            .border(1.dp, Color(0x40FFFFFF), CircleShape)
+            .pointerInput(kind) { detectTapGestures { onClick() } },
+        contentAlignment = Alignment.Center,
+    ) {
+        Canvas(Modifier.size(22.dp)) { drawPlayerIcon(kind) }
+    }
+}
+
+private fun DrawScope.drawPlayerIcon(kind: PlayerIcon) {
+    val s = size.minDimension
+    val w = s * 0.11f
+    val c = Offset(size.width / 2f, size.height / 2f)
+    when (kind) {
+        // 四角括号朝外：进全屏
+        PlayerIcon.EXPAND -> {
+            val m = s * 0.10f
+            val l = s * 0.32f
+            drawLine(Color.White, Offset(m, m), Offset(m + l, m), strokeWidth = w)
+            drawLine(Color.White, Offset(m, m), Offset(m, m + l), strokeWidth = w)
+            drawLine(Color.White, Offset(s - m, m), Offset(s - m - l, m), strokeWidth = w)
+            drawLine(Color.White, Offset(s - m, m), Offset(s - m, m + l), strokeWidth = w)
+            drawLine(Color.White, Offset(m, s - m), Offset(m + l, s - m), strokeWidth = w)
+            drawLine(Color.White, Offset(m, s - m), Offset(m, s - m - l), strokeWidth = w)
+            drawLine(Color.White, Offset(s - m, s - m), Offset(s - m - l, s - m), strokeWidth = w)
+            drawLine(Color.White, Offset(s - m, s - m), Offset(s - m, s - m - l), strokeWidth = w)
+        }
+        // 四角括号朝内：退出全屏
+        PlayerIcon.COLLAPSE -> {
+            val o = s * 0.30f
+            val l = s * 0.26f
+            drawLine(Color.White, Offset(o, o), Offset(o + l, o), strokeWidth = w)
+            drawLine(Color.White, Offset(o, o), Offset(o, o + l), strokeWidth = w)
+            drawLine(Color.White, Offset(s - o, o), Offset(s - o - l, o), strokeWidth = w)
+            drawLine(Color.White, Offset(s - o, o), Offset(s - o, o + l), strokeWidth = w)
+            drawLine(Color.White, Offset(o, s - o), Offset(o + l, s - o), strokeWidth = w)
+            drawLine(Color.White, Offset(o, s - o), Offset(o, s - o - l), strokeWidth = w)
+            drawLine(Color.White, Offset(s - o, s - o), Offset(s - o - l, s - o), strokeWidth = w)
+            drawLine(Color.White, Offset(s - o, s - o), Offset(s - o, s - o - l), strokeWidth = w)
+        }
+        // 旋转箭头：一圈弧 + 箭头
+        PlayerIcon.ROTATE -> {
+            val r = s * 0.30f
+            drawArc(
+                color = Color.White,
+                startAngle = 200f,
+                sweepAngle = 260f,
+                useCenter = false,
+                topLeft = Offset(c.x - r, c.y - r),
+                size = Size(r * 2f, r * 2f),
+                style = Stroke(width = w),
+            )
+            val a = Math.toRadians(100.0)
+            val tip = Offset(c.x + r * cos(a).toFloat(), c.y + r * sin(a).toFloat())
+            val path = Path().apply {
+                moveTo(tip.x - s * 0.10f, tip.y - s * 0.13f)
+                lineTo(tip.x + s * 0.15f, tip.y - s * 0.02f)
+                lineTo(tip.x - s * 0.06f, tip.y + s * 0.12f)
+                close()
+            }
+            drawPath(path, Color.White)
+        }
+        // 画中画：大框 + 右下小框
+        PlayerIcon.PIP -> {
+            val m = s * 0.10f
+            drawRect(
+                color = Color.White,
+                topLeft = Offset(m, m),
+                size = Size(s - m * 2f, s - m * 2f),
+                style = Stroke(width = w),
+            )
+            drawRect(
+                color = Color.White,
+                topLeft = Offset(c.x + s * 0.02f, c.y + s * 0.06f),
+                size = Size(s * 0.26f, s * 0.16f),
+            )
+        }
+    }
 }
