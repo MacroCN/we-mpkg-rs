@@ -455,7 +455,7 @@ fun NavGlyph(kind: Int, tint: Color, modifier: Modifier = Modifier) {
  * - 按下放大 spring(0.6/0.7, 250)，松手先等位移进入 2.5% 范围再收缩
  * - 落地 wobble：松手（或点按切页）时给一次 spring(0.65, 300) 的反冲，scaleX(+s)、scaleY(-1.4s)
  */
-private class DockMotion(scope: CoroutineScope, slots: Int) {
+private class DockMotion(private val scope: CoroutineScope, slots: Int) {
     private val range = (slots - 1).coerceAtLeast(1).toFloat()
     // 位移：临界阻尼 + 高刚度 = 跟手但不毛刺
     private val posSpec = spring<Float>(dampingRatio = 1f, stiffness = 1000f, visibilityThreshold = 0.001f)
