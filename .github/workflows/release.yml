@@ -13,9 +13,9 @@ on:
         description: '要发布的 tag（必须已存在，如 v3.0.0）'
         required: true
       publish_beta:
-        description: 'beta tag 是否也发布到 Releases（默认否：beta 只留 Actions 产物，测得更快）'
+        description: 'beta tag 是否发布为预发布 Release（手动触发时用；打 tag 触发的一律自动发预发布）'
         type: boolean
-        default: false
+        default: true
 
 permissions:
   contents: write
@@ -232,11 +232,12 @@ jobs:
           echo "TAG=$tag" >> "$GITHUB_ENV"
           echo "VERSION=${tag#v}" >> "$GITHUB_ENV"
           case "$tag" in *beta*) echo "IS_BETA=1" >> "$GITHUB_ENV" ;; *) echo "IS_BETA=0" >> "$GITHUB_ENV" ;; esac
-          # beta 默认不建 Release：只走 Actions 的 android artifact，省掉发布环节的时间
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.publish_beta }}" = "true" ]; then
-            echo "PUBLISH_BETA=true" >> "$GITHUB_ENV"
+          # beta 一律发成预发布 Release：应用内「Beta 通道」靠 /releases 列表 + asset 直链做升级，
+          # 没有 Release 就没有可下载的包。手动触发仍可用 publish_beta 关掉。
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            if [ "${{ inputs.publish_beta }}" = "true" ]; then echo "PUBLISH_BETA=true" >> "$GITHUB_ENV"; else echo "PUBLISH_BETA=false" >> "$GITHUB_ENV"; fi
           else
-            echo "PUBLISH_BETA=false" >> "$GITHUB_ENV"
+            echo "PUBLISH_BETA=true" >> "$GITHUB_ENV"
           fi
 
       - name: Prepare release body
