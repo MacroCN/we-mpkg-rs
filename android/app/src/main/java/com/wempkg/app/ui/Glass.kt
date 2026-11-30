@@ -566,11 +566,14 @@ fun GlassNavBar(
             blurPx = 48f,
             shadowDp = 16.dp,
             depth = true,
-            edge = 0.45f,
-            refract = 0.06f,
-            refractZoom = 0.98f,
-            chroma = 1.3f,
-            refractBand = 18.dp,
+            // 手画的厚边/扫光交给法线高光推导，这里只留极淡的壁厚暗示
+            edge = 0.16f,
+            // 底栏本身是条扁凸玻璃，常驻一点边缘弯折；单位是像素位移
+            refract = 3.5f,
+            refractZoom = 0.99f,
+            chroma = 1.1f,
+            refractSpec = 0.28f,
+            refractBand = 22.dp,
         ) {}
 
 
@@ -743,65 +746,97 @@ fun GlassNavBar(
                 shadowDp = 11.dp + 8.dp * pressMix,
                 depth = true,
                 glow = pressMix,
-                // 边缘高光静置只留一点反光；扭曲/色散/放大全部只在鼓起来时出现
-                edge = 0.30f + 0.62f * pressMix,
-                refract = 0.20f * pressMix,
-                refractZoom = 1f - 0.08f * pressMix,
-                chroma = 2.6f * pressMix,
-                refractBand = 16.dp,
+                // 边缘高光静置只留一点反光；弯折/色散/放大全部只在鼓起来时出现
+                edge = 0.12f + 0.20f * pressMix,
+                // 按住鼓起来才有边缘弯折，单位是像素位移（14px 在 20dp 的带里刚好）
+                refract = 14f * pressMix,
+                refractZoom = 1f - 0.05f * pressMix,
+                chroma = 2.4f * pressMix,
+                // 法线镜面高光：拐角自然更亮，静置也有，鼓起来更强
+                refractSpec = 0.55f + 0.35f * pressMix,
+                refractBand = 20.dp,
             ) {}
         }
     }
 }
 
 /**
- * 边缘折射用的 AGSL 着色器：圆角矩形有向距离场，越靠刃口把采样点向内收得越多，
- * 于是边缘一带有真实的放大/弯折（凸透镜的厚边），并带一点 R/B 色散。
- * 只在 Android 13+ 用；编译失败或旧设备直接退回「模糊 + 渐变边」。
+ * 边缘折射着色器。做法参考三处开源实现：
+ *  - Kyant0/AndroidLiquidGlass：圆角矩形算内法线，位移沿法线走，而不是以中心做径向缩放
+ *  - skydoves/Cloudy：折射、色散、阴影、高光拆成独立可调项
+ *  - liquid-glass-js：specular 高光由同一个表面法线推导（而不是手画一条扫光）
+ *
+ * 只在 Android 13+ 用；shader 编译失败或旧设备退回「模糊 + 渐变边」。
  */
 private val LENS_AGSL = """
 uniform shader content;
 uniform float2 res;
 uniform float radius;
-uniform float band;      // 边缘扭曲带宽度（px）：扭曲集中在最外圈
-uniform float distort;   // 边缘扭曲强度
-uniform float chroma;    // 边缘色散像素（R/B 反向偏移）
-uniform float zoom;      // 中心放大：<1 表示把采样点往里收 → 画面被放大
+uniform float band;      // 边缘弯折带宽度（px）
+uniform float shift;     // 边缘最大位移（px），沿边法线方向
+uniform float chroma;    // 边缘色散像素
+uniform float zoom;      // 中心放大：<1 把采样点内收
+uniform float spec;      // 边缘镜面高光强度（由法线算，光源在左上）
 
+// 圆角矩形的内法线（指向最近的那条边/角）。参考 Kyant 的 AndroidLiquidGlass 与
+// liquid-glass-js 的做法：位移方向必须沿表面法线，而不是以中心为原点做整体缩放——
+// 径向缩放看起来是「整块内容被缩小」，边缘还会和外面撞出一条错位线；沿法线推才是镜头边缘的弯折。
 half4 main(float2 p) {
     float2 c = res * 0.5;
     float2 d = p - c;
-    float2 h = res * 0.5 - float2(radius, radius);
-    float2 q = abs(d) - h;
+    float2 hh = res * 0.5 - float2(radius, radius);
+    float2 q = abs(d) - hh;
+
+    float2 nrm = float2(0.0, 0.0);
+    if (q.x > 0.0 || q.y > 0.0) {
+        // 角落：法线指向角点外侧
+        nrm = normalize(max(q, float2(0.0001, 0.0001)));
+    } else if (q.x > q.y) {
+        nrm = float2(d.x > 0.0 ? 1.0 : -1.0, 0.0);
+    } else {
+        nrm = float2(0.0, d.y > 0.0 ? 1.0 : -1.0);
+    }
+
     float sd = length(max(q, float2(0.0, 0.0))) + min(max(q.x, q.y), 0.0) - radius;
-    float inner = max(-sd, 0.0);             // 到刃口的内侧距离
-    // 不能把 t clamp 在带内：一旦截断，带的外沿就出现斜率跳变，肉眼就是一条「内圈边界线」。
-    // 用高斯衰减，越靠刃口越强，往内平滑趋零，没有可辨认的终点。
+    float inner = max(-sd, 0.0);
     float t = inner / max(band, 1.0);
-    float bend = distort * exp(-t * t * 1.9);
-    float s = zoom - bend;
-    float2 sp = clamp(c + d * s, float2(0.0, 0.0), res);
+    float e = exp(-t * t * 1.9);
+
+    // 中心先按 zoom 采样（透镜内部的放大），边缘再沿法线往里推（外圈弯折）
+    float2 sp = c + d * zoom;
+    sp -= nrm * (shift * e);
+    sp = clamp(sp, float2(0.0, 0.0), res);
+
     half4 col = content.eval(sp);
-    // 最外圈做一点平均：放大后的内容与「外面没放大的内容」相邻时本来就会有一条错位线，
-    // 真玻璃在边缘是模糊 + 折射，这里用 3 点平均把这条线揉开，过渡才是连续的
+
+    // 最外圈做 3 点平均：位移后与未位移的内容相邻处本来就有接缝，先揉开
     float soft = 1.0 - smoothstep(0.0, 0.28, t);
     if (soft > 0.02) {
-        float2 dx = float2(2.4, 0.0);
-        half4 aa = content.eval(clamp(sp + dx, float2(0.0, 0.0), res));
-        half4 bb = content.eval(clamp(sp - dx, float2(0.0, 0.0), res));
-        half4 avg = (col + aa + bb) / 3.0;
-        col = mix(col, avg, soft * 0.85);
+        float2 tang = normalize(float2(-nrm.y, nrm.x) + float2(0.0001, 0.0001));
+        half4 aa = content.eval(clamp(sp + tang * 2.4, float2(0.0, 0.0), res));
+        half4 bb = content.eval(clamp(sp - tang * 2.4, float2(0.0, 0.0), res));
+        col = mix(col, (col + aa + bb) / 3.0, soft * 0.85);
     }
-    // 色散只在很外的一窄条里出现，否则整块发彩
+
+    // 色散同样沿法线：真实色差就是折射角不同，方向必然跟位移一致
     float cb = exp(-t * t * 5.5);
     if (cb > 0.002 && chroma > 0.0) {
-        float2 dir = normalize(d + float2(0.0001, 0.0001));
         float off = chroma * cb;
-        half rr = content.eval(clamp(sp + dir * off, float2(0.0, 0.0), res)).r;
-        half bb = content.eval(clamp(sp - dir * off, float2(0.0, 0.0), res)).b;
+        half rr = content.eval(clamp(sp - nrm * off, float2(0.0, 0.0), res)).r;
+        half bb2 = content.eval(clamp(sp + nrm * off, float2(0.0, 0.0), res)).b;
         col.r = mix(col.r, rr, 0.6);
-        col.b = mix(col.b, bb, 0.6);
+        col.b = mix(col.b, bb2, 0.6);
     }
+    // 镜面高光：法线与光源夹角越小越亮。以前是手画的扫光渐变，永远贴不上形状；
+    // 从同一条法线推出来，拐角自然更亮、上下边缘自然分强弱（liquid-glass-js / Kyant 都是这么做的）
+    float2 lightDir = normalize(float2(-0.55, -1.0));
+    float lambert = clamp(dot(nrm, lightDir), 0.0, 1.0);
+    float rim = exp(-t * t * 3.2) * (1.0 - smoothstep(0.0, 0.10, t) * 0.35);
+    col.rgb += half3(0.62, 0.66, 0.72) * half(spec * pow(lambert, 3.0) * rim);
+    // 底边内壁再补一点极弱的反射，避免下沿完全发死
+    float bot = clamp(-nrm.y, 0.0, 1.0) * exp(-t * t * 2.4);
+    col.rgb += half3(0.10, 0.10, 0.12) * half(spec * bot);
+
     return col;
 }
 """.trimIndent()
@@ -833,12 +868,14 @@ fun LiquidGlass(
     edge: Float = 0f,
     /** 采样图层的原点覆盖：lens 若是「局部坐标」录的层（原点不在窗口 0,0），传它相对自己的偏移 */
     lensOrigin: Offset? = null,
-    /** 0~1：边缘扭曲强度（AGSL，集中在外圈）；0 = 只画渐变边 */
+    /** 边缘弯折：沿边法线的最大位移（px），0 = 不做折射 */
     refract: Float = 0f,
     /** 中心放大：<1 把采样点往内收（画面变大），1 = 不放大 */
     refractZoom: Float = 1f,
     /** 边缘色散像素（R/B 反向偏移），一般 1~3px */
     chroma: Float = 0f,
+    /** 边缘镜面高光强度（由法线推导，0 = 不要） */
+    refractSpec: Float = 0f,
     /** 边缘扭曲带宽度 */
     refractBand: Dp = 12.dp,
     content: @Composable BoxScope.() -> Unit,
@@ -1029,9 +1066,10 @@ fun LiquidGlass(
                                 sh.setFloatUniform("res", size.width, size.height)
                                 sh.setFloatUniform("radius", radiusPx)
                                 sh.setFloatUniform("band", edgePx)
-                                sh.setFloatUniform("distort", refract)
+                                sh.setFloatUniform("shift", refract)
                                 sh.setFloatUniform("zoom", refractZoom)
                                 sh.setFloatUniform("chroma", chroma)
+                                sh.setFloatUniform("spec", refractSpec)
                                 // 先模糊再折射：createChainEffect(outer, inner)
                                 ae = android.graphics.RenderEffect.createChainEffect(
                                     android.graphics.RenderEffect.createRuntimeShaderEffect(sh, "content"),
