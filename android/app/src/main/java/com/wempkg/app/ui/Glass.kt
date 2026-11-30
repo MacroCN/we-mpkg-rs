@@ -1000,21 +1000,19 @@ fun LiquidGlass(
                 }
                 // 刃口：同样只在上方受光弧存在。用 verticalGradient 画整圈等于给药丸套一个白环，
                 // 深色底上就是"发光圆环"，所以改成扫描渐变 + rimAlpha 控制（静置很淡、按住才亮起来）
-                run {
-                    fun rc(a: Float) = Color.White.copy(alpha = a * rimAlpha)
-                    drawRoundRect(
+                drawRoundRect(
                         brush = Brush.sweepGradient(
-                            0f to rc(0f),
-                            0.07f to rc(0.16f),
-                            0.15f to rc(0.03f),
-                            0.30f to rc(0f),
-                            0.48f to rc(0f),
-                            0.57f to rc(0.08f),
-                            0.65f to rc(0.34f),
-                            0.71f to rc(0.20f),
-                            0.80f to rc(0.04f),
-                            0.92f to rc(0f),
-                            1f to rc(0f),
+                            0f to Color.White.copy(alpha = 0f * rimAlpha),
+                            0.07f to Color.White.copy(alpha = 0.16f * rimAlpha),
+                            0.15f to Color.White.copy(alpha = 0.03f * rimAlpha),
+                            0.30f to Color.White.copy(alpha = 0f * rimAlpha),
+                            0.48f to Color.White.copy(alpha = 0f * rimAlpha),
+                            0.57f to Color.White.copy(alpha = 0.08f * rimAlpha),
+                            0.65f to Color.White.copy(alpha = 0.34f * rimAlpha),
+                            0.71f to Color.White.copy(alpha = 0.20f * rimAlpha),
+                            0.80f to Color.White.copy(alpha = 0.04f * rimAlpha),
+                            0.92f to Color.White.copy(alpha = 0f * rimAlpha),
+                            1f to Color.White.copy(alpha = 0f * rimAlpha),
                         ),
                     topLeft = Offset(w / 2f, w / 2f),
                     size = Size(size.width - w, size.height - w),
