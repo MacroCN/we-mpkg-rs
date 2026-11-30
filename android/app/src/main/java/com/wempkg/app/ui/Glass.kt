@@ -925,7 +925,9 @@ fun LiquidGlass(
                 val cr = CornerRadius(r)
                 if (depth) {
                     // 顶部高光带：光从上面打下来，玻璃上表面最亮、往下迅速衰减
-                    val topA = (if (Glass.dark) 0.10f else 0.34f) + 0.22f * glow
+                    // 静置只留很淡的一层（0.10 在深色底上就是药丸顶部一条白带）；
+                    // 光打下来的强度主要跟着按住走
+                    val topA = (if (Glass.dark) 0.045f else 0.22f) + 0.26f * glow
                     drawRoundRect(
                         brush = Brush.verticalGradient(
                             0f to Color.White.copy(alpha = topA),
@@ -972,56 +974,48 @@ fun LiquidGlass(
                     )
                 }
                 if (edge > 0.01f) {
-                    // 厚边：凸透镜边缘把背景折进来——上缘聚光、中段透明、下缘折暗、最底再回一道亮；
-                    // 用一圈宽 stroke 做，宽度就是“玻璃壁厚”
-                    // 壁厚暗示：只用 1.5px 贴边的极淡渐变，不再画宽带——
-                    // 带状渐变会在里面留下一条能看见的亮/暗界线（就是「内圈边界线」）
-                    val ringW = (w * 1.5f).coerceAtMost(r * 0.9f)
-                    drawRoundRect(
-                        brush = Brush.verticalGradient(
-                            0f to Color.White.copy(alpha = 0.16f * edge),
-                            0.45f to Color.White.copy(alpha = 0.03f * edge),
-                            0.75f to Color.Black.copy(alpha = 0.03f * edge),
-                            1f to Color.White.copy(alpha = 0.12f * edge),
-                        ),
-                        topLeft = Offset(ringW / 2f, ringW / 2f),
-                        size = Size(size.width - ringW, size.height - ringW),
-                        cornerRadius = CornerRadius((r - ringW / 2f).coerceAtLeast(0f)),
-                        style = Stroke(width = ringW),
-                    )
-                    // 扫光：一圈方向性反射，左上那段最亮（光源在左上），右下补一点
+                    // 真实玻璃的"边"不是一圈等宽的线：只有受光的那段弧被点亮，
+                    // 两侧和底部边缘几乎看不见。所以这里全部改用扫描渐变，大部分角度 alpha=0。
+                    // 扫描角约定：0=右(3点) 0.25=下 0.5=左 0.75=上 0.625≈左上（光源方向）
+                    fun wh(a: Float) = Color.White.copy(alpha = a * edge)
                     drawRoundRect(
                         brush = Brush.sweepGradient(
-                            0f to Color.White.copy(alpha = 0.42f * edge),
-                            0.14f to Color.White.copy(alpha = 0.07f * edge),
-                            0.42f to Color.White.copy(alpha = 0.015f * edge),
-                            0.62f to Color.White.copy(alpha = 0.13f * edge),
-                            0.82f to Color.White.copy(alpha = 0.04f * edge),
-                            1f to Color.White.copy(alpha = 0.42f * edge),
+                            0f to wh(0f),
+                            0.08f to wh(0.22f),
+                            0.16f to wh(0.05f),
+                            0.28f to wh(0f),
+                            0.46f to wh(0f),
+                            0.56f to wh(0.10f),
+                            0.63f to wh(0.46f),
+                            0.69f to wh(0.30f),
+                            0.78f to wh(0.06f),
+                            0.90f to wh(0f),
+                            1f to wh(0f),
                         ),
                         topLeft = Offset(w / 2f, w / 2f),
                         size = Size(size.width - w, size.height - w),
                         cornerRadius = CornerRadius((r - w / 2f).coerceAtLeast(0f)),
-                        style = Stroke(width = w * 1.3f),
-                    )
-                    // 厚边过曝线：贴着刃口内侧 1px 的亮线，把边缘“切”出来
-                    drawRoundRect(
-                        brush = Brush.verticalGradient(
-                            0f to Color.White.copy(alpha = 0.50f * edge),
-                            0.5f to Color.White.copy(alpha = 0.10f * edge),
-                            1f to Color.White.copy(alpha = 0.32f * edge),
-                        ),
-                        topLeft = Offset(w * 1.8f, w * 1.8f),
-                        size = Size(size.width - w * 3.6f, size.height - w * 3.6f),
-                        cornerRadius = CornerRadius((r - w * 1.8f).coerceAtLeast(0f)),
-                        style = Stroke(width = w),
+                        style = Stroke(width = w * 1.6f),
                     )
                 }
-                // 刃口：一圈 1dp 的渐变描边，顶上最亮、中间几乎没有、底下回一点
-                drawRoundRect(
-                    brush = if (rimAlpha >= 0.999f) Glass.glassRim else Brush.verticalGradient(
-                        Glass.glassRimColors.map { it.copy(alpha = it.alpha * rimAlpha) },
-                    ),
+                // 刃口：同样只在上方受光弧存在。用 verticalGradient 画整圈等于给药丸套一个白环，
+                // 深色底上就是"发光圆环"，所以改成扫描渐变 + rimAlpha 控制（静置很淡、按住才亮起来）
+                run {
+                    fun rc(a: Float) = Color.White.copy(alpha = a * rimAlpha)
+                    drawRoundRect(
+                        brush = Brush.sweepGradient(
+                            0f to rc(0f),
+                            0.07f to rc(0.16f),
+                            0.15f to rc(0.03f),
+                            0.30f to rc(0f),
+                            0.48f to rc(0f),
+                            0.57f to rc(0.08f),
+                            0.65f to rc(0.34f),
+                            0.71f to rc(0.20f),
+                            0.80f to rc(0.04f),
+                            0.92f to rc(0f),
+                            1f to rc(0f),
+                        ),
                     topLeft = Offset(w / 2f, w / 2f),
                     size = Size(size.width - w, size.height - w),
                     cornerRadius = CornerRadius((r - w / 2f).coerceAtLeast(0f)),
