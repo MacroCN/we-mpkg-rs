@@ -13,8 +13,8 @@ android {
         applicationId "com.wempkg.rs.app"
         minSdk 24
         targetSdk 36
-        versionCode 104
-        versionName "3.1.2"
+        versionCode 105
+        versionName "3.2.0-beta"
         ndk {
             abiFilters 'arm64-v8a'
         }
@@ -77,6 +77,9 @@ dependencies {
     implementation 'com.google.zxing:core:3.5.3'
     // 真·背景模糊（液态玻璃）：把下层内容渲染成 RenderEffect 再画到玻璃层上
     implementation 'dev.chrisbanes.haze:haze:1.2.2'
+    // 视频壁纸在线播放（边下边播）：/api/play/video 的 Range 流直接喂给 ExoPlayer
+    implementation 'androidx.media3:media3-exoplayer:1.4.1'
+    implementation 'androidx.media3:media3-ui:1.4.1'
 }
 
 
