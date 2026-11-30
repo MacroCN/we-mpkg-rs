@@ -555,6 +555,9 @@ fun GlassNavBar(
             depth = true,
             edge = 0.45f,
             refract = 0.10f,
+            refractZoom = 0.97f,
+            chroma = 1.4f,
+            refractBand = 10.dp,
         ) {
             // 药丸在底栏玻璃上的投影。药丸自己 Modifier.shadow 画出的影会被底栏的 clip 裁光，
             // 所以阴影只能画在底栏内容层里：几层外扩圆角矩形由内向外变淡，叠出柔边，再整体下移一点
@@ -598,7 +601,10 @@ fun GlassNavBar(
                 glow = maxOf(pressP, dragP),
                 // 边缘透镜常驻（凸玻璃的厚边），按下/拖动时再聚一点光
                 edge = 0.9f + 0.1f * maxOf(pressP, dragP),
-                refract = 0.20f + 0.06f * maxOf(pressP, dragP),
+                refract = 0.22f + 0.08f * maxOf(pressP, dragP),
+                refractZoom = 0.94f,
+                chroma = 2.6f,
+                refractBand = 12.dp,
             ) {}
             Row(
                 Modifier
@@ -751,8 +757,10 @@ private val LENS_AGSL = """
 uniform shader content;
 uniform float2 res;
 uniform float radius;
-uniform float edgePx;
-uniform float strength;
+uniform float band;      // 边缘扭曲带宽度（px）：扭曲集中在最外圈
+uniform float distort;   // 边缘扭曲强度
+uniform float chroma;    // 边缘色散像素（R/B 反向偏移）
+uniform float zoom;      // 中心放大：<1 表示把采样点往里收 → 画面被放大
 
 half4 main(float2 p) {
     float2 c = res * 0.5;
@@ -760,17 +768,23 @@ half4 main(float2 p) {
     float2 h = res * 0.5 - float2(radius, radius);
     float2 q = abs(d) - h;
     float sd = length(max(q, float2(0.0, 0.0))) + min(max(q.x, q.y), 0.0) - radius;
-    float t = clamp((-sd) / max(edgePx, 1.0), 0.0, 1.0);
-    float bend = strength * (1.0 - smoothstep(0.0, 1.0, t));
-    float2 sp = clamp(c + d * (1.0 - bend), float2(0.0, 0.0), res);
+    float inner = -sd;                       // 到刃口的内侧距离
+    float t = clamp(inner / max(band, 1.0), 0.0, 1.0);
+    // 中心整体放大（zoom），外圈再叠一段强扭曲（bend），平方衰减让弯折贴着刃口
+    float e = 1.0 - smoothstep(0.0, 1.0, t);
+    float bend = distort * e * e;
+    float s = zoom - bend;
+    float2 sp = clamp(c + d * s, float2(0.0, 0.0), res);
     half4 col = content.eval(sp);
-    if (bend > 0.004) {
-        float off = bend * 2.2;
+    // 色散只在很外的一窄条里出现，否则整块发彩
+    float cb = 1.0 - smoothstep(0.0, 0.42, t);
+    if (cb > 0.002 && chroma > 0.0) {
         float2 dir = normalize(d + float2(0.0001, 0.0001));
+        float off = chroma * cb;
         half rr = content.eval(clamp(sp + dir * off, float2(0.0, 0.0), res)).r;
         half bb = content.eval(clamp(sp - dir * off, float2(0.0, 0.0), res)).b;
-        col.r = mix(col.r, rr, 0.65);
-        col.b = mix(col.b, bb, 0.65);
+        col.r = mix(col.r, rr, 0.6);
+        col.b = mix(col.b, bb, 0.6);
     }
     return col;
 }
@@ -801,8 +815,14 @@ fun LiquidGlass(
     glow: Float = 0f,
     /** 0~1：边缘透镜（凸玻璃的厚边：上缘聚光、下缘折暗、再叠一圈方向性扫光） */
     edge: Float = 0f,
-    /** 0~1：真实折射强度（AGSL 把边缘背景放大 + 色散）；0 = 只画渐变边 */
+    /** 0~1：边缘扭曲强度（AGSL，集中在外圈）；0 = 只画渐变边 */
     refract: Float = 0f,
+    /** 中心放大：<1 把采样点往内收（画面变大），1 = 不放大 */
+    refractZoom: Float = 1f,
+    /** 边缘色散像素（R/B 反向偏移），一般 1~3px */
+    chroma: Float = 0f,
+    /** 边缘扭曲带宽度 */
+    refractBand: Dp = 12.dp,
     content: @Composable BoxScope.() -> Unit,
 ) {
     val shape = RoundedCornerShape(radius)
@@ -978,7 +998,7 @@ fun LiquidGlass(
                 }
             } else null
             val radiusPx = with(density) { radius.toPx() }
-            val edgePx = with(density) { 16.dp.toPx() }
+            val edgePx = with(density) { refractBand.toPx() }
             Box(
                 Modifier
                     .matchParentSize()
@@ -993,8 +1013,10 @@ fun LiquidGlass(
                             runCatching {
                                 sh.setFloatUniform("res", size.width, size.height)
                                 sh.setFloatUniform("radius", radiusPx)
-                                sh.setFloatUniform("edgePx", edgePx)
-                                sh.setFloatUniform("strength", refract)
+                                sh.setFloatUniform("band", edgePx)
+                                sh.setFloatUniform("distort", refract)
+                                sh.setFloatUniform("zoom", refractZoom)
+                                sh.setFloatUniform("chroma", chroma)
                                 // 先模糊再折射：createChainEffect(outer, inner)
                                 ae = android.graphics.RenderEffect.createChainEffect(
                                     android.graphics.RenderEffect.createRuntimeShaderEffect(sh, "content"),
