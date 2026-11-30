@@ -3,7 +3,9 @@ package com.wempkg.app.ui
 import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -396,6 +398,12 @@ fun BrowseScreen() {
                             ShopCard(
                                 item = item,
                                 picked = item.id in pickedItems,
+                                // 有选中了就是多选态：单击卡片 = 勾选/取消，不再进详情
+                                selectMode = pickedItems.isNotEmpty(),
+                                onLongPress = {
+                                    // 长按进多选并勾上这一张
+                                    pickedItems[item.id] = item
+                                },
                                 onPick = {
                                     if (item.id in pickedItems) pickedItems.remove(item.id) else pickedItems[item.id] = item
                                 },
@@ -451,7 +459,7 @@ fun BrowseScreen() {
             }
 
             if (pickedItems.isNotEmpty()) {
-                Row(
+                Column(
                     Modifier
                         .align(Alignment.BottomCenter)
                         .fillMaxWidth()
@@ -460,41 +468,68 @@ fun BrowseScreen() {
                         .clip(RoundedCornerShape(24.dp))
                         .background(Glass.cardHigh)
                         .padding(horizontal = 14.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Column(Modifier.weight(1f)) {
-                        Text(t("已选 ${pickedItems.size} 项", "${pickedItems.size} selected"), color = Glass.InkDim, fontSize = 12.sp)
-                        Spacer(Modifier.height(6.dp))
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            listOf("smooth" to t("流畅", "Smooth"), "balanced" to t("均衡", "Balanced"), "high" to t("高画质", "High")).forEach { (k, label) ->
-                                GlassChoiceChip(label, store.batchPreset == k) { store.batchPreset = k }
-                            }
+                    // 第一行：数量 + 两个图标键（清空 / 打包下载）
+                    // 之前数量文字和画质胶囊挤同一行，文字被压成"已选 6 项"只剩一点点宽
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            t("已选 ${pickedItems.size} 项", "${pickedItems.size} selected"),
+                            color = Glass.Ink,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Box(
+                            Modifier
+                                .size(34.dp)
+                                .clip(RoundedCornerShape(50))
+                                .background(Glass.chipSolid)
+                                .border(1.dp, Glass.stroke, RoundedCornerShape(50))
+                                .clickable { pickedItems.clear() },
+                            contentAlignment = Alignment.Center,
+                        ) { Text("✕", color = Glass.InkDim, fontSize = 13.sp) }
+                        Spacer(Modifier.width(8.dp))
+                        Box(
+                            Modifier
+                                .size(38.dp)
+                                .clip(RoundedCornerShape(50))
+                                .background(if (batchBusy) Glass.chipSolid else Glass.Blue)
+                                .clickable(enabled = !batchBusy) {
+                                    val list = pickedItems.values.toList()
+                                    batchBusy = true
+                                    scope.launch {
+                                        var ok = 0
+                                        var fail = 0
+                                        list.forEach { it2 ->
+                                            val err = queueJob(it2, isWebItem(it2), store.batchPreset)
+                                            if (err.isEmpty()) ok++ else fail++
+                                        }
+                                        batchBusy = false
+                                        pickedItems.clear()
+                                        Toast.makeText(
+                                            context,
+                                            if (fail == 0) t("已加入 $ok 个下载任务", "Queued $ok jobs")
+                                            else t("成功 $ok 个，失败 $fail 个", "$ok ok, $fail failed"),
+                                            Toast.LENGTH_SHORT,
+                                        ).show()
+                                    }
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                if (batchBusy) "…" else "↓",
+                                color = Color.White,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Bold,
+                            )
                         }
                     }
-                    GlassButton(t("清空", "Clear")) { pickedItems.clear() }
-                    GlassButton(
-                        if (batchBusy) t("提交中…", "Submitting…") else t("打包下载", "Download"),
-                        primary = true,
-                        enabled = !batchBusy,
-                    ) {
-                        val list = pickedItems.values.toList()
-                        batchBusy = true
-                        scope.launch {
-                            var ok = 0
-                            var fail = 0
-                            list.forEach { it2 ->
-                                val err = queueJob(it2, isWebItem(it2), store.batchPreset)
-                                if (err.isEmpty()) ok++ else fail++
-                            }
-                            batchBusy = false
-                            pickedItems.clear()
-                            Toast.makeText(
-                                context,
-                                if (fail == 0) t("已加入 $ok 个下载任务", "Queued $ok jobs")
-                                else t("成功 $ok 个，失败 $fail 个", "$ok ok, $fail failed"),
-                                Toast.LENGTH_SHORT,
-                            ).show()
+                    Spacer(Modifier.height(8.dp))
+                    // 第二行：画质档位独占一行，不再和文字抢宽度
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf("smooth" to t("流畅", "Smooth"), "balanced" to t("均衡", "Balanced"), "high" to t("高画质", "High")).forEach { (k, label) ->
+                            GlassChoiceChip(label, store.batchPreset == k) { store.batchPreset = k }
                         }
                     }
                 }
@@ -768,10 +803,13 @@ private fun FilterPanel(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun ShopCard(
     item: ShopItem,
     picked: Boolean,
+    selectMode: Boolean,
+    onLongPress: () -> Unit,
     onPick: () -> Unit,
     onQuick: () -> Unit,
     onClick: () -> Unit,
@@ -780,7 +818,11 @@ private fun ShopCard(
         Modifier
             .fillMaxWidth()
             .miuixCard(22.dp)
-            .clickable(onClick = onClick),
+            // 长按进入多选；多选态下单击卡片就是勾选，不再是打开详情
+            .combinedClickable(
+                onClick = { if (selectMode) onPick() else onClick() },
+                onLongClick = { if (!picked) onLongPress() },
+            ),
     ) {
         Box {
             AsyncImage(
@@ -792,29 +834,38 @@ private fun ShopCard(
                     .aspectRatio(16f / 10f)
                     .background(Color(0xFF0B0C10)),
             )
-            Box(
-                Modifier
-                    .align(Alignment.TopStart)
-                    .padding(8.dp)
-                    .clip(RoundedCornerShape(50))
-                    .background(typeBadgeColor(item))
-                    .padding(horizontal = 8.dp, vertical = 3.dp),
-            ) {
-                Text(typeLabel(item), color = Color(0xFFDDE1EA), fontSize = 9.sp)
-            }
-            if (picked) {
+            // 多选态：左上角显示勾选框，类型徽标让位（两个都放左上会叠在一起）
+            if (selectMode) {
                 Box(
                     Modifier
-                        .align(Alignment.TopEnd)
+                        .align(Alignment.TopStart)
                         .padding(8.dp)
-                        .size(20.dp)
+                        .size(22.dp)
                         .clip(RoundedCornerShape(50))
-                        .background(Glass.Blue),
+                        .background(if (picked) Glass.Blue else Color(0x66000000))
+                        .border(
+                            1.dp,
+                            if (picked) Color(0x33FFFFFF) else Color(0x66FFFFFF),
+                            RoundedCornerShape(50),
+                        ),
                     contentAlignment = Alignment.Center,
-                ) { Text("✓", color = Color.White, fontSize = 11.sp) }
+                ) {
+                    if (picked) Text("✓", color = Color.White, fontSize = 12.sp)
+                }
+            } else {
+                Box(
+                    Modifier
+                        .align(Alignment.TopStart)
+                        .padding(8.dp)
+                        .clip(RoundedCornerShape(50))
+                        .background(typeBadgeColor(item))
+                        .padding(horizontal = 8.dp, vertical = 3.dp),
+                ) {
+                    Text(typeLabel(item), color = Color(0xFFDDE1EA), fontSize = 9.sp)
+                }
             }
         }
-        Column(Modifier.padding(10.dp)) {
+        Column(Modifier.padding(horizontal = 10.dp, vertical = 9.dp)) {
             Text(
                 item.title,
                 color = Glass.Ink,
@@ -824,17 +875,27 @@ private fun ShopCard(
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
-            Spacer(Modifier.height(3.dp))
-            Text(
-                sizeText(item.fileSize) + if (item.subscriptions > 0) " · ${item.subscriptions}" else "",
-                color = Glass.InkFaint,
-                fontSize = 10.sp,
-                maxLines = 1,
-            )
-            Spacer(Modifier.height(8.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                QuickBtn(if (picked) t("已选","Selected") else t("选择","Select"), picked, onPick)
-                QuickBtn(t("下载","Get"), false, onQuick)
+            Spacer(Modifier.height(4.dp))
+            // 大小 / 订阅数一行，右侧一个小圆形下载键：省掉原来"选择 / 下载"那一整行
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    sizeText(item.fileSize) + if (item.subscriptions > 0) " · ${item.subscriptions}" else "",
+                    color = Glass.InkFaint,
+                    fontSize = 10.sp,
+                    maxLines = 1,
+                    modifier = Modifier.weight(1f),
+                )
+                Box(
+                    Modifier
+                        .size(26.dp)
+                        .clip(RoundedCornerShape(50))
+                        .background(Glass.chipSolid)
+                        .border(1.dp, Glass.stroke, RoundedCornerShape(50))
+                        .clickable(onClick = onQuick),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text("↓", color = Glass.Ink, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                }
             }
         }
     }
