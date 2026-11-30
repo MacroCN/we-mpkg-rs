@@ -128,8 +128,12 @@ object GlassBridge {
     var requestedTab by mutableStateOf<Int?>(null)
     /** 工坊上滑时隐藏底栏 */
     var navVisible by mutableStateOf(true)
+    /** 工坊的筛选条/页码条：上滑隐藏、下滑出现（搜索框不受影响，它吸顶） */
+    var chromeVisible by mutableStateOf(true)
     /** 正在在线播放的条目：放最外层渲染，避开 safeDrawing padding 留下的白边 */
     var playingItem by mutableStateOf<ShopItem?>(null)
+    /** 双击底栏 tab：请求该页回到顶部（页面对这个值做反应） */
+    var scrollTop by mutableStateOf<Int?>(null)
 
     @JvmStatic
     fun gotoSettings() {
@@ -324,6 +328,7 @@ fun GlassApp(baseUrl: String) {
                         exit = fadeOut() + slideOutVertically { it / 2 },
                     ) {
                         GlassNavBar(
+                            onDoubleTap = { GlassBridge.scrollTop = it },
                             selected = pager.currentPage,
                             progress = pager.currentPage + pager.currentPageOffsetFraction,
                             onSelect = { target ->
