@@ -68,17 +68,6 @@ function nativeLibDirs() {
   return dirs;
 }
 
-function nativeLibDebug() {
-  const all = nativeLibDirs();
-  if (!all.length) return 'nativeLibraryDir=未知';
-  const dirs = all.filter((d) => { try { return fs.statSync(d).isDirectory(); } catch { return false; } });
-  return (dirs.length ? dirs : all).map((dir) => {
-    let names = '';
-    try { names = fs.readdirSync(dir).filter((f) => f.endsWith('.so')).join(','); } catch { names = '不可读'; }
-    return `${dir} [${names || '空'}]`;
-  }).join(' | ');
-}
-
 function nativeLibDirFromMaps() {
   try {
     // Android 上 libnode.so / libwempkg-node.so 一定被映射进进程，
