@@ -1056,8 +1056,63 @@ async function serveAudioFallback(id, req, res) {
   res.end(JSON.stringify({ preparing: true }));
 }
 
+/** 播放缓存的统计：列一下 <输出目录>/play 下每个条目占多大、缓存到多少 */
+function cacheList() {
+  const root = path.dirname(playDir('0'));
+  let names = [];
+  try { names = fs.readdirSync(root); } catch { return { root, total: 0, items: [] }; }
+  const items = [];
+  let total = 0;
+  for (const name of names) {
+    const dir = path.join(root, name);
+    let st;
+    try { st = fs.statSync(dir); } catch { continue; }
+    if (!st.isDirectory()) continue;
+    let bytes = 0;
+    let meta = {};
+    try { meta = JSON.parse(fs.readFileSync(path.join(dir, 'meta.json'), 'utf8')); } catch { /* ignore */ }
+    for (const f of ['video.mp4', 'audio.m4a', 'meta.json']) {
+      try { bytes += fs.statSync(path.join(dir, f)).size; } catch { /* ignore */ }
+    }
+    // 稀疏文件的 st.size 是逻辑长度（预分配过），真实占用要看「下完的分块」加总
+    const chunks = Array.isArray(meta.chunks) ? meta.chunks : [];
+    const done = new Set((meta.done || []).map((o) => String(o)));
+    let doneBytes = 0;
+    for (const c of chunks) if (done.has(String(c.offset))) doneBytes += Number(c.size) || 0;
+    const totalBytes = Number(meta.size) || 0;
+    items.push({
+      id: name,
+      title: meta.title || '',
+      size: totalBytes,
+      bytes: doneBytes,
+      complete: chunks.length > 0 && doneBytes >= totalBytes,
+      updatedAt: Number(meta.updatedAt) || st.mtimeMs || 0,
+    });
+    total += Math.max(bytes, doneBytes);
+  }
+  items.sort((a, b) => b.updatedAt - a.updatedAt);
+  return { root, total, items };
+}
+
+/** 删掉某个条目的播放缓存（在用的先把会话关掉、句柄释放再删） */
+async function clearCache(id) {
+  if (id !== undefined && id !== null) {
+    const key = String(id);
+    const s = sessions.get(key);
+    if (s) { try { await closeSession(s); } catch { /* ignore */ } sessions.delete(key); }
+    fs.rmSync(playDir(key), { recursive: true, force: true });
+    return true;
+  }
+  for (const [key, s] of Array.from(sessions)) {
+    try { await closeSession(s); } catch { /* ignore */ }
+    sessions.delete(key);
+  }
+  fs.rmSync(path.dirname(playDir('0')), { recursive: true, force: true });
+  return true;
+}
+
 module.exports = {
   openSession, getSession, serveMedia, metaOf, closeSession,
   pickVideoFile, parseRange, playDir, normalizeChunks,
-  serveAudioFallback,
+  serveAudioFallback, cacheList, clearCache,
 };

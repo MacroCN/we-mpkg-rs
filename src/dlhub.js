@@ -831,6 +831,28 @@ function createServer({ hub, port = DEFAULT_PORT, host = '127.0.0.1', onShutdown
           return;
         }
       }
+      // 播放缓存管理：列一下占了多大、清单个 / 清全部
+      if (pn === '/api/hub/play/cache' && req.method === 'GET') {
+        const vp = require('./videoplay');
+        try { return json(res, 200, vp.cacheList()); } catch (e) {
+          return json(res, 500, { error: e.message });
+        }
+      }
+      if (pn === '/api/hub/play/cache' && req.method === 'POST') {
+        let body = {};
+        try { body = JSON.parse((await readBody(req)) || '{}') || {}; } catch (e) {
+          return json(res, 400, { error: `请求体不是合法 JSON：${e.message}` });
+        }
+        const vp = require('./videoplay');
+        try {
+          const all = body.all === true;
+          const id = all ? undefined : guard.assertItemId(body.id);
+          await vp.clearCache(id);
+          return json(res, 200, { ok: true, cleared: all ? 'all' : id });
+        } catch (e) {
+          return json(res, 400, { error: e.message });
+        }
+      }
       if (pn === '/api/hub/cdn' && req.method === 'GET') {
         const cdn = require('./cdn');
         const cached = cdn.loadCached();
