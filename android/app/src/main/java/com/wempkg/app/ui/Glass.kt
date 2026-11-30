@@ -550,9 +550,30 @@ fun GlassNavBar(
             lens = lensLayer,
             lensScale = 1.18f,
             blurPx = 48f,
-            shadowDp = 12.dp,
+            shadowDp = 16.dp,
             depth = true,
+            edge = 0.45f,
         ) {
+            // 药丸在底栏玻璃上的投影。药丸自己 Modifier.shadow 画出的影会被底栏的 clip 裁光，
+            // 所以阴影只能画在底栏内容层里：几层外扩圆角矩形由内向外变淡，叠出柔边，再整体下移一点
+            Canvas(
+                Modifier
+                    .offset(x = pillX, y = pillY)
+                    .width(pillW)
+                    .height(pillH),
+            ) {
+                val rad = size.height / 2f
+                val strength = if (Glass.dark) 0.17f else 0.12f
+                for (i in 6 downTo 1) {
+                    val g = i.dp.toPx() * 1.15f
+                    drawRoundRect(
+                        color = Color.Black.copy(alpha = strength * (0.055f * (7 - i))),
+                        topLeft = Offset(-g, -g + 3.5.dp.toPx()),
+                        size = Size(size.width + g * 2f, size.height + g * 2f),
+                        cornerRadius = CornerRadius(rad + g),
+                    )
+                }
+            }
             // 选中药丸 = 又一层更厚的玻璃：放大倍率再高一档，像贴着底下的内容看过去
             LiquidGlass(
                 modifier = Modifier
@@ -570,9 +591,11 @@ fun GlassNavBar(
                 lensScale = 1.34f + 0.10f * pressP + 0.06f * dragP,
                 blurPx = 16f,
                 tint = Glass.glassPillTint,
-                shadowDp = 3.dp,
+                shadowDp = 10.dp,
                 depth = true,
                 glow = maxOf(pressP, dragP),
+                // 边缘透镜常驻（凸玻璃的厚边），按下/拖动时再聚一点光
+                edge = 0.9f + 0.1f * maxOf(pressP, dragP),
             ) {}
             Row(
                 Modifier
@@ -739,6 +762,8 @@ fun LiquidGlass(
     depth: Boolean = false,
     /** 0~1：边缘被照亮（按下/拖动时手指压住玻璃，刃口和表面光斑一起变亮） */
     glow: Float = 0f,
+    /** 0~1：边缘透镜（凸玻璃的厚边：上缘聚光、下缘折暗、再叠一圈方向性扫光） */
+    edge: Float = 0f,
     content: @Composable BoxScope.() -> Unit,
 ) {
     val shape = RoundedCornerShape(radius)
@@ -761,7 +786,7 @@ fun LiquidGlass(
             // 远影：更大更淡，制造离地高度（只叠一层的话看着像贴纸，不像浮起来的玻璃）
             .then(
                 if (depth) Modifier.shadow(
-                    shadowDp * 2.6f,
+                    shadowDp * 2.0f,
                     shape,
                     clip = false,
                     ambientColor = Glass.NavShadow.copy(alpha = 0.28f),
@@ -818,6 +843,51 @@ fun LiquidGlass(
                         topLeft = Offset(w * 2f, w * 2f),
                         size = Size(size.width - w * 4f, size.height - w * 4f),
                         cornerRadius = CornerRadius((r - w * 2f).coerceAtLeast(0f)),
+                        style = Stroke(width = w),
+                    )
+                }
+                if (edge > 0.01f) {
+                    // 厚边：凸透镜边缘把背景折进来——上缘聚光、中段透明、下缘折暗、最底再回一道亮；
+                    // 用一圈宽 stroke 做，宽度就是“玻璃壁厚”
+                    val ringW = (w * 5.5f).coerceAtMost(r * 0.9f)
+                    drawRoundRect(
+                        brush = Brush.verticalGradient(
+                            0f to Color.White.copy(alpha = 0.42f * edge),
+                            0.28f to Color.White.copy(alpha = 0.10f * edge),
+                            0.62f to Color.Black.copy(alpha = 0.13f * edge),
+                            0.90f to Color.White.copy(alpha = 0.13f * edge),
+                            1f to Color.White.copy(alpha = 0.36f * edge),
+                        ),
+                        topLeft = Offset(ringW / 2f, ringW / 2f),
+                        size = Size(size.width - ringW, size.height - ringW),
+                        cornerRadius = CornerRadius((r - ringW / 2f).coerceAtLeast(0f)),
+                        style = Stroke(width = ringW),
+                    )
+                    // 扫光：一圈方向性反射，左上那段最亮（光源在左上），右下补一点
+                    drawRoundRect(
+                        brush = Brush.sweepGradient(
+                            0f to Color.White.copy(alpha = 0.60f * edge),
+                            0.14f to Color.White.copy(alpha = 0.10f * edge),
+                            0.42f to Color.White.copy(alpha = 0.02f * edge),
+                            0.62f to Color.White.copy(alpha = 0.20f * edge),
+                            0.82f to Color.White.copy(alpha = 0.06f * edge),
+                            1f to Color.White.copy(alpha = 0.60f * edge),
+                        ),
+                        topLeft = Offset(w / 2f, w / 2f),
+                        size = Size(size.width - w, size.height - w),
+                        cornerRadius = CornerRadius((r - w / 2f).coerceAtLeast(0f)),
+                        style = Stroke(width = w * 1.3f),
+                    )
+                    // 厚边过曝线：贴着刃口内侧 1px 的亮线，把边缘“切”出来
+                    drawRoundRect(
+                        brush = Brush.verticalGradient(
+                            0f to Color.White.copy(alpha = 0.70f * edge),
+                            0.5f to Color.White.copy(alpha = 0.16f * edge),
+                            1f to Color.White.copy(alpha = 0.45f * edge),
+                        ),
+                        topLeft = Offset(w * 1.8f, w * 1.8f),
+                        size = Size(size.width - w * 3.6f, size.height - w * 3.6f),
+                        cornerRadius = CornerRadius((r - w * 1.8f).coerceAtLeast(0f)),
                         style = Stroke(width = w),
                     )
                 }
