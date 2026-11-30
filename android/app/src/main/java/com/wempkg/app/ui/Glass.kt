@@ -79,7 +79,6 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.zIndex
 import kotlin.math.cos
 import kotlin.math.sin
 
@@ -492,8 +491,6 @@ fun GlassNavBar(
     // 按压强度：按住或拖动时鼓起来，松手弹簧回落。膨胀、透镜、色散全挂在这个值上，
     // 静置时它是 0，所以药丸就是一块平的玻璃，只有刃口反光
     val pressMix = maxOf(pressP, dragP)
-    // 图标/文字单独录一层：药丸的透镜采样的就是这一栏本身
-    val iconLayer = androidx.compose.ui.graphics.rememberGraphicsLayer()
     val haptic = LocalHapticFeedback.current
     val density = LocalDensity.current
     // 双击回顶：上一次点按落在哪一格 + 什么时候（同一格 400ms 内两次算双击）
@@ -542,20 +539,12 @@ fun GlassNavBar(
             (measuredCenter(items.size - 1) - measuredCenter(0)) / (items.size - 1)
         } else with(density) { seg.toPx() }
         val cellDp = with(density) { cellPx.toDp() }
-        // 布局宽度固定成一格；按下鼓起 / 拖拽拉长全部交给 graphicsLayer 的 scaleX，
-        // 这样拖动时不必逐帧重新布局（重排才是顿挫的来源），只更新绘制层
-        // 参考观感：静置贴合一格，按下长成盖住约两格、并向上溢出底栏的大玻璃珠。
-        // 尺寸必须按布局真长——用 graphicsLayer 缩放会把折射出来的画面一起放大，
-        // 边界那圈弯折就糊掉了（Kyant 教程里的第一个坑就是缩放 backdrop）。
-        val restW = cellDp.coerceAtMost(maxWidth - gap * 2)
-        val restH = barH - gap * 2
-        val growW = (cellDp * 1.9f).coerceAtMost(maxWidth - gap * 2)
-        val growH = barH * 1.36f
-        val pillW = restW + (growW - restW) * pressMix
-        val pillH = restH + (growH - restH) * pressMix + 2.dp * stretch
+        // Apple HIG《Materials / Liquid Glass》：玻璃是承载控件的功能层，控件本身在玻璃之上；
+        // 选中指示器是一枚贴合一格的胶囊，按压只轻微放大（不是长成盖住两格的大珠子）。
+        val pillW = cellDp.coerceAtMost(maxWidth - gap * 2)
+        val pillH = barH - gap * 2
         val pillX = (pillCenter - pillW / 2).coerceIn(gap, (maxWidth - gap - pillW).coerceAtLeast(gap))
-        // 向上偏：底部大致贴住底栏下缘，多出来的高度从顶上冒出去
-        val pillY = (barH - pillH) / 2 - (pillH - restH) * 0.30f
+        val pillY = gap
         val shape = RoundedCornerShape(30.dp)
 
         // 三层叠放：底栏玻璃 / 药丸 / 图标层。
@@ -580,71 +569,51 @@ fun GlassNavBar(
             depth = true,
             // 手画的厚边/扫光交给法线高光推导，这里只留极淡的壁厚暗示
             edge = 0f,
+            rimAlpha = 0.30f,
             // 底栏本身是条扁凸玻璃，常驻一点边缘弯折；单位是像素位移
             refract = 3.5f,
             refractZoom = 0.99f,
-            chroma = 1.1f,
+            chroma = 0.6f,
             refractSpec = 0f,
             refractBand = 16.dp,
         ) {}
 
 
-            // 药丸：压在底栏玻璃之上、图标层之下。
-            // 采样的是「页面内容层」——真实玻璃下面是页面本身，不是这一栏的图标。
-            // 之前采样图标层，边缘位移会把字形一粒粒收集到边上：底部亮弧、文字重影都是这么来的。
+            // 药丸：选中指示器的玻璃胶囊，压在底栏玻璃之上、图标之下。
+            // 图标永远在玻璃上面（HIG：内容不放进 Liquid Glass 里），所以采样的是页面背景，
+            // 玻璃里不会出现第二份字形。
             LiquidGlass(
                 modifier = Modifier
-                    // zIndex：药丸要盖在图标层之上（图标在玻璃下面才谈得上放大和弯折）
-                    .zIndex(1f)
                     .offset(x = pillX, y = pillY)
                     .width(pillW)
                     .height(pillH)
                     .onGloballyPositioned { pillOrigin = it.positionInRoot() }
                     .graphicsLayer {
-                        // 按住才鼓起来：横向鼓、纵向也抬高一点，松手弹回（像手指压住一块软玻璃）
-                        // 横向拉伸只留给拖动方向的形变，膨胀本身已经由布局尺寸完成
-                        scaleX = 1f + stretch
+                        // 按压反馈克制：横向 5%、纵向 3%
+                        scaleX = 1f + 0.05f * pressP + 0.04f * dragP + stretch
+                        scaleY = 1f + 0.03f * pressP
                     },
                 radius = pillH / 2,
-                lens = iconLayer,
-                // 静置 = 平玻璃（不放大）；鼓起来之后才像凸透镜一样放大
+                lens = lensLayer,
+                // regular 变体是「模糊 + 提亮保可读性」，不是放大镜
                 lensScale = 1f,
-                // 静置不该模糊：平玻璃只是微微压暗，鼓起来才有一点雾度
-                // 模糊会和"透镜放大"打架：糊掉的图标看着像磨砂塑料，不像玻璃。
-                // 只要一点点点雾度，主要靠放大 + 边缘弯折出效果
-                blurPx = 5f * pressMix,
+                blurPx = 0f,
                 tint = Glass.glassPillTint,
-                // 鼓得越高，影越深（离底栏更远）
-                shadowDp = 11.dp + 8.dp * pressMix,
+                shadowDp = 8.dp + 4.dp * pressMix,
                 depth = true,
                 glow = pressMix,
-                // 手绘边光全部停用（装饰层已经不再画它们，参数留着只是为了不改到处都在用的签名）
-                edge = 0f,
-                // 参考图里珠子的边界是一圈柔白高光（顶部最亮、底部次之）
-                rimAlpha = 0.35f + 0.65f * pressMix,
-                // 按住鼓起来才有边缘弯折，单位是像素位移（14px 在 20dp 的带里刚好）
-                // 按 Kyant Backdrop 的语义：band = 弯折带高度（必须 ≤ 圆角半径），
-                // refract = 带内的最大位移。原来 9px 配 26dp 的带，等于只有最外一圈在动、中间全平，
-                // 看着就是"蒙了层膜"。现在带收窄到 14dp，位移和带同量级，弯折才拉得开。
-                // band = 弯折带高度（≤ 圆角半径），refract = 带内最大位移。
-                // 珠子大、带也宽，弯折才是"整颗珠子都在折光"，而不是边上薄薄一圈
-                refract = with(density) { 18.dp.toPx() } * pressMix,
-                refractZoom = 1f - 0.10f * pressMix,
-                chroma = 1.8f * pressMix,
-                // 法线镜面高光：拐角自然更亮，静置也有，鼓起来更强
-                refractSpec = 0f,
-                refractBand = 26.dp,
+                // 只有一条边缘高光，强度跟着按压走
+                rimAlpha = 0.55f + 0.45f * pressMix,
+                // 边缘微折：带 12dp、位移 6dp，只在最外一圈把背景轻轻折一下
+                refract = with(density) { 6.dp.toPx() } * pressMix,
+                refractZoom = 1f,
+                chroma = 0.5f * pressMix,
+                refractBand = 12.dp,
             ) {}
 
             Row(
                 Modifier
                     .fillMaxSize()
-                    // 录制要在 padding 之前：层尺寸 = 整个底栏、原点 = 底栏左上角，
-                    // 药丸按相对底栏的位置采样就能对齐
-                    .drawWithContent {
-                        iconLayer.record { this@drawWithContent.drawContent() }
-                        drawLayer(iconLayer)
-                    }
                     .padding(horizontal = gap)
                     // 按下拖动统一在这里收：谁在手指底下谁亮，松手才真正跳页
                     // 手势层左缘也要量出来：手指坐标是这层内部的，命中和药丸都换算到窗口坐标
