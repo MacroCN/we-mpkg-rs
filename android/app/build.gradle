@@ -13,8 +13,8 @@ android {
         applicationId "com.wempkg.rs.app"
         minSdk 24
         targetSdk 36
-        versionCode 117
-        versionName "3.2.0-beta"
+        versionCode 118
+        versionName "3.2.0"
         ndk {
             abiFilters 'arm64-v8a'
         }
