@@ -469,6 +469,9 @@ private class DockMotion(private val scope: CoroutineScope, slots: Int) {
     val press = Animatable(0f, 0.001f)
     val sx = Animatable(1f, 0.001f)
     val sy = Animatable(1f, 0.001f)
+    // 速度是普通 state：位置弹簧每帧在同步 block 里直接写，不走 suspend
+    var velPx by mutableStateOf(0f)
+        private set
     val vel = Animatable(0f, 0.01f)
     val wobble = Animatable(0f, 0.001f)
 
@@ -492,7 +495,7 @@ private class DockMotion(private val scope: CoroutineScope, slots: Int) {
         relJob?.cancel()
         posJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
             pos.snapTo(v)
-            vel.snapTo(0f)
+            vel.snapTo(0f); velPx = 0f
         }
     }
 
@@ -543,7 +546,7 @@ private class DockMotion(private val scope: CoroutineScope, slots: Int) {
         posJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
             pos.animateTo(next, posSpec, initialVelocity = v0 * cellPx) {
                 // 位置弹簧有解析速度，直接发布给形变层，不再用指针时间戳差分（那是抖动源）
-                vel.snapTo((this.velocity / cellPx.coerceAtLeast(1f)).coerceIn(-30f, 30f))
+                velPx = (this.velocity / cellPx.coerceAtLeast(1f)).coerceIn(-30f, 30f)
             }
         }
         return hapticTick(next, nowMs)
@@ -575,7 +578,7 @@ private class DockMotion(private val scope: CoroutineScope, slots: Int) {
         posJob?.cancel()
         posJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
             pos.animateTo(slot.toFloat(), posSpec, initialVelocity = v0) {
-                vel.snapTo((this.velocity / 100f).coerceIn(-30f, 30f) * 0f) // 落地阶段不再加形变
+                velPx = 0f // 落地阶段不再加形变
             }
         }
         release(afterLand = true)
@@ -613,6 +616,7 @@ private class DockMotion(private val scope: CoroutineScope, slots: Int) {
                 snapshotFlow { abs(pos.value - target) }.first { it < thr }
             }
             pressJob?.cancel()
+            velPx = 0f
             launch { press.animateTo(0f, pressSpec) }
             launch { sx.animateTo(1f, sxSpec) }
             launch { sy.animateTo(1f, sySpec) }
@@ -633,14 +637,14 @@ private class DockMotion(private val scope: CoroutineScope, slots: Int) {
     /** 形变合成：按下放大 + 速度拉长 + 落地反冲 */
     fun scaleX(): Float {
         val base = sx.value
-        val v = vel.value.coerceIn(-0.2f * 10f / 0.75f, 0.2f * 10f / 0.75f)
+        val v = velPx
         val stretch = (v / 10f * 0.75f).coerceIn(-0.2f, 0.2f)
         val w = wobble.value.coerceIn(-0.18f, 0.18f)
         return base / (1f - stretch) * (1f + w)
     }
     fun scaleY(): Float {
         val base = sy.value
-        val v = vel.value
+        val v = velPx
         val stretch = (v / 10f * 0.25f).coerceIn(-0.2f, 0.2f)
         val w = wobble.value.coerceIn(-0.18f, 0.18f)
         return base * (1f - stretch) * (1f - w * 1.4f)
