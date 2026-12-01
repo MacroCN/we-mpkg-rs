@@ -107,7 +107,9 @@ jobs:
       - name: Fetch armv7 prebuilt native libs
         run: |
           set -e
-          mkdir -p .cache/armv7-prebuilt android/app/src/main/jniLibs
+          mkdir -p .cache/armv7-prebuilt
+          # abi 子目录要自己建：仓库里只提交了 arm64-v8a 的占位，armeabi-v7a 目录本地是脚本现场建的
+          mkdir -p "android/app/src/main/jniLibs/${ABI}"
           if [ ! -s ".cache/armv7-prebuilt/${PREBUILT_FILE}" ]; then
             curl -L --retry 3 -o ".cache/armv7-prebuilt/${PREBUILT_FILE}" \
               "https://github.com/MacroCN/we-mpkg-rs/releases/download/${PREBUILT_TAG}/${PREBUILT_FILE}"
