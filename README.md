@@ -5,7 +5,7 @@
 纹理/图像编解码与容器处理全部走 Rust 引擎（`rust/tex-cli`，APK 内为 `librusttex.so`）：DXT1/2/3/4/5 解码、LZ4 编解码、直通图物化、PNG/JPEG/GIF 解码、多 mip 整包转换，以及 `.pkg`/`.mpkg` 容器的解析、解包、重封装（目录表与条目数据都在 Rust 里按需 seek，不整包进内存）。JS 侧只保留路由、断点续转与兼容层，**没有任何格式解码/编码的 JS 回退**（缺引擎直接报错）；Node 运行时与 ffmpeg 均随 APK 附带，不依赖 SteamCMD。源码可 `node bin/wempkg.js` 运行命令行做开发调试（3.2 起网页界面已移除，界面只在安卓 Compose 里）。
 
 - 开源协议：**MIT**（见 [LICENSE](LICENSE)）
-- 已验证平台：Android 17（arm64-v8a）
+- 验证机型：Android 17（arm64-v8a）；另提供 32 位 ARM 兜底包（armeabi-v7a，见「下载」）
 
 ---
 
@@ -27,7 +27,8 @@
 
 | 产物 | 用途 |
 |---|---|
-| `we-mpkg-android-*.apk` | 安卓安装包（arm64-v8a，约 29 MB）；本分支只发布移动端 |
+| `we-mpkg-rs-android-arm64-*.apk` | 安卓 64 位安装包（arm64-v8a，也就是 armv8）；本分支只发布移动端 |
+| `we-mpkg-rs-android-armv7-*.apk` | 32 位 ARM 兜底包（armeabi-v7a）：main 每次更新由 `android-armv7` 流水线自动构建，发成 `v<版本>-armv7` 预发布；装不了 arm64 包的老设备用这个 |
 
 发布页：<https://github.com/MacroCN/we-mpkg-rs/releases>
 
