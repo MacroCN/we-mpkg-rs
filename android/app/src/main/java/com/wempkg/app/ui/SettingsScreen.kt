@@ -75,10 +75,10 @@ fun SettingsScreen(
     var channel by remember { mutableStateOf(UiPrefs.channel(context)) }
     // 检查到的新版本包：{version, apkUrl, pageUrl}，拿到就显示「下载更新」
     var pending by remember { mutableStateOf<Triple<String, String, String>?>(null) }
-    // 应用内下载：自己下（不走系统下载器），带百分比
-    var dlBusy by remember { mutableStateOf(false) }
-    var dlPct by remember { mutableStateOf(0) }
-    var dlSize by remember { mutableStateOf("") }
+    // 应用内下载：自己下（不走系统下载器）。状态放在 UpdateDownloader 单例里，
+    // 页面只是观察者——切到别的页面再回来，进度接着走，不会归零重下
+    val dl = UpdateDownloader.state
+    val dlBusy = dl.running
     val isLocal = currentUrl.contains("127.0.0.1")
     var showRemote by remember { mutableStateOf(!isLocal) }
     var remoteUrl by remember { mutableStateOf(if (isLocal) "" else currentUrl) }
@@ -598,39 +598,30 @@ fun SettingsScreen(
                     }
                 }
                 updateMsg?.let { Spacer(Modifier.height(8.dp)); Text(it, color = Glass.InkDim, fontSize = 11.sp) }
-                // 直接下更新包：走系统下载管理器，下完点通知就能安装
+                // 直接下更新包：下载跑在 UpdateDownloader 里，切页面不会中断
                 pending?.let { (ver, apkUrl, _) ->
                     Spacer(Modifier.height(10.dp))
+                    val name = "we-mpkg-rs-android-$ver.apk"
+                    val done = if (dl.version == ver) dl.file else UpdateDownloader.existing(context, name)
                     GlassButton(
-                        if (dlBusy) t("下载中 ","Downloading ") + (if (dlPct >= 0) "$dlPct%" else dlSize)
-                        else t("下载 ${ver} 安装包","Download ${ver} APK"),
+                        when {
+                            dlBusy && dl.version == ver ->
+                                t("下载中 ","Downloading ") + (if (dl.percent >= 0) "${dl.percent}%" else dl.mbText)
+                            done != null -> t("安装 ${ver}","Install ${ver}")
+                            else -> t("下载 ${ver} 安装包","Download ${ver} APK")
+                        },
                         primary = true,
                         enabled = !dlBusy,
                     ) {
-                        dlBusy = true
-                        dlPct = 0
-                        dlSize = ""
-                        scope.launch {
-                            val name = "we-mpkg-rs-android-$ver.apk"
-                            val f = UpdateInstaller.download(context, apkUrl, name) { pct, done, total ->
-                                dlPct = pct
-                                dlSize = if (total > 0) {
-                                    "%.1f/%.1f MB".format(done / 1048576.0, total / 1048576.0)
-                                } else {
-                                    "%.1f MB".format(done / 1048576.0)
-                                }
-                            }
-                            dlBusy = false
-                            if (f == null) {
-                                updateMsg = t("✘ 下载失败，可去下载页手动获取","✘ Download failed, use the Releases page")
-                            } else {
-                                val ok = UpdateInstaller.install(context, f)
-                                updateMsg = if (ok) t("已下载完成，正在打开安装器","Downloaded — opening installer")
-                                else t("已下载完成，请在系统里允许「安装未知应用」后重试","Downloaded — allow installing unknown apps, then retry")
-                            }
+                        if (done != null) {
+                            val ok = UpdateInstaller.install(context, done)
+                            updateMsg = if (ok) t("已打开安装器","Opening installer")
+                            else t("请在系统里允许「安装未知应用」后重试","Allow installing unknown apps, then retry")
+                        } else {
+                            UpdateDownloader.start(context, apkUrl, name, ver)
                         }
                     }
-                    if (dlBusy) {
+                    if (dlBusy && dl.version == ver) {
                         Spacer(Modifier.height(8.dp))
                         Box(
                             Modifier
@@ -641,14 +632,23 @@ fun SettingsScreen(
                         ) {
                             Box(
                                 Modifier
-                                    .fillMaxWidth((dlPct.coerceIn(0, 100) / 100f))
+                                    .fillMaxWidth((dl.percent.coerceIn(0, 100) / 100f))
                                     .height(4.dp)
                                     .clip(RoundedCornerShape(2.dp))
                                     .background(Glass.Blue),
                             )
                         }
                         Spacer(Modifier.height(4.dp))
-                        Text(dlSize, color = Glass.InkFaint, fontSize = 10.sp)
+                        Text(
+                            dl.mbText + if (dl.resumedFrom > 0) t(" · 已从断点续传"," · resumed") else "",
+                            color = Glass.InkFaint, fontSize = 10.sp,
+                        )
+                    } else if (!dlBusy && dl.version == ver && dl.error != null) {
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            t("✘ ","✘ ") + dl.error + if (dl.resumedFrom > 0) t("（进度已保留，可继续下载）"," (progress kept, download to resume)") else "",
+                            color = Glass.InkDim, fontSize = 10.sp,
+                        )
                     }
                 }
             }
