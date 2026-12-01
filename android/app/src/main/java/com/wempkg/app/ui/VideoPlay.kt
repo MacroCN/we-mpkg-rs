@@ -2,11 +2,16 @@ package com.wempkg.app.ui
 
 import android.app.Activity
 import android.app.PictureInPictureParams
+import android.app.PendingIntent
+import android.app.RemoteAction
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
+import android.graphics.drawable.Icon
 import android.net.Uri
 import android.provider.Settings
 import android.os.Build
@@ -16,6 +21,7 @@ import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.background
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.border
@@ -74,6 +80,7 @@ import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
+import com.wempkg.app.R
 import kotlin.math.cos
 import kotlin.math.sin
 import kotlinx.coroutines.CoroutineScope
@@ -88,6 +95,15 @@ import kotlin.math.hypot
 
 /** 网页端 player.js 的倍速档位，循环切换 */
 private val SPEEDS = listOf(1.0f, 1.5f, 2.0f, 3.0f)
+
+/**
+ * 小窗菜单（RemoteAction）只收 PendingIntent，收不到直接回调，所以统一发本应用广播，
+ * 由播放页里动态注册的 receiver（NOT_EXPORTED）接住。cmd 顺手当 PendingIntent 的 requestCode 用。
+ */
+private const val PIP_ACTION = "com.wempkg.app.PIP_CONTROL"
+private const val PIP_CMD_REWIND = 1
+private const val PIP_CMD_TOGGLE = 2
+private const val PIP_CMD_FORWARD = 3
 
 private tailrec fun Context.findActivity(): Activity? = when (this) {
     is Activity -> this
@@ -337,6 +353,50 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
         bump(t("切换为", "Switch to ") + if (landscape) t("竖屏", "portrait") else t("横屏", "landscape"))
     }
 
+    /** 小窗比例：系统只接受 [0.42, 2.39]，竖屏视频要夹一下，否则 enterPictureInPictureMode 直接抛异常 */
+    fun pipRatio(): Rational {
+        val vs = video.videoSize
+        if (vs.width <= 0 || vs.height <= 0) return Rational(16, 9)
+        val r = (vs.width.toFloat() / vs.height.toFloat()).coerceIn(0.42f, 2.39f)
+        return Rational((r * 1000).toInt(), 1000)
+    }
+
+    /** 一个菜单按钮：图标 + 中英文标题 + 发广播的 PendingIntent */
+    fun pipAction(cmd: Int, iconRes: Int, label: String): RemoteAction {
+        // 带上包名，广播只在本应用内可见；FLAG_IMMUTABLE 是 12+ 的硬要求，minSdk 24 起就都支持
+        val i = Intent(PIP_ACTION).setPackage(context.packageName).putExtra("cmd", cmd)
+        val pi = PendingIntent.getBroadcast(
+            context,
+            cmd,
+            i,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        return RemoteAction(Icon.createWithResource(context, iconRes), label, label, pi)
+    }
+
+    /**
+     * 小窗参数：之前的比例 + 这排菜单按钮（后退 10s / 播放暂停 / 前进 10s）。
+     * 播放暂停那颗的图标和标题跟着当前状态换，所以每次状态变化都要重新设一遍。
+     */
+    fun pipParams(): PictureInPictureParams {
+        val builder = PictureInPictureParams.Builder()
+            .setAspectRatio(pipRatio())
+            .setActions(
+                listOf(
+                    pipAction(PIP_CMD_REWIND, R.drawable.ic_pip_rewind, t("后退 10 秒", "Back 10s")),
+                    pipAction(
+                        PIP_CMD_TOGGLE,
+                        if (playing) R.drawable.ic_pip_pause else R.drawable.ic_pip_play,
+                        if (playing) t("暂停", "Pause") else t("播放", "Play"),
+                    ),
+                    pipAction(PIP_CMD_FORWARD, R.drawable.ic_pip_forward, t("前进 10 秒", "Forward 10s")),
+                ),
+            )
+        // 31+ 才有：拖边缘缩放时画面跟着等比缩，不出黑边（系统侧才允许拉边改大小，app 只能开这个开关）
+        if (Build.VERSION.SDK_INT >= 31) builder.setSeamlessResizeEnabled(true)
+        return builder.build()
+    }
+
     /** 进小窗：把当前这一帧连控件一起交给系统画中画窗口，画中画里自动收起控件 */
     fun enterPip() {
         val act = activity ?: return
@@ -344,21 +404,32 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
             bump(t("系统版本不支持小窗", "PiP not supported"))
             return
         }
-        val vs = video.videoSize
-        // 比例必须落在系统允许的 [0.42, 2.39]，竖屏视频要夹一下，否则直接抛异常
-        val ratio = if (vs.width > 0 && vs.height > 0) {
-            val r = (vs.width.toFloat() / vs.height.toFloat()).coerceIn(0.42f, 2.39f)
-            Rational((r * 1000).toInt(), 1000)
-        } else {
-            Rational(16, 9)
-        }
         controlsVisible = false
-        runCatching {
-            val builder = PictureInPictureParams.Builder().setAspectRatio(ratio)
-            // 31+ 才有：拖边缘缩放时画面跟着等比缩，不出黑边（系统侧才允许拉边改大小，app 只能开这个开关）
-            if (Build.VERSION.SDK_INT >= 31) builder.setSeamlessResizeEnabled(true)
-            act.enterPictureInPictureMode(builder.build())
-        }.onFailure { bump(t("小窗不可用：", "PiP unavailable: ") + (it.message ?: "")) }
+        runCatching { act.enterPictureInPictureMode(pipParams()) }
+            .onFailure { bump(t("小窗不可用：", "PiP unavailable: ") + (it.message ?: "")) }
+    }
+
+    // 小窗菜单按钮的落点：系统只负责把点击转成 PendingIntent，真正的播放控制在这里做
+    DisposableEffect(Unit) {
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(c: Context?, intent: Intent?) {
+                when (intent?.getIntExtra("cmd", 0)) {
+                    PIP_CMD_TOGGLE -> {
+                        if (video.isPlaying) video.pause() else video.play()
+                        playing = video.isPlaying
+                    }
+                    PIP_CMD_REWIND -> seekBy(-10_000L)
+                    PIP_CMD_FORWARD -> seekBy(10_000L)
+                }
+            }
+        }
+        ContextCompat.registerReceiver(
+            context,
+            receiver,
+            IntentFilter(PIP_ACTION),
+            ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
+        onDispose { runCatching { context.unregisterReceiver(receiver) } }
     }
 
     // 退到后台立刻停播；进小窗不算（进小窗要接着放），关小窗才停
@@ -398,6 +469,14 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
                 }
             }
             delay(600)
+        }
+    }
+
+    // 小窗里那颗按钮要跟着播放状态换图标/标题：状态一变就把参数重设一次，系统会就地刷新那排菜单
+    LaunchedEffect(playing, pipMode) {
+        val act = activity ?: return@LaunchedEffect
+        if (pipMode && Build.VERSION.SDK_INT >= 26) {
+            runCatching { act.setPictureInPictureParams(pipParams()) }
         }
     }
 
