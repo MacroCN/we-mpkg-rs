@@ -178,7 +178,3 @@ pub fn decode(buf: &[u8], fmt: Format, width: usize, height: usize) -> Result<Ve
     }
     Ok(out)
 }
-
-pub fn decode_blocks(buf: &[u8], fmt: Format, width: usize, height: usize) -> Result<Vec<u8>, String> {
-    decode(buf, fmt, width, height)
-}

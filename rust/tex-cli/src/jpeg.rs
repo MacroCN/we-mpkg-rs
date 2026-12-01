@@ -78,7 +78,6 @@ struct Component {
 
 struct Frame {
     progressive: bool,
-    precision: u8,
     scan_lines: usize,
     samples_per_line: usize,
     max_h: usize,
@@ -766,7 +765,6 @@ pub fn decode(data: &[u8]) -> Result<Image, String> {
                     return Err("JPEG 帧头截断".into());
                 }
                 let progressive = marker == 0xFFC2;
-                let precision = data[p];
                 let scan_lines = read_u16(data, p + 1)? as usize;
                 let samples_per_line = read_u16(data, p + 3)? as usize;
                 let count = data[p + 5] as usize;
@@ -794,7 +792,7 @@ pub fn decode(data: &[u8]) -> Result<Image, String> {
                     p += 3;
                 }
                 let mut f = Frame {
-                    progressive, precision, scan_lines, samples_per_line,
+                    progressive, scan_lines, samples_per_line,
                     max_h: 1, max_v: 1, mcus_per_line: 0, mcus_per_column: 0,
                     components,
                 };

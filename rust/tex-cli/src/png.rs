@@ -55,11 +55,6 @@ fn parse_header(data: &[u8]) -> Result<Header, String> {
     })
 }
 
-/// 只读尺寸，给上层做阈值判断（不解压）
-pub fn probe_size(data: &[u8]) -> Option<(usize, usize)> {
-    parse_header(data).ok().map(|h| (h.width, h.height))
-}
-
 pub fn decode(data: &[u8], max_rgba_bytes: usize) -> Result<Png, String> {
     let h = parse_header(data)?;
     let channels: usize = match h.color_type {
