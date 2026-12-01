@@ -68,9 +68,6 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.draw.clip
-import androidx.compose.foundation.Image
-import androidx.compose.ui.draw.blur
-import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
@@ -82,7 +79,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import coil.compose.rememberAsyncImagePainter
+import coil.compose.AsyncImage
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.json.JSONArray
@@ -109,11 +106,7 @@ object BrowseStore {
     var depth by mutableStateOf(1)
     var showFilters by mutableStateOf(false)
     var openGroups by mutableStateOf(setOf("Type", "Age Rating"))
-    // 默认只看全年龄：不传年龄分级时 Steam 会把成人级作品一起混进来，
-    // 新用户第一次进工坊看到的应该是干净的列表（用户点「清除」后不再回来）
-    val picked = mutableStateMapOf<String, Set<String>>().apply {
-        put("Age Rating", setOf("Everyone"))
-    }
+    val picked = mutableStateMapOf<String, Set<String>>()
     val pickedItems = mutableStateMapOf<String, ShopItem>()
     var batchPreset by mutableStateOf("high")
     /** 列表缓存：从任务/成品页切回来时直接复用，不重新请求（要新数据就下拉刷新） */
@@ -861,36 +854,6 @@ private fun FilterPanel(
     }
 }
 
-/**
- * 工坊预览图。
- *
- * Steam 给的封面常常是小尺寸动图——很多条目就是 160x160 的 GIF，256 色调色板 + 抖动。
- * 卡片和大图会把它拉到几百上千像素，等于连调色板抖动也一起放大，看起来就是一层雪花纹。
- * 细节本来就不存在，放大解决不了问题，所以这里按实际放大倍数补一点高斯模糊：
- * 3 倍以内不动，超过之后半径随倍数走（9 倍约 1.8dp），噪点被抹平，画面反而更接近原画。
- * 只作用于预览图，不影响页面其它控件；API 31 以下 blur 是空实现，退化成原来的放大。
- */
-@Composable
-private fun WorkshopPreview(
-    url: String,
-    modifier: Modifier = Modifier,
-    contentScale: ContentScale = ContentScale.Crop,
-) {
-    val painter = rememberAsyncImagePainter(model = url)
-    var widthPx by remember { mutableStateOf(0) }
-    val intrinsic = painter.intrinsicSize
-    val upscale = if (intrinsic.width > 0f && widthPx > 0) widthPx / intrinsic.width else 1f
-    val blurDp = if (upscale > 3f) (upscale / 5f).coerceIn(1f, 4f) else 0f
-    Image(
-        painter = painter,
-        contentDescription = null,
-        contentScale = contentScale,
-        modifier = modifier
-            .onSizeChanged { widthPx = it.width }
-            .then(if (blurDp > 0f) Modifier.blur(blurDp.dp) else Modifier),
-    )
-}
-
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun ShopCard(
@@ -913,8 +876,10 @@ private fun ShopCard(
             ),
     ) {
         Box {
-            WorkshopPreview(
-                url = item.preview,
+            AsyncImage(
+                model = item.preview,
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
                 modifier = Modifier
                     .fillMaxWidth()
                     .aspectRatio(16f / 10f)
@@ -1135,8 +1100,10 @@ fun ShopDetail(card: ShopItem, onClose: () -> Unit) {
                 .verticalScroll(rememberScrollState())
                 .padding(bottom = 28.dp),
         ) {
-            WorkshopPreview(
-                url = item.preview,
+            AsyncImage(
+                model = item.preview,
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
                 modifier = Modifier
                     .fillMaxWidth()
                     .aspectRatio(16f / 10f)
