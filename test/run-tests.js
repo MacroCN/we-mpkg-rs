@@ -2857,6 +2857,45 @@ test('发版说明集中在 release-notes/，根目录不再散落', () => {
   assert.ok(!ci.includes('[ -f "RELEASE-NOTES-${VERSION}.txt" ]'), '不能再从根目录取');
 });
 
+test('APK 文件名只锁前缀与后缀：三处模板 + CI 通配符消费必须一致', () => {
+  const root = path.join(__dirname, '..');
+  const read = (p) => fs.readFileSync(path.join(root, p), 'utf8');
+
+  // 只锁这两段，中间变量段不绑定写法（${VERSION} / $ver / %s 各有各的语法）
+  const PREFIX = 'we-mpkg-rs-android-';
+  const SUFFIX = '.apk';
+  const NAME = /we-mpkg-rs-android-([^/\\"'`\s]+?)\.apk/g;
+  const PLACEHOLDER = /^(\$\{[^}]+\}|\$[A-Za-z_][A-Za-z0-9_]*|%s|\*|<[^>]+>)$/;
+
+  const sites = [
+    ['.github/workflows/release.yml', 'CI 产物命名与发版正文'],
+    ['src/update.js', '应用内更新拼直链'],
+    ['android/app/src/main/java/com/wempkg/app/ui/SettingsScreen.kt', '安卓侧更新器'],
+  ];
+
+  for (const [file, label] of sites) {
+    const src = read(file);
+    const mids = [];
+    let m;
+    NAME.lastIndex = 0;
+    while ((m = NAME.exec(src))) mids.push(m[1]);
+    assert.ok(mids.length > 0, `${label}（${file}）里要有 APK 文件名模板`);
+    for (const mid of mids) {
+      // 变量段必须是占位符：写死成 3.2.3 这种以后一定会静默失配
+      assert.ok(PLACEHOLDER.test(mid), `${label}（${file}）里的变量段不是占位符：「${mid}」`);
+    }
+  }
+
+  // CI 自己消费产物的通配符也要跟上，否则前缀改了这里会漏传产物、发布页只剩正文
+  const ci = read('.github/workflows/release.yml');
+  const apkPaths = [...ci.matchAll(/dist\/[^\s"'`]+?\.apk/g)].map((mm) => mm[0]);
+  const wildcards = apkPaths.filter((g) => g.includes('*'));
+  assert.ok(wildcards.length >= 2, `CI 里应有上传产物 + 发布 files 两处通配符，实际：${apkPaths.join(', ')}`);
+  for (const g of wildcards) {
+    assert.strictEqual(g, `dist/${PREFIX}*${SUFFIX}`, `CI 通配符没跟上命名约定：${g}`);
+  }
+});
+
 
 
 test('脚本里不留开发机绝对路径：node / 工具链 / 调试脚本都自动探测', () => {
