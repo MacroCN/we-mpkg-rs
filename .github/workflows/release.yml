@@ -261,7 +261,9 @@ jobs:
             if [ "$IS_BETA" = "1" ]; then
               printf -- '- 安卓 64 位（arm64-v8a，测试版）：安装 `we-mpkg-rs-android-arm64-%s.apk`（覆盖安装保留登录凭据）\n\n' "$VERSION"
             else
-              printf -- '- 安卓 64 位（arm64-v8a）：安装 `we-mpkg-rs-android-arm64-%s.apk`（覆盖安装保留登录凭据）\n\n' "$VERSION"
+              printf -- '- 安卓 64 位（arm64-v8a）：安装 `we-mpkg-rs-android-arm64-%s.apk`（覆盖安装保留登录凭据）\n' "$VERSION"
+              # armv7 由另一条流水线并行构建，稍后追加到这个 Release；beta 不出 32 位包
+              printf -- '- 安卓 32 位兜底（armeabi-v7a）：`we-mpkg-rs-android-armv7-%s.apk`（自动构建完成后出现在本页附件，稍等几分钟刷新）\n\n' "$VERSION"
             fi
             printf '构建提交：%s\n' "$GITHUB_SHA"
           } >> dist/release-body.md
