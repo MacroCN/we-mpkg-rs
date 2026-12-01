@@ -1,12 +1,14 @@
 name: Android armv7
 
-# 只在发版打 tag 时触发：一次 v<版本> 发布同时产出 arm64（release.yml）与 armv7（本流水线）。
+# 只在正式版发版打 tag 时触发：一次 v<版本> 发布里，arm64 由 release.yml 建 Release，
+# 本流水线并行构建 32 位包，构建完再把附件追加进同一个 Release（同一个 tag）。
+# beta 版本（v<版本>-beta.N）不出 armv7 —— 兜底包跟正式版走，beta 只做快速验证。
 #
 # 为什么单开一条流水线而不并进 release.yml：
 #   - armv7 是兜底包（老设备 / 32 位设备），不该让 release.yml 的正式版发布多等一轮 32 位构建；
 #     两条流水线并行跑，arm64 正式版不会被 armv7 拖慢。
-#   - 两条流水线的产物、tag 命名、发版语义都不同，混在一起容易把 armv7 包
-#     误当正式版推给 /releases/latest 的存量用户。
+#   - 两个包的构建环境不同（NDK 26.3 vs 26.1、rust 目标不同），分开更好排错。
+#   - 同一条 Release 里靠附件名区分 ABI（-arm64- / -armv7-），应用内更新按本机 arch 挑包。
 #
 # 与 release.yml 的对齐点：keystore 用同一套 secrets，assets 同步与打包方式一致，
 # 只把 ABI 换成 armeabi-v7a、把 16 KB 页对齐去掉（32 位 ARM 设备是 4 KB 页）。
@@ -21,18 +23,15 @@ name: Android armv7
 # 重新生成预编译包：bash tools/pack-armv7-prebuilt.sh <三个 .so 所在目录> <node 头文件目录>
 on:
   push:
-    # 只认发版 tag（v1.2.3 / v1.2.3-beta.1）；本流水线自己产出的 v<版本>-armv7 由 job 层的 if 挡掉
+    # 只认正式版发版 tag（v1.2.3）。beta tag（v1.2.3-beta.1）不出 armv7：
+    # 32 位包是兜底用途，跟着正式版走就行，beta 要的是快速验证
     tags: ['v*']
   workflow_dispatch:
     inputs:
       publish:
-        description: 是否发布预发布 Release
+        description: 是否把产物传进对应版本的 Release
         type: boolean
         default: true
-      version_suffix:
-        description: versionName 后缀（默认 -armv7，用来和应用内更新的 armv7 通道对应）
-        required: false
-        default: ''
 
 permissions:
   contents: write
@@ -55,9 +54,8 @@ jobs:
   armv7:
     name: armv7 APK
     runs-on: ubuntu-latest
-    # 本流水线自己产出的 v<版本>-armv7 tag 也会命中上面的 v* 触发条件，
-    # 这里挡掉，避免同一版本被反复构建
-    if: ${{ !endsWith(github.ref_name, '-armv7') }}
+    # beta 版本不出 armv7；-armv7 后缀的历史 tag 也挡掉（老的预发布不需要重建）
+    if: ${{ github.event_name != 'push' || (!contains(github.ref_name, '-beta.') && !endsWith(github.ref_name, '-armv7')) }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -83,18 +81,16 @@ jobs:
               exit 1
             fi
           fi
-          SUFFIX="${{ inputs.version_suffix }}"
-          # 默认带 -armv7：应用内更新靠 versionName 里的这个标记认出 32 位包，
-          # 也让 armv7 的 tag（v3.2.5-armv7）能被 /^v/ 正常解析成版本号
-          if [ -z "$SUFFIX" ]; then SUFFIX="-armv7"; fi
+          # versionName 与 arm64 保持一致（不带 -armv7）：两个包是同一个版本、同一个 Release，
+          # 32/64 位靠附件名区分，不靠 versionName
           echo "VERSION=$V" >> "$GITHUB_ENV"
-          echo "APP_VERSION=${V}${SUFFIX}" >> "$GITHUB_ENV"
+          echo "APP_VERSION=${V}" >> "$GITHUB_ENV"
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             echo "PUBLISH=${{ inputs.publish }}" >> "$GITHUB_ENV"
           else
             echo "PUBLISH=true" >> "$GITHUB_ENV"
           fi
-          echo "armv7: version=$V appVersion=${V}${SUFFIX}"
+          echo "armv7: version=$V appVersion=${V}"
 
       - name: Install NDK & build-tools
         run: |
@@ -229,35 +225,39 @@ jobs:
           if-no-files-found: error
           path: dist/we-mpkg-rs-android-armv7-*.apk
 
-      - name: Prepare release body
+      # 附件挂在 arm64 那条 Release 上（同一个 tag），不另开预发布。
+      # 两条流水线并发，靠「等 Release 出现」避开同时创建同一个 tag 的 422：
+      # 每 15s 查一次，最多等 15 分钟；arm64 那条挂了就自己建一个极简 Release 兜底。
+      - name: Upload armv7 APK into versioned release
+        if: ${{ env.PUBLISH == 'true' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -e
-          mkdir -p dist
-          NOTES="release-notes/RELEASE-NOTES-${VERSION}.txt"
-          if [ -f "$NOTES" ]; then cp "$NOTES" "dist/RELEASE-NOTES-${VERSION}.txt"; fi
-          if [ -s "dist/RELEASE-NOTES-${VERSION}.txt" ]; then
-            cat "dist/RELEASE-NOTES-${VERSION}.txt" > dist/release-body.md
+          TAG="v${VERSION}"
+          FOUND=""
+          for i in $(seq 1 60); do
+            if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+              FOUND=1
+              echo "release $TAG 已存在（第 ${i} 次探测）"
+              break
+            fi
+            sleep 15
+          done
+          if [ -n "$FOUND" ]; then
+            gh release upload "$TAG" dist/we-mpkg-rs-android-armv7-*.apk \
+              --repo "$GITHUB_REPOSITORY" --clobber
           else
-            printf 'we-mpkg-rs %s（armv7 兜底包）\n\nGitHub Actions 自动构建（main @ %s）。\n' "$VERSION" "${GITHUB_SHA:0:8}" > dist/release-body.md
+            echo "::warning::等不到 release $TAG，自己建一个兜底"
+            PRERELEASE=""
+            case "$VERSION" in *-*) PRERELEASE="--prerelease" ;; esac
+            gh release create "$TAG" dist/we-mpkg-rs-android-armv7-*.apk \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "we-mpkg-rs $VERSION" \
+              --notes "we-mpkg-rs $VERSION（armv7 兜底包，自动构建 @ ${GITHUB_SHA:0:8}）" \
+              $PRERELEASE
           fi
-          {
-            printf '\n## 下载\n\n'
-            printf -- '- 安卓 32 位（armeabi-v7a）：`we-mpkg-rs-android-armv7-%s.apk`\n' "$VERSION"
-            printf -- '- 64 位设备请用正式版 Release 里的 arm64-v8a 包\n\n'
-            printf '构建提交：%s\n' "$GITHUB_SHA"
-          } >> dist/release-body.md
-          cat dist/release-body.md
-
-      # tag 固定为 v<版本>-armv7（如 v3.2.5-armv7）：同一版本内 main 再更新会覆盖同名 release 的附件，
-      # 不会把 /releases/latest 抢走（prerelease + make_latest: false）；
-      # 应用内更新按 -armv7 后缀区分 32/64 位通道，不会把 32 位包推给 64 位用户
-      - uses: softprops/action-gh-release@v3
-        if: ${{ env.PUBLISH == 'true' }}
-        with:
-          tag_name: v${{ env.APP_VERSION }}
-          name: we-mpkg-rs ${{ env.APP_VERSION }} (armv7)
-          prerelease: true
-          make_latest: false
-          body_path: dist/release-body.md
-          files: dist/we-mpkg-rs-android-armv7-*.apk
-          fail_on_unmatched_files: true
+          # 复核：确认附件真的挂上，且名字就是 armv7 那个
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets \
+            -q '.assets[].name' | tee /dev/stderr | grep -q "we-mpkg-rs-android-armv7-${VERSION}.apk" \
+            || { echo "::error::Release $TAG 里没有 armv7 附件"; exit 1; }
