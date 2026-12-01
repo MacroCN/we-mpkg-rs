@@ -106,7 +106,16 @@ object BrowseStore {
     var depth by mutableStateOf(1)
     var showFilters by mutableStateOf(false)
     var openGroups by mutableStateOf(setOf("Type", "Age Rating"))
-    val picked = mutableStateMapOf<String, Set<String>>()
+    /**
+     * 已勾选的筛选。key 是官方分组英文名，value 是官方 tag 英文名（requiredtags[] 只认这个名字），
+     * 界面上显示的中文一律靠 g.tags 的映射查，两边共用同一份数据。
+     *
+     * 默认只勾年龄分级的 Everyone：不传这个条件时 Steam 会把成人级作品一起混进来，
+     * 新用户第一次进工坊看到的应该是干净的列表。用户点「清空」后本会话不再自动补回。
+     */
+    val picked = mutableStateMapOf<String, Set<String>>(
+        AGE_GROUP to setOf(AGE_DEFAULT),
+    )
     val pickedItems = mutableStateMapOf<String, ShopItem>()
     var batchPreset by mutableStateOf("high")
     /** 列表缓存：从任务/成品页切回来时直接复用，不重新请求（要新数据就下拉刷新） */
@@ -117,6 +126,10 @@ object BrowseStore {
 
 /** 详情缓存：同一张卡第二次点开秒开 */
 private val detailCache = HashMap<String, ShopItem>()
+
+/** 年龄分级的官方分组名 / 默认勾选的官方 tag 名（/api/filters 返回的英文原名） */
+private const val AGE_GROUP = "Age Rating"
+private const val AGE_DEFAULT = "Everyone"
 
 /** 工坊：大图双列卡片 + 排序 + 完整筛选（与网页版一致） */
 @OptIn(ExperimentalMaterial3Api::class)
@@ -176,7 +189,25 @@ fun BrowseScreen() {
             if (name.isBlank() || tags.isEmpty()) null
             else FilterGroup(name, groupLabel[name] ?: GROUP_ZH[name] ?: name, tags)
         }
+        // 默认勾选的「全年龄」在分组到位前是按官方英文名硬写的；万一官方改了分组名，
+        // 勾选就会挂在没人认识的分组下——界面看不到已选，请求却还带着它。
+        // 分组一到就按 tag 英文名做一次映射：找到真正包含 Everyone 的分组，把勾选挪过去。
+        val ageGroup = groups.firstOrNull { it.name == AGE_GROUP }
+            ?: groups.firstOrNull { gr -> gr.tags.any { it.second.equals(AGE_DEFAULT, true) } }
+        if (ageGroup != null) {
+            val raw = ageGroup.tags.firstOrNull { it.second.equals(AGE_DEFAULT, true) }?.second
+            // 只有「分组名和硬写的对不上」时才搬运；fromHardcode 为 null 说明用户已经点过
+            // 「清空」，这里绝不能再补回来，否则清空按钮看起来就没生效
+            val fromHardcode = if (ageGroup.name != AGE_GROUP) picked.remove(AGE_GROUP) else null
+            if (raw != null && fromHardcode != null) {
+                picked[ageGroup.name] = picked[ageGroup.name].orEmpty() + raw
+            }
+        }
     }
+
+    // 筛选分组是异步来的（先本地缓存、再网络）。默认「全年龄」要落到请求里，就得等分组到位：
+    // 分组没到时 groupsJson 只认已加载的分组，会把它丢掉，首页就把成人内容一起拉进来了。
+    var filtersReady by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         val prefs = context.getSharedPreferences("ui_prefs", android.content.Context.MODE_PRIVATE)
@@ -188,9 +219,13 @@ fun BrowseScreen() {
             applyFilters(res)
             runCatching { prefs.edit().putString("filters_json", res.toString()).apply() }
         }
+        filtersReady = true
     }
 
-    LaunchedEffect(tick) {
+    LaunchedEffect(tick, filtersReady) {
+        // 分组还没就位就先别发列表请求：等 filtersReady 翻转（缓存/网络任一到达）会重进这里，
+        // 那时默认条件已经在 picked 里了，第一屏就是过滤后的结果，不会先闪一下成人内容。
+        if (!filtersReady) return@LaunchedEffect
         // 只是切回了工坊（tick 还是 0）并且有缓存：保持列表和滚动位置，不重抓
         if (tick == 0 && BrowseStore.items != null) {
             loading = false
@@ -653,6 +688,16 @@ private fun groupsJson(groups: List<FilterGroup>, picked: Map<String, Set<String
         // 后端只认字符串数组（网页版就是 Array.from(set)），传对象会被读成 "[object Object]"
         set.forEach { name -> tags.put(name) }
         out.put(JSONObject().put("name", g.name).put("tags", tags))
+    }
+    // 分组一个都没拉到（首次启动又离线 / 接口挂了）时，默认的年龄分级还是要发出去：
+    // 后端只按 tag 名过滤，分组名只是结构，官方英文名可以直接用，别让默认条件悄悄失效
+    if (groups.isEmpty()) {
+        val set = picked[AGE_GROUP].orEmpty()
+        if (set.isNotEmpty()) {
+            val tags = JSONArray()
+            set.forEach { name -> tags.put(name) }
+            out.put(JSONObject().put("name", AGE_GROUP).put("tags", tags))
+        }
     }
     return if (out.length() == 0) "" else out.toString()
 }
