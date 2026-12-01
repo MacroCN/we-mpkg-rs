@@ -41,7 +41,6 @@ const FG_LANES = 6;            // 「播放现在就要」的块最多同时开�
 const BG_LANES = 3;            // 后台全量缓存自己的上限，前台一有请求立刻让位
 const CHUNK_RETRY = 4;         // 单块失败换节点的次数（弱网丢包多，多给两次）
 const CHUNK_TIMEOUT_MS = 12 * 1000; // 单块超过这么久没回就当节点卡住，换一个重试
-const FIRST_BYTE_TIMEOUT_MS = 45 * 1000; // 播放要求的第一段数据上限：超了就让播放器报错，而不是一直转圈
 const READAHEAD_CHUNKS = 10;   // 播到某块时往后预取多少块（≈10MB，够一次解码窗口）
 const SEEK_AHEAD_CHUNKS = 32;  // 拖动进度条后一次预取多少块，大文件少回跳
 const IDLE_CLOSE_MS = 20 * 60 * 1000; // 会话闲置这么久就关文件句柄（磁盘状态留着；没下完的不算闲置）

@@ -70,7 +70,8 @@
             android:exported="false"
             android:grantUriPermissions="true" />
 
-        <provider            android:name=".MpkgProvider"
+        <provider
+            android:name=".MpkgProvider"
             android:authorities="com.wempkg.rs.app.mpkg"
             android:exported="false"
             android:grantUriPermissions="true" />

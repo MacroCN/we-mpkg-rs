@@ -43,23 +43,39 @@ object Api {
 
     private fun isLoopback(b: String) = b.contains("127.0.0.1") || b.contains("localhost") || b.contains("[::1]")
 
+    /**
+     * 拼出带令牌的完整 URL。SSE 这类不走 call() 的长连接也必须用它，
+     * 否则远程模式下会被服务端 401（而且返回的是 JSON，读流立刻 EOF → 无限重连）。
+     */
+    fun authedUrl(path: String): String {
+        val b = base.trimEnd('/')
+        var full = b + path
+        if (token.isNotEmpty() && !isLoopback(b)) {
+            full += (if (path.contains('?')) "&" else "?") + "token=" + java.net.URLEncoder.encode(token, "UTF-8")
+        }
+        return full
+    }
+
+    /**
+     * 按路由给读超时：/api/play 与 /api/item 在后端要等下载中心建 Steam 会话
+     * （/api/play/meta 后端给了 110s），统一 25s 会让前端先放弃、后端却继续跑。
+     */
+    private fun readTimeoutFor(path: String): Int =
+        if (path.startsWith("/api/play/") || path.startsWith("/api/item")) 120000 else 25000
+
     suspend fun get(path: String): JSONObject = call("GET", path, null)
 
     suspend fun post(path: String, body: JSONObject? = null): JSONObject = call("POST", path, body)
 
     private suspend fun call(method: String, path: String, body: JSONObject?): JSONObject =
         withContext(Dispatchers.IO) {
-            val b = base.trimEnd('/')
             // 远程（非本机）请求必须带令牌，否则服务端直接 401
-            var full = b + path
-            if (token.isNotEmpty() && !isLoopback(b)) {
-                full += (if (path.contains('?')) "&" else "?") + "token=" + java.net.URLEncoder.encode(token, "UTF-8")
-            }
+            val full = authedUrl(path)
             val url = URL(full)
             val conn = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = method
                 connectTimeout = 8000
-                readTimeout = 25000
+                readTimeout = readTimeoutFor(path)
                 setRequestProperty("Accept", "application/json")
             }
             try {

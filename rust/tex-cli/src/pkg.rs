@@ -16,9 +16,7 @@
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 
-pub const MAGIC_PC: &str = "PKGV0024";
 pub const MAGIC_MOBILE: &str = "PKGM0020";
-pub const MAGIC_MOBILE_VIDEO: &str = "PKGM0014";
 
 /// 单条路径长度上限，与 JS 侧一致（超过就认为不是 PKG）
 const MAX_STRING: i32 = 8192;

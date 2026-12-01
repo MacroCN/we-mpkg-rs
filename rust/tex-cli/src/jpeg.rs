@@ -10,6 +10,10 @@ pub struct Image {
     pub data: Vec<u8>,
 }
 
+/// 单帧像素预算：8192×4096（8K 壁纸），超过直接拒绝。
+/// SOF 里的宽高完全来自输入（最大 65535），不设限就是 GiB 级分配。
+const MAX_PIXELS: usize = 8192 * 4096;
+
 const DCT_ZIGZAG: [usize; 64] = [
     0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20,
     13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59,
@@ -78,7 +82,6 @@ struct Component {
 
 struct Frame {
     progressive: bool,
-    precision: u8,
     scan_lines: usize,
     samples_per_line: usize,
     max_h: usize,
@@ -766,9 +769,21 @@ pub fn decode(data: &[u8]) -> Result<Image, String> {
                     return Err("JPEG 帧头截断".into());
                 }
                 let progressive = marker == 0xFFC2;
-                let precision = data[p];
                 let scan_lines = read_u16(data, p + 1)? as usize;
                 let samples_per_line = read_u16(data, p + 3)? as usize;
+                // SOF 里的宽高完全来自输入（最大 65535）：先卡预算再谈分配
+                if scan_lines == 0 || samples_per_line == 0 {
+                    return Err("JPEG 尺寸为零".into());
+                }
+                let pixels = samples_per_line
+                    .checked_mul(scan_lines)
+                    .ok_or_else(|| "JPEG 尺寸溢出".to_string())?;
+                if pixels > MAX_PIXELS {
+                    return Err(format!(
+                        "JPEG 尺寸过大（{}×{} = {} 像素，上限 {}）",
+                        samples_per_line, scan_lines, pixels, MAX_PIXELS
+                    ));
+                }
                 let count = data[p + 5] as usize;
                 p += 6;
                 let mut components = Vec::with_capacity(count);
@@ -794,7 +809,7 @@ pub fn decode(data: &[u8]) -> Result<Image, String> {
                     p += 3;
                 }
                 let mut f = Frame {
-                    progressive, precision, scan_lines, samples_per_line,
+                    progressive, scan_lines, samples_per_line,
                     max_h: 1, max_v: 1, mcus_per_line: 0, mcus_per_column: 0,
                     components,
                 };

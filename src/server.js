@@ -10,7 +10,6 @@ const { URL } = require('url');
 const configMod = require('./config');
 const { config, ensureDirs } = configMod;
 const workshop = require('./workshop');
-const packer = require('./pack');
 const packjob = require('./packjob');
 const dlhub = require('./dlhub');
 const cdn = require('./cdn');

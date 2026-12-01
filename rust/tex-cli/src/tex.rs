@@ -19,8 +19,6 @@ pub const TEX_R8: i32 = 9;
 pub const FLAG_IS_GIF: i32 = 4;
 pub const FLAG_IS_VIDEO: i32 = 32;
 pub const FREE_IMAGE_UNKNOWN: i32 = -1;
-pub const FREE_IMAGE_PNG: i32 = 13;
-pub const FREE_IMAGE_JPEG: i32 = 2;
 
 #[derive(Debug)]
 pub struct Mip {
@@ -36,24 +34,29 @@ pub struct Mip {
 pub struct Tex {
     pub format: i32,
     pub flags: i32,
-    pub texture_w: i32,
-    pub texture_h: i32,
     pub image_w: i32,
     pub image_h: i32,
     pub unk: u32,
     pub magic: String,
     pub image_format: i32,
-    pub video_mp4: i32,
     pub images: Vec<Vec<Mip>>,
     pub frames_start: usize,
-    pub size: usize,
 }
 
 fn read_nstring(buf: &[u8], off: usize) -> Result<(String, usize), String> {
+    // off 是从文件里逐段累加出来的：截断的 .tex 很容易让它越过 buf.len()，
+    // 而切片越界是 panic，叠加 panic = "abort" 会直接带走下载中心进程
+    if off > buf.len() {
+        return Err(format!("NString 起点越界: {} > {}", off, buf.len()));
+    }
     match buf[off..].iter().position(|&b| b == 0) {
         Some(i) => {
-            let s = String::from_utf8_lossy(&buf[off..off + i]).to_string();
-            Ok((s, off + i + 1))
+            let end = off.checked_add(i).ok_or_else(|| "NString 长度溢出".to_string())?;
+            if end > buf.len() {
+                return Err("NString 越界".into());
+            }
+            let s = String::from_utf8_lossy(&buf[off..end]).to_string();
+            Ok((s, end + 1))
         }
         None => Err("NString 缺少终止符".into()),
     }
@@ -148,7 +151,7 @@ fn parse_with(buf: &[u8], layout: MipLayout) -> Result<Tex, String> {
         return Err("TEX 头部尺寸非法".into());
     }
 
-    let (cm, mut off2) = read_nstring(buf, off)?;
+    let (cm, off2) = read_nstring(buf, off)?;
     off = off2;
     if !matches!(cm.as_str(), "TEXB0001" | "TEXB0002" | "TEXB0003" | "TEXB0004") {
         return Err(format!("未知的图片容器: {}", cm));
@@ -159,13 +162,12 @@ fn parse_with(buf: &[u8], layout: MipLayout) -> Result<Tex, String> {
         return Err(format!("图片数异常: {}", image_count));
     }
     let mut image_format = FREE_IMAGE_UNKNOWN;
-    let mut video_mp4 = 0;
     if cm == "TEXB0003" {
         image_format = i32_at(buf, off)?;
         off += 4;
     } else if cm == "TEXB0004" {
         image_format = i32_at(buf, off)?;
-        video_mp4 = i32_at(buf, off + 4)?;
+        let video_mp4 = i32_at(buf, off + 4)?;
         off += 8;
         if image_format == FREE_IMAGE_UNKNOWN && video_mp4 == 1 {
             image_format = 35; // FREE_IMAGE.MP4
@@ -192,9 +194,12 @@ fn parse_with(buf: &[u8], layout: MipLayout) -> Result<Tex, String> {
         let mut mips = Vec::new();
         for _ in 0..mip_count {
             if mip_v4 {
-                off += 8;
+                off = off.checked_add(8).ok_or_else(|| "V4 mip 头偏移溢出".to_string())?;
+                if off > buf.len() {
+                    return Err("V4 mip 头越界".into());
+                }
                 let (_cj, next) = read_nstring(buf, off)?;
-                off = next + 4;
+                off = next.checked_add(4).ok_or_else(|| "V4 mip 偏移溢出".to_string())?;
             }
             let width = i32_at(buf, off)?;
             let height = i32_at(buf, off + 4)?;
@@ -235,8 +240,8 @@ fn parse_with(buf: &[u8], layout: MipLayout) -> Result<Tex, String> {
     }
 
     Ok(Tex {
-        format, flags, texture_w, texture_h, image_w, image_h, unk,
-        magic: cm, image_format, video_mp4, images, frames_start: off, size: buf.len(),
+        format, flags, image_w, image_h, unk,
+        magic: cm, image_format, images, frames_start: off,
     })
 }
 

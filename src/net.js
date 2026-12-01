@@ -7,10 +7,6 @@
 const http = require('http');
 const https = require('https');
 const tls = require('tls');
-const fs = require('fs');
-const os = require('os');
-const path = require('path');
-const { execFile } = require('child_process');
 const { URL } = require('url');
 const { config, effectiveProxy } = require('./config');
 
@@ -265,10 +261,6 @@ async function getText(url, opts = {}) {
   return res.body.toString('utf8');
 }
 
-async function getBuffer(url, opts = {}) {
-  const res = await request(url, opts);
-  return res.body;
-}
 
 function formEncode(obj) {
   return Object.entries(obj)

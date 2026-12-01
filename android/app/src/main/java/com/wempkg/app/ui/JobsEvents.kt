@@ -15,19 +15,33 @@ fun jobsEvents(): Flow<JSONObject> = callbackFlow {
     var conn: HttpURLConnection? = null
     val worker = Thread {
         try {
-            conn = (URL(Api.base.trimEnd('/') + "/api/events").openConnection() as HttpURLConnection).apply {
+            conn = (URL(Api.authedUrl("/api/events")).openConnection() as HttpURLConnection).apply {
                 connectTimeout = 8000
                 readTimeout = 0 // 长连接，不设读超时
                 setRequestProperty("Accept", "text/event-stream")
             }
             val reader = conn!!.inputStream.bufferedReader()
+            var eventName = ""
             while (true) {
                 val line = reader.readLine() ?: break
-                if (line.startsWith("data:")) {
-                    val raw = line.removePrefix("data:").trim()
-                    if (raw.isNotEmpty()) {
-                        runCatching { JSONObject(raw) }.getOrNull()?.let { trySend(it) }
+                when {
+                    // SSE 是「event: / data: / 空行」一组三条。后端用 event: error 报
+                    // 「下载中心不可用」，不认这条会把 {"error":...} 当成任务快照推进 UI
+                    line.startsWith("event:") -> eventName = line.removePrefix("event:").trim()
+                    line.startsWith("data:") -> {
+                        val raw = line.removePrefix("data:").trim()
+                        if (raw.isNotEmpty()) {
+                            val obj = runCatching { JSONObject(raw) }.getOrNull()
+                            if (obj != null) {
+                                if (eventName == "error") {
+                                    close(IllegalStateException(obj.optString("error", "下载中心不可用")))
+                                    break
+                                }
+                                trySend(obj)
+                            }
+                        }
                     }
+                    line.isEmpty() -> eventName = ""
                 }
             }
         } catch (_: Throwable) {

@@ -1071,7 +1071,9 @@ fun ShopDetail(card: ShopItem, onClose: () -> Unit) {
             .mapNotNull { arr.optJSONObject(it) }
             .filter { it.str("itemId") == card.id }
         if (mine.isEmpty()) return@LaunchedEffect
-        val rank = mapOf("queued" to 5, "downloading" to 5, "packing" to 5, "paused" to 4, "failed" to 2, "cancelled" to 1, "done" to 0)
+        // 后端 state 只有 queued/downloading/packing/done/failed/cancelled；
+        // 「暂停」是布尔字段 paused，不是 state 值（这里曾写成 "paused" to 4，永远命中不到）
+        val rank = mapOf("queued" to 5, "downloading" to 5, "packing" to 5, "failed" to 2, "cancelled" to 1, "done" to 0)
         val best = mine.maxByOrNull { rank[it.str("state")] ?: 0 } ?: return@LaunchedEffect
         job = best.toDJob()
         jobId = best.str("id").ifEmpty { null }

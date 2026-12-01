@@ -60,10 +60,10 @@ object UpdateInstaller {
             }
             val c = conn ?: return@withContext null
             val total = c.contentLengthLong
+            var done = 0L
             c.inputStream.use { input ->
                 tmp.outputStream().use { out ->
                     val buf = ByteArray(64 * 1024)
-                    var done = 0L
                     var lastPct = -2
                     while (true) {
                         val n = input.read(buf)
@@ -77,6 +77,12 @@ object UpdateInstaller {
                         }
                     }
                 }
+            }
+            // 服务端提前断开时 read 会正常返回 -1（不抛异常），这里必须核对字节数，
+            // 否则半截 .part 会被 rename 成 .apk 交给安装器，表现就是「安装包解析失败」
+            if (total > 0 && done != total) {
+                tmp.delete()
+                return@withContext null
             }
             if (dest.exists()) dest.delete()
             if (!tmp.renameTo(dest)) {

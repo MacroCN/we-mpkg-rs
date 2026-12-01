@@ -29,9 +29,6 @@ const MAX_CONCURRENT = 3;
 function stateFile() {
   return path.join(config.CACHE_DIR, 'dlhub-state.json');
 }
-function infoFile() {
-  return path.join(config.CACHE_DIR, 'dlhub.json');
-}
 
 function writeJsonAtomic(file, obj) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -946,7 +943,6 @@ function hubJson(port, method, pathname, body, timeoutMs = 30000) {
   });
 }
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /**
  * 确保 hub 在跑：安卓端必须进程内起服务（手机上不能多进程）。

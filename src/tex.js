@@ -346,11 +346,6 @@ function videoPayload(tex) {
   };
 }
 
-/** 手机端建议的视频最长边上限（0 = 不限制；画质档位会在此基础上继续缩） */
-function videoMaxWidth(opts = {}) {
-  return videoUtil.videoMaxWidth(opts);
-}
-
 /**
  * 写「视频纹理」TEX（与官方/repkg 一致：TEXB0004 + imageFormat=-1 + videoMp4=0 + V3 mip，
  * mip 载荷整段就是 MP4）。Android 端认这种结构，且 texture 尺寸与视频一致。
@@ -379,8 +374,6 @@ function buildVideoTex({ format, flags, unk, width, height, mp4 }) {
 
 // ---- 图片解码（直通载荷）----
 // Rust 引擎是必需组件，PNG/JPEG 解码只有 Rust 一条路；失败就返回 null，调用方保留原文件。
-/** 最近一次解码失败的原因（供上层给用户看具体原因，而不是一句“无法解码”） */
-let lastDecodeError = '';
 
 /**
  * 解码 PNG 到直色 RGBA8（不做预乘）。尺寸从 IHDR 直接读（PNG 规定 IHDR 是第一个 chunk）。
@@ -394,10 +387,8 @@ function decodePng(buf) {
   const h = buf.readUInt32BE(20);
   if (!w || !h) return null;
   try {
-    lastDecodeError = '';
     return { width: w, height: h, data: rusttex.pngDecode(buf, w, h) };
   } catch (e) {
-    lastDecodeError = `PNG 解码失败: ${e.message || e}`;
     return null;
   }
 }
@@ -406,10 +397,8 @@ function decodePng(buf) {
 function decodeJpeg(buf) {
   try {
     const r = rusttex.jpegDecode(buf);
-    lastDecodeError = '';
     return { width: r.width, height: r.height, data: Buffer.from(r.data) };
   } catch (e) {
-    lastDecodeError = `JPEG 解码失败: ${e.message || e}`;
     return null;
   }
 }
@@ -934,11 +923,6 @@ function convertTexDir(dir, opts = {}) {
     onLog(`  纹理统计: 共 ${stats.total} 条，转换 ${stats.converted}（其中降采样 ${stats.downsampled}），保留 ${stats.kept}，视频 ${stats.video}，超预算 ${stats.budget}，失败 ${stats.failed}${stats.resumed ? `，续转跳过 ${stats.resumed}` : ''}`);
   }
   return { stats, warnings, outcomes, scale };
-}
-
-/** 兼容旧接口：把直通编码图物化成移动端 RGBA8（单文件） */
-function materializeTex(buf) {
-  return convertTexBuffer(buf, { preset: PRESETS.original });
 }
 
 module.exports = {

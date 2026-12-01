@@ -161,7 +161,7 @@ fun SettingsScreen(
     }
 
     Column(Modifier.fillMaxSize()) {
-        GlassHeader(t("设置","Settings"), "3.1.0-beta · Compose") {}
+        GlassHeader(t("设置","Settings"), com.wempkg.app.BuildConfig.VERSION_NAME + " · Compose") {}
         val d = settings
         if (d == null) {
             GlassHint(loadError ?: t("读取中…","Loading…"), Modifier.padding(16.dp)) {
