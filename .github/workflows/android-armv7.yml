@@ -1,11 +1,11 @@
 name: Android armv7
 
-# main 每次更新自动出一条 armv7（armeabi-v7a）包，发成预发布 Release。
+# 只在发版打 tag 时触发：一次 v<版本> 发布同时产出 arm64（release.yml）与 armv7（本流水线）。
 #
 # 为什么单开一条流水线而不并进 release.yml：
-#   - armv7 是兜底包（老设备 / 32 位设备），不该和 arm64 正式版的发版节奏绑死，
-#     也不该让 release.yml 的 tag 发布多等一轮 armv7 构建。
-#   - 两条流水线的产物、tag 命名、发版语义都不同，混在一起容易把 arm7 包
+#   - armv7 是兜底包（老设备 / 32 位设备），不该让 release.yml 的正式版发布多等一轮 32 位构建；
+#     两条流水线并行跑，arm64 正式版不会被 armv7 拖慢。
+#   - 两条流水线的产物、tag 命名、发版语义都不同，混在一起容易把 armv7 包
 #     误当正式版推给 /releases/latest 的存量用户。
 #
 # 与 release.yml 的对齐点：keystore 用同一套 secrets，assets 同步与打包方式一致，
@@ -21,11 +21,8 @@ name: Android armv7
 # 重新生成预编译包：bash tools/pack-armv7-prebuilt.sh <三个 .so 所在目录> <node 头文件目录>
 on:
   push:
-    branches: [main]
-    # 只改文档 / 发版说明时不必出包
-    paths-ignore:
-      - '**.md'
-      - 'docs/**'
+    # 只认发版 tag（v1.2.3 / v1.2.3-beta.1）；本流水线自己产出的 v<版本>-armv7 由 job 层的 if 挡掉
+    tags: ['v*']
   workflow_dispatch:
     inputs:
       publish:
@@ -40,9 +37,9 @@ on:
 permissions:
   contents: write
 
-# 同一个 ref 只跑一个，后来者取消前者（main 连续提交时不必每个都出包）
+# 同一版本只跑一个；重复触发（手动 + tag）时后来者取消前者
 concurrency:
-  group: armv7-${{ github.ref }}
+  group: armv7-${{ github.ref_name }}
   cancel-in-progress: true
 
 env:
@@ -58,6 +55,9 @@ jobs:
   armv7:
     name: armv7 APK
     runs-on: ubuntu-latest
+    # 本流水线自己产出的 v<版本>-armv7 tag 也会命中上面的 v* 触发条件，
+    # 这里挡掉，避免同一版本被反复构建
+    if: ${{ !endsWith(github.ref_name, '-armv7') }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -76,6 +76,13 @@ jobs:
       - name: Resolve version
         run: |
           V=$(node -p "require('./package.json').version")
+          # tag 触发时先对账：tag 必须是 v<package.json 版本>，否则两个包会挂着不同的版本号出去
+          if [ "${{ github.event_name }}" = "push" ]; then
+            if [ "${GITHUB_REF_NAME}" != "v${V}" ]; then
+              echo "::error::tag ${GITHUB_REF_NAME} 与 package.json 的 ${V} 不一致"
+              exit 1
+            fi
+          fi
           SUFFIX="${{ inputs.version_suffix }}"
           # 默认带 -armv7：应用内更新靠 versionName 里的这个标记认出 32 位包，
           # 也让 armv7 的 tag（v3.2.5-armv7）能被 /^v/ 正常解析成版本号
