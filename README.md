@@ -27,8 +27,8 @@
 
 | 产物 | 用途 |
 |---|---|
-| `we-mpkg-rs-android-*.apk` | 安卓安装包（arm64-v8a）；本分支只发布移动端 |
-| `we-mpkg-rs-android-armv7-*.apk` | 32 位 ARM 兜底包（armeabi-v7a）：main 每次更新由 `android-armv7` 流水线自动构建，发成 `armv7-v<版本>` 预发布；装不了 arm64 包的老设备用这个 |
+| `we-mpkg-rs-android-arm64-*.apk` | 安卓 64 位安装包（arm64-v8a，也就是 armv8）；本分支只发布移动端 |
+| `we-mpkg-rs-android-armv7-*.apk` | 32 位 ARM 兜底包（armeabi-v7a）：main 每次更新由 `android-armv7` 流水线自动构建，发成 `v<版本>-armv7` 预发布；装不了 arm64 包的老设备用这个 |
 
 发布页：<https://github.com/MacroCN/we-mpkg-rs/releases>
 

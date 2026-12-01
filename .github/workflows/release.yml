@@ -225,9 +225,9 @@ jobs:
             --key-pass "pass:$ANDROID_KEY_PASSWORD" \
             --ks-key-alias "$ANDROID_KEY_ALIAS" \
             --out output/_signed.apk output/_aligned.apk
-          cp output/_signed.apk "dist/we-mpkg-rs-android-${VERSION}.apk"
-          node tools/zipalign16.js "dist/we-mpkg-rs-android-${VERSION}.apk" --check
-          ls -lh "dist/we-mpkg-rs-android-${VERSION}.apk"
+          cp output/_signed.apk "dist/we-mpkg-rs-android-arm64-${VERSION}.apk"
+          node tools/zipalign16.js "dist/we-mpkg-rs-android-arm64-${VERSION}.apk" --check
+          ls -lh "dist/we-mpkg-rs-android-arm64-${VERSION}.apk"
 
       # Release 挂了也还能从 Actions 产物里把包捡回来
       - uses: actions/upload-artifact@v7
@@ -253,9 +253,9 @@ jobs:
           {
             printf '\n## 下载\n\n'
             if [ "$IS_BETA" = "1" ]; then
-              printf -- '- 安卓（测试版）：安装 `we-mpkg-rs-android-%s.apk`（arm64-v8a，覆盖安装保留登录凭据）\n\n' "$VERSION"
+              printf -- '- 安卓 64 位（arm64-v8a，测试版）：安装 `we-mpkg-rs-android-arm64-%s.apk`（覆盖安装保留登录凭据）\n\n' "$VERSION"
             else
-              printf -- '- 安卓：安装 `we-mpkg-rs-android-%s.apk`（arm64-v8a，覆盖安装保留登录凭据）\n\n' "$VERSION"
+              printf -- '- 安卓 64 位（arm64-v8a）：安装 `we-mpkg-rs-android-arm64-%s.apk`（覆盖安装保留登录凭据）\n\n' "$VERSION"
             fi
             printf '构建提交：%s\n' "$GITHUB_SHA"
           } >> dist/release-body.md

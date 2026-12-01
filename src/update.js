@@ -15,6 +15,23 @@ const API_LIST = `https://api.github.com/repos/${OWNER}/${REPO}/releases?per_pag
 // releases.atom 是公开网页源，不用 token、不限流，正式版和预发布都在里面。
 const FEED = `https://github.com/${OWNER}/${REPO}/releases.atom`;
 
+/**
+ * 当前包的 ABI。安卓 64 位 Node 报 arch 'arm64'，32 位报 'arm'；
+ * 桌面端（开发/调试）没有这个概念，走老命名的兜底。
+ * 发布产物按 ABI 分包：arm64 → we-mpkg-rs-android-arm64-<v>.apk，
+ * armv7 → we-mpkg-rs-android-armv7-<v>.apk（tag 带 -armv7 后缀）。
+ */
+const ABI = process.platform === 'android'
+  ? (process.arch === 'arm' ? 'armv7' : 'arm64')
+  : null;
+const TAG_ARMV7 = /-armv7$/i;
+/** armv7 只有预发布通道（tag 形如 v3.2.5-armv7），arm64 的正式版 tag 不带 -armv7 */
+const isForThisAbi = (r) => {
+  const armv7 = TAG_ARMV7.test(r.tag || '');
+  if (ABI === 'armv7') return armv7;
+  return !armv7;
+};
+
 let cached = null; // { at, data }
 const TTL_MS = 6 * 60 * 60 * 1000;
 
@@ -95,10 +112,12 @@ function pickAssets(assets) {
     size: a.size,
     url: a.browser_download_url,
   }));
+  // API 里有真实附件名，优先挑本机 ABI 的那一个（老版本还是不带 ABI 的老名字）
+  const byAbi = ABI ? list.find((a) => new RegExp(`-${ABI}-`, 'i').test(a.name)) : null;
   return {
     all: list,
     portable: list.find((a) => /portable.*\.zip$/i.test(a.name)) || null,
-    apk: list.find((a) => /\.apk$/i.test(a.name)) || null,
+    apk: byAbi || list.find((a) => /\.apk$/i.test(a.name)) || null,
     src: list.find((a) => /src.*\.zip$/i.test(a.name)) || null,
   };
 }
@@ -125,12 +144,42 @@ function decodeXml(s) {
     .replace(/&amp;/g, '&');
 }
 
-/** 按发布命名规则拼出 APK 直链（workflow 固定叫 we-mpkg-rs-android-<version>.apk） */
+/**
+ * 按发布命名规则拼出 APK 直链。命名是分 ABI 的：
+ *   we-mpkg-rs-android-arm64-<v>.apk   （release.yml）
+ *   we-mpkg-rs-android-armv7-<v>.apk  （android-armv7.yml，tag 带 -armv7）
+ * 3.2.5 及更早只发过 we-mpkg-rs-android-<v>.apk，作为兜底一起列出来，
+ * 由 resolveApk() 发一次 HEAD 确认到底哪个存在。
+ */
+function assetNames(version) {
+  const bare = String(version || '').replace(TAG_ARMV7, '');
+  const names = [];
+  if (ABI) names.push(`we-mpkg-rs-android-${ABI}-${bare}.apk`);
+  names.push(`we-mpkg-rs-android-${bare}.apk`);
+  return names;
+}
+
 function assetsForTag(tag, version) {
-  const name = `we-mpkg-rs-android-${version}.apk`;
-  const url = `https://github.com/${OWNER}/${REPO}/releases/download/${encodeURIComponent(tag)}/${name}`;
-  const list = [{ name, size: null, url }];
+  const list = assetNames(version).map((name) => ({
+    name,
+    size: null,
+    url: `https://github.com/${OWNER}/${REPO}/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(name)}`,
+  }));
   return { all: list, apk: list[0], portable: null, src: null };
+}
+
+/** 老包检查老版本时第一个候选可能不存在（那时候还叫 we-mpkg-rs-android-<v>.apk），HEAD 一次兜底 */
+async function resolveApk(assets) {
+  if (!assets || !assets.all || assets.all.length < 2) return assets;
+  for (const a of assets.all) {
+    try {
+      await net.request(a.url, { method: 'HEAD', timeout: 8000, cookie: false, retries: 0 });
+      return { ...assets, apk: a };
+    } catch {
+      // 404 就试下一个
+    }
+  }
+  return assets;
 }
 
 /** 网络抖动很常见（尤其手机挂着本地代理时），一次 CONNECT 超时不该直接判定「检查失败」 */
@@ -216,7 +265,9 @@ async function fetchBeta() {
   const body = await net.getText(API_LIST, { timeout: 12000, cookie: false });
   const list = JSON.parse(body);
   if (!Array.isArray(list)) throw new Error('releases list unavailable');
-  const betas = list.filter((r) => r.prerelease || /-beta\./i.test(r.tag_name || ''));
+  const betas = list
+    .filter((r) => r.prerelease || /-beta\./i.test(r.tag_name || ''))
+    .filter((r) => isForThisAbi({ tag: r.tag_name }));
   let best = null;
   betas.forEach((r) => {
     const v = String(r.tag_name || '').replace(/^v/i, '');
@@ -249,7 +300,8 @@ async function check({ force = false, channel = 'stable', current: clientVersion
   const declared = channel === 'beta' ? 'beta' : 'stable';
   // 自己就是测试版时一律按 beta 查：正式版不可能比同核心的 beta 新，
   // 否则装着 beta.N 的人停在稳定通道，只会看到「已是最新」，实际新 beta 一直在发
-  const ch = /-/.test(current) ? 'beta' : declared;
+  // armv7 包只有 -armv7 预发布，稳定通道里永远没有它的条目，也按 beta 查
+  const ch = /-/.test(current) || ABI === 'armv7' ? 'beta' : declared;
   if (!force && cached && cached.channel === ch && cached.current === current && Date.now() - cached.at < TTL_MS) {
     return cached.data;
   }
@@ -261,6 +313,9 @@ async function check({ force = false, channel = 'stable', current: clientVersion
   let feedCache = null;
   // atom 里两个通道的最新（beta 一定在前 10 条里；正式版可能被挤出去，只用来做「另一通道」提示）
   try { feedCache = await fetchFeed(); } catch { feedCache = null; }
+  // 只留跟本机 ABI 相关的条目：armv7 包看 -armv7，arm64 包把 -armv7 的预发布剔掉，
+  // 否则 32 位的包会被推到 64 位用户面前（装上去直接 INSTALL_FAILED_NO_MATCHING_ABIS）
+  if (feedCache) feedCache = feedCache.filter(isForThisAbi);
 
   if (ch === 'stable') {
     // atom 只有 9KB，先试它；正式版被 beta 挤出前 10 条时再走 releases/latest 网页（150KB）
@@ -314,6 +369,11 @@ async function check({ force = false, channel = 'stable', current: clientVersion
   }
   if (ch === 'stable' && !stableLatest && release) stableLatest = release.version;
   if (ch === 'beta' && !betaLatest && release) betaLatest = release.version;
+
+  // atom 分支的附件名是猜的（老包没有 ABI 后缀），HEAD 一次确认真实存在的那个，避免点了 404
+  if (release && release.assets && release.assets.all.length > 1) {
+    release = { ...release, assets: await resolveApk(release.assets) };
+  }
 
   const data = {
     channel: ch,

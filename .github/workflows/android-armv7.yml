@@ -33,7 +33,7 @@ on:
         type: boolean
         default: true
       version_suffix:
-        description: versionName 后缀（如 -armv7；留空则与 main 版本号一致）
+        description: versionName 后缀（默认 -armv7，用来和应用内更新的 armv7 通道对应）
         required: false
         default: ''
 
@@ -77,6 +77,9 @@ jobs:
         run: |
           V=$(node -p "require('./package.json').version")
           SUFFIX="${{ inputs.version_suffix }}"
+          # 默认带 -armv7：应用内更新靠 versionName 里的这个标记认出 32 位包，
+          # 也让 armv7 的 tag（v3.2.5-armv7）能被 /^v/ 正常解析成版本号
+          if [ -z "$SUFFIX" ]; then SUFFIX="-armv7"; fi
           echo "VERSION=$V" >> "$GITHUB_ENV"
           echo "APP_VERSION=${V}${SUFFIX}" >> "$GITHUB_ENV"
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
@@ -236,13 +239,14 @@ jobs:
           } >> dist/release-body.md
           cat dist/release-body.md
 
-      # tag 固定为 armv7-v<版本>：同一版本内 main 再更新会覆盖同名 release 的附件，
-      # 不会把 /releases/latest 抢走（prerelease + make_latest: false）
+      # tag 固定为 v<版本>-armv7（如 v3.2.5-armv7）：同一版本内 main 再更新会覆盖同名 release 的附件，
+      # 不会把 /releases/latest 抢走（prerelease + make_latest: false）；
+      # 应用内更新按 -armv7 后缀区分 32/64 位通道，不会把 32 位包推给 64 位用户
       - uses: softprops/action-gh-release@v3
         if: ${{ env.PUBLISH == 'true' }}
         with:
-          tag_name: armv7-v${{ env.VERSION }}
-          name: we-mpkg-rs ${{ env.VERSION }} (armv7)
+          tag_name: v${{ env.APP_VERSION }}
+          name: we-mpkg-rs ${{ env.APP_VERSION }} (armv7)
           prerelease: true
           make_latest: false
           body_path: dist/release-body.md
