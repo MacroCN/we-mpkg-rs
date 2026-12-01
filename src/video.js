@@ -144,7 +144,8 @@ function encoderArgs(ffmpeg) {
     // Android 预编译 ffmpeg 走 MediaCodec 硬件 H.264 编码，不依赖 libx264/GPL。
     return ['-c:v', 'h264_mediacodec', '-b:v', '4M', '-pix_fmt', 'yuv420p'];
   }
-  return ['-c:v', 'libx264', '-profile:v', 'baseline', '-pix_fmt', 'yuv420p', '-preset', 'medium', '-crf', '20'];
+  // 手机端看的是循环播放的短片，压到 6Mbps 上限就够；不设上限时雨帘这种高频画面能涨到 20Mbps
+  return ['-c:v', 'libx264', '-profile:v', 'baseline', '-pix_fmt', 'yuv420p', '-preset', 'medium', '-crf', '23', '-maxrate', '6M', '-bufsize', '12M'];
 }
 
 function runTranscode(ffmpeg, src, dst, width, height, target, opts = {}) {
@@ -154,6 +155,8 @@ function runTranscode(ffmpeg, src, dst, width, height, target, opts = {}) {
     '-an',
     '-vf', scaleFilter(width, height, target),
     ...encoderArgs(ffmpeg),
+    // frameOnly：码流被截断/解不开时的兜底，只取一帧编成 H.264（图层还在，但不再动）
+    ...(opts.frameOnly ? ['-frames:v', '1'] : []),
     '-movflags', '+faststart',
     dst,
   ], { stdio: ['ignore', 'ignore', 'pipe'], timeout: 10 * 60 * 1000, maxBuffer: 8 * 1024 * 1024 });

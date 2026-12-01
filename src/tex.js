@@ -24,6 +24,8 @@
  *      不能各自按自己的尺寸算，否则 8K 背景压到 2K、512 贴图仍原尺寸，图层缩放就对不上；
  *      法线/遮罩/LUT 这类数据图仍不做有损处理
  *   5) 写完后重新解析自己的输出做断言，通过才算转换成功
+ *   6) 视频图层一律写成「H.264 + IsVideoTexture 标志 + dec=0 的 mip」：缺标志会被当裸像素上传（整屏雪花），
+ *      AV1/WebM 多数手机没有解码器，被截断的 MP4 播到断点就没画面——这三种都不再「原样保留」，宁可重编码一份
  *
  * 容器格式：
  *   "TEXV0005\0" "TEXI0001\0"
@@ -372,6 +374,73 @@ function buildVideoTex({ format, flags, unk, width, height, mp4 }) {
   return Buffer.concat(parts);
 }
 
+/**
+ * 视频载荷体检：不调 ffmpeg，只看 MP4 box 结构判断「手机端会不会画错」。
+ *
+ * 手机端是拿 tex 头当像素声明用的：flags 里没有 IsVideoTexture(32)，它就把 mip 载荷
+ * 直接按 RGBA 上传。源包里确实存在这种写法（MP4 码流 + flags=2 + mip 声明成
+ * 1920×1080 裸像素，长度还正好等于一帧），H.264 字节被当像素采样出来就是整屏彩色雪花。
+ * 所以打包时必须自己认载荷，不能只信头。
+ *
+ * @returns {{isMp4:boolean,isWebm:boolean,codec:string,truncated:boolean}|null}
+ *   codec: stsd 里第一个样本条目的 fourcc（avc1/av01/hvc1/vp09…），取不到为空串
+ *   truncated: 顶层 box 声明长度超过实际字节，说明码流被砍过，播到断点就没画面
+ */
+function videoHealth(data) {
+  if (!data || data.length < 24) return null;
+  const isMp4 = data.subarray(4, 8).toString('latin1') === 'ftyp';
+  const isWebm = data.subarray(0, 4).equals(Buffer.from([0x1a, 0x45, 0xdf, 0xa3]));
+  if (!isMp4) return isWebm ? { isMp4: false, isWebm: true, codec: 'vp9', truncated: false } : null;
+
+  let p = 0;
+  let truncated = false;
+  let moov = null;
+  while (p + 8 <= data.length) {
+    let size = data.readUInt32BE(p);
+    let headLen = 8;
+    if (size === 1 && p + 16 <= data.length) { size = Number(data.readBigUInt64BE(p + 8)); headLen = 16; }
+    const type = data.subarray(p + 4, p + 8).toString('latin1');
+    if (size === 0) break;           // 铺到文件尾，正常收尾
+    if (size < headLen) break;       // 坏 box，后面的都不可信
+    if (p + size > data.length) { truncated = true; break; }
+    if (type === 'moov') moov = [p + headLen, p + size];
+    p += size;
+  }
+
+  let codec = '';
+  if (moov) {
+    const i = data.subarray(moov[0], moov[1]).indexOf('stsd');
+    if (i >= 0) {
+      // stsd: 4 字节 magic + 4 字节 version/flags + 4 字节 entryCount + 4 字节 entrySize + 4 字节 fourcc
+      const at = moov[0] + i + 16;
+      if (at + 4 <= data.length) codec = data.subarray(at, at + 4).toString('latin1').replace(/[^\x20-\x7e]/g, '');
+    }
+  }
+  return { isMp4: true, isWebm: false, codec, truncated };
+}
+
+/**
+ * 自校验：视频纹理写盘前重新解析，确认手机端真的会按视频渲染，而不是当裸像素上传。
+ */
+function verifyVideoTex(buf) {
+  const tex = parseTex(buf);
+  const { header, container, images } = tex;
+  if (container.magic !== 'TEXB0004') throw new Error(`输出容器不是 TEXB0004: ${container.magic}`);
+  if (container.imageFormat !== FREE_IMAGE.UNKNOWN || container.videoMp4 !== 0) throw new Error('输出被标成了 MP4 容器');
+  if (header.format !== TEX_FORMAT.RGBA8888) throw new Error(`输出格式不是 RGBA8888: ${header.format}`);
+  if (!(header.flags & TEX_FLAGS.IsVideoTexture)) throw new Error('输出缺少 IsVideoTexture 标志，手机端会把它当裸像素');
+  if (!images.length || !images[0].mips.length) throw new Error('输出没有图像数据');
+  const mip = images[0].mips[0];
+  if (mip.lz4 !== 0) throw new Error('视频 mip 不该是 LZ4');
+  if (mip.decompressedBytes) throw new Error('视频 mip 不该声明解压后字节数');
+  const health = videoHealth(mip.bytes);
+  if (!health || !health.isMp4) throw new Error('输出载荷不是 MP4');
+  if (health.codec !== 'avc1') throw new Error(`输出编码不是 H.264（${health.codec || '未知'}）`);
+  if (health.truncated) throw new Error('输出的 MP4 被截断');
+  if (header.textureWidth !== mip.width || header.textureHeight !== mip.height) throw new Error('输出纹理尺寸与视频尺寸不一致');
+  return true;
+}
+
 // ---- 图片解码（直通载荷）----
 // Rust 引擎是必需组件，PNG/JPEG 解码只有 Rust 一条路；失败就返回 null，调用方保留原文件。
 
@@ -447,11 +516,19 @@ function inspectTex(buf, opts = {}) {
   const video = videoPayload(tex);
   if (video) {
     const target = videoUtil.targetLongEdge(video.width, video.height, opts.preset, opts);
+    const health = videoHealth(video.data) || { codec: '', truncated: false };
+    // 手机端只认 tex 头：缺 IsVideoTexture 会把 MP4 码流当裸像素上传（整屏雪花），
+    // AV1/WebM 多数机器没有解码器，被截断的 MP4 播到断点就没画面。这三种都得重做，不能原样保留。
+    const needsRepair = (header.flags & TEX_FLAGS.IsVideoTexture) === 0
+      || health.truncated
+      || (health.isMp4 && health.codec && health.codec !== 'avc1');
     return {
-      route: target > 0 ? 'video-texture-shrink' : 'video-texture',
+      route: target > 0 || needsRepair ? 'video-texture-shrink' : 'video-texture',
       reason: target > 0
         ? `视频纹理 ${video.width}x${video.height}，当前画质档位将缩到最长边 ${target}px`
-        : '视频纹理（MP4 载荷，手机端可直接解码）',
+        : (needsRepair
+          ? `视频纹理 ${video.width}x${video.height}（${health.truncated ? 'MP4 被截断' : (health.codec || '编码未知')}），要按 H.264 重做一份`
+          : '视频纹理（H.264 载荷 + IsVideoTexture 标志，手机端可直接解码）'),
       pixels: 0, width: video.width, height: video.height, animated: true,
     };
   }
@@ -535,52 +612,88 @@ function verifyMobileTex(buf, expect = {}) {
 }
 
 /**
- * 把视频纹理按当前画质档位缩到目标最长边，再按官方结构重封装。
- * 转码失败/没有 ffmpeg 时原样保留（至少不会比原文件更差）。
+ * 把视频纹理重做成手机端能直接解的形式：H.264/yuv420p + IsVideoTexture 标志 + dec=0 的 mip。
+ *
+ * 高画质档不再「原样保留」——源包里缺标志、AV1 编码、被截断的 MP4 都会在手机上出花屏或
+ * 播到一半断掉，这三类一律重做（不用缩边时按原始最长边重编码）。
+ * 已经完好的 H.264 且不用缩边时只补 tex 头，码流一个字节都不动，也不依赖 ffmpeg。
  */
 function shrinkVideoTex(buf, info, opts = {}) {
   const tex = parseTex(buf);
   const video = videoPayload(tex);
   if (!video) return { changed: false, route: 'video-texture', reason: '视频载荷异常，原样保留' };
-  const target = videoUtil.targetLongEdge(video.width, video.height, opts.preset, opts);
-  if (!target) return { changed: false, route: 'video-texture', reason: '当前画质档位无需缩小视频纹理' };
+  const health = videoHealth(video.data) || { codec: '', truncated: false };
+  const missingFlag = (tex.header.flags & TEX_FLAGS.IsVideoTexture) === 0;
+  const naturalLong = Math.max(video.width, video.height);
+  const target = videoUtil.targetLongEdge(video.width, video.height, opts.preset, opts) || naturalLong;
+  const flags = (tex.header.flags & ~TEX_FLAGS.IsGif) | TEX_FLAGS.IsVideoTexture;
+  const format = tex.header.format;
+  const unk = tex.header.unk;
+
+  // 码流是完好的 H.264、又不需要缩边：只补头
+  if (!health.truncated && health.codec === 'avc1' && target >= naturalLong) {
+    const out = buildVideoTex({ format, flags, unk, width: video.width, height: video.height, mp4: video.data });
+    try {
+      verifyVideoTex(out);
+    } catch (e) {
+      return { changed: false, route: 'keep-video', reason: `视频头重写校验失败，原样保留（${e.message}）` };
+    }
+    return {
+      changed: true,
+      bytes: out,
+      route: 'video-texture-header',
+      reason: missingFlag ? '视频纹理补齐 IsVideoTexture 标志（码流未动）' : '视频纹理头已规范化（码流未动）',
+      width: video.width,
+      height: video.height,
+    };
+  }
+
   const ffmpeg = videoUtil.findFfmpeg(opts);
   if (!ffmpeg) {
     return {
       changed: false,
       route: 'keep-video-noffmpeg',
-      reason: `视频纹理 ${video.width}x${video.height} 需要缩到 ${target}px，但没找到 ffmpeg，只能原样保留 —— ${require('./ffmpeg').missingHelpShort()}`,
+      reason: `视频纹理 ${video.width}x${video.height} 需要重做成 H.264，但没找到 ffmpeg，只能原样保留 —— ${require('./ffmpeg').missingHelpShort()}`,
     };
   }
-  try {
-    const res = videoUtil.transcodeBuffer(video.data, {
-      width: video.width, height: video.height, target, ffmpeg, opts,
-    });
-    if (!res || !res.mp4) throw new Error('转码没有产出 MP4');
-    const dims = { width: res.width, height: res.height };
-    const out = buildVideoTex({
-      format: tex.header.format,
-      flags: tex.header.flags, // 保留 IsVideoTexture(32) 与 ClampUVs(2)
-      unk: tex.header.unk,
-      width: dims.width,
-      height: dims.height,
-      mp4: res.mp4,
-    });
-    return {
-      changed: true,
-      bytes: out,
-      route: 'video-texture-shrink',
-      reason: `视频纹理 ${video.width}x${video.height} -> ${dims.width}x${dims.height}（H.264/yuv420p，手机端兼容）`,
-      width: dims.width,
-      height: dims.height,
-    };
-  } catch (e) {
-    const msg = String((e && e.message) || e).split('\n')[0];
-    const tail = /ETIMEDOUT|timed out/i.test(msg) ? '（转码超时）' : '';
-    return { changed: false, route: 'keep-video-transcode-failed', reason: `视频转码失败，原样保留${tail}（${msg}）` };
-  }
-}
 
+  let lastError = '';
+  let res = null;
+  let frameOnly = false;
+  for (const mode of [false, true]) {
+    try {
+      res = videoUtil.transcodeBuffer(video.data, {
+        width: video.width, height: video.height, target, ffmpeg, opts: { ...opts, frameOnly: mode },
+      });
+      if (res && res.mp4) { frameOnly = mode; break; }
+    } catch (e) {
+      res = null;
+      lastError = String((e && e.message) || e).split('\n')[0];
+    }
+  }
+  if (!res || !res.mp4) {
+    const tail = /ETIMEDOUT|timed out/i.test(lastError) ? '（转码超时）' : '';
+    return { changed: false, route: 'keep-video-transcode-failed', reason: `视频转码失败，原样保留${tail}（${lastError || '没有产出 MP4'}）` };
+  }
+
+  const dims = { width: res.width, height: res.height };
+  const out = buildVideoTex({ format, flags, unk, width: dims.width, height: dims.height, mp4: res.mp4 });
+  try {
+    verifyVideoTex(out);
+  } catch (e) {
+    return { changed: false, route: 'keep-video', reason: `视频输出校验失败，原样保留（${e.message}）` };
+  }
+  return {
+    changed: true,
+    bytes: out,
+    route: frameOnly ? 'video-texture-frame' : 'video-texture-shrink',
+    reason: frameOnly
+      ? `视频纹理 ${video.width}x${video.height} 的码流${health.truncated ? '被截断' : '解不开'}，退化成单帧 H.264（图层保留，画面静止）`
+      : `视频纹理 ${video.width}x${video.height} -> ${dims.width}x${dims.height}（H.264/yuv420p，手机端兼容）`,
+    width: dims.width,
+    height: dims.height,
+  };
+}
 /**
  * 判断一份纹理能否整包交给 rust-tex（目录转换里用来批量收集任务）。
  * 与 convertTexBuffer 的路由条件保持一致：非直通图 / 直通 PNG、JPEG / 动图 GIF。
@@ -594,6 +707,10 @@ function rustPacketJob(buf, opts, info) {
   // 命中不了的（俄文/中文文件名、截图、无名贴图）不该被当成数据图锁死原尺寸。
   if (semantic === 'unknown') semantic = 'color';
   const animated = (tex.header.flags & TEX_FLAGS.IsGif) !== 0;
+  // 视频纹理（包括被写成裸 RGBA 坏头的那种）一律不让路给 rust-tex：那边只认像素，
+  // 会把 H.264/AV1 码流当 RGBA 上传（手机端整屏雪花），或直接判"载荷不足"丢掉修复机会。
+  // 让给 convertTexBuffer 的视频分支统一规范化：补 IsVideoTexture、转 H.264、必要时只留一帧。
+  if ((tex.header.flags & TEX_FLAGS.IsVideoTexture) !== 0 || videoPayload(tex)) return null;
   const scale = (!animated && semantic !== 'data')
     ? (typeof opts.scale === 'number' ? opts.scale : uniformScale(Math.max(tex.header.imageWidth, tex.header.imageHeight), preset))
     : 1;
@@ -926,9 +1043,9 @@ function convertTexDir(dir, opts = {}) {
 }
 
 module.exports = {
-  parseTex, classify, isMobileCompatible, inspectTex, convertTexBuffer, convertTexDir,
+  parseTex, classify, isMobileCompatible, inspectTex, convertTexBuffer, convertTexDir, rustPacketJob,
   verifyMobileTex, buildVideoTex, videoPayload, semanticOf, presetOf, PRESETS,
   decodePng, decodeJpeg,
-  FREE_IMAGE, TEX_FORMAT, TEX_FLAGS,
+  FREE_IMAGE, TEX_FORMAT, TEX_FLAGS, videoHealth, verifyVideoTex,
 };
 
