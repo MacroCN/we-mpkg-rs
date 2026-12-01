@@ -57,7 +57,7 @@ object Api {
     }
 
     /**
-     * 按路由给读超时：/api/play/* 与 /api/item 在后端要等下载中心建 Steam 会话
+     * 按路由给读超时：/api/play 与 /api/item 在后端要等下载中心建 Steam 会话
      * （/api/play/meta 后端给了 110s），统一 25s 会让前端先放弃、后端却继续跑。
      */
     private fun readTimeoutFor(path: String): Int =
