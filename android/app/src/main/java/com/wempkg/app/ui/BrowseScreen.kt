@@ -70,7 +70,6 @@ import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.Image
 import androidx.compose.ui.draw.blur
-import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
@@ -886,7 +885,6 @@ private fun WorkshopPreview(
         painter = painter,
         contentDescription = null,
         contentScale = contentScale,
-        filterQuality = FilterQuality.High,
         modifier = modifier
             .onSizeChanged { widthPx = it.width }
             .then(if (blurDp > 0f) Modifier.blur(blurDp.dp) else Modifier),
