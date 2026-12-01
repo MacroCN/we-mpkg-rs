@@ -456,7 +456,7 @@ async function main() {
   if (!cmd || cmd === 'help' || cmd === '--help') {
     console.log(`we-mpkg — 浏览 Wallpaper Engine 创意工坊并导出手机版 .mpkg
 
-  serve    启动网页界面（默认 http://localhost:${config.PORT}）
+  serve    启动 API 服务（默认 http://localhost:${config.PORT}，无网页界面）
   dlhub    只启动下载中心（独立进程，默认 http://127.0.0.1:${require('../src/dlhub').DEFAULT_PORT}）
   browse   搜索/浏览创意工坊
   info     查看条目详情

@@ -6,7 +6,6 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const { spawn } = require('child_process');
 const { URL } = require('url');
 const configMod = require('./config');
 const { config, ensureDirs } = configMod;
@@ -186,16 +185,6 @@ async function hub() {
   return hubReady;
 }
 
-const MIME = {
-  '.html': 'text/html; charset=utf-8',
-  '.js': 'application/javascript; charset=utf-8',
-  '.css': 'text/css; charset=utf-8',
-  '.json': 'application/json; charset=utf-8',
-  '.svg': 'image/svg+xml',
-  '.png': 'image/png',
-  '.jpg': 'image/jpeg',
-  '.ico': 'image/x-icon',
-};
 
 function json(res, code, obj) {
   const body = JSON.stringify(obj);
@@ -260,7 +249,6 @@ const server = http.createServer(async (req, res) => {
   const pn = u.pathname;
   try {
     if (guardRequest(req, res, u, pn)) return;
-    if (pn === '/api/tags') return json(res, 200, { tags: workshop.POPULAR_TAGS });
     if (pn === '/api/filters') {
       try {
         const groups = await workshop.getFilters({ force: u.searchParams.get('force') === '1' });
@@ -447,15 +435,6 @@ const server = http.createServer(async (req, res) => {
       });
     }
     // 自动更新：查 GitHub 最新 Release（默认 6 小时缓存，?force=1 强制刷新）
-    if (pn === '/api/engine' && req.method === 'GET') {
-      // 只是探测，不发请求也不改任何状态；打包日志里还会打一条本次实际用的引擎
-      try {
-        const info = require('./rusttex').info();
-        return json(res, 200, { ok: true, ...info });
-      } catch (e) {
-        return json(res, 200, { ok: false, engine: 'JS', error: e.message });
-      }
-    }
     if (pn === '/api/update/check') {
       try {
         const data = await require('./update').check({
@@ -742,27 +721,6 @@ const server = http.createServer(async (req, res) => {
       } catch (e) {
         res.writeHead(502);
         return res.end(`下载中心不可用：${e.message}`);
-      }
-    }
-    // 桌面端「打开所在文件夹」：只允许在输出/下载目录里定位，避免被当成任意路径打开器
-    if (pn === '/api/reveal' && req.method === 'POST') {
-      const body = await readJsonBody(req);
-      if (!body.path) return json(res, 400, { error: '缺少 path' });
-      const target = path.resolve(String(body.path));
-      const roots = [config.OUTPUT_DIR, config.DOWNLOAD_DIR].map((p) => path.resolve(p));
-      const inside = roots.some((r) => target === r || target.startsWith(r + path.sep));
-      if (!inside) return json(res, 403, { error: '只能打开输出目录里的文件' });
-      if (!fs.existsSync(target)) return json(res, 404, { error: '文件不存在（可能已被移动或清理）' });
-      const isDir = fs.statSync(target).isDirectory();
-      try {
-        if (process.platform === 'darwin') {
-          spawn('open', isDir ? [target] : ['-R', target], { detached: true, stdio: 'ignore' }).unref();
-        } else {
-          spawn('xdg-open', [isDir ? target : path.dirname(target)], { detached: true, stdio: 'ignore' }).unref();
-        }
-        return json(res, 200, { ok: true, dir: isDir ? target : path.dirname(target) });
-      } catch (e) {
-        return json(res, 500, { error: `打开文件夹失败：${e.message}` });
       }
     }
     if (pn === '/api/outputs') {
