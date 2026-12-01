@@ -1,0 +1,275 @@
+package com.wempkg.app.ui
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import com.wempkg.app.ApkProvider
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
+
+/**
+ * 应用内更新包的下载。
+ *
+ * 之前这段逻辑写在设置页的 `rememberCoroutineScope()` 里：一离开设置页组合就被撤销，
+ * 下载连同进度一起没了，用户看到的就是「切个页面进度归零」。现在挪到这个单例里，
+ * 生命周期跟着进程走，页面只是观察者——切走再切回来，进度条还在原地继续涨。
+ *
+ * 顺带做了两件必须做的事：
+ *  • 断点续传：`.part` 不删，下次带 `Range: bytes=N-` 接着下（GitHub 的 release 资产是 302
+ *    到对象存储，两边都支持 Range）。服务端不认 Range 返回 200 时自动退回从头下。
+ *  • 完成通知：下完发一条可点击的通知，点一下直接进系统安装器，不用再回设置页找按钮。
+ */
+object UpdateDownloader {
+
+    /** 下载状态。percent < 0 表示总大小未知（服务端没给 Content-Length） */
+    data class State(
+        val running: Boolean = false,
+        val percent: Int = -1,
+        val done: Long = 0L,
+        val total: Long = 0L,
+        val version: String = "",
+        val fileName: String = "",
+        /** 这次是从 .part 接着下的（界面据此提示「已续传」） */
+        val resumedFrom: Long = 0L,
+        val file: File? = null,
+        val error: String? = null,
+    ) {
+        val mbText: String
+            get() = if (total > 0) "%.1f/%.1f MB".format(done / 1048576.0, total / 1048576.0)
+            else "%.1f MB".format(done / 1048576.0)
+    }
+
+    private const val CHANNEL_ID = "wempkg-update"
+    private const val NOTIFY_ID = 2001
+    private const val NOTIFY_DONE_ID = 2002
+    private const val CONNECT_TIMEOUT = 20000
+    private const val READ_TIMEOUT = 20000
+
+    /** 进程级作用域：页面来去都不影响它 */
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var job: Job? = null
+
+    /** Compose 可观察状态，设置页直接读 */
+    var state by mutableStateOf(State())
+        private set
+
+    /** 已有同一版本的完整包（上次下完没装）：不必重下 */
+    fun existing(context: Context, fileName: String): File? {
+        val f = File(ApkProvider.updateDir(context), fileName)
+        return f.takeIf { it.isFile && it.length() > 1024 * 1024 }
+    }
+
+    fun start(context: Context, url: String, fileName: String, version: String) {
+        if (state.running) return
+        val app = context.applicationContext
+        val part = File(ApkProvider.updateDir(app), "$fileName.part")
+        val resumeFrom = if (part.isFile) part.length() else 0L
+        state = State(running = true, percent = 0, version = version, fileName = fileName, resumedFrom = resumeFrom)
+        notifyProgress(app, version, 0, 0, 0)
+        job = scope.launch {
+            val result = runCatching { fetch(app, url, fileName, version) }
+            result.fold(
+                onSuccess = { file ->
+                    state = state.copy(running = false, percent = 100, file = file, done = file.length(), total = file.length())
+                    cancelProgress(app)
+                    notifyDone(app, version, file)
+                },
+                onFailure = { e ->
+                    // 网络抖动/用户中途取消都保留 .part：下次点下载就是断点续传
+                    val kept = if (part.isFile && part.length() > 0) part.length() else 0L
+                    state = state.copy(running = false, error = describe(e), resumedFrom = kept)
+                    cancelProgress(app)
+                },
+            )
+        }
+    }
+
+    fun cancel(context: Context) {
+        job?.cancel()
+        job = null
+        state = state.copy(running = false, error = "已取消")
+        cancelProgress(context.applicationContext)
+    }
+
+    private fun fetch(app: Context, url: String, fileName: String, version: String): File {
+        val dir = ApkProvider.updateDir(app)
+        if (!dir.exists()) dir.mkdirs()
+        val dest = File(dir, fileName)
+        val part = File(dir, "$fileName.part")
+        var startAt = if (part.isFile) part.length() else 0L
+
+        var conn = openFollowRedirects(url, startAt)
+        var code = conn.responseCode
+        // 服务端不认 Range（返回 200 而不是 206）：这条连接是从头开始的，把 .part 清掉重下
+        if (startAt > 0 && code == HttpURLConnection.HTTP_OK) {
+            startAt = 0L
+            if (part.exists()) part.delete()
+        } else if (code == 416) {
+            // 已经下全了（Range 越界）：直接用现成的
+            conn.disconnect()
+            if (part.renameTo(dest)) return dest
+            part.copyTo(dest, overwrite = true); part.delete(); return dest
+        }
+        if (code != HttpURLConnection.HTTP_OK && code != HttpURLConnection.HTTP_PARTIAL) {
+            conn.disconnect()
+            throw IllegalStateException("HTTP $code")
+        }
+
+        val bodyLen = conn.contentLengthLong
+        val total = if (bodyLen > 0) startAt + bodyLen else -1L
+        var done = startAt
+        state = state.copy(done = done, total = total, resumedFrom = startAt)
+        notifyProgress(app, version, if (total > 0) ((done * 100) / total).toInt() else -1, done, total)
+
+        var lastNotify = 0L
+        var lastPct = -2
+        conn.inputStream.use { input ->
+            java.io.FileOutputStream(part, startAt > 0).use { out ->
+                val buf = ByteArray(64 * 1024)
+                while (true) {
+                    val n = input.read(buf)
+                    if (n <= 0) break
+                    out.write(buf, 0, n)
+                    done += n
+                    val pct = if (total > 0) ((done * 100) / total).toInt() else -1
+                    state = state.copy(done = done, total = total, percent = pct)
+                    // 通知一秒最多刷一次，别把系统通知栏打爆
+                    val now = System.currentTimeMillis()
+                    if (pct != lastPct && now - lastNotify > 1000) {
+                        lastPct = pct
+                        lastNotify = now
+                        notifyProgress(app, version, pct, done, total)
+                    }
+                }
+            }
+        }
+        conn.disconnect()
+
+        // 长度对不上 = 服务端提前断流：保留 .part 供续传，别把它当成功
+        if (total > 0 && done != total) throw IllegalStateException("连接中断（$done/$total）")
+        if (part.length() <= 0) throw IllegalStateException("下载为空")
+        if (dest.exists()) dest.delete()
+        if (!part.renameTo(dest)) {
+            part.copyTo(dest, overwrite = true)
+            part.delete()
+        }
+        return dest
+    }
+
+    /** 自己跟 302（GitHub → 对象存储），并把 Range 一起带过去 */
+    private fun openFollowRedirects(url: String, startAt: Long): HttpURLConnection {
+        var target = url
+        var hops = 0
+        while (true) {
+            val c = URL(target).openConnection() as HttpURLConnection
+            c.instanceFollowRedirects = false
+            c.connectTimeout = CONNECT_TIMEOUT
+            c.readTimeout = READ_TIMEOUT
+            c.setRequestProperty("User-Agent", "we-mpkg-rs-updater")
+            c.setRequestProperty("Accept", "application/octet-stream")
+            if (startAt > 0) c.setRequestProperty("Range", "bytes=$startAt-")
+            c.connect()
+            val code = c.responseCode
+            if (code in 300..399) {
+                val loc = c.getHeaderField("Location")
+                c.disconnect()
+                if (loc.isNullOrBlank() || ++hops > 5) throw IllegalStateException("重定向异常")
+                target = if (loc.startsWith("http")) loc else URL(URL(target), loc).toString()
+                continue
+            }
+            return c
+        }
+    }
+
+    private fun describe(e: Throwable): String = when (e) {
+        is kotlinx.coroutines.CancellationException -> "已取消"
+        is java.net.SocketTimeoutException -> "连接超时（已保留进度，可继续下载）"
+        is java.net.UnknownHostException -> "无法连接 GitHub（检查网络/加速器）"
+        else -> e.message ?: e.javaClass.simpleName
+    }
+
+    // ---- 通知 ----
+
+    private fun ensureChannel(context: Context) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        val nm = context.getSystemService(NotificationManager::class.java) ?: return
+        if (nm.getNotificationChannel(CHANNEL_ID) != null) return
+        val ch = NotificationChannel(CHANNEL_ID, "应用更新", NotificationManager.IMPORTANCE_LOW)
+        ch.setDescription("更新包下载进度与下载完成提示")
+        ch.setShowBadge(true)
+        nm.createNotificationChannel(ch)
+    }
+
+    private fun builder(context: Context): Notification.Builder =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) Notification.Builder(context, CHANNEL_ID)
+        else @Suppress("DEPRECATION") Notification.Builder(context)
+
+    private fun notifyProgress(context: Context, version: String, pct: Int, done: Long, total: Long) {
+        runCatching {
+            ensureChannel(context)
+            val text = if (total > 0) "%.1f/%.1f MB".format(done / 1048576.0, total / 1048576.0)
+            else "%.1f MB".format(done / 1048576.0)
+            val b = builder(context)
+                .setSmallIcon(android.R.drawable.stat_sys_download)
+                .setContentTitle("正在下载 $version")
+                .setContentText(text)
+                .setOnlyAlertOnce(true)
+                .setOngoing(true)
+            if (pct >= 0) b.setProgress(100, pct, false) else b.setProgress(0, 0, true)
+            context.getSystemService(NotificationManager::class.java)
+                ?.notify(NOTIFY_ID, b.build())
+        }
+    }
+
+    private fun cancelProgress(context: Context) {
+        runCatching { context.getSystemService(NotificationManager::class.java)?.cancel(NOTIFY_ID) }
+    }
+
+    /** 下完发一条可点的通知：直接进系统安装器 */
+    private fun notifyDone(context: Context, version: String, file: File) {
+        runCatching {
+            ensureChannel(context)
+            val intent = installIntent(context, file)
+            val pi = PendingIntent.getActivity(
+                context, NOTIFY_DONE_ID, intent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            val b = builder(context)
+                .setSmallIcon(android.R.drawable.stat_sys_download_done)
+                .setContentTitle("$version 下载完成")
+                .setContentText("点这里安装；也可以在设置页点「安装」")
+                .setAutoCancel(true)
+                .setContentIntent(pi)
+            context.getSystemService(NotificationManager::class.java)
+                ?.notify(NOTIFY_DONE_ID, b.build())
+        }
+    }
+
+    /** 没有「安装未知应用」权限时先跳到授权页，否则直接拉起安装器 */
+    private fun installIntent(context: Context, file: File): Intent {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+            && !context.packageManager.canRequestPackageInstalls()
+        ) {
+            return Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${context.packageName}"))
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return Intent(Intent.ACTION_VIEW)
+            .setDataAndType(ApkProvider.uriFor(file), "application/vnd.android.package-archive")
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+}
