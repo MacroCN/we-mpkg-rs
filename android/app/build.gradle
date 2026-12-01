@@ -17,8 +17,13 @@ android {
         // 否则应用内检查更新只看到 "3.2.2"，会被判成「比同核心的 beta 更高」，永远查不到更新
         versionName(project.findProperty('appVersionName')?.toString() ?: "3.2.4")
         versionCode(project.findProperty('appVersionCode')?.toString()?.toInt() ?: 168)
+        // ABI 可由命令行注入：-Pabis=armeabi-v7a（或 -Pabis=arm64-v8a,armeabi-v7a）。
+        // 不传时保持默认 arm64-v8a，CI 现有流程不受影响。
         ndk {
-            abiFilters 'arm64-v8a'
+            abiFilters.addAll(
+                (project.findProperty('abis')?.toString() ?: 'arm64-v8a')
+                    .split(',')*.trim().findAll { it }
+            )
         }
     }
 
