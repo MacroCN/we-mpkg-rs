@@ -37,6 +37,9 @@ jobs:
   android:
     name: Android APK & Release
     runs-on: ubuntu-latest
+    # armv7 流水线自己产出的 v<版本>-armv7 tag 也是 v 开头，这里挡掉，
+    # 免得 32 位包的 tag 又触发一条 arm64 构建
+    if: ${{ !endsWith(github.ref_name, '-armv7') }}
     steps:
       # 手动触发时按输入的 tag 取源码，tag 触发时就是该 tag 本身
       - uses: actions/checkout@v7
