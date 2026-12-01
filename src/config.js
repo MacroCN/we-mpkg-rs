@@ -119,7 +119,6 @@ const config = {
   DOWNLOAD_DIR: env('WE_MPKG_DOWNLOAD_DIR') || path.join(ROOT, 'downloads'),
   OUTPUT_DIR: DEFAULT_OUTPUT_DIR,
   LOG_DIR: path.join(ROOT, 'logs'),
-  PUBLIC_DIR: path.join(ROOT, 'public'),
   PROXY: DEFAULT_PROXY,
   PROXY_DEFAULT: DEFAULT_PROXY,
   /** 可选：Steam Web API key，用于 IPublishedFileService/QueryFiles 检索 */

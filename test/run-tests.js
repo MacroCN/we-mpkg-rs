@@ -1764,11 +1764,6 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
   });
 
   console.log('\n[19] 桌面下载中心：保存 .mpkg 的链接');
-  test('主页面浮层的保存链接必须走主服务 /api/file/<id>', () => {
-    const s = fs.readFileSync(path.join(__dirname, '..', 'public', 'dlcenter.js'), 'utf8');
-    assert.ok(s.includes('href="/api/file/'), '应该指向主服务转发接口');
-    assert.ok(!s.includes('href="api/hub/file/'), '不能再用下载中心端口上的相对路径（在主页面会 404）');
-  });
 
   console.log('\n[20] 代理设置 / 错误人话');
   test('代理字符串规范化：补 scheme、拒绝 socks', () => {
@@ -1810,17 +1805,6 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
     assert.strictEqual(typeof info.proxy, 'string');
   });
 
-  test('不再写死 7890：代理提示跟随系统 / VPN', () => {
-    const js = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'), 'utf8');
-    const html = fs.readFileSync(path.join(__dirname, '..', 'public', 'index.html'), 'utf8');
-    const srv = fs.readFileSync(path.join(__dirname, '..', 'src', 'server.js'), 'utf8');
-    assert.ok(!/placeholder="http:\/\/127\.0\.0\.1:7890"/.test(html), '输入框不能再把 7890 当默认值');
-    assert.ok(js.includes('function proxyHintText'), '设置页提示应该按「手动 / 系统代理 / VPN / 直连」区分');
-    assert.ok(js.includes('proxyVpn'), 'VPN 已连接时要有对应文案');
-    assert.ok(!/'http:\/\/127\.0\.0\.1:7890'/.test(srv.split('hint:')[1].slice(0, 200)), '检索失败提示不该让用户去填固定端口');
-    assert.ok(srv.includes('defaultProxy: redactProxy(configMod.effectiveProxy())'), '设置接口要返回「实际生效的代理」');
-    assert.ok(srv.includes('systemNet: configMod.systemNetInfo()'));
-  });
 
   test('安卓外壳把系统代理/VPN 状态写给 Node', () => {
     const dir = path.join(__dirname, '..', 'android', 'app', 'src', 'main', 'java', 'com', 'wempkg', 'app');
@@ -1838,16 +1822,6 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
     assert.ok(manifest.includes('ACCESS_NETWORK_STATE'), '读网络状态需要权限');
   });
 
-  test('设置页必须有代理输入 / 测试按钮，后端有 /api/proxy/test', () => {
-    const html = fs.readFileSync(path.join(__dirname, '..', 'public', 'index.html'), 'utf8');
-    assert.ok(html.includes('id="proxyInput"'));
-    assert.ok(html.includes('id="testProxy"'));
-    const srv = fs.readFileSync(path.join(__dirname, '..', 'src', 'server.js'), 'utf8');
-    assert.ok(srv.includes("'/api/proxy/test'"));
-    assert.ok(srv.includes('configMod.setProxy'));
-    const js = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'), 'utf8');
-    assert.ok(js.includes('async function testProxyConn'));
-  });
 
   console.log('\n[21] 凭据加密');
   test('securestore 写入后文件不含明文，读回来一致', () => {
@@ -2013,19 +1987,6 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
     }
   });
 
-  test('前端有批量下载、兼容性块、设备推荐与更新入口', () => {
-    const html = fs.readFileSync(path.join(__dirname, '..', 'public', 'index.html'), 'utf8');
-    for (const id of ['batchBar', 'batchStart', 'd-compat', 'd-device', 'checkUpdate']) {
-      assert.ok(html.includes(`id="${id}"`), `缺少 #${id}`);
-    }
-    const js = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'), 'utf8');
-    assert.ok(js.includes('async function startBatch'));
-    assert.ok(js.includes('function renderCompat'));
-    assert.ok(js.includes('function detectDevice'));
-    assert.ok(js.includes('async function checkUpdate'));
-    assert.ok(js.includes("d.release.assets.apk"), '安卓应使用 APK 资产直链');
-    assert.ok(js.includes('openExternal(link.href)'), 'APK 直链应交给系统浏览器打开');
-  });
   test('GitHub Actions 打 tag 自动构建 APK 并发布', () => {
     const wf = fs.readFileSync(path.join(__dirname, '..', '.github', 'workflows', 'release.yml'), 'utf8');
     assert.match(wf, /tags:\s*\n\s*- 'v\*'/);
@@ -2154,171 +2115,11 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
     assert.strictEqual(err.code, 'WEB_NO_MPKG');
   });
 
-  test('前端「下载原始资源」：Web 按钮置灰，结果走打开文件；设置页旧选项已移除', () => {
-    const html = fs.readFileSync(path.join(__dirname, '..', 'public', 'index.html'), 'utf8');
-    assert.ok(html.includes('id="d-raw"'), '缺少「下载原始资源」勾选项');
-    assert.ok(!html.includes('id="rawOnly"'), '设置页的「只下载原始文件」应已删除');
-    const js = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'), 'utf8');
-    assert.ok(js.includes('function isWebItem'), '应能按 tags 识别 web 条目');
-    assert.ok(js.includes("tr('webNoMpkg')"), 'Web 条目应提示不支持 mpkg');
-    assert.ok(js.includes('raw: rawMode'), '提交任务时应带上 raw 开关');
-    assert.ok(!js.includes("mode: webMode"), '旧的 mode=web 分支应已移除');
-    assert.ok(js.includes('result.rawExport'), '结果区应能识别原始资源包');
-    assert.ok(js.includes('openFile'), '安卓端应改成打开文件');
-    const dlc = fs.readFileSync(path.join(__dirname, '..', 'public', 'dlcenter.js'), 'utf8');
-    assert.ok(dlc.includes("act === 'openfile'"), '下载中心也应有打开文件动作');
-    // 原始资源判定已收进共用模块 joblib.js（dlcenter 与 downloads 页面都读它）
-    const jl = fs.readFileSync(path.join(__dirname, '..', 'public', 'joblib.js'), 'utf8');
-    assert.ok(jl.includes('result.rawExport'), '原始资源判定应在 joblib 里');
-    assert.ok(dlc.includes('J.view'), '浮层应复用 joblib 的任务视图');
-    const dlpage = fs.readFileSync(path.join(__dirname, '..', 'public', 'downloads.js'), 'utf8');
-    assert.ok(dlpage.includes('J.view'), '独立下载中心页也应复用同一份任务视图');
-  });
 
-  test('任务视图统一：状态/阶段/动作/指纹只在 joblib 里维护', () => {
-    const jl = fs.readFileSync(path.join(__dirname, '..', 'public', 'joblib.js'), 'utf8');
-    for (const q of ['function view(', 'function aggregate(', 'function fingerprint(', "act: 'retry-node'", "act: 'relogin'", "act: 'reveal'", 'function errorKind(']) {
-      assert.ok(jl.includes(q), `joblib 缺少 ${q}`);
-    }
-    // 两套 UI 不能再各自维护一份状态文案表（那正是暂停指纹漏判的来源）
-    const dlc = fs.readFileSync(path.join(__dirname, '..', 'public', 'dlcenter.js'), 'utf8');
-    const dlpage = fs.readFileSync(path.join(__dirname, '..', 'public', 'downloads.js'), 'utf8');
-    assert.ok(!dlc.includes('STATE_TEXT = {') && !dlpage.includes('STATE_TEXT = {'), '状态文案表不该再复制一份');
-    assert.ok(!dlc.includes('PHASE_TEXT = {') && !dlpage.includes('PHASE_TEXT = {'), '阶段文案表不该再复制一份');
-  });
 
-  test('进度条分层：下载层一直在，打包层只在打包阶段出现', () => {
-    require(path.join(__dirname, '..', 'public', 'joblib.js'));
-    const J = globalThis.WE_JOBS;
-    assert.ok(J, 'joblib 应挂到 globalThis');
 
-    const downloading = { id: '1', state: 'downloading', progress: { phase: 'download', percent: 62, dlPercent: 62, packPercent: 0, bytes: 45, total: 72 } };
-    const v1 = J.view(downloading, { zh: true });
-    assert.strictEqual(v1.dlPct, 62);
-    assert.strictEqual(v1.packPct, null, '下载阶段不该有打包层');
-    assert.ok(!v1.bar.includes('class="pack"'), '下载阶段不该画深色层');
-    assert.strictEqual(J.aggregate([downloading]).pct, 62, '下载阶段顶栏不该被未开始的打包层拉低一半');
 
-    const packing = { id: '2', state: 'packing', progress: { phase: 'convert', percent: 43, dlPercent: 100, packPercent: 43, bytes: 72, total: 72 } };
-    const v2 = J.view(packing, { zh: true });
-    assert.strictEqual(v2.dlPct, 100, '打包阶段下载层锁 100');
-    assert.strictEqual(v2.packPct, 43);
-    assert.ok(v2.bar.includes('class="pack"'), '打包阶段要画出深色覆盖层');
-    assert.ok(v2.bar.includes('layered'), '两层结构要带 layered 类');
-    assert.strictEqual(v2.stateText, '打包中');
 
-    // state 还停在 downloading、但 phase 已经进打包：前端也要认出来
-    const mixed = { id: '3', state: 'downloading', progress: { phase: 'convert', percent: 20, dlPercent: 100, packPercent: 20 } };
-    const v3 = J.view(mixed, { zh: true });
-    assert.strictEqual(v3.packPct, 20, 'phase 进入打包就该显示打包层');
-    assert.strictEqual(v3.stateText, '打包中');
-
-    const done = { id: '4', state: 'done', progress: { percent: 100, dlPercent: 100, packPercent: 100 } };
-    const v4 = J.view(done, { zh: true });
-    assert.strictEqual(v4.pct, 100);
-    assert.strictEqual(v4.packPct, null, '完成后收掉深色层，整条恢复成完成色');
-  });
-
-  test('触摸不粘滞：hover 只给真鼠标，触屏走按下反馈并释放焦点', () => {
-    const read = (p) => fs.readFileSync(path.join(__dirname, '..', 'public', p), 'utf8');
-    const styles = ['style.css', 'dlcenter.css', 'downloads.css'].map(read);
-
-    // 1) 所有 :hover 规则都必须待在「真鼠标」媒体查询里，否则触屏点完会一直高亮
-    for (const css of styles) {
-      const hoverRules = css.split('\n').filter((l) => l.includes(':hover') && !l.trim().startsWith('/*'));
-      for (const line of hoverRules) {
-        const idx = css.indexOf(line);
-        const before = css.slice(0, idx);
-        const openIdx = before.lastIndexOf('@media (hover: hover) and (pointer: fine)');
-        assert.ok(openIdx >= 0, `hover 规则必须包进真鼠标媒体查询：${line.trim()}`);
-        // 媒体查询块在规则之前且还没闭合
-        const opened = (before.slice(openIdx).match(/\{/g) || []).length;
-        const closed = (before.slice(openIdx).match(/\}/g) || []).length;
-        assert.ok(opened > closed, `hover 规则落在了媒体查询外面：${line.trim()}`);
-      }
-    }
-
-    // 2) 触屏要有等价的按下反馈（:active），不然点完毫无反馈
-    for (const css of styles) assert.ok(css.includes(':active'), '缺少触屏按下反馈 :active');
-
-    // 3) 两个页面都要在 touchend 后释放焦点
-    for (const js of ['app.js', 'downloads.js']) {
-      const src = read(js);
-      assert.ok(src.includes("addEventListener('touchend'"), `${js} 缺少 touchend 处理`);
-      assert.ok(src.includes('activeElement') && src.includes('.blur()'), `${js} 触摸抬起后没有释放焦点`);
-      assert.ok(src.includes("tag === 'INPUT'"), `${js} 不该 blur 输入框`);
-    }
-
-    // 4) 全局 touch-action，去掉按下态的延迟
-    assert.ok(read('style.css').includes('touch-action: manipulation'), '缺少 touch-action: manipulation');
-
-    // 5) 下载中心拖拽：丢捕获要收手，否则面板会跟着之后的手指走
-    const dlc = read('dlcenter.js');
-    assert.ok(dlc.includes("'lostpointercapture'"), 'dlcenter.js 缺少 lostpointercapture 兜底');
-  });
-
-  test('设置界面视觉统一：tab 等高、控件同高、间距同节奏', () => {
-    const css = fs.readFileSync(path.join(__dirname, '..', 'public', 'style.css'), 'utf8');
-    const rule = (sel) => {
-      // 只认行首的选择器，避免 ".status .hint {" 抢走 ".hint {" 的匹配
-      const esc = sel.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const m = new RegExp('\\n' + esc + ' ?\\{').exec(css);
-      assert.ok(m, `找不到规则 ${sel}`);
-      const start = m.index + m[0].length;
-      return css.slice(start, css.indexOf('}', start));
-    };
-
-    // 1) tab 高度写死 + 单行居中，选中态只加粗不改尺寸
-    const tab = rule('.tabs .tab');
-    assert.ok(/height:\s*40px/.test(tab), 'tab 必须有固定高度');
-    assert.ok(/line-height:\s*38px/.test(tab), 'tab 行高要扣掉 2px 选中下划线');
-    assert.ok(/white-space:\s*nowrap/.test(tab), 'tab 文案不能换行');
-    assert.ok(/text-overflow:\s*ellipsis/.test(tab), 'tab 过长要走省略号而不是撑高');
-    assert.ok(/flex:\s*1 1 0/.test(tab) && /min-width:\s*0/.test(tab), 'tab 要能均分且允许收缩');
-    assert.ok(!/padding:\s*9px/.test(tab), '不要再用上下 padding 撑高度');
-
-    // 2) 表单标签行与输入框高度固定，避免不同字段高度不一致
-    assert.ok(/line-height:\s*18px/.test(rule('.field span')), '字段标签要做成固定 18px 行');
-    const input = rule('.field input');
-    assert.ok(/height:\s*40px/.test(input), '输入框固定 40px 高');
-    assert.ok(/padding:\s*0 12px/.test(input), '输入框不再用上下 padding 撑高度');
-
-    // 3) 单选行与按钮同高，行内容垂直居中
-    assert.ok(/min-height:\s*44px/.test(rule('.radio-row')), '单选行要给最小高度');
-    assert.ok(/align-items:\s*center/.test(rule('.row')), '按钮行要垂直居中');
-    assert.ok(/align-items:\s*center/.test(rule('.primary')), '主按钮文字要垂直居中，和 ghost 一致');
-
-    // 4) 提示文案统一行高，段落高度不再随内容忽高忽低
-    assert.ok(/line-height:\s*1\.5/.test(rule('.hint')), '提示文案统一 1.5 行高');
-  });
-
-  test('前端 8 项：顶栏任务条 / 卡片直达 / 类型徽标 / 设置分 tab / 打开文件夹', () => {
-    const html = fs.readFileSync(path.join(__dirname, '..', 'public', 'index.html'), 'utf8');
-    for (const id of ['hubCount', 'hubPct', 'hubBar', 'settingsTabs']) {
-      assert.ok(html.includes(`id="${id}"`), `缺少 #${id}`);
-    }
-    for (const tab of ['account', 'network', 'output', 'display', 'about']) {
-      assert.ok(html.includes(`data-tab="${tab}"`), `缺少设置 tab ${tab}`);
-      assert.ok(html.includes(`id="tab-${tab}"`), `缺少设置面板 tab-${tab}`);
-    }
-    // 设置弹窗里重复的 <hr> 已经删掉：账号/网络/输出/关于之间靠 tab 分隔
-    const hrs = (html.match(/<hr \/>/g) || []).length;
-    assert.strictEqual(hrs, 1, '设置弹窗里只应保留网络页里的那一条分隔线');
-
-    const js = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'), 'utf8');
-    for (const q of ['function typeOf(', 'type-badge', 'data-act="quickdl"', 'async function quickDownload', 'function switchSettingsTab', 'function syncQualitySelect', 'function setCardPicked']) {
-      assert.ok(js.includes(q), `app.js 缺少 ${q}`);
-    }
-
-    const srv = fs.readFileSync(path.join(__dirname, '..', 'src', 'server.js'), 'utf8');
-    assert.ok(srv.includes("'/api/reveal'"), '后端应提供 /api/reveal');
-    assert.ok(srv.includes('只能打开输出目录里的文件'), 'reveal 必须限制在输出/下载目录内');
-
-    const dlc = fs.readFileSync(path.join(__dirname, '..', 'public', 'dlcenter.js'), 'utf8');
-    assert.ok(dlc.includes('renderPill'), '顶栏任务条应由浮层模块更新');
-    assert.ok(!dlc.includes("createElement('div');\n    pill"), '右下角小药丸应由顶栏任务条取代');
-    assert.ok(dlc.includes("api('api/cdn/test'"), '换节点重试前应强制重新测速');
-  });
 
   console.log('\n[23] 安全：Host 白名单 / id 数字校验 / JSON Content-Type');
 
@@ -2368,10 +2169,8 @@ test('多版本并存：本地端口不写死，RS 版与主线错开', () => {
   assert.ok(cli.includes("args['hub-port']"), 'CLI 要认 --hub-port');
   assert.ok(cli.includes('process.env.WE_MPKG_DLHUB_PORT'), 'CLI 要在 require server 前设好 hub 端口');
 
-  // 下载中心页面（跑在 hub 端口上）以前写死 3090 拼主界面地址，必须改成向 hub 问
-  const dl = fs.readFileSync(path.join(root, 'public/downloads.js'), 'utf8');
-  assert.ok(!dl.includes(':3090'), 'downloads.js 不许写死主界面端口');
-  assert.ok(dl.includes('api/hub/info'), 'downloads.js 要从 hub 拿主界面端口');
+  // 3.2 起 web 页面（public/）已移除，端口只走 /api/*、界面在 Compose 里
+
   const dh = fs.readFileSync(path.join(root, 'src/dlhub.js'), 'utf8');
   assert.ok(dh.includes("pn === '/api/hub/info'") && dh.includes('mainPort'), 'dlhub 要提供 /api/hub/info 并带上 mainPort');
   const srv = fs.readFileSync(path.join(root, 'src/server.js'), 'utf8');
@@ -2426,11 +2225,8 @@ test('所有入口都接了 guard（server / dlhub / packjob / workshop / CLI / 
   for (const bad of ['', '../x', 'exec', 'retry-node']) assert.strictEqual(guard.isValidJobAction(bad), false, `动作 ${bad} 不该放行`);
   assert.ok(srv.includes('isValidJobAction'), '主服务要白名单任务动作');
   assert.ok(dl.includes('isValidJobAction'), '下载中心要白名单任务动作');
-  const php = read('public/index.html');
-  assert.ok(!php.includes('d-audio'), '「保留音频」勾选项应已删除');
-  const js = read('public/app.js');
-  assert.ok(!js.includes('d-audio') && !js.includes('keepAudio,'), '前端不应再读音频勾选项');
-  assert.ok(js.includes('preserveAudio: isWebItem(it)') && js.includes('preserveAudio: rawMode'), '音频由 raw 模式决定');
+
+
   const pack = read('src/pack.js');
   assert.ok(pack.includes('sceneHasAudioReactive'), '有音频交互时要自动保留音频');
 });
@@ -2934,7 +2730,7 @@ test('手写解码器模糊自检：变异样本只报错，不 panic', () => {
   }
 })();
 
-test('src / tools / public 下的 JS 不能带 UTF-8 BOM（只有 .ps1 需要 BOM）', () => {
+test('src / tools 下的 JS 不能带 UTF-8 BOM（只有 .ps1 需要 BOM）', () => {
   const root = path.join(__dirname, '..');
   const bad = [];
   const walk = (d) => {
@@ -2946,7 +2742,7 @@ test('src / tools / public 下的 JS 不能带 UTF-8 BOM（只有 .ps1 需要 BO
       if (head[0] === 0xEF && head[1] === 0xBB && head[2] === 0xBF) bad.push(path.relative(root, p).split(path.sep).join('/'));
     }
   };
-  for (const d of ['src', 'tools', 'public']) walk(path.join(root, d));
+  for (const d of ['src', 'tools']) walk(path.join(root, d));
   assert.deepStrictEqual(bad, [], `这些 JS 文件带 BOM（Node 能容忍但没必要）：${bad.join(', ')}`);
 });
 
@@ -2957,73 +2753,7 @@ test('cachegc 的临时目录保留份数容得下 3 并发', () => {
   assert.ok(cachegc.DEFAULT.tempKeepNewest >= 4, `tempKeepNewest=${cachegc.DEFAULT.tempKeepNewest}，至少要 4`);
 });
 
-test('深浅色：三态切换、跟随系统、颜色全部走语义令牌', () => {
-  const root = path.join(__dirname, '..');
-  const html = fs.readFileSync(path.join(root, 'public', 'index.html'), 'utf8');
-  for (const id of ['themeBtn', 'tab-display']) {
-    assert.ok(html.includes(`id="${id}"`) || html.includes(`data-tab="display"`), `index.html 缺少 ${id}`);
-  }
-  assert.ok(html.includes('data-tab="display"'), '设置里要有「显示」tab');
-  for (const v of ['auto', 'light', 'dark']) {
-    assert.ok(html.includes(`name="themeMode" value="${v}"`), `缺少 ${v} 单选`);
-  }
-  // 首屏防闪：data-theme 必须在样式表之前定好
-  const bootAt = html.indexOf("prefers-color-scheme");
-  const cssAt = html.indexOf('style.css?v=');
-  assert.ok(bootAt > 0 && bootAt < cssAt, '主题引导脚本要排在样式表之前');
 
-  const js = fs.readFileSync(path.join(root, 'public', 'app.js'), 'utf8');
-  for (const q of ['function applyTheme', 'function initTheme', 'function cycleTheme', 'function resolveTheme', 'THEME_MODE_KEY']) {
-    assert.ok(js.includes(q), `app.js 缺少 ${q}`);
-  }
-  assert.ok(js.includes("matchMedia('(prefers-color-scheme: dark)')"), '要监听系统深浅色变化');
-  assert.ok(js.includes('Android.setTheme'), '安卓端要同步状态栏图标');
-  assert.ok(/const SETTINGS_TABS = \['account', 'network', 'output', 'display', 'about'\]/.test(js), '设置 tab 顺序要含 display');
-
-  // 颜色令牌：两套主题 + 组件里不许再出现硬编码色值（令牌区之后）
-  const css = fs.readFileSync(path.join(root, 'public', 'style.css'), 'utf8');
-  assert.ok(/:root\[data-theme="light"\]/.test(css), '缺少浅色令牌块');
-  const marker = css.indexOf('/* ---- theme tokens end ---- */');
-  assert.ok(marker > 0, '缺少令牌区结束标记');
-  const body = css.slice(marker);
-  assert.strictEqual((body.match(/#[0-9a-fA-F]{3,8}/g) || []).length, 0, '组件规则里不能再写死颜色（要用 var(--token)）');
-  assert.strictEqual((body.match(/rgba?\(/g) || []).length, 0, '组件规则里不能再写死 rgba');
-  for (const f of ['dlcenter.css', 'downloads.css']) {
-    const text = fs.readFileSync(path.join(root, 'public', f), 'utf8');
-    assert.strictEqual((text.match(/#[0-9a-fA-F]{3,8}/g) || []).length, 0, `${f} 还有硬编码颜色`);
-  }
-  // 安卓原生侧要接主题
-  const java = fs.readFileSync(path.join(root, 'android', 'app', 'src', 'main', 'java', 'com', 'wempkg', 'app', 'MainActivity.java'), 'utf8');
-  assert.ok(java.includes('public void setTheme(final boolean dark)'), 'MainActivity 要提供 setTheme 桥');
-  // 「跟随系统」：安卓主题固定，WebView 的 prefers-color-scheme 恒为浅色，必须由原生报 uiMode
-  assert.ok(java.includes('public boolean isNightMode()'), 'MainActivity 要提供 isNightMode 桥');
-  assert.ok(java.includes('UI_MODE_NIGHT_MASK'), '要读系统 uiMode');
-  assert.ok(java.includes('onConfigurationChanged'), '系统切深浅色要通知网页');
-  assert.ok(js.includes('window.Android.isNightMode'), 'app.js 的跟随系统要优先问原生');
-  assert.ok(html.includes('Android.isNightMode'), '首屏引导脚本也要问原生，否则加载瞬间会闪');
-  const manifest = fs.readFileSync(path.join(root, 'android', 'app', 'src', 'main', 'AndroidManifest.xml'), 'utf8');
-  assert.ok(/configChanges="[^"]*uiMode/.test(manifest), 'Activity 要接 uiMode，切深浅色时不重建 WebView');
-});
-
-test('关于页显示当前版本，启动时自动检查更新并提示', () => {
-  const root = path.join(__dirname, '..');
-  const html = fs.readFileSync(path.join(root, 'public', 'index.html'), 'utf8');
-  for (const id of ['aboutVersion', 'updateBanner', 'updateBannerText', 'updateBannerGo', 'updateBannerClose']) {
-    assert.ok(html.includes(`id="${id}"`), `index.html 缺少 #${id}`);
-  }
-  const js = fs.readFileSync(path.join(root, 'public', 'app.js'), 'utf8');
-  for (const q of ['function autoCheckUpdate', 'function renderAboutVersion', 'function showUpdateBanner', 'aboutVersionLabel']) {
-    assert.ok(js.includes(q), `app.js 缺少 ${q}`);
-  }
-  assert.ok(/autoCheckUpdate\(\);/.test(js), 'init 里要调用自动检查');
-  assert.ok(js.includes("api('/api/update/check')"), '启动检查走 6 小时缓存接口，不要 force');
-  assert.ok(!/autoCheckUpdate[\s\S]{0,200}update\/check\?force=1/.test(js), '启动检查不该强制刷新');
-  // 服务端本来就有这个接口，返回 current / latest / hasUpdate
-  const srv = fs.readFileSync(path.join(root, 'src', 'server.js'), 'utf8');
-  assert.ok(srv.includes("'/api/update/check'"));
-  const upd = require('../src/update');
-  assert.strictEqual(upd.currentVersion(), require('../package.json').version, '关于页版本号要跟 package.json 一致');
-});
 
 /** 极简 zip 读取：只支持 deflate/store，够用来核对 assets 里的 JS 是不是最新的 */
 function readZipEntries(buf) {
@@ -3059,7 +2789,7 @@ test('安卓 assets 里的 JS 必须与仓库源码一致（防止提交旧 zip�
   const zipPath = path.join(root, 'android', 'app', 'src', 'main', 'assets', 'nodejs-project.zip');
   assert.ok(fs.existsSync(zipPath), '缺少 nodejs-project.zip：安卓 assets 必须要有一份 JS');
   const entries = readZipEntries(fs.readFileSync(zipPath));
-  const dirs = ['bin', 'src', 'public'];
+  const dirs = ['bin', 'src'];
   let checked = 0;
   for (const [name, data] of entries) {
     if (!dirs.some((d) => name.startsWith(d + '/'))) continue;
@@ -3079,39 +2809,6 @@ test('安卓 assets 里的 JS 必须与仓库源码一致（防止提交旧 zip�
   assert.ok(video.includes('function tempRoot'), 'assets 里的 video.js 缺少 tempRoot 修复');
 });
 
-test('首启引导：向导 + 主界面提示条（权限/输出目录/登录/加速器）', () => {
-  const root = path.join(__dirname, '..');
-  const html = fs.readFileSync(path.join(root, 'public', 'index.html'), 'utf8');
-  for (const id of ['onboardBanner', 'onboardBannerText', 'onboardBannerGo', 'onboardBannerClose']) {
-    assert.ok(html.includes(`id="${id}"`), `index.html 缺少 #${id}`);
-  }
-  const js = fs.readFileSync(path.join(root, 'public', 'app.js'), 'utf8');
-  for (const q of ['function maybeShowOnboardHint', 'function closeOnboardHint', 'window.WE_SET_OUTPUT',
-                   'onboardText', 'onboardGo', 'ONBOARD_KEY']) {
-    assert.ok(js.includes(q), `app.js 缺少 ${q}`);
-  }
-  assert.ok(js.includes('加速器'), '提示文案要提到加速器');
-  // 中英文表都要有，否则界面上会直接显示 onboardText 这种键名
-  const zhBlock = js.slice(js.indexOf('zh: {'), js.indexOf('en: {'));
-  const enBlock = js.slice(js.indexOf('en: {'));
-  for (const block of [zhBlock, enBlock]) {
-    for (const key of ['onboardText:', 'onboardGo:']) {
-      assert.ok(block.includes(key), `i18n 表缺少 ${key}`);
-    }
-  }
-  // 已登录不该弹，关掉后不再弹
-  assert.ok(/if \(!bar \|\| state.loggedIn\) return;/.test(js), '已登录时不显示首启提示');
-  const java = fs.readFileSync(path.join(root, 'android', 'app', 'src', 'main', 'java', 'com', 'wempkg', 'app', 'MainActivity.java'), 'utf8');
-  for (const q of ['onboardPanel', 'btnOnboardStorage', 'btnOnboardDir', 'btnOnboardDone',
-                   '"onboarded"', 'refreshOnboardState', 'pushOnboardOutput',
-                   'btnStorage.setVisibility(onboarded ? View.VISIBLE : View.GONE)']) {
-    assert.ok(java.includes(q), `MainActivity 缺少 ${q}`);
-  }
-  const xml = fs.readFileSync(path.join(root, 'android', 'app', 'src', 'main', 'res', 'layout', 'activity_main.xml'), 'utf8');
-  for (const id of ['onboardPanel', 'onboardPermText', 'onboardDirText', 'btnOnboardStorage', 'btnOnboardDir', 'btnOnboardDone']) {
-    assert.ok(xml.includes(`"@+id/${id}"`), `activity_main.xml 缺少 ${id}`);
-  }
-});
 
 test('ffmpeg 候选：只认自备新版与随 APK 的原生库', () => {
   const video = require('../src/video');
@@ -3160,41 +2857,7 @@ test('发版说明集中在 release-notes/，根目录不再散落', () => {
   assert.ok(!ci.includes('[ -f "RELEASE-NOTES-${VERSION}.txt" ]'), '不能再从根目录取');
 });
 
-test('首次登录后页面要自己刷新：不掐轮询、重取配置、重抓列表', () => {
-  const js = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'), 'utf8');
-  // 关设置页不能把登录轮询掐掉（手机上点完登录就关抽屉是常态）
-  const close = js.slice(js.indexOf('function closeSettings()'), js.indexOf('function closeSettings()') + 400);
-  assert.ok(!close.includes('clearTimeout(state.loginPoll)'), '关闭设置页不应中断登录轮询');
-  // 登录完成后的收尾
-  assert.ok(js.includes('async function afterLoginDone'), '登录完成要有统一的收尾函数');
-  const after = js.slice(js.indexOf('async function afterLoginDone'), js.indexOf('async function afterLoginDone') + 1200);
-  assert.ok(after.includes('refreshAuthState'), '要重新拉 /api/config 而不是只改本地变量');
-  assert.ok(after.includes('load()'), '登录后要用账号范围重抓列表');
-  // 点下载前再确认一次，避免「后台已登录、页面还显示未登录」
-  assert.ok(js.includes('async function ensureLoggedIn'), '点下载前要问一次服务端登录态');
-  for (const fn of ['async function quickDownload', 'async function startBatch', 'async function startDownload']) {
-    const body = js.slice(js.indexOf(fn), js.indexOf(fn) + 900);
-    assert.ok(body.includes('ensureLoggedIn'), `${fn} 要先确认登录态`);
-  }
-  assert.ok(js.includes("addEventListener('visibilitychange'"), '从后台回来要刷新登录态');
-  // 服务端：没有进行中的登录时按磁盘凭据回答，别一律 idle
-  const srv = fs.readFileSync(path.join(__dirname, '..', 'src', 'server.js'), 'utf8');
-  const status = srv.slice(srv.indexOf("'/api/login/status'"), srv.indexOf("'/api/login/status'") + 900);
-  assert.ok(status.includes("hasToken ? 'done' : 'idle'"), '登录状态接口要根据 token 判断已登录');
-});
 
-test('重开详情页要接回该壁纸的下载进度与日志', () => {
-  const js = fs.readFileSync(path.join(__dirname, '..', 'public', 'app.js'), 'utf8');
-  // 关抽屉只是停轮询，任务还在下载中心里跑；重开时不能从空白开始
-  const open = js.slice(js.indexOf('function openDetail'), js.indexOf('function openDetail') + 1600);
-  assert.ok(open.includes('restoreItemJob(id)'), '打开详情页要按 itemId 恢复任务');
-  assert.ok(js.includes('async function restoreItemJob'), '要有按 itemId 找回任务的函数');
-  const fn = js.slice(js.indexOf('async function restoreItemJob'), js.indexOf('async function restoreItemJob') + 900);
-  assert.ok(fn.includes('itemId'), '要按 itemId 匹配，不能只认当前页面的 jobId');
-  assert.ok(fn.includes("api('/api/jobs')"), '要从服务端任务列表里找，重启 App 后也能恢复');
-  assert.ok(fn.includes('applyProgress') && fn.includes('pollJob'), '恢复后要立刻画进度并继续轮询');
-  assert.ok(/queued:\s*5/.test(fn) && /done:\s*0/.test(fn), '同一壁纸有多条记录时进行中的优先');
-});
 
 test('脚本里不留开发机绝对路径：node / 工具链 / 调试脚本都自动探测', () => {
   const root = path.join(__dirname, '..');
@@ -3355,6 +3018,5 @@ async function testAsync(name, fn) {
     console.log(`  ✘ ${name}\n      ${e.message}`);
   }
 }
-
 
 

@@ -127,10 +127,11 @@ object GlassHost {
     fun create(activity: Activity, baseUrl: String): View {
         val view = ComposeView(activity)
         view.setContent { GlassApp(baseUrl) }
-        view.layoutParams = LinearLayout.LayoutParams(
+        // 宿主是 activity_main.xml 里的 FrameLayout（R.id.root）：必须撑满，
+        // 不能用 LinearLayout 的 weight 写法（height=0 + weight 在 FrameLayout 里会量成 0 高，界面全黑）
+        view.layoutParams = android.widget.FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
-            0,
-            1f,
+            ViewGroup.LayoutParams.MATCH_PARENT,
         )
         view.visibility = View.GONE
         return view

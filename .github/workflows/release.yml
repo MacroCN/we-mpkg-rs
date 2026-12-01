@@ -161,7 +161,8 @@ jobs:
           ASSETS=android/app/src/main/assets/nodejs-project
           rm -rf "$ASSETS"
           mkdir -p "$ASSETS"
-          cp -R bin src public package.json "$ASSETS"/
+          # 3.2 起 web 界面（public/）已整体删除，这里不再拷 public
+          cp -R bin src package.json "$ASSETS"/
           # 纯 JS 下载引擎的依赖必须一起进 APK，否则手机上起不了 Steam 客户端
           cp -R node_modules "$ASSETS"/node_modules
           # Android asset merger 会把 foo.js.gz 当成 foo.js 的重复资源

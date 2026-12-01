@@ -603,17 +603,6 @@ function createHub(opts = {}) {
 
 // ---------------- HTTP ----------------
 
-const MIME = {
-  '.html': 'text/html; charset=utf-8',
-  '.js': 'application/javascript; charset=utf-8',
-  '.css': 'text/css; charset=utf-8',
-  '.json': 'application/json; charset=utf-8',
-  '.svg': 'image/svg+xml',
-  '.png': 'image/png',
-  '.jpg': 'image/jpeg',
-  '.ico': 'image/x-icon',
-};
-
 function json(res, code, obj) {
   const body = JSON.stringify(obj);
   res.writeHead(code, {
@@ -649,18 +638,6 @@ function readBody(req) {
     });
     req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
     req.on('error', reject);
-  });
-}
-
-function serveStatic(res, pathname) {
-  const rel = pathname === '/' || pathname === '' ? '/downloads.html' : pathname;
-  const safe = path.normalize(path.join(config.PUBLIC_DIR, decodeURIComponent(rel)));
-  const publicRoot = path.resolve(config.PUBLIC_DIR);
-  if (safe !== publicRoot && !safe.startsWith(publicRoot + path.sep)) { res.writeHead(403); return res.end('Forbidden'); }
-  fs.stat(safe, (err, st) => {
-    if (err || !st.isFile()) { res.writeHead(404); return res.end('Not Found'); }
-    res.writeHead(200, { 'Content-Type': MIME[path.extname(safe).toLowerCase()] || 'application/octet-stream' });
-    fs.createReadStream(safe).pipe(res);
   });
 }
 
@@ -908,7 +885,8 @@ function createServer({ hub, port = DEFAULT_PORT, host = '127.0.0.1', onShutdown
         return;
       }
       if (pn.startsWith('/api/')) return json(res, 404, { error: 'Not Found' });
-      return serveStatic(res, pn);
+      // 3.2 起下载中心页面（public/downloads*）下线，界面在 Compose 里；这里只留 /api/*\r
+      return json(res, 404, { error: 'web 界面已移除（3.2 起），只提供 /api/*' });
     } catch (e) {
       return json(res, 500, { error: e.message });
     }

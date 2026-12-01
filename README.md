@@ -2,7 +2,7 @@
 
 **Rust 重构版安卓客户端**：从 `we-mpkg` 3.0.0 移动端分支独立出来的仓库，只做安卓。把 **Wallpaper Engine（AppID 431960）创意工坊**里的壁纸打包成手机版 `.mpkg`，直接在 Wallpaper Engine 安卓客户端导入使用。
 
-纹理/图像编解码与容器处理全部走 Rust 引擎（`rust/tex-cli`，APK 内为 `librusttex.so`）：DXT1/2/3/4/5 解码、LZ4 编解码、直通图物化、PNG/JPEG/GIF 解码、多 mip 整包转换，以及 `.pkg`/`.mpkg` 容器的解析、解包、重封装（目录表与条目数据都在 Rust 里按需 seek，不整包进内存）。JS 侧只保留路由、断点续转与兼容层，**没有任何格式解码/编码的 JS 回退**（缺引擎直接报错）；Node 运行时与 ffmpeg 均随 APK 附带，不依赖 SteamCMD。源码可 `node bin/wempkg.js` 运行命令行/网页界面做开发调试。
+纹理/图像编解码与容器处理全部走 Rust 引擎（`rust/tex-cli`，APK 内为 `librusttex.so`）：DXT1/2/3/4/5 解码、LZ4 编解码、直通图物化、PNG/JPEG/GIF 解码、多 mip 整包转换，以及 `.pkg`/`.mpkg` 容器的解析、解包、重封装（目录表与条目数据都在 Rust 里按需 seek，不整包进内存）。JS 侧只保留路由、断点续转与兼容层，**没有任何格式解码/编码的 JS 回退**（缺引擎直接报错）；Node 运行时与 ffmpeg 均随 APK 附带，不依赖 SteamCMD。源码可 `node bin/wempkg.js` 运行命令行做开发调试（3.2 起网页界面已移除，界面只在安卓 Compose 里）。
 
 - 开源协议：**MIT**（见 [LICENSE](LICENSE)）
 - 已验证平台：Android 17（arm64-v8a）
@@ -44,8 +44,11 @@
 ```bat
 :: 需要 Node 18+（自带依赖见 package.json）
 npm install
-node bin\wempkg.js serve --port 3090
+node bin\wempkg.js browse --search 夜城
+node bin\wempkg.js get <id>
 ```
+
+3.2 起网页界面（`public/`）已整体移除：界面只在安卓端 Compose 里，`serve` 只是给界面/CLI 提供 `/api/*`，浏览器直接访问根路径会收到 404 说明。
 
 ### 3. 本地引擎（Windows 开发机必须）
 
@@ -88,7 +91,7 @@ rust-tex pkg-convert in.pkg out.mpkg --magic PKGM0020 [--scale 0.75] [--keep-on-
 打包下载**需要拥有 Wallpaper Engine 的账号**（该 App 是付费 App，匿名账号拿不到 depot 解密密钥，实测确认）。三种登录方式：
 
 1. **扫码**（电脑上最省事）：`node bin/wempkg.js steamjs login`，用手机 Steam App 扫码确认。
-2. **账号密码 + Steam Guard**：网页右上角 ⚙，或 `node bin/wempkg.js steamjs login --user 你的账号`。
+2. **账号密码 + Steam Guard**：安卓「设置 → 账号」，或 `node bin/wempkg.js steamjs login --user 你的账号`。
 3. **导入电脑上的凭据**：电脑执行 `node bin/wempkg.js steamjs token` 得到一段 Base64，粘进手机 App。
 
 凭据只保存在本机 `.cache/steam-token.json`，不会上传到任何服务器。
@@ -149,7 +152,7 @@ node tools/make-golden-format.js --accept-all --reason "..."   # 批量，必须
 ## 命令行
 
 ```
-node bin/wempkg.js serve                    启动网页界面（默认 3090）
+node bin/wempkg.js serve                    启动 API 服务（默认 3090）；3.2 起只提供 /api/*，不再有网页界面
 node bin/wempkg.js dlhub                    只启动下载中心（默认 127.0.0.1:3091，独立进程）
 node bin/wempkg.js browse --search 夜城      搜索创意工坊
 node bin/wempkg.js browse --group "Genre:Anime,Fantasy" --group "Type:Video"
@@ -173,16 +176,16 @@ node bin/wempkg.js steamjs login|status|logout|token|webcookie
 
 | 变量 | 作用 | 默认 |
 |---|---|---|
-| `WE_MPKG_PROXY` / `HTTPS_PROXY` | HTTP 代理；也可在网页「设置 → 代理」里填并点「测试连通性」，保存后立即生效 | 跟随安卓系统代理 / VPN |
-| `WE_MPKG_OUTPUT_DIR` | 成品输出目录（也可在网页里改） | 程序目录 `output/` |
+| `WE_MPKG_PROXY` / `HTTPS_PROXY` | HTTP 代理；也可在安卓「设置 → 代理」里填并点「测试连通性」，保存后立即生效 | 跟随安卓系统代理 / VPN |
+| `WE_MPKG_OUTPUT_DIR` | 成品输出目录（也可在安卓设置页里改） | 程序目录 `output/` |
 | `WE_MPKG_DLHUB_PORT` | 下载中心端口 | `3091` |
 | `WE_MPKG_DOWNLOAD_DIR` | 下载缓存目录 | 程序目录 `downloads/` |
 | `WE_MPKG_KEEP_DOWNLOAD` | `1` = 打包后保留缓存 | 打包后清理 |
 | `WE_MPKG_CDN_COUNTRY` | 强制指定测速的地域优先级（`CN` / `HK` / `US` …），IP 归属接口不可用时用 | 按出口 IP 自动判断 |
 | `STEAM_API_KEY` | 走 `IPublishedFileService/QueryFiles`（每页 100 条，上限更高） | 空 |
 | `STEAM_PASSWORD` | CLI `get` / `fetch` 配合 `--user` 做账号密码登录 | 空 |
-| `PORT` | 网页端口 | `3090` |
-| `WE_MPKG_HOST` | 网页服务监听地址；设为 `0.0.0.0` 可允许局域网访问，此时必须同时设置 `WE_MPKG_TOKEN`，否则只监听本机 | `127.0.0.1`（仅本机） |
+| `PORT` | 服务端口 | `3090` |
+| `WE_MPKG_HOST` | 服务监听地址；设为 `0.0.0.0` 可允许局域网访问，此时必须同时设置 `WE_MPKG_TOKEN`，否则只监听本机 | `127.0.0.1`（仅本机） |
 | `WE_MPKG_TOKEN` | 远程访问令牌；手机/其他电脑打开 `http://主机:3090/?token=...` 后写入 Cookie | 空 |
 | `STEAM_LANG` / `STEAM_COUNTRY` | 社区页语言 / 地区 | `schinese` / 空 |
 
