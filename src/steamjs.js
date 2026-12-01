@@ -181,6 +181,11 @@ async function connect(refreshToken, { onLog = () => {} } = {}) {
   if (!refreshToken) throw new Error('还没有登录凭据，先执行: node bin/wempkg.js steamjs login');
   const SteamUser = require('steam-user');
   const client = new SteamUser(Object.assign({ autoRelogin: false, renewRefreshTokens: true }, proxyOptions()));
+  // Steam 会在连接期间轮换 refresh token（renewRefreshTokens: true）：新 token 只存在内存里，
+  // 不落盘的话进程重启后还在用旧的，旧 token 被作废就表现为「隔一阵又要重新登录」
+  client.on('refreshToken', (t) => {
+    try { if (t) saveToken({ refreshToken: t }); } catch (e) { onLog(`⚠ 新 refresh token 落盘失败: ${e.message}`); }
+  });
   const loggedOn = once(client, 'loggedOn', { timeoutMs: 30000, label: '连接 Steam' });
   client.logOn({ refreshToken });
   await loggedOn;
