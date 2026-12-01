@@ -1672,6 +1672,16 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
   const mp4Stub = Buffer.from('000000186674797069736F6D0000020069736F6D6D703431', 'hex');
   const makeVideoTex = (w, h) => tex.buildVideoTex({ format: 0, flags: 34, unk: 0, width: w, height: h, mp4: mp4Stub });
 
+  test('视频纹理不交给 rust 批处理（否则整段码流会被当裸像素）', () => {
+    // 目录转换里 rustPacketJob 先于 convertTexBuffer 判定；视频必须让路给 video 分支
+    assert.strictEqual(tex.rustPacketJob(makeVideoTex(1920, 1080), { relPath: 'materials/rain.tex' }), null);
+    // 坏头：flags 只有 ClampUVs(2)，没有 IsVideoTexture，载荷却是 MP4
+    const broken = tex.buildVideoTex({ format: 0, flags: 2, unk: 0, width: 1920, height: 1080, mp4: mp4Stub });
+    assert.strictEqual(tex.rustPacketJob(broken, { relPath: 'materials/rain-broken.tex' }), null);
+    // 只补头就能修的（完好 H.264、flags 34）也让路：由 video 分支决定只补头还是转码
+    assert.strictEqual(tex.inspectTex(makeVideoTex(1920, 1080)).route, 'video-texture');
+  });
+
   test('4K 视频纹理被判为需转码（不是 raw 像素）', () => {
     const info = tex.inspectTex(makeVideoTex(3840, 2160));
     assert.strictEqual(info.route, 'video-texture-shrink');
@@ -1729,6 +1739,55 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
     const r = tex.convertTexBuffer(buf, { preset: 'high' });
     assert.strictEqual(r.changed, false);
     assert.strictEqual(r.route, 'video-texture');
+  });
+
+  /** 造一个结构完整的最小 MP4：ftyp + moov(stsd/fourcc) + mdat，够 videoHealth 走完 box 表 */
+  const makeMp4 = (fourcc = 'avc1', mdatBytes = 64) => {
+    // MP4 的 box 长度是大端，i32Buf 是小端，这里必须自己写
+    const be32 = (n) => { const b = Buffer.alloc(4); b.writeUInt32BE(n, 0); return b; };
+    const box = (type, body) => Buffer.concat([be32(body.length + 8), Buffer.from(type, 'latin1'), body]);
+    const ftyp = box('ftyp', Buffer.from('isommp41', 'latin1'));
+    const stsd = Buffer.concat([
+      Buffer.from('stsd', 'latin1'), i32Buf(0), i32Buf(1), i32Buf(20), Buffer.from(fourcc, 'latin1'),
+    ]);
+    const moov = box('moov', stsd);
+    const mdat = box('mdat', Buffer.alloc(mdatBytes, 7));
+    return Buffer.concat([ftyp, moov, mdat]);
+  };
+
+  test('视频载荷体检：认出 H.264 / AV1 / 被截断', () => {
+    const ok = tex.videoHealth(makeMp4());
+    assert.strictEqual(ok.codec, 'avc1');
+    assert.strictEqual(ok.truncated, false);
+    const av1 = tex.videoHealth(makeMp4('av01'));
+    assert.strictEqual(av1.codec, 'av01');
+    const full = makeMp4();
+    const cut = tex.videoHealth(full.subarray(0, full.length - 40));
+    assert.strictEqual(cut.truncated, true, 'mdat 声明长度超过实际字节要判为截断');
+  });
+
+  test('MP4 载荷被写成裸 RGBA（flags 缺 IsVideoTexture）时只补头，码流一个字节不动', () => {
+    const mp4 = makeMp4();
+    // 源包里的真实写法：flags=2，mip 当 1920×1080 裸像素
+    const src = tex.buildVideoTex({ format: 0, flags: 2, unk: 0, width: 1920, height: 1080, mp4 });
+    assert.strictEqual(tex.inspectTex(src).route, 'video-texture-shrink', '缺标志要判为重做，不能原样保留');
+    const r = tex.convertTexBuffer(src, { preset: 'high' }); // 这条路径不需要 ffmpeg
+    assert.strictEqual(r.route, 'video-texture-header');
+    assert.ok(r.changed);
+    const t = tex.parseTex(r.bytes);
+    assert.strictEqual(t.header.flags & tex.TEX_FLAGS.IsVideoTexture, 32, '必须补上 IsVideoTexture');
+    assert.strictEqual(t.images[0].mips[0].decompressedBytes, 0, '视频 mip 不能声明解压后字节数');
+    assert.ok(tex.videoPayload(t).data.equals(mp4), '码流必须原样保留');
+  });
+
+  test('AV1 与被截断的视频纹理不再原样保留', () => {
+    const av1 = tex.buildVideoTex({ format: 0, flags: 34, unk: 0, width: 1920, height: 1080, mp4: makeMp4('av01') });
+    assert.strictEqual(tex.inspectTex(av1).route, 'video-texture-shrink');
+    const full = makeMp4();
+    const cut = tex.buildVideoTex({
+      format: 0, flags: 34, unk: 0, width: 1920, height: 1080, mp4: full.subarray(0, full.length - 30),
+    });
+    assert.strictEqual(tex.inspectTex(cut).route, 'video-texture-shrink');
   });
 
   test('视频纹理重封装后能被解析回同一个 MP4 载荷', () => {
