@@ -227,7 +227,10 @@ jobs:
             --out output/_signed.apk output/_aligned.apk
           cp output/_signed.apk "dist/we-mpkg-rs-android-arm64-${VERSION}.apk"
           node tools/zipalign16.js "dist/we-mpkg-rs-android-arm64-${VERSION}.apk" --check
-          ls -lh "dist/we-mpkg-rs-android-arm64-${VERSION}.apk"
+          # 兼容 3.2.6 之前的老客户端：它们把下载直链按老规则写死成 we-mpkg-rs-android-<版本>.apk，
+          # 不挂这个同名副本，老用户检查到更新后点下载会 404。等存量用户都升到带 ABI 命名的新版就可以删掉。
+          cp "dist/we-mpkg-rs-android-arm64-${VERSION}.apk" "dist/we-mpkg-rs-android-${VERSION}.apk"
+          ls -lh dist/*.apk
 
       # Release 挂了也还能从 Actions 产物里把包捡回来
       - uses: actions/upload-artifact@v7
