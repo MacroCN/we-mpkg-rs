@@ -101,7 +101,14 @@ fn write_len(out: &mut Vec<u8>, mut len: usize) {
     out.push(len as u8);
 }
 
+/// 解压上限：纹理块实际只有几十 KB，256 MB 足够覆盖任何合法样本，
+/// 同时挡住「声明 expected = i32::MAX、输入只有十几字节」的解压炸弹
+pub const MAX_DECOMPRESS: usize = 256 * 1024 * 1024;
+
 pub fn decompress(src: &[u8], expected: usize) -> Result<Vec<u8>, String> {
+    if expected > MAX_DECOMPRESS {
+        return Err(format!("LZ4 声明解压长度过大: {} > {}", expected, MAX_DECOMPRESS));
+    }
     let mut out = vec![0u8; expected];
     let mut ip = 0usize;
     let mut op = 0usize;

@@ -44,10 +44,19 @@ pub struct Tex {
 }
 
 fn read_nstring(buf: &[u8], off: usize) -> Result<(String, usize), String> {
+    // off 是从文件里逐段累加出来的：截断的 .tex 很容易让它越过 buf.len()，
+    // 而切片越界是 panic，叠加 panic = "abort" 会直接带走下载中心进程
+    if off > buf.len() {
+        return Err(format!("NString 起点越界: {} > {}", off, buf.len()));
+    }
     match buf[off..].iter().position(|&b| b == 0) {
         Some(i) => {
-            let s = String::from_utf8_lossy(&buf[off..off + i]).to_string();
-            Ok((s, off + i + 1))
+            let end = off.checked_add(i).ok_or_else(|| "NString 长度溢出".to_string())?;
+            if end > buf.len() {
+                return Err("NString 越界".into());
+            }
+            let s = String::from_utf8_lossy(&buf[off..end]).to_string();
+            Ok((s, end + 1))
         }
         None => Err("NString 缺少终止符".into()),
     }
@@ -185,9 +194,12 @@ fn parse_with(buf: &[u8], layout: MipLayout) -> Result<Tex, String> {
         let mut mips = Vec::new();
         for _ in 0..mip_count {
             if mip_v4 {
-                off += 8;
+                off = off.checked_add(8).ok_or_else(|| "V4 mip 头偏移溢出".to_string())?;
+                if off > buf.len() {
+                    return Err("V4 mip 头越界".into());
+                }
                 let (_cj, next) = read_nstring(buf, off)?;
-                off = next + 4;
+                off = next.checked_add(4).ok_or_else(|| "V4 mip 偏移溢出".to_string())?;
             }
             let width = i32_at(buf, off)?;
             let height = i32_at(buf, off + 4)?;

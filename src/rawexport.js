@@ -87,7 +87,14 @@ function exportRaw(itemDir, opts = {}) {
     // 但实际载荷仍然是 scene.pkg，这里按目录里真实存在的包名兜底，避免误报"缺少 scene.json"。
     let pkgName = (project && typeof project.file === 'string' && project.file) || 'scene.pkg';
     if (!/\.pkg$/i.test(pkgName) && fs.existsSync(path.resolve(itemDir, 'scene.pkg'))) pkgName = 'scene.pkg';
-    const pkgPath = path.resolve(itemDir, pkgName);
+    // project.json 的 file 来自不可信的工坊条目：解析出来的路径必须仍在 itemDir 内，
+    // 否则 ../../x.pkg 或绝对路径能让任意本地 .pkg 被解包进导出包
+    const itemRoot = path.resolve(itemDir);
+    const pkgPath = path.resolve(itemRoot, pkgName);
+    const relPkg = path.relative(itemRoot, pkgPath);
+    if (!relPkg || relPkg.startsWith('..') || path.isAbsolute(relPkg)) {
+      throw new Error(`project.json 的 file 指向工程目录之外：${pkgName}`);
+    }
     // 已经是解包形态（例如 .mpkg 或已展开的工程目录）：没有 .pkg 但有 scene.json，直接原样打包
     const sceneJsonPath = path.resolve(itemDir, 'scene.json');
     if (!fs.existsSync(pkgPath) && fs.existsSync(sceneJsonPath)) {
