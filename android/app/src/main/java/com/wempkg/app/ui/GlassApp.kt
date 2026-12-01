@@ -19,10 +19,13 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Spacer
@@ -51,6 +54,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.input.pointer.pointerInput
 
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.rememberGraphicsLayer
@@ -359,14 +364,50 @@ fun GlassApp(baseUrl: String) {
                             ),
                         )
                     }
-                    // 详情页：顶层全屏浮层（不放在 Pager 页面里，页面内部多根节点测量不可靠，
-                    // 会导致详情既不显示又把下面的列表顶开）
-                    GlassBridge.detailItem?.let { item ->
+                }
+            }
+            // 详情页：浮动弹层。以前整屏铺开，平板上像是一整块空白面板；
+            // 现在收成居中的卡片（手机上留边、平板封顶宽度），点遮罩或「关闭」退出。
+            // 放在最外层而不是 safeDrawing 容器里：遮罩要盖住状态栏/导航栏那一圈，不能留亮边。
+            GlassBridge.detailItem?.let { item ->
+                val appear = remember(item.id) { Animatable(0f) }
+                LaunchedEffect(item.id) { appear.animateTo(1f, tween(220)) }
+                val shape = RoundedCornerShape(26.dp)
+                Box(Modifier.fillMaxSize()) {
+                    // 遮罩和卡片是平级兄弟节点：点卡片里的内容不会被遮罩抢走，只有点空白处才关
+                    Box(
+                        Modifier
+                            .fillMaxSize()
+                            .graphicsLayer { alpha = appear.value }
+                            .background(if (Glass.dark) Color(0x99000000) else Color(0x66000000))
+                            .pointerInput(item.id) { detectTapGestures { GlassBridge.detailItem = null } },
+                    )
+                    BoxWithConstraints(
+                        Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        // 宽度：手机上左右各留 4%，平板封顶 660dp；高度不超过可视区九成
+                        val cardW = minOf(maxWidth * 0.92f, 660.dp)
+                        val cardH = minOf(maxHeight * 0.90f, 900.dp)
                         Box(
                             Modifier
-                                .fillMaxSize()
+                                .width(cardW)
+                                .height(cardH)
+                                .graphicsLayer {
+                                    val a = appear.value
+                                    alpha = a
+                                    val s = 0.94f + 0.06f * a
+                                    scaleX = s
+                                    scaleY = s
+                                }
+                                .shadow(24.dp, shape)
+                                .clip(shape)
                                 .background(Glass.Bg0)
-                                .windowInsetsPadding(WindowInsets.safeDrawing),
+                                .border(
+                                    1.dp,
+                                    if (Glass.dark) Color(0x33FFFFFF) else Color(0x14000000),
+                                    shape,
+                                ),
                         ) {
                             ShopDetail(item) { GlassBridge.detailItem = null }
                         }
