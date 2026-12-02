@@ -2925,6 +2925,8 @@ test('APK 文件名只锁前缀与后缀：三处模板 + CI 通配符消费必�
   const SUFFIX = '.apk';
   const NAME = /we-mpkg-rs-android-([^/\\"'`\s]+?)\.apk/g;
   const PLACEHOLDER = /^(\$\{[^}]+\}|\$[A-Za-z_][A-Za-z0-9_]*|%s|\*|<[^>]+>)$/;
+  // 附件名带 ABI 段（arm64- / armv7-，源码里是 ${ABI}-）：它是固定枚举，不属于「变量段」
+  const ABI_PREFIX = /^(arm64|armv7|\$\{[A-Za-z_][A-Za-z0-9_]*\})-/;
 
   const sites = [
     ['.github/workflows/release.yml', 'CI 产物命名与发版正文'],
@@ -2941,7 +2943,10 @@ test('APK 文件名只锁前缀与后缀：三处模板 + CI 通配符消费必�
     assert.ok(mids.length > 0, `${label}（${file}）里要有 APK 文件名模板`);
     for (const mid of mids) {
       // 变量段必须是占位符：写死成 3.2.3 这种以后一定会静默失配
-      assert.ok(PLACEHOLDER.test(mid), `${label}（${file}）里的变量段不是占位符：「${mid}」`);
+      assert.ok(
+        PLACEHOLDER.test(mid.replace(ABI_PREFIX, '')),
+        `${label}（${file}）里的变量段不是占位符：「${mid}」`,
+      );
     }
   }
 

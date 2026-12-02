@@ -16,11 +16,10 @@ const API_LIST = `https://api.github.com/repos/${OWNER}/${REPO}/releases?per_pag
 const FEED = `https://github.com/${OWNER}/${REPO}/releases.atom`;
 
 /**
- * 当前包的 ABI。安卓 64 位 Node 报 arch 'arm64'，32 位报 'arm'；
- * 桌面端（开发/调试）没有这个概念，走老命名的兜底。
- * 同一个 Release（同一个 tag）里两个包靠附件名区分：
+ * 当前包的 ABI。安卓 64 位 Node 报 arch 'arm64'，32 位报 'arm'。
+ * 附件名一律带 ABI 后缀，同一个 Release（同一个 tag）里靠它区分：
  *   we-mpkg-rs-android-arm64-<v>.apk / we-mpkg-rs-android-armv7-<v>.apk
- * 3.2.5 及更早只发过 we-mpkg-rs-android-<v>.apk（不分 ABI），作为兜底。
+ * 3.2.6 之前那种不分 ABI 的 we-mpkg-rs-android-<v>.apk 已经不再发布，也不再兜底。
  */
 const ABI = process.platform === 'android'
   ? (process.arch === 'arm' ? 'armv7' : 'arm64')
@@ -109,12 +108,12 @@ function pickAssets(assets) {
     size: a.size,
     url: a.browser_download_url,
   }));
-  // API 里有真实附件名，优先挑本机 ABI 的那一个（老版本还是不带 ABI 的老名字）
+  // 附件名带 ABI，只认本机那一个；对不上就是没有可装的包，别退而求其次
   const byAbi = ABI ? list.find((a) => new RegExp(`-${ABI}-`, 'i').test(a.name)) : null;
   return {
     all: list,
     portable: list.find((a) => /portable.*\.zip$/i.test(a.name)) || null,
-    apk: byAbi || list.find((a) => /\.apk$/i.test(a.name)) || null,
+    apk: byAbi,
     src: list.find((a) => /src.*\.zip$/i.test(a.name)) || null,
   };
 }
@@ -145,18 +144,13 @@ function decodeXml(s) {
  * 按发布命名规则拼出 APK 直链。命名是分 ABI 的：
  *   we-mpkg-rs-android-arm64-<v>.apk   （release.yml）
  *   we-mpkg-rs-android-armv7-<v>.apk  （android-armv7.yml，tag 带 -armv7）
- * 3.2.5 及更早只发过 we-mpkg-rs-android-<v>.apk，作为兜底一起列出来，
- * 由 resolveApk() 发一次 HEAD 确认到底哪个存在。
+ * 只拼本机 ABI 那一个：不分 ABI 的老名字已经不再发布，列出来只会多一次 404。
  */
 function assetNames(version) {
-  // 历史上 armv7 用过 v<版本>-armv7 这种 tag，附件名里不带后缀，这里兜一下
+  // 历史上 armv7 用过 v<版本>-armv7 这种 tag，附件名里的版本号不带后缀，这里先剥掉
   const bare = String(version || '').replace(TAG_ARMV7, '');
-  const names = [];
-  if (ABI) names.push(`we-mpkg-rs-android-${ABI}-${bare}.apk`);
-  // 老命名（不分 ABI）的包历史上都是 arm64；armv7 从来没有过老命名的版本，
-  // 所以 32 位设备绝不回落到它 —— 否则会把 64 位包装到 32 位机器上
-  if (ABI !== 'armv7') names.push(`we-mpkg-rs-android-${bare}.apk`);
-  return names;
+  if (!ABI) return [];   // 不是安卓运行（没有 ABI），不去猜附件名
+  return [`we-mpkg-rs-android-${ABI}-${bare}.apk`];
 }
 
 function assetsForTag(tag, version) {
@@ -168,19 +162,16 @@ function assetsForTag(tag, version) {
   return { all: list, apk: list[0], portable: null, src: null, guessed: true };
 }
 
-/** 老包检查老版本时第一个候选可能不存在（那时候还叫 we-mpkg-rs-android-<v>.apk），HEAD 一次兜底 */
+/** 按命名规则猜出来的链接要 HEAD 一次，确认真的存在、体积像 APK 才用 */
 async function resolveApk(assets) {
   // 只有「按命名规则猜出来的链接」才需要验证；API 给的是真实附件名，直接用
   if (!assets || !assets.guessed || !assets.all || !assets.all.length) return assets;
   for (const a of assets.all) {
     try {
       const res = await net.request(a.url, { method: 'HEAD', timeout: 8000, cookie: false, retries: 0 });
-      // 三条都要对上才算“这个包是对的”：名字带本机 ABI（或老命名）、体积像 APK、状态 200
+      // 两条都要对上才算“这个包是对的”：名字带本机 ABI、体积像 APK、状态 200
       const size = parseInt((res.headers && (res.headers['content-length'] || res.headers['Content-Length'])) || '0', 10);
-      const nameOk = ABI
-        ? new RegExp(`-${ABI}-`, 'i').test(a.name) || (ABI !== 'armv7' && /^we-mpkg-rs-android-[\d]/.test(a.name))
-        : true;
-      if (!nameOk) continue;
+      if (ABI && !new RegExp(`-${ABI}-`, 'i').test(a.name)) continue;
       if (!(size >= MIN_APK_BYTES)) continue;
       return { ...assets, apk: a, verified: true, verifiedSize: size };
     } catch {
