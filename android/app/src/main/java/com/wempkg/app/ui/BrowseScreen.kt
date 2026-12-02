@@ -107,11 +107,11 @@ import java.net.URLEncoder
 private fun sorts() = listOf("trend" to t("热门","Trending"), "recent" to t("最新","Newest"), "updated" to t("更新","Updated"), "top" to t("订阅最多","Most subscribed"))
 
 /**
- * 续页上限：无限下拉最多攒到这么多条。
+ * 续页上限：无限下拉最多攒 150 条，到顶就停，剩下的必须用翻页条走。
  * 每条卡片都挂着一张网络图 + 一整套 Compose 节点，几百条之后内存和重组都开始拖，
- * 首页会明显发涩；到顶就停下并提示用筛选缩小范围，比继续堆更划算。
+ * 首页会明显发涩；150 条刚好是「5 页 × 30 条」，也是翻页条最大档的整页量。
  */
-private const val LoadMoreCap = 240
+private const val LoadMoreCap = 150
 private fun daysList() = listOf(7 to t("7 天","7 days"), 30 to t("30 天","30 days"), 90 to t("3 个月","3 months"), 0 to t("全部","All"))
 
 /** 顶部悬浮搜索/筛选层让出的高度：列表从它下面穿过去，不再和它挤在同一层 */
@@ -1228,7 +1228,7 @@ private fun LoadMoreFooter(loading: Boolean, end: Boolean, limit: Boolean, empty
             Text(
                 when {
                     loading -> t("正在加载下一页…", "Loading more…")
-                    limit -> t("已加载 $LoadMoreCap 条，用上面的筛选缩小范围吧", "Loaded $LoadMoreCap items — narrow it down with filters")
+                    limit -> t("已加载 $LoadMoreCap 条，请用上面的翻页条继续", "Loaded $LoadMoreCap items — use the pager above")
                     end -> t("已经到底了", "That's everything")
                     else -> t("继续上拉，加载下一页", "Pull up to load more")
                 },
