@@ -232,7 +232,7 @@ jobs:
           node tools/zipalign16.js "dist/we-mpkg-rs-android-arm64-${VERSION}.apk" --check
           # 只发带 ABI 后缀的那一份。以前这里还留过一个不带后缀的同名副本给 3.2.6 之前的老客户端，
           # 结果 Release 上挂着两个字节完全相同的包，既占位又让人分不清该装哪个，已经去掉。
-          ls -lh dist/*.apk
+          ls -lh dist/we-mpkg-rs-android-*.apk
 
       # Release 挂了也还能从 Actions 产物里把包捡回来
       - uses: actions/upload-artifact@v7
