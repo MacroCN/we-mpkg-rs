@@ -71,15 +71,21 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Resolve version
+      - name: Resolve version (tag 是唯一来源)
         run: |
-          V=$(node -p "require('./package.json').version")
-          # tag 触发时先对账：tag 必须是 v<package.json 版本>，否则两个包会挂着不同的版本号出去
+          set -e
           if [ "${{ github.event_name }}" = "push" ]; then
-            if [ "${GITHUB_REF_NAME}" != "v${V}" ]; then
-              echo "::error::tag ${GITHUB_REF_NAME} 与 package.json 的 ${V} 不一致"
-              exit 1
-            fi
+            V="${GITHUB_REF_NAME#v}"
+          else
+            # 手动触发且没落在 tag 上时，只能信仓库里的 package.json
+            V=$(node -p "require('./package.json').version")
+          fi
+          # 以前这一步是「tag 必须等于 package.json，否则报错退出」，等于每发一版都得先手改
+          # package.json，忘了直接红（历史上那些 bump package.json 的 commit 都是为它）。
+          # 改成反着来：tag 说了算，写进 package.json 放到 Sync 之前做（见下面那一步）。
+          if [ "${{ github.event_name }}" = "push" ]; then
+            P=$(node -p "require('./package.json').version")
+            [ "$P" = "$V" ] || echo "::notice::tag 是 $V，仓库里的 package.json 是 $P，用 tag 覆盖"
           fi
           # versionName 与 arm64 保持一致（不带 -armv7）：两个包是同一个版本、同一个 Release，
           # 32/64 位靠附件名区分，不靠 versionName
@@ -161,6 +167,11 @@ jobs:
             "android/app/src/main/jniLibs/${ABI}/librusttex.so"
           file "android/app/src/main/jniLibs/${ABI}/librusttex.so"
           ls -lh "android/app/src/main/jniLibs/${ABI}/librusttex.so"
+
+      # 打包前把 tag 版本写进 package.json：assets 里那份会被 pack.js / update.js 读到，
+      # 必须是本次发版的号；放在 npm ci 之后、Sync 之前，不干扰依赖安装。
+      - name: Stamp version into package.json
+        run: node tools/stamp-version.js "${VERSION}"
 
       - name: Sync JS project into assets
         run: |
