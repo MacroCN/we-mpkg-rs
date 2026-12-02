@@ -79,6 +79,7 @@ import kotlinx.coroutines.launch
 object UiPrefs {
     private const val NAME = "ui_prefs"
     const val KEY_THEME = "theme"
+    const val KEY_STYLE = "ui_style"
     const val KEY_LANG = "lang"
     const val KEY_CHANNEL = "update_channel"
 
@@ -89,6 +90,16 @@ object UiPrefs {
     fun setMode(context: android.content.Context, mode: String) {
         context.getSharedPreferences(NAME, android.content.Context.MODE_PRIVATE)
             .edit().putString(KEY_THEME, mode).apply()
+    }
+
+    /** 界面风格：glass（液态玻璃，默认）/ miuix（取消玻璃，纯实底） */
+    fun style(context: android.content.Context): String =
+        context.getSharedPreferences(NAME, android.content.Context.MODE_PRIVATE)
+            .getString(KEY_STYLE, "glass") ?: "glass"
+
+    fun setStyle(context: android.content.Context, style: String) {
+        context.getSharedPreferences(NAME, android.content.Context.MODE_PRIVATE)
+            .edit().putString(KEY_STYLE, style).apply()
     }
 
     fun lang(context: android.content.Context): String =
@@ -132,6 +143,8 @@ object GlassHost {
     @JvmStatic
     fun create(activity: Activity, baseUrl: String): View {
         val view = ComposeView(activity)
+        // 界面风格在首帧之前就定下来：写晚了会先按玻璃画一帧再跳成实底，切换看着像闪一下
+        Glass.applyStyle(if (UiPrefs.style(activity) == "miuix") UiStyle.Miuix else UiStyle.Glass)
         view.setContent { GlassApp(baseUrl) }
         // 宿主是 activity_main.xml 里的 FrameLayout（R.id.root）：必须撑满，
         // 不能用 LinearLayout 的 weight 写法（height=0 + weight 在 FrameLayout 里会量成 0 高，界面全黑）
@@ -249,6 +262,11 @@ fun GlassApp(baseUrl: String) {
 
     val ctx = LocalContext.current
     var themeMode by remember { mutableStateOf(UiPrefs.mode(ctx)) }
+    // 界面风格：glass 液态玻璃 / miuix 取消玻璃。首帧由 GlassHost 预置，这里只管切换后同步
+    var uiStyle by remember { mutableStateOf(UiPrefs.style(ctx)) }
+    LaunchedEffect(uiStyle) {
+        Glass.applyStyle(if (uiStyle == "miuix") UiStyle.Miuix else UiStyle.Glass)
+    }
     var langEn by remember { mutableStateOf(UiPrefs.lang(ctx) == "en") }
     LaunchedEffect(langEn) { Lang.apply(langEn) }
     val systemDark = isSystemInDarkTheme()
@@ -318,10 +336,15 @@ fun GlassApp(baseUrl: String) {
                 Modifier
                     .fillMaxSize()
                     .drawWithContent {
-                        contentLayer.record {
-                            this@drawWithContent.drawContent()
+                        // Miuix 档没有透镜，不录这一层：直接画，省掉每帧一次全屏录屏
+                        if (Glass.solid) {
+                            drawContent()
+                        } else {
+                            contentLayer.record {
+                                this@drawWithContent.drawContent()
+                            }
+                            drawLayer(contentLayer)
                         }
-                        drawLayer(contentLayer)
                     },
             ) {
                 GlassBackdrop()
@@ -352,6 +375,11 @@ fun GlassApp(baseUrl: String) {
                                 onLang = {
                                     UiPrefs.setLang(ctx, if (it) "en" else "zh")
                                     langEn = it
+                                },
+                                uiStyle = uiStyle,
+                                onUiStyle = {
+                                    UiPrefs.setStyle(ctx, it)
+                                    uiStyle = it
                                 },
                             )
                         }

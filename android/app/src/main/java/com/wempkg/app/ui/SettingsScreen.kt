@@ -56,6 +56,8 @@ fun SettingsScreen(
     onToken: (String) -> Unit = {},
     themeMode: String = "auto",
     onThemeMode: (String) -> Unit = {},
+    uiStyle: String = "glass",
+    onUiStyle: (String) -> Unit = {},
     langEn: Boolean = false,
     onLang: (Boolean) -> Unit = {},
 ) {
@@ -527,6 +529,19 @@ fun SettingsScreen(
                         GlassChoiceChip(label, themeMode == k) { onThemeMode(k) }
                     }
                 }
+                Spacer(Modifier.height(12.dp))
+                Text(t("界面风格","UI style"), color = Glass.InkFaint, fontSize = 11.sp)
+                Spacer(Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    GlassChoiceChip(t("玻璃","Glass"), uiStyle != "miuix") { onUiStyle("glass") }
+                    GlassChoiceChip("Miuix", uiStyle == "miuix") { onUiStyle("miuix") }
+                }
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    t("Miuix：取消玻璃模糊与透镜，回到 HyperOS 实底卡片（低端机更跟手）。",
+                      "Miuix: no blur or lens — flat HyperOS cards, smoother on low-end devices."),
+                    color = Glass.InkFaint, fontSize = 11.sp,
+                )
                 Spacer(Modifier.height(12.dp))
                 Text(t("语言", "Language"), color = Glass.InkFaint, fontSize = 11.sp)
                 Spacer(Modifier.height(8.dp))

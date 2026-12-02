@@ -88,14 +88,31 @@ import kotlin.math.sin
  * - 玻璃只用在浮层与导航上：半透明 + 上缘高光 + 极细描边，内容卡片保持实底以保证可读性；
  * - 背景接近纯色，只留两层极淡的冷色光晕给玻璃提供折射层次，不铺彩色渐变。
  */
+/** 界面风格：Glass = 液态玻璃；Miuix = 取消玻璃，回到 HyperOS 实底卡片 */
+enum class UiStyle { Glass, Miuix }
+
 object Glass {
     /** 当前主题；由 GlassApp 按「跟随系统/浅色/深色」设置写入 */
     var dark by mutableStateOf(true)
         private set
 
+    /** 当前界面风格；由 GlassApp 按「玻璃 / Miuix」设置写入（默认玻璃，老用户不受影响） */
+    var style by mutableStateOf(UiStyle.Glass)
+        private set
+
     fun applyDark(v: Boolean) {
         if (dark != v) dark = v
     }
+
+    fun applyStyle(v: UiStyle) {
+        if (style != v) style = v
+    }
+
+    /** true = 取消玻璃：所有玻璃组件走实底分支，也不再录屏做透镜 */
+    val solid: Boolean get() = style == UiStyle.Miuix
+
+    /** 实心档的圆角：HyperOS 卡片是 12~16dp，不是玻璃那套 22~32dp */
+    val solidRadius: Dp get() = 16.dp
 
     val Bg0: Color get() = if (dark) Color(0xFF0B0B0D) else Color(0xFFF4F5F7)
     val Bg1: Color get() = if (dark) Color(0xFF131316) else Color(0xFFFFFFFF)
@@ -133,11 +150,27 @@ object Glass {
     val chipSolid: Color get() = if (dark) Color(0xFF1E1E24) else Color(0xFFE9ECF1)
 
     /** 玻璃面板填充 */
-    /** 底栏：半透明玻璃实底（要能透出底下卡片，但不能糊成一片） */
-    val NavFill: Color get() = if (dark) Color(0x9E12161C) else Color(0xB8FFFFFF)
-    val NavEdge: Color get() = if (dark) Color(0x2EFFFFFF) else Color(0x1AFFFFFF)
-    val NavPill: Color get() = if (dark) Color(0x3DFFFFFF) else Color(0x403482FF)
-    val NavShadow: Color get() = if (dark) Color(0x40000000) else Color(0x14000000)
+    /** 底栏：半透明玻璃实底（要能透出底下卡片，但不能糊成一片）；Miuix 档直接给不透明实底 */
+    val NavFill: Color get() = when {
+        solid -> if (dark) Color(0xF217171B) else Color(0xF7FFFFFF)
+        dark -> Color(0x9E12161C)
+        else -> Color(0xB8FFFFFF)
+    }
+    val NavEdge: Color get() = when {
+        solid -> if (dark) Color(0x1FFFFFFF) else Color(0x14000000)
+        dark -> Color(0x2EFFFFFF)
+        else -> Color(0x1AFFFFFF)
+    }
+    val NavPill: Color get() = when {
+        solid -> if (dark) Color(0x1F3482FF) else Color(0x143482FF)
+        dark -> Color(0x3DFFFFFF)
+        else -> Color(0x403482FF)
+    }
+    val NavShadow: Color get() = when {
+        solid -> if (dark) Color(0x1F000000) else Color(0x0F000000)
+        dark -> Color(0x40000000)
+        else -> Color(0x14000000)
+    }
 
     /**
      * 液态玻璃的三个色层（对齐 BiliPai / iOS26 的做法）：
@@ -145,20 +178,28 @@ object Glass {
      * - glassRim：刃口高光，上亮下暗，玻璃的厚度感全靠这圈线
      * - glassPill：选中胶囊比底栏再厚一档，能做出一层叠一层的透镜
      */
-    val glassTint: Brush get() = if (dark) {
+    val glassTint: Brush get() = if (solid) {
+        // Miuix 档：不要再叠半透明白，直接给一块实底（未选中的胶囊/搜索框都走这里）
+        SolidColor(chipSolid)
+    } else if (dark) {
         Brush.verticalGradient(listOf(Color(0x33FFFFFF), Color(0x1FFFFFFF), Color(0x14FFFFFF)))
     } else {
         Brush.verticalGradient(listOf(Color(0x52FFFFFF), Color(0x38FFFFFF), Color(0x1FFFFFFF)))
     }
 
-    val glassPillTint: Brush get() = if (dark) {
+    val glassPillTint: Brush get() = if (solid) {
+        SolidColor(if (dark) Color(0xFF2A2A31) else Color(0xFFEDF0F5))
+    } else if (dark) {
         // 深色底上染色一高就成浅灰板，边缘再叠描边就成了「圆环」；压到能看出选中即可
         Brush.verticalGradient(listOf(Color(0x22FFFFFF), Color(0x14FFFFFF), Color(0x0DFFFFFF)))
     } else {
         Brush.verticalGradient(listOf(Color(0x5AFFFFFF), Color(0x3AFFFFFF), Color(0x24FFFFFF)))
     }
 
-    val glassRimColors: List<Color> get() = if (dark) {
+    val glassRimColors: List<Color> get() = if (solid) {
+        // 实底没有刃口，整圈高光收掉，否则就是一圈发光的环
+        listOf(Color.Transparent, Color.Transparent, Color.Transparent)
+    } else if (dark) {
         listOf(Color(0x99FFFFFF), Color(0x1AFFFFFF), Color(0x4DFFFFFF))
     } else {
         listOf(Color(0xD9FFFFFF), Color(0x1FFFFFFF), Color(0x73FFFFFF))
@@ -167,7 +208,9 @@ object Glass {
     val glassRim: Brush get() = Brush.verticalGradient(glassRimColors)
 
     /** 玻璃里的可读性压色：只压中间一条，边缘保持通透 */
-    val glassScrim: Brush get() = if (dark) {
+    val glassScrim: Brush get() = if (solid) {
+        SolidColor(Color.Transparent)
+    } else if (dark) {
         Brush.verticalGradient(listOf(Color(0x14FFFFFF), Color(0x0AFFFFFF), Color(0x14FFFFFF)))
     } else {
         Brush.verticalGradient(listOf(Color(0x1FFFFFFF), Color(0x0FFFFFFF), Color(0x1FFFFFFF)))
@@ -179,22 +222,36 @@ object Glass {
     val cardEdge: Color get() = if (dark) Color(0x24FFFFFF) else Color(0x12000000)
 
     /** 卡片/面板的统一投影色：只做柔和落影，不做四面泛光（泛光就是之前那圈怪阴影） */
-    val Shadow: Color get() = if (dark) Color(0x40000000) else Color(0x12000000)
+    val Shadow: Color get() = if (solid) {
+        if (dark) Color(0x1A000000) else Color(0x0D000000)
+    } else if (dark) {
+        Color(0x40000000)
+    } else {
+        Color(0x12000000)
+    }
 
-    val panelFill: Brush get() = if (dark) {
+    val panelFill: Brush get() = if (solid) {
+        // Miuix 面板：不透明实底 + 一条极淡描边，不再靠半透明染色撑层次
+        SolidColor(card)
+    } else if (dark) {
         Brush.verticalGradient(listOf(Color(0x1FFFFFFF), Color(0x14FFFFFF), Color(0x0DFFFFFF)))
     } else {
         Brush.verticalGradient(listOf(Color(0xE6FFFFFF), Color(0xCCFFFFFF), Color(0xB3FFFFFF)))
     }
 
     /** 玻璃边缘 */
-    val edge: Brush get() = if (dark) {
+    val edge: Brush get() = if (solid) {
+        SolidColor(cardEdge)
+    } else if (dark) {
         Brush.verticalGradient(listOf(Color(0x40FFFFFF), Color(0x14FFFFFF), Color(0x0AFFFFFF)))
     } else {
         Brush.verticalGradient(listOf(Color(0xB3FFFFFF), Color(0x59FFFFFF), Color(0x33FFFFFF)))
     }
 
-    val highlight: Brush get() = if (dark) {
+    val highlight: Brush get() = if (solid) {
+        // 实底没有上缘高光，留一条透明的空带，布局不用改
+        SolidColor(Color.Transparent)
+    } else if (dark) {
         Brush.horizontalGradient(listOf(Color(0x00FFFFFF), Color(0xB3FFFFFF), Color(0x00FFFFFF)))
     } else {
         Brush.horizontalGradient(listOf(Color(0x00FFFFFF), Color(0xFFFFFFFF), Color(0x00FFFFFF)))
@@ -203,9 +260,13 @@ object Glass {
     val accent: Brush get() = SolidColor(Blue)
 }
 
-/** 背景：近纯色 + 两层极淡冷光，给玻璃一点折射内容 */
+/** 背景：近纯色 + 两层极淡冷光，给玻璃一点折射内容；Miuix 档是纯色，不要光晕（实底上会显脏） */
 @Composable
 fun GlassBackdrop() {
+    if (Glass.solid) {
+        Box(Modifier.fillMaxSize().background(Glass.Bg0))
+        return
+    }
     Box(Modifier.fillMaxSize().background(Glass.Bg0)) {
         Box(
             Modifier
@@ -245,18 +306,20 @@ fun GlassPanel(
     elevated: Boolean = false,
     content: @Composable ColumnScope.() -> Unit,
 ) {
+    // Miuix 档收圆角：玻璃的 28dp 大圆角配实底会显得很“胖”，HyperOS 卡片是 16dp
+    val shp = if (Glass.solid) RoundedCornerShape(Glass.solidRadius) else shape
     Box(
         modifier
             .shadow(
                 if (elevated) 14.dp else 6.dp,
-                shape,
+                shp,
                 clip = false,
                 ambientColor = Color.Transparent,
                 spotColor = Glass.Shadow,
             )
-            .clip(shape)
+            .clip(shp)
             .background(Glass.panelFill)
-            .border(1.dp, Glass.edge, shape),
+            .border(1.dp, Glass.edge, shp),
     ) {
         Box(
             Modifier
@@ -567,15 +630,19 @@ fun GlassNavBar(
         ) {
             // 把「底栏玻璃 + 图标/文字」整体录成一层：胶囊的透镜采样的就是它。
             // 图标和文字固定在导航栏上、不跟着胶囊动，胶囊只是压在上面的一块玻璃。
-            Box(
+            // Miuix 档没有透镜，整段录屏直接跳过（省一次全条录屏，滚动更稳）
+            val barLayerMod = if (Glass.solid) {
+                Modifier.fillMaxWidth().height(barH)
+            } else {
                 Modifier
                     .fillMaxWidth()
                     .height(barH)
                     .drawWithContent {
                         navLayer.record { this@drawWithContent.drawContent() }
                         drawLayer(navLayer)
-                    },
-            ) {
+                    }
+            }
+            Box(barLayerMod) {
         // 液态玻璃外壳：真实背景模糊 + 极薄染色 + 刃口高光（结构和 BiliPai 的 liquid glass 一致）
         LiquidGlass(
             modifier = Modifier
@@ -883,6 +950,20 @@ fun LiquidGlass(
     rimAlpha: Float = 1f,
     content: @Composable BoxScope.() -> Unit,
 ) {
+    // Miuix 档：不录屏、不模糊、不做折射，直接给一块 Miuix 实底卡片。
+    // 只改这一处，所有调用点（底栏 / 药丸 / 悬浮搜索栏 / 弹层）自动跟着降级。
+    if (Glass.solid) {
+        val s = RoundedCornerShape(minOf(radius, Glass.solidRadius))
+        Box(
+            modifier
+                .clip(s)
+                .background(tint ?: SolidColor(Glass.card))
+                .border(1.dp, Glass.cardEdge, s),
+        ) {
+            content()
+        }
+        return
+    }
     val shape = RoundedCornerShape(radius)
     val density = LocalDensity.current
     var origin by remember { mutableStateOf(Offset.Zero) }
