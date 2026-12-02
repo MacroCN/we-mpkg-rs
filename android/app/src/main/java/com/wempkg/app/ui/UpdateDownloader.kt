@@ -68,25 +68,53 @@ object UpdateDownloader {
     var state by mutableStateOf(State())
         private set
 
-    /** 已有同一版本的完整包（上次下完没装）：不必重下 */
-    fun existing(context: Context, fileName: String): File? {
+    /** 已有同一版本的完整包（上次下完没装）：不必重下。给了 sha256 就顺手核一遍，坏文件当场删掉 */
+    fun existing(context: Context, fileName: String, sha256: String? = null): File? {
         val f = File(ApkProvider.updateDir(context), fileName)
-        return f.takeIf { it.isFile && it.length() > 1024 * 1024 }
+        if (!(f.isFile && f.length() > 1024 * 1024)) return null
+        if (!sha256.isNullOrBlank() && !matches(f, sha256)) {
+            runCatching { f.delete() }
+            return null
+        }
+        return f
     }
 
     /**
      * 3.2.6 之前的包名不带 ABI（we-mpkg-rs-android-<ver>.apk）。
      * 老用户下完没装的话，新名字查不到会白下 38MB —— 认一个旧文件，顺手改成新名字。
+     * 给得出 sha256 时同样先核内容：字节数对、内容坏的老包不能顺手带进安装器。
      */
-    fun adoptLegacy(context: Context, legacyName: String, fileName: String): File? {
+    fun adoptLegacy(context: Context, legacyName: String, fileName: String, sha256: String? = null): File? {
         val dir = ApkProvider.updateDir(context)
         val legacy = File(dir, legacyName)
         if (!(legacy.isFile && legacy.length() > 1024 * 1024)) return null
+        if (!sha256.isNullOrBlank() && !matches(legacy, sha256)) {
+            runCatching { legacy.delete() }
+            return null
+        }
         val dest = File(dir, fileName)
         return if (legacy.renameTo(dest)) dest else legacy
     }
 
-    fun start(context: Context, url: String, fileName: String, version: String) {
+    /** 文件内容的 sha256 是否等于期望值（期望值可带 "sha256:" 前缀，大小写不敏感） */
+    fun matches(file: File, expected: String): Boolean {
+        val want = expected.trim().lowercase().removePrefix("sha256:").trim()
+        if (!Regex("^[0-9a-f]{64}$").matches(want)) return false
+        return runCatching {
+            val md = java.security.MessageDigest.getInstance("SHA-256")
+            file.inputStream().use { input ->
+                val buf = ByteArray(256 * 1024)
+                while (true) {
+                    val n = input.read(buf)
+                    if (n <= 0) break
+                    md.update(buf, 0, n)
+                }
+            }
+            md.digest().joinToString("") { "%02x".format(it) } == want
+        }.getOrDefault(false)
+    }
+
+    fun start(context: Context, url: String, fileName: String, version: String, sha256: String? = null) {
         if (state.running) return
         val app = context.applicationContext
         val part = File(ApkProvider.updateDir(app), "$fileName.part")
@@ -94,7 +122,7 @@ object UpdateDownloader {
         state = State(running = true, percent = 0, version = version, fileName = fileName, resumedFrom = resumeFrom)
         notifyProgress(app, version, 0, 0, 0)
         job = scope.launch {
-            val result = runCatching { fetch(app, url, fileName, version) }
+            val result = runCatching { fetch(app, url, fileName, version, sha256) }
             result.fold(
                 onSuccess = { file ->
                     state = state.copy(running = false, percent = 100, file = file, done = file.length(), total = file.length())
@@ -118,7 +146,7 @@ object UpdateDownloader {
         cancelProgress(context.applicationContext)
     }
 
-    private fun fetch(app: Context, url: String, fileName: String, version: String): File {
+    private fun fetch(app: Context, url: String, fileName: String, version: String, sha256: String?): File {
         val dir = ApkProvider.updateDir(app)
         if (!dir.exists()) dir.mkdirs()
         val dest = File(dir, fileName)
@@ -132,8 +160,12 @@ object UpdateDownloader {
             startAt = 0L
             if (part.exists()) part.delete()
         } else if (code == 416) {
-            // 已经下全了（Range 越界）：直接用现成的
+            // 已经下全了（Range 越界）：先用完再核摘要，坏包同样不能留
             conn.disconnect()
+            if (!sha256.isNullOrBlank() && !matches(part, sha256)) {
+                runCatching { part.delete() }
+                throw IllegalStateException("校验失败（内容与官方 sha256 不符，已删除，请重新下载）")
+            }
             if (part.renameTo(dest)) return dest
             part.copyTo(dest, overwrite = true); part.delete(); return dest
         }
@@ -175,6 +207,13 @@ object UpdateDownloader {
         // 长度对不上 = 服务端提前断流：保留 .part 供续传，别把它当成功
         if (total > 0 && done != total) throw IllegalStateException("连接中断（$done/$total）")
         if (part.length() <= 0) throw IllegalStateException("下载为空")
+        // 摘要校验：字节数对不代表内容对（CDN/代理改包、.part 被写坏都会是「长度正常、内容坏」）。
+        // 不符就把整包和 .part 一起删掉 —— 留着「看起来下完了」的坏包，下次点安装只会白等一次失败
+        if (!sha256.isNullOrBlank() && !matches(part, sha256)) {
+            runCatching { part.delete() }
+            runCatching { if (dest.exists()) dest.delete() }
+            throw IllegalStateException("校验失败（内容与官方 sha256 不符，已删除，请重新下载）")
+        }
         if (dest.exists()) dest.delete()
         if (!part.renameTo(dest)) {
             part.copyTo(dest, overwrite = true)

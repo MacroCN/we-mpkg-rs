@@ -217,13 +217,16 @@ jobs:
             echo "::error::APK 里混进了非 armv7 的 ABI"; exit 1
           fi
           ls -lh "dist/we-mpkg-rs-android-armv7-${VERSION}.apk"
+          # 旁路 sha256：按命名规则猜直链的客户端拿不到 API 的 digest，只能捡这个文件比对
+          ( cd dist && sha256sum "we-mpkg-rs-android-armv7-${VERSION}.apk" > "we-mpkg-rs-android-armv7-${VERSION}.apk.sha256" )
+          cat "dist/we-mpkg-rs-android-armv7-${VERSION}.apk.sha256"
 
       # Release 挂了也还能从 Actions 产物里把包捡回来
       - uses: actions/upload-artifact@v7
         with:
           name: android-armv7
           if-no-files-found: error
-          path: dist/we-mpkg-rs-android-armv7-*.apk
+          path: dist/we-mpkg-rs-android-armv7-*
 
       # 附件挂在 arm64 那条 Release 上（同一个 tag），不另开预发布。
       # 两条流水线并发，靠「等 Release 出现」避开同时创建同一个 tag 的 422：
@@ -245,19 +248,22 @@ jobs:
             sleep 15
           done
           if [ -n "$FOUND" ]; then
-            gh release upload "$TAG" dist/we-mpkg-rs-android-armv7-*.apk \
+            gh release upload "$TAG" dist/we-mpkg-rs-android-armv7-* \
               --repo "$GITHUB_REPOSITORY" --clobber
           else
             echo "::warning::等不到 release $TAG，自己建一个兜底"
             PRERELEASE=""
             case "$VERSION" in *-*) PRERELEASE="--prerelease" ;; esac
-            gh release create "$TAG" dist/we-mpkg-rs-android-armv7-*.apk \
+            gh release create "$TAG" dist/we-mpkg-rs-android-armv7-* \
               --repo "$GITHUB_REPOSITORY" \
               --title "we-mpkg-rs $VERSION" \
               --notes "we-mpkg-rs $VERSION（armv7 兜底包，自动构建 @ ${GITHUB_SHA:0:8}）" \
               $PRERELEASE
           fi
-          # 复核：确认附件真的挂上，且名字就是 armv7 那个
+          # 复核：附件和它的 .sha256 都真的挂上，且名字就是 armv7 那个
           gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets \
             -q '.assets[].name' | tee /dev/stderr | grep -q "we-mpkg-rs-android-armv7-${VERSION}.apk" \
             || { echo "::error::Release $TAG 里没有 armv7 附件"; exit 1; }
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets \
+            -q '.assets[].name' | grep -q "we-mpkg-rs-android-armv7-${VERSION}.apk.sha256" \
+            || { echo "::error::Release $TAG 里没有 armv7 的 .sha256"; exit 1; }

@@ -102,14 +102,25 @@ function coreCompare(a, b) {
   return 0;
 }
 
-function pickAssets(assets) {
+/** "sha256:ab12..." 或裸 hex 都收，格式不对就当没有（宁可无校验值，也不要错的值） */
+function normSha(v) {
+  const s = String(v || '').trim().toLowerCase().replace(/^sha256:/, '');
+  return /^[0-9a-f]{64}$/.test(s) ? s : '';
+}
+
+function pickAssets(assets, abi = ABI) {
   const list = (assets || []).map((a) => ({
     name: a.name,
     size: a.size,
     url: a.browser_download_url,
+    // GitHub 的 release asset 自带 digest（"sha256:<hex>"），与抖音/加速器无关，是仓库侧的
+    sha256: normSha(a.digest),
   }));
+  // .apk.sha256 旁路文件的名字里同样带 ABI 段，挑安装包时必须先排掉，
+  // 否则正则会把校验值文件当成 APK 交给下载器（下完 64 字节才炸）
+  const apks = list.filter((a) => /\.apk$/i.test(a.name));
   // 附件名带 ABI，只认本机那一个；对不上就是没有可装的包，别退而求其次
-  const byAbi = ABI ? list.find((a) => new RegExp(`-${ABI}-`, 'i').test(a.name)) : null;
+  const byAbi = abi ? apks.find((a) => new RegExp(`-${abi}-`, 'i').test(a.name)) : null;
   return {
     all: list,
     portable: list.find((a) => /portable.*\.zip$/i.test(a.name)) || null,
@@ -158,6 +169,7 @@ function assetsForTag(tag, version) {
     name,
     size: null,
     url: `https://github.com/${OWNER}/${REPO}/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(name)}`,
+    sha256: '',
   }));
   return { all: list, apk: list[0], portable: null, src: null, guessed: true };
 }
@@ -173,13 +185,26 @@ async function resolveApk(assets) {
       const size = parseInt((res.headers && (res.headers['content-length'] || res.headers['Content-Length'])) || '0', 10);
       if (ABI && !new RegExp(`-${ABI}-`, 'i').test(a.name)) continue;
       if (!(size >= MIN_APK_BYTES)) continue;
-      return { ...assets, apk: a, verified: true, verifiedSize: size };
+      // 猜出来的链接没有 API 的 digest，只能去捡同目录的 .apk.sha256 旁路文件；捡不到就留空，
+      // 客户端会退回到「只校验字节数」，但不会拿错的值去比对
+      const sha256 = await fetchSidecarSha(a.url);
+      return { ...assets, apk: { ...a, sha256 }, verified: true, verifiedSize: size };
     } catch {
       // 404 就试下一个
     }
   }
   // 一个候选都没验过：链接大概率是 404，标记出来，界面上别当它是可点的安装包
   return { ...assets, verified: false };
+}
+
+/** 取 <apk>.sha256（CI 侧生成，内容是 "<hex>" 或 "<hex>  <文件名>"），失败返回空串 */
+async function fetchSidecarSha(apkUrl) {
+  try {
+    const body = await getTextRetry(`${apkUrl}.sha256`, { timeout: 6000, cookie: false }, 1);
+    return normSha(String(body || '').split(/\s+/)[0]);
+  } catch {
+    return '';
+  }
 }
 
 /** 网络抖动很常见（尤其手机挂着本地代理时），一次 CONNECT 超时不该直接判定「检查失败」 */
@@ -390,4 +415,4 @@ async function check({ force = false, channel = 'stable', current: clientVersion
   return data;
 }
 
-module.exports = { check, currentVersion, compare };
+module.exports = { check, currentVersion, compare, pickAssets, normSha };

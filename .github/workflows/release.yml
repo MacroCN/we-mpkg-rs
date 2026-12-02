@@ -230,16 +230,20 @@ jobs:
             --out output/_signed.apk output/_aligned.apk
           cp output/_signed.apk "dist/we-mpkg-rs-android-arm64-${VERSION}.apk"
           node tools/zipalign16.js "dist/we-mpkg-rs-android-arm64-${VERSION}.apk" --check
+          # 旁路 sha256：GitHub 的 asset 自带 digest，但按命名规则猜出来的直链拿不到 digest，
+          # 客户端就靠这个文件比对（原子写入的包被 CDN/代理改坏能当场发现）
+          ( cd dist && sha256sum "we-mpkg-rs-android-arm64-${VERSION}.apk" > "we-mpkg-rs-android-arm64-${VERSION}.apk.sha256" )
+          cat "dist/we-mpkg-rs-android-arm64-${VERSION}.apk.sha256"
           # 只发带 ABI 后缀的那一份。以前这里还留过一个不带后缀的同名副本给 3.2.6 之前的老客户端，
           # 结果 Release 上挂着两个字节完全相同的包，既占位又让人分不清该装哪个，已经去掉。
-          ls -lh dist/we-mpkg-rs-android-*.apk
+          ls -lh dist/we-mpkg-rs-android-*
 
       # Release 挂了也还能从 Actions 产物里把包捡回来
       - uses: actions/upload-artifact@v7
         with:
           name: android
           if-no-files-found: error
-          path: dist/we-mpkg-rs-android-*.apk
+          path: dist/we-mpkg-rs-android-*
 
       - name: Prepare release body
         run: |
@@ -281,6 +285,8 @@ jobs:
           make_latest: ${{ env.IS_BETA == '1' && 'false' || 'true' }}
           # 正文由上一步从 RELEASE-NOTES-<版本>.txt 拼出来，再附上下载说明
           body_path: dist/release-body.md
-          # 只挂 APK：发版说明已经写在 body 里，再挂一份 txt 附件没有意义
-          files: dist/we-mpkg-rs-android-*.apk
+          # 只挂 APK 与它的 .sha256：发版说明已经写在 body 里，再挂一份 txt 附件没有意义
+          files: |
+            dist/we-mpkg-rs-android-*.apk
+            dist/we-mpkg-rs-android-*.apk.sha256
           fail_on_unmatched_files: true
