@@ -4,6 +4,36 @@ plugins {
     id 'org.jetbrains.kotlin.plugin.compose'
 }
 
+// 版本号只有一个来源：发布 tag。
+// CI 用 -PappVersionName=<tag 去掉 v> 注入（3.2.9-beta.2 这种也原样带进来），
+// 本地构建不传就读 package.json —— 两条流水线都会先用 tools/stamp-version.js
+// 把 tag 回写进 package.json，所以包里那份和 APK 的 versionName 永远一致。
+def pkgVersion = '0.0.0'
+try {
+    pkgVersion = new groovy.json.JsonSlurper()
+            .parse(rootProject.file('../package.json')).version ?: pkgVersion
+} catch (Exception ignored) {
+    // package.json 缺失或被裁剪时退回占位值，不让配置阶段直接炸
+}
+def buildVersionName = project.findProperty('appVersionName')?.toString() ?: pkgVersion
+
+// versionCode 由 versionName 推出来：major*10000 + minor*100 + patch（3.2.8 → 30208）。
+// 原来每次发版要手改 build.gradle 里的 versionCode（147、171、172…），还得单独提一个 commit。
+// 递增值远小于这个量级，升级关系天然单调；beta 与同版本正式版共用同一个 code，
+// 版本先后仍由 versionName 比较（应用内更新就是这么判的）。
+def versionCodeOf = { String name ->
+    def parts = (name ?: '').split(/-|\+/)[0].split('\\.')
+    def nums = [0, 0, 0]
+    for (int i = 0; i < 3 && i < parts.size(); i++) {
+        try {
+            nums[i] = parts[i] as Integer
+        } catch (Exception ignored) {
+            // 非数字段（理论上不会出现）按 0 处理
+        }
+    }
+    return nums[0] * 10000 + nums[1] * 100 + nums[2]
+}
+
 android {
     namespace 'com.wempkg.app'
     compileSdk 36
@@ -13,10 +43,10 @@ android {
         applicationId "com.wempkg.rs.app"
         minSdk 24
         targetSdk 36
-        // 版本号由产物决定：CI 打 beta tag 时用 -PappVersionName=3.2.3-beta.1 注入，
-        // 否则应用内检查更新只看到 "3.2.2"，会被判成「比同核心的 beta 更高」，永远查不到更新
-        versionName(project.findProperty('appVersionName')?.toString() ?: "3.2.9")
-        versionCode(project.findProperty('appVersionCode')?.toString()?.toInt() ?: 173)
+        // beta tag 必须原样进 versionName（带 -beta.N），否则应用内检查更新只看到 "3.2.8"，
+        // 会被判成「比同核心的 beta 更高」，永远查不到更新
+        versionName(buildVersionName)
+        versionCode(project.findProperty('appVersionCode')?.toString()?.toInt() ?: versionCodeOf(buildVersionName))
         // ABI 可由命令行注入：-Pabis=armeabi-v7a（或 -Pabis=arm64-v8a,armeabi-v7a）。
         // 不传时保持默认 arm64-v8a，CI 现有流程不受影响。
         ndk {

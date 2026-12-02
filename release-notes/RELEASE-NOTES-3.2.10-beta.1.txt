@@ -1,4 +1,4 @@
-we-mpkg-rs 3.2.9-beta.1
+we-mpkg-rs 3.2.10-beta.1
 
 这版只修一类「打出来必然黑屏」的条目：project.json 写着 scene，file 却是 app_wallpaper.exe 的原生程序包。
 

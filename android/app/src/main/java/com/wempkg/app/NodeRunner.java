@@ -100,8 +100,48 @@ public final class NodeRunner {
             w.write(json);
         }
         Log.i(TAG, "download cache dir = " + dir);
+        ensureUiToken(cache);
         // 解包完成、进程马上起 Node：确保 net.json 是当前系统代理状态
         SystemProxy.writeNow(ctx);
+    }
+
+    /**
+     * 界面与本地 Node 的共享口令，用来确认「改输出目录」是 App 发起的。
+     * 文件放在应用私有 .cache 下：其它应用读不到，Node 侧有它才启用校验。
+     */
+    private static void ensureUiToken(File cache) {
+        File f = new File(cache, "ui-token");
+        try {
+            if (f.exists()) {
+                String s = readText(f).trim();
+                if (s.matches("[0-9a-f]{32}")) return;
+            }
+        } catch (IOException ignored) { /* 读不出来就重建 */ }
+        byte[] b = new byte[16];
+        new java.security.SecureRandom().nextBytes(b);
+        StringBuilder sb = new StringBuilder(32);
+        for (byte x : b) sb.append(String.format("%02x", x));
+        try (java.io.FileWriter w = new java.io.FileWriter(f, false)) {
+            w.write(sb.toString());
+        } catch (IOException e) {
+            Log.w(TAG, "写 ui-token 失败，输出目录变更将不做来源校验", e);
+            return;
+        }
+        // 只给本进程读
+        f.setReadable(false, false);
+        f.setReadable(true, true);
+        f.setWritable(false, false);
+        f.setWritable(true, true);
+    }
+
+    /** 读取共享口令；没生成过就返回空串（此时 Node 侧不做校验） */
+    public static String uiToken(Context ctx) {
+        try {
+            String s = readText(new File(new File(projectDir(ctx), ".cache"), "ui-token")).trim();
+            return s.matches("[0-9a-f]{32}") ? s : "";
+        } catch (Exception e) {
+            return "";
+        }
     }
 
     /**

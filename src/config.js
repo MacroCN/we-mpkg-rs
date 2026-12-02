@@ -150,11 +150,55 @@ function writeSettings(patch) {
   }
 }
 
+/** 输出目录不能落在这些名字的目录里：凭据、密钥、设置就放在里面 */
+const OUTPUT_DENY_SEGMENTS = new Set(['.cache', 'shared_prefs', 'databases', 'app_webview', 'no_backup']);
+/** 系统目录一律不接：写进去要么失败，要么污染系统 */
+const OUTPUT_DENY_PREFIXES = ['/system/', '/proc/', '/sys/', '/dev/', '/data/misc/'];
+
+/**
+ * 输出目录的安全校验。
+ * 只挡「凭据/配置所在目录」和系统目录，不限制具体根目录——
+ * 用户通过 SAF 目录选择器选中的位置必须继续可用（报告 F2）。
+ */
+function assertOutputDirAllowed(abs) {
+  // 先解开软链再判断，否则 ln -s 指到 .cache 就能绕过去
+  let real = path.resolve(abs);
+  try { real = fs.realpathSync(real); } catch { /* 目录还没建，按字面路径判断 */ }
+  const norm = String(real).replace(/\\/g, '/').replace(/\/+$/, '');
+  const lower = norm.toLowerCase();
+  if (lower.split('/').filter(Boolean).some((s) => OUTPUT_DENY_SEGMENTS.has(s))) {
+    throw new Error('输出目录不能指向应用私有数据目录（缓存和凭据在里面）');
+  }
+  const withSlash = lower + '/';
+  if (OUTPUT_DENY_PREFIXES.some((p) => withSlash.startsWith(p))) {
+    throw new Error(`输出目录不能放在系统目录下：${norm}`);
+  }
+  const rootNorm = String(ROOT).replace(/\\/g, '/').toLowerCase().replace(/\/+$/, '');
+  if (lower === rootNorm) {
+    throw new Error('输出目录不能是程序目录本身');
+  }
+}
+
+/**
+ * App 与本地 Node 的共享口令：安卓外壳启动前写 .cache/ui-token，
+ * 用来确认「改输出目录」是界面发起的，而不是本机其它进程随手调的。
+ * 桌面端没有这个文件 → 返回空串 → 不启用校验，CLI/网页版行为不变。
+ */
+function uiToken() {
+  try {
+    const s = fs.readFileSync(path.join(ROOT, '.cache', 'ui-token'), 'utf8').trim();
+    return /^[0-9a-f]{32,128}$/i.test(s) ? s : '';
+  } catch {
+    return '';
+  }
+}
+
 /** 校验并切换输出目录（必须是可写目录），返回绝对路径 */
 function setOutputDir(dir) {
   const raw = String(dir || '').trim();
   if (!raw) throw new Error('目录不能为空');
   const abs = path.resolve(raw);
+  assertOutputDirAllowed(abs);
   fs.mkdirSync(abs, { recursive: true });
   fs.accessSync(abs, fs.constants.W_OK); // 不可写会抛错
   config.OUTPUT_DIR = abs;
@@ -224,5 +268,5 @@ function tempDir(prefix = 'run') {
   return dir;
 }
 
-module.exports = { config, ensureDirs, tempDir, env, os, setOutputDir, setProxy, normalizeProxy, DEFAULT_OUTPUT_DIR, systemProxyFromNet, systemNetInfo, effectiveProxy,
+module.exports = { config, ensureDirs, tempDir, env, os, setOutputDir, setProxy, normalizeProxy, DEFAULT_OUTPUT_DIR, systemProxyFromNet, systemNetInfo, effectiveProxy, uiToken, assertOutputDirAllowed,
 };

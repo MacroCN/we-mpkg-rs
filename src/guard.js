@@ -48,6 +48,25 @@ function checkHost(hostHeader) {
   return { ok: false, host, reason: `不接受的主机名 ${host}（本机服务只允许 localhost / IP 字面量）` };
 }
 
+/**
+ * 是否是回环地址。用 net.isIP 归一化，覆盖 ::1 的展开写法（0:0:0:0:0:0:0:1）
+ * 和 IPv4 映射写法（::ffff:127.0.0.1）——原来两处各写一份正则，
+ * 一处带 $、一处不带，判断结果并不一致。
+ */
+function isLoopbackAddress(addr) {
+  const s = String(addr || '').trim();
+  const fam = net.isIP(s);
+  if (fam === 4) return s.startsWith('127.');
+  if (fam !== 6) return false;
+  const low = s.toLowerCase();
+  if (low === '::1') return true;
+  const mapped = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/.exec(low);
+  if (mapped) return net.isIP(mapped[1]) === 4 && mapped[1].startsWith('127.');
+  // 展开形式：8 段，前 7 段全 0，最后一段是 1
+  const g = low.split(':');
+  return g.length === 8 && g.slice(0, 7).every((x) => /^0+$/.test(x)) && /^0*1$/.test(g[7]);
+}
+
 const ITEM_ID_RE = /^\d{1,20}$/;
 const JOB_ID_RE = /^d\d{1,12}$/;
 // 下载中心支持的任务动作，主服务与 hub 共用同一张表（不白名单就把任意路径段转发给 hub）
@@ -102,6 +121,6 @@ function jsonBodyOk(req) {
 }
 
 module.exports = {
-  hostNameOf, checkHost,
+  hostNameOf, checkHost, isLoopbackAddress,
   isValidItemId, assertItemId, isValidJobId, assertJobId, isValidJobAction, jsonBodyOk,
 };

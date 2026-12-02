@@ -47,9 +47,8 @@ function redactProxy(raw) {
   }).join(';');
 }
 
-function isLoopbackAddress(addr) {
-  return /^(127\.|::1$|::ffff:127\.)/.test(String(addr || ''));
-}
+// 回环判定统一走 guard，避免两处正则各写一份（原来 :51 带 $、:413 不带，::1 的扩展形式判断不一致）
+const isLoopbackAddress = guard.isLoopbackAddress;
 
 function safeEqual(a, b) {
   const x = Buffer.from(String(a || ''));
@@ -63,7 +62,14 @@ function requestToken(req, u) {
   if (bearer) return bearer[1].trim();
   const cookie = String(req.headers.cookie || '');
   const hit = /(?:^|;\s*)we_mpkg_token=([^;]+)/.exec(cookie);
-  if (hit) return decodeURIComponent(hit[1]);
+  if (hit) {
+    try {
+      return decodeURIComponent(hit[1]);
+    } catch {
+      // 畸形转义（%ZZ）不该把 401 变成 500，按「没有令牌」处理
+      return '';
+    }
+  }
   return u.searchParams.get('token') || '';
 }
 
@@ -115,6 +121,12 @@ function guardRequest(req, res, u, pn) {
       json(res, 403, { error: '拒绝跨站写入' });
       return true;
     }
+  }
+  // 写请求必须是 application/json：text/plain 属于「简单请求」，不触发预检，
+  // 只有服务端能拦（guard.jsonBodyOk 已对空 body 的 POST 放行，pause/shutdown 不受影响）
+  if (pn.startsWith('/api/') && !guard.jsonBodyOk(req)) {
+    json(res, 415, { error: '写请求必须使用 application/json' });
+    return true;
   }
   return false;
 }
@@ -206,14 +218,28 @@ function json(res, code, obj) {
   res.end(body);
 }
 
+const MAX_BODY = 2 * 1024 * 1024;
+const HARD_BODY = 16 * 1024 * 1024;
+
 function readBody(req) {
   return new Promise((resolve, reject) => {
     let size = 0;
+    let tooBig = false;
     const chunks = [];
     req.on('data', (c) => {
       size += c.length;
-      if (size > 2 * 1024 * 1024) { reject(new Error('请求体过大')); req.destroy(); return; }
-      chunks.push(c);
+      if (!tooBig && size > MAX_BODY) {
+        // 先把 413 抛给上层，但继续把剩余字节读掉：半途停读会让这条连接上的
+        // 请求体与响应错位，keep-alive 复用这条连接的下一个请求直接 RST。
+        tooBig = true;
+        const err = new Error('请求体过大');
+        err.statusCode = 413;
+        reject(err);
+        req.resume();
+      } else if (!tooBig) {
+        chunks.push(c);
+      }
+      if (size > HARD_BODY) req.destroy(); // 太离谱就别陪着读了，直接断这条连接
     });
     req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
     req.on('error', reject);
@@ -277,7 +303,15 @@ const server = http.createServer(async (req, res) => {
         const body = await readJsonBody(req);
         const out = {};
         try {
-          if (body.outputDir !== undefined) out.outputDir = configMod.setOutputDir(body.outputDir);
+          if (body.outputDir !== undefined) {
+            // 改输出目录会影响成品落点和清理范围，安卓端要求带 App 侧口令：
+            // 该口令只存在于应用私有目录，其它本机进程拿不到（桌面端没有文件即不校验）。
+            const need = configMod.uiToken();
+            if (need && !safeEqual(String(req.headers['x-wempkg-ui'] || '').trim(), need)) {
+              return json(res, 403, { ok: false, error: '修改输出目录需要 App 端确认' });
+            }
+            out.outputDir = configMod.setOutputDir(body.outputDir);
+          }
           if (body.proxy !== undefined) {
             out.proxy = redactProxy(configMod.setProxy(body.proxy));
             // 已连接的 Steam 客户端还带着旧代理，下次下载前重建
@@ -410,8 +444,7 @@ const server = http.createServer(async (req, res) => {
     // 退出程序：只接受本机（网页/安卓 WebView）发来的关闭请求，避免局域网别人关你的服务
     if (pn === '/api/shutdown' && req.method === 'POST') {
       const ra = (req.socket && req.socket.remoteAddress) || '';
-      const isLoopback = /^(127\.|::1|::ffff:127\.)/.test(ra);
-      if (!isLoopback) return json(res, 403, { ok: false, error: '只允许本机关闭服务' });
+      if (!isLoopbackAddress(ra)) return json(res, 403, { ok: false, error: '只允许本机关闭服务' });
       json(res, 200, { ok: true });
       setTimeout(() => {
         // 显式退出＝整套都停（下载中心也停，队列已落盘，下次启动接着排）
@@ -762,18 +795,6 @@ const server = http.createServer(async (req, res) => {
       }
       return json(res, failed.length ? 207 : 200, { ok: failed.length === 0, deleted, failed });
     }
-    if (pn.startsWith('/api/download-local/')) {
-      const name = decodeURIComponent(pn.slice('/api/download-local/'.length));
-      const file = path.join(config.OUTPUT_DIR, path.basename(name));
-      if (!fs.existsSync(file)) { res.writeHead(404); return res.end('Not Found'); }
-      const st = fs.statSync(file);
-      res.writeHead(200, {
-        'Content-Type': 'application/octet-stream',
-        'Content-Length': String(st.size),
-        'Content-Disposition': `attachment; filename="${encodeURIComponent(path.basename(file))}"`,
-      });
-      return fs.createReadStream(file).pipe(res);
-    }
     // 下载中心页面：单独端口、单独进程，主页面关掉也不影响下载
     if (pn === '/downloads' || pn === '/downloads/') {
       try {
@@ -787,8 +808,15 @@ const server = http.createServer(async (req, res) => {
     }
     return noUi(res);
   } catch (e) {
-    // 请求本身有问题（畸形 JSON、id 不合法等）回 400，别报成服务器错误
-    if (e && e.statusCode === 400 && !res.headersSent) return json(res, 400, { error: e.message });
+    // readBody 超限时可能已经把响应头发出去或把连接断掉了，
+    // 再写一次会抛 ERR_STREAM_WRITE_AFTER_END / ERR_STREAM_DESTROYED，
+    // 而这个异常没人接，会直接把进程带走。
+    if (res.headersSent || res.writableEnded || res.destroyed) {
+      try { res.destroy(); } catch { /* ignore */ }
+      return;
+    }
+    // 请求本身有问题（畸形 JSON、id 不合法、body 过大）按自带状态码回，别一律报 500
+    if (e && e.statusCode) return json(res, e.statusCode, { error: e.message });
     return json(res, 500, { error: e.message });
   }
 });

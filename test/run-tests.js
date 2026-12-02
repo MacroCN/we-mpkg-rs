@@ -2291,6 +2291,16 @@ test('写接口必须 application/json（text/plain 简单请求拦掉）', () =
   assert.strictEqual(guard.jsonBodyOk(req('POST', {})), true, '空 body 的 POST（pause/resume）要放行');
 });
 
+test('回环判定：127/8、::1 的各种写法都认，局域网地址不认', () => {
+  const { isLoopbackAddress } = require('../src/guard');
+  for (const a of ['127.0.0.1', '127.9.9.9', '::1', '0:0:0:0:0:0:0:1', '::ffff:127.0.0.1']) {
+    assert.strictEqual(isLoopbackAddress(a), true, `${a} 是回环`);
+  }
+  for (const a of ['192.168.1.9', '10.0.0.2', '::2', '::ffff:192.168.1.9', '', 'localhost']) {
+    assert.strictEqual(isLoopbackAddress(a), false, `${a} 不是回环`);
+  }
+});
+
 test('所有入口都接了 guard（server / dlhub / packjob / workshop / CLI / 前端）', () => {
   const guard = require('../src/guard');
   const root = path.join(__dirname, '..');
@@ -2298,6 +2308,8 @@ test('所有入口都接了 guard（server / dlhub / packjob / workshop / CLI / 
   const srv = read('src/server.js');
   assert.ok(srv.includes("require('./guard')"));
   assert.ok(/guard\.checkHost|guard\.assertItemId|guard\.isValidJobId/.test(srv));
+  assert.ok(srv.includes('guard.jsonBodyOk'), '主服务的写请求也要在统一入口校验 Content-Type');
+  assert.ok(!srv.includes('download-local'), '按 outputDir 裸读文件的接口是沙箱绕过入口，不能复活');
   const dl = read('src/dlhub.js');
   assert.ok(dl.includes("require('./guard')"));
   assert.ok(dl.includes('jsonBodyOk'));
@@ -2317,6 +2329,33 @@ test('所有入口都接了 guard（server / dlhub / packjob / workshop / CLI / 
 
   const pack = read('src/pack.js');
   assert.ok(pack.includes('sceneHasAudioReactive'), '有音频交互时要自动保留音频');
+});
+
+test('输出目录：拒绝缓存/系统目录，普通目录照常（SAF 自选不能被限制）', () => {
+  const { assertOutputDirAllowed } = require('../src/config');
+  const root = path.join(__dirname, '..');
+  const bad = [
+    root,
+    path.join(root, '.cache'),
+    path.join(root, '.cache', 'deeper'),
+    path.join(os.tmpdir(), 'a', '.cache', 'b'),
+    '/system/etc',
+    '/data/misc/wifi',
+  ];
+  for (const p of bad) {
+    assert.throws(() => assertOutputDirAllowed(p), undefined, `${p} 不该被接受`);
+  }
+  const good = [path.join(root, 'output'), path.join(os.tmpdir(), 'wempkg-out-ok')];
+  for (const p of good) {
+    assert.doesNotThrow(() => assertOutputDirAllowed(p), `${p} 应该被接受`);
+  }
+  // 安卓端改了输出目录必须带 App 侧口令；桌面端无该文件时不受影响
+  const srv = fs.readFileSync(path.join(root, 'src', 'server.js'), 'utf8');
+  assert.ok(srv.includes('x-wempkg-ui'), '主服务要校验改输出目录的来源口令');
+  const java = fs.readFileSync(path.join(root, 'android', 'app', 'src', 'main', 'java', 'com', 'wempkg', 'app', 'NodeRunner.java'), 'utf8');
+  assert.ok(java.includes('ui-token'), '外壳要生成本机口令');
+  const kt = fs.readFileSync(path.join(root, 'android', 'app', 'src', 'main', 'java', 'com', 'wempkg', 'app', 'ui', 'Api.kt'), 'utf8');
+  assert.ok(kt.includes('X-Wempkg-Ui'), '客户端要带上口令');
 });
 
   console.log('\n[24] 健壮性收尾：SSE / 畸形 JSON / 绝对超时 / 缓存治理');
@@ -2379,6 +2418,46 @@ await testAsync('畸形 JSON 请求体返回 400，不是 500', async () => {
   assert.ok(!/JSON\.parse\(\(await readBody\(req\)\)/.test(srvSrc), '请求体解析要统一走 readJsonBody');
   const hubSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'dlhub.js'), 'utf8');
   assert.ok(hubSrc.includes('请求体不是合法 JSON'), '下载中心的 POST 也要 400');
+});
+
+await testAsync('请求体超限回 413，响应只写一次、服务不被打死', async () => {
+  const http = require('http');
+  const EventEmitter = require('events');
+  const { readJsonBody } = require('../src/server');
+  // 单元层面：超限后带上 413，而不是笼统的 500
+  const mkReq = (chunks) => {
+    const req = new EventEmitter();
+    req.resume = () => {};
+    req.destroy = () => {};
+    setImmediate(() => { for (const c of chunks) req.emit('data', Buffer.from(c)); req.emit('end'); });
+    return req;
+  };
+  await assert.rejects(() => readJsonBody(mkReq(['x'.repeat(2 * 1024 * 1024 + 8)])),
+    (e) => e.statusCode === 413, '超限要以 413 抛出');
+
+  // 端到端：真实连接下必须能收到 413，且之后的请求照常
+  const d = deferredRunner();
+  const hub = dlhub.createHub({ runner: d.runner, file: path.join(tmp('bigbody'), 'state.json'), maxConcurrent: 2 });
+  const srv = dlhub.createServer({ hub, port: 0 });
+  await new Promise((r) => srv.once('listening', r));
+  const port = srv.address().port;
+  const post = (body) => new Promise((resolve, reject) => {
+    const req = http.request({
+      host: '127.0.0.1', port, path: '/api/hub/jobs', method: 'POST',
+      headers: { 'content-type': 'application/json', 'content-length': body.length },
+    }, (res) => { res.on('error', () => {}); res.resume(); resolve(res.statusCode); });
+    req.on('error', reject);
+    req.end(body);
+  });
+  try {
+    const big = Buffer.alloc(3 * 1024 * 1024, 0x20);
+    // 超限后必须把剩余字节读掉，否则这条 keep-alive 连接会被 RST
+    assert.strictEqual(await post(big), 413, '超大 body 要回 413');
+    const code = await post(Buffer.from('{}'));
+    assert.ok(code === 200 || code === 400, `超限之后服务应仍可用，实际 ${code}`);
+  } finally {
+    srv.close();
+  }
 });
 
 await testAsync('net：服务端慢速滴漏数据也会被总超时打断', async () => {
