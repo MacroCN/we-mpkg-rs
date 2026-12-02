@@ -1,0 +1,29 @@
+we-mpkg-rs 3.2.11
+
+这一版把「热门」的取数改正回来，另外把 3.2.10 的 ffmpeg 加固一并带上。
+
+## 修了什么
+
+- **「热门」拿到的不是热门。** 我们的「热门」走 Steam 的 `browsesort=trend`，它对应 UGC 接口的
+  `k_EUGCQuery_RankedByTrend`，定义是「最近 N 天涨幅榜」；这个窗口参数（`SetRankedByTrendDays`）
+  是必填的，有效值只有 1–365。
+- 老代码只在 `days > 0` 时才拼 `days`：一旦选「全部」，`days=0`，参数整个被丢掉，请求就退化成
+  「trend 但没有窗口」，回来的内容自然对不上「热门」。
+- 另一条 QueryFiles 路径更粗，不分排序都把 `days` 往外发，语义也是错的。
+
+## 改法
+
+- 新增 `trendDays()`：trend 时窗口一律夹到 1–365，「全部」按上限 365 发，不再省略参数。
+- HTML 抓取与 QueryFiles 两条路都只对 trend 拼 `days`，其余排序一律不带。
+- 测试补上：trend 不给 days / 给 0 → 必须出现 `days=365`；给 1000 → 夹到 365；非 trend 不带 days。
+- 合入 3.2.10 的 ffmpeg 调用加固，避免异常输入把转码流程带崩。
+
+## 一个口径说明
+
+我们的「热门」= Steam 趋势榜（近期上升），和 Wallpaper Engine 客户端里按总订阅数排的「热门」
+不是同一个口径。想看全时间轴的热度，请用「订阅最多」。
+
+## 其他
+
+- 全量 160 通过 / 1 失败：失败项是 `/system/etc` 那条 POSIX 路径断言，在 Windows 本机不成立，
+  Linux CI 下正常，与本次改动无关。
