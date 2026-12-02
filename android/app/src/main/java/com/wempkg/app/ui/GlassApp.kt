@@ -153,6 +153,9 @@ object GlassBridge {
     var navVisible by mutableStateOf(true)
     /** 工坊上滑时隐藏顶部的搜索/筛选悬浮层，下拉恢复 */
     var topBarVisible by mutableStateOf(true)
+    /** 工坊下拉刷新的进度（0~1，跟手指走）与是否正在刷：指示器改在 overlay 里画，得从这里取 */
+    var refreshPull by mutableStateOf(0f)
+    var refreshActive by mutableStateOf(false)
     /** 整块页面内容录成的图层：底栏和工坊悬浮搜索栏都拿它做透镜折射/背景模糊 */
     var contentLens by mutableStateOf<androidx.compose.ui.graphics.layer.GraphicsLayer?>(null)
     /** 正在在线播放的条目：放最外层渲染，避开 safeDrawing padding 留下的白边 */
@@ -365,6 +368,10 @@ fun GlassApp(baseUrl: String) {
                         exit = fadeOut(tween(140)) + slideOutVertically(tween(200)) { -it },
                     ) {
                         WorkshopFloatBar()
+                    }
+                    // 下拉刷新指示器画在悬浮栏之后：下拉时要在最前面，不能被搜索栏压住
+                    if (pager.currentPage == 0 && GlassBridge.detailItem == null && GlassBridge.playingItem == null) {
+                        WorkshopRefreshBadge(Modifier.align(Alignment.TopCenter))
                     }
                     AnimatedVisibility(
                         visible = splashAlpha < 0.02f && GlassBridge.navVisible,

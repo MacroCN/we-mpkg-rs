@@ -32,6 +32,8 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
@@ -40,7 +42,11 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -51,6 +57,7 @@ import androidx.compose.animation.scaleOut
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Text
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
@@ -73,6 +80,7 @@ import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
@@ -489,12 +497,24 @@ fun BrowseScreen() {
         else -> 14.dp
     }
 
+    // 下拉刷新的指示器不在这一层画：这一层在悬浮搜索栏下面，拉出来的转圈会被它挡掉。
+    // 这里只把「拉了多远 / 是否正在刷」同步到 GlassBridge，由最外层 overlay（比悬浮栏更晚画）去画。
+    val refreshState = rememberPullToRefreshState()
+    val refreshingNow = loading && items.isNotEmpty()
+    LaunchedEffect(refreshState) {
+        snapshotFlow { refreshState.distanceFraction }.collect { GlassBridge.refreshPull = it }
+    }
+    LaunchedEffect(refreshingNow) { GlassBridge.refreshActive = refreshingNow }
+
     Column(Modifier.fillMaxSize()) {
         Box(Modifier.weight(1f)) {
             PullToRefreshBox(
-                isRefreshing = loading && items.isNotEmpty(),
+                isRefreshing = refreshingNow,
                 onRefresh = { store.page = 1; tick++ },
                 modifier = Modifier.fillMaxSize(),
+                state = refreshState,
+                // 自带指示器画在悬浮层下面，看不见：这里留空，改由 WorkshopRefreshBadge 画在最前面
+                indicator = {},
             ) {
                 when {
                     loading && items.isEmpty() -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -920,19 +940,19 @@ internal fun WorkshopFloatBar() {
     }
 }
 
-/** 悬浮层整片玻璃：和底栏同一张配方（白 95%→92% / 深色 95%→90%），保证压在卡面上的字立得住 */
+/** 悬浮层整片玻璃：扣着底栏那张配方（同样从薄到厚的白/黑渐变），只是整体再实半档，压在卡面上的字才立得住 */
 private val FloatBarTint: Brush get() = if (Glass.dark) {
-    Brush.verticalGradient(listOf(Color(0xF216181C), Color(0xEC121418), Color(0xE40F1114)))
+    Brush.verticalGradient(listOf(Color(0xCC16181C), Color(0xBE121418), Color(0xB00F1114)))
 } else {
-    Brush.verticalGradient(listOf(Color(0xF7FFFFFF), Color(0xF2FFFFFF), Color(0xEBF7F8FA)))
+    Brush.verticalGradient(listOf(Color(0xE6FFFFFF), Color(0xD8FFFFFF), Color(0xC8F7F8FA)))
 }
 
 /** 玻璃板里的内嵌浅底：输入框、筛选键共用一个凹陷层级 */
 private val FloatInset: Color get() = if (Glass.dark) Color(0x1AFFFFFF) else Color(0x0D000000)
 private val FloatInsetActive: Color get() = if (Glass.dark) Color(0x333482FF) else Color(0x243482FF)
 
-/** 玻璃板圆角与输入行高度：圆角跟底栏药丸一个量级，输入行跟底栏图标格同高 */
-private val FloatBarRadius = 28.dp
+/** 玻璃板圆角与输入行高度：圆角直接取底栏的 30dp，输入行跟底栏图标格同高 */
+private val FloatBarRadius = 30.dp
 private val FloatFieldH = 44.dp
 
 /** 搜索行：玻璃板上的一块内嵌输入条（外壳归整片玻璃，这里只画内容） */
@@ -1015,6 +1035,67 @@ private fun SearchField(
                 fontSize = 12.5.sp,
                 fontWeight = FontWeight.SemiBold,
             )
+        }
+    }
+}
+
+/**
+ * 下拉刷新的指示器：画在最外层 overlay 里（比搜索悬浮栏更晚画），所以下拉时一定是它在最前面。
+ * 没到阈值只画进度环，松手刷新时转圈；位置跟着手指往下走，收手回位。
+ */
+@Composable
+internal fun WorkshopRefreshBadge(modifier: Modifier = Modifier) {
+    val pull = GlassBridge.refreshPull.coerceIn(0f, 1f)
+    val active = GlassBridge.refreshActive
+    if (pull <= 0.01f && !active) return
+    val shown = if (active) 1f else (pull * 1.8f).coerceIn(0f, 1f)
+    val spin = rememberInfiniteTransition(label = "refresh")
+    val angle by spin.animateFloat(
+        initialValue = 0f,
+        targetValue = 360f,
+        animationSpec = infiniteRepeatable(tween(900, easing = LinearEasing)),
+        label = "refreshAngle",
+    )
+    Box(
+        modifier
+            .offset(y = if (active) 16.dp else (2.dp + 62.dp * pull))
+            .graphicsLayer {
+                alpha = shown
+                val s = 0.72f + 0.28f * shown
+                scaleX = s
+                scaleY = s
+            }
+            .size(38.dp)
+            .shadow(if (active) 12.dp else 6.dp, CircleShape)
+            .background(if (Glass.dark) Color(0xFF1C1E23) else Color.White, CircleShape),
+        contentAlignment = Alignment.Center,
+    ) {
+        Canvas(Modifier.size(18.dp)) {
+            val w = 2.4.dp.toPx()
+            if (active) {
+                drawArc(
+                    color = Glass.Blue,
+                    startAngle = angle,
+                    sweepAngle = 280f,
+                    useCenter = false,
+                    style = Stroke(width = w, cap = StrokeCap.Round),
+                )
+            } else {
+                drawArc(
+                    color = if (Glass.dark) Color(0x33FFFFFF) else Color(0x1F000000),
+                    startAngle = -90f,
+                    sweepAngle = 360f,
+                    useCenter = false,
+                    style = Stroke(width = w, cap = StrokeCap.Round),
+                )
+                drawArc(
+                    color = Glass.Blue,
+                    startAngle = -90f,
+                    sweepAngle = 360f * pull,
+                    useCenter = false,
+                    style = Stroke(width = w, cap = StrokeCap.Round),
+                )
+            }
         }
     }
 }
