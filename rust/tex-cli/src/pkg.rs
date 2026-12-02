@@ -156,8 +156,18 @@ impl Writer {
     /// 追加一条数据，返回它的相对 offset
     pub fn append(&mut self, bytes: &[u8]) -> Result<u64, String> {
         let off = self.data_len;
+        // 头部 offset/length 是 i32：在累计阶段就拦住，别等 2GiB+ 数据全写完
+        // 才发现回填不了（finish 里还有一道 try_from 兜底）。
+        let next = off.saturating_add(bytes.len() as u64);
+        if next > i32::MAX as u64 {
+            return Err(format!(
+                "容器超过 2GiB（已写 {} 字节，本条 {} 字节），当前 .pkg 头部不支持",
+                off,
+                bytes.len()
+            ));
+        }
         self.out.write_all(bytes).map_err(|e| format!("写输出失败: {}", e))?;
-        self.data_len += bytes.len() as u64;
+        self.data_len = next;
         Ok(off)
     }
 
