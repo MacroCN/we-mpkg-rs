@@ -2364,6 +2364,46 @@ await testAsync('畸形 JSON 请求体返回 400，不是 500', async () => {
   assert.ok(hubSrc.includes('请求体不是合法 JSON'), '下载中心的 POST 也要 400');
 });
 
+await testAsync('请求体超限回 413，响应只写一次、服务不被打死', async () => {
+  const http = require('http');
+  const EventEmitter = require('events');
+  const { readJsonBody } = require('../src/server');
+  // 单元层面：超限后带上 413，而不是笼统的 500
+  const mkReq = (chunks) => {
+    const req = new EventEmitter();
+    req.resume = () => {};
+    req.destroy = () => {};
+    setImmediate(() => { for (const c of chunks) req.emit('data', Buffer.from(c)); req.emit('end'); });
+    return req;
+  };
+  await assert.rejects(() => readJsonBody(mkReq(['x'.repeat(2 * 1024 * 1024 + 8)])),
+    (e) => e.statusCode === 413, '超限要以 413 抛出');
+
+  // 端到端：真实连接下必须能收到 413，且之后的请求照常
+  const d = deferredRunner();
+  const hub = dlhub.createHub({ runner: d.runner, file: path.join(tmp('bigbody'), 'state.json'), maxConcurrent: 2 });
+  const srv = dlhub.createServer({ hub, port: 0 });
+  await new Promise((r) => srv.once('listening', r));
+  const port = srv.address().port;
+  const post = (body) => new Promise((resolve, reject) => {
+    const req = http.request({
+      host: '127.0.0.1', port, path: '/api/hub/jobs', method: 'POST',
+      headers: { 'content-type': 'application/json', 'content-length': body.length },
+    }, (res) => { res.on('error', () => {}); res.resume(); resolve(res.statusCode); });
+    req.on('error', reject);
+    req.end(body);
+  });
+  try {
+    const big = Buffer.alloc(3 * 1024 * 1024, 0x20);
+    // 超限后必须把剩余字节读掉，否则这条 keep-alive 连接会被 RST
+    assert.strictEqual(await post(big), 413, '超大 body 要回 413');
+    const code = await post(Buffer.from('{}'));
+    assert.ok(code === 200 || code === 400, `超限之后服务应仍可用，实际 ${code}`);
+  } finally {
+    srv.close();
+  }
+});
+
 await testAsync('net：服务端慢速滴漏数据也会被总超时打断', async () => {
   const http = require('http');
   const net = require('../src/net');

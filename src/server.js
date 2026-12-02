@@ -219,22 +219,27 @@ function json(res, code, obj) {
 }
 
 const MAX_BODY = 2 * 1024 * 1024;
+const HARD_BODY = 16 * 1024 * 1024;
 
 function readBody(req) {
   return new Promise((resolve, reject) => {
     let size = 0;
+    let tooBig = false;
     const chunks = [];
     req.on('data', (c) => {
       size += c.length;
-      if (size > MAX_BODY) {
-        // 带上 413，让外层按状态码回；req.destroy() 后响应仍可写，但外层还要防重复写
+      if (!tooBig && size > MAX_BODY) {
+        // 先把 413 抛给上层，但继续把剩余字节读掉：半途停读会让这条连接上的
+        // 请求体与响应错位，keep-alive 复用这条连接的下一个请求直接 RST。
+        tooBig = true;
         const err = new Error('请求体过大');
         err.statusCode = 413;
         reject(err);
-        req.destroy();
-        return;
+        req.resume();
+      } else if (!tooBig) {
+        chunks.push(c);
       }
-      chunks.push(c);
+      if (size > HARD_BODY) req.destroy(); // 太离谱就别陪着读了，直接断这条连接
     });
     req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
     req.on('error', reject);
@@ -795,9 +800,10 @@ const server = http.createServer(async (req, res) => {
     }
     return noUi(res);
   } catch (e) {
-    // 请求体过大时 readBody 已经 destroy 过请求，响应可能已结束/已发头，
-    // 再写一次会抛 ERR_STREAM_WRITE_AFTER_END，把这个异常变成进程退出。
-    if (res.headersSent || res.writableEnded) {
+    // readBody 超限时可能已经把响应头发出去或把连接断掉了，
+    // 再写一次会抛 ERR_STREAM_WRITE_AFTER_END / ERR_STREAM_DESTROYED，
+    // 而这个异常没人接，会直接把进程带走。
+    if (res.headersSent || res.writableEnded || res.destroyed) {
       try { res.destroy(); } catch { /* ignore */ }
       return;
     }
