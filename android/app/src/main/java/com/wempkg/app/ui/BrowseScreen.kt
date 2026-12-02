@@ -118,6 +118,11 @@ object BrowseStore {
         AGE_GROUP to setOf(AGE_DEFAULT),
     )
     val pickedItems = mutableStateMapOf<String, ShopItem>()
+    /**
+     * 用户手动改过筛选的次数。分组缓存先上屏、网络版随后回来时，用它判断这期间用户有没有动过：
+     * 动过就只更新分组列表，不重跑默认勾选搬运，免得把刚点的选择覆盖掉。
+     */
+    var pickedTouch by mutableStateOf(0)
     var batchPreset by mutableStateOf("high")
     /** 列表缓存：从任务/成品页切回来时直接复用，不重新请求（要新数据就下拉刷新） */
     var items by mutableStateOf<List<ShopItem>?>(null)
@@ -156,7 +161,8 @@ fun BrowseScreen() {
     val scope = rememberCoroutineScope()
 
     // 解析逻辑单独拎出来：本地缓存与线上结果共用（缓存先上屏，冷启动不再干等网络）
-    val applyFilters: (JSONObject) -> Unit = { res ->
+    // moveDefaults=false 表示只换分组、不动 picked
+    val applyFilters: (JSONObject, Boolean) -> Unit = { res, moveDefaults ->
         val labels = res.objOf("labels")
         val groupLabel = mutableMapOf<String, String>()
         val tagLabel = mutableMapOf<String, String>()
@@ -195,7 +201,7 @@ fun BrowseScreen() {
         // 默认勾选的「全年龄」在分组到位前是按官方英文名硬写的；万一官方改了分组名，
         // 勾选就会挂在没人认识的分组下——界面看不到已选，请求却还带着它。
         // 分组一到就按 tag 英文名做一次映射：找到真正包含 Everyone 的分组，把勾选挪过去。
-        val ageGroup = groups.firstOrNull { it.name == AGE_GROUP }
+        val ageGroup = if (!moveDefaults) null else groups.firstOrNull { it.name == AGE_GROUP }
             ?: groups.firstOrNull { gr -> gr.tags.any { it.second.equals(AGE_DEFAULT, true) } }
         if (ageGroup != null) {
             val raw = ageGroup.tags.firstOrNull { it.second.equals(AGE_DEFAULT, true) }?.second
@@ -220,15 +226,17 @@ fun BrowseScreen() {
         if (cached != null) {
             // 有缓存就立刻放行首屏：网络那次请求只用来更新分组，不再挡列表。
             // 代价是官方改了分组名/新增分组时，这一屏仍按上次的结构发条件（本地缓存会随后被覆盖）。
-            runCatching { applyFilters(cached) }
+            runCatching { applyFilters(cached, true) }
             filtersReady = true
             BootTrace.mark("filters 命中本地缓存，首屏放行")
         }
         runCatching {
+            val touchAtRequest = BrowseStore.pickedTouch
             val res = Api.get("/api/filters")
-            applyFilters(res)
+            // 请求在飞的这段时间用户可能点过筛选：动过就只换分组，不重跑默认勾选搬运
+            applyFilters(res, BrowseStore.pickedTouch == touchAtRequest)
             runCatching { prefs.edit().putString("filters_json", res.toString()).apply() }
-            BootTrace.mark("filters 网络刷新完成")
+            BootTrace.mark("filters 网络刷新完成（用户已交互=${BrowseStore.pickedTouch != touchAtRequest}）")
         }
         // 没有缓存才让网络这次决定首屏；有缓存时这里已经是 true，重复赋值不会触发重组
         filtersReady = true
@@ -683,10 +691,11 @@ private fun BrowseHeader(
                 onToggle = { g, tag ->
                     val set = picked[g] ?: emptySet()
                     picked[g] = if (tag in set) set - tag else set + tag
+                    BrowseStore.pickedTouch++
                     store.page = 1
                     onChange()
                 },
-                onClear = { picked.clear(); store.page = 1; onChange() },
+                onClear = { picked.clear(); BrowseStore.pickedTouch++; store.page = 1; onChange() },
             )
         }
         Spacer(Modifier.height(4.dp))

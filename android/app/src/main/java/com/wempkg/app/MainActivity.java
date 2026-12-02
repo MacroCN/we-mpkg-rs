@@ -37,6 +37,7 @@ public class MainActivity extends ComponentActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        BootTrace.init(this);
         BootTrace.mark("onCreate 开始");
         // 图片加载器先装好：工坊预览是 GIF/动态 WebP，默认解码器会黑屏
         com.wempkg.app.ui.ImageLoaderSetup.install(this);
@@ -230,7 +231,7 @@ public class MainActivity extends ComponentActivity {
                 // 100ms 探一次：Node 的 listen 一般落在两次探测之间，500ms 一次等于平均白等 250ms。
                 // 窗口还是 45 秒（450 × 100ms），超时行为不变。
                 for (int i = 0; i < 450; i++) {
-                    if (portOpen(150)) {
+                    if (portOpen(300)) {
                         BootTrace.mark("Node 端口可连（第 " + i + " 次探测）");
                         getPreferences(MODE_PRIVATE).edit().putString("mode", "local").apply();
                         showGlass("http://127.0.0.1:" + PORT + "/");
@@ -441,7 +442,7 @@ public class MainActivity extends ComponentActivity {
         return portOpen(1000);
     }
 
-    /** 探测用更短的超时：连本地回环要么立刻通、要么立刻拒，1000ms 只会拖慢轮询间隔 */
+    /** 探测用更短的超时：本地回环未监听会立刻 RST，等满 1000ms 没意义 */
     private boolean portOpen(int timeoutMs) {
         Socket so = new Socket();
         try {
