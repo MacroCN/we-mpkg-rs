@@ -119,6 +119,11 @@ object BrowseStore {
     )
     val pickedItems = mutableStateMapOf<String, ShopItem>()
     /**
+     * 首屏列表是否来自磁盘缓存（还没被本次请求刷新过）。
+     * 切页签回来靠 items != null 跳过重抓的判定必须排除它，否则冷启动那一次就永远不刷新了。
+     */
+    var itemsFromDisk by mutableStateOf(false)
+    /**
      * 用户手动改过筛选的次数。分组缓存先上屏、网络版随后回来时，用它判断这期间用户有没有动过：
      * 动过就只更新分组列表，不重跑默认勾选搬运，免得把刚点的选择覆盖掉。
      */
@@ -136,6 +141,69 @@ private val detailCache = HashMap<String, ShopItem>()
 /** 年龄分级的官方分组名 / 默认勾选的官方 tag 名（/api/filters 返回的英文原名） */
 private const val AGE_GROUP = "Age Rating"
 private const val AGE_DEFAULT = "Everyone"
+
+/**
+ * 首屏列表磁盘缓存。
+ *
+ * 冷启动时 /api/browse 要跨境打一次 Steam（实测 1.5 秒），启动页到界面就绪只要 400ms 左右，
+ * 所以「先看上次的列表、后台再刷新」比「干等一次跨境请求」体感好得多。
+ *
+ * 只缓存第一页、且只缓存默认筛选（只有 Everyone 一条）的结果：
+ * 用户自己勾过筛选的话，缓存下来的列表和下次冷启动的默认筛选对不上，铺上去会跳一下，不如不铺。
+ */
+private fun browseCacheFile(context: android.content.Context) =
+    java.io.File(context.filesDir, "browse-cache.json")
+
+/** 缓存键只放同步可得的条件；分组结构放到值里，恢复时不再比对 */
+private fun browseCacheKey(): String = "${BrowseStore.query}|${BrowseStore.sort}|${BrowseStore.days}"
+
+private fun isDefaultPicked(p: Map<String, Set<String>>): Boolean =
+    p.size == 1 && p.values.first().contains(AGE_DEFAULT)
+
+private suspend fun saveBrowseCache(
+    context: android.content.Context,
+    key: String,
+    total: Int,
+    list: List<ShopItem>,
+) = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+    runCatching {
+        val arr = JSONArray()
+        list.forEach { it ->
+            arr.put(JSONObject().apply {
+                put("id", it.id)
+                put("title", it.title)
+                put("preview", it.preview)
+                put("author", it.author)
+                put("description", it.description)
+                put("subscriptions", it.subscriptions)
+                put("fileSize", it.fileSize)
+                put("tags", JSONArray(it.tags))
+            })
+        }
+        val root = JSONObject().apply {
+            put("at", System.currentTimeMillis())
+            put("key", key)
+            put("total", total)
+            put("items", arr)
+        }
+        browseCacheFile(context).writeText(root.toString())
+    }
+}
+
+private fun loadBrowseCache(context: android.content.Context, key: String): Pair<Int, List<ShopItem>>? {
+    return runCatching {
+        val f = browseCacheFile(context)
+        if (!f.exists()) return null
+        // 超过一天就不铺了：壁纸列表变化快，铺太旧的反而误导
+        if (System.currentTimeMillis() - f.lastModified() > 24 * 60 * 60 * 1000L) return null
+        val root = JSONObject(f.readText())
+        if (root.optString("key") != key) return null
+        val arr = root.optJSONArray("items") ?: return null
+        val list = (0 until arr.length()).mapNotNull { i -> arr.optJSONObject(i)?.toShopItem() }
+        if (list.isEmpty()) return null
+        root.optInt("total", list.size) to list
+    }.getOrNull()
+}
 
 /** 工坊：大图双列卡片 + 排序 + 完整筛选（与网页版一致） */
 @OptIn(ExperimentalMaterial3Api::class)
@@ -242,12 +310,26 @@ fun BrowseScreen() {
         filtersReady = true
     }
 
+    // 冷启动先把上次的第一页铺上，后台再刷新。放在列表请求那段之前，保证它先跑。
+    LaunchedEffect(Unit) {
+        if (BrowseStore.items != null || !isDefaultPicked(picked)) return@LaunchedEffect
+        val hit = loadBrowseCache(context, browseCacheKey()) ?: return@LaunchedEffect
+        items = hit.second
+        total = hit.first
+        BrowseStore.items = items
+        BrowseStore.total = total
+        BrowseStore.itemsFromDisk = true
+        loading = false
+        BootTrace.mark("工坊首屏列表来自磁盘缓存（${items.size} 条，后台刷新中）")
+    }
+
     LaunchedEffect(tick, filtersReady) {
         // 分组还没就位就先别发列表请求：等 filtersReady 翻转（缓存/网络任一到达）会重进这里，
         // 那时默认条件已经在 picked 里了，第一屏就是过滤后的结果，不会先闪一下成人内容。
         if (!filtersReady) return@LaunchedEffect
-        // 只是切回了工坊（tick 还是 0）并且有缓存：保持列表和滚动位置，不重抓
-        if (tick == 0 && BrowseStore.items != null) {
+        // 只是切回了工坊（tick 还是 0）并且有内存里的列表：保持列表和滚动位置，不重抓。
+        // 从磁盘恢复的那份必须放行（itemsFromDisk），否则冷启动这一次就永远不刷新了。
+        if (tick == 0 && BrowseStore.items != null && !BrowseStore.itemsFromDisk) {
             loading = false
             return@LaunchedEffect
         }
@@ -273,7 +355,12 @@ fun BrowseScreen() {
             }
             BrowseStore.items = items
             BrowseStore.total = total
+            BrowseStore.itemsFromDisk = false
             warming = false
+            // 只缓存默认筛选下的第一页：其它条件下次冷启动对不上，铺出来会跳
+            if (store.page == 1 && isDefaultPicked(picked)) {
+                saveBrowseCache(context, browseCacheKey(), total, items)
+            }
             if (!bootListMarked) {
                 bootListMarked = true
                 BootTrace.mark("工坊首屏列表就绪（${items.size} 条）")

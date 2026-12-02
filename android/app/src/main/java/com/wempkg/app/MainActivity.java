@@ -569,6 +569,7 @@ public class MainActivity extends ComponentActivity {
         if (splashView == null) return;
         final View v = splashView;
         splashView = null;
+        BootTrace.mark("原生 splash 开始淡出");
         v.animate().alpha(0f).setDuration(280).withEndAction(new Runnable() {
             @Override
             public void run() {
@@ -604,7 +605,6 @@ public class MainActivity extends ComponentActivity {
                     return;
                 }
                 hideNativeSplash();
-                BootTrace.mark("原生 splash 开始淡出");
                 status("已连接: " + url);
             }
         });

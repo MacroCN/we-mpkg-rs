@@ -232,8 +232,8 @@ fun GlassApp(baseUrl: String) {
                 break
             }
             bootError = t("本地服务还没就绪…","Local service not ready yet…")
-            // 前 3 秒密集探（常见冷启动就卡在这），后面退到 800ms，别一直空转
-            delay(if (tries++ < 10) 300 else 800)
+            // 冷启动时第一次探必然失败（Node 还没 listen），前 1 秒密集探，别在这里空等 300ms
+            delay(if (tries++ < 10) 100 else 800)
         }
     }
 
