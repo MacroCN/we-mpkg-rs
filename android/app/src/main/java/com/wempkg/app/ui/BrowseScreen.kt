@@ -105,6 +105,13 @@ import android.net.Uri
 import java.net.URLEncoder
 
 private fun sorts() = listOf("trend" to t("热门","Trending"), "recent" to t("最新","Newest"), "updated" to t("更新","Updated"), "top" to t("订阅最多","Most subscribed"))
+
+/**
+ * 续页上限：无限下拉最多攒到这么多条。
+ * 每条卡片都挂着一张网络图 + 一整套 Compose 节点，几百条之后内存和重组都开始拖，
+ * 首页会明显发涩；到顶就停下并提示用筛选缩小范围，比继续堆更划算。
+ */
+private const val LoadMoreCap = 240
 private fun daysList() = listOf(7 to t("7 天","7 days"), 30 to t("30 天","30 days"), 90 to t("3 个月","3 months"), 0 to t("全部","All"))
 
 /** 顶部悬浮搜索/筛选层让出的高度：列表从它下面穿过去，不再和它挤在同一层 */
@@ -254,9 +261,11 @@ fun BrowseScreen() {
     var batchBusy by remember { mutableStateOf(false) }
     var tick by remember { mutableStateOf(0) }
     var warning by remember { mutableStateOf<String?>(null) }
-    // 无限下拉：拉到底继续上拉就续一页；endReached 说明后端已经给不出新条目
+    // 无限下拉：拉到底继续上拉就续一页；endReached 说明后端已经给不出新条目，
+    // limitReached 说明是自己这边的条数上限了（两者提示文案不同）
     var loadingMore by remember { mutableStateOf(false) }
     var endReached by remember { mutableStateOf(false) }
+    var limitReached by remember { mutableStateOf(false) }
     val store = BrowseStore
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -376,6 +385,7 @@ fun BrowseScreen() {
         error = null
         // 重新拉第一页：续页状态一起归零，否则上一轮的「到底了」会把下拉续页锁死
         endReached = false
+        limitReached = false
         loadingMore = false
         // 真正重新拉（下拉刷新/翻页/切筛选）就回顶部，别把旧位置恢复出来
         BrowseStore.scrollIndex = 0
@@ -431,7 +441,10 @@ fun BrowseScreen() {
 
     // 拉到底继续上拉：按当前「每页条数」再要一页，追加到已加载列表后面，不动滚动位置
     suspend fun loadMorePage() {
-        if (loadingMore || loading || endReached) return
+        if (loadingMore || loading || endReached || limitReached) return
+        // 已经到上限就别再发了；不设上限的话，一路拉下去列表会无限长，首页越用越卡
+        val room = LoadMoreCap - items.size
+        if (room <= 0) { limitReached = true; return }
         val nextPage = store.page + store.depth
         loadingMore = true
         try {
@@ -444,16 +457,18 @@ fun BrowseScreen() {
                 arr.optJSONObject(i)?.toShopItem()
             }
             // 分页期间后端有新条目插到前面会让相邻页重叠，按 id 去重，别让同一张卡片出现两次
-            val merged = if (more.isEmpty()) items else {
-                val seen = items.mapTo(HashSet()) { it.id }
-                items + more.filter { it.id !in seen }
-            }
+            val seen = items.mapTo(HashSet()) { it.id }
+            val fresh = more.filter { it.id !in seen }
+            // 一页可能比剩余额度大（150 条/页时很常见）：只补到上限，不要一口气冲过头
+            val added = fresh.take(room)
+            val merged = if (added.isEmpty()) items else items + added
             items = merged
             BrowseStore.items = merged
             total = res.intOf("total")
             BrowseStore.total = total
             store.page = nextPage
-            if (more.isEmpty() || merged.size >= total) endReached = true
+            if (added.size < fresh.size || merged.size >= LoadMoreCap) limitReached = true
+            if (fresh.isEmpty() || merged.size >= total) endReached = true
         } catch (e: Exception) {
             // 续页失败不弹错误卡片：已加载的内容照样能看，再滑一次还会重试
         } finally {
@@ -615,7 +630,7 @@ fun BrowseScreen() {
                                         if (!gridState.canScrollForward) {
                                             // 到底那一刻起算，手指继续上推超过阈值才算「拉了一把」
                                             if (baseY.isNaN()) baseY = ch.position.y
-                                            if (!fired && !loadingMore && !endReached &&
+                                            if (!fired && !loadingMore && !endReached && !limitReached &&
                                                 baseY - ch.position.y >= threshold
                                             ) {
                                                 fired = true
@@ -679,7 +694,12 @@ fun BrowseScreen() {
                         }
                         // 底部尾巴：只提示 + 显示加载状态，滚到这里不自动加载（由上面的手势判定触发）
                         item(span = { GridItemSpan(maxLineSpan) }) {
-                            LoadMoreFooter(loading = loadingMore, end = endReached, empty = items.isEmpty())
+                            LoadMoreFooter(
+                                loading = loadingMore,
+                                end = endReached,
+                                limit = limitReached,
+                                empty = items.isEmpty(),
+                            )
                         }
                     }
                 }
@@ -1177,10 +1197,10 @@ internal fun WorkshopRefreshBadge(modifier: Modifier = Modifier) {
 
 /**
  * 列表底部的续页尾巴：滚到它就自动拉下一页。
- * 三种样子——正在续页转个小圈、后端给完了说一句到底了、平时提示还能继续上拉。
+ * 四种样子——正在续页转个小圈、到这个条数上限了、后端给完了、平时提示还能继续上拉。
  */
 @Composable
-private fun LoadMoreFooter(loading: Boolean, end: Boolean, empty: Boolean) {
+private fun LoadMoreFooter(loading: Boolean, end: Boolean, limit: Boolean, empty: Boolean) {
     if (empty) return
     Box(
         Modifier
@@ -1196,7 +1216,7 @@ private fun LoadMoreFooter(loading: Boolean, end: Boolean, empty: Boolean) {
                     strokeWidth = 1.8.dp,
                 )
                 Spacer(Modifier.width(8.dp))
-            } else if (end) {
+            } else if (end || limit) {
                 Box(
                     Modifier
                         .size(16.dp)
@@ -1208,6 +1228,7 @@ private fun LoadMoreFooter(loading: Boolean, end: Boolean, empty: Boolean) {
             Text(
                 when {
                     loading -> t("正在加载下一页…", "Loading more…")
+                    limit -> t("已加载 $LoadMoreCap 条，用上面的筛选缩小范围吧", "Loaded $LoadMoreCap items — narrow it down with filters")
                     end -> t("已经到底了", "That's everything")
                     else -> t("继续上拉，加载下一页", "Pull up to load more")
                 },
