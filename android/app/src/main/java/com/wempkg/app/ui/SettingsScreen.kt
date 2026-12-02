@@ -75,6 +75,9 @@ fun SettingsScreen(
     var guardCode by remember { mutableStateOf("") }
     var tokenText by remember { mutableStateOf("") }
     var hint by remember { mutableStateOf<String?>(null) }
+    // 各面板自己的提示：之前都塞进 hint，导致「输出目录已改」跑到 Steam 账号卡片里
+    var dirMsg by remember { mutableStateOf<String?>(null) }
+    var cacheMsg by remember { mutableStateOf<String?>(null) }
     var updateMsg by remember { mutableStateOf<String?>(null) }
     // 更新通道：稳定 / Beta（存本机偏好，默认稳定）
     var channel by remember { mutableStateOf(UiPrefs.channel(context)) }
@@ -158,8 +161,8 @@ fun SettingsScreen(
         Native.onOutputDir = { path ->
             scope.launch {
                 runCatching { Api.post("/api/settings", JSONObject().put("outputDir", path)) }
-                    .onSuccess { hint = t("✔ 输出目录已改为 $path","✔ Output folder set to $path"); refresh() }
-                    .onFailure { hint = t("✘ 写入失败：","✘ Write failed: ") + it.message }
+                    .onSuccess { dirMsg = t("✔ 输出目录已改为 $path","✔ Output folder set to $path"); refresh() }
+                    .onFailure { dirMsg = t("✘ 写入失败：","✘ Write failed: ") + it.message }
             }
         }
         onDispose { Native.onOutputDir = null }
@@ -415,17 +418,21 @@ fun SettingsScreen(
                     GlassButton(t("恢复默认","Reset"), enabled = !busy) {
                         val def = d.str("defaultOutputDir")
                         if (def.isBlank()) {
-                            hint = t("当前环境没有默认目录","No default folder here")
+                            dirMsg = t("当前环境没有默认目录","No default folder here")
                         } else {
                             busy = true
                             scope.launch {
                                 runCatching { Api.post("/api/settings", JSONObject().put("outputDir", def)) }
-                                    .onSuccess { hint = t("✔ 已恢复默认目录","✔ Restored default folder"); refresh() }
-                                    .onFailure { hint = "✘ " + it.message }
+                                    .onSuccess { dirMsg = t("✔ 已恢复默认目录","✔ Restored default folder"); refresh() }
+                                    .onFailure { dirMsg = "✘ " + it.message }
                                 busy = false
                             }
                         }
                     }
+                }
+                dirMsg?.let {
+                    Spacer(Modifier.height(8.dp))
+                    Text(it, color = if (it.startsWith("✘")) Glass.Danger else Glass.InkDim, fontSize = 11.sp)
                 }
             }
 
@@ -467,12 +474,16 @@ fun SettingsScreen(
                         cacheBusy = true
                         scope.launch {
                             runCatching { Api.post("/api/play/cache", JSONObject().put("all", true)) }
-                                .onSuccess { hint = t("✔ 播放缓存已清空","✔ Play cache cleared") }
-                                .onFailure { hint = "✘ " + it.message }
+                                .onSuccess { cacheMsg = t("✔ 播放缓存已清空","✔ Play cache cleared") }
+                                .onFailure { cacheMsg = "✘ " + it.message }
                             loadCache()
                             cacheBusy = false
                         }
                     }
+                }
+                cacheMsg?.let {
+                    Spacer(Modifier.height(8.dp))
+                    Text(it, color = if (it.startsWith("✘")) Glass.Danger else Glass.InkDim, fontSize = 11.sp)
                 }
             }
 
