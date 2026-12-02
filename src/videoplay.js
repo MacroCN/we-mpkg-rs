@@ -14,7 +14,10 @@
  *      拖动后一次预取 SEEK_AHEAD_CHUNKS 块 —— 把「一块一个 RTT」的串行等待摊平。
  *   2. 会话一就绪就把整个文件剩下的块排进后台队列（BG_LANES 路），
  *      播一遍的同时就攒成完整文件；没播完的部分也会在后台继续补齐。
- *   3. 没下完的会话不会被闲置回收，网络恢复后 sweep 会把漏掉的块重新排上。
+ *   3. 没下完的会话在没进展时才回收：sweep 看到这一轮一个块都没补上就记一轮，
+ *      连续 STALL_ROUNDS 轮（约 15 分钟）仍无进展就关会话（条目被删、权限丢失、
+ *      depot 密钥永久不可用这类「永远补不完」的情况不再无限重排）。
+ *      断网后恢复能续传的会话每轮都会有新块，计数自动清零，不受影响。
  *
  * 落盘在 <输出目录>/play/<itemId>/：
  *   video.mp4   稀疏文件，按 chunk 的 offset 直接写
@@ -44,6 +47,7 @@ const CHUNK_TIMEOUT_MS = 12 * 1000; // 单块超过这么久没回就当节点�
 const READAHEAD_CHUNKS = 10;   // 播到某块时往后预取多少块（≈10MB，够一次解码窗口）
 const SEEK_AHEAD_CHUNKS = 32;  // 拖动进度条后一次预取多少块，大文件少回跳
 const IDLE_CLOSE_MS = 20 * 60 * 1000; // 会话闲置这么久就关文件句柄（磁盘状态留着；没下完的不算闲置）
+const STALL_ROUNDS = 3;         // 连续几轮 sweep 一块都没补上就判定「永久补不完」，约 15 分钟
 const SWEEP_MS = 5 * 60 * 1000;
 const OPEN_TIMEOUT_MS = 100 * 1000;   // 开播放会话总超时：覆盖「取详情 30s + 重连 30s + 再取 30s」+ 余量
 const DETAIL_TIMEOUT_MS = 30 * 1000;  // 单次取壁纸详情超时：Steam 正常 <30s，超了说明 CM 连接半死（socket 还在但不回包）
@@ -446,6 +450,7 @@ async function openSession(id) {
     id: key, state: 'opening', title: '', preview: '', size: 0,
     chunks: [], done: new Set(), verified: new Set(), inflight: new Map(), pend: new Map(), bytesDone: 0,
     activeFg: 0, activeBg: 0, pumping: false,
+    stallRounds: 0, progressMark: 0, lastProgressAt: Date.now(),
     complete: false, fh: null, lastTouch: Date.now(),
   };
   // 老会话（同进程复用）也补齐调度字段
@@ -454,6 +459,9 @@ async function openSession(id) {
   if (!s.verified) s.verified = new Set();
   if (!s.activeFg) s.activeFg = 0;
   if (!s.activeBg) s.activeBg = 0;
+  if (!s.stallRounds) s.stallRounds = 0;
+  if (s.progressMark == null) s.progressMark = s.done ? s.done.size : 0;
+  s.lastProgressAt = s.lastProgressAt || Date.now();
   if (!s.logLines) s.logLines = [];
   if (!s.diag) s.diag = [];
   if (!s.log) s.log = (line) => {
@@ -573,7 +581,11 @@ function runJob(s, job) {
       saveSoon(s);
       settleJob(job, null);
     })
-    .catch((e) => { settleJob(job, e); })
+    .catch((e) => {
+      // 记下原因：sweep 判定「永久补不完」时要把它写进播放页日志，别只留一句「未知」
+      s.lastError = e && e.message ? e.message : String(e);
+      settleJob(job, e);
+    })
     .finally(() => {
       s.inflight.delete(key);
       release();
@@ -950,17 +962,35 @@ async function sweep() {
   for (const [key, s] of sessions) {
     if (s.state === 'opening') continue;
     // 还没缓存完就先不收：让后台缓存一路跑到底（用户明确要「尽量全量缓存」）。
-    // 顺手把上一轮失败 / 因为断网漏掉的块重新排上，等网络回来自己就补齐了。
+    // 但「永久补不完」的条目（作者删条目、账号失去权限、depot 密钥永久不可用、CDN 一直回错数据）
+    // 不能无限重排：每轮看 done 有没有增长，连续 STALL_ROUNDS 轮零进展就关会话。
+    // 判据用「有没有新块」，不用「有没有报错」：断网恢复能续传的会话下一轮就会有新块，计数自动清零。
+    if (!s.complete && s.client && s.servers && !s.paused) {
+      const doneNow = s.done.size;
+      if (doneNow > (s.progressMark || 0)) {
+        s.progressMark = doneNow;
+        s.stallRounds = 0;
+        s.lastProgressAt = now;
+      } else {
+        s.stallRounds = (s.stallRounds || 0) + 1;
+      }
+      if (s.stallRounds >= STALL_ROUNDS) {
+        if (s.log) {
+          s.log(`连续 ${s.stallRounds} 轮没有新块，停止后台补块（${s.bytesDone}/${s.size}，最后错误：${s.lastError || '未知'}）`);
+        }
+        sessions.delete(key);
+        await closeSession(s);
+        continue;
+      }
+      enqueueFullCache(s);
+      continue;
+    }
     // 被关掉的播放页（paused）不再补块：静置 1 分钟后直接收掉会话
     if (s.paused) {
       if (now - (s.lastTouch || 0) > 60 * 1000) {
         sessions.delete(key);
         await closeSession(s);
       }
-      continue;
-    }
-    if (!s.complete && s.client && s.servers) {
-      enqueueFullCache(s);
       continue;
     }
     if (now - (s.lastTouch || 0) < IDLE_CLOSE_MS) continue;

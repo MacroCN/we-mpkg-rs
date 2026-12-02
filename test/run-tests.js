@@ -2925,8 +2925,8 @@ test('APK 文件名只锁前缀与后缀：三处模板 + CI 通配符消费必�
   const SUFFIX = '.apk';
   const NAME = /we-mpkg-rs-android-([^/\\"'`\s]+?)\.apk/g;
   const PLACEHOLDER = /^(\$\{[^}]+\}|\$[A-Za-z_][A-Za-z0-9_]*|%s|\*|<[^>]+>)$/;
-  // 附件名带 ABI 段（arm64- / armv7-，源码里是 ${ABI}-）：它是固定枚举，不属于「变量段」
-  const ABI_PREFIX = /^(arm64|armv7|\$\{[A-Za-z_][A-Za-z0-9_]*\})-/;
+  // 附件名带 ABI 段（arm64- / armv7-，源码里是 ${ABI}- / $abi-）：它是固定枚举，不属于「变量段」
+  const ABI_PREFIX = /^(arm64|armv7|\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Za-z_][A-Za-z0-9_]*)-/;
 
   const sites = [
     ['.github/workflows/release.yml', 'CI 产物命名与发版正文'],
@@ -2934,18 +2934,39 @@ test('APK 文件名只锁前缀与后缀：三处模板 + CI 通配符消费必�
     ['android/app/src/main/java/com/wempkg/app/ui/SettingsScreen.kt', '安卓侧更新器'],
   ];
 
+  // 只看代码里的模板：注释里会提到「3.2.6 之前那种不带 ABI 的老名字」，那是历史说明，不算约定
+  const stripComments = (src, file) => (file.endsWith('.yml')
+    ? src.split(/\r?\n/).map((l) => (/^\s*#/.test(l) ? '' : l)).join('\n')
+    : src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, ''));
+
   for (const [file, label] of sites) {
-    const src = read(file);
+    const src = stripComments(read(file), file);
     const mids = [];
+    const mlines = [];
     let m;
     NAME.lastIndex = 0;
-    while ((m = NAME.exec(src))) mids.push(m[1]);
+    while ((m = NAME.exec(src))) {
+      mids.push(m[1]);
+      mlines.push(src.slice(0, m.index).split('\n').length);
+    }
     assert.ok(mids.length > 0, `${label}（${file}）里要有 APK 文件名模板`);
-    for (const mid of mids) {
+    const srcLines = src.split('\n');
+    for (let i = 0; i < mids.length; i++) {
+      const mid = mids[i];
       // 变量段必须是占位符：写死成 3.2.3 这种以后一定会静默失配
       assert.ok(
         PLACEHOLDER.test(mid.replace(ABI_PREFIX, '')),
         `${label}（${file}）里的变量段不是占位符：「${mid}」`,
+      );
+      // 三处都必须带 ABI 段：Release 里 arm64 / armv7 是两份不同的包，
+      // 少写 ABI 虽然能下（URL 来自接口），但本地文件名会和附件对不上，排查时误导人。
+      // 例外：纯通配符（ls / path / files 里的 dist/...-*.apk）不是命名模板；
+      //       adoptLegacy 那一行是给 3.2.6 之前的老文件名做兼容查找，本来就没有 ABI。
+      if (mid.includes('*')) continue;
+      if (/adoptLegacy/.test(srcLines[mlines[i] - 1] || '')) continue;
+      assert.ok(
+        ABI_PREFIX.test(mid),
+        `${label}（${file}）里的附件名缺 ABI 段：「${mid}」（应为 arm64-/armv7-/${'${ABI}'}- 开头）`,
       );
     }
   }

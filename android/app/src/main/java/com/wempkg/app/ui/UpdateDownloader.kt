@@ -74,6 +74,18 @@ object UpdateDownloader {
         return f.takeIf { it.isFile && it.length() > 1024 * 1024 }
     }
 
+    /**
+     * 3.2.6 之前的包名不带 ABI（we-mpkg-rs-android-<ver>.apk）。
+     * 老用户下完没装的话，新名字查不到会白下 38MB —— 认一个旧文件，顺手改成新名字。
+     */
+    fun adoptLegacy(context: Context, legacyName: String, fileName: String): File? {
+        val dir = ApkProvider.updateDir(context)
+        val legacy = File(dir, legacyName)
+        if (!(legacy.isFile && legacy.length() > 1024 * 1024)) return null
+        val dest = File(dir, fileName)
+        return if (legacy.renameTo(dest)) dest else legacy
+    }
+
     fun start(context: Context, url: String, fileName: String, version: String) {
         if (state.running) return
         val app = context.applicationContext

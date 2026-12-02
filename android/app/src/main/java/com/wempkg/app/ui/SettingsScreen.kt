@@ -601,8 +601,13 @@ fun SettingsScreen(
                 // 直接下更新包：下载跑在 UpdateDownloader 里，切页面不会中断
                 pending?.let { (ver, apkUrl, _) ->
                     Spacer(Modifier.height(10.dp))
-                    val name = "we-mpkg-rs-android-$ver.apk"
-                    val done = if (dl.version == ver) dl.file else UpdateDownloader.existing(context, name)
+                    // 附件名带 ABI（Release 里就是 arm64/armv7 两份），本地落盘也照这个命名，
+                    // 免得下载目录里分不清下的是哪一份
+                    val abi = if (android.os.Build.SUPPORTED_ABIS.any { it.contains("arm64") }) "arm64" else "armv7"
+                    val name = "we-mpkg-rs-android-$abi-$ver.apk"
+                    val done = if (dl.version == ver) dl.file
+                    else UpdateDownloader.existing(context, name)
+                        ?: UpdateDownloader.adoptLegacy(context, "we-mpkg-rs-android-$ver.apk", name)
                     GlassButton(
                         when {
                             dlBusy && dl.version == ver ->
