@@ -54,6 +54,7 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Text
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
@@ -249,6 +250,9 @@ fun BrowseScreen() {
     var batchBusy by remember { mutableStateOf(false) }
     var tick by remember { mutableStateOf(0) }
     var warning by remember { mutableStateOf<String?>(null) }
+    // 无限下拉：拉到底继续上拉就续一页；endReached 说明后端已经给不出新条目
+    var loadingMore by remember { mutableStateOf(false) }
+    var endReached by remember { mutableStateOf(false) }
     val store = BrowseStore
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -366,6 +370,9 @@ fun BrowseScreen() {
         }
         loading = true
         error = null
+        // 重新拉第一页：续页状态一起归零，否则上一轮的「到底了」会把下拉续页锁死
+        endReached = false
+        loadingMore = false
         // 真正重新拉（下拉刷新/翻页/切筛选）就回顶部，别把旧位置恢复出来
         BrowseStore.scrollIndex = 0
         // 登录态每次刷新都重算：设置页里登录/退出后回到工坊，横幅必须跟着变
@@ -415,6 +422,38 @@ fun BrowseScreen() {
                 )
         } finally {
             loading = false
+        }
+    }
+
+    // 拉到底继续上拉：按当前「每页条数」再要一页，追加到已加载列表后面，不动滚动位置
+    suspend fun loadMorePage() {
+        if (loadingMore || loading || endReached) return
+        val nextPage = store.page + store.depth
+        loadingMore = true
+        try {
+            val q = URLEncoder.encode(store.query, "UTF-8")
+            val g = URLEncoder.encode(groupsJson(groups, picked), "UTF-8")
+            val d = if (store.sort == "trend" && store.days > 0) store.days else 0
+            val res = Api.get("/api/browse?search=$q&sort=${store.sort}&days=$d&groups=$g&page=$nextPage&perPage=30&pages=${store.depth}")
+            val arr = res.arrOf("items")
+            val more = if (arr == null) emptyList() else (0 until arr.length()).mapNotNull { i ->
+                arr.optJSONObject(i)?.toShopItem()
+            }
+            // 分页期间后端有新条目插到前面会让相邻页重叠，按 id 去重，别让同一张卡片出现两次
+            val merged = if (more.isEmpty()) items else {
+                val seen = items.mapTo(HashSet()) { it.id }
+                items + more.filter { it.id !in seen }
+            }
+            items = merged
+            BrowseStore.items = merged
+            total = res.intOf("total")
+            BrowseStore.total = total
+            store.page = nextPage
+            if (more.isEmpty() || merged.size >= total) endReached = true
+        } catch (e: Exception) {
+            // 续页失败不弹错误卡片：已加载的内容照样能看，再滑一次还会重试
+        } finally {
+            loadingMore = false
         }
     }
 
@@ -605,6 +644,13 @@ fun BrowseScreen() {
                                 },
                                 onClick = { GlassBridge.detailItem = item },
                             )
+                        }
+                        // 底部哨兵：这一格被滚出来（也就是拉到了底）就自动续下一页
+                        item(span = { GridItemSpan(maxLineSpan) }) {
+                            LaunchedEffect(items.size, endReached) {
+                                if (!endReached && items.isNotEmpty()) loadMorePage()
+                            }
+                            LoadMoreFooter(loading = loadingMore, end = endReached, empty = items.isEmpty())
                         }
                     }
                 }
@@ -1096,6 +1142,49 @@ internal fun WorkshopRefreshBadge(modifier: Modifier = Modifier) {
                     style = Stroke(width = w, cap = StrokeCap.Round),
                 )
             }
+        }
+    }
+}
+
+/**
+ * 列表底部的续页尾巴：滚到它就自动拉下一页。
+ * 三种样子——正在续页转个小圈、后端给完了说一句到底了、平时提示还能继续上拉。
+ */
+@Composable
+private fun LoadMoreFooter(loading: Boolean, end: Boolean, empty: Boolean) {
+    if (empty) return
+    Box(
+        Modifier
+            .fillMaxWidth()
+            .height(56.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            if (loading) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(14.dp),
+                    color = Glass.Blue,
+                    strokeWidth = 1.8.dp,
+                )
+                Spacer(Modifier.width(8.dp))
+            } else if (end) {
+                Box(
+                    Modifier
+                        .size(16.dp)
+                        .clip(RoundedCornerShape(50))
+                        .background(Glass.chip),
+                )
+                Spacer(Modifier.width(8.dp))
+            }
+            Text(
+                when {
+                    loading -> t("正在加载下一页…", "Loading more…")
+                    end -> t("已经到底了", "That's everything")
+                    else -> t("继续上拉，加载下一页", "Pull up to load more")
+                },
+                color = Glass.InkFaint,
+                fontSize = 11.sp,
+            )
         }
     }
 }
