@@ -150,9 +150,9 @@ object Glass {
     val chipSolid: Color get() = if (dark) Color(0xFF1E1E24) else Color(0xFFE9ECF1)
 
     /** 玻璃面板填充 */
-    /** 底栏：半透明玻璃实底（要能透出底下卡片，但不能糊成一片）；Miuix 档直接给不透明实底 */
+    /** 底栏：半透明玻璃实底（要能透出底下卡片，但不能糊成一片）；Miuix 档保留一点透明度，别做成死板的不透明条 */
     val NavFill: Color get() = when {
-        solid -> if (dark) Color(0xF217171B) else Color(0xF7FFFFFF)
+        solid -> if (dark) Color(0xE0121216) else Color(0xE9FFFFFF)
         dark -> Color(0x9E12161C)
         else -> Color(0xB8FFFFFF)
     }
@@ -162,7 +162,8 @@ object Glass {
         else -> Color(0x1AFFFFFF)
     }
     val NavPill: Color get() = when {
-        solid -> if (dark) Color(0x1F3482FF) else Color(0x143482FF)
+        // 选中底压在图标层下面，透一点才不会把底栏切成一块硬色块
+        solid -> if (dark) Color(0x33FFFFFF) else Color(0x243482FF)
         dark -> Color(0x3DFFFFFF)
         else -> Color(0x403482FF)
     }
@@ -655,6 +656,8 @@ fun GlassNavBar(
             blurPx = 48f,
             shadowDp = 16.dp,
             depth = true,
+            // Miuix 档要给个底（半透明，别做成不透明条）；玻璃档靠 glassTint 那一层，不传
+            tint = if (Glass.solid) SolidColor(Glass.NavFill) else null,
             // 手画的厚边/扫光交给法线高光推导，这里只留极淡的壁厚暗示
             edge = 0f,
             rimAlpha = 0.30f,
@@ -666,7 +669,18 @@ fun GlassNavBar(
             refractBand = 16.dp,
         ) {}
 
-
+            // Miuix 档没有透镜，药丸不能盖在图标上（实底会把文字糊掉），
+            // 改成压在图标层「下面」的一枚普通选中底：先画，再画图标行。
+            if (Glass.solid) {
+                Box(
+                    Modifier
+                        .offset(x = pillX, y = pillY)
+                        .width(pillW)
+                        .height(pillH)
+                        .clip(RoundedCornerShape(pillH / 2))
+                        .background(Glass.NavPill),
+                )
+            }
 
             Row(
                 Modifier
@@ -801,6 +815,8 @@ fun GlassNavBar(
             // 药丸：压在整条底栏之上的一块玻璃。它的底层是「导航栏」（玻璃 + 图标 + 文字），
             // 所以镜片采样的就是 navLayer——折射的是导航栏本身，不是页面背景。
             // 图标/文字固定在导航栏上，不跟胶囊一起动，胶囊只是盖在上面。
+            // Miuix 档跳过：实底药丸盖上去会把图标和文字糊掉，已在图标层下面画了选中底。
+            if (!Glass.solid) {
             LiquidGlass(
                 modifier = Modifier
                     .offset(x = pillX, y = pillY)
@@ -831,6 +847,7 @@ fun GlassNavBar(
                 chroma = 0.5f * pressMix,
                 refractBand = 12.dp,
             ) {}
+            }
         }
     }
 }
@@ -953,7 +970,9 @@ fun LiquidGlass(
     // Miuix 档：不录屏、不模糊、不做折射，直接给一块 Miuix 实底卡片。
     // 只改这一处，所有调用点（底栏 / 药丸 / 悬浮搜索栏 / 弹层）自动跟着降级。
     if (Glass.solid) {
-        val s = RoundedCornerShape(minOf(radius, Glass.solidRadius))
+        // 圆角沿用调用点自己给的：底栏 30dp、悬浮栏 22dp 这些都是版式的一部分，
+        // 统一压到 16dp 会把底栏压成直角片，反而不像 Miuix。
+        val s = RoundedCornerShape(radius)
         Box(
             modifier
                 .clip(s)
