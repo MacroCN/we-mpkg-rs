@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -92,6 +93,9 @@ import java.net.URLEncoder
 private fun sorts() = listOf("trend" to t("热门","Trending"), "recent" to t("最新","Newest"), "updated" to t("更新","Updated"), "top" to t("订阅最多","Most subscribed"))
 private fun daysList() = listOf(7 to t("7 天","7 days"), 30 to t("30 天","30 days"), 90 to t("3 个月","3 months"), 0 to t("全部","All"))
 
+/** 顶部悬浮搜索/筛选层让出的高度：列表从它下面穿过去，不再和它挤在同一层 */
+private val FloatBarSpace = 112.dp
+
 /**
  * 工坊的「用户视角状态」放单例里：网页版切页签不丢筛选和勾选，
  * Compose 这边 key(serverUrl) 会在切 tab 时销毁重建，只能靠外面存。
@@ -129,6 +133,13 @@ object BrowseStore {
      */
     var pickedTouch by mutableStateOf(0)
     var batchPreset by mutableStateOf("high")
+    /**
+     * 筛选分组。悬浮搜索/筛选层画在整页内容层之上（玻璃要折射内容层，不能画在层里），
+     * 它拿不到工坊页的局部 state，所以分组放这里共享。
+     */
+    var groups by mutableStateOf<List<FilterGroup>>(emptyList())
+    /** 悬浮层改过条件后自增：工坊页收到就重拉列表 */
+    var changedTick by mutableStateOf(0)
     /** 列表缓存：从任务/成品页切回来时直接复用，不重新请求（要新数据就下拉刷新） */
     var items by mutableStateOf<List<ShopItem>?>(null)
     var total by mutableStateOf(0)
@@ -220,7 +231,8 @@ fun BrowseScreen() {
     var warming by remember { mutableStateOf(false) }
     // 冷启动计时只打第一条列表的结果，后续刷新不重复刷日志
     var bootListMarked by remember { mutableStateOf(false) }
-    var groups by remember { mutableStateOf<List<FilterGroup>>(emptyList()) }
+    // 分组在单例里：悬浮筛选层画在内容层之上，需要共用同一份
+    val groups = BrowseStore.groups
     val picked = BrowseStore.picked
     val pickedItems = BrowseStore.pickedItems
     var total by remember { mutableStateOf(BrowseStore.total) }
@@ -255,7 +267,7 @@ fun BrowseScreen() {
             }
         }
         val arr = res.arrOf("groups")
-        groups = if (arr == null) emptyList() else (0 until arr.length()).mapNotNull { i ->
+        val nextGroups = if (arr == null) emptyList() else (0 until arr.length()).mapNotNull { i ->
             val g = arr.optJSONObject(i) ?: return@mapNotNull null
             val name = g.str("name")
             val tags = g.arrOf("tags")?.let { a ->
@@ -270,11 +282,12 @@ fun BrowseScreen() {
             if (name.isBlank() || tags.isEmpty()) null
             else FilterGroup(name, groupLabel[name] ?: GROUP_ZH[name] ?: name, tags)
         }
+        BrowseStore.groups = nextGroups
         // 默认勾选的「全年龄」在分组到位前是按官方英文名硬写的；万一官方改了分组名，
         // 勾选就会挂在没人认识的分组下——界面看不到已选，请求却还带着它。
         // 分组一到就按 tag 英文名做一次映射：找到真正包含 Everyone 的分组，把勾选挪过去。
-        val ageGroup = if (!moveDefaults) null else groups.firstOrNull { it.name == AGE_GROUP }
-            ?: groups.firstOrNull { gr -> gr.tags.any { it.second.equals(AGE_DEFAULT, true) } }
+        val ageGroup = if (!moveDefaults) null else nextGroups.firstOrNull { it.name == AGE_GROUP }
+            ?: nextGroups.firstOrNull { gr -> gr.tags.any { it.second.equals(AGE_DEFAULT, true) } }
         if (ageGroup != null) {
             val raw = ageGroup.tags.firstOrNull { it.second.equals(AGE_DEFAULT, true) }?.second
             // 只有「分组名和硬写的对不上」时才搬运；fromHardcode 为 null 说明用户已经点过
@@ -325,6 +338,11 @@ fun BrowseScreen() {
         BrowseStore.itemsFromDisk = true
         loading = false
         BootTrace.mark("工坊首屏列表来自磁盘缓存（${items.size} 条，后台刷新中）")
+    }
+
+    // 悬浮层画在最外层（在玻璃源之上才折射得到背景），那边改条件后只推一个计数过来
+    LaunchedEffect(BrowseStore.changedTick) {
+        if (BrowseStore.changedTick > 0) tick++
     }
 
     LaunchedEffect(tick, filtersReady) {
@@ -420,6 +438,8 @@ fun BrowseScreen() {
     // 否则快速滑到底的一次回弹就能把底栏弹出来盖住分页条。
     LaunchedEffect(gridState) {
         var last = 0
+        // 同方向累计位移：逐帧的滚动量只有几像素，单帧永远够不到阈值
+        var acc = 0
         snapshotFlow {
             if (gridState.isScrollInProgress) {
                 Triple(gridState.firstVisibleItemIndex * 1000 + gridState.firstVisibleItemScrollOffset, true, gridState.canScrollForward)
@@ -427,11 +447,28 @@ fun BrowseScreen() {
                 Triple(0, false, false)
             }
         }.collect { (pos, scrolling, canFwd) ->
-            if (!scrolling) return@collect
+            if (!scrolling) {
+                acc = 0
+                return@collect
+            }
             BrowseStore.scrollIndex = gridState.firstVisibleItemIndex
             val d = pos - last
-            if (d > 30) GlassBridge.navVisible = false
-            else if (d < -30 && canFwd) GlassBridge.navVisible = true
+            if ((acc > 0 && d < 0) || (acc < 0 && d > 0)) acc = 0
+            acc += d
+            // 上滑（手指往上推、列表内容跟着走）：收起顶栏和底栏
+            if (acc > 24) {
+                GlassBridge.navVisible = false
+                GlassBridge.topBarVisible = false
+            } else if (acc < -24 && canFwd) {
+                // 下拉：先恢复顶部的搜索/筛选悬浮层，底栏一起回来
+                GlassBridge.topBarVisible = true
+                GlassBridge.navVisible = true
+            }
+            // 已经滚回最顶上：一定展开（否则顶部会留一段没有搜索框的空白）
+            if (gridState.firstVisibleItemIndex == 0 && gridState.firstVisibleItemScrollOffset < 12) {
+                GlassBridge.topBarVisible = true
+            }
+            if (kotlin.math.abs(acc) > 24) acc = 0
             last = pos
         }
     }
@@ -465,7 +502,8 @@ fun BrowseScreen() {
                     error != null && items.isEmpty() -> Column(
                         Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
                     ) {
-                        BrowseHeader(needLogin, groups, picked) { tick++ }
+                        Spacer(Modifier.height(FloatBarSpace))
+                        BrowseHeader(needLogin)
                         GlassHint(
                             if (warming) t("正在初始化，请稍后…", "Starting up, hang on…") else error!!,
                             Modifier.padding(16.dp),
@@ -483,7 +521,8 @@ fun BrowseScreen() {
                     items.isEmpty() -> Column(
                         Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
                     ) {
-                        BrowseHeader(needLogin, groups, picked) { tick++ }
+                        Spacer(Modifier.height(FloatBarSpace))
+                        BrowseHeader(needLogin)
                         GlassHint(
                             t("没有符合条件的作品。可以减少筛选，或先开加速器再刷新。", "No matching items — try fewer filters, or turn on a VPN and refresh.")
                                 + (warning?.let { "\n\n$it" } ?: ""),
@@ -500,14 +539,15 @@ fun BrowseScreen() {
                         contentPadding = PaddingValues(
                             start = 14.dp,
                             end = 14.dp,
-                            top = 0.dp,
+                            // 顶部让开悬浮的搜索/筛选层：列表从它下面穿过去，不再挤在内容流里
+                            top = FloatBarSpace,
                             bottom = if (GlassBridge.navVisible) 98.dp else 26.dp,
                         ),
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         item(span = { GridItemSpan(maxLineSpan) }) {
-                            BrowseHeader(needLogin, groups, picked) { tick++ }
+                            BrowseHeader(needLogin)
                         }
                         item(span = { GridItemSpan(maxLineSpan) }) {
                             Row(
@@ -678,16 +718,9 @@ fun BrowseScreen() {
 
 }
 
-/** 工坊头部：标题 / 未登录条 / 搜索 / 排序 / 筛选。列表为空时也要显示，否则没法改条件 */
-@OptIn(ExperimentalLayoutApi::class)
+/** 工坊头部：标题 + 未登录提示。搜索/排序/筛选已独立成上层的悬浮层，不再挤在内容流里 */
 @Composable
-private fun BrowseHeader(
-    needLogin: Boolean,
-    groups: List<FilterGroup>,
-    picked: MutableMap<String, Set<String>>,
-    onChange: () -> Unit,
-) {
-    val store = BrowseStore
+private fun BrowseHeader(needLogin: Boolean) {
     Column(Modifier.fillMaxWidth()) {
         GlassHeader(t("创意工坊", "Workshop"), "we-mpkg-rs") { }
         if (needLogin) {
@@ -714,80 +747,6 @@ private fun BrowseHeader(
                     modifier = Modifier.clickable { GlassBridge.requestedTab = 3 },
                 )
             }
-        }
-        SearchBar(
-            value = store.text,
-            onValueChange = { store.text = it },
-            onSearch = {
-                store.query = store.text
-                store.page = 1
-                onChange()
-            },
-        )
-        // 排序 + 筛选：不横向滚动，放不下就自动折行，始终留在屏幕边界内
-        // 筛选 + 排序必须挤在同一行：留白收到 12dp、chip 用紧凑内边距、间距 5dp；
-        // 屏幕实在太窄时 FlowRow 仍会折行兜底，不会溢出边界
-        FlowRow(
-            Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-            maxItemsInEachRow = Int.MAX_VALUE,
-        ) {
-            // 筛选放首位：它管的是整个列表的过滤，排序只是其中一种
-            GlassChoiceChip(
-                if (pickedCount(picked) > 0) t("筛选 ·${pickedCount(picked)} ▾", "Filters ·${pickedCount(picked)} ▾")
-                else t("筛选 ▾", "Filters ▾"),
-                store.showFilters,
-                dense = true,
-            ) { store.showFilters = !store.showFilters }
-            sorts().forEach { (k, label) ->
-                GlassChoiceChip(label, store.sort == k, dense = true) { store.sort = k; store.page = 1; onChange() }
-            }
-        }
-        // 时间范围单独一行：只有选中「热门」才展开，高度+透明度一起过渡
-        AnimatedVisibility(
-            visible = store.sort == "trend",
-            enter = expandVertically(
-                animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing),
-                expandFrom = Alignment.Top,
-            ) + fadeIn(tween(180)),
-            exit = shrinkVertically(
-                animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
-                shrinkTowards = Alignment.Top,
-            ) + fadeOut(tween(120)),
-        ) {
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp)
-                    .padding(bottom = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                daysList().forEach { (v, label) ->
-                    GlassChoiceChip(label, store.days == v) { store.days = v; store.page = 1; onChange() }
-                }
-            }
-        }
-        if (store.showFilters) {
-            FilterPanel(
-                groups = groups,
-                picked = picked,
-                openGroups = store.openGroups,
-                onToggleOpen = { name ->
-                    store.openGroups = if (name in store.openGroups) store.openGroups - name else store.openGroups + name
-                },
-                onToggle = { g, tag ->
-                    val set = picked[g] ?: emptySet()
-                    picked[g] = if (tag in set) set - tag else set + tag
-                    BrowseStore.pickedTouch++
-                    store.page = 1
-                    onChange()
-                },
-                onClear = { picked.clear(); BrowseStore.pickedTouch++; store.page = 1; onChange() },
-            )
         }
         Spacer(Modifier.height(4.dp))
     }
@@ -849,24 +808,159 @@ fun GlassCloseIcon(tint: Color = Glass.InkFaint, size: androidx.compose.ui.unit.
     }
 }
 
+/**
+ * 工坊顶部悬浮层：搜索 + 筛选，单独一层浮在列表之上（不参与列表测量，滚动时从它下面穿过去）。
+ * 材质与底栏完全同一套：LiquidGlass 拿整页内容图层做真实模糊 + 边缘折射，双层投影，刃口高光；
+ * 胶囊半径、厚度、选中蓝也沿用底栏。
+ */
+@Composable
+internal fun WorkshopFloatBar() {
+    val store = BrowseStore
+    val groups = BrowseStore.groups
+    val picked = BrowseStore.picked
+    val onChange: () -> Unit = { BrowseStore.changedTick++ }
+    // 悬浮层比列表晚一层：拉开一点上下留白，玻璃的影子才有地方落
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 14.dp, vertical = 6.dp),
+    ) {
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            SearchCapsule(
+                modifier = Modifier.weight(1f),
+                value = store.text,
+                onValueChange = { store.text = it },
+                onSearch = {
+                    store.query = store.text
+                    store.page = 1
+                    onChange()
+                },
+            )
+            LiquidGlass(
+                modifier = Modifier.height(FloatCapsuleH),
+                radius = FloatCapsuleRadius,
+                lens = GlassBridge.contentLens,
+                lensScale = 1.16f,
+                blurPx = 48f,
+                shadowDp = 12.dp,
+                depth = true,
+                edge = 0f,
+                rimAlpha = 0.30f,
+                refract = 3.5f,
+                refractZoom = 0.99f,
+                chroma = 0.6f,
+                refractSpec = 0f,
+                refractBand = 16.dp,
+            ) {
+                Row(
+                    Modifier
+                        .fillMaxHeight()
+                        .clip(RoundedCornerShape(50))
+                        .clickable { store.showFilters = !store.showFilters }
+                        .padding(horizontal = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        if (pickedCount(picked) > 0) t("筛选 ·${pickedCount(picked)}", "Filters ·${pickedCount(picked)}")
+                        else t("筛选", "Filters"),
+                        color = if (store.showFilters) Glass.Blue else Glass.InkDim,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                }
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+        // 排序/时间范围：同一排胶囊，窄屏横向滚动，不再折成两行
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            sorts().forEach { (k, label) ->
+                GlassChoiceChip(label, store.sort == k, dense = true) { store.sort = k; store.page = 1; onChange() }
+            }
+            if (store.sort == "trend") {
+                daysList().forEach { (v, label) ->
+                    GlassChoiceChip(label, store.days == v, dense = true) { store.days = v; store.page = 1; onChange() }
+                }
+            }
+        }
+        AnimatedVisibility(
+            visible = store.showFilters,
+            enter = expandVertically(
+                animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing),
+                expandFrom = Alignment.Top,
+            ) + fadeIn(tween(180)),
+            exit = shrinkVertically(
+                animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
+                shrinkTowards = Alignment.Top,
+            ) + fadeOut(tween(120)),
+        ) {
+            FilterPanel(
+                groups = groups,
+                picked = picked,
+                openGroups = store.openGroups,
+                onToggleOpen = { name ->
+                    store.openGroups = if (name in store.openGroups) store.openGroups - name else store.openGroups + name
+                },
+                onToggle = { g, tag ->
+                    val set = picked[g] ?: emptySet()
+                    picked[g] = if (tag in set) set - tag else set + tag
+                    BrowseStore.pickedTouch++
+                    store.page = 1
+                    onChange()
+                },
+                onClear = { picked.clear(); BrowseStore.pickedTouch++; store.page = 1; onChange() },
+            )
+        }
+    }
+}
+
+/** 悬浮层胶囊尺寸：和底栏药丸同高同圆角，视觉上是一套东西 */
+private val FloatCapsuleH = 46.dp
+private val FloatCapsuleRadius = 24.dp
+
+/** 搜索胶囊：玻璃外壳与底栏一致，内部是输入框 + 清空 + 搜索 */
 @OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
 @Composable
-private fun SearchBar(value: String, onValueChange: (String) -> Unit, onSearch: () -> Unit) {
+private fun SearchCapsule(
+    modifier: Modifier = Modifier,
+    value: String,
+    onValueChange: (String) -> Unit,
+    onSearch: () -> Unit,
+) {
     val focus = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
     LiquidGlass(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 14.dp, vertical = 5.dp),
-        radius = 24.dp,
-        blurPx = 40f,
-        shadowDp = 5.dp,
+        modifier = modifier,
+        radius = FloatCapsuleRadius,
+        lens = GlassBridge.contentLens,
+        lensScale = 1.16f,
+        blurPx = 48f,
+        shadowDp = 12.dp,
+        depth = true,
+        edge = 0f,
+        rimAlpha = 0.30f,
+        refract = 3.5f,
+        refractZoom = 0.99f,
+        chroma = 0.6f,
+        refractSpec = 0f,
+        refractBand = 16.dp,
     ) {
         Row(
             Modifier
                 .fillMaxWidth()
-                .height(46.dp)
-                .padding(start = 15.dp, end = 8.dp),
+                .height(FloatCapsuleH)
+                .padding(start = 15.dp, end = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             GlassSearchIcon()
@@ -946,9 +1040,10 @@ private fun FilterPanel(
     onClear: () -> Unit,
 ) {
     LiquidGlass(
+        // 悬浮层自己已经留了左右边距，这里只拉开与排序胶囊的间距
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 14.dp, vertical = 4.dp),
+            .padding(top = 8.dp),
         radius = 24.dp,
         blurPx = 44f,
         shadowDp = 8.dp,
