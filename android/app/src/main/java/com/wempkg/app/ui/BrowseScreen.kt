@@ -62,6 +62,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import com.wempkg.app.BootTrace
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
@@ -140,6 +141,8 @@ fun BrowseScreen() {
     var error by remember { mutableStateOf<String?>(null) }
     // 冷启动时本地 Node 还没起来：这不算错误，是「正在初始化」，等后端就绪自动刷新一次
     var warming by remember { mutableStateOf(false) }
+    // 冷启动计时只打第一条列表的结果，后续刷新不重复刷日志
+    var bootListMarked by remember { mutableStateOf(false) }
     var groups by remember { mutableStateOf<List<FilterGroup>>(emptyList()) }
     val picked = BrowseStore.picked
     val pickedItems = BrowseStore.pickedItems
@@ -211,14 +214,23 @@ fun BrowseScreen() {
 
     LaunchedEffect(Unit) {
         val prefs = context.getSharedPreferences("ui_prefs", android.content.Context.MODE_PRIVATE)
-        runCatching {
-            prefs.getString("filters_json", null)?.let { applyFilters(JSONObject(it)) }
+        val cached = runCatching {
+            prefs.getString("filters_json", null)?.let { JSONObject(it) }
+        }.getOrNull()
+        if (cached != null) {
+            // 有缓存就立刻放行首屏：网络那次请求只用来更新分组，不再挡列表。
+            // 代价是官方改了分组名/新增分组时，这一屏仍按上次的结构发条件（本地缓存会随后被覆盖）。
+            runCatching { applyFilters(cached) }
+            filtersReady = true
+            BootTrace.mark("filters 命中本地缓存，首屏放行")
         }
         runCatching {
             val res = Api.get("/api/filters")
             applyFilters(res)
             runCatching { prefs.edit().putString("filters_json", res.toString()).apply() }
+            BootTrace.mark("filters 网络刷新完成")
         }
+        // 没有缓存才让网络这次决定首屏；有缓存时这里已经是 true，重复赋值不会触发重组
         filtersReady = true
     }
 
@@ -254,6 +266,10 @@ fun BrowseScreen() {
             BrowseStore.items = items
             BrowseStore.total = total
             warming = false
+            if (!bootListMarked) {
+                bootListMarked = true
+                BootTrace.mark("工坊首屏列表就绪（${items.size} 条）")
+            }
             // warning 只是「这次抓取有点异常」，不能当致命错误弹大卡片（筛选无结果也会走到这里）
             warning = res.str("warning").ifEmpty { null }
             if (items.isEmpty()) {

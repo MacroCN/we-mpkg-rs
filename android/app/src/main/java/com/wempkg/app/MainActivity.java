@@ -37,13 +37,17 @@ public class MainActivity extends ComponentActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        BootTrace.mark("onCreate 开始");
         // 图片加载器先装好：工坊预览是 GIF/动态 WebP，默认解码器会黑屏
         com.wempkg.app.ui.ImageLoaderSetup.install(this);
+        BootTrace.mark("Coil 安装完成");
         // 尽早把 Node 拉起来：UI 还在 inflate 的时候后台已经在解包资源、起服务，
-        // 比等 onCreate 末尾再拉能早 1~2 秒连上
+        // 比等 onCreate 末尾再拉能早 1~2 秒连上。
+        // loadLibrary 已经挪进 node-main 线程，这里只剩一次方法调用 + 起线程。
         try {
             if (!"remote".equals(getPreferences(MODE_PRIVATE).getString("mode", ""))) {
                 NodeRunner.start(getApplicationContext());
+                BootTrace.mark("已请求启动 Node（loadLibrary 在 node 线程里做）");
             }
         } catch (Throwable ignored) { /* 后面还会再拉一次 */ }
         // 启动窗口底色沿用上次网页实际用的主题：主题固定成 Light，靠资源没法自动跟系统，
@@ -56,6 +60,7 @@ public class MainActivity extends ComponentActivity {
         int winBg = lastDark ? 0xFF0B0B0D : 0xFFF4F5F7;
         getWindow().setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(winBg));
         setContentView(R.layout.activity_main);
+        BootTrace.mark("setContentView 完成");
 
         // 沉浸式状态栏：透明底 + 浅色图标。ROM 默认主题经常给状态栏刷白色，
         // 这里显式清掉浅色图标标记，让状态栏跟着深色页面走
@@ -208,6 +213,7 @@ public class MainActivity extends ComponentActivity {
 
 
     private void startLocal() {
+        BootTrace.mark("startLocal 开始（本地模式）");
         // 服务已经在跑就不要再起一次：libnode 只能 Start 一遍，重复调用会让进程直接退出
         if (portOpen()) {
             getPreferences(MODE_PRIVATE).edit().putString("mode", "local").apply();
@@ -216,17 +222,21 @@ public class MainActivity extends ComponentActivity {
         }
         status("正在启动本地 Node…（首次安装要解压资源，之后秒开）");
         KeepAliveService.start(getApplicationContext());
+        BootTrace.mark("KeepAliveService 已请求（前台服务 + 通知）");
         NodeRunner.start(getApplicationContext());
         new Thread(new Runnable() {
             @Override
             public void run() {
-                for (int i = 0; i < 90; i++) {
-                    if (portOpen()) {
+                // 100ms 探一次：Node 的 listen 一般落在两次探测之间，500ms 一次等于平均白等 250ms。
+                // 窗口还是 45 秒（450 × 100ms），超时行为不变。
+                for (int i = 0; i < 450; i++) {
+                    if (portOpen(150)) {
+                        BootTrace.mark("Node 端口可连（第 " + i + " 次探测）");
                         getPreferences(MODE_PRIVATE).edit().putString("mode", "local").apply();
                         showGlass("http://127.0.0.1:" + PORT + "/");
                         return;
                     }
-                    try { Thread.sleep(500); } catch (InterruptedException ignored) { }
+                    try { Thread.sleep(100); } catch (InterruptedException ignored) { }
                 }
                 status("本地服务没起来（" + PORT + " 一直没监听）。最近日志:\n" + tailLog());
             }
@@ -428,9 +438,14 @@ public class MainActivity extends ComponentActivity {
     }
 
     private boolean portOpen() {
+        return portOpen(1000);
+    }
+
+    /** 探测用更短的超时：连本地回环要么立刻通、要么立刻拒，1000ms 只会拖慢轮询间隔 */
+    private boolean portOpen(int timeoutMs) {
         Socket so = new Socket();
         try {
-            so.connect(new InetSocketAddress("127.0.0.1", PORT), 1000);
+            so.connect(new InetSocketAddress("127.0.0.1", PORT), timeoutMs);
             return true;
         } catch (Exception e) {
             return false;
@@ -575,8 +590,10 @@ public class MainActivity extends ComponentActivity {
                 try {
                     if (glass == null || !url.equals(glassUrl)) {
                         if (glass != null) rootView.removeView(glass);
+                        BootTrace.mark("开始建 Compose 宿主");
                         glass = com.wempkg.app.ui.GlassHost.create(MainActivity.this, url);
                         rootView.addView(glass);
+                        BootTrace.mark("Compose 宿主已挂上布局树（尚未首帧）");
                         glassUrl = url;
                     }
                     glass.setVisibility(View.VISIBLE);
@@ -586,6 +603,7 @@ public class MainActivity extends ComponentActivity {
                     return;
                 }
                 hideNativeSplash();
+                BootTrace.mark("原生 splash 开始淡出");
                 status("已连接: " + url);
             }
         });
