@@ -14,6 +14,16 @@ const { execFileSync } = require('child_process');
 
 const VIDEO_EXT = new Set(['.mp4', '.webm', '.avi', '.wmv', '.mkv', '.mov', '.m4v']);
 const DEFAULT_VIDEO_MAX_WIDTH = 1920;
+
+/**
+ * 调 ffmpeg 时统一的输入侧参数（放在 -i 之前）。
+ *
+ * -nostdin：父进程从不给 ffmpeg 喂交互命令，别让它去碰 stdin。
+ * -protocol_whitelist：只允许本地文件类协议。壁纸里的媒体是解出来的本地文件，
+ * 没有理由让 ffmpeg 把输入当成 http/hls/concat/rtmp 再去拉一次网络；
+ * crypto 与 data 是部分容器内部引用的协议，保留以免影响正常解码。
+ */
+const INPUT_GUARD = ['-nostdin', '-protocol_whitelist', 'file,crypto,data'];
 const PRESETS = {
   high: { id: 'high', reduction: 1, maxDimension: 4096 },
   balanced: { id: 'balanced', reduction: 2, maxDimension: 2048 },
@@ -116,7 +126,7 @@ function parseVideoDims(text) {
 
 function probeVideoDims(ffmpeg, file, opts = {}) {
   try {
-    const out = execFileSync(ffmpeg, ['-hide_banner', '-i', file], {
+    const out = execFileSync(ffmpeg, [...INPUT_GUARD, '-hide_banner', '-i', file], {
       stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8', timeout: 30000,
     });
     return parseVideoDims(out);
@@ -150,6 +160,7 @@ function encoderArgs(ffmpeg) {
 
 function runTranscode(ffmpeg, src, dst, width, height, target, opts = {}) {
   execFileSync(ffmpeg, [
+    ...INPUT_GUARD,
     '-y', '-loglevel', 'error',
     '-i', src,
     '-an',
@@ -282,6 +293,7 @@ function transcodeProjectVideo(projectDir, preset, opts = {}) {
 
 module.exports = {
   VIDEO_EXT,
+  INPUT_GUARD,
   videoMaxWidth,
   targetLongEdge,
   findFfmpeg,

@@ -1042,10 +1042,13 @@ function startAudioJob(id, filePath, out) {
   audioJobs.set(id, true);
   let cp = null;
   try {
-    const ffmpeg = require('./video').findFfmpeg();
+    const videoMod = require('./video');
+    const ffmpeg = videoMod.findFfmpeg();
     if (!ffmpeg) { done(); return; }
     const tmp = `${out}.${Date.now()}.tmp`;
     cp = require('child_process').spawn(ffmpeg, [
+      // 与转码共用一套输入侧加固：不读 stdin、只认本地文件类协议
+      ...videoMod.INPUT_GUARD,
       '-y', '-loglevel', 'error',
       '-i', filePath,
       '-vn', '-map', '0:a:0',
