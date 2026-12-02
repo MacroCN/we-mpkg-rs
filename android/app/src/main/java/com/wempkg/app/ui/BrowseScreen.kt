@@ -154,8 +154,12 @@ private const val AGE_DEFAULT = "Everyone"
 private fun browseCacheFile(context: android.content.Context) =
     java.io.File(context.filesDir, "browse-cache.json")
 
-/** 缓存键只放同步可得的条件；分组结构放到值里，恢复时不再比对 */
-private fun browseCacheKey(): String = "${BrowseStore.query}|${BrowseStore.sort}|${BrowseStore.days}"
+/**
+ * 缓存键只放同步可得的条件；分组结构放到值里，恢复时不再比对。
+ * 服务地址必须进 key：本地模式和远程模式看到的是两份列表，串着铺会张冠李戴。
+ */
+private fun browseCacheKey(): String =
+    "${Api.base}|${BrowseStore.query}|${BrowseStore.sort}|${BrowseStore.days}"
 
 private fun isDefaultPicked(p: Map<String, Set<String>>): Boolean =
     p.size == 1 && p.values.first().contains(AGE_DEFAULT)
