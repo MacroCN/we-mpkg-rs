@@ -886,7 +886,10 @@ function start(port = config.PORT) {
       host = '127.0.0.1';
     }
     server.listen(port, host, () => {
+      // 纯净的 Node 冷启动耗时（进程起 → 端口可用），不打跨进程对时：
+      // 和 Java 侧的 BootTrace 相减≈进程创建 + so 加载 + 线程调度
       console.log(`\n  we-mpkg 已启动: http://localhost:${port}`);
+      console.log(`  node 冷启动: ${Math.round(process.uptime() * 1000)}ms（含 require 链与解包检查）`);
       deferredMaintenance();
       if (host !== '127.0.0.1' && host !== '::1' && host !== 'localhost') {
         console.log(`  网络监听地址: ${host}（已启用访问令牌，请用带 ?token= 的地址打开）`);
