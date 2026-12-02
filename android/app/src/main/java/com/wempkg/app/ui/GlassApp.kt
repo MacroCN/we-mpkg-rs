@@ -151,6 +151,13 @@ object GlassBridge {
     var requestedTab by mutableStateOf<Int?>(null)
     /** 工坊上滑时隐藏底栏 */
     var navVisible by mutableStateOf(true)
+    /** 工坊上滑时隐藏顶部的搜索/筛选悬浮层，下拉恢复 */
+    var topBarVisible by mutableStateOf(true)
+    /** 工坊下拉刷新的进度（0~1，跟手指走）与是否正在刷：指示器改在 overlay 里画，得从这里取 */
+    var refreshPull by mutableStateOf(0f)
+    var refreshActive by mutableStateOf(false)
+    /** 整块页面内容录成的图层：底栏和工坊悬浮搜索栏都拿它做透镜折射/背景模糊 */
+    var contentLens by mutableStateOf<androidx.compose.ui.graphics.layer.GraphicsLayer?>(null)
     /** 正在在线播放的条目：放最外层渲染，避开 safeDrawing padding 留下的白边 */
     var playingItem by mutableStateOf<ShopItem?>(null)
     /** 双击底栏 tab：每加一次就代表「当前页回到顶部」的一次请求（用计数而不是布尔，避免复位时打断滚动动画） */
@@ -278,9 +285,14 @@ fun GlassApp(baseUrl: String) {
         val pager = rememberPagerState(pageCount = { 4 })
         // 底栏折射用的内容图层：整块内容先录进这一层，底栏再放大+模糊取用
         val contentLayer = rememberGraphicsLayer()
+        // 工坊的悬浮搜索/筛选层也要折射背景：把同一图层交给它用
+        LaunchedEffect(contentLayer) { GlassBridge.contentLens = contentLayer }
         val pageScope = rememberCoroutineScope()
         // 翻页时底栏一定回到可见（工坊上滑隐藏过的话，切页后得能看到导航）
-        LaunchedEffect(pager.settledPage) { GlassBridge.navVisible = true }
+        LaunchedEffect(pager.settledPage) {
+            GlassBridge.navVisible = true
+            GlassBridge.topBarVisible = true
+        }
         // 切页必须收起输入法：之前搜索框拿着焦点不放，滑到别的页键盘还杵在下面
         val focusManager = LocalFocusManager.current
         val keyboard = LocalSoftwareKeyboardController.current
@@ -350,6 +362,20 @@ fun GlassApp(baseUrl: String) {
             if (ready) {
                 // 底栏 / 详情浮层都画在玻璃源之上，否则玻璃会把自己的影子又模糊一遍
                 Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
+                    // 工坊的搜索 / 筛选：独立一层悬浮在页面之上（画在玻璃源之上，折射的是整页内容而不是自己）
+                    AnimatedVisibility(
+                        visible = pager.currentPage == 0 && GlassBridge.topBarVisible &&
+                            GlassBridge.detailItem == null && GlassBridge.playingItem == null,
+                        modifier = Modifier.align(Alignment.TopCenter),
+                        enter = fadeIn(tween(180)) + slideInVertically(tween(220)) { -it },
+                        exit = fadeOut(tween(140)) + slideOutVertically(tween(200)) { -it },
+                    ) {
+                        WorkshopFloatBar()
+                    }
+                    // 下拉刷新指示器画在悬浮栏之后：下拉时要在最前面，不能被搜索栏压住
+                    if (pager.currentPage == 0 && GlassBridge.detailItem == null && GlassBridge.playingItem == null) {
+                        WorkshopRefreshBadge(Modifier.align(Alignment.TopCenter))
+                    }
                     AnimatedVisibility(
                         visible = splashAlpha < 0.02f && GlassBridge.navVisible,
                         modifier = Modifier.align(Alignment.BottomCenter),

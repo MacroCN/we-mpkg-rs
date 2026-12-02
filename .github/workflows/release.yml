@@ -159,6 +159,12 @@ jobs:
           file bin/rust-tex
           ls -lh bin/rust-tex
 
+      # 打进 APK assets 的 package.json 会被 pack.js（.mpkg 元数据）和 update.js（版本兜底）读到，
+      # 仓库里那份只是本地开发占位。用 tag 回写，免得包里带着上一个版本的号；
+      # 放在 npm ci 之后、Sync 之前，不干扰依赖安装。
+      - name: Stamp version into package.json
+        run: node tools/stamp-version.js "${VERSION}"
+
       - name: Sync JS project into assets
         run: |
           ASSETS=android/app/src/main/assets/nodejs-project

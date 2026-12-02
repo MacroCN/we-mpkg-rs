@@ -74,6 +74,10 @@ function listFiles(dir, filter) {
  */
 function zipDirToBuffer(dir, opts = {}) {
   const files = listFiles(dir, opts.filter);
+  // EOCD 的条目数是 16 位，超了 writeUInt16LE 会直接抛 RangeError（且是半途崩，产出坏包）
+  if (files.length > 0xffff) {
+    throw new Error(`离线包文件数 ${files.length} 超过 65535 上限，ZIP64 未支持`);
+  }
   const level = Number.isFinite(opts.level) ? opts.level : 6;
   const locals = [];
   const centrals = [];

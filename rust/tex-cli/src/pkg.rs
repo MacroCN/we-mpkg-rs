@@ -156,8 +156,18 @@ impl Writer {
     /// 追加一条数据，返回它的相对 offset
     pub fn append(&mut self, bytes: &[u8]) -> Result<u64, String> {
         let off = self.data_len;
+        // 头部 offset/length 是 i32：在累计阶段就拦住，别等 2GiB+ 数据全写完
+        // 才发现回填不了（finish 里还有一道 try_from 兜底）。
+        let next = off.saturating_add(bytes.len() as u64);
+        if next > i32::MAX as u64 {
+            return Err(format!(
+                "容器超过 2GiB（已写 {} 字节，本条 {} 字节），当前 .pkg 头部不支持",
+                off,
+                bytes.len()
+            ));
+        }
         self.out.write_all(bytes).map_err(|e| format!("写输出失败: {}", e))?;
-        self.data_len += bytes.len() as u64;
+        self.data_len = next;
         Ok(off)
     }
 
@@ -171,13 +181,22 @@ impl Writer {
             ));
         }
         self.out.flush().map_err(|e| format!("flush 失败: {}", e))?;
+        // 头部 offset/length 是 i32：超过 2GiB 时 `as i32` 会静默截断成负数，
+        // 产出的包在读取端表现为「坏包」，但构建阶段一点报错都没有。
+        // 这里显式失败，宁可打包失败也不要把坏包送到手机。
         let mut off = 0u64;
         for (i, len) in lengths.iter().enumerate() {
             let (off_pos, len_pos) = self.fields[i];
+            let off_i = i32::try_from(off).map_err(|_| {
+                format!("容器超过 2GiB（第 {} 条 offset={}），当前 .pkg 头部不支持", i, off)
+            })?;
+            let len_i = i32::try_from(*len).map_err(|_| {
+                format!("单条目超过 2GiB（第 {} 条 length={}），当前 .pkg 头部不支持", i, len)
+            })?;
             self.out.seek(SeekFrom::Start(off_pos)).map_err(|e| format!("seek 失败: {}", e))?;
-            write_i32(&mut self.out, off as i32)?;
+            write_i32(&mut self.out, off_i)?;
             self.out.seek(SeekFrom::Start(len_pos)).map_err(|e| format!("seek 失败: {}", e))?;
-            write_i32(&mut self.out, *len as i32)?;
+            write_i32(&mut self.out, len_i)?;
             off += *len;
         }
         Ok(self.data_len)
