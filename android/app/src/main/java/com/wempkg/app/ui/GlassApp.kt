@@ -153,10 +153,6 @@ object GlassBridge {
     var navVisible by mutableStateOf(true)
     /** 工坊上滑时隐藏顶部的搜索/筛选悬浮层，下拉恢复 */
     var topBarVisible by mutableStateOf(true)
-    /** 悬浮层背后那块内容的平均亮度是否偏亮：偏亮用深色字，偏暗用白字 */
-    var topBarDarkInk by mutableStateOf(true)
-    /** 上面那个亮度是否已经量过；没量过先按主题走，别用默认值瞎猜 */
-    var topBarInkSampled by mutableStateOf(false)
     /** 整块页面内容录成的图层：底栏和工坊悬浮搜索栏都拿它做透镜折射/背景模糊 */
     var contentLens by mutableStateOf<androidx.compose.ui.graphics.layer.GraphicsLayer?>(null)
     /** 正在在线播放的条目：放最外层渲染，避开 safeDrawing padding 留下的白边 */

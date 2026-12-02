@@ -66,10 +66,8 @@ import androidx.compose.ui.Modifier
 import com.wempkg.app.BootTrace
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.draw.clip
@@ -86,9 +84,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.collectLatest
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
@@ -478,22 +473,6 @@ fun BrowseScreen() {
             last = pos
         }
     }
-    // 悬浮层是半透明的：按它背后那块内容（磨砂合成后）的亮度，决定字用深色还是白色。
-    // 采样整页内容图层的顶部一条，缩到 12x5 求平均；只在滚动停下后量一次。
-    LaunchedEffect(gridState) {
-        snapshotFlow { gridState.isScrollInProgress to gridState.firstVisibleItemIndex }
-            .collectLatest { (scrolling, _) ->
-                if (scrolling) return@collectLatest
-                delay(320)
-                val lens = GlassBridge.contentLens ?: return@collectLatest
-                val bmp = runCatching { lens.toImageBitmap() }.getOrNull() ?: return@collectLatest
-                val lum = withContext(Dispatchers.Default) { topStripLuminance(bmp) }
-                // 磨砂底自己占大头：白底/深底按 86% 权重混进去，再判断黑白字
-                val tint = if (Glass.dark) 0.06f else 0.97f
-                GlassBridge.topBarDarkInk = 0.86f * tint + 0.14f * lum > 0.5f
-                GlassBridge.topBarInkSampled = true
-            }
-    }
     // 切回来时回到上次的位置（列表缓存没有重建，scrollToItem 一次就够）
     var restored by remember { mutableStateOf(false) }
     LaunchedEffect(items.size) {
@@ -749,25 +728,6 @@ private fun groupsJson(groups: List<FilterGroup>, picked: Map<String, Set<String
     return if (out.length() == 0) "" else out.toString()
 }
 
-/** 取整页图层顶部一条的平均亮度（0 黑 ~ 1 白）：悬浮层后面透出来的就是这一块 */
-private fun topStripLuminance(src: ImageBitmap): Float = runCatching {
-    val full = src.asAndroidBitmap()
-    if (full.width <= 0 || full.height <= 0) return@runCatching 0.5f
-    val y0 = (full.height * 0.04f).toInt().coerceIn(0, full.height - 1)
-    val h = (full.height * 0.22f).toInt().coerceIn(1, full.height - y0)
-    val strip = android.graphics.Bitmap.createBitmap(full, 0, y0, full.width, h)
-    val small = android.graphics.Bitmap.createScaledBitmap(strip, 12, 5, true)
-    val px = IntArray(12 * 5)
-    small.getPixels(px, 0, 12, 0, 0, 12, 5)
-    var sum = 0f
-    for (c in px) {
-        sum += 0.2126f * ((c shr 16) and 0xFF) / 255f +
-            0.7152f * ((c shr 8) and 0xFF) / 255f +
-            0.0722f * (c and 0xFF) / 255f
-    }
-    sum / px.size
-}.getOrDefault(0.5f)
-
 data class FilterGroup(val name: String, val label: String, val tags: List<Pair<String, String>>)
 
 /** 手绘放大镜：之前用 "⌕" 字形，换字体/换字号就糊，跟其它图标也不是一个风格 */
@@ -810,17 +770,10 @@ internal fun WorkshopFloatBar() {
     val groups = BrowseStore.groups
     val picked = BrowseStore.picked
     val onChange: () -> Unit = { BrowseStore.changedTick++ }
-    // 文字黑白跟着悬浮层背后那块内容（已经过磨砂合成）的亮度走；还没量过就按主题
-    val ink = when {
-        !GlassBridge.topBarInkSampled -> Glass.Ink
-        GlassBridge.topBarDarkInk -> Color(0xFF141519)
-        else -> Color(0xFFF7F7FA)
-    }
-    val inkDim = when {
-        !GlassBridge.topBarInkSampled -> Glass.InkDim
-        GlassBridge.topBarDarkInk -> Color(0xFF4A4E56)
-        else -> Color(0xFFC2C6CF)
-    }
+    // 文字深/浅跟着磨砂底走：底是 84% 以上的白（浅色主题）或 70% 以上的深灰（深色主题），
+    // 背景图再花也透不上来，这里直接用主题墨色就是对比度最高的那一档
+    val ink = Glass.Ink
+    val inkDim = Glass.InkDim
     // 悬浮层比列表晚一层：拉开一点上下留白，玻璃的影子才有地方落
     Column(
         Modifier
