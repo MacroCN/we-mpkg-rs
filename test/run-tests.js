@@ -390,9 +390,15 @@ if (!fs.existsSync(filterFixture)) {
   });
 }
 
-test('days 只在 trend 排序下拼进 URL', () => {
+test('days：trend 必须带时间窗，「全部」按 365 发', () => {
   const url = workshop.buildBrowseUrl({ sort: 'trend', days: 90 });
   assert.ok(url.includes('days=90'));
+  const dflt = workshop.buildBrowseUrl({ sort: 'trend' });
+  assert.ok(dflt.includes('days=365'), 'trend 不给 days（「全部」）时要补 365，不能把参数丢掉');
+  assert.ok(workshop.buildBrowseUrl({ sort: 'trend', days: 0 }).includes('days=365'));
+  assert.ok(workshop.buildBrowseUrl({ sort: 'trend', days: 1000 }).includes('days=365'), '超过 365 要夹到上限');
+  assert.strictEqual(workshop.trendDays(-3), 365);
+  assert.strictEqual(workshop.trendDays(7), 7);
   const other = workshop.buildBrowseUrl({ sort: 'recent', days: 90 });
   assert.ok(!other.includes('days='), '非 trend 排序不该带 days');
 });
