@@ -1906,6 +1906,21 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
     assert.strictEqual(b.level, 'warn');
     fs.rmSync(dir, { recursive: true, force: true });
   });
+  test('兼容性报告：自称 scene 但 file 是 .exe 的条目按 application 判 bad', () => {
+    const compat = require('../src/compat');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'we-compat-exe-'));
+    fs.writeFileSync(path.join(dir, 'project.json'), JSON.stringify({ type: 'scene', file: 'app_wallpaper.exe' }));
+    fs.writeFileSync(path.join(dir, 'app_wallpaper.exe'), Buffer.from('MZ'));
+    fs.writeFileSync(path.join(dir, 'scene.mp4'), Buffer.alloc(16));
+    const r = compat.inspect(dir);
+    assert.strictEqual(r.type, 'application');
+    assert.strictEqual(r.level, 'bad');
+    assert.ok(r.warnings.some((w) => /app_wallpaper\.exe/.test(w)), '警告里要指出是哪个可执行文件');
+    assert.ok(r.notes.some((n) => /预览片段/.test(n)), '预览 mp4 不能被说成按视频播放');
+    assert.strictEqual(compat.desktopPayloadOf({ file: 'scene.pkg' }), '');
+    assert.strictEqual(compat.desktopPayloadOf({ file: 'app_wallpaper.EXE' }), 'app_wallpaper.EXE');
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
   test('版本比较与更新检查（离线只验比较逻辑）', () => {
     const u = require('../src/update');
     assert.strictEqual(u.compare('2.2.0', '2.1.2'), 1);
@@ -2172,6 +2187,20 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
     } catch (e) { err = e; }
     assert.ok(err, '应抛错');
     assert.strictEqual(err.code, 'WEB_NO_MPKG');
+  });
+
+  await testAsync('自称 scene 但 file 是 exe 的条目打 mpkg 直接报错', async () => {
+    const dir = tmp('exepack');
+    fs.writeFileSync(path.join(dir, 'project.json'), JSON.stringify({ type: 'scene', file: 'app_wallpaper.exe', title: 'e' }));
+    fs.writeFileSync(path.join(dir, 'app_wallpaper.exe'), Buffer.from('MZ'));
+    fs.writeFileSync(path.join(dir, 'scene.mp4'), Buffer.alloc(16));
+    let err = null;
+    try {
+      await packer.packFromItemDir(dir, { id: '10', title: 'e', onLog: () => {} });
+    } catch (e) { err = e; }
+    assert.ok(err, '应抛错');
+    assert.strictEqual(err.code, 'APP_NO_MPKG');
+    assert.ok(/app_wallpaper\.exe/.test(err.message), '错误信息要带上具体文件');
   });
 
 
