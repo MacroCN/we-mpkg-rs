@@ -7,6 +7,8 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -18,6 +20,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -31,6 +34,8 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
@@ -39,7 +44,11 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -47,9 +56,11 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Text
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
@@ -64,13 +75,17 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import com.wempkg.app.BootTrace
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
@@ -90,7 +105,17 @@ import android.net.Uri
 import java.net.URLEncoder
 
 private fun sorts() = listOf("trend" to t("热门","Trending"), "recent" to t("最新","Newest"), "updated" to t("更新","Updated"), "top" to t("订阅最多","Most subscribed"))
+
+/**
+ * 续页上限：无限下拉最多攒 150 条，到顶就停，剩下的必须用翻页条走。
+ * 每条卡片都挂着一张网络图 + 一整套 Compose 节点，几百条之后内存和重组都开始拖，
+ * 首页会明显发涩；150 条刚好是「5 页 × 30 条」，也是翻页条最大档的整页量。
+ */
+private const val LoadMoreCap = 150
 private fun daysList() = listOf(7 to t("7 天","7 days"), 30 to t("30 天","30 days"), 90 to t("3 个月","3 months"), 0 to t("全部","All"))
+
+/** 顶部悬浮搜索/筛选层让出的高度：列表从它下面穿过去，不再和它挤在同一层 */
+private val FloatBarSpace = 170.dp
 
 /**
  * 工坊的「用户视角状态」放单例里：网页版切页签不丢筛选和勾选，
@@ -129,6 +154,13 @@ object BrowseStore {
      */
     var pickedTouch by mutableStateOf(0)
     var batchPreset by mutableStateOf("high")
+    /**
+     * 筛选分组。悬浮搜索/筛选层画在整页内容层之上（玻璃要折射内容层，不能画在层里），
+     * 它拿不到工坊页的局部 state，所以分组放这里共享。
+     */
+    var groups by mutableStateOf<List<FilterGroup>>(emptyList())
+    /** 悬浮层改过条件后自增：工坊页收到就重拉列表 */
+    var changedTick by mutableStateOf(0)
     /** 列表缓存：从任务/成品页切回来时直接复用，不重新请求（要新数据就下拉刷新） */
     var items by mutableStateOf<List<ShopItem>?>(null)
     var total by mutableStateOf(0)
@@ -220,7 +252,8 @@ fun BrowseScreen() {
     var warming by remember { mutableStateOf(false) }
     // 冷启动计时只打第一条列表的结果，后续刷新不重复刷日志
     var bootListMarked by remember { mutableStateOf(false) }
-    var groups by remember { mutableStateOf<List<FilterGroup>>(emptyList()) }
+    // 分组在单例里：悬浮筛选层画在内容层之上，需要共用同一份
+    val groups = BrowseStore.groups
     val picked = BrowseStore.picked
     val pickedItems = BrowseStore.pickedItems
     var total by remember { mutableStateOf(BrowseStore.total) }
@@ -228,6 +261,11 @@ fun BrowseScreen() {
     var batchBusy by remember { mutableStateOf(false) }
     var tick by remember { mutableStateOf(0) }
     var warning by remember { mutableStateOf<String?>(null) }
+    // 无限下拉：拉到底继续上拉就续一页；endReached 说明后端已经给不出新条目，
+    // limitReached 说明是自己这边的条数上限了（两者提示文案不同）
+    var loadingMore by remember { mutableStateOf(false) }
+    var endReached by remember { mutableStateOf(false) }
+    var limitReached by remember { mutableStateOf(false) }
     val store = BrowseStore
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -255,7 +293,7 @@ fun BrowseScreen() {
             }
         }
         val arr = res.arrOf("groups")
-        groups = if (arr == null) emptyList() else (0 until arr.length()).mapNotNull { i ->
+        val nextGroups = if (arr == null) emptyList() else (0 until arr.length()).mapNotNull { i ->
             val g = arr.optJSONObject(i) ?: return@mapNotNull null
             val name = g.str("name")
             val tags = g.arrOf("tags")?.let { a ->
@@ -270,11 +308,12 @@ fun BrowseScreen() {
             if (name.isBlank() || tags.isEmpty()) null
             else FilterGroup(name, groupLabel[name] ?: GROUP_ZH[name] ?: name, tags)
         }
+        BrowseStore.groups = nextGroups
         // 默认勾选的「全年龄」在分组到位前是按官方英文名硬写的；万一官方改了分组名，
         // 勾选就会挂在没人认识的分组下——界面看不到已选，请求却还带着它。
         // 分组一到就按 tag 英文名做一次映射：找到真正包含 Everyone 的分组，把勾选挪过去。
-        val ageGroup = if (!moveDefaults) null else groups.firstOrNull { it.name == AGE_GROUP }
-            ?: groups.firstOrNull { gr -> gr.tags.any { it.second.equals(AGE_DEFAULT, true) } }
+        val ageGroup = if (!moveDefaults) null else nextGroups.firstOrNull { it.name == AGE_GROUP }
+            ?: nextGroups.firstOrNull { gr -> gr.tags.any { it.second.equals(AGE_DEFAULT, true) } }
         if (ageGroup != null) {
             val raw = ageGroup.tags.firstOrNull { it.second.equals(AGE_DEFAULT, true) }?.second
             // 只有「分组名和硬写的对不上」时才搬运；fromHardcode 为 null 说明用户已经点过
@@ -327,6 +366,11 @@ fun BrowseScreen() {
         BootTrace.mark("工坊首屏列表来自磁盘缓存（${items.size} 条，后台刷新中）")
     }
 
+    // 悬浮层画在最外层（在玻璃源之上才折射得到背景），那边改条件后只推一个计数过来
+    LaunchedEffect(BrowseStore.changedTick) {
+        if (BrowseStore.changedTick > 0) tick++
+    }
+
     LaunchedEffect(tick, filtersReady) {
         // 分组还没就位就先别发列表请求：等 filtersReady 翻转（缓存/网络任一到达）会重进这里，
         // 那时默认条件已经在 picked 里了，第一屏就是过滤后的结果，不会先闪一下成人内容。
@@ -339,6 +383,10 @@ fun BrowseScreen() {
         }
         loading = true
         error = null
+        // 重新拉第一页：续页状态一起归零，否则上一轮的「到底了」会把下拉续页锁死
+        endReached = false
+        limitReached = false
+        loadingMore = false
         // 真正重新拉（下拉刷新/翻页/切筛选）就回顶部，别把旧位置恢复出来
         BrowseStore.scrollIndex = 0
         // 登录态每次刷新都重算：设置页里登录/退出后回到工坊，横幅必须跟着变
@@ -391,6 +439,43 @@ fun BrowseScreen() {
         }
     }
 
+    // 拉到底继续上拉：按当前「每页条数」再要一页，追加到已加载列表后面，不动滚动位置
+    suspend fun loadMorePage() {
+        if (loadingMore || loading || endReached || limitReached) return
+        // 已经到上限就别再发了；不设上限的话，一路拉下去列表会无限长，首页越用越卡
+        val room = LoadMoreCap - items.size
+        if (room <= 0) { limitReached = true; return }
+        val nextPage = store.page + store.depth
+        loadingMore = true
+        try {
+            val q = URLEncoder.encode(store.query, "UTF-8")
+            val g = URLEncoder.encode(groupsJson(groups, picked), "UTF-8")
+            val d = if (store.sort == "trend" && store.days > 0) store.days else 0
+            val res = Api.get("/api/browse?search=$q&sort=${store.sort}&days=$d&groups=$g&page=$nextPage&perPage=30&pages=${store.depth}")
+            val arr = res.arrOf("items")
+            val more = if (arr == null) emptyList() else (0 until arr.length()).mapNotNull { i ->
+                arr.optJSONObject(i)?.toShopItem()
+            }
+            // 分页期间后端有新条目插到前面会让相邻页重叠，按 id 去重，别让同一张卡片出现两次
+            val seen = items.mapTo(HashSet()) { it.id }
+            val fresh = more.filter { it.id !in seen }
+            // 一页可能比剩余额度大（150 条/页时很常见）：只补到上限，不要一口气冲过头
+            val added = fresh.take(room)
+            val merged = if (added.isEmpty()) items else items + added
+            items = merged
+            BrowseStore.items = merged
+            total = res.intOf("total")
+            BrowseStore.total = total
+            store.page = nextPage
+            if (added.size < fresh.size || merged.size >= LoadMoreCap) limitReached = true
+            if (fresh.isEmpty() || merged.size >= total) endReached = true
+        } catch (e: Exception) {
+            // 续页失败不弹错误卡片：已加载的内容照样能看，再滑一次还会重试
+        } finally {
+            loadingMore = false
+        }
+    }
+
     // 初始化态：每 400ms 探一次本地服务，通了就自动刷新一次列表（最多等 60 秒）
     LaunchedEffect(warming) {
         if (!warming) return@LaunchedEffect
@@ -420,6 +505,8 @@ fun BrowseScreen() {
     // 否则快速滑到底的一次回弹就能把底栏弹出来盖住分页条。
     LaunchedEffect(gridState) {
         var last = 0
+        // 同方向累计位移：逐帧的滚动量只有几像素，单帧永远够不到阈值
+        var acc = 0
         snapshotFlow {
             if (gridState.isScrollInProgress) {
                 Triple(gridState.firstVisibleItemIndex * 1000 + gridState.firstVisibleItemScrollOffset, true, gridState.canScrollForward)
@@ -427,11 +514,28 @@ fun BrowseScreen() {
                 Triple(0, false, false)
             }
         }.collect { (pos, scrolling, canFwd) ->
-            if (!scrolling) return@collect
+            if (!scrolling) {
+                acc = 0
+                return@collect
+            }
             BrowseStore.scrollIndex = gridState.firstVisibleItemIndex
             val d = pos - last
-            if (d > 30) GlassBridge.navVisible = false
-            else if (d < -30 && canFwd) GlassBridge.navVisible = true
+            if ((acc > 0 && d < 0) || (acc < 0 && d > 0)) acc = 0
+            acc += d
+            // 上滑（手指往上推、列表内容跟着走）：收起顶栏和底栏
+            if (acc > 24) {
+                GlassBridge.navVisible = false
+                GlassBridge.topBarVisible = false
+            } else if (acc < -24 && canFwd) {
+                // 下拉：先恢复顶部的搜索/筛选悬浮层，底栏一起回来
+                GlassBridge.topBarVisible = true
+                GlassBridge.navVisible = true
+            }
+            // 已经滚回最顶上：一定展开（否则顶部会留一段没有搜索框的空白）
+            if (gridState.firstVisibleItemIndex == 0 && gridState.firstVisibleItemScrollOffset < 12) {
+                GlassBridge.topBarVisible = true
+            }
+            if (kotlin.math.abs(acc) > 24) acc = 0
             last = pos
         }
     }
@@ -451,12 +555,24 @@ fun BrowseScreen() {
         else -> 14.dp
     }
 
+    // 下拉刷新的指示器不在这一层画：这一层在悬浮搜索栏下面，拉出来的转圈会被它挡掉。
+    // 这里只把「拉了多远 / 是否正在刷」同步到 GlassBridge，由最外层 overlay（比悬浮栏更晚画）去画。
+    val refreshState = rememberPullToRefreshState()
+    val refreshingNow = loading && items.isNotEmpty()
+    LaunchedEffect(refreshState) {
+        snapshotFlow { refreshState.distanceFraction }.collect { GlassBridge.refreshPull = it }
+    }
+    LaunchedEffect(refreshingNow) { GlassBridge.refreshActive = refreshingNow }
+
     Column(Modifier.fillMaxSize()) {
         Box(Modifier.weight(1f)) {
             PullToRefreshBox(
-                isRefreshing = loading && items.isNotEmpty(),
+                isRefreshing = refreshingNow,
                 onRefresh = { store.page = 1; tick++ },
                 modifier = Modifier.fillMaxSize(),
+                state = refreshState,
+                // 自带指示器画在悬浮层下面，看不见：这里留空，改由 WorkshopRefreshBadge 画在最前面
+                indicator = {},
             ) {
                 when {
                     loading && items.isEmpty() -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -465,7 +581,8 @@ fun BrowseScreen() {
                     error != null && items.isEmpty() -> Column(
                         Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
                     ) {
-                        BrowseHeader(needLogin, groups, picked) { tick++ }
+                        Spacer(Modifier.height(FloatBarSpace))
+                        BrowseHeader(needLogin)
                         GlassHint(
                             if (warming) t("正在初始化，请稍后…", "Starting up, hang on…") else error!!,
                             Modifier.padding(16.dp),
@@ -483,7 +600,8 @@ fun BrowseScreen() {
                     items.isEmpty() -> Column(
                         Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
                     ) {
-                        BrowseHeader(needLogin, groups, picked) { tick++ }
+                        Spacer(Modifier.height(FloatBarSpace))
+                        BrowseHeader(needLogin)
                         GlassHint(
                             t("没有符合条件的作品。可以减少筛选，或先开加速器再刷新。", "No matching items — try fewer filters, or turn on a VPN and refresh.")
                                 + (warning?.let { "\n\n$it" } ?: ""),
@@ -496,66 +614,47 @@ fun BrowseScreen() {
                         // 宽度自适应：竖屏 2 列，横屏/平板自动 3~5 列
                         columns = GridCells.Adaptive(minSize = 172.dp),
                         state = gridState,
-                        modifier = Modifier.fillMaxSize(),
+                        modifier = Modifier
+                            .fillMaxSize()
+                            // 续页只认「已经到底 + 再往上拉一把」：滚到底本身不加载。
+                            // 用 Initial 通过只观察不消费，列表自己的滑动/回弹完全不受影响。
+                            .pointerInput(Unit) {
+                                val threshold = 76.dp.toPx()
+                                awaitEachGesture {
+                                    awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                                    var baseY = Float.NaN
+                                    var fired = false
+                                    while (true) {
+                                        val ev = awaitPointerEvent(PointerEventPass.Initial)
+                                        val ch = ev.changes.firstOrNull() ?: break
+                                        if (!gridState.canScrollForward) {
+                                            // 到底那一刻起算，手指继续上推超过阈值才算「拉了一把」
+                                            if (baseY.isNaN()) baseY = ch.position.y
+                                            if (!fired && !loadingMore && !endReached && !limitReached &&
+                                                baseY - ch.position.y >= threshold
+                                            ) {
+                                                fired = true
+                                                scope.launch { loadMorePage() }
+                                            }
+                                        } else {
+                                            baseY = Float.NaN
+                                        }
+                                        if (!ch.pressed) break
+                                    }
+                                }
+                            },
                         contentPadding = PaddingValues(
                             start = 14.dp,
                             end = 14.dp,
-                            top = 0.dp,
+                            // 顶部让开悬浮的搜索/筛选层：列表从它下面穿过去，不再挤在内容流里
+                            top = FloatBarSpace,
                             bottom = if (GlassBridge.navVisible) 98.dp else 26.dp,
                         ),
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         item(span = { GridItemSpan(maxLineSpan) }) {
-                            BrowseHeader(needLogin, groups, picked) { tick++ }
-                        }
-                        item(span = { GridItemSpan(maxLineSpan) }) {
-                            Row(
-                                Modifier
-                                    .fillMaxWidth()
-                                    .padding(top = 10.dp, bottom = 8.dp),
-                                horizontalArrangement = Arrangement.Center,
-                            ) {
-                                // 紧凑页码条：不显示总数（七位数会把整条撑爆），字号压到 9sp
-                                // 也是一颗悬浮玻璃胶囊，跟搜索框/筛选条同一套材质
-                                LiquidGlass(
-                                    radius = 50.dp,
-                                    blurPx = 36f,
-                                    shadowDp = 5.dp,
-                                ) {
-                                Row(
-                                    Modifier
-                                        .padding(horizontal = 6.dp, vertical = 5.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                ) {
-                                    PageBtn("‹", enabled = store.page > 1, size = 30) {
-                                        store.page = (store.page - store.depth).coerceAtLeast(1)
-                                        tick++
-                                        scope.launch { gridState.animateScrollToItem(0) }
-                                    }
-                                    Text(
-                                        t("第 ${store.page} 页", "p${store.page}"),
-                                        color = Glass.InkDim,
-                                        fontSize = 9.sp,
-                                        maxLines = 1,
-                                    )
-                                    listOf(1 to 30, 3 to 90, 5 to 150).forEach { (v, n) ->
-                                        MiniChip(t("$n 条", "$n"), store.depth == v) {
-                                            store.depth = v
-                                            store.page = 1
-                                            tick++
-                                            scope.launch { gridState.animateScrollToItem(0) }
-                                        }
-                                    }
-                                    PageBtn("›", enabled = items.size >= 30 * store.depth, size = 30) {
-                                        store.page += store.depth
-                                        tick++
-                                        scope.launch { gridState.animateScrollToItem(0) }
-                                    }
-                                }
-                                }
-                            }
+                            BrowseHeader(needLogin)
                         }
                         items(items, key = { it.id }) { item ->
                             ShopCard(
@@ -591,6 +690,15 @@ fun BrowseScreen() {
                                     }
                                 },
                                 onClick = { GlassBridge.detailItem = item },
+                            )
+                        }
+                        // 底部尾巴：只提示 + 显示加载状态，滚到这里不自动加载（由上面的手势判定触发）
+                        item(span = { GridItemSpan(maxLineSpan) }) {
+                            LoadMoreFooter(
+                                loading = loadingMore,
+                                end = endReached,
+                                limit = limitReached,
+                                empty = items.isEmpty(),
                             )
                         }
                     }
@@ -678,115 +786,32 @@ fun BrowseScreen() {
 
 }
 
-/** 工坊头部：标题 / 未登录条 / 搜索 / 排序 / 筛选。列表为空时也要显示，否则没法改条件 */
-@OptIn(ExperimentalLayoutApi::class)
+/** 工坊头部：只留未登录提示。标题已去掉（悬浮层上去之后这块只剩一段空白），没有提示时整块不占位 */
 @Composable
-private fun BrowseHeader(
-    needLogin: Boolean,
-    groups: List<FilterGroup>,
-    picked: MutableMap<String, Set<String>>,
-    onChange: () -> Unit,
-) {
-    val store = BrowseStore
+private fun BrowseHeader(needLogin: Boolean) {
+    if (!needLogin) return
     Column(Modifier.fillMaxWidth()) {
-        GlassHeader(t("创意工坊", "Workshop"), "we-mpkg-rs") { }
-        if (needLogin) {
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 4.dp)
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(Color(0x1F3482FF))
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    t("未登录 Steam，工坊可能加载失败", "Not signed in — Workshop may fail to load"),
-                    color = Glass.InkDim,
-                    fontSize = 11.sp,
-                    modifier = Modifier.weight(1f),
-                )
-                Text(
-                    t("去登录", "Sign in"),
-                    color = Glass.Blue,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.clickable { GlassBridge.requestedTab = 3 },
-                )
-            }
-        }
-        SearchBar(
-            value = store.text,
-            onValueChange = { store.text = it },
-            onSearch = {
-                store.query = store.text
-                store.page = 1
-                onChange()
-            },
-        )
-        // 排序 + 筛选：不横向滚动，放不下就自动折行，始终留在屏幕边界内
-        // 筛选 + 排序必须挤在同一行：留白收到 12dp、chip 用紧凑内边距、间距 5dp；
-        // 屏幕实在太窄时 FlowRow 仍会折行兜底，不会溢出边界
-        FlowRow(
+        Row(
             Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-            maxItemsInEachRow = Int.MAX_VALUE,
+                .padding(horizontal = 16.dp, vertical = 4.dp)
+                .clip(RoundedCornerShape(16.dp))
+                .background(Color(0x1F3482FF))
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            // 筛选放首位：它管的是整个列表的过滤，排序只是其中一种
-            GlassChoiceChip(
-                if (pickedCount(picked) > 0) t("筛选 ·${pickedCount(picked)} ▾", "Filters ·${pickedCount(picked)} ▾")
-                else t("筛选 ▾", "Filters ▾"),
-                store.showFilters,
-                dense = true,
-            ) { store.showFilters = !store.showFilters }
-            sorts().forEach { (k, label) ->
-                GlassChoiceChip(label, store.sort == k, dense = true) { store.sort = k; store.page = 1; onChange() }
-            }
-        }
-        // 时间范围单独一行：只有选中「热门」才展开，高度+透明度一起过渡
-        AnimatedVisibility(
-            visible = store.sort == "trend",
-            enter = expandVertically(
-                animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing),
-                expandFrom = Alignment.Top,
-            ) + fadeIn(tween(180)),
-            exit = shrinkVertically(
-                animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
-                shrinkTowards = Alignment.Top,
-            ) + fadeOut(tween(120)),
-        ) {
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp)
-                    .padding(bottom = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                daysList().forEach { (v, label) ->
-                    GlassChoiceChip(label, store.days == v) { store.days = v; store.page = 1; onChange() }
-                }
-            }
-        }
-        if (store.showFilters) {
-            FilterPanel(
-                groups = groups,
-                picked = picked,
-                openGroups = store.openGroups,
-                onToggleOpen = { name ->
-                    store.openGroups = if (name in store.openGroups) store.openGroups - name else store.openGroups + name
-                },
-                onToggle = { g, tag ->
-                    val set = picked[g] ?: emptySet()
-                    picked[g] = if (tag in set) set - tag else set + tag
-                    BrowseStore.pickedTouch++
-                    store.page = 1
-                    onChange()
-                },
-                onClear = { picked.clear(); BrowseStore.pickedTouch++; store.page = 1; onChange() },
+            Text(
+                t("未登录 Steam，工坊可能加载失败", "Not signed in — Workshop may fail to load"),
+                color = Glass.InkDim,
+                fontSize = 11.sp,
+                modifier = Modifier.weight(1f),
+            )
+            Text(
+                t("去登录", "Sign in"),
+                color = Glass.Blue,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.clickable { GlassBridge.requestedTab = 3 },
             )
         }
         Spacer(Modifier.height(4.dp))
@@ -849,88 +874,367 @@ fun GlassCloseIcon(tint: Color = Glass.InkFaint, size: androidx.compose.ui.unit.
     }
 }
 
-@OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
+/**
+ * 工坊顶部悬浮层：搜索 + 排序 + 翻页 + 筛选，整块浮在列表之上（不参与列表测量，滚动时从它下面穿过去）。
+ * 整层共用一片玻璃，材质和底栏同一套（同一组 blur / rim / refract 参数、同样的双层投影），
+ * 不再是几颗各自带底、缝隙露白的散装胶囊：搜索、排序、翻页、筛选面板全部压在同一块磨砂板上。
+ */
 @Composable
-private fun SearchBar(value: String, onValueChange: (String) -> Unit, onSearch: () -> Unit) {
-    val focus = LocalFocusManager.current
-    val keyboard = LocalSoftwareKeyboardController.current
+internal fun WorkshopFloatBar() {
+    val store = BrowseStore
+    val groups = BrowseStore.groups
+    val picked = BrowseStore.picked
+    val onChange: () -> Unit = { BrowseStore.changedTick++ }
+    // 玻璃板比底栏更实一档：底栏底下是卡片缩略图，透一点没关系；
+    // 这里底下是标题和文件名，透上去字就叠成一团，所以 alpha 压高、blur 保持底栏那档
     LiquidGlass(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 14.dp, vertical = 5.dp),
-        radius = 24.dp,
-        blurPx = 40f,
-        shadowDp = 5.dp,
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+        radius = FloatBarRadius,
+        lens = GlassBridge.contentLens,
+        lensScale = 1.18f,
+        blurPx = 48f,
+        shadowDp = 16.dp,
+        depth = true,
+        edge = 0f,
+        rimAlpha = 0.30f,
+        refract = 3.5f,
+        refractZoom = 0.99f,
+        chroma = 0.6f,
+        refractSpec = 0f,
+        refractBand = 16.dp,
+        tint = FloatBarTint,
     ) {
-        Row(
+        Column(
             Modifier
                 .fillMaxWidth()
-                .height(46.dp)
-                .padding(start = 15.dp, end = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
+                .padding(horizontal = 10.dp, vertical = 10.dp),
         ) {
-            GlassSearchIcon()
-            Spacer(Modifier.width(10.dp))
-            BasicTextField(
-                value = value,
-                onValueChange = onValueChange,
-                singleLine = true,
-                textStyle = TextStyle(color = Glass.Ink, fontSize = 13.5.sp),
-                cursorBrush = SolidColor(Glass.Blue),
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                keyboardActions = KeyboardActions(onSearch = {
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                SearchField(
+                    modifier = Modifier.weight(1f),
+                    value = store.text,
+                    onValueChange = { store.text = it },
+                    onSearch = {
+                        store.query = store.text
+                        store.page = 1
+                        onChange()
+                    },
+                )
+                // 筛选键：玻璃板里的一块浅内嵌底，展开时染蓝
+                Row(
+                    Modifier
+                        .height(FloatFieldH)
+                        .clip(RoundedCornerShape(50))
+                        .background(if (store.showFilters) FloatInsetActive else FloatInset)
+                        .clickable { store.showFilters = !store.showFilters }
+                        .padding(horizontal = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        if (pickedCount(picked) > 0) t("筛选 ·${pickedCount(picked)}", "Filters ·${pickedCount(picked)}")
+                        else t("筛选", "Filters"),
+                        color = if (store.showFilters) Glass.Blue else Glass.InkDim,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+            // 排序/时间范围：同一排胶囊，窄屏横向滚动，不再折成两行
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                sorts().forEach { (k, label) ->
+                    GlassChoiceChip(label, store.sort == k, dense = true, solid = true) { store.sort = k; store.page = 1; onChange() }
+                }
+                if (store.sort == "trend") {
+                    daysList().forEach { (v, label) ->
+                        GlassChoiceChip(label, store.days == v, dense = true, solid = true) { store.days = v; store.page = 1; onChange() }
+                    }
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+            // 翻页条也挂在这一层：跟搜索/筛选一起收起、一起恢复
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                PageBtn("‹", enabled = store.page > 1, size = 30) {
+                    store.page = (store.page - store.depth).coerceAtLeast(1)
+                    onChange()
+                    GlassBridge.scrollTopTick++
+                }
+                Text(
+                    t("第 ${store.page} 页", "p${store.page}"),
+                    color = Glass.InkDim,
+                    fontSize = 9.sp,
+                    maxLines = 1,
+                    modifier = Modifier.padding(horizontal = 6.dp),
+                )
+                listOf(1 to 30, 3 to 90, 5 to 150).forEach { (v, n) ->
+                    MiniChip(t("$n 条", "$n"), store.depth == v) {
+                        store.depth = v
+                        store.page = 1
+                        onChange()
+                        GlassBridge.scrollTopTick++
+                    }
+                    Spacer(Modifier.width(4.dp))
+                }
+                PageBtn(
+                    "›",
+                    enabled = (BrowseStore.items?.size ?: 0) >= 30 * store.depth,
+                    size = 30,
+                ) {
+                    store.page += store.depth
+                    onChange()
+                    GlassBridge.scrollTopTick++
+                }
+            }
+            AnimatedVisibility(
+                visible = store.showFilters,
+                enter = expandVertically(
+                    animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing),
+                    expandFrom = Alignment.Top,
+                ) + fadeIn(tween(180)),
+                exit = shrinkVertically(
+                    animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
+                    shrinkTowards = Alignment.Top,
+                ) + fadeOut(tween(120)),
+            ) {
+                FilterPanel(
+                    groups = groups,
+                    picked = picked,
+                    openGroups = store.openGroups,
+                    onToggleOpen = { name ->
+                        store.openGroups = if (name in store.openGroups) store.openGroups - name else store.openGroups + name
+                    },
+                    onToggle = { g, tag ->
+                        val set = picked[g] ?: emptySet()
+                        picked[g] = if (tag in set) set - tag else set + tag
+                        BrowseStore.pickedTouch++
+                        store.page = 1
+                        onChange()
+                    },
+                    onClear = { picked.clear(); BrowseStore.pickedTouch++; store.page = 1; onChange() },
+                )
+            }
+        }
+    }
+}
+
+/** 悬浮层整片玻璃：扣着底栏那张配方（同样从薄到厚的白/黑渐变），只是整体再实半档，压在卡面上的字才立得住 */
+private val FloatBarTint: Brush get() = if (Glass.dark) {
+    Brush.verticalGradient(listOf(Color(0xCC16181C), Color(0xBE121418), Color(0xB00F1114)))
+} else {
+    Brush.verticalGradient(listOf(Color(0xE6FFFFFF), Color(0xD8FFFFFF), Color(0xC8F7F8FA)))
+}
+
+/** 玻璃板里的内嵌浅底：输入框、筛选键共用一个凹陷层级 */
+private val FloatInset: Color get() = if (Glass.dark) Color(0x1AFFFFFF) else Color(0x0D000000)
+private val FloatInsetActive: Color get() = if (Glass.dark) Color(0x333482FF) else Color(0x243482FF)
+
+/** 玻璃板圆角与输入行高度：圆角直接取底栏的 30dp，输入行跟底栏图标格同高 */
+private val FloatBarRadius = 30.dp
+private val FloatFieldH = 44.dp
+
+/** 搜索行：玻璃板上的一块内嵌输入条（外壳归整片玻璃，这里只画内容） */
+@OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
+@Composable
+private fun SearchField(
+    modifier: Modifier = Modifier,
+    value: String,
+    onValueChange: (String) -> Unit,
+    onSearch: () -> Unit,
+) {
+    val focus = LocalFocusManager.current
+    val keyboard = LocalSoftwareKeyboardController.current
+    Row(
+        modifier
+            .height(FloatFieldH)
+            .clip(RoundedCornerShape(50))
+            .background(FloatInset)
+            .padding(start = 14.dp, end = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        GlassSearchIcon(tint = Glass.InkDim)
+        Spacer(Modifier.width(10.dp))
+        BasicTextField(
+            value = value,
+            onValueChange = onValueChange,
+            singleLine = true,
+            textStyle = TextStyle(color = Glass.Ink, fontSize = 13.5.sp),
+            cursorBrush = SolidColor(Glass.Blue),
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+            keyboardActions = KeyboardActions(onSearch = {
+                focus.clearFocus()
+                keyboard?.hide()
+                onSearch()
+            }),
+            // 提示文字画在输入框内部同一坐标系里：之前提示与光标各画一处，
+            // 光标看起来永远偏左半个字，就是一上来就觉得"初始位置不对"
+            decorationBox = { inner ->
+                Box(Modifier.fillMaxWidth()) {
+                    if (value.isEmpty()) {
+                        Text(
+                            t("搜索名称 / 作者 / 关键词", "Search title, author, keyword…"),
+                            color = Glass.InkFaint,
+                            fontSize = 13.5.sp,
+                        )
+                    }
+                    inner()
+                }
+            },
+            modifier = Modifier.weight(1f),
+        )
+        if (value.isNotEmpty()) {
+            Box(
+                Modifier
+                    .size(22.dp)
+                    .clip(RoundedCornerShape(50))
+                    .clickable {
+                        onValueChange("")
+                        onSearch()
+                    },
+                contentAlignment = Alignment.Center,
+            ) { GlassCloseIcon() }
+            Spacer(Modifier.width(4.dp))
+        } else {
+            Spacer(Modifier.width(4.dp))
+        }
+        Box(
+            Modifier
+                .clip(RoundedCornerShape(50))
+                .clickable {
                     focus.clearFocus()
                     keyboard?.hide()
                     onSearch()
-                }),
-                // 提示文字画在输入框内部同一坐标系里：之前提示与光标各画一处，
-                // 光标看起来永远偏左半个字，就是一上来就觉得"初始位置不对"
-                decorationBox = { inner ->
-                    Box(Modifier.fillMaxWidth()) {
-                        if (value.isEmpty()) {
-                            Text(
-                                t("搜索名称 / 作者 / 关键词", "Search title, author, keyword…"),
-                                color = Glass.InkFaint,
-                                fontSize = 13.5.sp,
-                            )
-                        }
-                        inner()
-                    }
-                },
-                modifier = Modifier.weight(1f),
+                }
+                .padding(horizontal = 12.dp, vertical = 7.dp),
+        ) {
+            Text(
+                t("搜索", "Search"),
+                color = Glass.Blue,
+                fontSize = 12.5.sp,
+                fontWeight = FontWeight.SemiBold,
             )
-            if (value.isNotEmpty()) {
-                Box(
-                    Modifier
-                        .size(22.dp)
-                        .clip(RoundedCornerShape(50))
-                        .clickable {
-                            onValueChange("")
-                            onSearch()
-                        },
-                    contentAlignment = Alignment.Center,
-                ) { GlassCloseIcon() }
-                Spacer(Modifier.width(4.dp))
-            } else {
-                Spacer(Modifier.width(4.dp))
+        }
+    }
+}
+
+/**
+ * 下拉刷新的指示器：画在最外层 overlay 里（比搜索悬浮栏更晚画），所以下拉时一定是它在最前面。
+ * 没到阈值只画进度环，松手刷新时转圈；位置跟着手指往下走，收手回位。
+ */
+@Composable
+internal fun WorkshopRefreshBadge(modifier: Modifier = Modifier) {
+    val pull = GlassBridge.refreshPull.coerceIn(0f, 1f)
+    val active = GlassBridge.refreshActive
+    if (pull <= 0.01f && !active) return
+    val shown = if (active) 1f else (pull * 1.8f).coerceIn(0f, 1f)
+    val spin = rememberInfiniteTransition(label = "refresh")
+    val angle by spin.animateFloat(
+        initialValue = 0f,
+        targetValue = 360f,
+        animationSpec = infiniteRepeatable(tween(900, easing = LinearEasing)),
+        label = "refreshAngle",
+    )
+    Box(
+        modifier
+            .offset(y = if (active) 16.dp else (2.dp + 62.dp * pull))
+            .graphicsLayer {
+                alpha = shown
+                val s = 0.72f + 0.28f * shown
+                scaleX = s
+                scaleY = s
             }
-            Box(
-                Modifier
-                    .clip(RoundedCornerShape(50))
-                    .clickable {
-                        focus.clearFocus()
-                        keyboard?.hide()
-                        onSearch()
-                    }
-                    .padding(horizontal = 12.dp, vertical = 7.dp),
-            ) {
-                Text(
-                    t("搜索", "Search"),
+            .size(38.dp)
+            .shadow(if (active) 12.dp else 6.dp, CircleShape)
+            .background(if (Glass.dark) Color(0xFF1C1E23) else Color.White, CircleShape),
+        contentAlignment = Alignment.Center,
+    ) {
+        Canvas(Modifier.size(18.dp)) {
+            val w = 2.4.dp.toPx()
+            if (active) {
+                drawArc(
                     color = Glass.Blue,
-                    fontSize = 12.5.sp,
-                    fontWeight = FontWeight.SemiBold,
+                    startAngle = angle,
+                    sweepAngle = 280f,
+                    useCenter = false,
+                    style = Stroke(width = w, cap = StrokeCap.Round),
+                )
+            } else {
+                drawArc(
+                    color = if (Glass.dark) Color(0x33FFFFFF) else Color(0x1F000000),
+                    startAngle = -90f,
+                    sweepAngle = 360f,
+                    useCenter = false,
+                    style = Stroke(width = w, cap = StrokeCap.Round),
+                )
+                drawArc(
+                    color = Glass.Blue,
+                    startAngle = -90f,
+                    sweepAngle = 360f * pull,
+                    useCenter = false,
+                    style = Stroke(width = w, cap = StrokeCap.Round),
                 )
             }
+        }
+    }
+}
+
+/**
+ * 列表底部的续页尾巴：滚到它就自动拉下一页。
+ * 四种样子——正在续页转个小圈、到这个条数上限了、后端给完了、平时提示还能继续上拉。
+ */
+@Composable
+private fun LoadMoreFooter(loading: Boolean, end: Boolean, limit: Boolean, empty: Boolean) {
+    if (empty) return
+    Box(
+        Modifier
+            .fillMaxWidth()
+            .height(56.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            if (loading) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(14.dp),
+                    color = Glass.Blue,
+                    strokeWidth = 1.8.dp,
+                )
+                Spacer(Modifier.width(8.dp))
+            } else if (end || limit) {
+                Box(
+                    Modifier
+                        .size(16.dp)
+                        .clip(RoundedCornerShape(50))
+                        .background(Glass.chip),
+                )
+                Spacer(Modifier.width(8.dp))
+            }
+            Text(
+                when {
+                    loading -> t("正在加载下一页…", "Loading more…")
+                    limit -> t("已加载 $LoadMoreCap 条，请用上面的翻页条继续", "Loaded $LoadMoreCap items — use the pager above")
+                    end -> t("已经到底了", "That's everything")
+                    else -> t("继续上拉，加载下一页", "Pull up to load more")
+                },
+                color = Glass.InkFaint,
+                fontSize = 11.sp,
+            )
         }
     }
 }
@@ -945,21 +1249,21 @@ private fun FilterPanel(
     onToggle: (String, String) -> Unit,
     onClear: () -> Unit,
 ) {
-    LiquidGlass(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 14.dp, vertical = 4.dp),
-        radius = 24.dp,
-        blurPx = 44f,
-        shadowDp = 8.dp,
-    ) {
-    Column(
-        Modifier
-            .fillMaxWidth()
-            .heightIn(max = 360.dp)
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 14.dp, vertical = 12.dp),
-    ) {
+    // 面板是同一片玻璃的下半截：一条极细的分隔线分层，不再叠第二层玻璃（叠了会两层模糊、更花）
+    Column(Modifier.fillMaxWidth().padding(top = 8.dp)) {
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .height(1.dp)
+                .background(Glass.line),
+        )
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .heightIn(max = 360.dp)
+                .verticalScroll(rememberScrollState())
+                .padding(top = 10.dp, bottom = 2.dp),
+        ) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             Text(if (groups.isEmpty()) t("筛选条件加载中…","Loading filters…") else t("筛选","Filters"), color = Glass.InkDim, fontSize = 11.sp)
             if (pickedCount(picked) > 0) {
