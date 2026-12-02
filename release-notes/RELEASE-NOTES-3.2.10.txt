@@ -1,0 +1,23 @@
+we-mpkg-rs 3.2.10
+
+两条改动，都是「避免产出错误结果」的加固，不影响现有可正常处理的条目。
+
+一、桌面端程序包不再打成黑屏 mpkg
+
+- 类型判定：project.json 的 file 指向 .exe / .dll / .bat / .cmd / .msi / .com 时，一律按 application 处理，
+  不再沿用条目自称的 scene / video。
+- 兼容性预检判 bad，并点名具体文件：「project.json 里的 app_wallpaper.exe 是桌面端程序（application），
+  手机版没有运行环境，装上就是黑屏」；目录里的 mp4 改口为「只是预览片段，不是壁纸正片」。
+- 打包入口直接拒绝（错误码 APP_NO_MPKG），提示改勾「下载原始资源」把原始文件导出到电脑，
+  和 Web 类型保持一致，不再产出黑屏包。
+- 「含 N 个视频文件，按视频播放处理」这句误导性提示，现在只对非 application 类型出现。
+
+二、ffmpeg 调用加输入侧加固
+
+- 视频纹理转码、尺寸探测、在线播放抽音频三处调用统一加：
+  -nostdin 与 -protocol_whitelist file,crypto,data。
+- 只挡「输入被当成 http / hls / concat / rtmp 去拉网络」这条路，本地文件走 file 协议不受影响。
+- 没有硬编码输入格式：mp4 / webm / avi / wmv / mkv / mov / m4v 仍交给 ffmpeg 自行探测，
+  avi / wmv / mkv 的壁纸照常转码。
+
+测试：161 通过 / 0 失败 / 1 跳过。
