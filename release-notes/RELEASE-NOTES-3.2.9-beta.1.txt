@@ -1,0 +1,23 @@
+we-mpkg-rs 3.2.9-beta.1
+
+这版只修一类「打出来必然黑屏」的条目：project.json 写着 scene，file 却是 app_wallpaper.exe 的原生程序包。
+
+为什么黑
+- 这类条目的真身是桌面端程序（编译出来的 exe），画面由它自己解隐写帧、按 seed 还原；
+  目录里那个 scene.mp4 只有几秒、720p，是预览片段，不是正片（4K 60FPS 的正片不可能只有 1.5 MB）。
+- 以前类型判定直接信 project.json 的 type=scene，又因为看到 mp4 打一句「按视频播放处理」，
+  于是照样产出一个 PKGM0020：手机版没有可执行的场景，也没有能播的正片，只能黑屏。
+
+改了什么
+- 类型判定：project.json 的 file 指向 .exe / .dll / .bat / .cmd / .msi / .com 时，一律按 application 处理，
+  不再沿用条目自称的 scene / video。
+- 兼容性预检判 bad，并指出具体文件：「project.json 里的 app_wallpaper.exe 是桌面端程序（application），
+  手机版没有运行环境，装上就是黑屏」；目录里的 mp4 改口为「只是预览片段，不是壁纸正片」。
+- 打包入口直接拒绝 Application 类型（错误码 APP_NO_MPKG），提示改勾「下载原始资源」把原始文件导出到电脑，
+  和 Web 类型保持一致，不再产出黑屏包。
+- 「含 N 个视频文件，按视频播放处理」这句误导性提示，现在只对非 application 类型出现。
+
+测试
+- 新增两条：自称 scene 但 file 是 .exe 的条目，兼容性要判 bad 且警告里点名具体可执行文件；
+  同一条目打包要抛 APP_NO_MPKG。
+- 全量 158 通过 / 0 失败。

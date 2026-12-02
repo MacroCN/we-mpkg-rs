@@ -10,6 +10,19 @@ const path = require('path');
 const tex = require('./tex');
 
 const VIDEO_EXT = new Set(['.mp4', '.webm', '.avi', '.wmv', '.mkv', '.mov', '.m4v']);
+/** 桌面端可执行载荷：project.json 的 file 指向这些东西，本质是 application 类型 */
+const DESKTOP_PAYLOAD_EXT = /\.(exe|dll|bat|cmd|msi|com)$/i;
+
+/**
+ * project.json 的 file 是否指向桌面端程序。
+ * 工坊里有一类条目把自己写成 "scene"，实际 file 是 app_wallpaper.exe（原生程序 + 隐写帧），
+ * 手机端没有运行环境，按场景去加载就是一块黑屏 —— 必须按 application 处理。
+ * @returns {string} 命中的文件名，没命中返回空串
+ */
+function desktopPayloadOf(project) {
+  const declared = project && typeof project.file === 'string' ? project.file.replace(/\\/g, '/') : '';
+  return DESKTOP_PAYLOAD_EXT.test(declared) ? declared : '';
+}
 
 function walk(dir, out) {
   for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -60,7 +73,9 @@ function inspect(projectDir, opts = {}) {
   const platform = opts.platform || process.platform;
   const project = readProject(projectDir);
   const declared = project && typeof project.type === 'string' ? project.type.toLowerCase() : '';
-  const type = opts.type || declared || 'unknown';
+  const desktopPayload = desktopPayloadOf(project);
+  // 声明成 scene/video 但 file 是 .exe 的条目，按 application 判：手机端跑不了，只会黑屏
+  const type = desktopPayload ? 'application' : (opts.type || declared || 'unknown');
   const warnings = [];
   const notes = [];
 
@@ -114,7 +129,9 @@ function inspect(projectDir, opts = {}) {
   const hasFfmpeg = !!videoUtil.findFfmpeg();
 
   if (type === 'application') {
-    warnings.push('application 类型依赖桌面端运行时，手机版 Wallpaper Engine 打不开');
+    warnings.push(desktopPayload
+      ? `project.json 里的 ${desktopPayload} 是桌面端程序（application），手机版没有运行环境，装上就是黑屏`
+      : 'application 类型依赖桌面端运行时，手机版 Wallpaper Engine 打不开');
   }
   if (type === 'web') {
     notes.push('网页类会补成离线网页包（PWA），由 App 内置 WebView 打开');
@@ -135,7 +152,6 @@ function inspect(projectDir, opts = {}) {
   if (!texFiles.length && (type === 'scene' || type === 'video')) {
     warnings.push('没有找到任何 .tex 纹理：可能这个条目用了非常规结构，或下载不完整');
   }
-
   const rgbaMB = estimateRgba / 1024 / 1024;
   if (rgbaMB > 320) {
     warnings.push(`按当前画质预计显存约 ${rgbaMB.toFixed(0)} MB，低内存手机可能被杀进程；建议改「均衡」或「流畅」`);
@@ -147,7 +163,10 @@ function inspect(projectDir, opts = {}) {
     notes.push(`含 ${audioFiles.length} 个音频文件，默认会被剥离（可勾「保留音频」）`);
   }
   if (videoFiles.length && type !== 'video') {
-    notes.push(`含 ${videoFiles.length} 个视频文件，按视频播放处理`);
+    // application 条目里的 mp4 通常只是几秒预览，不能被当成「按视频播放」的正片
+    notes.push(type === 'application'
+      ? `含 ${videoFiles.length} 个视频文件，但只是预览片段，不是壁纸正片`
+      : `含 ${videoFiles.length} 个视频文件，按视频播放处理`);
   }
 
   const level = (type === 'application' || (type === 'web' && warnings.length)) ? 'bad'
@@ -178,4 +197,4 @@ function inspect(projectDir, opts = {}) {
   };
 }
 
-module.exports = { inspect };
+module.exports = { inspect, desktopPayloadOf };

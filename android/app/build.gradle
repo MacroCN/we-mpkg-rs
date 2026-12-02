@@ -15,8 +15,8 @@ android {
         targetSdk 36
         // 版本号由产物决定：CI 打 beta tag 时用 -PappVersionName=3.2.3-beta.1 注入，
         // 否则应用内检查更新只看到 "3.2.2"，会被判成「比同核心的 beta 更高」，永远查不到更新
-        versionName(project.findProperty('appVersionName')?.toString() ?: "3.2.8")
-        versionCode(project.findProperty('appVersionCode')?.toString()?.toInt() ?: 172)
+        versionName(project.findProperty('appVersionName')?.toString() ?: "3.2.9")
+        versionCode(project.findProperty('appVersionCode')?.toString()?.toInt() ?: 173)
         // ABI 可由命令行注入：-Pabis=armeabi-v7a（或 -Pabis=arm64-v8a,armeabi-v7a）。
         // 不传时保持默认 arm64-v8a，CI 现有流程不受影响。
         ndk {

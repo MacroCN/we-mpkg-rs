@@ -67,6 +67,9 @@ function readProjectJson(dir) {
 function detectType(itemDir, project) {
   const p = project || readProjectJson(itemDir);
   const declared = p && typeof p.type === 'string' ? p.type.toLowerCase() : '';
+  // file 指向 .exe/.dll 的条目：不管 project.json 自称 scene 还是别的，都是桌面端程序
+  const desktopPayload = require('./compat').desktopPayloadOf(p);
+  if (desktopPayload) return 'application';
   if (declared) return declared;
   if (fs.existsSync(path.join(itemDir, SCENE_PKG))) return 'scene';
   const files = listFiles(itemDir);
@@ -872,6 +875,18 @@ async function packFromItemDir(itemDir, opts = {}) {
   if (prepared.type === 'web') {
     const e = new Error('Web 类型壁纸不支持打包 MPKG：请在详情页勾选「下载原始资源」，导出网页原始文件');
     e.code = 'WEB_NO_MPKG';
+    throw e;
+  }
+
+  // application（project.json 指向 .exe/.dll 的原生程序）同理：手机端没有运行环境，
+  // 打出来的包装上就是黑屏，不如直接说清楚，让用户去导出原始文件
+  if (prepared.type === 'application') {
+    const payload = require('./compat').desktopPayloadOf(prepared.project);
+    const e = new Error(
+      `Application 类型壁纸是桌面端程序${payload ? `（${payload}）` : ''}，手机端没有运行环境，装上只会黑屏。` +
+      '请在详情页勾选「下载原始资源」，把原始文件导出到电脑上使用'
+    );
+    e.code = 'APP_NO_MPKG';
     throw e;
   }
   const mobileDir = prepared.projectDir;
