@@ -2290,6 +2290,33 @@ test('所有入口都接了 guard（server / dlhub / packjob / workshop / CLI / 
   assert.ok(pack.includes('sceneHasAudioReactive'), '有音频交互时要自动保留音频');
 });
 
+test('输出目录：拒绝缓存/系统目录，普通目录照常（SAF 自选不能被限制）', () => {
+  const { assertOutputDirAllowed } = require('../src/config');
+  const root = path.join(__dirname, '..');
+  const bad = [
+    root,
+    path.join(root, '.cache'),
+    path.join(root, '.cache', 'deeper'),
+    path.join(os.tmpdir(), 'a', '.cache', 'b'),
+    '/system/etc',
+    '/data/misc/wifi',
+  ];
+  for (const p of bad) {
+    assert.throws(() => assertOutputDirAllowed(p), undefined, `${p} 不该被接受`);
+  }
+  const good = [path.join(root, 'output'), path.join(os.tmpdir(), 'wempkg-out-ok')];
+  for (const p of good) {
+    assert.doesNotThrow(() => assertOutputDirAllowed(p), `${p} 应该被接受`);
+  }
+  // 安卓端改了输出目录必须带 App 侧口令；桌面端无该文件时不受影响
+  const srv = fs.readFileSync(path.join(root, 'src', 'server.js'), 'utf8');
+  assert.ok(srv.includes('x-wempkg-ui'), '主服务要校验改输出目录的来源口令');
+  const java = fs.readFileSync(path.join(root, 'android', 'app', 'src', 'main', 'java', 'com', 'wempkg', 'app', 'NodeRunner.java'), 'utf8');
+  assert.ok(java.includes('ui-token'), '外壳要生成本机口令');
+  const kt = fs.readFileSync(path.join(root, 'android', 'app', 'src', 'main', 'java', 'com', 'wempkg', 'app', 'ui', 'Api.kt'), 'utf8');
+  assert.ok(kt.includes('X-Wempkg-Ui'), '客户端要带上口令');
+});
+
   console.log('\n[24] 健壮性收尾：SSE / 畸形 JSON / 绝对超时 / 缓存治理');
 
 await testAsync('SSE：下载中心主动推任务列表，不再靠轮询', async () => {

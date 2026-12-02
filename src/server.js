@@ -277,7 +277,15 @@ const server = http.createServer(async (req, res) => {
         const body = await readJsonBody(req);
         const out = {};
         try {
-          if (body.outputDir !== undefined) out.outputDir = configMod.setOutputDir(body.outputDir);
+          if (body.outputDir !== undefined) {
+            // 改输出目录会影响成品落点和清理范围，安卓端要求带 App 侧口令：
+            // 该口令只存在于应用私有目录，其它本机进程拿不到（桌面端没有文件即不校验）。
+            const need = configMod.uiToken();
+            if (need && !safeEqual(String(req.headers['x-wempkg-ui'] || '').trim(), need)) {
+              return json(res, 403, { ok: false, error: '修改输出目录需要 App 端确认' });
+            }
+            out.outputDir = configMod.setOutputDir(body.outputDir);
+          }
           if (body.proxy !== undefined) {
             out.proxy = redactProxy(configMod.setProxy(body.proxy));
             // 已连接的 Steam 客户端还带着旧代理，下次下载前重建
