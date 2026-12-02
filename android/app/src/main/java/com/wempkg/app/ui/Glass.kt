@@ -332,6 +332,8 @@ fun GlassChoiceChip(
     modifier: Modifier = Modifier,
     /** 紧凑模式：左右内边距收窄，用于必须挤进一行的筛选条 */
     dense: Boolean = false,
+    /** 实底：直接压在卡片/壁纸上时，透明底会透成一片花花绿绿，字根本读不出来 */
+    solid: Boolean = false,
     onClick: () -> Unit,
 ) {
     val shape = RoundedCornerShape(50)
@@ -339,7 +341,13 @@ fun GlassChoiceChip(
         modifier
             .clip(shape)
             // 未选中也走玻璃：透明底 + 一圈极细刃口，和搜索框/底栏是同一套材质
-            .background(if (selected) SolidColor(Glass.Blue) else Glass.glassTint)
+            .background(
+                when {
+                    selected -> SolidColor(Glass.Blue)
+                    solid -> SolidColor(if (Glass.dark) Color(0xF2141619) else Color(0xF2FFFFFF))
+                    else -> Glass.glassTint
+                }
+            )
             .border(
                 1.dp,
                 if (selected) Color(0x33FFFFFF) else (if (Glass.dark) Color(0x2EFFFFFF) else Color(0x33000000)),

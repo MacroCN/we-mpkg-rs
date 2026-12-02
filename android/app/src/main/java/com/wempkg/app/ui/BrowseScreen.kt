@@ -65,8 +65,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import com.wempkg.app.BootTrace
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.draw.clip
@@ -83,6 +86,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
@@ -94,7 +100,7 @@ private fun sorts() = listOf("trend" to t("热门","Trending"), "recent" to t("�
 private fun daysList() = listOf(7 to t("7 天","7 days"), 30 to t("30 天","30 days"), 90 to t("3 个月","3 months"), 0 to t("全部","All"))
 
 /** 顶部悬浮搜索/筛选层让出的高度：列表从它下面穿过去，不再和它挤在同一层 */
-private val FloatBarSpace = 104.dp
+private val FloatBarSpace = 152.dp
 
 /**
  * 工坊的「用户视角状态」放单例里：网页版切页签不丢筛选和勾选，
@@ -472,6 +478,22 @@ fun BrowseScreen() {
             last = pos
         }
     }
+    // 悬浮层是半透明的：按它背后那块内容（磨砂合成后）的亮度，决定字用深色还是白色。
+    // 采样整页内容图层的顶部一条，缩到 12x5 求平均；只在滚动停下后量一次。
+    LaunchedEffect(gridState) {
+        snapshotFlow { gridState.isScrollInProgress to gridState.firstVisibleItemIndex }
+            .collectLatest { (scrolling, _) ->
+                if (scrolling) return@collectLatest
+                delay(320)
+                val lens = GlassBridge.contentLens ?: return@collectLatest
+                val bmp = runCatching { lens.toImageBitmap() }.getOrNull() ?: return@collectLatest
+                val lum = withContext(Dispatchers.Default) { topStripLuminance(bmp) }
+                // 磨砂底自己占大头：白底/深底按 86% 权重混进去，再判断黑白字
+                val tint = if (Glass.dark) 0.06f else 0.97f
+                GlassBridge.topBarDarkInk = 0.86f * tint + 0.14f * lum > 0.5f
+                GlassBridge.topBarInkSampled = true
+            }
+    }
     // 切回来时回到上次的位置（列表缓存没有重建，scrollToItem 一次就够）
     var restored by remember { mutableStateOf(false) }
     LaunchedEffect(items.size) {
@@ -548,54 +570,6 @@ fun BrowseScreen() {
                     ) {
                         item(span = { GridItemSpan(maxLineSpan) }) {
                             BrowseHeader(needLogin)
-                        }
-                        item(span = { GridItemSpan(maxLineSpan) }) {
-                            Row(
-                                Modifier
-                                    .fillMaxWidth()
-                                    .padding(top = 10.dp, bottom = 8.dp),
-                                horizontalArrangement = Arrangement.Center,
-                            ) {
-                                // 紧凑页码条：不显示总数（七位数会把整条撑爆），字号压到 9sp
-                                // 也是一颗悬浮玻璃胶囊，跟搜索框/筛选条同一套材质
-                                LiquidGlass(
-                                    radius = 50.dp,
-                                    blurPx = 36f,
-                                    shadowDp = 5.dp,
-                                ) {
-                                Row(
-                                    Modifier
-                                        .padding(horizontal = 6.dp, vertical = 5.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                ) {
-                                    PageBtn("‹", enabled = store.page > 1, size = 30) {
-                                        store.page = (store.page - store.depth).coerceAtLeast(1)
-                                        tick++
-                                        scope.launch { gridState.animateScrollToItem(0) }
-                                    }
-                                    Text(
-                                        t("第 ${store.page} 页", "p${store.page}"),
-                                        color = Glass.InkDim,
-                                        fontSize = 9.sp,
-                                        maxLines = 1,
-                                    )
-                                    listOf(1 to 30, 3 to 90, 5 to 150).forEach { (v, n) ->
-                                        MiniChip(t("$n 条", "$n"), store.depth == v) {
-                                            store.depth = v
-                                            store.page = 1
-                                            tick++
-                                            scope.launch { gridState.animateScrollToItem(0) }
-                                        }
-                                    }
-                                    PageBtn("›", enabled = items.size >= 30 * store.depth, size = 30) {
-                                        store.page += store.depth
-                                        tick++
-                                        scope.launch { gridState.animateScrollToItem(0) }
-                                    }
-                                }
-                                }
-                            }
                         }
                         items(items, key = { it.id }) { item ->
                             ShopCard(
@@ -775,6 +749,25 @@ private fun groupsJson(groups: List<FilterGroup>, picked: Map<String, Set<String
     return if (out.length() == 0) "" else out.toString()
 }
 
+/** 取整页图层顶部一条的平均亮度（0 黑 ~ 1 白）：悬浮层后面透出来的就是这一块 */
+private fun topStripLuminance(src: ImageBitmap): Float = runCatching {
+    val full = src.asAndroidBitmap()
+    if (full.width <= 0 || full.height <= 0) return@runCatching 0.5f
+    val y0 = (full.height * 0.04f).toInt().coerceIn(0, full.height - 1)
+    val h = (full.height * 0.22f).toInt().coerceIn(1, full.height - y0)
+    val strip = android.graphics.Bitmap.createBitmap(full, 0, y0, full.width, h)
+    val small = android.graphics.Bitmap.createScaledBitmap(strip, 12, 5, true)
+    val px = IntArray(12 * 5)
+    small.getPixels(px, 0, 12, 0, 0, 12, 5)
+    var sum = 0f
+    for (c in px) {
+        sum += 0.2126f * ((c shr 16) and 0xFF) / 255f +
+            0.7152f * ((c shr 8) and 0xFF) / 255f +
+            0.0722f * (c and 0xFF) / 255f
+    }
+    sum / px.size
+}.getOrDefault(0.5f)
+
 data class FilterGroup(val name: String, val label: String, val tags: List<Pair<String, String>>)
 
 /** 手绘放大镜：之前用 "⌕" 字形，换字体/换字号就糊，跟其它图标也不是一个风格 */
@@ -817,6 +810,17 @@ internal fun WorkshopFloatBar() {
     val groups = BrowseStore.groups
     val picked = BrowseStore.picked
     val onChange: () -> Unit = { BrowseStore.changedTick++ }
+    // 文字黑白跟着悬浮层背后那块内容（已经过磨砂合成）的亮度走；还没量过就按主题
+    val ink = when {
+        !GlassBridge.topBarInkSampled -> Glass.Ink
+        GlassBridge.topBarDarkInk -> Color(0xFF141519)
+        else -> Color(0xFFF7F7FA)
+    }
+    val inkDim = when {
+        !GlassBridge.topBarInkSampled -> Glass.InkDim
+        GlassBridge.topBarDarkInk -> Color(0xFF4A4E56)
+        else -> Color(0xFFC2C6CF)
+    }
     // 悬浮层比列表晚一层：拉开一点上下留白，玻璃的影子才有地方落
     Column(
         Modifier
@@ -832,6 +836,8 @@ internal fun WorkshopFloatBar() {
                 modifier = Modifier.weight(1f),
                 value = store.text,
                 onValueChange = { store.text = it },
+                textColor = ink,
+                hintColor = inkDim,
                 onSearch = {
                     store.query = store.text
                     store.page = 1
@@ -853,6 +859,7 @@ internal fun WorkshopFloatBar() {
                 chroma = 0.6f,
                 refractSpec = 0f,
                 refractBand = 16.dp,
+                tint = FloatBarTint,
             ) {
                 Row(
                     Modifier
@@ -865,7 +872,7 @@ internal fun WorkshopFloatBar() {
                     Text(
                         if (pickedCount(picked) > 0) t("筛选 ·${pickedCount(picked)}", "Filters ·${pickedCount(picked)}")
                         else t("筛选", "Filters"),
-                        color = if (store.showFilters) Glass.Blue else Glass.InkDim,
+                        color = if (store.showFilters) Glass.Blue else inkDim,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
@@ -884,11 +891,60 @@ internal fun WorkshopFloatBar() {
             verticalAlignment = Alignment.CenterVertically,
         ) {
             sorts().forEach { (k, label) ->
-                GlassChoiceChip(label, store.sort == k, dense = true) { store.sort = k; store.page = 1; onChange() }
+                GlassChoiceChip(label, store.sort == k, dense = true, solid = true) { store.sort = k; store.page = 1; onChange() }
             }
             if (store.sort == "trend") {
                 daysList().forEach { (v, label) ->
-                    GlassChoiceChip(label, store.days == v, dense = true) { store.days = v; store.page = 1; onChange() }
+                    GlassChoiceChip(label, store.days == v, dense = true, solid = true) { store.days = v; store.page = 1; onChange() }
+                }
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+        // 翻页条也挂在这一层：跟搜索/筛选一起收起、一起恢复
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) {
+            LiquidGlass(
+                radius = 50.dp,
+                lens = GlassBridge.contentLens,
+                lensScale = 1.12f,
+                blurPx = 36f,
+                shadowDp = 8.dp,
+                depth = true,
+                rimAlpha = 0.28f,
+                tint = FloatBarTint,
+            ) {
+                Row(
+                    Modifier.padding(horizontal = 6.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    PageBtn("‹", enabled = store.page > 1, size = 30) {
+                        store.page = (store.page - store.depth).coerceAtLeast(1)
+                        onChange()
+                        GlassBridge.scrollTopTick++
+                    }
+                    Text(
+                        t("第 ${store.page} 页", "p${store.page}"),
+                        color = inkDim,
+                        fontSize = 9.sp,
+                        maxLines = 1,
+                    )
+                    listOf(1 to 30, 3 to 90, 5 to 150).forEach { (v, n) ->
+                        MiniChip(t("$n 条", "$n"), store.depth == v) {
+                            store.depth = v
+                            store.page = 1
+                            onChange()
+                            GlassBridge.scrollTopTick++
+                        }
+                    }
+                    PageBtn(
+                        "›",
+                        enabled = (BrowseStore.items?.size ?: 0) >= 30 * store.depth,
+                        size = 30,
+                    ) {
+                        store.page += store.depth
+                        onChange()
+                        GlassBridge.scrollTopTick++
+                    }
                 }
             }
         }
@@ -923,6 +979,13 @@ internal fun WorkshopFloatBar() {
     }
 }
 
+/** 悬浮层的磨砂底：比底栏实一档，压过底下的卡片，字才立得住 */
+private val FloatBarTint: Brush get() = if (Glass.dark) {
+    Brush.verticalGradient(listOf(Color(0xD916181C), Color(0xCC121418), Color(0xBF0F1114)))
+} else {
+    Brush.verticalGradient(listOf(Color(0xF2FFFFFF), Color(0xE6FFFFFF), Color(0xD9F7F8FA)))
+}
+
 /** 悬浮层胶囊尺寸：和底栏药丸同高同圆角，视觉上是一套东西 */
 private val FloatCapsuleH = 46.dp
 private val FloatCapsuleRadius = 24.dp
@@ -934,6 +997,8 @@ private fun SearchCapsule(
     modifier: Modifier = Modifier,
     value: String,
     onValueChange: (String) -> Unit,
+    textColor: Color = Glass.Ink,
+    hintColor: Color = Glass.InkFaint,
     onSearch: () -> Unit,
 ) {
     val focus = LocalFocusManager.current
@@ -953,6 +1018,7 @@ private fun SearchCapsule(
         chroma = 0.6f,
         refractSpec = 0f,
         refractBand = 16.dp,
+        tint = FloatBarTint,
     ) {
         Row(
             Modifier
@@ -961,13 +1027,13 @@ private fun SearchCapsule(
                 .padding(start = 15.dp, end = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            GlassSearchIcon()
+            GlassSearchIcon(tint = hintColor)
             Spacer(Modifier.width(10.dp))
             BasicTextField(
                 value = value,
                 onValueChange = onValueChange,
                 singleLine = true,
-                textStyle = TextStyle(color = Glass.Ink, fontSize = 13.5.sp),
+                textStyle = TextStyle(color = textColor, fontSize = 13.5.sp),
                 cursorBrush = SolidColor(Glass.Blue),
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                 keyboardActions = KeyboardActions(onSearch = {
@@ -982,7 +1048,7 @@ private fun SearchCapsule(
                         if (value.isEmpty()) {
                             Text(
                                 t("搜索名称 / 作者 / 关键词", "Search title, author, keyword…"),
-                                color = Glass.InkFaint,
+                                color = hintColor,
                                 fontSize = 13.5.sp,
                             )
                         }
@@ -1045,6 +1111,8 @@ private fun FilterPanel(
         radius = 24.dp,
         blurPx = 44f,
         shadowDp = 8.dp,
+        // 展开的筛选面板跟上面的胶囊用同一层磨砂，透到卡片上会看不清分组名
+        tint = FloatBarTint,
     ) {
     Column(
         Modifier
