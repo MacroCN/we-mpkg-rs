@@ -95,7 +95,7 @@ private fun sorts() = listOf("trend" to t("热门","Trending"), "recent" to t("�
 private fun daysList() = listOf(7 to t("7 天","7 days"), 30 to t("30 天","30 days"), 90 to t("3 个月","3 months"), 0 to t("全部","All"))
 
 /** 顶部悬浮搜索/筛选层让出的高度：列表从它下面穿过去，不再和它挤在同一层 */
-private val FloatBarSpace = 152.dp
+private val FloatBarSpace = 170.dp
 
 /**
  * 工坊的「用户视角状态」放单例里：网页版切页签不丢筛选和勾选，
@@ -760,9 +760,9 @@ fun GlassCloseIcon(tint: Color = Glass.InkFaint, size: androidx.compose.ui.unit.
 }
 
 /**
- * 工坊顶部悬浮层：搜索 + 筛选，单独一层浮在列表之上（不参与列表测量，滚动时从它下面穿过去）。
- * 材质与底栏完全同一套：LiquidGlass 拿整页内容图层做真实模糊 + 边缘折射，双层投影，刃口高光；
- * 胶囊半径、厚度、选中蓝也沿用底栏。
+ * 工坊顶部悬浮层：搜索 + 排序 + 翻页 + 筛选，整块浮在列表之上（不参与列表测量，滚动时从它下面穿过去）。
+ * 整层共用一片玻璃，材质和底栏同一套（同一组 blur / rim / refract 参数、同样的双层投影），
+ * 不再是几颗各自带底、缝隙露白的散装胶囊：搜索、排序、翻页、筛选面板全部压在同一块磨砂板上。
  */
 @Composable
 internal fun WorkshopFloatBar() {
@@ -770,199 +770,17 @@ internal fun WorkshopFloatBar() {
     val groups = BrowseStore.groups
     val picked = BrowseStore.picked
     val onChange: () -> Unit = { BrowseStore.changedTick++ }
-    // 文字深/浅跟着磨砂底走：底是 84% 以上的白（浅色主题）或 70% 以上的深灰（深色主题），
-    // 背景图再花也透不上来，这里直接用主题墨色就是对比度最高的那一档
-    val ink = Glass.Ink
-    val inkDim = Glass.InkDim
-    // 悬浮层比列表晚一层：拉开一点上下留白，玻璃的影子才有地方落
-    Column(
-        Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 14.dp, vertical = 6.dp),
-    ) {
-        Row(
-            Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            SearchCapsule(
-                modifier = Modifier.weight(1f),
-                value = store.text,
-                onValueChange = { store.text = it },
-                textColor = ink,
-                hintColor = inkDim,
-                onSearch = {
-                    store.query = store.text
-                    store.page = 1
-                    onChange()
-                },
-            )
-            LiquidGlass(
-                modifier = Modifier.height(FloatCapsuleH),
-                radius = FloatCapsuleRadius,
-                lens = GlassBridge.contentLens,
-                lensScale = 1.16f,
-                blurPx = 48f,
-                shadowDp = 12.dp,
-                depth = true,
-                edge = 0f,
-                rimAlpha = 0.30f,
-                refract = 3.5f,
-                refractZoom = 0.99f,
-                chroma = 0.6f,
-                refractSpec = 0f,
-                refractBand = 16.dp,
-                tint = FloatBarTint,
-            ) {
-                Row(
-                    Modifier
-                        .fillMaxHeight()
-                        .clip(RoundedCornerShape(50))
-                        .clickable { store.showFilters = !store.showFilters }
-                        .padding(horizontal = 14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        if (pickedCount(picked) > 0) t("筛选 ·${pickedCount(picked)}", "Filters ·${pickedCount(picked)}")
-                        else t("筛选", "Filters"),
-                        color = if (store.showFilters) Glass.Blue else inkDim,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        softWrap = false,
-                    )
-                }
-            }
-        }
-        Spacer(Modifier.height(8.dp))
-        // 排序/时间范围：同一排胶囊，窄屏横向滚动，不再折成两行
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            sorts().forEach { (k, label) ->
-                GlassChoiceChip(label, store.sort == k, dense = true, solid = true) { store.sort = k; store.page = 1; onChange() }
-            }
-            if (store.sort == "trend") {
-                daysList().forEach { (v, label) ->
-                    GlassChoiceChip(label, store.days == v, dense = true, solid = true) { store.days = v; store.page = 1; onChange() }
-                }
-            }
-        }
-        Spacer(Modifier.height(8.dp))
-        // 翻页条也挂在这一层：跟搜索/筛选一起收起、一起恢复
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) {
-            LiquidGlass(
-                radius = 50.dp,
-                lens = GlassBridge.contentLens,
-                lensScale = 1.12f,
-                blurPx = 36f,
-                shadowDp = 8.dp,
-                depth = true,
-                rimAlpha = 0.28f,
-                tint = FloatBarTint,
-            ) {
-                Row(
-                    Modifier.padding(horizontal = 6.dp, vertical = 5.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    PageBtn("‹", enabled = store.page > 1, size = 30) {
-                        store.page = (store.page - store.depth).coerceAtLeast(1)
-                        onChange()
-                        GlassBridge.scrollTopTick++
-                    }
-                    Text(
-                        t("第 ${store.page} 页", "p${store.page}"),
-                        color = inkDim,
-                        fontSize = 9.sp,
-                        maxLines = 1,
-                    )
-                    listOf(1 to 30, 3 to 90, 5 to 150).forEach { (v, n) ->
-                        MiniChip(t("$n 条", "$n"), store.depth == v) {
-                            store.depth = v
-                            store.page = 1
-                            onChange()
-                            GlassBridge.scrollTopTick++
-                        }
-                    }
-                    PageBtn(
-                        "›",
-                        enabled = (BrowseStore.items?.size ?: 0) >= 30 * store.depth,
-                        size = 30,
-                    ) {
-                        store.page += store.depth
-                        onChange()
-                        GlassBridge.scrollTopTick++
-                    }
-                }
-            }
-        }
-        AnimatedVisibility(
-            visible = store.showFilters,
-            enter = expandVertically(
-                animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing),
-                expandFrom = Alignment.Top,
-            ) + fadeIn(tween(180)),
-            exit = shrinkVertically(
-                animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
-                shrinkTowards = Alignment.Top,
-            ) + fadeOut(tween(120)),
-        ) {
-            FilterPanel(
-                groups = groups,
-                picked = picked,
-                openGroups = store.openGroups,
-                onToggleOpen = { name ->
-                    store.openGroups = if (name in store.openGroups) store.openGroups - name else store.openGroups + name
-                },
-                onToggle = { g, tag ->
-                    val set = picked[g] ?: emptySet()
-                    picked[g] = if (tag in set) set - tag else set + tag
-                    BrowseStore.pickedTouch++
-                    store.page = 1
-                    onChange()
-                },
-                onClear = { picked.clear(); BrowseStore.pickedTouch++; store.page = 1; onChange() },
-            )
-        }
-    }
-}
-
-/** 悬浮层的磨砂底：比底栏实一档，压过底下的卡片，字才立得住 */
-private val FloatBarTint: Brush get() = if (Glass.dark) {
-    Brush.verticalGradient(listOf(Color(0xD916181C), Color(0xCC121418), Color(0xBF0F1114)))
-} else {
-    Brush.verticalGradient(listOf(Color(0xF2FFFFFF), Color(0xE6FFFFFF), Color(0xD9F7F8FA)))
-}
-
-/** 悬浮层胶囊尺寸：和底栏药丸同高同圆角，视觉上是一套东西 */
-private val FloatCapsuleH = 46.dp
-private val FloatCapsuleRadius = 24.dp
-
-/** 搜索胶囊：玻璃外壳与底栏一致，内部是输入框 + 清空 + 搜索 */
-@OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
-@Composable
-private fun SearchCapsule(
-    modifier: Modifier = Modifier,
-    value: String,
-    onValueChange: (String) -> Unit,
-    textColor: Color = Glass.Ink,
-    hintColor: Color = Glass.InkFaint,
-    onSearch: () -> Unit,
-) {
-    val focus = LocalFocusManager.current
-    val keyboard = LocalSoftwareKeyboardController.current
+    // 玻璃板比底栏更实一档：底栏底下是卡片缩略图，透一点没关系；
+    // 这里底下是标题和文件名，透上去字就叠成一团，所以 alpha 压高、blur 保持底栏那档
     LiquidGlass(
-        modifier = modifier,
-        radius = FloatCapsuleRadius,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+        radius = FloatBarRadius,
         lens = GlassBridge.contentLens,
-        lensScale = 1.16f,
+        lensScale = 1.18f,
         blurPx = 48f,
-        shadowDp = 12.dp,
+        shadowDp = 16.dp,
         depth = true,
         edge = 0f,
         rimAlpha = 0.30f,
@@ -973,75 +791,230 @@ private fun SearchCapsule(
         refractBand = 16.dp,
         tint = FloatBarTint,
     ) {
-        Row(
+        Column(
             Modifier
                 .fillMaxWidth()
-                .height(FloatCapsuleH)
-                .padding(start = 15.dp, end = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
+                .padding(horizontal = 10.dp, vertical = 10.dp),
         ) {
-            GlassSearchIcon(tint = hintColor)
-            Spacer(Modifier.width(10.dp))
-            BasicTextField(
-                value = value,
-                onValueChange = onValueChange,
-                singleLine = true,
-                textStyle = TextStyle(color = textColor, fontSize = 13.5.sp),
-                cursorBrush = SolidColor(Glass.Blue),
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                keyboardActions = KeyboardActions(onSearch = {
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                SearchField(
+                    modifier = Modifier.weight(1f),
+                    value = store.text,
+                    onValueChange = { store.text = it },
+                    onSearch = {
+                        store.query = store.text
+                        store.page = 1
+                        onChange()
+                    },
+                )
+                // 筛选键：玻璃板里的一块浅内嵌底，展开时染蓝
+                Row(
+                    Modifier
+                        .height(FloatFieldH)
+                        .clip(RoundedCornerShape(50))
+                        .background(if (store.showFilters) FloatInsetActive else FloatInset)
+                        .clickable { store.showFilters = !store.showFilters }
+                        .padding(horizontal = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        if (pickedCount(picked) > 0) t("筛选 ·${pickedCount(picked)}", "Filters ·${pickedCount(picked)}")
+                        else t("筛选", "Filters"),
+                        color = if (store.showFilters) Glass.Blue else Glass.InkDim,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+            // 排序/时间范围：同一排胶囊，窄屏横向滚动，不再折成两行
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                sorts().forEach { (k, label) ->
+                    GlassChoiceChip(label, store.sort == k, dense = true, solid = true) { store.sort = k; store.page = 1; onChange() }
+                }
+                if (store.sort == "trend") {
+                    daysList().forEach { (v, label) ->
+                        GlassChoiceChip(label, store.days == v, dense = true, solid = true) { store.days = v; store.page = 1; onChange() }
+                    }
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+            // 翻页条也挂在这一层：跟搜索/筛选一起收起、一起恢复
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                PageBtn("‹", enabled = store.page > 1, size = 30) {
+                    store.page = (store.page - store.depth).coerceAtLeast(1)
+                    onChange()
+                    GlassBridge.scrollTopTick++
+                }
+                Text(
+                    t("第 ${store.page} 页", "p${store.page}"),
+                    color = Glass.InkDim,
+                    fontSize = 9.sp,
+                    maxLines = 1,
+                    modifier = Modifier.padding(horizontal = 6.dp),
+                )
+                listOf(1 to 30, 3 to 90, 5 to 150).forEach { (v, n) ->
+                    MiniChip(t("$n 条", "$n"), store.depth == v) {
+                        store.depth = v
+                        store.page = 1
+                        onChange()
+                        GlassBridge.scrollTopTick++
+                    }
+                    Spacer(Modifier.width(4.dp))
+                }
+                PageBtn(
+                    "›",
+                    enabled = (BrowseStore.items?.size ?: 0) >= 30 * store.depth,
+                    size = 30,
+                ) {
+                    store.page += store.depth
+                    onChange()
+                    GlassBridge.scrollTopTick++
+                }
+            }
+            AnimatedVisibility(
+                visible = store.showFilters,
+                enter = expandVertically(
+                    animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing),
+                    expandFrom = Alignment.Top,
+                ) + fadeIn(tween(180)),
+                exit = shrinkVertically(
+                    animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
+                    shrinkTowards = Alignment.Top,
+                ) + fadeOut(tween(120)),
+            ) {
+                FilterPanel(
+                    groups = groups,
+                    picked = picked,
+                    openGroups = store.openGroups,
+                    onToggleOpen = { name ->
+                        store.openGroups = if (name in store.openGroups) store.openGroups - name else store.openGroups + name
+                    },
+                    onToggle = { g, tag ->
+                        val set = picked[g] ?: emptySet()
+                        picked[g] = if (tag in set) set - tag else set + tag
+                        BrowseStore.pickedTouch++
+                        store.page = 1
+                        onChange()
+                    },
+                    onClear = { picked.clear(); BrowseStore.pickedTouch++; store.page = 1; onChange() },
+                )
+            }
+        }
+    }
+}
+
+/** 悬浮层整片玻璃：和底栏同一张配方（白 95%→92% / 深色 95%→90%），保证压在卡面上的字立得住 */
+private val FloatBarTint: Brush get() = if (Glass.dark) {
+    Brush.verticalGradient(listOf(Color(0xF216181C), Color(0xEC121418), Color(0xE40F1114)))
+} else {
+    Brush.verticalGradient(listOf(Color(0xF7FFFFFF), Color(0xF2FFFFFF), Color(0xEBF7F8FA)))
+}
+
+/** 玻璃板里的内嵌浅底：输入框、筛选键共用一个凹陷层级 */
+private val FloatInset: Color get() = if (Glass.dark) Color(0x1AFFFFFF) else Color(0x0D000000)
+private val FloatInsetActive: Color get() = if (Glass.dark) Color(0x333482FF) else Color(0x243482FF)
+
+/** 玻璃板圆角与输入行高度：圆角跟底栏药丸一个量级，输入行跟底栏图标格同高 */
+private val FloatBarRadius = 28.dp
+private val FloatFieldH = 44.dp
+
+/** 搜索行：玻璃板上的一块内嵌输入条（外壳归整片玻璃，这里只画内容） */
+@OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
+@Composable
+private fun SearchField(
+    modifier: Modifier = Modifier,
+    value: String,
+    onValueChange: (String) -> Unit,
+    onSearch: () -> Unit,
+) {
+    val focus = LocalFocusManager.current
+    val keyboard = LocalSoftwareKeyboardController.current
+    Row(
+        modifier
+            .height(FloatFieldH)
+            .clip(RoundedCornerShape(50))
+            .background(FloatInset)
+            .padding(start = 14.dp, end = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        GlassSearchIcon(tint = Glass.InkDim)
+        Spacer(Modifier.width(10.dp))
+        BasicTextField(
+            value = value,
+            onValueChange = onValueChange,
+            singleLine = true,
+            textStyle = TextStyle(color = Glass.Ink, fontSize = 13.5.sp),
+            cursorBrush = SolidColor(Glass.Blue),
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+            keyboardActions = KeyboardActions(onSearch = {
+                focus.clearFocus()
+                keyboard?.hide()
+                onSearch()
+            }),
+            // 提示文字画在输入框内部同一坐标系里：之前提示与光标各画一处，
+            // 光标看起来永远偏左半个字，就是一上来就觉得"初始位置不对"
+            decorationBox = { inner ->
+                Box(Modifier.fillMaxWidth()) {
+                    if (value.isEmpty()) {
+                        Text(
+                            t("搜索名称 / 作者 / 关键词", "Search title, author, keyword…"),
+                            color = Glass.InkFaint,
+                            fontSize = 13.5.sp,
+                        )
+                    }
+                    inner()
+                }
+            },
+            modifier = Modifier.weight(1f),
+        )
+        if (value.isNotEmpty()) {
+            Box(
+                Modifier
+                    .size(22.dp)
+                    .clip(RoundedCornerShape(50))
+                    .clickable {
+                        onValueChange("")
+                        onSearch()
+                    },
+                contentAlignment = Alignment.Center,
+            ) { GlassCloseIcon() }
+            Spacer(Modifier.width(4.dp))
+        } else {
+            Spacer(Modifier.width(4.dp))
+        }
+        Box(
+            Modifier
+                .clip(RoundedCornerShape(50))
+                .clickable {
                     focus.clearFocus()
                     keyboard?.hide()
                     onSearch()
-                }),
-                // 提示文字画在输入框内部同一坐标系里：之前提示与光标各画一处，
-                // 光标看起来永远偏左半个字，就是一上来就觉得"初始位置不对"
-                decorationBox = { inner ->
-                    Box(Modifier.fillMaxWidth()) {
-                        if (value.isEmpty()) {
-                            Text(
-                                t("搜索名称 / 作者 / 关键词", "Search title, author, keyword…"),
-                                color = hintColor,
-                                fontSize = 13.5.sp,
-                            )
-                        }
-                        inner()
-                    }
-                },
-                modifier = Modifier.weight(1f),
+                }
+                .padding(horizontal = 12.dp, vertical = 7.dp),
+        ) {
+            Text(
+                t("搜索", "Search"),
+                color = Glass.Blue,
+                fontSize = 12.5.sp,
+                fontWeight = FontWeight.SemiBold,
             )
-            if (value.isNotEmpty()) {
-                Box(
-                    Modifier
-                        .size(22.dp)
-                        .clip(RoundedCornerShape(50))
-                        .clickable {
-                            onValueChange("")
-                            onSearch()
-                        },
-                    contentAlignment = Alignment.Center,
-                ) { GlassCloseIcon() }
-                Spacer(Modifier.width(4.dp))
-            } else {
-                Spacer(Modifier.width(4.dp))
-            }
-            Box(
-                Modifier
-                    .clip(RoundedCornerShape(50))
-                    .clickable {
-                        focus.clearFocus()
-                        keyboard?.hide()
-                        onSearch()
-                    }
-                    .padding(horizontal = 12.dp, vertical = 7.dp),
-            ) {
-                Text(
-                    t("搜索", "Search"),
-                    color = Glass.Blue,
-                    fontSize = 12.5.sp,
-                    fontWeight = FontWeight.SemiBold,
-                )
-            }
         }
     }
 }
@@ -1056,24 +1029,21 @@ private fun FilterPanel(
     onToggle: (String, String) -> Unit,
     onClear: () -> Unit,
 ) {
-    LiquidGlass(
-        // 悬浮层自己已经留了左右边距，这里只拉开与排序胶囊的间距
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(top = 8.dp),
-        radius = 24.dp,
-        blurPx = 44f,
-        shadowDp = 8.dp,
-        // 展开的筛选面板跟上面的胶囊用同一层磨砂，透到卡片上会看不清分组名
-        tint = FloatBarTint,
-    ) {
-    Column(
-        Modifier
-            .fillMaxWidth()
-            .heightIn(max = 360.dp)
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 14.dp, vertical = 12.dp),
-    ) {
+    // 面板是同一片玻璃的下半截：一条极细的分隔线分层，不再叠第二层玻璃（叠了会两层模糊、更花）
+    Column(Modifier.fillMaxWidth().padding(top = 8.dp)) {
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .height(1.dp)
+                .background(Glass.line),
+        )
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .heightIn(max = 360.dp)
+                .verticalScroll(rememberScrollState())
+                .padding(top = 10.dp, bottom = 2.dp),
+        ) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             Text(if (groups.isEmpty()) t("筛选条件加载中…","Loading filters…") else t("筛选","Filters"), color = Glass.InkDim, fontSize = 11.sp)
             if (pickedCount(picked) > 0) {
