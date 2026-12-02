@@ -22,6 +22,13 @@ object Api {
     @Volatile
     var token: String = ""
 
+    /**
+     * 本机模式下界面与 Node 的共享口令（Node 侧 .cache/ui-token）。
+     * 只在回环地址上带：远程模式带的是本机口令，服务端也校验不过。
+     */
+    @Volatile
+    var uiToken: String = ""
+
     /** 把 "http://ip:3092/?token=abc" 拆成干净 origin（token 单独存） */
     fun originOf(url: String): String {
         val u = try {
@@ -77,6 +84,10 @@ object Api {
                 connectTimeout = 8000
                 readTimeout = readTimeoutFor(path)
                 setRequestProperty("Accept", "application/json")
+                // 本机写操作的身份：Node 侧有 ui-token 时，改输出目录必须带它
+                if (uiToken.isNotEmpty() && isLoopback(base)) {
+                    setRequestProperty("X-Wempkg-Ui", uiToken)
+                }
             }
             try {
                 if (body != null) {
