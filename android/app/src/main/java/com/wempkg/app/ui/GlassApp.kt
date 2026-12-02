@@ -52,6 +52,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import com.wempkg.app.BootTrace
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
@@ -214,6 +215,10 @@ fun GlassApp(baseUrl: String) {
     Api.base = serverUrl
     Api.token = serverToken
 
+    // 首次组合：remember 的初始化块只在第一次组合时跑一次
+    remember { BootTrace.mark("Compose 首次组合（GlassApp）"); true }
+    LaunchedEffect(Unit) { BootTrace.mark("Compose 首次组合已完成，等首帧") }
+
     // 取消独立启动页后，界面先挂在服务上；Node 冷启动要几秒，这里轮询到能用为止
     LaunchedEffect(serverUrl) {
         ready = false
@@ -223,6 +228,7 @@ fun GlassApp(baseUrl: String) {
             val ok = runCatching { Api.get("/api/settings") }.isSuccess
             if (ok) {
                 ready = true
+                BootTrace.mark("首个 /api/settings 成功，界面就绪")
                 break
             }
             bootError = t("本地服务还没就绪…","Local service not ready yet…")

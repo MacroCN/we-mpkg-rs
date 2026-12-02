@@ -10,7 +10,22 @@ const { URL } = require('url');
 const configMod = require('./config');
 const { config, ensureDirs } = configMod;
 const workshop = require('./workshop');
-const packjob = require('./packjob');
+
+/**
+ * packjob 会连带拉 pack / tex / video / shadercompat / convertplan（合计约 250KB JS），
+ * 而 serve 首屏（启动 → 列表）用不到它们。改成就用到时才 require，冷启动少解析一大坨模块。
+ */
+let packjobMod = null;
+function getPackJob() {
+  if (!packjobMod) packjobMod = require('./packjob');
+  return packjobMod;
+}
+/**
+ * 引擎名与 packjob.activeEngine() 保持一致（那边目前是常量 'steamjs'）。
+ * 这个字段只是回报给界面用的，没必要为了它把 packjob 整包拉进来。
+ */
+const ENGINE_NAME = 'steamjs';
+
 const dlhub = require('./dlhub');
 const cdn = require('./cdn');
 const guard = require('./guard');
@@ -266,7 +281,7 @@ const server = http.createServer(async (req, res) => {
           if (body.proxy !== undefined) {
             out.proxy = redactProxy(configMod.setProxy(body.proxy));
             // 已连接的 Steam 客户端还带着旧代理，下次下载前重建
-            try { packjob.resetSharedClient(); } catch { /* ignore */ }
+            try { getPackJob().resetSharedClient(); } catch { /* ignore */ }
           }
           return json(res, 200, Object.assign({ ok: true }, out));
         } catch (e) {
@@ -285,7 +300,7 @@ const server = http.createServer(async (req, res) => {
         accountName: token ? token.accountName || null : null,
         hasToken: !!token,
         platform: `${process.platform}/${process.arch}`,
-        engine: packjob.activeEngine() || 'none',
+        engine: ENGINE_NAME || 'none',
       });
     }
     // 只走指定代理做一次连通性测试（不等同于“下载时先直连再回退”）
@@ -407,7 +422,7 @@ const server = http.createServer(async (req, res) => {
       return;
     }
     if (pn === '/api/config') {
-      const engine = packjob.activeEngine();
+      const engine = ENGINE_NAME;
       const hasToken = (() => {
         try {
           const t = require('./steamjs').readToken();
@@ -630,12 +645,6 @@ const server = http.createServer(async (req, res) => {
       return;
     }
     if (pn === '/api/jobs' && req.method === 'POST') {
-      if (!packjob.activeEngine()) {
-        return json(res, 400, {
-          error: '还没有登录 Steam',
-          hint: '点右上角 ⚙ 填账号密码登录，或把电脑上 node bin/wempkg.js steamjs token 得到的那段凭据粘进去导入，即可下载；也可用「远程模式」连电脑。',
-        });
-      }
       const body = await readJsonBody(req);
       if (!body.id) return json(res, 400, { error: '缺少 id' });
       // id 会被拼进 downloads/js-<id>：必须纯数字，否则 "../evil" 能写到下载目录之外
@@ -651,7 +660,7 @@ const server = http.createServer(async (req, res) => {
           preserveAudio: body.preserveAudio,
           videoMagic: body.videoMagic,
           // 让「暂停」按钮能按引擎区分：历史记录里的 steamcmd 任务（旧版本）不支持暂停
-          engine: packjob.activeEngine(),
+          engine: ENGINE_NAME,
         });
         if (r.status !== 200 || !r.body.jobId) {
           return json(res, 502, { error: (r.body && r.body.error) || '下载中心拒绝了这条任务' });
@@ -820,6 +829,11 @@ function start(port = config.PORT) {
       } catch (e) {
         console.log(`  ⚠ 缓存治理跳过: ${e.message}`);
       }
+    });
+    // 预热筛选分组：首次抓取要连社区站，用户进页面才发就白等一次跨境请求。
+    // 失败不写缓存，下次用户进页面还会重试，所以这里吞掉异常即可。
+    setImmediate(() => {
+      workshop.getFilters().catch(() => {});
     });
   };
   // 下载任务进行中不新建 CM 连接去换社区站 cookie（避免两条会话互相干扰）

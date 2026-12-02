@@ -29,10 +29,22 @@ public final class NodeRunner {
     private static final String STAMP_FILE = ".nodejs-stamp";
     private static final Object EXTRACT_LOCK = new Object();
 
-    static {
-        System.loadLibrary("node");
-        System.loadLibrary("wempkg-node");
+    /**
+     * 加载 JNI 库。**故意不放在 static 块里**：static 初始化发生在第一个碰 NodeRunner 的线程上，
+     * 也就是主线程，而 libnode 是几十 MB 的 so，dlopen + 符号重定位会直接把首帧顶后去。
+     * 现在由 node-main 线程在进 native 之前调一次，主线程只付一次方法调用。
+     */
+    private static void ensureNativeLoaded() {
+        synchronized (LOAD_LOCK) {
+            if (NATIVE_LOADED) return;
+            System.loadLibrary("node");
+            System.loadLibrary("wempkg-node");
+            NATIVE_LOADED = true;
+        }
     }
+
+    private static final Object LOAD_LOCK = new Object();
+    private static boolean NATIVE_LOADED = false;
 
     private static native int startNode(String[] args, String nodePath, String tmpDir, String homeDir,
                                          String logPath, String nativeLibDir, String publicDownloads);
@@ -328,7 +340,14 @@ public final class NodeRunner {
             public void run() {
                 boolean nativeEntered = false;
                 try {
+                    // 必须在建线程的这个线程上 load，再调 startNode：
+                    // libnode 的回调/线程归属按加载它的线程算，跨线程 load 后再进来容易踩见不到符号的坑
+                    long t = android.os.SystemClock.elapsedRealtime();
+                    ensureNativeLoaded();
+                    BootTrace.mark("loadLibrary 完成（node-main 线程，耗时 "
+                            + (android.os.SystemClock.elapsedRealtime() - t) + "ms）");
                     ensureProject(ctx);
+                    BootTrace.mark("资源解包/校验完成");
                     cleanLegacyDownloadCache(ctx);
                     prepareSettings(ctx);
                     String dir = projectDir(ctx);
@@ -346,6 +365,7 @@ public final class NodeRunner {
                             + ", download=" + publicDownloads);
                     // 注意：必须带 serve 子命令，否则 CLI 只打印用法后退出
                     nativeEntered = true;
+                    BootTrace.mark("即将进入 node::Start");
                     // 端口走 CLI 参数，不改 JNI 签名：libwempkg-node.so 是预编译产物，
                     // CI 不会重编，给 startNode 加参数只会静默丢掉、端口还是回到 3090。
                     startNode(new String[]{"node", scriptPath(ctx), "serve",
