@@ -7,6 +7,8 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -77,6 +79,8 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
@@ -595,7 +599,35 @@ fun BrowseScreen() {
                         // 宽度自适应：竖屏 2 列，横屏/平板自动 3~5 列
                         columns = GridCells.Adaptive(minSize = 172.dp),
                         state = gridState,
-                        modifier = Modifier.fillMaxSize(),
+                        modifier = Modifier
+                            .fillMaxSize()
+                            // 续页只认「已经到底 + 再往上拉一把」：滚到底本身不加载。
+                            // 用 Initial 通过只观察不消费，列表自己的滑动/回弹完全不受影响。
+                            .pointerInput(Unit) {
+                                val threshold = 76.dp.toPx()
+                                awaitEachGesture {
+                                    awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                                    var baseY = Float.NaN
+                                    var fired = false
+                                    while (true) {
+                                        val ev = awaitPointerEvent(PointerEventPass.Initial)
+                                        val ch = ev.changes.firstOrNull() ?: break
+                                        if (!gridState.canScrollForward) {
+                                            // 到底那一刻起算，手指继续上推超过阈值才算「拉了一把」
+                                            if (baseY.isNaN()) baseY = ch.position.y
+                                            if (!fired && !loadingMore && !endReached &&
+                                                baseY - ch.position.y >= threshold
+                                            ) {
+                                                fired = true
+                                                scope.launch { loadMorePage() }
+                                            }
+                                        } else {
+                                            baseY = Float.NaN
+                                        }
+                                        if (!ch.pressed) break
+                                    }
+                                }
+                            },
                         contentPadding = PaddingValues(
                             start = 14.dp,
                             end = 14.dp,
@@ -645,11 +677,8 @@ fun BrowseScreen() {
                                 onClick = { GlassBridge.detailItem = item },
                             )
                         }
-                        // 底部哨兵：这一格被滚出来（也就是拉到了底）就自动续下一页
+                        // 底部尾巴：只提示 + 显示加载状态，滚到这里不自动加载（由上面的手势判定触发）
                         item(span = { GridItemSpan(maxLineSpan) }) {
-                            LaunchedEffect(items.size, endReached) {
-                                if (!endReached && items.isNotEmpty()) loadMorePage()
-                            }
                             LoadMoreFooter(loading = loadingMore, end = endReached, empty = items.isEmpty())
                         }
                     }
