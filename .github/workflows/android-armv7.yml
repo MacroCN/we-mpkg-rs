@@ -217,6 +217,8 @@ jobs:
             echo "::error::APK 里混进了非 armv7 的 ABI"; exit 1
           fi
           ls -lh "dist/we-mpkg-rs-android-armv7-${VERSION}.apk"
+          # apksigner 顺手会在旁边留一个 .idsig（v4 签名，增量安装用），Release 上不需要它
+          rm -f "dist/we-mpkg-rs-android-armv7-${VERSION}.apk.idsig"
           # 旁路 sha256：按命名规则猜直链的客户端拿不到 API 的 digest，只能捡这个文件比对
           ( cd dist && sha256sum "we-mpkg-rs-android-armv7-${VERSION}.apk" > "we-mpkg-rs-android-armv7-${VERSION}.apk.sha256" )
           cat "dist/we-mpkg-rs-android-armv7-${VERSION}.apk.sha256"
@@ -248,13 +250,13 @@ jobs:
             sleep 15
           done
           if [ -n "$FOUND" ]; then
-            gh release upload "$TAG" dist/we-mpkg-rs-android-armv7-* \
+            gh release upload "$TAG" dist/we-mpkg-rs-android-armv7-*.apk dist/we-mpkg-rs-android-armv7-*.apk.sha256 \
               --repo "$GITHUB_REPOSITORY" --clobber
           else
             echo "::warning::等不到 release $TAG，自己建一个兜底"
             PRERELEASE=""
             case "$VERSION" in *-*) PRERELEASE="--prerelease" ;; esac
-            gh release create "$TAG" dist/we-mpkg-rs-android-armv7-* \
+            gh release create "$TAG" dist/we-mpkg-rs-android-armv7-*.apk dist/we-mpkg-rs-android-armv7-*.apk.sha256 \
               --repo "$GITHUB_REPOSITORY" \
               --title "we-mpkg-rs $VERSION" \
               --notes "we-mpkg-rs $VERSION（armv7 兜底包，自动构建 @ ${GITHUB_SHA:0:8}）" \
