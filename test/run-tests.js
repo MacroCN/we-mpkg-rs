@@ -2262,6 +2262,16 @@ test('写接口必须 application/json（text/plain 简单请求拦掉）', () =
   assert.strictEqual(guard.jsonBodyOk(req('POST', {})), true, '空 body 的 POST（pause/resume）要放行');
 });
 
+test('回环判定：127/8、::1 的各种写法都认，局域网地址不认', () => {
+  const { isLoopbackAddress } = require('../src/guard');
+  for (const a of ['127.0.0.1', '127.9.9.9', '::1', '0:0:0:0:0:0:0:1', '::ffff:127.0.0.1']) {
+    assert.strictEqual(isLoopbackAddress(a), true, `${a} 是回环`);
+  }
+  for (const a of ['192.168.1.9', '10.0.0.2', '::2', '::ffff:192.168.1.9', '', 'localhost']) {
+    assert.strictEqual(isLoopbackAddress(a), false, `${a} 不是回环`);
+  }
+});
+
 test('所有入口都接了 guard（server / dlhub / packjob / workshop / CLI / 前端）', () => {
   const guard = require('../src/guard');
   const root = path.join(__dirname, '..');
@@ -2269,6 +2279,8 @@ test('所有入口都接了 guard（server / dlhub / packjob / workshop / CLI / 
   const srv = read('src/server.js');
   assert.ok(srv.includes("require('./guard')"));
   assert.ok(/guard\.checkHost|guard\.assertItemId|guard\.isValidJobId/.test(srv));
+  assert.ok(srv.includes('guard.jsonBodyOk'), '主服务的写请求也要在统一入口校验 Content-Type');
+  assert.ok(!srv.includes('download-local'), '按 outputDir 裸读文件的接口是沙箱绕过入口，不能复活');
   const dl = read('src/dlhub.js');
   assert.ok(dl.includes("require('./guard')"));
   assert.ok(dl.includes('jsonBodyOk'));

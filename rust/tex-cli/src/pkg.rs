@@ -171,13 +171,22 @@ impl Writer {
             ));
         }
         self.out.flush().map_err(|e| format!("flush 失败: {}", e))?;
+        // 头部 offset/length 是 i32：超过 2GiB 时 `as i32` 会静默截断成负数，
+        // 产出的包在读取端表现为「坏包」，但构建阶段一点报错都没有。
+        // 这里显式失败，宁可打包失败也不要把坏包送到手机。
         let mut off = 0u64;
         for (i, len) in lengths.iter().enumerate() {
             let (off_pos, len_pos) = self.fields[i];
+            let off_i = i32::try_from(off).map_err(|_| {
+                format!("容器超过 2GiB（第 {} 条 offset={}），当前 .pkg 头部不支持", i, off)
+            })?;
+            let len_i = i32::try_from(*len).map_err(|_| {
+                format!("单条目超过 2GiB（第 {} 条 length={}），当前 .pkg 头部不支持", i, len)
+            })?;
             self.out.seek(SeekFrom::Start(off_pos)).map_err(|e| format!("seek 失败: {}", e))?;
-            write_i32(&mut self.out, off as i32)?;
+            write_i32(&mut self.out, off_i)?;
             self.out.seek(SeekFrom::Start(len_pos)).map_err(|e| format!("seek 失败: {}", e))?;
-            write_i32(&mut self.out, *len as i32)?;
+            write_i32(&mut self.out, len_i)?;
             off += *len;
         }
         Ok(self.data_len)

@@ -47,9 +47,8 @@ function redactProxy(raw) {
   }).join(';');
 }
 
-function isLoopbackAddress(addr) {
-  return /^(127\.|::1$|::ffff:127\.)/.test(String(addr || ''));
-}
+// 回环判定统一走 guard，避免两处正则各写一份（原来 :51 带 $、:413 不带，::1 的扩展形式判断不一致）
+const isLoopbackAddress = guard.isLoopbackAddress;
 
 function safeEqual(a, b) {
   const x = Buffer.from(String(a || ''));
@@ -63,7 +62,14 @@ function requestToken(req, u) {
   if (bearer) return bearer[1].trim();
   const cookie = String(req.headers.cookie || '');
   const hit = /(?:^|;\s*)we_mpkg_token=([^;]+)/.exec(cookie);
-  if (hit) return decodeURIComponent(hit[1]);
+  if (hit) {
+    try {
+      return decodeURIComponent(hit[1]);
+    } catch {
+      // 畸形转义（%ZZ）不该把 401 变成 500，按「没有令牌」处理
+      return '';
+    }
+  }
   return u.searchParams.get('token') || '';
 }
 
@@ -115,6 +121,12 @@ function guardRequest(req, res, u, pn) {
       json(res, 403, { error: '拒绝跨站写入' });
       return true;
     }
+  }
+  // 写请求必须是 application/json：text/plain 属于「简单请求」，不触发预检，
+  // 只有服务端能拦（guard.jsonBodyOk 已对空 body 的 POST 放行，pause/shutdown 不受影响）
+  if (pn.startsWith('/api/') && !guard.jsonBodyOk(req)) {
+    json(res, 415, { error: '写请求必须使用 application/json' });
+    return true;
   }
   return false;
 }
@@ -206,13 +218,22 @@ function json(res, code, obj) {
   res.end(body);
 }
 
+const MAX_BODY = 2 * 1024 * 1024;
+
 function readBody(req) {
   return new Promise((resolve, reject) => {
     let size = 0;
     const chunks = [];
     req.on('data', (c) => {
       size += c.length;
-      if (size > 2 * 1024 * 1024) { reject(new Error('请求体过大')); req.destroy(); return; }
+      if (size > MAX_BODY) {
+        // 带上 413，让外层按状态码回；req.destroy() 后响应仍可写，但外层还要防重复写
+        const err = new Error('请求体过大');
+        err.statusCode = 413;
+        reject(err);
+        req.destroy();
+        return;
+      }
       chunks.push(c);
     });
     req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
@@ -410,8 +431,7 @@ const server = http.createServer(async (req, res) => {
     // 退出程序：只接受本机（网页/安卓 WebView）发来的关闭请求，避免局域网别人关你的服务
     if (pn === '/api/shutdown' && req.method === 'POST') {
       const ra = (req.socket && req.socket.remoteAddress) || '';
-      const isLoopback = /^(127\.|::1|::ffff:127\.)/.test(ra);
-      if (!isLoopback) return json(res, 403, { ok: false, error: '只允许本机关闭服务' });
+      if (!isLoopbackAddress(ra)) return json(res, 403, { ok: false, error: '只允许本机关闭服务' });
       json(res, 200, { ok: true });
       setTimeout(() => {
         // 显式退出＝整套都停（下载中心也停，队列已落盘，下次启动接着排）
@@ -762,18 +782,6 @@ const server = http.createServer(async (req, res) => {
       }
       return json(res, failed.length ? 207 : 200, { ok: failed.length === 0, deleted, failed });
     }
-    if (pn.startsWith('/api/download-local/')) {
-      const name = decodeURIComponent(pn.slice('/api/download-local/'.length));
-      const file = path.join(config.OUTPUT_DIR, path.basename(name));
-      if (!fs.existsSync(file)) { res.writeHead(404); return res.end('Not Found'); }
-      const st = fs.statSync(file);
-      res.writeHead(200, {
-        'Content-Type': 'application/octet-stream',
-        'Content-Length': String(st.size),
-        'Content-Disposition': `attachment; filename="${encodeURIComponent(path.basename(file))}"`,
-      });
-      return fs.createReadStream(file).pipe(res);
-    }
     // 下载中心页面：单独端口、单独进程，主页面关掉也不影响下载
     if (pn === '/downloads' || pn === '/downloads/') {
       try {
@@ -787,8 +795,14 @@ const server = http.createServer(async (req, res) => {
     }
     return noUi(res);
   } catch (e) {
-    // 请求本身有问题（畸形 JSON、id 不合法等）回 400，别报成服务器错误
-    if (e && e.statusCode === 400 && !res.headersSent) return json(res, 400, { error: e.message });
+    // 请求体过大时 readBody 已经 destroy 过请求，响应可能已结束/已发头，
+    // 再写一次会抛 ERR_STREAM_WRITE_AFTER_END，把这个异常变成进程退出。
+    if (res.headersSent || res.writableEnded) {
+      try { res.destroy(); } catch { /* ignore */ }
+      return;
+    }
+    // 请求本身有问题（畸形 JSON、id 不合法、body 过大）按自带状态码回，别一律报 500
+    if (e && e.statusCode) return json(res, e.statusCode, { error: e.message });
     return json(res, 500, { error: e.message });
   }
 });
