@@ -94,7 +94,7 @@ private fun sorts() = listOf("trend" to t("热门","Trending"), "recent" to t("�
 private fun daysList() = listOf(7 to t("7 天","7 days"), 30 to t("30 天","30 days"), 90 to t("3 个月","3 months"), 0 to t("全部","All"))
 
 /** 顶部悬浮搜索/筛选层让出的高度：列表从它下面穿过去，不再和它挤在同一层 */
-private val FloatBarSpace = 112.dp
+private val FloatBarSpace = 104.dp
 
 /**
  * 工坊的「用户视角状态」放单例里：网页版切页签不丢筛选和勾选，
@@ -718,35 +718,33 @@ fun BrowseScreen() {
 
 }
 
-/** 工坊头部：标题 + 未登录提示。搜索/排序/筛选已独立成上层的悬浮层，不再挤在内容流里 */
+/** 工坊头部：只留未登录提示。标题已去掉（悬浮层上去之后这块只剩一段空白），没有提示时整块不占位 */
 @Composable
 private fun BrowseHeader(needLogin: Boolean) {
+    if (!needLogin) return
     Column(Modifier.fillMaxWidth()) {
-        GlassHeader(t("创意工坊", "Workshop"), "we-mpkg-rs") { }
-        if (needLogin) {
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 4.dp)
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(Color(0x1F3482FF))
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    t("未登录 Steam，工坊可能加载失败", "Not signed in — Workshop may fail to load"),
-                    color = Glass.InkDim,
-                    fontSize = 11.sp,
-                    modifier = Modifier.weight(1f),
-                )
-                Text(
-                    t("去登录", "Sign in"),
-                    color = Glass.Blue,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.clickable { GlassBridge.requestedTab = 3 },
-                )
-            }
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 4.dp)
+                .clip(RoundedCornerShape(16.dp))
+                .background(Color(0x1F3482FF))
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                t("未登录 Steam，工坊可能加载失败", "Not signed in — Workshop may fail to load"),
+                color = Glass.InkDim,
+                fontSize = 11.sp,
+                modifier = Modifier.weight(1f),
+            )
+            Text(
+                t("去登录", "Sign in"),
+                color = Glass.Blue,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.clickable { GlassBridge.requestedTab = 3 },
+            )
         }
         Spacer(Modifier.height(4.dp))
     }
