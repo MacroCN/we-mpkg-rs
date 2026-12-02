@@ -601,6 +601,8 @@ function createHub(opts = {}) {
 // ---------------- HTTP ----------------
 
 function json(res, code, obj) {
+  // 请求体超限时 req 已被 destroy，这里的写操作不应该再把异常抛出去
+  if (res.writableEnded || res.destroyed) return;
   const body = JSON.stringify(obj);
   res.writeHead(code, {
     'Content-Type': 'application/json; charset=utf-8',
@@ -627,11 +629,22 @@ function sameOriginRequest(req) {
 function readBody(req) {
   return new Promise((resolve, reject) => {
     let size = 0;
+    let tooBig = false;
     const chunks = [];
     req.on('data', (c) => {
       size += c.length;
-      if (size > 2 * 1024 * 1024) { reject(new Error('请求体过大')); req.destroy(); return; }
-      chunks.push(c);
+      if (!tooBig && size > 2 * 1024 * 1024) {
+        // 回 413 的同时继续把剩余字节读掉：半途停读会让连接上的请求体与响应错位，
+        // keep-alive 复用的下一个请求会被 RST。
+        tooBig = true;
+        const err = new Error('请求体过大');
+        err.statusCode = 413;
+        reject(err);
+        req.resume();
+      } else if (!tooBig) {
+        chunks.push(c);
+      }
+      if (size > 16 * 1024 * 1024) req.destroy();
     });
     req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
     req.on('error', reject);
@@ -713,7 +726,7 @@ function createServer({ hub, port = DEFAULT_PORT, host = '127.0.0.1', onShutdown
       if (pn === '/api/hub/jobs' && req.method === 'POST') {
         let body;
         try { body = JSON.parse((await readBody(req)) || '{}'); } catch (e) {
-          return json(res, 400, { error: `请求体不是合法 JSON：${e.message}` });
+          return json(res, e.statusCode || 400, { error: e.statusCode === 413 ? '请求体过大' : `请求体不是合法 JSON：${e.message}` });
         }
         try {
           const job = hub.add(body);
@@ -809,7 +822,7 @@ function createServer({ hub, port = DEFAULT_PORT, host = '127.0.0.1', onShutdown
       if (pn === '/api/hub/play/close' && req.method === 'POST') {
         let body = {};
         try { body = JSON.parse((await readBody(req)) || '{}') || {}; } catch (e) {
-          return json(res, 400, { error: `请求体不是合法 JSON：${e.message}` });
+          return json(res, e.statusCode || 400, { error: e.statusCode === 413 ? '请求体过大' : `请求体不是合法 JSON：${e.message}` });
         }
         const vp = require('./videoplay');
         try {
@@ -830,7 +843,7 @@ function createServer({ hub, port = DEFAULT_PORT, host = '127.0.0.1', onShutdown
       if (pn === '/api/hub/play/cache' && req.method === 'POST') {
         let body = {};
         try { body = JSON.parse((await readBody(req)) || '{}') || {}; } catch (e) {
-          return json(res, 400, { error: `请求体不是合法 JSON：${e.message}` });
+          return json(res, e.statusCode || 400, { error: e.statusCode === 413 ? '请求体过大' : `请求体不是合法 JSON：${e.message}` });
         }
         const vp = require('./videoplay');
         try {
