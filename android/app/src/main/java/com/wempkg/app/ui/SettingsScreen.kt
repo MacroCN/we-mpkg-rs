@@ -45,6 +45,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 
+/** 待装的更新包：版本、APK 直链、发布页、官方 sha256（空串 = 服务端没给，退化成只校验字节数） */
+private data class Upd(val ver: String, val url: String, val page: String, val sha256: String)
+
 /** 设置：登录（扫码/账号密码/凭据导入）、输出目录、运行环境与更新检查 */
 @Composable
 fun SettingsScreen(
@@ -74,7 +77,7 @@ fun SettingsScreen(
     // 更新通道：稳定 / Beta（存本机偏好，默认稳定）
     var channel by remember { mutableStateOf(UiPrefs.channel(context)) }
     // 检查到的新版本包：{version, apkUrl, pageUrl}，拿到就显示「下载更新」
-    var pending by remember { mutableStateOf<Triple<String, String, String>?>(null) }
+    var pending by remember { mutableStateOf<Upd?>(null) }
     // 应用内下载：自己下（不走系统下载器）。状态放在 UpdateDownloader 单例里，
     // 页面只是观察者——切到别的页面再回来，进度接着走，不会归零重下
     val dl = UpdateDownloader.state
@@ -565,7 +568,8 @@ fun SettingsScreen(
                             }.getOrNull()
                             val apk = r?.objOf("release")?.objOf("assets")?.objOf("apk")
                             pending = if (r != null && r.optBoolean("hasUpdate", false) && apk != null) {
-                                Triple(r.str("latest"), apk.str("url"), r.objOf("release")?.str("url") ?: "")
+                                // sha256 由服务端从 Release 附件透传（API 的 digest，或猜直链时的 .apk.sha256）
+                                Upd(r.str("latest"), apk.str("url"), r.objOf("release")?.str("url") ?: "", apk.str("sha256"))
                             } else null
                             val err = r?.str("error") ?: ""
                             updateMsg = when {
@@ -591,7 +595,7 @@ fun SettingsScreen(
                         }
                     }
                     GlassButton(t("下载页","Releases")) {
-                        openUrl(context, pending?.third ?: "https://github.com/MacroCN/we-mpkg-rs/releases")
+                        openUrl(context, pending?.page ?: "https://github.com/MacroCN/we-mpkg-rs/releases")
                     }
                     GlassButton(t("问题反馈","Issues")) {
                         openUrl(context, "https://github.com/MacroCN/we-mpkg-rs/issues")
@@ -599,15 +603,17 @@ fun SettingsScreen(
                 }
                 updateMsg?.let { Spacer(Modifier.height(8.dp)); Text(it, color = Glass.InkDim, fontSize = 11.sp) }
                 // 直接下更新包：下载跑在 UpdateDownloader 里，切页面不会中断
-                pending?.let { (ver, apkUrl, _) ->
+                pending?.let { (ver, apkUrl, _, apkSha) ->
                     Spacer(Modifier.height(10.dp))
                     // 附件名带 ABI（Release 里就是 arm64/armv7 两份），本地落盘也照这个命名，
                     // 免得下载目录里分不清下的是哪一份
                     val abi = if (android.os.Build.SUPPORTED_ABIS.any { it.contains("arm64") }) "arm64" else "armv7"
                     val name = "we-mpkg-rs-android-$abi-$ver.apk"
+                    // apkSha 为空（老版本服务端 / 猜直链且没旁路文件）时退化成只校验字节数；
+                    // 有值就一定是官方摘要，下载完/复用前都会核一遍
                     val done = if (dl.version == ver) dl.file
-                    else UpdateDownloader.existing(context, name)
-                        ?: UpdateDownloader.adoptLegacy(context, "we-mpkg-rs-android-$ver.apk", name)
+                    else UpdateDownloader.existing(context, name, apkSha)
+                        ?: UpdateDownloader.adoptLegacy(context, "we-mpkg-rs-android-$ver.apk", name, apkSha)
                     GlassButton(
                         when {
                             dlBusy && dl.version == ver ->
@@ -623,7 +629,7 @@ fun SettingsScreen(
                             updateMsg = if (ok) t("已打开安装器","Opening installer")
                             else t("请在系统里允许「安装未知应用」后重试","Allow installing unknown apps, then retry")
                         } else {
-                            UpdateDownloader.start(context, apkUrl, name, ver)
+                            UpdateDownloader.start(context, apkUrl, name, ver, apkSha)
                         }
                     }
                     if (dlBusy && dl.version == ver) {

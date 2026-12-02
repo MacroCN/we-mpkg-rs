@@ -2983,6 +2983,42 @@ test('APK 文件名只锁前缀与后缀：三处模板 + CI 通配符消费必�
 
 
 
+test('更新包带 sha256：CI 产出旁路文件、服务端透传、客户端下载后比对', () => {
+  const root = path.join(__dirname, '..');
+  const read = (p) => fs.readFileSync(path.join(root, p), 'utf8');
+
+  // 1) 服务端：GitHub asset 的 digest 要落到 apk.sha256，且 .apk.sha256 不能被当成安装包
+  const u = require('../src/update');
+  const hex = 'a'.repeat(32) + 'b'.repeat(32);
+  assert.strictEqual(u.normSha(`sha256:${hex.toUpperCase()}`), hex, 'digest 要规范化成小写裸 hex');
+  assert.strictEqual(u.normSha('sha256:nothex'), '', '格式不对就当没有，别拿错值去比对');
+  const picked = u.pickAssets([
+    { name: 'we-mpkg-rs-android-arm64-3.2.7.apk', size: 1, browser_download_url: 'u1', digest: `sha256:${hex}` },
+    { name: 'we-mpkg-rs-android-arm64-3.2.7.apk.sha256', size: 65, browser_download_url: 'u2' },
+    { name: 'we-mpkg-rs-android-armv7-3.2.7.apk', size: 2, browser_download_url: 'u3' },
+  ], 'arm64');
+  assert.ok(picked.apk, '要挑到本机 ABI 的包');
+  assert.ok(picked.apk.name.endsWith('.apk'), `.apk.sha256 不能被当成安装包：${picked.apk.name}`);
+  assert.strictEqual(picked.apk.sha256, hex, 'apk 要带上 sha256');
+
+  // 2) CI：两条流水线都要在 APK 旁生成 .apk.sha256，并且挂到 Release 上
+  for (const wf of ['.github/workflows/release.yml', '.github/workflows/android-armv7.yml']) {
+    const y = read(wf);
+    assert.match(y, /sha256sum\s+"?we-mpkg-rs-android-/, `${wf} 要生成 APK 的 sha256`);
+    assert.ok(y.includes('.apk.sha256'), `${wf} 的旁路文件名要带 .apk.sha256 后缀`);
+  }
+  assert.match(read('.github/workflows/release.yml'), /dist\/we-mpkg-rs-android-\*\.apk\.sha256/,
+    'release.yml 的 files 要把 .sha256 一起上传');
+
+  // 3) 客户端：下载完、复用旧包前都要核摘要
+  const dl = read(path.join('android', 'app', 'src', 'main', 'java', 'com', 'wempkg', 'app', 'ui', 'UpdateDownloader.kt'));
+  assert.ok(dl.includes('MessageDigest.getInstance("SHA-256")'), '要用 SHA-256 计算摘要');
+  assert.ok(/校验失败/.test(dl), '摘要不符要明确报错');
+  const st = read(path.join('android', 'app', 'src', 'main', 'java', 'com', 'wempkg', 'app', 'ui', 'SettingsScreen.kt'));
+  assert.ok(/apk\.str\("sha256"\)/.test(st), '设置页要从 /api/update/check 读 sha256');
+  assert.match(st, /UpdateDownloader\.start\([^)]*apkSha\)/, '下载要带上 sha256');
+});
+
 test('脚本里不留开发机绝对路径：node / 工具链 / 调试脚本都自动探测', () => {
   const root = path.join(__dirname, '..');
   const read = (p) => fs.readFileSync(path.join(root, p), 'utf8');
