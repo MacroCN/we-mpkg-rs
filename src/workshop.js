@@ -592,6 +592,8 @@ async function browse(opts = {}) {
  * Steam 只在页面状态里给这套定义，没有独立接口，所以解析后缓存。
  */
 let filtersCache = { at: 0, data: null, labels: null };
+/** 同一次抓取只跑一遍：listen 后会预热，用户进页面时若还在抓就复用同一个 promise */
+let filtersInflight = null;
 const FILTERS_TTL = 30 * 60 * 1000;
 /** 中文对照表拉取失败时，隔一会儿再补，不用等满 30 分钟 */
 const LABEL_RETRY_MS = 5 * 60 * 1000;
@@ -693,16 +695,25 @@ async function getFilters({ force = false } = {}) {
     }
     return filtersCache.data;
   }
-  // 先串行确保登录态，避免两个请求同时去取凭据
-  await ensureWebLogin(undefined);
-  // 英文页拿规范 tag 名；中文页只用来生成显示用的对照表，抓不到不影响筛选本身
-  const [groups, zhGroups] = await Promise.all([
-    fetchFilterPage('english'),
-    fetchFilterPage('schinese').catch(() => null),
-  ]);
-  if (!groups) throw new Error('创意工坊页面结构变化，未能解析出筛选分组');
-  filtersCache = { at: Date.now(), data: groups, labels: buildFilterLabels(groups, zhGroups) };
-  return groups;
+  if (!force && filtersInflight) return filtersInflight;
+  const job = (async () => {
+    // 先串行确保登录态，避免两个请求同时去取凭据
+    await ensureWebLogin(undefined);
+    // 英文页拿规范 tag 名；中文页只用来生成显示用的对照表，抓不到不影响筛选本身
+    const [groups, zhGroups] = await Promise.all([
+      fetchFilterPage('english'),
+      fetchFilterPage('schinese').catch(() => null),
+    ]);
+    if (!groups) throw new Error('创意工坊页面结构变化，未能解析出筛选分组');
+    filtersCache = { at: Date.now(), data: groups, labels: buildFilterLabels(groups, zhGroups) };
+    return groups;
+  })();
+  filtersInflight = job;
+  try {
+    return await job;
+  } finally {
+    if (filtersInflight === job) filtersInflight = null;
+  }
 }
 
 /** 单独补抓中文页，不阻塞筛选返回 */
