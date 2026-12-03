@@ -2934,6 +2934,50 @@ test('手写解码器模糊自检：变异样本只报错，不 panic', () => {
   }
 });
 
+test('导入凭据解码：Base64 兼容与结构校验', () => {
+  const { decodeTokenBlob } = require('../src/tokenimport');
+  const token = 'e'.repeat(180);
+  const b64 = Buffer.from(JSON.stringify({ refreshToken: token, accountName: 'tester' }), 'utf8').toString('base64');
+
+  // 标准 Base64
+  assert.strictEqual(decodeTokenBlob(b64).refreshToken, token);
+  // 复制粘贴常带换行/空格
+  assert.strictEqual(decodeTokenBlob(b64.replace(/(.{20})/g, '$1\n')).refreshToken, token);
+  // URL-safe 变体 + 缺 padding
+  const urlSafe = b64.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  assert.strictEqual(decodeTokenBlob(urlSafe).refreshToken, token);
+  // 账号名两端空白要吃掉
+  const named = Buffer.from(JSON.stringify({ refreshToken: token, accountName: '  tester  ' })).toString('base64');
+  assert.strictEqual(decodeTokenBlob(named).accountName, 'tester');
+
+  // 各类非法输入必须给出可读错误，而不是抛奇怪的底层异常
+  assert.throws(() => decodeTokenBlob(''), /凭据为空/);
+  assert.throws(() => decodeTokenBlob('not-base64-json'), /不是合法的 Base64\/JSON/);
+  assert.throws(() => decodeTokenBlob(Buffer.from('{}').toString('base64')), /没有 refreshToken/);
+  assert.throws(() => decodeTokenBlob(Buffer.from(JSON.stringify({ refreshToken: 'x' })).toString('base64')), /长度不对/);
+});
+
+test('saveToken replace：换账号不继承旧账号名', () => {
+  const steamjs = require('../src/steamjs');
+  const file = path.join(__dirname, '..', '.cache', 'steam-token.json');
+  const bak = fs.existsSync(file) ? fs.readFileSync(file) : null;
+  try {
+    // 先造一个旧账号名
+    steamjs.saveToken({ refreshToken: 'a'.repeat(120), accountName: 'old-name' });
+    // 导入另一个账号（blob 里没账号名）：不能把 old-name 带过来
+    steamjs.saveToken({ refreshToken: 'b'.repeat(120) }, { replace: true });
+    assert.ok(!steamjs.readToken().accountName, 'replace 不应继承旧账号名');
+    // 不传 replace 时保持旧行为：扫码/密码登录不回报名字时要继承
+    steamjs.saveToken({ refreshToken: 'c'.repeat(120), accountName: 'old-name' });
+    steamjs.saveToken({ refreshToken: 'd'.repeat(120) });
+    assert.strictEqual(steamjs.readToken().accountName, 'old-name', '默认仍应继承旧账号名');
+  } finally {
+    // 还原现场：别把测试 token 留给真实运行目录
+    if (bak) fs.writeFileSync(file, bak);
+    else { try { fs.unlinkSync(file); } catch { /* ignore */ } }
+  }
+});
+
   console.log(`\n结果: ${passed} 通过 / ${failed} 失败${skipped ? ` / ${skipped} 跳过` : ''}`);
   if (failed) {
     for (const f of failures) console.error(`\n失败: ${f.name}\n${f.error.stack}`);

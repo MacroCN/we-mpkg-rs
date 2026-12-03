@@ -246,7 +246,10 @@ fun SettingsScreen(
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         GlassChoiceChip(t("扫码登录","QR sign-in"), mode == "qr") { mode = "qr"; hint = null }
                         GlassChoiceChip(t("账号密码","Password sign-in"), mode == "password") { mode = "password"; hint = null }
-                        GlassChoiceChip(t("导入凭据","Import credential"), mode == "token") { mode = "token"; hint = null }
+                        // 远程模式下本地 Node 不启动，导入写的是本地文件、不参与远程鉴权 —— 不显示入口
+                        if (isLocal) {
+                            GlassChoiceChip(t("导入凭据","Import credential"), mode == "token") { mode = "token"; hint = null }
+                        }
                     }
                     Spacer(Modifier.height(12.dp))
 
@@ -327,14 +330,36 @@ fun SettingsScreen(
                         }
 
                         else -> {
-                            GlassInput(tokenText, { tokenText = it }, t("粘贴 token.json 的内容","Paste the contents of token.json"), singleLine = false, minHeight = 96.dp)
-                            Spacer(Modifier.height(10.dp))
-                            GlassButton(t("导入凭据","Import credential"), primary = true, enabled = tokenText.isNotBlank()) {
-                                val msg = Native.get()?.importToken(tokenText.trim()) ?: t("当前环境不支持导入","Not supported here")
-                                hint = msg
-                                if (msg.startsWith("✔")) {
-                                    tokenText = ""
-                                    scope.launch { refresh() }
+                            if (!isLocal) {
+                                // 用户可能在本地模式切到 token 后又切到远程：这里兜一层，别让输入框误导
+                                Text(
+                                    t("远程模式请在服务端登录，本地导入不生效","Sign in on the server in remote mode"),
+                                    color = Glass.InkDim, fontSize = 12.sp,
+                                )
+                            } else {
+                                GlassInput(tokenText, { tokenText = it }, t("粘贴 token.json 的内容","Paste the contents of token.json"), singleLine = false, minHeight = 96.dp)
+                                Spacer(Modifier.height(10.dp))
+                                GlassButton(
+                                    t("导入凭据","Import credential"),
+                                    primary = true,
+                                    enabled = tokenText.isNotBlank() && !busy,
+                                ) {
+                                    busy = true
+                                    scope.launch {
+                                        // 走与扫码/密码登录同一条 HTTP 通道，服务端统一加密落盘（S1）
+                                        val r = runCatching {
+                                            Api.post("/api/login/import-token", JSONObject().put("blob", tokenText.trim()))
+                                        }.getOrNull()
+                                        busy = false
+                                        val ok = r?.optBoolean("ok", false) == true
+                                        hint = if (ok) {
+                                            tokenText = ""
+                                            "✔ 凭据已导入"
+                                        } else {
+                                            "✘ " + (r?.str("error").orEmpty().ifEmpty { t("请求失败","Request failed") })
+                                        }
+                                        if (ok) refresh()
+                                    }
                                 }
                             }
                         }

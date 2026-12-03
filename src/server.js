@@ -434,6 +434,44 @@ const server = http.createServer(async (req, res) => {
         return json(res, 200, { ok: false, error: require('./errors').humanizeMessage(e) });
       }
     }
+    /**
+     * 导入电脑端 `steamjs token` 输出的 Base64 凭据。
+     * 单一写入方：解析后交给 steamjs.saveToken → securestore.writeJson 加密落盘，
+     * 与扫码/密码登录走同一条加密通道，避免明文与密文两种格式并存。
+     */
+    if (pn === '/api/login/import-token' && req.method === 'POST') {
+      // 这个接口能换掉整台设备的登录态，和「改输出目录」同级：
+      // 本机要求 App 侧口令（.cache/ui-token），其它本机进程拿不到。
+      const need = configMod.uiToken();
+      if (need && !safeEqual(String(req.headers['x-wempkg-ui'] || '').trim(), need)) {
+        return json(res, 403, { ok: false, error: '导入凭据需要 App 端确认' });
+      }
+      let body;
+      try {
+        body = await readJsonBody(req);
+      } catch (e) {
+        return json(res, 400, { ok: false, error: `请求体不是合法 JSON：${e.message}` });
+      }
+      let parsed;
+      try {
+        parsed = require('./tokenimport').decodeTokenBlob(body.blob);
+      } catch (e) {
+        return json(res, 400, { ok: false, error: e.message });
+      }
+      try {
+        const steamjs = require('./steamjs');
+        // replace: true —— 换账号时不能继承旧账号名，否则界面会显示「旧名字 + 新 token」
+        steamjs.saveToken(
+          { refreshToken: parsed.refreshToken, accountName: parsed.accountName },
+          { replace: true },
+        );
+        // 与扫码/密码登录一致：换账号后旧社区站 cookie 作废（内部是异步，不阻塞响应）
+        refreshWebLogin();
+        return json(res, 200, { ok: true, accountName: parsed.accountName || null });
+      } catch (e) {
+        return json(res, 500, { ok: false, error: require('./errors').humanizeMessage(e) });
+      }
+    }
     if (pn === '/api/login/status') {
       const steamjs = require('./steamjs');
       const token = steamjs.readToken();

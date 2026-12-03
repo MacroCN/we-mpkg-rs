@@ -176,28 +176,6 @@ public final class NodeRunner {
         return sb.toString();
     }
 
-    /** 把电脑端 `steamjs token` 输出的 Base64 凭据写进项目的 .cache/steam-token.json */
-    public static boolean importToken(Context ctx, String base64) throws IOException {
-        String json = new String(android.util.Base64.decode(base64.trim(), android.util.Base64.DEFAULT), "UTF-8");
-        org.json.JSONObject o;
-        try {
-            o = new org.json.JSONObject(json);
-        } catch (org.json.JSONException e) {
-            throw new IOException("凭据不是合法的 JSON: " + e.getMessage());
-        }
-        if (!o.has("refreshToken") || o.optString("refreshToken").isEmpty()) {
-            throw new IOException("凭据里没有 refreshToken");
-        }
-        File dir = new File(projectDir(ctx), ".cache");
-        if (!dir.exists() && !dir.mkdirs()) throw new IOException("无法创建 .cache 目录");
-        File f = new File(dir, "steam-token.json");
-        try (java.io.FileWriter w = new java.io.FileWriter(f, false)) {
-            w.write(json);
-        }
-        Log.i(TAG, "token imported for " + o.optString("accountName", "?"));
-        return true;
-    }
-
     /**
      * 确保私有目录里的 JS 工程是最新的。
      *

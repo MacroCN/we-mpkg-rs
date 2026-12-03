@@ -5,7 +5,6 @@ interface NativeHost {
     fun openMpkg(path: String): String
     fun openFile(path: String): String
     fun pickFolder()
-    fun importToken(text: String): String
     fun quitApp()
 
     /** 当前应连接的服务地址（本地 127.0.0.1 或上次配置的远程地址） */
