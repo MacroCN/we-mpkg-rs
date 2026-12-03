@@ -291,10 +291,27 @@ const server = http.createServer(async (req, res) => {
     if (guardRequest(req, res, u, pn)) return;
     if (pn === '/api/filters') {
       try {
-        const groups = await workshop.getFilters({ force: u.searchParams.get('force') === '1' });
+        // 有磁盘/内存缓存就先给旧的（stale=1），后台自己刷新；前端稍后再拉一次即可拿新分组
+        const st = await workshop.getFiltersState({ force: u.searchParams.get('force') === '1' });
         // labels 是官方中英对照（只用于显示），拿不到就返回 null，前端会退回内置词表
-        return json(res, 200, { groups, labels: workshop.getFilterLabels() });
+        return json(res, 200, {
+          groups: st.groups,
+          labels: workshop.getFilterLabels(),
+          stale: !!st.stale,
+          updatedAt: st.at || null,
+        });
       } catch (e) {
+        // 刷新失败但手里还有旧分组（手动重试、或首次并发失败）：宁可给旧的，也别让筛选器整块空掉
+        const old = workshop.getFiltersCached();
+        if (old) {
+          return json(res, 200, {
+            groups: old.groups,
+            labels: old.labels,
+            stale: true,
+            updatedAt: old.at || null,
+            warning: `筛选条件刷新失败：${e.message}`,
+          });
+        }
         return json(res, 502, { error: `筛选条件拉取失败：${e.message}` });
       }
     }

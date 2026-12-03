@@ -342,12 +342,24 @@ fun BrowseScreen() {
             BootTrace.mark("filters 命中本地缓存，首屏放行")
         }
         runCatching {
-            val touchAtRequest = BrowseStore.pickedTouch
-            val res = Api.get("/api/filters")
-            // 请求在飞的这段时间用户可能点过筛选：动过就只换分组，不重跑默认勾选搬运
-            applyFilters(res, BrowseStore.pickedTouch == touchAtRequest)
-            runCatching { prefs.edit().putString("filters_json", res.toString()).apply() }
-            BootTrace.mark("filters 网络刷新完成（用户已交互=${BrowseStore.pickedTouch != touchAtRequest}）")
+            // 服务端有缓存时会先回上次的分组并标 stale=1，同时自己后台刷新。
+            // 这里在空闲时补拉两次：拿到新分组就覆盖，拿不到就继续用旧的，不挡界面。
+            var tries = 0
+            while (true) {
+                val touchAtRequest = BrowseStore.pickedTouch
+                val res = Api.get("/api/filters")
+                // 请求在飞的这段时间用户可能点过筛选：动过就只换分组，不重跑默认勾选搬运
+                applyFilters(res, BrowseStore.pickedTouch == touchAtRequest)
+                runCatching { prefs.edit().putString("filters_json", res.toString()).apply() }
+                val stale = res.optBoolean("stale", false)
+                BootTrace.mark(
+                    if (stale) "filters 返回缓存分组（后台刷新中，第 ${tries + 1} 次）"
+                    else "filters 网络刷新完成（用户已交互=${BrowseStore.pickedTouch != touchAtRequest}）"
+                )
+                if (!stale || tries >= 2) break
+                tries++
+                delay(if (tries == 1) 6_000L else 20_000L)
+            }
         }
         // 没有缓存才让网络这次决定首屏；有缓存时这里已经是 true，重复赋值不会触发重组
         filtersReady = true

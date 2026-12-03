@@ -1,0 +1,31 @@
+{
+  "note": "内置筛选快照：只在新装/清数据且从未联网成功过时兜底，联网一次后会被官方分组覆盖。tag 名取自官方中文对照表（android ui/TagZh.kt），分组归属按官方筛选面板整理。",
+  "builtAt": "2026-12-03",
+  "groups": [
+    { "name": "Type", "element": "checkbox", "tags": ["Video", "Scene", "Web"] },
+    { "name": "Age Rating", "element": "checkbox", "tags": ["Everyone", "Questionable", "Mature"] },
+    { "name": "Genre", "element": "select", "tags": [
+      "Abstract", "Animal", "Anime", "Cartoon", "CGI", "Cyberpunk", "Fantasy", "Game", "Girls", "Guys",
+      "Landscape", "Medieval", "Memes", "MMD", "Music", "Nature", "Pixel art", "Relaxing", "Retro",
+      "Sci-Fi", "Sports", "Technology", "Television", "Vehicle", "Unspecified"
+    ] },
+    { "name": "Miscellaneous", "element": "select", "tags": [
+      "Approved", "Audio responsive", "3D", "Customizable", "Puppet Warp", "HDR",
+      "Media Integration", "User Shortcut", "Video Texture", "Asset Pack"
+    ] },
+    { "name": "Category", "element": "select", "tags": ["Wallpaper", "Preset", "Asset"] },
+    { "name": "Resolution", "element": "select", "tags": [
+      "Standard Definition", "Ultrawide Standard Definition", "Other resolution", "Dynamic resolution",
+      "Ultrawide", "Dual", "Triple", "Portrait"
+    ] },
+    { "name": "Asset Type", "element": "select", "tags": [
+      "Particle", "Image", "Sound", "Model", "Text", "Sprite", "Fullscreen", "Composite",
+      "Script", "Effect", "Scripted Layer", "3D Model", "Audio Visualizer"
+    ] },
+    { "name": "Asset Genre", "element": "select", "tags": [
+      "Background", "Character", "Clock", "Fire", "Interactive", "Magic", "Post Processing", "Smoke",
+      "Space", "Rain", "Water", "Snow", "Lightning", "Forest", "City", "Dark", "Minimal",
+      "Underwater", "Star", "Ocean", "Clouds", "Sunset", "Night", "Daylight", "No Animation", "Oversized"
+    ] }
+  ]
+}

@@ -390,6 +390,44 @@ if (!fs.existsSync(filterFixture)) {
   });
 }
 
+test('筛选分组磁盘缓存：启动读盘，不依赖网络', () => {
+  const file = path.join(__dirname, '..', '.cache', 'filters.json');
+  const bak = fs.existsSync(file) ? fs.readFileSync(file) : null;
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify({
+      v: 1,
+      at: Date.now(),
+      labels: { groups: {}, tags: {} },
+      groups: [{ name: 'Type', element: 'checkbox', tags: [{ name: 'Scene', id: '1' }] }],
+    }));
+    assert.strictEqual(workshop.readFiltersDisk(), true, '应能从磁盘读回分组');
+    const c = workshop.getFiltersCached();
+    assert.ok(c && c.groups.length === 1 && c.groups[0].tags[0].name === 'Scene');
+  } finally {
+    // 还原现场：别把测试数据留给真实运行目录
+    if (bak) {
+      fs.writeFileSync(file, bak);
+      workshop.readFiltersDisk();
+    } else {
+      try { fs.unlinkSync(file); } catch { /* ignore */ }
+    }
+  }
+});
+
+test('内置筛选快照：无盘缓存也能出分组', () => {
+  const g = workshop.loadBuiltinFilters();
+  assert.ok(g.length >= 4, '快照至少要有 4 个分组');
+  const type = g.find((x) => x.name === 'Type');
+  assert.ok(type && type.tags.some((t) => t.name === 'Scene'), 'Type 组应含 Scene');
+  const age = g.find((x) => x.name === 'Age Rating');
+  assert.ok(age && age.tags.some((t) => t.name === 'Everyone'), 'Age Rating 组应含 Everyone');
+  const all = g.flatMap((x) => x.tags.map((t) => t.name));
+  assert.ok(!all.some((n) => workshop.isRemovedTag(n)), '快照里不应有已下线的 Application');
+  // 前端提交筛选只传 tag 名，分组归属错了也不影响请求正确性；这里只防重名/空名
+  assert.strictEqual(new Set(all).size, all.length, 'tag 不应重复');
+});
+
 test('days：trend 必须带时间窗，「全部」按 365 发', () => {
   const url = workshop.buildBrowseUrl({ sort: 'trend', days: 90 });
   assert.ok(url.includes('days=90'));
