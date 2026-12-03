@@ -246,7 +246,10 @@ fun SettingsScreen(
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         GlassChoiceChip(t("扫码登录","QR sign-in"), mode == "qr") { mode = "qr"; hint = null }
                         GlassChoiceChip(t("账号密码","Password sign-in"), mode == "password") { mode = "password"; hint = null }
-                        GlassChoiceChip(t("导入凭据","Import credential"), mode == "token") { mode = "token"; hint = null }
+                        // 远程模式下本地 Node 不启动，导入写的是本地文件、不参与远程鉴权 —— 不显示入口
+                        if (isLocal) {
+                            GlassChoiceChip(t("导入凭据","Import credential"), mode == "token") { mode = "token"; hint = null }
+                        }
                     }
                     Spacer(Modifier.height(12.dp))
 
@@ -327,14 +330,36 @@ fun SettingsScreen(
                         }
 
                         else -> {
-                            GlassInput(tokenText, { tokenText = it }, t("粘贴 token.json 的内容","Paste the contents of token.json"), singleLine = false, minHeight = 96.dp)
-                            Spacer(Modifier.height(10.dp))
-                            GlassButton(t("导入凭据","Import credential"), primary = true, enabled = tokenText.isNotBlank()) {
-                                val msg = Native.get()?.importToken(tokenText.trim()) ?: t("当前环境不支持导入","Not supported here")
-                                hint = msg
-                                if (msg.startsWith("✔")) {
-                                    tokenText = ""
-                                    scope.launch { refresh() }
+                            if (!isLocal) {
+                                // 用户可能在本地模式切到 token 后又切到远程：这里兜一层，别让输入框误导
+                                Text(
+                                    t("远程模式请在服务端登录，本地导入不生效","Sign in on the server in remote mode"),
+                                    color = Glass.InkDim, fontSize = 12.sp,
+                                )
+                            } else {
+                                GlassInput(tokenText, { tokenText = it }, t("粘贴 token.json 的内容","Paste the contents of token.json"), singleLine = false, minHeight = 96.dp)
+                                Spacer(Modifier.height(10.dp))
+                                GlassButton(
+                                    t("导入凭据","Import credential"),
+                                    primary = true,
+                                    enabled = tokenText.isNotBlank() && !busy,
+                                ) {
+                                    busy = true
+                                    scope.launch {
+                                        // 走与扫码/密码登录同一条 HTTP 通道，服务端统一加密落盘（S1）
+                                        val r = runCatching {
+                                            Api.post("/api/login/import-token", JSONObject().put("blob", tokenText.trim()))
+                                        }.getOrNull()
+                                        busy = false
+                                        val ok = r?.optBoolean("ok", false) == true
+                                        hint = if (ok) {
+                                            tokenText = ""
+                                            "✔ 凭据已导入"
+                                        } else {
+                                            "✘ " + (r?.str("error").orEmpty().ifEmpty { t("请求失败","Request failed") })
+                                        }
+                                        if (ok) refresh()
+                                    }
                                 }
                             }
                         }
@@ -593,7 +618,9 @@ fun SettingsScreen(
                                 Api.get("/api/update/check?force=1&channel=" + channel + "&current=" + cur)
                             }.getOrNull()
                             val apk = r?.objOf("release")?.objOf("assets")?.objOf("apk")
-                            pending = if (r != null && r.optBoolean("hasUpdate", false) && apk != null) {
+                            // 附件直链没探通时不把用户往一个可能 404 的链接上引，改走「下载页」
+                            val unverified = r?.optBoolean("apkUnverified", false) == true
+                            pending = if (r != null && r.optBoolean("hasUpdate", false) && apk != null && !unverified) {
                                 // sha256 由服务端从 Release 附件透传（API 的 digest，或猜直链时的 .apk.sha256）
                                 Upd(r.str("latest"), apk.str("url"), r.objOf("release")?.str("url") ?: "", apk.str("sha256"))
                             } else null
@@ -603,6 +630,9 @@ fun SettingsScreen(
                                 err.isNotEmpty() -> t("✘ 检查失败：","✘ Check failed: ") + err
                                 r.optBoolean("hasUpdate", false) && apk == null ->
                                     t("发现 ","Update available: ") + r.str("latest") + t("，但该版本没有 APK 包"," but no APK asset")
+                                r.optBoolean("hasUpdate", false) && unverified ->
+                                    t("发现 ","Update available: ") + r.str("latest") +
+                                        t("，附件直链没校验通，去「下载页」装"," — the APK link could not be verified, use Releases")
                                 r.optBoolean("hasUpdate", false) ->
                                     t("发现新版本 ","Update available: ") + r.str("latest") + t("（当前 "," (current ") + r.str("current") + t("）",")")
                                 // 稳定通道里躺着 beta：不说清楚会以为仓库没发布

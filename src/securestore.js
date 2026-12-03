@@ -24,7 +24,16 @@ function localKey() {
   }
   if (raw) {
     if (raw.length === 32) return raw;
-    throw new Error(`本机密钥文件已损坏（${KEY_FILE}），为避免历史凭据全部失效，请先备份/删除它再重新登录`);
+    // 密钥文件被截断/写坏：备份后重建，别让「导入凭据」整体不可用。
+    // 历史密文凭据无法恢复（AES 密钥不可逆），用户需重新登录一次；
+    // 旧明文凭据不带 MARK、不经过 aesOpen，照常能读。
+    // 只在长度异常时重建：长度正常却解不开多半是密文存储损坏，
+    // 这时重建密钥会把其它本来能读的凭据一起废掉。
+    const backup = `${KEY_FILE}.corrupt-${Date.now()}`;
+    try {
+      fs.renameSync(KEY_FILE, backup);
+      console.log(`  ⚠ 本机密钥损坏，已备份到 ${backup}；历史加密凭据需重新登录`);
+    } catch { /* 备份失败也继续重建 */ }
   }
   fs.mkdirSync(path.dirname(KEY_FILE), { recursive: true });
   const key = crypto.randomBytes(32);

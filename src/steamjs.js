@@ -31,9 +31,10 @@ function readToken() {
   return j && j.refreshToken ? j : null;
 }
 
-function saveToken(data) {
+function saveToken(data, opts = {}) {
   ensureDirs();
-  const prev = readToken() || {};
+  // replace=true 不做旧值继承（导入凭据换账号走这条），其余调用方行为不变
+  const prev = opts.replace ? {} : (readToken() || {});
   // Steam 有些登录流程不回报账号名，别把已有的名字丢掉（否则界面会显示"未登录"）
   const merged = Object.assign({}, data);
   if (!merged.accountName && prev.accountName) merged.accountName = prev.accountName;

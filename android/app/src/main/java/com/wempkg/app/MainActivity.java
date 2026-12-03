@@ -182,16 +182,6 @@ public class MainActivity extends ComponentActivity {
                     @Override public void run() { requestStorage(); }
                 });
             }
-
-            @Override public String importToken(String text) {
-                if (text == null || text.trim().isEmpty()) return "✘ 凭据为空";
-                try {
-                    NodeRunner.importToken(getApplicationContext(), text);
-                    return "✔ 凭据已导入";
-                } catch (Exception e) {
-                    return "✘ 导入失败: " + e.getMessage();
-                }
-            }
         });
 
         // 冷启动只决定「连本地还是连远程」；其余状态（模式/凭据/目录）都在 Compose 设置页里改。
