@@ -618,7 +618,9 @@ fun SettingsScreen(
                                 Api.get("/api/update/check?force=1&channel=" + channel + "&current=" + cur)
                             }.getOrNull()
                             val apk = r?.objOf("release")?.objOf("assets")?.objOf("apk")
-                            pending = if (r != null && r.optBoolean("hasUpdate", false) && apk != null) {
+                            // 附件直链没探通时不把用户往一个可能 404 的链接上引，改走「下载页」
+                            val unverified = r?.optBoolean("apkUnverified", false) == true
+                            pending = if (r != null && r.optBoolean("hasUpdate", false) && apk != null && !unverified) {
                                 // sha256 由服务端从 Release 附件透传（API 的 digest，或猜直链时的 .apk.sha256）
                                 Upd(r.str("latest"), apk.str("url"), r.objOf("release")?.str("url") ?: "", apk.str("sha256"))
                             } else null
@@ -628,6 +630,9 @@ fun SettingsScreen(
                                 err.isNotEmpty() -> t("✘ 检查失败：","✘ Check failed: ") + err
                                 r.optBoolean("hasUpdate", false) && apk == null ->
                                     t("发现 ","Update available: ") + r.str("latest") + t("，但该版本没有 APK 包"," but no APK asset")
+                                r.optBoolean("hasUpdate", false) && unverified ->
+                                    t("发现 ","Update available: ") + r.str("latest") +
+                                        t("，附件直链没校验通，去「下载页」装"," — the APK link could not be verified, use Releases")
                                 r.optBoolean("hasUpdate", false) ->
                                     t("发现新版本 ","Update available: ") + r.str("latest") + t("（当前 "," (current ") + r.str("current") + t("）",")")
                                 // 稳定通道里躺着 beta：不说清楚会以为仓库没发布

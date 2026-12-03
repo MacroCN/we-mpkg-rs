@@ -174,26 +174,53 @@ function assetsForTag(tag, version) {
   return { all: list, apk: list[0], portable: null, src: null, guessed: true };
 }
 
-/** 按命名规则猜出来的链接要 HEAD 一次，确认真的存在、体积像 APK 才用 */
+/**
+ * 探一个附件直链是否真的可下，并尽量拿到真实体积。
+ *
+ * GitHub 的 release 附件现在挂在 Azure Blob 上，对 HEAD 只回 Content-Length: 0
+ * （302 跟完之后是 200，但体积是 0）。老代码把 0 当成「不是 APK」→ 判不可用，
+ * 于是 atom 源（预发布都在里面）找到新版本也报「已是最新」，大版本 beta 永远检测不到。
+ * 所以 HEAD 拿不到体积时，再用 1 字节 Range GET 读 content-range 里的总长度。
+ */
+async function probeApk(url) {
+  try {
+    const res = await net.request(url, { method: 'HEAD', timeout: 8000, cookie: false, retries: 0 });
+    const size = parseInt((res.headers && (res.headers['content-length'] || res.headers['Content-Length'])) || '0', 10);
+    if (size > 0) return { reachable: true, size };
+  } catch {
+    // HEAD 不通就交给 Range 探测
+  }
+  try {
+    const res = await net.request(url, {
+      method: 'GET', headers: { Range: 'bytes=0-0' }, timeout: 15000, cookie: false, retries: 1,
+    });
+    const cr = (res.headers && (res.headers['content-range'] || res.headers['Content-Range'])) || '';
+    const m = /\/(\d+)\s*$/.exec(cr);
+    if (m) return { reachable: true, size: parseInt(m[1], 10) };
+    // 206/200 已经能说明链接是活的；体积未知就当未知，别再拿 0 判死
+    return { reachable: res.status === 200 || res.status === 206, size: 0 };
+  } catch {
+    return { reachable: false, size: 0 };
+  }
+}
+
+/** 按命名规则猜出来的链接要探一次，确认真的存在、体积像 APK 才用 */
 async function resolveApk(assets) {
   // 只有「按命名规则猜出来的链接」才需要验证；API 给的是真实附件名，直接用
   if (!assets || !assets.guessed || !assets.all || !assets.all.length) return assets;
   for (const a of assets.all) {
-    try {
-      const res = await net.request(a.url, { method: 'HEAD', timeout: 8000, cookie: false, retries: 0 });
-      // 两条都要对上才算“这个包是对的”：名字带本机 ABI、体积像 APK、状态 200
-      const size = parseInt((res.headers && (res.headers['content-length'] || res.headers['Content-Length'])) || '0', 10);
-      if (ABI && !new RegExp(`-${ABI}-`, 'i').test(a.name)) continue;
-      if (!(size >= MIN_APK_BYTES)) continue;
-      // 猜出来的链接没有 API 的 digest，只能去捡同目录的 .apk.sha256 旁路文件；捡不到就留空，
-      // 客户端会退回到「只校验字节数」，但不会拿错的值去比对
-      const sha256 = await fetchSidecarSha(a.url);
-      return { ...assets, apk: { ...a, sha256 }, verified: true, verifiedSize: size };
-    } catch {
-      // 404 就试下一个
-    }
+    // 名字必须带本机 ABI，这条与网络无关，先判
+    if (ABI && !new RegExp(`-${ABI}-`, 'i').test(a.name)) continue;
+    const probe = await probeApk(a.url);
+    if (!probe.reachable) continue;
+    // 体积已知时才做「像不像 APK」的检查；未知（HEAD 给 0、也没有 content-range）按可达处理
+    if (probe.size && probe.size < MIN_APK_BYTES) continue;
+    // 猜出来的链接没有 API 的 digest，只能去捡同目录的 .apk.sha256 旁路文件；捡不到就留空，
+    // 客户端会退回到「只校验字节数」，但不会拿错的值去比对
+    const sha256 = await fetchSidecarSha(a.url);
+    return { ...assets, apk: { ...a, sha256 }, verified: true, verifiedSize: probe.size || null };
   }
-  // 一个候选都没验过：链接大概率是 404，标记出来，界面上别当它是可点的安装包
+  // 一个候选都没探通：链接大概率是 404，标记出来，界面别把它当成可点的安装包
   return { ...assets, verified: false };
 }
 
@@ -389,10 +416,22 @@ async function check({ force = false, channel = 'stable', current: clientVersion
   if (ch === 'stable' && !stableLatest && release) stableLatest = release.version;
   if (ch === 'beta' && !betaLatest && release) betaLatest = release.version;
 
-  // atom 分支的附件名是按规则猜的，HEAD 一次确认真实存在、体积像 APK 的那个，
+  // atom 分支的附件名是按规则猜的，探一次确认真实存在、体积像 APK 的那个，
   // 避免把另一个 ABI 的包（或 404 链接）推给用户
   if (release && release.assets) {
     release = { ...release, assets: await resolveApk(release.assets) };
+    // 猜出来的直链没探通时，用 API 拉一次真实附件清单（带 digest）兜底。
+    // API 有匿名限流，只在探测失败时用一次，不放在常规路径上。
+    if (release.assets && release.assets.verified === false) {
+      try {
+        const apiRel = ch === 'stable' ? await fetchStable() : await fetchBeta();
+        if (apiRel && compare(apiRel.version, release.version) === 0 && apiRel.assets && apiRel.assets.apk) {
+          release = apiRel;
+        }
+      } catch {
+        // 限流/断网就保持猜出来的链接，下面 hasUpdate 不再依赖 verified
+      }
+    }
   }
 
   const data = {
@@ -401,10 +440,10 @@ async function check({ force = false, channel = 'stable', current: clientVersion
     latest: release ? release.version : null,
     stableLatest,
     betaLatest,
-    // 只有确认挑到了本机 ABI 的正确包才提示更新：猜出来的链接 HEAD 不通 / 体积不对时不推，
-    // 免得用户点了下载拿到 404 或另一个 ABI 的包
-    hasUpdate: !!(release && isNewer(release.version, current, ch)
-      && (!ABI || !release.assets || release.assets.verified !== false)),
+    // 版本号说了算：附件探测只是给下载按钮用的，不能因为一次 HEAD 失败就把「有新版本」吞掉
+    hasUpdate: !!(release && isNewer(release.version, current, ch)),
+    // 附件直链没探通（可能 404）时给客户端一个提示位，仍然允许用户走「下载页」手工装
+    apkUnverified: !!(release && release.assets && release.assets.verified === false),
     release,
     platform: process.platform,
     checkedAt: new Date().toISOString(),
