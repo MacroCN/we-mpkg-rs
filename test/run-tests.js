@@ -1965,6 +1965,23 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
     assert.strictEqual(compat.desktopPayloadOf({ file: 'app_wallpaper.EXE' }), 'app_wallpaper.EXE');
     fs.rmSync(dir, { recursive: true, force: true });
   });
+  test('兼容性报告：video 类型没有 .tex 属正常，不该报「没找到纹理」', () => {
+    const compat = require('../src/compat');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'we-compat-video-'));
+    fs.writeFileSync(path.join(dir, 'project.json'), JSON.stringify({ type: 'video', file: 'a.mp4' }));
+    fs.writeFileSync(path.join(dir, 'a.mp4'), Buffer.alloc(32));
+    const v = compat.inspect(dir);
+    assert.strictEqual(v.type, 'video');
+    assert.ok(!v.warnings.some((w) => /\.tex 纹理/.test(w)), 'video 的正文就是 mp4，不该按 scene 的要求报警');
+    assert.strictEqual(v.level, 'ok');
+    // 真不完整（既没视频也没纹理）才提示
+    const empty = fs.mkdtempSync(path.join(os.tmpdir(), 'we-compat-video-empty-'));
+    fs.writeFileSync(path.join(empty, 'project.json'), JSON.stringify({ type: 'video', file: 'a.mp4' }));
+    const e = compat.inspect(empty);
+    assert.ok(e.warnings.some((w) => /\.tex 纹理/.test(w)), '空壳 video 条目仍要提示下载不完整');
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(empty, { recursive: true, force: true });
+  });
   test('版本比较与更新检查（离线只验比较逻辑）', () => {
     const u = require('../src/update');
     assert.strictEqual(u.compare('2.2.0', '2.1.2'), 1);
