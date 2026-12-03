@@ -644,8 +644,26 @@ function writeFiltersDisk() {
   } catch { /* 落盘失败不影响本次使用，下次成功再写 */ }
 }
 
-// 模块加载即读盘：几 KB 的同步读，换来弱网冷启动时筛选器立刻可用
-readFiltersDisk();
+/** 内置兜底快照（src/filters-snapshot.json）：新装/清数据且从没联网成功过时，至少让筛选器有东西可点 */
+function loadBuiltinFilters() {
+  const src = require('./filters-snapshot.json');
+  return (Array.isArray(src.groups) ? src.groups : [])
+    .map((g) => ({
+      name: String((g && g.name) || ''),
+      element: g && g.element === 'checkbox' ? 'checkbox' : 'select',
+      tags: (Array.isArray(g && g.tags) ? g.tags : [])
+        .map((t) => ({ name: String(t || '').trim(), id: '' }))
+        .filter((t) => t.name && !isRemovedTag(t.name)),
+    }))
+    .filter((g) => g.name && g.tags.length);
+}
+
+// 模块加载即读盘：几 KB 的同步读，换来弱网冷启动时筛选器立刻可用。
+// 盘里没有（新装/清数据）就用内置快照兜底；at=0 视为过期，照常触发后台刷新。
+if (!readFiltersDisk()) {
+  const builtin = loadBuiltinFilters();
+  if (builtin.length) filtersCache = { at: 0, data: builtin, labels: null };
+}
 
 /**
  * 官方英文页和中文页的筛选分组/标签是同构的（标签 id 是稳定的数字 id），
@@ -856,6 +874,7 @@ module.exports = {
   getFiltersState,
   getFiltersCached,
   readFiltersDisk,
+  loadBuiltinFilters,
   getFilterLabels,
   buildFilterLabels,
   getItemDetail,

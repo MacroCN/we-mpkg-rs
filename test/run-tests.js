@@ -415,6 +415,19 @@ test('筛选分组磁盘缓存：启动读盘，不依赖网络', () => {
   }
 });
 
+test('内置筛选快照：无盘缓存也能出分组', () => {
+  const g = workshop.loadBuiltinFilters();
+  assert.ok(g.length >= 4, '快照至少要有 4 个分组');
+  const type = g.find((x) => x.name === 'Type');
+  assert.ok(type && type.tags.some((t) => t.name === 'Scene'), 'Type 组应含 Scene');
+  const age = g.find((x) => x.name === 'Age Rating');
+  assert.ok(age && age.tags.some((t) => t.name === 'Everyone'), 'Age Rating 组应含 Everyone');
+  const all = g.flatMap((x) => x.tags.map((t) => t.name));
+  assert.ok(!all.some((n) => workshop.isRemovedTag(n)), '快照里不应有已下线的 Application');
+  // 前端提交筛选只传 tag 名，分组归属错了也不影响请求正确性；这里只防重名/空名
+  assert.strictEqual(new Set(all).size, all.length, 'tag 不应重复');
+});
+
 test('days 只在 trend 排序下拼进 URL', () => {
   const url = workshop.buildBrowseUrl({ sort: 'trend', days: 90 });
   assert.ok(url.includes('days=90'));
