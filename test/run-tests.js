@@ -390,6 +390,31 @@ if (!fs.existsSync(filterFixture)) {
   });
 }
 
+test('筛选分组磁盘缓存：启动读盘，不依赖网络', () => {
+  const file = path.join(__dirname, '..', '.cache', 'filters.json');
+  const bak = fs.existsSync(file) ? fs.readFileSync(file) : null;
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify({
+      v: 1,
+      at: Date.now(),
+      labels: { groups: {}, tags: {} },
+      groups: [{ name: 'Type', element: 'checkbox', tags: [{ name: 'Scene', id: '1' }] }],
+    }));
+    assert.strictEqual(workshop.readFiltersDisk(), true, '应能从磁盘读回分组');
+    const c = workshop.getFiltersCached();
+    assert.ok(c && c.groups.length === 1 && c.groups[0].tags[0].name === 'Scene');
+  } finally {
+    // 还原现场：别把测试数据留给真实运行目录
+    if (bak) {
+      fs.writeFileSync(file, bak);
+      workshop.readFiltersDisk();
+    } else {
+      try { fs.unlinkSync(file); } catch { /* ignore */ }
+    }
+  }
+});
+
 test('days 只在 trend 排序下拼进 URL', () => {
   const url = workshop.buildBrowseUrl({ sort: 'trend', days: 90 });
   assert.ok(url.includes('days=90'));

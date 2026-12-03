@@ -5,6 +5,8 @@
  *  2) IPublishedFileService/QueryFiles —— 需要 STEAM_API_KEY，api.steampowered.com 走通时更稳
  *  3) ISteamRemoteStorage/GetPublishedFileDetails —— 无需 key，批量拿元数据
  */
+const fs = require('fs');
+const path = require('path');
 const net = require('./net');
 const { config } = require('./config');
 
@@ -599,6 +601,53 @@ const FILTERS_TTL = 30 * 60 * 1000;
 const LABEL_RETRY_MS = 5 * 60 * 1000;
 
 /**
+ * 筛选分组的磁盘缓存。
+ *
+ * Steam 只在创意工坊页面的 SSR 状态里给这套定义（没有独立接口），冷启动必须跨境抓一次；
+ * 弱网/CDN 抖动时 25 秒超时，整块筛选器就空了。分组结构一个月也未必变一次，
+ * 所以把上次抓到的结果落盘：启动直接读盘就能用；过期了也先给旧数据，再后台刷新。
+ */
+const FILTERS_FILE = path.join(config.CACHE_DIR, 'filters.json');
+/** 过期后隔多久才允许再踢一次后台刷新（失败也按此退避，免得弱网下每进一次页面就白等 25 秒） */
+const REFRESH_MIN_MS = 60 * 1000;
+let lastRefreshKick = 0;
+
+/** 读盘：文件不存在/内容坏了都当没有，下次抓成功会重建 */
+function readFiltersDisk() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(FILTERS_FILE, 'utf8'));
+    if (!raw || !Array.isArray(raw.groups) || !raw.groups.length) return false;
+    filtersCache = {
+      at: Number(raw.at) || 0,
+      data: raw.groups,
+      labels: raw.labels && typeof raw.labels === 'object' ? raw.labels : null,
+    };
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** 落盘用临时文件 + rename：写到一半被杀也不会留下半个 JSON */
+function writeFiltersDisk() {
+  if (!filtersCache.data) return;
+  try {
+    fs.mkdirSync(config.CACHE_DIR, { recursive: true });
+    const tmp = `${FILTERS_FILE}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify({
+      v: 1,
+      at: filtersCache.at,
+      groups: filtersCache.data,
+      labels: filtersCache.labels,
+    }));
+    fs.renameSync(tmp, FILTERS_FILE);
+  } catch { /* 落盘失败不影响本次使用，下次成功再写 */ }
+}
+
+// 模块加载即读盘：几 KB 的同步读，换来弱网冷启动时筛选器立刻可用
+readFiltersDisk();
+
+/**
  * 官方英文页和中文页的筛选分组/标签是同构的（标签 id 是稳定的数字 id），
  * 用它生成「英文名 → 官方中文名」对照表：译名来自官方，不依赖机翻，也不用维护词表。
  * 只用于显示；请求筛选时仍然传英文原名（requiredtags[] 只认规范 tag 名）。
@@ -686,16 +735,10 @@ async function fetchFilterPage(lang) {
   return extractFilterGroups(html);
 }
 
-async function getFilters({ force = false } = {}) {
-  const fresh = filtersCache.data && Date.now() - filtersCache.at < FILTERS_TTL;
-  if (!force && fresh) {
-    // 分组有了但中文对照表还没拿到（上次中文页抓失败）：过几分钟再补一次
-    if (!filtersCache.labels && Date.now() - filtersCache.at > LABEL_RETRY_MS) {
-      refreshLabels(filtersCache.data).catch(() => {});
-    }
-    return filtersCache.data;
-  }
-  if (!force && filtersInflight) return filtersInflight;
+/** 真去抓一次（并发复用同一个 promise），成功后同时刷新内存和磁盘 */
+function refreshFilters() {
+  if (filtersInflight) return filtersInflight;
+  lastRefreshKick = Date.now();
   const job = (async () => {
     // 先串行确保登录态，避免两个请求同时去取凭据
     await ensureWebLogin(undefined);
@@ -706,14 +749,49 @@ async function getFilters({ force = false } = {}) {
     ]);
     if (!groups) throw new Error('创意工坊页面结构变化，未能解析出筛选分组');
     filtersCache = { at: Date.now(), data: groups, labels: buildFilterLabels(groups, zhGroups) };
-    return groups;
+    writeFiltersDisk();
+    return filtersCache;
   })();
   filtersInflight = job;
-  try {
-    return await job;
-  } finally {
-    if (filtersInflight === job) filtersInflight = null;
+  const clear = () => { if (filtersInflight === job) filtersInflight = null; };
+  job.then(clear, clear);
+  return job;
+}
+
+/**
+ * 给 HTTP 层用的状态版：除了分组，还告诉前端拿到的是不是旧数据。
+ * stale=true 表示「先返回了缓存，后台正在刷新」，前端可稍后再拉一次。
+ */
+async function getFiltersState({ force = false } = {}) {
+  const now = Date.now();
+  const fresh = filtersCache.data && now - filtersCache.at < FILTERS_TTL;
+  if (!force && fresh) {
+    // 分组有了但中文对照表还没拿到（上次中文页抓失败）：过几分钟再补一次
+    if (!filtersCache.labels && now - filtersCache.at > LABEL_RETRY_MS) {
+      refreshLabels(filtersCache.data).catch(() => {});
+    }
+    return { groups: filtersCache.data, labels: filtersCache.labels, stale: false, at: filtersCache.at };
   }
+  // 有旧分组（内存或上次落盘的）：先给旧的，后台补新的，别让用户干等一次 25 秒超时
+  if (!force && filtersCache.data) {
+    if (!filtersInflight && now - lastRefreshKick > REFRESH_MIN_MS) {
+      refreshFilters().catch(() => {});
+    }
+    return { groups: filtersCache.data, labels: filtersCache.labels, stale: true, at: filtersCache.at };
+  }
+  // 一点数据都没有：只能等这次抓取（失败由调用方转 502）
+  const st = await refreshFilters();
+  return { groups: st.data, labels: st.labels, stale: false, at: st.at };
+}
+
+async function getFilters({ force = false } = {}) {
+  return (await getFiltersState({ force })).groups;
+}
+
+/** 抓取抛错时的兜底：手里还有任何旧分组就返回，别让筛选器整块空掉 */
+function getFiltersCached() {
+  if (!filtersCache.data) return null;
+  return { groups: filtersCache.data, labels: filtersCache.labels, at: filtersCache.at };
 }
 
 /** 单独补抓中文页，不阻塞筛选返回 */
@@ -724,6 +802,7 @@ async function refreshLabels(groups) {
     if (labels) {
       filtersCache.labels = labels;
       filtersCache.at = Date.now();
+      writeFiltersDisk();
     }
   } catch { /* 中文页抓不到就继续用内置词表兜底 */ }
 }
@@ -774,6 +853,9 @@ module.exports = {
   browse,
   browseHtml,
   getFilters,
+  getFiltersState,
+  getFiltersCached,
+  readFiltersDisk,
   getFilterLabels,
   buildFilterLabels,
   getItemDetail,
