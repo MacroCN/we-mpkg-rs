@@ -23,6 +23,20 @@ const SORT_MAP = {
 /** QueryFiles 的 query_type（经验值，官方文档未完整列出枚举） */
 const QUERY_TYPE_MAP = { trend: 3, recent: 1, updated: 1, top: 0 };
 
+/**
+ * 趋势榜的时间窗。
+ *
+ * trend 是「最近 N 天里涨得最快」，Steam 侧这个 N 是必填的（UGC 接口 SetRankedByTrendDays
+ * 的有效值只有 1–365）。以前「全部」传 0、URL 干脆不带 days，等于让服务端自己去猜，
+ * 拿回来的经常不是趋势榜；现在「全部」按上限 365 发，其余按选择的天数夹到 1–365。
+ */
+const TREND_DAYS_MAX = 365;
+function trendDays(days) {
+  const n = parseInt(days, 10) || 0;
+  if (n < 1) return TREND_DAYS_MAX;
+  return Math.min(TREND_DAYS_MAX, n);
+}
+
 /** Wallpaper Engine 创意工坊常见标签（界面筛选用）
  *  注意：`Application`（应用）类型官方已于 2025 年取消，列表里不再出现，
  *  旧缓存/旧页面若还带这个标签，getFilters() 会把它剔掉。
@@ -330,8 +344,8 @@ function buildBrowseUrl({ search = '', sort = 'trend', tags = [], page = 1, perP
     `numperpage=${perPage}`,
   ];
   if (search) qs.push(`searchtext=${encodeURIComponent(search)}`);
-  // trend 的 days 是「最近 N 天」，客户端默认覆盖全部时间，网页默认只有最近一周
-  if (days && browsesort === 'trend') qs.push(`days=${days}`);
+  // trend 的天数窗必须带上：不发 days 时服务端会自己挑一个窗口，结果就不是选的那个「热门」
+  if (browsesort === 'trend') qs.push(`days=${trendDays(days)}`);
   const tagList = (Array.isArray(tags) ? tags : [tags]).filter((t) => t && !isRemovedTag(t));
   // 标签过多时 Steam 常返回空结果，超过 8 个就放弃过滤
   if (tagList.length && tagList.length <= 8) {
@@ -462,7 +476,8 @@ async function browseApi(opts) {
       `query_type=${QUERY_TYPE_MAP[sort] || 3}`, `page=${startPage + i}`, `numperpage=${numperpage}`,
       'return_metadata=1', 'return_short_description=1'];
     if (search) fields.push(`search_text=${encodeURIComponent(search)}`);
-    if (days) fields.push(`days=${days}`);
+    // 同上：QueryFiles 的 trend 也靠 days 定时间窗，缺了就按默认窗口算
+    if (sort === 'trend') fields.push(`days=${trendDays(days)}`);
     for (const t of tagList) fields.push(`requiredtags[]=${encodeURIComponent(t)}`);
 
     const text = await net.postForm('https://api.steampowered.com/IPublishedFileService/QueryFiles/v1/', fields, { timeout: 25000, retries: 0 });
@@ -870,6 +885,7 @@ module.exports = {
   resetWebLogin,
   browse,
   browseHtml,
+  trendDays,
   getFilters,
   getFiltersState,
   getFiltersCached,
