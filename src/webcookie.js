@@ -22,6 +22,7 @@ const fs = require('fs');
 const path = require('path');
 const { config } = require('./config');
 const securestore = require('./securestore');
+const logsafe = require('./logsafe');
 
 const COOKIE_FILE = path.join(config.CACHE_DIR, 'webcookies.json');
 const TOKEN_FILE = path.join(config.CACHE_DIR, 'steam-token.json');
@@ -126,7 +127,7 @@ async function getLoginCookie({ force = false, onLog = () => {}, allowFetch = tr
     const r = await fetchCookies(token.refreshToken);
     const data = { cookie: r.cookie, steamId: r.steamId, accountName: token.accountName || null, at: Date.now() };
     writeCache(data);
-    onLog(`✔ 已启用社区站登录态（${data.accountName || data.steamId}），内容范围跟随账号`);
+    onLog(`✔ 已启用社区站登录态（${logsafe.account(data.accountName || data.steamId)}），内容范围跟随账号`);
     return data;
   })()
     .catch((e) => {

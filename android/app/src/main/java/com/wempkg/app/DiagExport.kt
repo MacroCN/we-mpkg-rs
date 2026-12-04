@@ -145,6 +145,17 @@ object DiagExport {
         Regex("\\b7656119\\d{10}\\b"),
     )
 
+    // 账号类信息：Node 侧新日志已经打码，这里再兜一层，历史日志也能被盖掉
+    private val ACCOUNT_RULES = listOf(
+        Regex("(社区站登录态就绪：)[^（\\r\\n]+") to "\$1<account>",
+        Regex("(已启用社区站登录态（)[^）\\r\\n]+") to "\$1<account>",
+        Regex("(已登录[:：]\\s*)[^\\r\\n]+") to "\$1<account>",
+        Regex("(已保存凭据[:：]\\s*)[^\\s]+") to "\$1<account>",
+        Regex("(账号密码登录[:：]\\s*)[^\\r\\n]+") to "\$1<account>",
+        Regex("(账号[:：]\\s*)[^\\s\\r\\n]+") to "\$1<account>",
+        Regex("\\[U:1:\\d+]") to "<steamid3>",
+    )
+
     fun redact(text: String): String {
         var s = text
         s = RULES[0].replace(s, "<jwt>")
@@ -152,6 +163,7 @@ object DiagExport {
         s = RULES[2].replace(s) { m -> m.groupValues[1] + "<redacted>" }
         s = RULES[3].replace(s, "$1<redacted>@")
         s = RULES[4].replace(s, "<steamid>")
+        for ((re, to) in ACCOUNT_RULES) s = re.replace(s, to)
         return s
     }
 }

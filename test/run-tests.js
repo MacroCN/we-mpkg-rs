@@ -3363,6 +3363,29 @@ test('目录批量转换（Rust 一个进程跑完整包）', () => {
   }
 });
 
+test('日志脱敏：账号与 SteamID 只留可辨认前缀', () => {
+  const logsafe = require('../src/logsafe');
+  const a = logsafe.account('vim5853002');
+  assert.ok(a.startsWith('vim'), `应保留前缀便于区分账号：${a}`);
+  assert.ok(a.includes('***'), `中段应打码：${a}`);
+  assert.ok(!a.includes('5853002'), `账号中段不该出现：${a}`);
+  const id = logsafe.account('76561198000000000');
+  assert.ok(!id.includes('61198000000000'), `SteamID 不该明文：${id}`);
+  assert.strictEqual(logsafe.account(''), '（未登录）');
+  assert.strictEqual(logsafe.account(null), '（未登录）');
+});
+
+test('日志脱敏：Node 侧打印 accountName 必须走 logsafe.account', () => {
+  for (const f of ['src/server.js', 'src/webcookie.js', 'src/steamjs.js']) {
+    const lines = fs.readFileSync(path.join(__dirname, '..', f), 'utf8').split(/\r?\n/);
+    lines.forEach((line, i) => {
+      if (!/console\.log|onLog\(/.test(line)) return;
+      if (!/accountName/.test(line)) return;
+      assert.ok(/logsafe\.account\(/.test(line), `${f}:${i + 1} 直接打印了 accountName：${line.trim()}`);
+    });
+  }
+});
+
 async function testAsync(name, fn) {
   try {
     await fn();

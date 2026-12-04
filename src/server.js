@@ -10,6 +10,7 @@ const { URL } = require('url');
 const configMod = require('./config');
 const { config, ensureDirs } = configMod;
 const workshop = require('./workshop');
+const logsafe = require('./logsafe');
 
 /**
  * packjob 会连带拉 pack / tex / video / shadercompat / convertplan（合计约 250KB JS），
@@ -934,7 +935,7 @@ function start(port = config.PORT) {
       const c = await webcookie.getLoginCookie({ onLog: (m) => console.log(`  ${m}`) });
       if (c && c.cookie) {
         require('./net').setLoginCookie(c.cookie);
-        console.log(`  社区站登录态就绪：${c.accountName || c.steamId}（创意工坊按账号内容返回）`);
+        console.log(`  社区站登录态就绪：${logsafe.account(c.accountName || c.steamId)}（创意工坊按账号内容返回）`);
       } else {
         console.log('  社区站登录态：未启用（按匿名范围抓取，条目会比客户端少）');
       }

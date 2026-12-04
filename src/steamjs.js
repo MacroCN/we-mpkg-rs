@@ -18,6 +18,7 @@ const { config, ensureDirs } = require('./config');
 const netagent = require('./netagent');
 const securestore = require('./securestore');
 const cdn = require('./cdn');
+const logsafe = require('./logsafe');
 
 const APP_ID = 431960;
 const DEPOT_ID = 431960;
@@ -146,7 +147,7 @@ async function qrLogin({ onLog = () => {}, onQr = printQr, timeoutMs = 180000 } 
   onQr(url);
   onLog('等待手机确认…');
   const res = await awaitQrSession(session, { timeoutMs });
-  onLog(`✔ 已登录: ${res.accountName || '（未知账号）'}`);
+  onLog(`✔ 已登录: ${res.accountName ? logsafe.account(res.accountName) : '（未知账号）'}`);
   return res;
 }
 
@@ -173,7 +174,7 @@ async function passwordLogin({ user, pass, getCode, onLog = () => {}, onPrompt =
   const refreshToken = session.refreshToken;
   if (!refreshToken) throw new Error('认证通过但没有拿到 refresh token');
   saveToken({ refreshToken, accountName: session.accountName || user });
-  onLog(`✔ 已登录: ${session.accountName || user}`);
+  onLog(`✔ 已登录: ${logsafe.account(session.accountName || user)}`);
   return { refreshToken, accountName: session.accountName || user };
 }
 
@@ -193,7 +194,7 @@ async function connect(refreshToken, { onLog = () => {} } = {}) {
   try {
     if (typeof client.setPersona === 'function') client.setPersona(1); // 1 = EPersonaState.Online
   } catch { /* 无所谓 */ }
-  onLog(`已连接: ${client.steamID ? client.steamID.getSteam3RenderedID() : 'unknown'}`);
+  onLog(`已连接: ${client.steamID ? logsafe.account(client.steamID.getSteamID64()) : 'unknown'}`);
   return client;
 }
 
