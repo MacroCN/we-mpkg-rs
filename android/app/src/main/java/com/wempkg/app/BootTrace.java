@@ -86,6 +86,11 @@ public final class BootTrace {
         record(line);
     }
 
+    /** 距进程计时锚点的毫秒数，不受 enabled 影响（正式版也要记一行启动耗时） */
+    public static long elapsed() {
+        return SystemClock.elapsedRealtime() - t0;
+    }
+
     /** 崩溃/ANR/诊断包取启动时间线用；关闭计时时返回空串 */
     public static String dump() {
         if (!enabled) return "(启动计时未开启)";

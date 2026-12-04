@@ -1,5 +1,6 @@
 package com.wempkg.app.ui
 
+import com.wempkg.app.Logx
 import android.graphics.Bitmap
 import android.widget.Toast
 import androidx.compose.foundation.Image
@@ -619,9 +620,11 @@ fun SettingsScreen(
                         busy = true
                         scope.launch {
                             val cur = com.wempkg.app.BuildConfig.VERSION_NAME
-                            val r = runCatching {
+                            val res = runCatching {
                                 Api.get("/api/update/check?force=1&channel=" + channel + "&current=" + cur)
-                            }.getOrNull()
+                            }
+                            val r = res.getOrNull()
+                            if (r == null) Logx.e("update", "检查更新失败（本地服务不可达）", res.exceptionOrNull())
                             val apk = r?.objOf("release")?.objOf("assets")?.objOf("apk")
                             // 附件直链没探通时不把用户往一个可能 404 的链接上引，改走「下载页」
                             val unverified = r?.optBoolean("apkUnverified", false) == true
@@ -650,6 +653,13 @@ fun SettingsScreen(
                                     val chName = if (channel == "stable") t("稳定通道","stable") else t("Beta 通道","beta")
                                     t("已是最新：","Up to date: ") + r.str("latest").ifEmpty { cur } +
                                         t("（当前 ","(current ") + cur + " / " + chName + "）"
+                                }
+                            }
+                            if (r != null) {
+                                if (r.optBoolean("hasUpdate", false)) {
+                                    Logx.event("update", "检查更新：当前 $cur → 最新 " + r.str("latest") + " channel=$channel")
+                                } else {
+                                    Logx.event("update", "检查更新：已最新 $cur channel=$channel")
                                 }
                             }
                             busy = false

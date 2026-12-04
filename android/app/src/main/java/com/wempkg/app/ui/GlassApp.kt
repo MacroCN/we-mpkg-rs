@@ -53,6 +53,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import com.wempkg.app.BootTrace
+import com.wempkg.app.Logx
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
@@ -252,6 +253,7 @@ fun GlassApp(baseUrl: String) {
             if (ok) {
                 ready = true
                 BootTrace.mark("首个 /api/settings 成功，界面就绪")
+                Logx.event("boot", "界面就绪，进程启动 " + BootTrace.elapsed() + "ms")
                 break
             }
             bootError = t("本地服务还没就绪…","Local service not ready yet…")

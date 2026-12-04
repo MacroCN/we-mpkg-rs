@@ -54,6 +54,12 @@ object Logx {
 
     fun i(tag: String, msg: String) = write('I', tag, msg, null)
 
+    /**
+     * 低频关键事件：不管 verbose 都落盘（Node 生命周期、更新、启动指纹）。
+     * 一次进程生命周期只有个位数条，写盘成本可以忽略，但少了它事后就是黑盒。
+     */
+    fun event(tag: String, msg: String) = write('W', "ev/" + tag, msg, null)
+
     fun w(tag: String, msg: String, tr: Throwable? = null) = write('W', tag, msg, tr)
 
     fun e(tag: String, msg: String, tr: Throwable? = null) = write('E', tag, msg, tr)

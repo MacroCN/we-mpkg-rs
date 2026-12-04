@@ -413,7 +413,8 @@ public final class NodeRunner {
                             + ", download=" + publicDownloads);
                     // 注意：必须带 serve 子命令，否则 CLI 只打印用法后退出
                     nativeEntered = true;
-                    Logx.INSTANCE.i("node", "启动 node service port=" + AppPorts.WEB + " dir=" + dir);
+                    Logx.INSTANCE.event("node", "启动服务 port=" + AppPorts.WEB + " dir=" + dir
+                            + " download=" + publicDownloads);
                     BootTrace.mark("即将进入 node::Start");
                     // 端口走 CLI 参数，不改 JNI 签名：libwempkg-node.so 是预编译产物，
                     // CI 不会重编，给 startNode 加参数只会静默丢掉、端口还是回到 3090。
@@ -426,6 +427,9 @@ public final class NodeRunner {
                               logFile(ctx).getAbsolutePath(),
                               ctx.getApplicationInfo().nativeLibraryDir,
                               publicDownloads);
+                    // 走到这里说明 node::Start 返回了：正常退出（用户点退出）或服务自己崩了，
+                    // 这是区分「App 白屏」和「用户主动关」的唯一线索
+                    Logx.INSTANCE.event("node", "node::Start 已返回（进程即将结束或服务已停止）");
                 } catch (Throwable t) {
                     // 解包/写设置等 Java 阶段失败还没进 native，允许下次重试；
                     // 一旦进了 node::Start 就不能再启动第二次，保持 STARTED=true

@@ -1,6 +1,7 @@
 package com.wempkg.app
 
 import android.app.Application
+import android.os.Build
 import java.io.File
 
 /**
@@ -22,6 +23,18 @@ class WempkgApp : Application() {
         }.getOrDefault(false)
 
         Logx.init(filesDir, verbose)
+
+        // 启动指纹：用户随便截个图或说一句「卡」，先能确认他跑的哪个包、什么机器
+        Logx.event(
+            "boot",
+            "启动 v" + runCatching { BuildConfig.VERSION_NAME }.getOrDefault("?") +
+                "(" + runCatching { BuildConfig.VERSION_CODE }.getOrDefault(0) + ")" +
+                " " + Build.MANUFACTURER + " " + Build.MODEL +
+                " Android " + Build.VERSION.RELEASE + "/" + Build.VERSION.SDK_INT +
+                " abi=" + Build.SUPPORTED_ABIS.firstOrNull() +
+                " verbose=" + verbose + " diag=" + diag,
+        )
+
         CrashHandler.install(this)
         BootTrace.init(this)
         if (verbose) PerfSampler.start(this)
