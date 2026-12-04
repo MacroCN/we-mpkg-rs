@@ -1,7 +1,10 @@
 package com.wempkg.app
 
+import android.app.Activity
+import android.app.Application
 import android.content.Context
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -18,17 +21,33 @@ import java.util.concurrent.atomic.AtomicLong
  * 崩溃：接管 Thread.setDefaultUncaughtExceptionHandler，先落盘再交给系统原处理器，
  *      不会吞掉系统崩溃弹窗/统计。
  * ANR：系统 ANR 没有公开钩子，这里用主线程心跳做近似——主线程 Handler 每 3s 打一拍，
- *      后台线程发现超过 15s 没打拍就 dump 主线程栈。只能抓住「一直卡住」的场景，
- *      但这类恰恰是用户描述不清、事后无法复现的部分。
+ *      后台线程发现超过 15s 没打拍就 dump 主线程栈。
+ *
+ * 只在界面可见时跑心跳：退到后台立刻停掉主线程与后台线程的定时器，
+ * 不跟系统抢休眠（后台本来也不会有「用户感知到的卡死」）。
  */
 object CrashHandler {
     private const val BEAT_MS = 3000L
     private const val STALL_MS = 15000L
+    private const val BG_TICK_MS = 10_000L
+
     private val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US)
-    private val watchdogOn = AtomicBoolean(false)
+    private val installed = AtomicBoolean(false)
+    private val foreground = AtomicBoolean(false)
+    private val beat = AtomicLong(SystemClock.uptimeMillis())
+    private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
+
+    private val ticker = object : Runnable {
+        override fun run() {
+            // 后台不续期：主线程不再被 3 秒一次的 postDelayed 唤醒
+            if (!foreground.get()) return
+            beat.set(SystemClock.uptimeMillis())
+            mainHandler.postDelayed(this, BEAT_MS)
+        }
+    }
 
     fun install(ctx: Context) {
-        if (watchdogOn.getAndSet(true)) return
+        if (installed.getAndSet(true)) return
         val app = ctx.applicationContext
 
         val prev = Thread.getDefaultUncaughtExceptionHandler()
@@ -38,26 +57,37 @@ object CrashHandler {
             if (prev != null) prev.uncaughtException(t, e)
         }
 
+        (app as? Application)?.registerActivityLifecycleCallbacks(object : Application.ActivityLifecycleCallbacks {
+            override fun onActivityStarted(activity: Activity) {
+                foreground.set(true)
+                beat.set(SystemClock.uptimeMillis())
+                mainHandler.removeCallbacks(ticker)
+                mainHandler.postDelayed(ticker, BEAT_MS)
+            }
+
+            override fun onActivityStopped(activity: Activity) {
+                foreground.set(false)
+                mainHandler.removeCallbacks(ticker)
+            }
+
+            override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {}
+            override fun onActivityResumed(activity: Activity) {}
+            override fun onActivityPaused(activity: Activity) {}
+            override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) {}
+            override fun onActivityDestroyed(activity: Activity) {}
+        })
+
         startWatchdog(app)
     }
 
     private fun startWatchdog(app: Context) {
-        val main = Handler(Looper.getMainLooper())
-        val beat = AtomicLong(SystemClock.uptimeMillis())
-        val ticker = object : Runnable {
-            override fun run() {
-                beat.set(SystemClock.uptimeMillis())
-                main.postDelayed(this, BEAT_MS)
-            }
-        }
-        main.post(ticker)
-
         val worker = object : Thread("anr-watchdog") {
             override fun run() {
                 var reportedFor = -1L
                 while (!isInterrupted) {
                     try {
-                        sleep(BEAT_MS)
+                        sleep(if (foreground.get()) BEAT_MS else BG_TICK_MS)
+                        if (!foreground.get()) continue
                         val now = SystemClock.uptimeMillis()
                         val gap = now - beat.get()
                         if (gap > STALL_MS && now - reportedFor > 60_000L) {
@@ -109,6 +139,7 @@ object CrashHandler {
         }
 
         sb.append("\n== 启动时间线 ==\n").append(BootTrace.dump()).append('\n')
+        sb.append("\n== 内存日志（最近 200 条，含未落盘的 info） ==\n").append(Logx.ringDump()).append('\n')
         sb.append("\n== app.log 尾部 ==\n").append(Logx.tail(200)).append('\n')
 
         val nodeLog = File(app.filesDir, "node.log")

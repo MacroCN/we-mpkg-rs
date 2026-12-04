@@ -15,6 +15,7 @@ class WempkgApp : Application() {
     override fun onCreate() {
         super.onCreate()
 
+        expireDiag()
         val diag = runCatching { File(filesDir, ".diag").exists() }.getOrDefault(false)
         val verbose = diag || runCatching {
             BuildConfig.DEBUG || BuildConfig.VERSION_NAME.contains("beta")
@@ -24,5 +25,19 @@ class WempkgApp : Application() {
         CrashHandler.install(this)
         BootTrace.init(this)
         if (verbose) PerfSampler.start(this)
+    }
+
+    /**
+     * 诊断模式最长开 24 小时，到点自动关。
+     * 用户排查完问题往往忘了关，留着就是白白记日志、白白采样。
+     */
+    private fun expireDiag() {
+        runCatching {
+            val flag = File(filesDir, ".diag")
+            if (!flag.exists()) return@runCatching
+            if (System.currentTimeMillis() - flag.lastModified() < 24L * 3600_000L) return@runCatching
+            flag.delete()
+            File(NodeRunner.projectDir(this), ".cache/diag-on").delete()
+        }
     }
 }

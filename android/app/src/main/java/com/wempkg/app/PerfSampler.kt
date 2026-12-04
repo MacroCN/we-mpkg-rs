@@ -13,11 +13,15 @@ import java.util.Locale
 /**
  * 轻量性能采样：帧率/掉帧、Java 堆、系统可用内存、Node 是否在跑。
  *
- * 只在诊断模式下启用——Choreographer 每帧回调本身有开销，正式版常开会白白耗电。
- * 输出 logs/perf-YYYYMMDD.log，一分钟一行 JSON，读的时候直接按时间看趋势。
+ * 只采样「启动后的前 10 秒」：卡顿、首屏慢、Node 起来了没有，全在这段里；
+ * 之后立刻停掉 Choreographer 回调，长时间挂机不再有任何采样开销。
+ * 每 5 秒输出一行，一个窗口两行，够看出趋势又不制造日志噪音。
+ * 只在诊断模式启用，正式版永不开启。
  */
 object PerfSampler {
-    private const val WINDOW_MS = 60_000L
+    /** 一个采样窗口 10 秒，每 5 秒出一行 */
+    private const val SAMPLE_MS = 10_000L
+    private const val BUCKET_MS = 5_000L
     private const val KEEP_DAYS = 7
 
     @Volatile
@@ -27,6 +31,7 @@ object PerfSampler {
     private var frames = 0L
     private var jank = 0L
     private var maxGapMs = 0L
+    private var buckets = 0
 
     private val fmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.US)
     private val dayFmt = SimpleDateFormat("yyyyMMdd", Locale.US)
@@ -58,10 +63,11 @@ object PerfSampler {
             frames = 0L
             jank = 0L
             maxGapMs = 0L
+            buckets = 0
             Choreographer.getInstance().postFrameCallback(frameCb)
-            h.postDelayed(flush, WINDOW_MS)
+            h.postDelayed(flush, BUCKET_MS)
         }
-        Logx.i("perf", "性能采样已开启")
+        Logx.i("perf", "性能采样已开启（10s 窗口）")
     }
 
     fun stop() {
@@ -77,11 +83,16 @@ object PerfSampler {
         override fun run() {
             if (!running) return
             writeLine()
+            buckets++
             frames = 0L
             jank = 0L
             maxGapMs = 0L
             lastNs = 0L
-            handler?.postDelayed(this, WINDOW_MS)
+            if (buckets * BUCKET_MS < SAMPLE_MS) {
+                handler?.postDelayed(this, BUCKET_MS)
+            } else {
+                stop()   // 窗口结束就收手，绝不留常驻定时器
+            }
         }
     }
 
@@ -98,7 +109,7 @@ object PerfSampler {
             am?.getMemoryInfo(mi)
             availMb = mi.availMem / (1024 * 1024)
         }
-        val fps = frames.toDouble() * 1000.0 / WINDOW_MS
+        val fps = frames.toDouble() * 1000.0 / BUCKET_MS
         sb.append("{\"t\":\"").append(fmt.format(Date())).append("\"")
         sb.append(",\"frames\":").append(frames)
         sb.append(",\"fps\":").append(String.format(Locale.US, "%.1f", fps))

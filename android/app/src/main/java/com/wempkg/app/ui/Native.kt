@@ -21,6 +21,9 @@ interface NativeHost {
     /** 打包日志并拉起系统分享，返回给界面的一行提示 */
     fun exportDiagnostics(): String
     fun clearLogs(): String
+
+    /** 当前日志占用（人类可读，如 "3.2 MB"），用于让用户知道什么时候该清 */
+    fun logStats(): String
 }
 
 object Native {

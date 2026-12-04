@@ -78,6 +78,8 @@ fun SettingsScreen(
     // 诊断：开关状态从原生侧读（以 files/.diag 是否存在为准），不另存一份
     var diagOn by remember { mutableStateOf(Native.get()?.diagMode() == true) }
     var diagMsg by remember { mutableStateOf<String?>(null) }
+    var logSize by remember { mutableStateOf("—") }
+    LaunchedEffect(Unit) { logSize = Native.get()?.logStats() ?: "—" }
     // 各面板自己的提示：之前都塞进 hint，导致「输出目录已改」跑到 Steam 账号卡片里
     var dirMsg by remember { mutableStateOf<String?>(null) }
     var cacheMsg by remember { mutableStateOf<String?>(null) }
@@ -734,6 +736,8 @@ fun SettingsScreen(
                 )
                 Spacer(Modifier.height(10.dp))
                 InfoRow(t("诊断模式","Diagnostic mode"), if (diagOn) t("开启","On") else t("关闭","Off"))
+                Spacer(Modifier.height(4.dp))
+                InfoRow(t("日志占用","Log size"), logSize)
                 Spacer(Modifier.height(6.dp))
                 GlassButton(if (diagOn) t("关闭诊断模式","Turn off") else t("开启诊断模式","Turn on")) {
                     val host = Native.get()
@@ -748,11 +752,13 @@ fun SettingsScreen(
                 GlassButton(t("导出诊断包","Export diagnostics")) {
                     val host = Native.get()
                     diagMsg = host?.exportDiagnostics() ?: t("当前环境不支持","Not supported here")
+                    logSize = host?.logStats() ?: logSize
                 }
                 Spacer(Modifier.height(8.dp))
                 GlassButton(t("清空日志","Clear logs")) {
                     val host = Native.get()
                     diagMsg = host?.clearLogs() ?: t("当前环境不支持","Not supported here")
+                    logSize = host?.logStats() ?: logSize
                 }
                 diagMsg?.let {
                     Spacer(Modifier.height(8.dp))

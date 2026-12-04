@@ -63,6 +63,25 @@ function setLoginCookie(cookie) {
  */
 let diagCache = { at: 0, on: false };
 
+// 网络日志同样要防膨胀：单日上限 2MB，只留最近 7 天
+const NET_LOG_DAY_MS = 86400 * 1000;
+const NET_LOG_MAX_BYTES = 2 * 1024 * 1024;
+const NET_LOG_KEEP_DAYS = 7;
+let netLogCleanDay = '';
+
+function cleanNetLogs(dir) {
+  const day = new Date().toISOString().slice(0, 10);
+  if (netLogCleanDay === day) return;
+  netLogCleanDay = day;
+  try {
+    for (const name of fs.readdirSync(dir)) {
+      if (!name.startsWith('net-')) continue;
+      const f = path.join(dir, name);
+      if (Date.now() - fs.statSync(f).mtimeMs > NET_LOG_KEEP_DAYS * NET_LOG_DAY_MS) fs.unlinkSync(f);
+    }
+  } catch { /* ignore */ }
+}
+
 function diagOn() {
   const now = Date.now();
   if (now - diagCache.at < 5000) return diagCache.on;
@@ -88,8 +107,12 @@ function traceReq(on, urlStr, t0, status, attempt, proxy, err, method) {
     };
     if (err) { rec.err = String(err && err.message || err).slice(0, 200); rec.code = err && err.code || ''; }
     fs.mkdirSync(config.LOG_DIR, { recursive: true });
+    cleanNetLogs(config.LOG_DIR);
     const day = rec.t.slice(0, 10);
-    fs.appendFileSync(path.join(config.LOG_DIR, `net-${day}.log`), JSON.stringify(rec) + '\n');
+    const file = path.join(config.LOG_DIR, `net-${day}.log`);
+    // 诊断日志不能把用户存储写满：到上限就停写，不影响请求本身
+    try { if (fs.statSync(file).size > NET_LOG_MAX_BYTES) return; } catch { /* 文件还不存在 */ }
+    fs.appendFileSync(file, JSON.stringify(rec) + '\n');
   } catch { /* 诊断日志绝不能影响请求本身 */ }
 }
 
