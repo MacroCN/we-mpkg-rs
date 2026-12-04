@@ -555,36 +555,17 @@ public class MainActivity extends ComponentActivity {
         // Android 16 起「本地网络保护」逐步收紧，连 192.168.x.x 属于本地网络访问；
         // 先按需申请附近设备权限，拒绝也不拦着（当前版本未强制，连不上时再提示）
         requestNearbyIfNeeded();
-        if (!raw.matches("(?i)https?://.*")) raw = "http://" + raw;
-        Uri base;
-        try {
-            base = Uri.parse(raw);
-        } catch (Exception e) {
-            status("✘ 地址格式不对: " + e.getMessage());
+        // 补协议/补端口/path/query 全部交给 NetUrl（与设置页提示、Api.originOf 同一份实现）：
+        // 没写端口按电脑端 3090 补，但 https 不补（443 才是对的）。
+        // 这里直接拿规范化后的完整 URL 解析，query 原样保留，不再有「解码后再当 encoded 塞回去」
+        // 的问题——token 含 % + = 时访问码会被编坏。
+        String normalized = NetUrl.normalizeForWeb(raw, AppPorts.REMOTE);
+        if (normalized == null) {
+            status("✘ 只支持 http/https 的电脑地址，例如 192.168.1.10:" + AppPorts.REMOTE);
             return;
         }
-        String scheme = base.getScheme() == null ? "" : base.getScheme().toLowerCase();
-        if ((!"http".equals(scheme) && !"https".equals(scheme)) || base.getHost() == null) {
-            status("✘ 只支持 http/https 的电脑地址");
-            return;
-        }
-        // 没写端口按电脑端默认 3090 补：不补的话浏览器栈会按 80 去连，白等 8 秒 connect timeout
-        // 才报错（诊断包里因此出现过 38s / 78s 的启动）。https 不动——443 就是对的。
-        // 注意 android.net.Uri.Builder 没有 port()，只能重拼 authority。
-        Uri.Builder builder;
-        if (base.getPort() == -1 && !"https".equals(scheme)) {
-            Uri.Builder b = new Uri.Builder()
-                    .scheme(scheme)
-                    .authority(base.getHost() + ":" + AppPorts.REMOTE)
-                    .path(base.getPath() == null || base.getPath().isEmpty() ? "/" : base.getPath());
-            // 必须用 encoded 版：getQuery() 是已解码的，再塞进 encodedQuery 会把 token 里的
-            // % + = 之类二次处理（含裸 % 时 build() 还会抛异常），访问码校验因此失败
-            if (base.getEncodedQuery() != null) b.encodedQuery(base.getEncodedQuery());
-            builder = b;
-        } else {
-            builder = base.buildUpon();
-            if (base.getPath() == null || base.getPath().isEmpty()) builder.path("/");
-        }
+        Uri base = Uri.parse(normalized);
+        Uri.Builder builder = base.buildUpon();
         String token = tokenText == null ? "" : tokenText.trim();
         if (!token.isEmpty() && base.getQueryParameter("token") == null) {
             builder.appendQueryParameter("token", token);

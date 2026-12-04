@@ -1,0 +1,135 @@
+package com.wempkg.app;
+
+import java.net.URI;
+
+/**
+ * 远程/本地地址的解析口径，唯一实现。
+ *
+ * 之前补端口、取 token、「要不要提示没写端口」这三件事分散在三处各写一遍
+ * （Api.originOf、MainActivity.startRemote、SettingsScreen 的 lacksPort），
+ * 结果 beta.12 补成 3092、beta.13 改 3090 时三处只对齐了一部分，还留下 https
+ * 被补端口、token 被二次编解码的问题。以后只改这里。
+ *
+ * 端口语义：
+ * - 手机自己的 Node = AppPorts.WEB（3092），本地模式补它
+ * - 电脑端 `npm start` = AppPorts.REMOTE（3090，见 src/config.js 的 PORT），远程模式补它
+ * - https 不补：443 本来就是它的默认端口，补个别的只会连到一个关着的端口
+ */
+public final class NetUrl {
+
+    private NetUrl() {}
+
+    private static String trim(String s) {
+        return s == null ? "" : s.trim();
+    }
+
+    /** 没写协议的按 http 补：地址栏里直接敲 192.168.1.5:3092 是最常见的输入 */
+    private static String withScheme(String input) {
+        String t = trim(input);
+        return t.contains("://") ? t : "http://" + t;
+    }
+
+    /**
+     * 规范化成可直接交给 WebView / 拼 API 的地址：补协议、补默认端口、空路径补 "/"，
+     * 保留原有 path / query / fragment。http(s) 以外、解析不出主机的返回 null。
+     */
+    public static String normalizeForWeb(String input, int defaultPort) {
+        String t = trim(input);
+        if (t.isEmpty()) return null;
+        URI u;
+        try {
+            u = new URI(withScheme(t));
+        } catch (Exception e) {
+            return null;
+        }
+        String scheme = u.getScheme() == null ? "" : u.getScheme().toLowerCase();
+        if (!"http".equals(scheme) && !"https".equals(scheme)) return null;
+        String host = u.getHost();
+        if (host == null || host.isEmpty()) return null;
+
+        StringBuilder sb = new StringBuilder();
+        sb.append(scheme).append("://").append(host);
+        if (u.getPort() > 0) {
+            sb.append(':').append(u.getPort());
+        } else if (!"https".equals(scheme)) {
+            sb.append(':').append(defaultPort);
+        }
+        String path = u.getRawPath();
+        sb.append(path == null || path.isEmpty() ? "/" : path);
+        String query = u.getRawQuery();
+        if (query != null && !query.isEmpty()) sb.append('?').append(query);
+        String frag = u.getRawFragment();
+        if (frag != null && !frag.isEmpty()) sb.append('#').append(frag);
+        return sb.toString();
+    }
+
+    /**
+     * 只要 scheme://host[:port]，丢掉 path / query —— 界面拼 /api/xxx 时用这个。
+     * 解析不了就退回「去空白、去尾斜杠」的原文，至少不炸。
+     */
+    public static String origin(String input, int defaultPort) {
+        String full = normalizeForWeb(input, defaultPort);
+        if (full == null) {
+            String t = trim(input);
+            while (t.endsWith("/")) t = t.substring(0, t.length() - 1);
+            return t;
+        }
+        int start = full.indexOf("://") + 3;
+        int slash = full.indexOf('/', start);
+        if (slash < 0) {
+            int q = full.indexOf('?', start);
+            slash = q < 0 ? -1 : q;
+        }
+        return slash < 0 ? full : full.substring(0, slash);
+    }
+
+    /**
+     * 从地址的 query 里取 token（服务端 WE_MPKG_TOKEN）；没有就空串。
+     *
+     * 返回值是「逻辑值」，已按 urlencoded 规则解码一次：服务端读的是
+     * `u.searchParams.get('token')`（也解一次），客户端发请求时 Api 会再 encode 一次，
+     * 两边都只编/解一遍才不会变成 %252B。`+` 按空格解，和 URLSearchParams 一致。
+     */
+    public static String token(String input) {
+        String t = trim(input);
+        if (t.isEmpty()) return "";
+        String raw = null;
+        try {
+            String q = new URI(withScheme(t)).getRawQuery();
+            if (q != null && !q.isEmpty()) {
+                for (String kv : q.split("&")) {
+                    if (kv.startsWith("token=")) {
+                        raw = kv.substring("token=".length());
+                        break;
+                    }
+                }
+            }
+        } catch (Exception e) {
+            return "";
+        }
+        if (raw == null) return "";
+        try {
+            return java.net.URLDecoder.decode(raw, "UTF-8");
+        } catch (Exception e) {
+            return raw;
+        }
+    }
+
+    /**
+     * 是否属于「没写端口、我们会补默认端口」的情形 —— 只有这种才该提示「将按 xxx 连接」。
+     * https 无端口不算：那是 443，不补。
+     */
+    public static boolean lacksPort(String input) {
+        String t = trim(input);
+        if (t.isEmpty()) return false;
+        try {
+            URI u = new URI(withScheme(t));
+            String scheme = u.getScheme() == null ? "" : u.getScheme().toLowerCase();
+            if ("https".equals(scheme)) return false;
+            String host = u.getHost();
+            return host != null && !host.isEmpty() && u.getPort() <= 0;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+}

@@ -35,35 +35,12 @@ object Api {
      * defaultPort 必须按目标传：手机自己的 Node 是 3092（见 AppPorts.WEB），
      * 电脑端 `npm start` 是 3090（见 src/config.js 的 PORT）。补错端口比不补还糟——
      * 不补按 80 连，补错就按另一个关着的端口连，两种都是白等 connect timeout。
+     *
+     * 实现在 NetUrl：补端口/token/https 规则只留一份，免得三处再飘。
      */
-    fun originOf(url: String, defaultPort: Int = 3092): String {
-        // 没写协议的也认：地址栏里直接敲 192.168.1.5:3092 是最常见的输入
-        val raw = url.trim().let { if (it.contains("://")) it else "http://$it" }
-        val u = try {
-            java.net.URI(raw)
-        } catch (e: Exception) {
-            return url.trim().trimEnd('/')
-        }
-        val host = u.host ?: return url.trim().trimEnd('/')
-        val scheme = u.scheme ?: "http"
-        // https 不补端口：443 才是它自己的默认端口，补个 3090 一定连不上。
-        // 这条必须和 MainActivity.startRemote 的规则一致，否则同一份地址两处算出来不一样
-        if (u.port <= 0 && scheme.equals("https", ignoreCase = true)) return "https://$host"
-        // 没写端口就按目标默认端口补：不补的话浏览器栈按 80 去连，connect timeout 一次次白等
-        // （诊断包里远程填 192.168.0.1 就白等了 38 秒 + 78 秒）
-        val port = if (u.port > 0) ":${u.port}" else ":$defaultPort"
-        return "$scheme://$host$port"
-    }
+    fun originOf(url: String, defaultPort: Int = 3092): String = com.wempkg.app.NetUrl.origin(url, defaultPort)
 
-    fun tokenOf(url: String): String = try {
-        // 和 originOf 一样先补协议：不补的话 "192.168.1.5:3092/?token=abc" 连 URI 都解析不了，
-        // token 会被静默吞掉（输入框里手敲地址最容易是这种形态）
-        val raw = url.trim().let { if (it.contains("://")) it else "http://$it" }
-        val q = java.net.URI(raw).rawQuery.orEmpty()
-        q.split('&').firstOrNull { it.startsWith("token=") }?.substringAfter("token=").orEmpty()
-    } catch (e: Exception) {
-        ""
-    }
+    fun tokenOf(url: String): String = com.wempkg.app.NetUrl.token(url)
 
     private fun isLoopback(b: String) = b.contains("127.0.0.1") || b.contains("localhost") || b.contains("[::1]")
 

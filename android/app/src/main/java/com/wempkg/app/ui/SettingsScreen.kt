@@ -236,20 +236,15 @@ fun SettingsScreen(
                 if (showRemote) {
                     Spacer(Modifier.height(10.dp))
                     GlassInput(remoteUrl, { remoteUrl = it }, t("电脑端地址，如 http://192.168.1.5:3090","Remote address, e.g. http://192.168.1.5:3090"))
-                    runCatching {
-                        val typed = remoteUrl.trim()
-                        val u = java.net.URI(if (typed.contains("://")) typed else "http://$typed")
-                        // https 不补端口（443 本来就是对的），说了「将按 3090 连接」反而是误导
-                        typed.isNotEmpty() && u.host != null && u.port <= 0 && !"https".equals(u.scheme, ignoreCase = true)
-                    }.getOrDefault(false).let { lacksPort ->
-                        if (lacksPort) {
-                            Spacer(Modifier.height(6.dp))
-                            Text(
-                                t("没写端口，将按 3090 连接（电脑端默认端口；写 3092 是手机自己的服务）",
-                                  "No port given — connecting to 3090 (the desktop default; 3092 is the phone's own service)"),
-                                color = Glass.InkFaint, fontSize = 11.sp,
-                            )
-                        }
+                    // 判据交给 NetUrl，和实际补端口的地方同一份实现（https 无端口不补、不提示）
+                    val lacksPort = com.wempkg.app.NetUrl.lacksPort(remoteUrl)
+                    if (lacksPort) {
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            t("没写端口，将按 3090 连接（电脑端默认端口；写 3092 是手机自己的服务）",
+                              "No port given — connecting to 3090 (the desktop default; 3092 is the phone's own service)"),
+                            color = Glass.InkFaint, fontSize = 11.sp,
+                        )
                     }
                     Spacer(Modifier.height(8.dp))
                     GlassInput(remoteToken, { remoteToken = it }, t("远程访问 token（可留空）","Remote access token (optional)"), password = true)
