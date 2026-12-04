@@ -142,11 +142,11 @@ object UiPrefs {
  */
 object GlassHost {
     @JvmStatic
-    fun create(activity: Activity, baseUrl: String): View {
+    fun create(activity: Activity, baseUrl: String, remote: Boolean): View {
         val view = ComposeView(activity)
         // 界面风格在首帧之前就定下来：写晚了会先按玻璃画一帧再跳成实底，切换看着像闪一下
         Glass.applyStyle(if (UiPrefs.style(activity) == "miuix") UiStyle.Miuix else UiStyle.Glass)
-        view.setContent { GlassApp(baseUrl) }
+        view.setContent { GlassApp(baseUrl, remote) }
         // 宿主是 activity_main.xml 里的 FrameLayout（R.id.root）：必须撑满，
         // 不能用 LinearLayout 的 weight 写法（height=0 + weight 在 FrameLayout 里会量成 0 高，界面全黑）
         view.layoutParams = android.widget.FrameLayout.LayoutParams(
@@ -227,7 +227,7 @@ fun GlassTheme(content: @Composable () -> Unit) {
 
 @OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
 @Composable
-fun GlassApp(baseUrl: String) {
+fun GlassApp(baseUrl: String, remoteMode: Boolean) {
     // 传进来的可能是 "http://ip:3092/?token=abc"：拆成 origin + token，否则后面拼路径会拼坏
     var serverUrl by remember { mutableStateOf(Api.originOf(baseUrl)) }
     var serverToken by remember { mutableStateOf(Api.tokenOf(baseUrl)) }
@@ -251,7 +251,9 @@ fun GlassApp(baseUrl: String) {
         ready = false
         bootError = null
         bootFailed = null
-        val remote = !Api.isLoopbackBase(serverUrl)
+        // 用「运行模式」判断，不能看地址：远程模式填 127.0.0.1 也是远程，
+        // 那种情况下本机服务根本没起（远程模式不启动 Node），按本地等 90 秒纯属白等
+        val remote = remoteMode
         // 远程是「连别人的机器」，15 秒连不上就是地址/端口/网络有问题，没必要一直等；
         // 本地首次启动要解包资源，给 90 秒（低端机 + 冷缓存确实会慢）
         val deadline = System.currentTimeMillis() + if (remote) 15_000L else 90_000L
@@ -264,7 +266,13 @@ fun GlassApp(baseUrl: String) {
                 break
             }
             if (System.currentTimeMillis() >= deadline) {
-                bootFailed = if (remote) {
+                val loopbackInput = Api.isLoopbackBase(serverUrl)
+                bootFailed = if (remote && loopbackInput) {
+                    t(
+                        "远程模式填的是本机地址，但远程模式不会启动手机上的服务，所以连不上。要么改成电脑的局域网地址（如 192.168.1.10:3092），要么切回本地模式。",
+                        "Remote mode cannot reach 127.0.0.1: remote mode does not start the on-device service. Use the PC's LAN address, or switch to local mode.",
+                    )
+                } else if (remote) {
                     t(
                         "连不上电脑端或访问码不正确。检查：地址与端口、电脑端服务是否已启动、访问码是否正确、是否在同一网络（公网需要端口转发或内网穿透）。",
                         "Cannot reach the PC, or the access code is wrong. Check the address and port, whether the service is running, the access code, and the network.",
@@ -517,7 +525,7 @@ fun GlassApp(baseUrl: String) {
                 BootFailScreen(
                     target = serverUrl,
                     message = fail,
-                    localMode = Api.isLoopbackBase(serverUrl),
+                    remoteMode = remoteMode,
                     onRetry = { bootAttempt++ },
                     // 强制放行到设置页改地址：那边的输入框不依赖网络，改完点「连接」会重新走这套流程。
                     // 必须同时清掉 bootFailed，否则失败页会一直盖在设置页上面
@@ -534,11 +542,12 @@ fun GlassApp(baseUrl: String) {
 private fun BootFailScreen(
     target: String,
     message: String,
-    localMode: Boolean,
+    remoteMode: Boolean,
     onRetry: () -> Unit,
     onSettings: () -> Unit,
     onLocal: () -> Unit,
 ) {
+    val ctx = LocalContext.current
     Box(Modifier.fillMaxSize().background(Glass.Bg0), contentAlignment = Alignment.Center) {
         GlassPanel(Modifier.fillMaxWidth().padding(horizontal = 24.dp), padding = PaddingValues(20.dp)) {
             Text(
@@ -551,11 +560,17 @@ private fun BootFailScreen(
             Text(message, color = Glass.InkDim, fontSize = 12.sp)
             Spacer(Modifier.height(16.dp))
             GlassButton(t("重试","Retry"), modifier = Modifier.fillMaxWidth(), primary = true) { onRetry() }
-            if (!localMode) {
+            if (remoteMode) {
                 Spacer(Modifier.height(8.dp))
                 GlassButton(t("去设置改地址","Change address"), modifier = Modifier.fillMaxWidth()) { onSettings() }
                 Spacer(Modifier.height(8.dp))
                 GlassButton(t("切回本地模式","Use local mode"), modifier = Modifier.fillMaxWidth()) { onLocal() }
+            }
+            // 本地起不来时，导出诊断包是拿到 node.log 的唯一途径（不用连电脑、不用 adb）
+            Spacer(Modifier.height(8.dp))
+            GlassButton(t("导出诊断包","Export diagnostics"), modifier = Modifier.fillMaxWidth()) {
+                val msg = Native.get()?.exportDiagnostics() ?: t("当前环境不支持","Not supported here")
+                android.widget.Toast.makeText(ctx, msg, android.widget.Toast.LENGTH_LONG).show()
             }
         }
     }

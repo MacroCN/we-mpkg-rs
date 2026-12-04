@@ -24,6 +24,8 @@ public class MainActivity extends ComponentActivity {
     /** Compose 界面容器（GlassHost 创建后挂到 R.id.root 上） */
     private View glass;
     private String glassUrl;
+    /** 当前界面是「远程模式」还是「本地模式」：不能靠地址猜，远程模式也可以填 127.0.0.1 */
+    private boolean glassRemote;
     /** Compose 界面的宿主容器，布局里就是根节点 */
     private android.view.ViewGroup rootView;
 
@@ -267,7 +269,7 @@ public class MainActivity extends ComponentActivity {
         if ("remote".equals(mode) && remoteSaved != null && !remoteSaved.isEmpty()) {
             startRemote(remoteSaved, getPreferences(MODE_PRIVATE).getString("remoteToken", ""));
         } else {
-            showGlass(initialUrl());
+            showGlass(initialUrl(), false);
             startLocal();
         }
     }
@@ -305,7 +307,7 @@ public class MainActivity extends ComponentActivity {
         // 服务已经在跑就不要再起一次：libnode 只能 Start 一遍，重复调用会让进程直接退出
         if (portOpen()) {
             getPreferences(MODE_PRIVATE).edit().putString("mode", "local").apply();
-            showGlass("http://127.0.0.1:" + PORT + "/");
+            showGlass("http://127.0.0.1:" + PORT + "/", false);
             return;
         }
         status("正在启动本地 Node…（首次安装要解压资源，之后秒开）");
@@ -321,7 +323,7 @@ public class MainActivity extends ComponentActivity {
                     if (portOpen(300)) {
                         BootTrace.mark("Node 端口可连（第 " + i + " 次探测）");
                         getPreferences(MODE_PRIVATE).edit().putString("mode", "local").apply();
-                        showGlass("http://127.0.0.1:" + PORT + "/");
+                        showGlass("http://127.0.0.1:" + PORT + "/", false);
                         return;
                     }
                     try { Thread.sleep(100); } catch (InterruptedException ignored) { }
@@ -578,7 +580,10 @@ public class MainActivity extends ComponentActivity {
                 .putString("remoteToken", token)
                 .putString("mode", "remote")
                 .apply();
-        showGlass(target.toString());
+        // 地址没变也要重建：用户在失败页点「去设置改地址」后原样再连一次，
+        // 不重建的话界面还是旧的失败状态，看着像按钮没反应
+        glassUrl = null;
+        showGlass(target.toString(), true);
     }
     private String tailLog() {
         java.io.File f = NodeRunner.logFile(getApplicationContext());
@@ -672,18 +677,19 @@ public class MainActivity extends ComponentActivity {
      * 挂上 Compose 主界面。url 只决定 Node 服务地址，界面本身固定是 GlassApp；
      * 地址变了就重建一次（本地 127.0.0.1 ↔ 远程主机）。
      */
-    private void showGlass(final String url) {
+    private void showGlass(final String url, final boolean remote) {
         runOnUiThread(new Runnable() {
             @Override
             public void run() {
                 try {
-                    if (glass == null || !url.equals(glassUrl)) {
+                    if (glass == null || !url.equals(glassUrl) || remote != glassRemote) {
                         if (glass != null) rootView.removeView(glass);
                         BootTrace.mark("开始建 Compose 宿主");
-                        glass = com.wempkg.app.ui.GlassHost.create(MainActivity.this, url);
+                        glass = com.wempkg.app.ui.GlassHost.create(MainActivity.this, url, remote);
                         rootView.addView(glass);
                         BootTrace.mark("Compose 宿主已挂上布局树（尚未首帧）");
                         glassUrl = url;
+                        glassRemote = remote;
                     }
                     glass.setVisibility(View.VISIBLE);
                 } catch (Throwable t) {
