@@ -257,7 +257,7 @@ fun SettingsScreen(
                         val tok = remoteToken.trim().ifEmpty { Api.tokenOf(url) }
                         Native.get()?.startRemote(url, tok)
                         onToken(tok)
-                        onServerChange(Api.originOf(url, com.wempkg.app.AppPorts.REMOTE))
+                        onServerChange(Api.apiBaseOf(url, com.wempkg.app.AppPorts.REMOTE))
                     }
                 } else {
                     Spacer(Modifier.height(6.dp))

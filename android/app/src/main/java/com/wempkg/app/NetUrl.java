@@ -6,7 +6,7 @@ import java.net.URI;
  * 远程/本地地址的解析口径，唯一实现。
  *
  * 之前补端口、取 token、「要不要提示没写端口」这三件事分散在三处各写一遍
- * （Api.originOf、MainActivity.startRemote、SettingsScreen 的 lacksPort），
+ * （Api.apiBaseOf、MainActivity.startRemote、SettingsScreen 的 lacksPort），
  * 结果 beta.12 补成 3092、beta.13 改 3090 时三处只对齐了一部分，还留下 https
  * 被补端口、token 被二次编解码的问题。以后只改这里。
  *
@@ -29,6 +29,42 @@ public final class NetUrl {
         return t.contains("://") ? t : "http://" + t;
     }
 
+    /** RFC 3986 里可以直接出现在 URL 中的 ASCII 字符；其余一律百分号编码 */
+    private static final String ALLOWED =
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~:/?#[]@!$&'()*+,;=%";
+
+    /**
+     * 把地址里不能直接出现的字符（空格、中文、全角符号…）按 UTF-8 百分号编码。
+     *
+     * java.net.URI 比 android.net.Uri 严格：`192.168.1.5:3090/a b` 这类输入原来会被
+     * WebView 自己编掉，换成 URI 之后直接解析失败、被当成「地址格式不对」。
+     * 合法的地址原样返回，一个字节都不动。
+     */
+    private static String sanitize(String raw) {
+        StringBuilder sb = new StringBuilder(raw.length() + 8);
+        int i = 0;
+        while (i < raw.length()) {
+            int cp = raw.codePointAt(i);
+            int len = Character.charCount(cp);
+            if (cp < 128 && ALLOWED.indexOf((char) cp) >= 0) {
+                sb.append((char) cp);
+            } else {
+                try {
+                    byte[] bytes = new String(Character.toChars(cp)).getBytes("UTF-8");
+                    for (byte b : bytes) {
+                        int v = b & 0xFF;
+                        sb.append('%').append(Character.toUpperCase(Character.forDigit(v >> 4, 16)))
+                                .append(Character.toUpperCase(Character.forDigit(v & 0x0F, 16)));
+                    }
+                } catch (Exception e) {
+                    // getBytes("UTF-8") 不会失败；真失败了就当这个字符不存在
+                }
+            }
+            i += len;
+        }
+        return sb.toString();
+    }
+
     /**
      * 规范化成可直接交给 WebView / 拼 API 的地址：补协议、补默认端口、空路径补 "/"，
      * 保留原有 path / query / fragment。http(s) 以外、解析不出主机的返回 null。
@@ -38,7 +74,7 @@ public final class NetUrl {
         if (t.isEmpty()) return null;
         URI u;
         try {
-            u = new URI(withScheme(t));
+            u = new URI(sanitize(withScheme(t)));
         } catch (Exception e) {
             return null;
         }
@@ -64,23 +100,27 @@ public final class NetUrl {
     }
 
     /**
-     * 只要 scheme://host[:port]，丢掉 path / query —— 界面拼 /api/xxx 时用这个。
+     * 界面拼 /api/xxx 用的基址：scheme://host[:port] + 路径前缀（去掉尾斜杠）。
+     *
+     * 路径要留着：反代把服务挂在子路径（https://host/we/）时，接口也在 /we 下，
+     * 以前只留 origin 会把前缀丢掉，请求直接 404。
      * 解析不了就退回「去空白、去尾斜杠」的原文，至少不炸。
      */
-    public static String origin(String input, int defaultPort) {
+    public static String apiBase(String input, int defaultPort) {
         String full = normalizeForWeb(input, defaultPort);
         if (full == null) {
             String t = trim(input);
             while (t.endsWith("/")) t = t.substring(0, t.length() - 1);
             return t;
         }
-        int start = full.indexOf("://") + 3;
-        int slash = full.indexOf('/', start);
-        if (slash < 0) {
-            int q = full.indexOf('?', start);
-            slash = q < 0 ? -1 : q;
-        }
-        return slash < 0 ? full : full.substring(0, slash);
+        int cut = full.length();
+        int hash = full.indexOf('#');
+        if (hash >= 0 && hash < cut) cut = hash;
+        int q = full.indexOf('?');
+        if (q >= 0 && q < cut) cut = q;
+        String s = full.substring(0, cut);
+        while (s.endsWith("/")) s = s.substring(0, s.length() - 1);
+        return s;
     }
 
     /**

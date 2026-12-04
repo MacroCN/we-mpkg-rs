@@ -30,15 +30,15 @@ object Api {
     var uiToken: String = ""
 
     /**
-     * 把 "http://ip:3092/?token=abc" 拆成干净 origin（token 单独存）。
+     * 把 "http://ip:3092/?token=abc" 拆成界面拼接口用的基址（token 单独存）。
      *
      * defaultPort 必须按目标传：手机自己的 Node 是 3092（见 AppPorts.WEB），
      * 电脑端 `npm start` 是 3090（见 src/config.js 的 PORT）。补错端口比不补还糟——
      * 不补按 80 连，补错就按另一个关着的端口连，两种都是白等 connect timeout。
      *
-     * 实现在 NetUrl：补端口/token/https 规则只留一份，免得三处再飘。
+     * 实现在 NetUrl：补端口/token/https/路径前缀规则只留一份，免得三处再飘。
      */
-    fun originOf(url: String, defaultPort: Int = 3092): String = com.wempkg.app.NetUrl.origin(url, defaultPort)
+    fun apiBaseOf(url: String, defaultPort: Int = 3092): String = com.wempkg.app.NetUrl.apiBase(url, defaultPort)
 
     fun tokenOf(url: String): String = com.wempkg.app.NetUrl.token(url)
 

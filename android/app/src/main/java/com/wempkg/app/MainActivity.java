@@ -555,7 +555,7 @@ public class MainActivity extends ComponentActivity {
         // Android 16 起「本地网络保护」逐步收紧，连 192.168.x.x 属于本地网络访问；
         // 先按需申请附近设备权限，拒绝也不拦着（当前版本未强制，连不上时再提示）
         requestNearbyIfNeeded();
-        // 补协议/补端口/path/query 全部交给 NetUrl（与设置页提示、Api.originOf 同一份实现）：
+        // 补协议/补端口/path/query 全部交给 NetUrl（与设置页提示、Api.apiBaseOf 同一份实现）：
         // 没写端口按电脑端默认端口（AppPorts.REMOTE）补，但 https 不补（443 才是对的）。
         // 这里直接拿规范化后的完整 URL 解析，query 原样保留，不再有「解码后再当 encoded 塞回去」
         // 的问题——token 含 % + = 时访问码会被编坏。
