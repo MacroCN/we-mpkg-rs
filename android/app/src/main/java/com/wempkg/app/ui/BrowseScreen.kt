@@ -180,6 +180,14 @@ object BrowseStore {
     var items by mutableStateOf<List<ShopItem>?>(null)
     var total by mutableStateOf(0)
     var scrollIndex by mutableStateOf(0)
+    /**
+     * 冷启动打点只打一次。
+     *
+     * 放 remember 里会被「切页签重建 Compose」清掉，于是同一进程进两次工坊就打两条「首屏就绪」，
+     * 诊断包里两行时间差好几秒，看的人根本分不清哪条是真的。放单例里，一个进程只留一条。
+     */
+    var bootListMarked by mutableStateOf(false)
+    var bootNetMarked by mutableStateOf(false)
 }
 
 /** 详情缓存：同一张卡第二次点开秒开 */
@@ -320,6 +328,22 @@ private fun loadBrowseCache(context: android.content.Context, key: String): Pair
     }.getOrNull()
 }
 
+/**
+ * 缓存没命中时给一行原因，别再让诊断包里只剩「没有那条日志」。
+ * 只覆盖五种：没文件 / 超一天 / key 不符 / 空列表 / 读坏了。
+ */
+private fun browseCacheMissReason(context: android.content.Context, key: String): String {
+    val f = browseCacheFile(context)
+    if (!f.exists()) return "文件不存在"
+    if (System.currentTimeMillis() - f.lastModified() > 24 * 60 * 60 * 1000L) return "超过一天"
+    val root = runCatching { JSONObject(f.readText()) }.getOrNull() ?: return "解析失败"
+    val saved = root.optString("key")
+    if (saved != key) return "key 不符（缓存 $saved，本次 $key）"
+    val arr = root.optJSONArray("items")
+    if (arr == null || arr.length() == 0) return "空列表"
+    return "内容不可用"
+}
+
 /** 工坊：大图双列卡片 + 排序 + 完整筛选（与网页版一致） */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -329,8 +353,6 @@ fun BrowseScreen() {
     var error by remember { mutableStateOf<String?>(null) }
     // 冷启动时本地 Node 还没起来：这不算错误，是「正在初始化」，等后端就绪自动刷新一次
     var warming by remember { mutableStateOf(false) }
-    // 冷启动计时只打第一条列表的结果，后续刷新不重复刷日志
-    var bootListMarked by remember { mutableStateOf(false) }
     // 分组在单例里：悬浮筛选层画在内容层之上，需要共用同一份
     val groups = BrowseStore.groups
     val picked = BrowseStore.picked
@@ -482,14 +504,24 @@ fun BrowseScreen() {
     // 冷启动先把上次的第一页铺上，后台再刷新。放在列表请求那段之前，保证它先跑。
     LaunchedEffect(Unit) {
         if (BrowseStore.items != null || !isDefaultPicked(picked)) return@LaunchedEffect
-        val hit = loadBrowseCache(context, browseCacheKey()) ?: return@LaunchedEffect
+        val key = browseCacheKey()
+        val hit = loadBrowseCache(context, key)
+        if (hit == null) {
+            // 没命中也要留一行：以前这里静默返回，诊断包里只看到「首屏慢」，分不清是没缓存还是缓存不能用
+            BootTrace.mark("工坊首屏无缓存：${browseCacheMissReason(context, key)}")
+            return@LaunchedEffect
+        }
         items = hit.second
         total = hit.first
         BrowseStore.items = items
         BrowseStore.total = total
         BrowseStore.itemsFromDisk = true
         loading = false
-        BootTrace.mark("工坊首屏列表来自磁盘缓存（${items.size} 条，后台刷新中）")
+        // 用户这时候已经能看见列表了，就绪就该记在这里；记到后面那次网络刷新上会凭空多出十几秒
+        if (!BrowseStore.bootListMarked) {
+            BrowseStore.bootListMarked = true
+            BootTrace.mark("工坊首屏列表就绪（${items.size} 条，来自磁盘缓存）")
+        }
     }
 
     // 悬浮层画在最外层（在玻璃源之上才折射得到背景），那边改条件后只推一个计数过来
@@ -550,8 +582,8 @@ fun BrowseScreen() {
                 }
                 BrowseStore.itemsFromDisk = false
                 warming = false
-                if (!bootListMarked) {
-                    bootListMarked = true
+                if (!BrowseStore.bootListMarked) {
+                    BrowseStore.bootListMarked = true
                     BootTrace.mark("工坊列表返回空，保留上次 ${items.size} 条")
                 }
             } else {
@@ -566,9 +598,13 @@ fun BrowseScreen() {
                 if (store.page == 1 && isDefaultPicked(picked) && fetched.isNotEmpty()) {
                     saveBrowseCache(context, browseCacheKey(), total, fetched)
                 }
-                if (!bootListMarked) {
-                    bootListMarked = true
-                    BootTrace.mark("工坊首屏列表就绪（${fetched.size} 条）")
+                if (!BrowseStore.bootListMarked) {
+                    BrowseStore.bootListMarked = true
+                    BootTrace.mark("工坊首屏列表就绪（${fetched.size} 条，来自网络）")
+                } else if (!BrowseStore.bootNetMarked) {
+                    // 缓存已经先铺过一屏，这条只说明「网络数据到了」，别和首屏就绪混在一起
+                    BrowseStore.bootNetMarked = true
+                    BootTrace.mark("工坊列表首次网络刷新完成（${fetched.size} 条）")
                 }
                 // warning 只是「这次抓取有点异常」，不能当致命错误弹大卡片（筛选无结果也会走到这里）
                 warning = res.str("warning").ifEmpty { null }

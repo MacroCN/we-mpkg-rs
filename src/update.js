@@ -399,6 +399,22 @@ async function check({ force = false, channel = 'stable', current: clientVersion
         error = require('./errors').humanizeMessage(e2) || require('./errors').humanizeMessage(e1);
       }
     }
+    // 预发布被清空（beta 收尾后只留正式版）时不能把装着 beta 的人晾在旧包上：
+    // 他们的 versionName 带 "-"，channel 上面已被强制成 beta，永远走不到 stable 分支，
+    // 于是稳稳地回一句「已最新」——诊断包里 3.2.14-beta.8 就是这么卡住的。
+    // 回落到正式版即可：compare('3.2.14', '3.2.14-beta.8') > 0，isNewer 会判成有更新。
+    if (!release) {
+      const st = feedCache ? newest(feedCache.filter((r) => !r.prerelease)) : null;
+      if (st) {
+        release = st;
+        error = null;
+      } else {
+        try {
+          release = await fetchStable();
+          error = null;
+        } catch { /* 回落也失败：保留原 error，至少界面能说清为什么 */ }
+      }
+    }
   }
 
   let stableLatest = null;
@@ -454,4 +470,4 @@ async function check({ force = false, channel = 'stable', current: clientVersion
   return data;
 }
 
-module.exports = { check, currentVersion, compare, pickAssets, normSha };
+module.exports = { check, currentVersion, compare, isNewer, pickAssets, normSha };
