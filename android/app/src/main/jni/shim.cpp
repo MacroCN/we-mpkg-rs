@@ -8,6 +8,7 @@
 #include <unistd.h>
 #include <limits.h>
 #include <pthread.h>
+#include <time.h>
 #include <android/log.h>
 
 #include "node.h"
@@ -104,6 +105,16 @@ Java_com_wempkg_app_NodeRunner_startNode(JNIEnv *env, jclass clazz,
         env->ReleaseStringUTFChars(logPath, lp);
         if (log_fp == NULL) {
             __android_log_write(ANDROID_LOG_ERROR, LOGTAG, "cannot open log file");
+        } else {
+            // 每行不带时间的话，诊断包里十几次启动的 node 日志只能靠内容猜先后
+            char stamp[32];
+            time_t now = time(NULL);
+            struct tm tmv;
+            localtime_r(&now, &tmv);
+            strftime(stamp, sizeof(stamp), "%Y-%m-%d %H:%M:%S", &tmv);
+            char line[96];
+            snprintf(line, sizeof(line), "[jni] boot %s pid=%d", stamp, (int) getpid());
+            emit(line);
         }
     }
 

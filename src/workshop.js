@@ -379,16 +379,63 @@ function resetWebLogin() {
   loginChecked = false;
   net.setLoginCookie('');
 }
+
+/**
+ * 创意工坊请求闸门：同一时刻只放一条上游请求出去。
+ *
+ * 账号 cookie 只有一份，两个请求前后脚打到 steamcommunity.com，Steam 很容易直接回一个
+ * 「解析不到任何条目」的空页。beta.8 诊断包里 13:02 那次首屏 0 条就是这么来的：
+ * filters 的后台刷新和 browse 在 20ms 内各打了一次，browse 被拦成了空列表。
+ *
+ * maxWaitMs 是「最多等别人多久」：等不到也放行，宁可偶发并发，也不要让用户卡在加载中。
+ */
+let workshopBusy = false;
+const workshopWaiters = [];
+function acquireWorkshop(maxWaitMs = 10000) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const release = () => {
+      workshopBusy = false;
+      const next = workshopWaiters.shift();
+      if (next) next();
+    };
+    const grant = () => {
+      if (settled) return;
+      settled = true;
+      workshopBusy = true;
+      resolve(release);
+    };
+    if (!workshopBusy) return grant();
+    const waiter = () => grant();
+    workshopWaiters.push(waiter);
+    setTimeout(() => {
+      if (settled) return;
+      const i = workshopWaiters.indexOf(waiter);
+      if (i >= 0) workshopWaiters.splice(i, 1);
+      grant();
+    }, Math.max(0, maxWaitMs));
+  });
+}
+
+async function withWorkshopLock(fn) {
+  const release = await acquireWorkshop();
+  try {
+    return await fn();
+  } finally {
+    release();
+  }
+}
+
 async function browseHtmlOnce(opts) {
   const url = buildBrowseUrl(opts);
-  const html = await net.getText(url, {
+  const html = await withWorkshopLock(() => net.getText(url, {
     timeout: 20000,
     retries: 0,
     headers: {
       Cookie: net.steamCookie({ anon: !!opts.anon }),
       'Accept-Language': opts.lang === 'en' ? 'en-US,en;q=0.9' : 'zh-CN,zh;q=0.9,en;q=0.8',
     },
-  });
+  }));
   const parsed = parseBrowseHtml(html);
   const hints = parsed.items;
   if (!hints.length) {
@@ -480,7 +527,7 @@ async function browseApi(opts) {
     if (sort === 'trend') fields.push(`days=${trendDays(days)}`);
     for (const t of tagList) fields.push(`requiredtags[]=${encodeURIComponent(t)}`);
 
-    const text = await net.postForm('https://api.steampowered.com/IPublishedFileService/QueryFiles/v1/', fields, { timeout: 25000, retries: 0 });
+    const text = await withWorkshopLock(() => net.postForm('https://api.steampowered.com/IPublishedFileService/QueryFiles/v1/', fields, { timeout: 25000, retries: 0 }));
     const data = JSON.parse(text);
     const resp = (data && data.response) || {};
     if (resp.total) total = Math.max(total, resp.total);
@@ -754,7 +801,7 @@ function buildFilterLabels(enGroups, zhGroups) {
 async function fetchFilterPage(lang) {
   await ensureWebLogin(undefined);
   const cookie = net.steamCookie().replace(/Steam_Language=[^;]*/, `Steam_Language=${lang}`);
-  const html = await net.getText(
+  const html = await withWorkshopLock(() => net.getText(
     `https://steamcommunity.com/app/${APP_ID}/workshop/?l=${lang}`,
     {
       timeout: 25000,
@@ -764,7 +811,7 @@ async function fetchFilterPage(lang) {
         'Accept-Language': lang === 'english' ? 'en-US,en;q=0.9' : 'zh-CN,zh;q=0.9',
       },
     },
-  );
+  ));
   return extractFilterGroups(html);
 }
 

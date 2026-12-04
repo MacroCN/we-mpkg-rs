@@ -623,11 +623,30 @@ fun SettingsScreen(
                         busy = true
                         scope.launch {
                             val cur = com.wempkg.app.BuildConfig.VERSION_NAME
-                            val res = runCatching {
-                                Api.get("/api/update/check?force=1&channel=" + channel + "&current=" + cur)
+                            // 不能用 runCatching：它会把「离开页面导致协程被取消」抛的 CancellationException 一起吞掉，
+                            // 于是用户切走页面被记成「本地服务不可达」（beta.8 诊断包 13:03 那条就是这么来的）
+                            val res = try {
+                                Result.success(Api.get("/api/update/check?force=1&channel=" + channel + "&current=" + cur))
+                            } catch (c: kotlinx.coroutines.CancellationException) {
+                                throw c
+                            } catch (e: Exception) {
+                                Result.failure(e)
                             }
                             val r = res.getOrNull()
-                            if (r == null) Logx.e("update", "检查更新失败（本地服务不可达）", res.exceptionOrNull())
+                            val ex = res.exceptionOrNull()
+                            // 服务端要现查 GitHub，弱网下会比客户端的读超时更慢：超时要单独说清，别混成「连不上」
+                            val timedOut = ex != null && (
+                                ex is java.net.SocketTimeoutException ||
+                                    ex.cause is java.net.SocketTimeoutException ||
+                                    ex.message?.contains("timed out", true) == true
+                                )
+                            if (r == null) {
+                                Logx.e(
+                                    "update",
+                                    if (timedOut) "检查更新超时（服务端在查 GitHub）" else "检查更新失败（本地服务不可达）",
+                                    ex,
+                                )
+                            }
                             val apk = r?.objOf("release")?.objOf("assets")?.objOf("apk")
                             // 附件直链没探通时不把用户往一个可能 404 的链接上引，改走「下载页」
                             val unverified = r?.optBoolean("apkUnverified", false) == true
@@ -637,7 +656,10 @@ fun SettingsScreen(
                             } else null
                             val err = r?.str("error") ?: ""
                             updateMsg = when {
-                                r == null -> t("✘ 检查失败：连不上本地服务","✘ Check failed: local service unreachable")
+                                r == null -> if (timedOut)
+                                    t("✘ 检查超时：本地服务正在查 GitHub，稍后再试","✘ Check timed out: the local service is querying GitHub, try again later")
+                                else
+                                    t("✘ 检查失败：连不上本地服务","✘ Check failed: local service unreachable")
                                 err.isNotEmpty() -> t("✘ 检查失败：","✘ Check failed: ") + err
                                 r.optBoolean("hasUpdate", false) && apk == null ->
                                     t("发现 ","Update available: ") + r.str("latest") + t("，但该版本没有 APK 包"," but no APK asset")
