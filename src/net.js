@@ -8,6 +8,8 @@ const http = require('http');
 const https = require('https');
 const tls = require('tls');
 const { URL } = require('url');
+const fs = require('fs');
+const path = require('path');
 const { config, effectiveProxy } = require('./config');
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
@@ -50,6 +52,45 @@ let loginCookie = '';
 
 function setLoginCookie(cookie) {
   loginCookie = String(cookie || '');
+}
+
+/**
+ * 网络 trace（诊断模式）：只记「哪个域名、多久、什么状态、走了哪条路」，不记 URL 参数、
+ * 不记 body / Cookie / 响应内容——这些才是真正的隐私，而且对定位超时也没用。
+ *
+ * 开关走文件而不是环境变量：libwempkg-node.so 是预编译的，JNI 签名不能加参数，
+ * App 侧开诊断模式时在 .cache/diag-on 建文件，这边 5 秒缓存一次判定。
+ */
+let diagCache = { at: 0, on: false };
+
+function diagOn() {
+  const now = Date.now();
+  if (now - diagCache.at < 5000) return diagCache.on;
+  let on = false;
+  try { on = fs.existsSync(path.join(config.CACHE_DIR, 'diag-on')); } catch { /* ignore */ }
+  diagCache = { at: now, on };
+  return on;
+}
+
+function traceReq(on, urlStr, t0, status, attempt, proxy, err, method) {
+  if (!on) return;
+  try {
+    const u = new URL(urlStr);
+    const rec = {
+      t: new Date().toISOString(),
+      host: u.hostname,
+      path: u.pathname,
+      method: method || 'GET',
+      ms: Date.now() - t0,
+      status: status || 0,
+      attempt,
+      proxy: proxy ? (proxy.host + ':' + proxy.port) : 'direct',
+    };
+    if (err) { rec.err = String(err && err.message || err).slice(0, 200); rec.code = err && err.code || ''; }
+    fs.mkdirSync(config.LOG_DIR, { recursive: true });
+    const day = rec.t.slice(0, 10);
+    fs.appendFileSync(path.join(config.LOG_DIR, `net-${day}.log`), JSON.stringify(rec) + '\n');
+  } catch { /* 诊断日志绝不能影响请求本身 */ }
 }
 
 /** 当前请求是否带上了账号登录态 */
@@ -201,6 +242,8 @@ function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
  * 发起请求，返回 { status, headers, body(Buffer), url }
  */
 async function request(urlStr, opts = {}) {
+  const diag = diagOn();
+  const t0 = Date.now();
   const retries = opts.retries === undefined ? 1 : opts.retries;
   // 显式传 proxy:null 可强制直连；本机回环地址一律直连（代理对 127.0.0.1 只会返回 502）
   let host = '';
@@ -235,7 +278,10 @@ async function request(urlStr, opts = {}) {
       cur = await requestOnce(next, { ...opts, headers, method, body: method === 'GET' ? null : opts.body }, proxy);
       redirects++;
     }
-    if (cur.status >= 200 && cur.status < 300) return cur;
+    if (cur.status >= 200 && cur.status < 300) {
+      traceReq(diag, urlStr, t0, cur.status, attempt, proxy, null, opts.method);
+      return cur;
+    }
     lastErr = new Error(`HTTP ${cur.status} ${urlStr}`);
     if (cur.status >= 400 && cur.status < 500) break;
   }
@@ -244,12 +290,16 @@ async function request(urlStr, opts = {}) {
   if (proxy && process.platform === 'android' && !opts._directRetry) {
     try {
       const res = await requestOnce(urlStr, opts, null);
-      if (res.status >= 200 && res.status < 300) return res;
+      if (res.status >= 200 && res.status < 300) {
+        traceReq(diag, urlStr, t0, res.status, retries + 1, null, null, opts.method);
+        return res;
+      }
       lastErr = new Error(`HTTP ${res.status} ${urlStr}`);
     } catch (e) {
       lastErr = lastErr || e;
     }
   }
+  traceReq(diag, urlStr, t0, 0, retries, proxy, lastErr, opts.method);
   throw lastErr || new Error(`request failed: ${urlStr}`);
 }
 

@@ -1,0 +1,119 @@
+package com.wempkg.app
+
+import android.util.Log
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+/**
+ * 统一落盘日志。
+ *
+ * 分级策略（宁可少记，也不要让日志自己变成负担）：
+ *   - 正式版：只写 warn/error（崩溃、任务失败、存储/网络异常），量极小，同步写盘不心疼
+ *   - beta/debug/用户手动开诊断模式：额外写 info（Node 生命周期、启动打点、登录事件）
+ *
+ * 轮转：单文件 4MB，保留 3 份（app.log / .1 / .2 / .3），最旧的删掉。
+ * Node 进程自己的 node.log 在 NodeRunner 启动前轮转，见 NodeRunner.rotateNodeLog。
+ */
+object Logx {
+    private const val MAX_BYTES = 4L * 1024 * 1024
+    private const val KEEP = 3
+    private const val NAME = "app.log"
+
+    @Volatile
+    private var dirFile: File? = null
+
+    /** info 级是否落盘；warn/error 永远落盘 */
+    @Volatile
+    var verbose: Boolean = false
+        private set
+
+    private val lock = Any()
+    private val fmt = SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US)
+
+    fun init(base: File, verboseOn: Boolean) {
+        val d = File(base, "logs")
+        runCatching { d.mkdirs() }
+        dirFile = d
+        verbose = verboseOn
+        if (verboseOn) i("app", "日志已启动 verbose=true（" + BuildConfig.VERSION_NAME + "）")
+    }
+
+    fun setVerbose(on: Boolean) {
+        verbose = on
+    }
+
+    fun i(tag: String, msg: String) {
+        if (verbose) write('I', tag, msg, null)
+    }
+
+    fun w(tag: String, msg: String, tr: Throwable? = null) = write('W', tag, msg, tr)
+
+    fun e(tag: String, msg: String, tr: Throwable? = null) = write('E', tag, msg, tr)
+
+    fun dir(): File? = dirFile
+
+    fun file(): File? = dirFile?.let { File(it, NAME) }
+
+    private fun write(level: Char, tag: String, msg: String, tr: Throwable?) {
+        runCatching {
+            when (level) {
+                'I' -> Log.i(tag, msg)
+                'W' -> Log.w(tag, msg)
+                else -> Log.e(tag, msg, tr)
+            }
+        }
+        val d = dirFile ?: return
+        val line = buildString(96) {
+            append(fmt.format(Date()))
+            append(' ')
+            append(level)
+            append('/')
+            append(tag)
+            append(' ')
+            append(msg)
+            if (tr != null) {
+                append('\n')
+                append(runCatching { Log.getStackTraceString(tr) }.getOrDefault(""))
+            }
+            append('\n')
+        }
+        runCatching {
+            synchronized(lock) {
+                val f = File(d, NAME)
+                if (f.length() + line.length > MAX_BYTES) rotate(d, NAME, KEEP)
+                f.appendText(line)
+            }
+        }
+    }
+
+    /** name -> name.1 -> name.2 ...，超出 keep 的丢掉 */
+    fun rotate(d: File, name: String, keep: Int) {
+        runCatching {
+            File(d, "$name.$keep").delete()
+            for (i in keep - 1 downTo 1) {
+                val from = File(d, "$name.$i")
+                if (from.exists()) from.renameTo(File(d, "$name.${i + 1}"))
+            }
+            File(d, name).renameTo(File(d, "$name.1"))
+        }
+    }
+
+    /** 读日志尾部（崩溃/ANR dump 用），最多 maxLines 行、maxBytes 字节 */
+    fun tail(maxLines: Int = 200, maxBytes: Int = 128 * 1024): String {
+        val f = file() ?: return ""
+        if (!f.exists()) return ""
+        return runCatching {
+            val len = f.length()
+            val start = if (len > maxBytes) len - maxBytes else 0L
+            java.io.RandomAccessFile(f, "r").use { raf ->
+                raf.seek(start)
+                val buf = ByteArray((len - start).toInt())
+                raf.readFully(buf)
+                val lines = String(buf, Charsets.UTF_8).split('\n')
+                lines.takeLast(maxLines).joinToString("\n")
+            }
+        }.getOrDefault("")
+    }
+}

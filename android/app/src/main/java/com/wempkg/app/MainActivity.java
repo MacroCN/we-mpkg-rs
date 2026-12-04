@@ -182,6 +182,68 @@ public class MainActivity extends ComponentActivity {
                     @Override public void run() { requestStorage(); }
                 });
             }
+
+            @Override public boolean diagMode() {
+                return new File(getFilesDir(), ".diag").exists();
+            }
+
+            @Override public String setDiagMode(boolean on) {
+                try {
+                    File flag = new File(getFilesDir(), ".diag");
+                    // Node 侧网络 trace 靠这个文件判断，路径要和 config.CACHE_DIR 对上
+                    File nodeFlag = new File(NodeRunner.projectDir(MainActivity.this), ".cache/diag-on");
+                    if (on) {
+                        if (!flag.exists()) flag.createNewFile();
+                        File parent = nodeFlag.getParentFile();
+                        if (parent != null && !parent.exists()) parent.mkdirs();
+                        if (!nodeFlag.exists()) nodeFlag.createNewFile();
+                        Logx.INSTANCE.setVerbose(true);
+                        PerfSampler.INSTANCE.start(MainActivity.this);
+                        Logx.INSTANCE.i("diag", "诊断模式开启");
+                        return "✔ 诊断模式已开启（网络与性能记录立即生效）";
+                    }
+                    flag.delete();
+                    nodeFlag.delete();
+                    Logx.INSTANCE.i("diag", "诊断模式关闭");
+                    PerfSampler.INSTANCE.stop();
+                    Logx.INSTANCE.setVerbose(false);
+                    return "✔ 诊断模式已关闭";
+                } catch (Throwable t) {
+                    Logx.INSTANCE.e("diag", "切换诊断模式失败", t);
+                    return "✘ 切换失败：" + t.getMessage();
+                }
+            }
+
+            @Override public String exportDiagnostics() {
+                new Thread(new Runnable() {
+                    @Override public void run() {
+                        try {
+                            final File zip = DiagExport.INSTANCE.build(MainActivity.this);
+                            runOnUiThread(new Runnable() {
+                                @Override public void run() { shareDiag(zip); }
+                            });
+                        } catch (final Throwable t) {
+                            Logx.INSTANCE.e("diag", "打包诊断包失败", t);
+                            runOnUiThread(new Runnable() {
+                                @Override public void run() {
+                                    android.widget.Toast.makeText(MainActivity.this,
+                                            "导出失败：" + t.getMessage(), android.widget.Toast.LENGTH_LONG).show();
+                                }
+                            });
+                        }
+                    }
+                }, "diag-export").start();
+                return "正在打包日志…";
+            }
+
+            @Override public String clearLogs() {
+                try {
+                    DiagExport.INSTANCE.clearLogs(MainActivity.this);
+                    return "✔ 日志已清空";
+                } catch (Throwable t) {
+                    return "✘ 清空失败：" + t.getMessage();
+                }
+            }
         });
 
         // 冷启动只决定「连本地还是连远程」；其余状态（模式/凭据/目录）都在 Compose 设置页里改。
@@ -192,6 +254,26 @@ public class MainActivity extends ComponentActivity {
         } else {
             showGlass(initialUrl());
             startLocal();
+        }
+    }
+
+    /** 诊断包分享：必须带 ClipData，否则部分接收方拿不到临时读权限 */
+    private void shareDiag(File zip) {
+        try {
+            Uri uri = DiagProvider.uriFor(zip);
+            Intent send = new Intent(Intent.ACTION_SEND);
+            send.setType("application/zip");
+            send.putExtra(Intent.EXTRA_STREAM, uri);
+            send.putExtra(Intent.EXTRA_SUBJECT, "we-mpkg-rs 诊断包");
+            send.setClipData(android.content.ClipData.newRawUri("diag", uri));
+            send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            Intent chooser = Intent.createChooser(send, "导出诊断包");
+            chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            startActivity(chooser);
+        } catch (Throwable t) {
+            Logx.INSTANCE.e("diag", "拉起分享失败", t);
+            android.widget.Toast.makeText(this, "分享失败：" + t.getMessage(),
+                    android.widget.Toast.LENGTH_LONG).show();
         }
     }
 

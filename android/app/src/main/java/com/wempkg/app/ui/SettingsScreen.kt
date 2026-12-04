@@ -75,6 +75,9 @@ fun SettingsScreen(
     var guardCode by remember { mutableStateOf("") }
     var tokenText by remember { mutableStateOf("") }
     var hint by remember { mutableStateOf<String?>(null) }
+    // 诊断：开关状态从原生侧读（以 files/.diag 是否存在为准），不另存一份
+    var diagOn by remember { mutableStateOf(Native.get()?.diagMode() == true) }
+    var diagMsg by remember { mutableStateOf<String?>(null) }
     // 各面板自己的提示：之前都塞进 hint，导致「输出目录已改」跑到 Steam 账号卡片里
     var dirMsg by remember { mutableStateOf<String?>(null) }
     var cacheMsg by remember { mutableStateOf<String?>(null) }
@@ -717,6 +720,43 @@ fun SettingsScreen(
                             color = Glass.InkDim, fontSize = 10.sp,
                         )
                     }
+                }
+            }
+
+            GlassPanel(Modifier.fillMaxWidth(), padding = PaddingValues(16.dp)) {
+                SectionTitle(t("诊断","Diagnostics"))
+                Text(
+                    t(
+                        "开启后记录网络耗时、启动时间线和性能采样，用于排查卡顿、耗电与下载失败；会增加耗电和日志体积，只在排查问题时开。",
+                        "Records network timings, startup trace and perf samples for diagnosing jank, battery drain and download failures. Costs extra battery and log space — enable only while diagnosing.",
+                    ),
+                    color = Glass.InkFaint, fontSize = 11.sp,
+                )
+                Spacer(Modifier.height(10.dp))
+                InfoRow(t("诊断模式","Diagnostic mode"), if (diagOn) t("开启","On") else t("关闭","Off"))
+                Spacer(Modifier.height(6.dp))
+                GlassButton(if (diagOn) t("关闭诊断模式","Turn off") else t("开启诊断模式","Turn on")) {
+                    val host = Native.get()
+                    if (host == null) {
+                        diagMsg = t("当前环境不支持","Not supported here")
+                    } else {
+                        diagMsg = host.setDiagMode(!diagOn)
+                        diagOn = host.diagMode()
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                GlassButton(t("导出诊断包","Export diagnostics")) {
+                    val host = Native.get()
+                    diagMsg = host?.exportDiagnostics() ?: t("当前环境不支持","Not supported here")
+                }
+                Spacer(Modifier.height(8.dp))
+                GlassButton(t("清空日志","Clear logs")) {
+                    val host = Native.get()
+                    diagMsg = host?.clearLogs() ?: t("当前环境不支持","Not supported here")
+                }
+                diagMsg?.let {
+                    Spacer(Modifier.height(8.dp))
+                    Text(it, color = Glass.InkDim, fontSize = 11.sp)
                 }
             }
 
