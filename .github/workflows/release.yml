@@ -85,21 +85,31 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      # 预编译原生库（libnode 等）来自 release 附件，按附件版本做 key
+      # 预编译原生库（libnode 等）来自 release 附件，按附件版本做 key。
+      # v2 起包里带 include/node：JNI 桥改为在本流水线现场编译（见下一步），
+      # 不再直接用包里那份快照——否则 shim 一加参数（logPath / nativeLibDir / publicDownloads）
+      # 旧 .so 就静默按老签名取值，node.log 写不出来都没有报错。
       - name: Cache prebuilt native libraries
         uses: actions/cache@v5
         with:
           path: .cache/native-prebuilt
-          key: native-prebuilt-v1-${{ runner.os }}
+          key: native-prebuilt-v2-${{ runner.os }}
 
       - name: Fetch prebuilt native libraries
         run: |
-          mkdir -p .cache/native-prebuilt android/app/src/main/jniLibs
-          if [ ! -s .cache/native-prebuilt/native.tar.gz ]; then
-            curl -L --retry 3 -o .cache/native-prebuilt/native.tar.gz \
-              https://github.com/MacroCN/we-mpkg-rs/releases/download/android-node-prebuilt-v1/android-node-prebuilt-v1.tar.gz
+          set -e
+          mkdir -p .cache/native-prebuilt android/app/src/main/jniLibs/arm64-v8a
+          FILE="android-node-prebuilt-v2.tar.gz"
+          if [ ! -s ".cache/native-prebuilt/$FILE" ]; then
+            curl -L --retry 3 -o ".cache/native-prebuilt/$FILE" \
+              "https://github.com/MacroCN/we-mpkg-rs/releases/download/android-node-prebuilt-v2/$FILE"
           fi
-          tar -xzf .cache/native-prebuilt/native.tar.gz -C android/app/src/main/jniLibs
+          # 校验和始终跑：缓存里的文件被污染也能当场发现
+          echo "F139A3BE1CE7D0D530902A270EB6B84480F2B203760BF128BABFB21363A04527  .cache/native-prebuilt/$FILE" | sha256sum -c -
+          rm -rf .cache/native-prebuilt/vendor
+          mkdir -p .cache/native-prebuilt/vendor
+          tar -xzf ".cache/native-prebuilt/$FILE" -C .cache/native-prebuilt/vendor
+          cp .cache/native-prebuilt/vendor/arm64-v8a/*.so android/app/src/main/jniLibs/arm64-v8a/
           ls -lh android/app/src/main/jniLibs/arm64-v8a
 
       # 只 strip libc++_shared.so。
@@ -116,6 +126,24 @@ jobs:
             after=$(stat -c%s "$f")
             echo "$lib: $before -> $after bytes"
           done
+
+      # JNI 桥必须用仓库里的 shim.cpp 现编，理由见上面 Cache 那段的注释。
+      # 头文件来自预编译包的 include/node，与本机 build-apk.ps1 第 [2/5] 步是同一套参数。
+      - name: Compile JNI shim (arm64)
+        run: |
+          set -e
+          TOOLCHAIN="$ANDROID_HOME/ndk/${ANDROID_NDK_VERSION}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          JNI=android/app/src/main/jniLibs/arm64-v8a
+          "$TOOLCHAIN/clang++" --target=aarch64-linux-android24 \
+            -shared -fPIC -O2 -std=c++17 \
+            -I .cache/native-prebuilt/vendor/include/node \
+            -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384 \
+            android/app/src/main/jni/shim.cpp \
+            -o "$JNI/libwempkg-node.so" \
+            -L "$JNI" -lnode -llog -landroid
+          # 架构自检：错架构的库打进 APK 只会在安装/启动时炸，这里提前拦住
+          "$TOOLCHAIN/llvm-readelf" -h "$JNI/libwempkg-node.so" | grep -E 'Class:|Machine:'
+          ls -lh "$JNI/libwempkg-node.so"
 
       - name: Cache Android ffmpeg
         uses: actions/cache@v5

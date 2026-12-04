@@ -96,8 +96,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import android.content.Intent
@@ -170,6 +172,8 @@ object BrowseStore {
     var filtersJson by mutableStateOf<JSONObject?>(null)
     var filtersAt by mutableStateOf(0L)
     var filtersBase by mutableStateOf("")
+    /** 有一次 /api/filters 正在飞：这期间页面重建不再叠一次同样的请求，等它回来自然就更新了 */
+    var filtersLoading by mutableStateOf(false)
     /** 悬浮层改过条件后自增：工坊页收到就重拉列表 */
     var changedTick by mutableStateOf(0)
     /** 列表缓存：从任务/成品页切回来时直接复用，不重新请求（要新数据就下拉刷新） */
@@ -189,6 +193,15 @@ private const val AGE_DEFAULT = "Everyone"
  * 过期了才重新请求一次，免得每次切回工坊都白打一遍接口。
  */
 private const val FiltersTTL = 30L * 60 * 1000
+
+/**
+ * 磁盘里那份首屏列表多久算「还新鲜」。
+ *
+ * 冷启动的 /api/browse 要跨境打一次 Steam，实测 6~12 秒；而界面 77ms 就把磁盘那份铺上了。
+ * 十分钟内列表几乎不会变，干脆不再打这一枪：省掉一整轮跨境请求和随之而来的列表跳动。
+ * 下拉刷新、改筛选、翻页都会走 tick++ 绕开这里，用户想立刻要新的随时能给。
+ */
+private const val BrowseFreshMs = 10L * 60 * 1000
 
 /**
  * 首屏列表磁盘缓存。
@@ -240,6 +253,13 @@ private suspend fun saveBrowseCache(
         }
         browseCacheFile(context).writeText(root.toString())
     }
+}
+
+/** 磁盘那份首屏列表有多旧（毫秒）；文件不存在就当作无穷旧，让调用方照常刷新 */
+private fun browseCacheAgeMs(context: android.content.Context): Long {
+    val f = browseCacheFile(context)
+    if (!f.exists()) return Long.MAX_VALUE
+    return System.currentTimeMillis() - f.lastModified()
 }
 
 private fun loadBrowseCache(context: android.content.Context, key: String): Pair<Int, List<ShopItem>>? {
@@ -351,8 +371,10 @@ fun BrowseScreen() {
         val now = System.currentTimeMillis()
         // 内存里这份还新鲜、服务端也没换：直接放行首屏，不再读盘、不再请求。
         // 不拦这一下的话，每次从别的页签切回工坊都会重打一次 /api/filters 再写一次盘。
+        // 另外「上一次请求还在飞」时也别再发一次：等它回来会自己 applyFilters，
+        // 否则弱网下首刷要 2~3 秒，这期间的页面重建会叠出第二、第三个同样的请求。
         if (BrowseStore.groups.isNotEmpty() && BrowseStore.filtersBase == Api.base &&
-            now - BrowseStore.filtersAt in 0 until FiltersTTL
+            (BrowseStore.filtersLoading || now - BrowseStore.filtersAt in 0 until FiltersTTL)
         ) {
             filtersReady = true
             return@LaunchedEffect
@@ -370,32 +392,42 @@ fun BrowseScreen() {
             filtersReady = true
             BootTrace.mark("filters 命中本地缓存，首屏放行")
         }
-        runCatching {
-            // 服务端有缓存时会先回上次的分组并标 stale=1，同时自己后台刷新。
-            // 这里在空闲时补拉两次：拿到新分组就覆盖，拿不到就继续用旧的，不挡界面。
-            var tries = 0
-            while (true) {
-                val touchAtRequest = BrowseStore.pickedTouch
-                val res = Api.get("/api/filters")
-                // 请求在飞的这段时间用户可能点过筛选：动过就只换分组，不重跑默认勾选搬运
-                applyFilters(res, BrowseStore.pickedTouch == touchAtRequest)
-                val raw = res.toString()
-                // 内容没变就不写盘：切页签回来这条路径一天要走上百次，省掉重复的 IO
-                if (prefs.getString("filters_json", null) != raw) {
-                    runCatching { prefs.edit().putString("filters_json", raw).apply() }
+        BrowseStore.filtersLoading = true
+        try {
+            // 分组是全进程共用的，而 LaunchedEffect 在离开工坊页时会被取消：
+            // 不用 NonCancellable 的话，切页签会把刚发出的请求连同结果一起丢掉，
+            // 切回来又发一次——弱网下就是日志里那对「命中缓存 + 网络刷新完成」的来源。
+            withContext(NonCancellable) {
+                runCatching {
+                    // 服务端有缓存时会先回上次的分组并标 stale=1，同时自己后台刷新。
+                    // 这里在空闲时补拉两次：拿到新分组就覆盖，拿不到就继续用旧的，不挡界面。
+                    var tries = 0
+                    while (true) {
+                        val touchAtRequest = BrowseStore.pickedTouch
+                        val res = Api.get("/api/filters")
+                        // 请求在飞的这段时间用户可能点过筛选：动过就只换分组，不重跑默认勾选搬运
+                        applyFilters(res, BrowseStore.pickedTouch == touchAtRequest)
+                        val raw = res.toString()
+                        // 内容没变就不写盘：切页签回来这条路径一天要走上百次，省掉重复的 IO
+                        if (prefs.getString("filters_json", null) != raw) {
+                            runCatching { prefs.edit().putString("filters_json", raw).apply() }
+                        }
+                        BrowseStore.filtersJson = res
+                        BrowseStore.filtersAt = System.currentTimeMillis()
+                        BrowseStore.filtersBase = Api.base
+                        val stale = res.optBoolean("stale", false)
+                        BootTrace.mark(
+                            if (stale) "filters 返回缓存分组（后台刷新中，第 ${tries + 1} 次）"
+                            else "filters 网络刷新完成（用户已交互=${BrowseStore.pickedTouch != touchAtRequest}）"
+                        )
+                        if (!stale || tries >= 2) break
+                        tries++
+                        delay(if (tries == 1) 6_000L else 20_000L)
+                    }
                 }
-                BrowseStore.filtersJson = res
-                BrowseStore.filtersAt = System.currentTimeMillis()
-                BrowseStore.filtersBase = Api.base
-                val stale = res.optBoolean("stale", false)
-                BootTrace.mark(
-                    if (stale) "filters 返回缓存分组（后台刷新中，第 ${tries + 1} 次）"
-                    else "filters 网络刷新完成（用户已交互=${BrowseStore.pickedTouch != touchAtRequest}）"
-                )
-                if (!stale || tries >= 2) break
-                tries++
-                delay(if (tries == 1) 6_000L else 20_000L)
             }
+        } finally {
+            BrowseStore.filtersLoading = false
         }
         // 没有缓存才让网络这次决定首屏；有缓存时这里已经是 true，重复赋值不会触发重组
         filtersReady = true
@@ -427,6 +459,14 @@ fun BrowseScreen() {
         // 从磁盘恢复的那份必须放行（itemsFromDisk），否则冷启动这一次就永远不刷新了。
         if (tick == 0 && BrowseStore.items != null && !BrowseStore.itemsFromDisk) {
             loading = false
+            return@LaunchedEffect
+        }
+        // 磁盘那份还在新鲜期内：这一轮不打网络。冷启动那 6~12 秒就是为「列表可能变了」付的，
+        // 十分钟内不值得；下拉刷新 / 改条件 / 翻页都会 tick++，这里只挡冷启动这一次。
+        if (tick == 0 && BrowseStore.itemsFromDisk && browseCacheAgeMs(context) < BrowseFreshMs) {
+            BrowseStore.itemsFromDisk = false
+            loading = false
+            BootTrace.mark("工坊首屏列表仍在新鲜期内，跳过网络刷新")
             return@LaunchedEffect
         }
         loading = true
