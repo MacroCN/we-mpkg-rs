@@ -233,6 +233,9 @@ fun GlassApp(baseUrl: String) {
     var serverToken by remember { mutableStateOf(Api.tokenOf(baseUrl)) }
     var ready by remember { mutableStateOf(false) }
     var bootError by remember { mutableStateOf<String?>(null) }
+    // 启动探测失败后的终态：不再无限转圈，交给用户重试或改地址
+    var bootFailed by remember { mutableStateOf<String?>(null) }
+    var bootAttempt by remember { mutableStateOf(0) }
     Api.base = serverUrl
     Api.token = serverToken
     // 本机共享口令：Node 启动时会写 .cache/ui-token，界面带上它才允许改输出目录
@@ -244,21 +247,40 @@ fun GlassApp(baseUrl: String) {
     LaunchedEffect(Unit) { BootTrace.mark("Compose 首次组合已完成，等首帧") }
 
     // 取消独立启动页后，界面先挂在服务上；Node 冷启动要几秒，这里轮询到能用为止
-    LaunchedEffect(serverUrl) {
+    LaunchedEffect(serverUrl, bootAttempt) {
         ready = false
         bootError = null
+        bootFailed = null
+        val remote = !Api.isLoopbackBase(serverUrl)
+        // 远程是「连别人的机器」，15 秒连不上就是地址/端口/网络有问题，没必要一直等；
+        // 本地首次启动要解包资源，给 90 秒（低端机 + 冷缓存确实会慢）
+        val deadline = System.currentTimeMillis() + if (remote) 15_000L else 90_000L
         var tries = 0
         while (true) {
-            val ok = runCatching { Api.get("/api/settings") }.isSuccess
-            if (ok) {
+            if (Api.probe()) {
                 ready = true
                 BootTrace.mark("首个 /api/settings 成功，界面就绪")
                 Logx.event("boot", "界面就绪，进程启动 " + BootTrace.elapsed() + "ms")
                 break
             }
-            bootError = t("本地服务还没就绪…","Local service not ready yet…")
-            // 冷启动时第一次探必然失败（Node 还没 listen），前 1 秒密集探，别在这里空等 300ms
-            delay(if (tries++ < 10) 100 else 800)
+            if (System.currentTimeMillis() >= deadline) {
+                bootFailed = if (remote) {
+                    t(
+                        "连不上电脑端或访问码不正确。检查：地址与端口、电脑端服务是否已启动、访问码是否正确、是否在同一网络（公网需要端口转发或内网穿透）。",
+                        "Cannot reach the PC, or the access code is wrong. Check the address and port, whether the service is running, the access code, and the network.",
+                    )
+                } else {
+                    t(
+                        "本地服务 90 秒内没有就绪，可能是资源解包失败或端口被占用。可以导出诊断包看 node.log。",
+                        "Local service did not become ready within 90s. Resource unpacking may have failed or the port is taken.",
+                    )
+                }
+                Logx.w("boot", "启动探测超时 url=" + serverUrl + " remote=" + remote + " tries=" + tries)
+                break
+            }
+            bootError = if (remote) t("正在连接电脑端…","Connecting to the PC…") else t("本地服务还没就绪…","Local service not ready yet…")
+            // 冷启动时第一次探必然失败（Node 还没 listen），前 2 秒密集探，别在这里空等 800ms
+            delay(if (tries++ < 10) 200 else 800)
         }
     }
 
@@ -297,7 +319,8 @@ fun GlassApp(baseUrl: String) {
         delay(500)
         minElapsed = true
     }
-    val splashOn = !(ready && minElapsed)
+    // 探测失败也要收起启动画面，否则用户只能强杀
+    val splashOn = !((ready || bootFailed != null) && minElapsed)
     val splashAlpha by animateFloatAsState(if (splashOn) 1f else 0f, tween(420), label = "splash")
 
     GlassTheme {
@@ -487,6 +510,52 @@ fun GlassApp(baseUrl: String) {
                 Box(Modifier.fillMaxSize().graphicsLayer { alpha = splashAlpha }) {
                     SplashScreenView(bootError)
                 }
+            }
+            // 连不上就明说，别让用户对着启动动画干等
+            val fail = bootFailed
+            if (fail != null && minElapsed) {
+                BootFailScreen(
+                    target = serverUrl,
+                    message = fail,
+                    localMode = Api.isLoopbackBase(serverUrl),
+                    onRetry = { bootAttempt++ },
+                    // 强制放行到设置页改地址：那边的输入框不依赖网络，改完点「连接」会重新走这套流程。
+                    // 必须同时清掉 bootFailed，否则失败页会一直盖在设置页上面
+                    onSettings = { bootFailed = null; ready = true; GlassBridge.gotoSettings() },
+                    onLocal = { bootFailed = null; Native.get()?.startLocal() },
+                )
+            }
+        }
+    }
+}
+
+/** 启动探测失败：明确报错，给重试 / 改地址 / 切本地三条路 */
+@Composable
+private fun BootFailScreen(
+    target: String,
+    message: String,
+    localMode: Boolean,
+    onRetry: () -> Unit,
+    onSettings: () -> Unit,
+    onLocal: () -> Unit,
+) {
+    Box(Modifier.fillMaxSize().background(Glass.Bg0), contentAlignment = Alignment.Center) {
+        GlassPanel(Modifier.fillMaxWidth().padding(horizontal = 24.dp), padding = PaddingValues(20.dp)) {
+            Text(
+                t("连不上服务","Cannot reach server"),
+                color = Glass.Ink, fontSize = 16.sp, fontWeight = FontWeight.SemiBold,
+            )
+            Spacer(Modifier.height(8.dp))
+            Text(target, color = Glass.InkFaint, fontSize = 11.sp, maxLines = 2)
+            Spacer(Modifier.height(10.dp))
+            Text(message, color = Glass.InkDim, fontSize = 12.sp)
+            Spacer(Modifier.height(16.dp))
+            GlassButton(t("重试","Retry"), modifier = Modifier.fillMaxWidth(), primary = true) { onRetry() }
+            if (!localMode) {
+                Spacer(Modifier.height(8.dp))
+                GlassButton(t("去设置改地址","Change address"), modifier = Modifier.fillMaxWidth()) { onSettings() }
+                Spacer(Modifier.height(8.dp))
+                GlassButton(t("切回本地模式","Use local mode"), modifier = Modifier.fillMaxWidth()) { onLocal() }
             }
         }
     }

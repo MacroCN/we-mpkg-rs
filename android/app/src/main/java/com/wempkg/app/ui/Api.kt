@@ -50,6 +50,9 @@ object Api {
 
     private fun isLoopback(b: String) = b.contains("127.0.0.1") || b.contains("localhost") || b.contains("[::1]")
 
+    /** 给界面判断「本地模式还是远程模式」用 */
+    fun isLoopbackBase(b: String = base): Boolean = isLoopback(b)
+
     /**
      * 拼出带令牌的完整 URL。SSE 这类不走 call() 的长连接也必须用它，
      * 否则远程模式下会被服务端 401（而且返回的是 JSON，读流立刻 EOF → 无限重连）。
@@ -69,6 +72,28 @@ object Api {
      */
     private fun readTimeoutFor(path: String): Int =
         if (path.startsWith("/api/play/") || path.startsWith("/api/item")) 120000 else 25000
+
+    /**
+     * 启动探测：只关心「能不能连上、是不是 200」，不读 body。
+     * 超时单独压到 3 秒——地址填错时普通请求要等 connect 8s + read 25s，
+     * 一轮就半分钟，界面会一直卡在启动画面。
+     */
+    suspend fun probe(timeoutMs: Int = 3000): Boolean = withContext(Dispatchers.IO) {
+        runCatching {
+            val conn = (URL(authedUrl("/api/settings")).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = timeoutMs
+                readTimeout = timeoutMs
+                setRequestProperty("Accept", "application/json")
+                if (uiToken.isNotEmpty() && isLoopback(base)) setRequestProperty("X-Wempkg-Ui", uiToken)
+            }
+            try {
+                conn.responseCode in 200..299
+            } finally {
+                conn.disconnect()
+            }
+        }.getOrDefault(false)
+    }
 
     suspend fun get(path: String): JSONObject = call("GET", path, null)
 
