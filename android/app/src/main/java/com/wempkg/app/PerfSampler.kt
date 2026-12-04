@@ -24,8 +24,17 @@ object PerfSampler {
     private const val BUCKET_MS = 5_000L
     private const val KEEP_DAYS = 7
 
+    /**
+     * 超过这个间隔就当「采样断档」而不是掉帧：息屏、切后台、装更新都会让 Choreographer
+     * 好几分钟没有回调，把这段算进 maxFrameMs 会写出 408141ms 这种假数据（beta.11 包里出现过）。
+     */
+    private const val PAUSE_GAP_MS = 2_000L
+
     @Volatile
     private var running = false
+
+    /** 这一桶里出现过断档：整桶作废，别写 fps 0.8 / maxFrameMs 40 万 */
+    private var skipBucket = false
 
     private var lastNs = 0L
     private var frames = 0L
@@ -43,6 +52,14 @@ object PerfSampler {
             if (!running) return
             if (lastNs > 0L) {
                 val gapMs = (frameTimeNanos - lastNs) / 1_000_000L
+                if (gapMs > PAUSE_GAP_MS) {
+                    // 息屏/后台/装更新后回来的第一帧：这不是卡顿，是采样被打断了。
+                    // 这一桶直接作废，并从这里重新起算，免得几分钟的间隔被记成最大帧耗时
+                    skipBucket = true
+                    lastNs = frameTimeNanos
+                    Choreographer.getInstance().postFrameCallback(this)
+                    return
+                }
                 frames++
                 if (gapMs > 34L) jank++          // 掉 2 帧及以上
                 if (gapMs > maxGapMs) maxGapMs = gapMs
@@ -64,6 +81,7 @@ object PerfSampler {
             jank = 0L
             maxGapMs = 0L
             buckets = 0
+            skipBucket = false
             Choreographer.getInstance().postFrameCallback(frameCb)
             h.postDelayed(flush, BUCKET_MS)
         }
@@ -82,7 +100,8 @@ object PerfSampler {
     private val flush = object : Runnable {
         override fun run() {
             if (!running) return
-            writeLine()
+            if (!skipBucket) writeLine()
+            skipBucket = false
             buckets++
             frames = 0L
             jank = 0L

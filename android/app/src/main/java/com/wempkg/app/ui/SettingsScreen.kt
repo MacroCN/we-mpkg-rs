@@ -219,6 +219,20 @@ fun SettingsScreen(
                 if (showRemote) {
                     Spacer(Modifier.height(10.dp))
                     GlassInput(remoteUrl, { remoteUrl = it }, t("电脑端地址，如 http://192.168.1.5:3090","Remote address, e.g. http://192.168.1.5:3090"))
+                    runCatching {
+                        val typed = remoteUrl.trim()
+                        val u = java.net.URI(if (typed.contains("://")) typed else "http://$typed")
+                        typed.isNotEmpty() && u.host != null && u.port <= 0
+                    }.getOrDefault(false).let { lacksPort ->
+                        if (lacksPort) {
+                            Spacer(Modifier.height(6.dp))
+                            Text(
+                                t("没写端口，将按 3092 连接（不补的话会按 80 去连，白等几十秒）",
+                                  "No port given — connecting to 3092 (without it we would try port 80 and stall)"),
+                                color = Glass.InkFaint, fontSize = 11.sp,
+                            )
+                        }
+                    }
                     Spacer(Modifier.height(8.dp))
                     GlassInput(remoteToken, { remoteToken = it }, t("远程访问 token（可留空）","Remote access token (optional)"), password = true)
                     Spacer(Modifier.height(10.dp))

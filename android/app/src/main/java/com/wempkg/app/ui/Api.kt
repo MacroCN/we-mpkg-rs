@@ -31,12 +31,16 @@ object Api {
 
     /** 把 "http://ip:3092/?token=abc" 拆成干净 origin（token 单独存） */
     fun originOf(url: String): String {
+        // 没写协议的也认：地址栏里直接敲 192.168.1.5:3092 是最常见的输入
+        val raw = url.trim().let { if (it.contains("://")) it else "http://$it" }
         val u = try {
-            java.net.URI(url.trim())
+            java.net.URI(raw)
         } catch (e: Exception) {
             return url.trim().trimEnd('/')
         }
-        val port = if (u.port > 0) ":${u.port}" else ""
+        // 没写端口就补 3092：不补的话浏览器栈按 80 去连，connect timeout 一次次白等
+        // （诊断包里远程填 192.168.0.1 就白等了 38 秒 + 78 秒）
+        val port = if (u.port > 0) ":${u.port}" else ":3092"
         val host = u.host ?: return url.trim().trimEnd('/')
         return "${u.scheme ?: "http"}://$host$port"
     }

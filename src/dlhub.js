@@ -901,6 +901,11 @@ function createServer({ hub, port = DEFAULT_PORT, host = '127.0.0.1', onShutdown
       return json(res, 500, { error: e.message });
     }
   });
+  // 监听失败（多是最常见的 EADDRINUSE：上一进程的 hub 还占着 3093）时别让整条 Node 挂掉，
+  // 'error' 没有监听者会变成未捕获异常；这里只记一行，随后的 pingHub 会决定是复用还是重试
+  server.on('error', (e) => {
+    console.error('[dlhub] 下载中心监听失败:', (e && e.code) || (e && e.message) || e);
+  });
   server.listen(port, host);
   return server;
 }
@@ -970,7 +975,12 @@ async function ensureHub({ port = DEFAULT_PORT, logger = () => {}, mainPort = 30
   if (hubEnsure && hubEnsure.key === key) return hubEnsure.promise;
   const promise = (async () => {
   const alive = await pingHub(p);
-  if (alive) return { port: p, url: hubUrl(p), embedded: !!alive.embedded };
+  if (alive) {
+    // 上一个进程还没退干净（装更新后短暂重叠）时会走到这里：没有这行日志，
+    // 诊断包里就只剩「这次启动没有下载中心」，看起来像启动失败
+    logger(`下载中心已在运行，直接复用: ${hubUrl(p)}（pid=${alive.pid ?? '?'}）`);
+    return { port: p, url: hubUrl(p), embedded: !!alive.embedded };
+  }
 
   const hub = createHub({ logger });
   createServer({ hub, port: p, onShutdown: () => process.exit(0), mainPort });
