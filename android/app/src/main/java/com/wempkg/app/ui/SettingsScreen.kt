@@ -239,7 +239,8 @@ fun SettingsScreen(
                     runCatching {
                         val typed = remoteUrl.trim()
                         val u = java.net.URI(if (typed.contains("://")) typed else "http://$typed")
-                        typed.isNotEmpty() && u.host != null && u.port <= 0
+                        // https 不补端口（443 本来就是对的），说了「将按 3090 连接」反而是误导
+                        typed.isNotEmpty() && u.host != null && u.port <= 0 && !"https".equals(u.scheme, ignoreCase = true)
                     }.getOrDefault(false).let { lacksPort ->
                         if (lacksPort) {
                             Spacer(Modifier.height(6.dp))

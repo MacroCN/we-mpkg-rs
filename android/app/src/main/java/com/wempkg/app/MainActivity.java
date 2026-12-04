@@ -577,7 +577,9 @@ public class MainActivity extends ComponentActivity {
                     .scheme(scheme)
                     .authority(base.getHost() + ":" + AppPorts.REMOTE)
                     .path(base.getPath() == null || base.getPath().isEmpty() ? "/" : base.getPath());
-            if (base.getQuery() != null) b.encodedQuery(base.getQuery());
+            // 必须用 encoded 版：getQuery() 是已解码的，再塞进 encodedQuery 会把 token 里的
+            // % + = 之类二次处理（含裸 % 时 build() 还会抛异常），访问码校验因此失败
+            if (base.getEncodedQuery() != null) b.encodedQuery(base.getEncodedQuery());
             builder = b;
         } else {
             builder = base.buildUpon();

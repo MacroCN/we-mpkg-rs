@@ -282,8 +282,8 @@ fun GlassApp(baseUrl: String, remoteMode: Boolean) {
                 val loopbackInput = Api.isSelfAddress(serverUrl)
                 bootFailed = if (remote && loopbackInput) {
                     t(
-                        "远程模式填的是本机地址，但远程模式不会启动手机上的服务，所以连不上。要么改成电脑的局域网地址（如 192.168.1.10:3092），要么切回本地模式。",
-                        "Remote mode cannot reach 127.0.0.1: remote mode does not start the on-device service. Use the PC's LAN address, or switch to local mode.",
+                        "远程模式填的是本机地址，但远程模式不会启动手机上的服务，所以连不上。要么改成电脑的局域网地址（如 192.168.1.10:3090），要么切回本地模式。",
+                        "Remote mode cannot reach 127.0.0.1: remote mode does not start the on-device service. Use the PC's LAN address (e.g. 192.168.1.10:3090), or switch to local mode.",
                     )
                 } else if (remote) {
                     t(

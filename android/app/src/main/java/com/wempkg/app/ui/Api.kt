@@ -44,11 +44,15 @@ object Api {
         } catch (e: Exception) {
             return url.trim().trimEnd('/')
         }
+        val host = u.host ?: return url.trim().trimEnd('/')
+        val scheme = u.scheme ?: "http"
+        // https 不补端口：443 才是它自己的默认端口，补个 3090 一定连不上。
+        // 这条必须和 MainActivity.startRemote 的规则一致，否则同一份地址两处算出来不一样
+        if (u.port <= 0 && scheme.equals("https", ignoreCase = true)) return "https://$host"
         // 没写端口就按目标默认端口补：不补的话浏览器栈按 80 去连，connect timeout 一次次白等
         // （诊断包里远程填 192.168.0.1 就白等了 38 秒 + 78 秒）
         val port = if (u.port > 0) ":${u.port}" else ":$defaultPort"
-        val host = u.host ?: return url.trim().trimEnd('/')
-        return "${u.scheme ?: "http"}://$host$port"
+        return "$scheme://$host$port"
     }
 
     fun tokenOf(url: String): String = try {
