@@ -32,6 +32,9 @@ object CrashHandler {
     private const val BG_TICK_MS = 10_000L
 
     private val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US)
+    /** 崩溃/ANR 文件各留最近 20 个：崩溃循环时不能把私有目录写满，反而丢掉现场 */
+    private const val MAX_FILES_PER_KIND = 20
+
     private val installed = AtomicBoolean(false)
     private val foreground = AtomicBoolean(false)
     private val beat = AtomicLong(SystemClock.uptimeMillis())
@@ -139,16 +142,32 @@ object CrashHandler {
         }
 
         sb.append("\n== 启动时间线 ==\n").append(BootTrace.dump()).append('\n')
-        sb.append("\n== 内存日志（最近 200 条，含未落盘的 info） ==\n").append(Logx.ringDump()).append('\n')
+        // 落盘前必须脱敏：node.log 是 Node 的原始 stdout/stderr，
+        // 万一哪天有人打了带 token/cookie 的调试输出，不能明文躺在设备上
+        sb.append("\n== 内存日志（最近 200 条，含未落盘的 info） ==\n")
+            .append(DiagExport.redact(Logx.ringDump())).append('\n')
         sb.append("\n== app.log 尾部 ==\n").append(Logx.tail(200)).append('\n')
 
         val nodeLog = File(app.filesDir, "node.log")
         if (nodeLog.exists()) {
-            sb.append("\n== node.log 尾部 ==\n").append(tailFile(nodeLog, 64 * 1024)).append('\n')
+            sb.append("\n== node.log 尾部 ==\n")
+                .append(DiagExport.redact(tailFile(nodeLog, 64 * 1024))).append('\n')
         }
 
         f.writeText(sb.toString())
         Logx.e(kind, "现场已保存 " + f.name)
+        pruneCrashFiles(dir, kind)
+    }
+
+    private fun pruneCrashFiles(dir: File, kind: String) {
+        runCatching {
+            val files = dir.listFiles { f -> f.name.startsWith("$kind-") && f.name.endsWith(".txt") }
+                ?: return@runCatching
+            if (files.size <= MAX_FILES_PER_KIND) return@runCatching
+            files.sortedBy { it.lastModified() }
+                .take(files.size - MAX_FILES_PER_KIND)
+                .forEach { it.delete() }
+        }
     }
 
     private fun tailFile(f: File, maxBytes: Int): String = runCatching {

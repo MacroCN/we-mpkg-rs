@@ -19,7 +19,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -80,6 +82,7 @@ fun SettingsScreen(
     var diagOn by remember { mutableStateOf(Native.get()?.diagMode() == true) }
     var diagMsg by remember { mutableStateOf<String?>(null) }
     var logSize by remember { mutableStateOf("—") }
+    var confirmDiagExport by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) { logSize = Native.get()?.logStats() ?: "—" }
     // 各面板自己的提示：之前都塞进 hint，导致「输出目录已改」跑到 Steam 账号卡片里
     var dirMsg by remember { mutableStateOf<String?>(null) }
@@ -760,9 +763,7 @@ fun SettingsScreen(
                 }
                 Spacer(Modifier.height(8.dp))
                 GlassButton(t("导出诊断包","Export diagnostics")) {
-                    val host = Native.get()
-                    diagMsg = host?.exportDiagnostics() ?: t("当前环境不支持","Not supported here")
-                    logSize = host?.logStats() ?: logSize
+                    confirmDiagExport = true
                 }
                 Spacer(Modifier.height(8.dp))
                 GlassButton(t("清空日志","Clear logs")) {
@@ -774,6 +775,36 @@ fun SettingsScreen(
                     Spacer(Modifier.height(8.dp))
                     Text(it, color = Glass.InkDim, fontSize = 11.sp)
                 }
+            }
+
+            if (confirmDiagExport) {
+                AlertDialog(
+                    onDismissRequest = { confirmDiagExport = false },
+                    containerColor = Glass.cardHigh,
+                    title = { Text(t("导出诊断包？","Export diagnostics?"), color = Glass.Ink) },
+                    text = {
+                        Text(
+                            t(
+                                "将打包：设备型号与系统版本、应用设置（代理账号密码已脱敏）、最近日志与崩溃记录。\n不含账号凭据、Cookie、下载的壁纸文件。\n导出后请自行确认分享对象。",
+                                "Includes device model, OS version, app settings (proxy credentials redacted), recent logs and crash records.\nNo account credentials, cookies or downloaded wallpapers.\nPlease check who you share it with.",
+                            ),
+                            color = Glass.InkDim, fontSize = 12.sp,
+                        )
+                    },
+                    confirmButton = {
+                        TextButton(onClick = {
+                            confirmDiagExport = false
+                            val host = Native.get()
+                            diagMsg = host?.exportDiagnostics() ?: t("当前环境不支持","Not supported here")
+                            logSize = host?.logStats() ?: logSize
+                        }) { Text(t("导出","Export"), color = Glass.Blue) }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { confirmDiagExport = false }) {
+                            Text(t("取消","Cancel"), color = Glass.InkDim)
+                        }
+                    },
+                )
             }
 
             GlassPanel(Modifier.fillMaxWidth(), padding = PaddingValues(16.dp)) {
