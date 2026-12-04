@@ -32,6 +32,14 @@ object Logx {
     private val lock = Any()
     private val fmt = SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US)
 
+    /**
+     * 内存里的最近 200 条（含被 verbose 过滤、不落盘的 info）。
+     * 正式版平时只写 warn/error，崩溃现场常常「前后什么都没有」——这份环形缓冲
+     * 零 IO 成本，崩溃/ANR/导出时补上上下文。
+     */
+    private val ring = ArrayDeque<String>()
+    private const val RING_MAX = 200
+
     fun init(base: File, verboseOn: Boolean) {
         val d = File(base, "logs")
         runCatching { d.mkdirs() }
@@ -44,9 +52,7 @@ object Logx {
         verbose = on
     }
 
-    fun i(tag: String, msg: String) {
-        if (verbose) write('I', tag, msg, null)
-    }
+    fun i(tag: String, msg: String) = write('I', tag, msg, null)
 
     fun w(tag: String, msg: String, tr: Throwable? = null) = write('W', tag, msg, tr)
 
@@ -56,6 +62,9 @@ object Logx {
 
     fun file(): File? = dirFile?.let { File(it, NAME) }
 
+    /** 最近 200 条（含未落盘的 info），只给崩溃/ANR/导出用 */
+    fun ringDump(): String = synchronized(lock) { ring.joinToString("") }
+
     private fun write(level: Char, tag: String, msg: String, tr: Throwable?) {
         runCatching {
             when (level) {
@@ -64,21 +73,28 @@ object Logx {
                 else -> Log.e(tag, msg, tr)
             }
         }
-        val d = dirFile ?: return
-        val line = buildString(96) {
-            append(fmt.format(Date()))
-            append(' ')
-            append(level)
-            append('/')
-            append(tag)
-            append(' ')
-            append(msg)
-            if (tr != null) {
+        val line = synchronized(lock) {
+            buildString(96) {
+                append(fmt.format(Date()))
+                append(' ')
+                append(level)
+                append('/')
+                append(tag)
+                append(' ')
+                append(msg)
+                if (tr != null) {
+                    append('\n')
+                    append(runCatching { Log.getStackTraceString(tr) }.getOrDefault(""))
+                }
                 append('\n')
-                append(runCatching { Log.getStackTraceString(tr) }.getOrDefault(""))
+            }.also {
+                ring.addLast(it)
+                while (ring.size > RING_MAX) ring.removeFirst()
             }
-            append('\n')
         }
+        // info 只在 verbose 下落盘；warn/error 永远落盘
+        if (level == 'I' && !verbose) return
+        val d = dirFile ?: return
         runCatching {
             synchronized(lock) {
                 val f = File(d, NAME)

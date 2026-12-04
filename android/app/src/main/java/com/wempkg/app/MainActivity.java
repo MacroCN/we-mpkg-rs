@@ -194,6 +194,8 @@ public class MainActivity extends ComponentActivity {
                     File nodeFlag = new File(NodeRunner.projectDir(MainActivity.this), ".cache/diag-on");
                     if (on) {
                         if (!flag.exists()) flag.createNewFile();
+                        // 刷新时间戳：诊断模式按「最后一次开启」起算 24 小时
+                        flag.setLastModified(System.currentTimeMillis());
                         File parent = nodeFlag.getParentFile();
                         if (parent != null && !parent.exists()) parent.mkdirs();
                         if (!nodeFlag.exists()) nodeFlag.createNewFile();
@@ -234,6 +236,19 @@ public class MainActivity extends ComponentActivity {
                     }
                 }, "diag-export").start();
                 return "正在打包日志…";
+            }
+
+            @Override public String logStats() {
+                try {
+                    long total = 0;
+                    File[] logs = new File(getFilesDir(), "logs").listFiles();
+                    if (logs != null) for (File f : logs) total += f.length();
+                    File[] root = getFilesDir().listFiles();
+                    if (root != null) for (File f : root) if (f.getName().startsWith("node.log")) total += f.length();
+                    return String.format(java.util.Locale.US, "%.1f MB", total / 1048576.0);
+                } catch (Throwable t) {
+                    return "—";
+                }
             }
 
             @Override public String clearLogs() {
