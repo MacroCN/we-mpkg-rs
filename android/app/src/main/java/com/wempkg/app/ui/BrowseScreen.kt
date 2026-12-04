@@ -257,7 +257,8 @@ private suspend fun <T> retryWhileNodeStarting(
         } catch (c: kotlinx.coroutines.CancellationException) {
             throw c
         } catch (e: Exception) {
-            if (!isPortClosed(e) || attempt >= tries) throw e
+            // 远程模式连不上跟「本机 Node 还没起来」是两回事：那边服务早就跑着，重试只是白等
+            if (Api.remote || !isPortClosed(e) || attempt >= tries) throw e
             attempt++
             if (attempt == 1 || attempt == tries) {
                 BootTrace.mark("$what 撞上 Node 未就绪（第 $attempt 次重试）")

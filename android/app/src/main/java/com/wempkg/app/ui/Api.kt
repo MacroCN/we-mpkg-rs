@@ -54,6 +54,18 @@ object Api {
     fun isLoopbackBase(b: String = base): Boolean = isLoopback(b)
 
     /**
+     * 当前是不是远程模式（由 GlassApp 按运行模式写入）。
+     *
+     * 界面判断「要不要按 Node 冷启动处理」只能看这个：远程模式下手机上的 Node 不启动，
+     * 连不上就是连不上，按「还没就绪」重试纯属白等（beta.10 诊断包里白转 6 秒）。
+     */
+    @Volatile
+    var remote: Boolean = false
+
+    /** 指向本机的地址（0.0.0.0 是占位写法，实际连不上任何东西，也算本机） */
+    fun isSelfAddress(b: String = base): Boolean = isLoopback(b) || b.contains("0.0.0.0")
+
+    /**
      * 拼出带令牌的完整 URL。SSE 这类不走 call() 的长连接也必须用它，
      * 否则远程模式下会被服务端 401（而且返回的是 JSON，读流立刻 EOF → 无限重连）。
      */

@@ -238,6 +238,8 @@ fun GlassApp(baseUrl: String, remoteMode: Boolean) {
     var bootAttempt by remember { mutableStateOf(0) }
     Api.base = serverUrl
     Api.token = serverToken
+    // 界面里判断「要不要把连接失败当成 Node 还没就绪」只看这个，别再用地址猜
+    Api.remote = remoteMode
     // 本机共享口令：Node 启动时会写 .cache/ui-token，界面带上它才允许改输出目录
     val appCtx = androidx.compose.ui.platform.LocalContext.current.applicationContext
     remember { Api.uiToken = com.wempkg.app.NodeRunner.uiToken(appCtx); true }
@@ -256,7 +258,14 @@ fun GlassApp(baseUrl: String, remoteMode: Boolean) {
         val remote = remoteMode
         // 远程是「连别人的机器」，15 秒连不上就是地址/端口/网络有问题，没必要一直等；
         // 本地首次启动要解包资源，给 90 秒（低端机 + 冷缓存确实会慢）
-        val deadline = System.currentTimeMillis() + if (remote) 15_000L else 90_000L
+        // 但远程模式填的要是本机地址（127.0.0.1 / 0.0.0.0），那 15 秒纯属白等：
+        // 这种模式压根不启动手机上的 Node，第一次探失败就该直说（诊断包里用户干等了 15 秒才看到提示）
+        val selfAddr = remote && Api.isSelfAddress(serverUrl)
+        val deadline = System.currentTimeMillis() + when {
+            selfAddr -> 800L
+            remote -> 15_000L
+            else -> 90_000L
+        }
         var tries = 0
         while (true) {
             if (Api.probe()) {
@@ -266,7 +275,8 @@ fun GlassApp(baseUrl: String, remoteMode: Boolean) {
                 break
             }
             if (System.currentTimeMillis() >= deadline) {
-                val loopbackInput = Api.isLoopbackBase(serverUrl)
+                // 0.0.0.0 也算本机地址：它不是能连的对端，提示和 127.0.0.1 同一条
+                val loopbackInput = Api.isSelfAddress(serverUrl)
                 bootFailed = if (remote && loopbackInput) {
                     t(
                         "远程模式填的是本机地址，但远程模式不会启动手机上的服务，所以连不上。要么改成电脑的局域网地址（如 192.168.1.10:3092），要么切回本地模式。",
@@ -283,7 +293,7 @@ fun GlassApp(baseUrl: String, remoteMode: Boolean) {
                         "Local service did not become ready within 90s. Resource unpacking may have failed or the port is taken.",
                     )
                 }
-                Logx.w("boot", "启动探测超时 url=" + serverUrl + " remote=" + remote + " tries=" + tries)
+                Logx.w("boot", "启动探测失败 url=" + serverUrl + " remote=" + remote + " tries=" + tries + " self=" + selfAddr)
                 break
             }
             bootError = if (remote) t("正在连接电脑端…","Connecting to the PC…") else t("本地服务还没就绪…","Local service not ready yet…")
