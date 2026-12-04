@@ -413,7 +413,7 @@ public final class NodeRunner {
                             + ", download=" + publicDownloads);
                     // 注意：必须带 serve 子命令，否则 CLI 只打印用法后退出
                     nativeEntered = true;
-                    Logx.i("node", "启动 node service port=" + AppPorts.WEB + " dir=" + dir);
+                    Logx.INSTANCE.i("node", "启动 node service port=" + AppPorts.WEB + " dir=" + dir);
                     BootTrace.mark("即将进入 node::Start");
                     // 端口走 CLI 参数，不改 JNI 签名：libwempkg-node.so 是预编译产物，
                     // CI 不会重编，给 startNode 加参数只会静默丢掉、端口还是回到 3090。
@@ -430,7 +430,7 @@ public final class NodeRunner {
                     // 解包/写设置等 Java 阶段失败还没进 native，允许下次重试；
                     // 一旦进了 node::Start 就不能再启动第二次，保持 STARTED=true
                     if (!nativeEntered) STARTED.set(false);
-                    Logx.e("node", nativeEntered ? "node 启动流程异常退出（已进 native）" : "node 启动失败（Java 阶段），允许重试", t);
+                    Logx.INSTANCE.e("node", nativeEntered ? "node 启动流程异常退出（已进 native）" : "node 启动失败（Java 阶段），允许重试", t);
                     Log.e(TAG, "node start failed", t);
                 }
             }
