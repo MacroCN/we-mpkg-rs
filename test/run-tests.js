@@ -1991,6 +1991,12 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
     assert.strictEqual(u.compare('2.4.0-beta.1', '2.4.0'), -1);
     assert.strictEqual(u.compare('2.4.0-beta.2', '2.4.0-beta.1'), 1);
     assert.strictEqual(u.compare('2.4.0-beta.1', '2.3.3'), 1);
+    // beta 包在预发布清空后必须能升到正式版：channel 会被强制成 beta，
+    // 旧实现只在 beta 里找，找不到就回「已最新」，人就被困在 beta 上（3.2.14-beta.8 实测）
+    assert.strictEqual(u.isNewer('3.2.14', '3.2.14-beta.8', 'beta'), true);
+    assert.strictEqual(u.isNewer('3.2.15', '3.2.14', 'stable'), true);
+    assert.strictEqual(u.isNewer('3.2.14', '3.2.14', 'stable'), false);
+    assert.strictEqual(u.isNewer(null, '3.2.14-beta.8', 'beta'), false);
     assert.match(u.currentVersion(), /^\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?$/);
   });
   await testAsync('net.getText 默认不带 Cookie，跨域重定向会剥离 Cookie', async () => {
