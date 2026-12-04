@@ -1,0 +1,49 @@
+name: CI
+
+# 合并前门禁：跑一遍离线自检（npm test）。
+# 其中「安卓 assets 里的 JS 必须与仓库源码一致」这条专门挡「提交了旧 nodejs-project.zip」：
+# 只要 zip 里的 JS 落后于 src/，装出来的 APK 跑的就是旧代码；release 流水线会从 src 重打，
+# 本地却看不出来，所以必须在合并前拦住。
+on:
+  pull_request:
+    branches: [main, beta]
+  push:
+    branches: [main, beta]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  selfcheck:
+    name: 离线自检
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: npm
+
+      # 纹理转换用例要求 bin/rust-tex 存在（仓库里不提交二进制），先编一份
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust/tex-cli
+
+      - name: Build rust-tex
+        run: |
+          cargo build --release --manifest-path rust/tex-cli/Cargo.toml
+          cp rust/tex-cli/target/release/rust-tex bin/rust-tex
+          chmod +x bin/rust-tex
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: npm test
+        run: npm test
