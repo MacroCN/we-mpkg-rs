@@ -71,6 +71,23 @@ fun SettingsScreen(
     var login by remember { mutableStateOf<JSONObject?>(null) }
     var loadError by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
+    /**
+     * 带 busy 开关的请求壳。
+     *
+     * 之前每个按钮都是 `busy = true; scope.launch { ...; busy = false }`——协程在请求途中被取消
+     * （切页面、配置变更、宿主重启）时末尾那行赋值就永远执行不到，按钮一路灰着，只能杀进程。
+     * 除非写进 finally，否则 busy 不保证复位。
+     */
+    fun runBusy(block: suspend () -> Unit) {
+        busy = true
+        scope.launch {
+            try {
+                block()
+            } finally {
+                busy = false
+            }
+        }
+    }
     var mode by remember { mutableStateOf("qr") }
     var qrUrl by remember { mutableStateOf<String?>(null) }
     var account by remember { mutableStateOf("") }
@@ -227,8 +244,8 @@ fun SettingsScreen(
                         if (lacksPort) {
                             Spacer(Modifier.height(6.dp))
                             Text(
-                                t("没写端口，将按 3092 连接（不补的话会按 80 去连，白等几十秒）",
-                                  "No port given — connecting to 3092 (without it we would try port 80 and stall)"),
+                                t("没写端口，将按 3090 连接（电脑端默认端口；写 3092 是手机自己的服务）",
+                                  "No port given — connecting to 3090 (the desktop default; 3092 is the phone's own service)"),
                                 color = Glass.InkFaint, fontSize = 11.sp,
                             )
                         }
@@ -242,7 +259,7 @@ fun SettingsScreen(
                         val tok = remoteToken.trim().ifEmpty { Api.tokenOf(url) }
                         Native.get()?.startRemote(url, tok)
                         onToken(tok)
-                        onServerChange(Api.originOf(url))
+                        onServerChange(Api.originOf(url, com.wempkg.app.AppPorts.REMOTE))
                     }
                 } else {
                     Spacer(Modifier.height(6.dp))
@@ -281,8 +298,7 @@ fun SettingsScreen(
                             val url = qrUrl
                             if (url == null) {
                                 GlassButton(t("生成登录二维码","Generate QR"), primary = true, enabled = !busy) {
-                                    busy = true
-                                    scope.launch {
+                                    runBusy {
                                         val r = runCatching { Api.post("/api/login/start") }.getOrNull()
                                         val u = r?.str("url").orEmpty()
                                         if (u.isNotEmpty()) {
@@ -292,7 +308,6 @@ fun SettingsScreen(
                                         } else {
                                             hint = "✘ " + (r?.str("error").orEmpty().ifEmpty { t("生成失败","Generation failed") })
                                         }
-                                        busy = false
                                     }
                                 }
                             } else {
@@ -318,20 +333,17 @@ fun SettingsScreen(
                                 GlassInput(guardCode, { guardCode = it }, t("Steam Guard 验证码","Steam Guard code"))
                                 Spacer(Modifier.height(8.dp))
                                 GlassButton(t("提交验证码","Submit code"), primary = true, enabled = !busy) {
-                                    busy = true
-                                    scope.launch {
+                                    runBusy {
                                         val r = runCatching {
                                             Api.post("/api/login/code", JSONObject().put("code", guardCode.trim()))
                                         }.getOrNull()
                                         hint = if (r?.optBoolean("ok", false) == true) t("验证码已提交","Code submitted") else "✘ " + (r?.str("error").orEmpty())
-                                        busy = false
                                     }
                                 }
                             } else {
                                 Spacer(Modifier.height(10.dp))
                                 GlassButton(t("登录","Sign in"), primary = true, enabled = !busy) {
-                                    busy = true
-                                    scope.launch {
+                                    runBusy {
                                         val r = runCatching {
                                             Api.post(
                                                 "/api/login/credentials",
@@ -346,7 +358,6 @@ fun SettingsScreen(
                                                 .put("error", r.str("error"))
                                             hint = if (r.optBoolean("ok", false)) t("已提交，按提示确认","Submitted — confirm on your phone") else "✘ " + r.str("error")
                                         }
-                                        busy = false
                                     }
                                 }
                             }
@@ -367,13 +378,11 @@ fun SettingsScreen(
                                     primary = true,
                                     enabled = tokenText.isNotBlank() && !busy,
                                 ) {
-                                    busy = true
-                                    scope.launch {
+                                    runBusy {
                                         // 走与扫码/密码登录同一条 HTTP 通道，服务端统一加密落盘（S1）
                                         val r = runCatching {
                                             Api.post("/api/login/import-token", JSONObject().put("blob", tokenText.trim()))
                                         }.getOrNull()
-                                        busy = false
                                         val ok = r?.optBoolean("ok", false) == true
                                         hint = if (ok) {
                                             tokenText = ""
@@ -408,8 +417,7 @@ fun SettingsScreen(
                 Spacer(Modifier.height(10.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     GlassButton(t("保存","Save"), primary = true, enabled = !busy) {
-                        busy = true
-                        scope.launch {
+                        runBusy {
                             val value = proxyText ?: d.str("proxy")
                             runCatching { Api.post("/api/settings", JSONObject().put("proxy", value)) }
                                 .onSuccess {
@@ -418,12 +426,10 @@ fun SettingsScreen(
                                     refresh()
                                 }
                                 .onFailure { proxyMsg = "✘ " + it.message }
-                            busy = false
                         }
                     }
                     GlassButton(t("恢复默认","Reset"), enabled = !busy) {
-                        busy = true
-                        scope.launch {
+                        runBusy {
                             runCatching { Api.post("/api/settings", JSONObject().put("proxy", "")) }
                                 .onSuccess {
                                     proxyMsg = t("✔ 已恢复跟随系统","✔ Back to system proxy")
@@ -431,12 +437,10 @@ fun SettingsScreen(
                                     refresh()
                                 }
                                 .onFailure { proxyMsg = "✘ " + it.message }
-                            busy = false
                         }
                     }
                     GlassButton(t("测试","Test"), enabled = !busy) {
-                        busy = true
-                        scope.launch {
+                        runBusy {
                             // 必须用输入框里的值测，不能测已保存的那份
                             val value = proxyText ?: d.str("proxy")
                             val r = runCatching {
@@ -448,7 +452,6 @@ fun SettingsScreen(
                                     t("✔ 可用：","✔ OK: ") + "HTTP " + r.intOf("status", 0) + " · " + r.intOf("ms", 0) + " ms"
                                 else -> "✘ " + r.str("error").ifEmpty { r.str("message").ifEmpty { t("不可用","Unavailable") } }
                             }
-                            busy = false
                         }
                     }
                 }
@@ -470,10 +473,13 @@ fun SettingsScreen(
                         } else {
                             busy = true
                             scope.launch {
-                                runCatching { Api.post("/api/settings", JSONObject().put("outputDir", def)) }
-                                    .onSuccess { dirMsg = t("✔ 已恢复默认目录","✔ Restored default folder"); refresh() }
-                                    .onFailure { dirMsg = "✘ " + it.message }
-                                busy = false
+                                try {
+                                    runCatching { Api.post("/api/settings", JSONObject().put("outputDir", def)) }
+                                        .onSuccess { dirMsg = t("✔ 已恢复默认目录","✔ Restored default folder"); refresh() }
+                                        .onFailure { dirMsg = "✘ " + it.message }
+                                } finally {
+                                    busy = false
+                                }
                             }
                         }
                     }
@@ -516,16 +522,21 @@ fun SettingsScreen(
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     GlassButton(t("刷新","Refresh"), enabled = !cacheBusy) {
                         cacheBusy = true
-                        scope.launch { loadCache(); cacheBusy = false }
+                        scope.launch {
+                            try { loadCache() } finally { cacheBusy = false }
+                        }
                     }
                     GlassButton(t("清理全部","Clear all"), enabled = !cacheBusy && cacheCount > 0) {
                         cacheBusy = true
                         scope.launch {
-                            runCatching { Api.post("/api/play/cache", JSONObject().put("all", true)) }
-                                .onSuccess { cacheMsg = t("✔ 播放缓存已清空","✔ Play cache cleared") }
-                                .onFailure { cacheMsg = "✘ " + it.message }
-                            loadCache()
-                            cacheBusy = false
+                            try {
+                                runCatching { Api.post("/api/play/cache", JSONObject().put("all", true)) }
+                                    .onSuccess { cacheMsg = t("✔ 播放缓存已清空","✔ Play cache cleared") }
+                                    .onFailure { cacheMsg = "✘ " + it.message }
+                                loadCache()
+                            } finally {
+                                cacheBusy = false
+                            }
                         }
                     }
                 }
@@ -634,8 +645,7 @@ fun SettingsScreen(
                 Spacer(Modifier.height(10.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     GlassButton(t("检查更新","Check update"), enabled = !busy) {
-                        busy = true
-                        scope.launch {
+                        runBusy {
                             val cur = com.wempkg.app.BuildConfig.VERSION_NAME
                             // 不能用 runCatching：它会把「离开页面导致协程被取消」抛的 CancellationException 一起吞掉，
                             // 于是用户切走页面被记成「本地服务不可达」（beta.8 诊断包 13:03 那条就是这么来的）
@@ -701,7 +711,6 @@ fun SettingsScreen(
                                     Logx.event("update", "检查更新：已最新 $cur channel=$channel")
                                 }
                             }
-                            busy = false
                         }
                     }
                     GlassButton(t("下载页","Releases")) {

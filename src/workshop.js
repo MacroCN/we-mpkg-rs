@@ -389,23 +389,26 @@ function resetWebLogin() {
  *
  * maxWaitMs 是「最多等别人多久」：等不到也放行，宁可偶发并发，也不要让用户卡在加载中。
  */
-let workshopBusy = false;
+let workshopActive = 0;
 const workshopWaiters = [];
 function acquireWorkshop(maxWaitMs = 10000) {
   return new Promise((resolve) => {
     let settled = false;
+    let released = false;
     const release = () => {
-      workshopBusy = false;
+      if (released) return;
+      released = true;
+      if (workshopActive > 0) workshopActive--;
       const next = workshopWaiters.shift();
       if (next) next();
     };
     const grant = () => {
       if (settled) return;
       settled = true;
-      workshopBusy = true;
+      workshopActive++;
       resolve(release);
     };
-    if (!workshopBusy) return grant();
+    if (workshopActive === 0) return grant();
     const waiter = () => grant();
     workshopWaiters.push(waiter);
     setTimeout(() => {

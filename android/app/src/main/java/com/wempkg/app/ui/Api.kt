@@ -29,8 +29,14 @@ object Api {
     @Volatile
     var uiToken: String = ""
 
-    /** 把 "http://ip:3092/?token=abc" 拆成干净 origin（token 单独存） */
-    fun originOf(url: String): String {
+    /**
+     * 把 "http://ip:3092/?token=abc" 拆成干净 origin（token 单独存）。
+     *
+     * defaultPort 必须按目标传：手机自己的 Node 是 3092（见 AppPorts.WEB），
+     * 电脑端 `npm start` 是 3090（见 src/config.js 的 PORT）。补错端口比不补还糟——
+     * 不补按 80 连，补错就按另一个关着的端口连，两种都是白等 connect timeout。
+     */
+    fun originOf(url: String, defaultPort: Int = 3092): String {
         // 没写协议的也认：地址栏里直接敲 192.168.1.5:3092 是最常见的输入
         val raw = url.trim().let { if (it.contains("://")) it else "http://$it" }
         val u = try {
@@ -38,15 +44,18 @@ object Api {
         } catch (e: Exception) {
             return url.trim().trimEnd('/')
         }
-        // 没写端口就补 3092：不补的话浏览器栈按 80 去连，connect timeout 一次次白等
+        // 没写端口就按目标默认端口补：不补的话浏览器栈按 80 去连，connect timeout 一次次白等
         // （诊断包里远程填 192.168.0.1 就白等了 38 秒 + 78 秒）
-        val port = if (u.port > 0) ":${u.port}" else ":3092"
+        val port = if (u.port > 0) ":${u.port}" else ":$defaultPort"
         val host = u.host ?: return url.trim().trimEnd('/')
         return "${u.scheme ?: "http"}://$host$port"
     }
 
     fun tokenOf(url: String): String = try {
-        val q = java.net.URI(url.trim()).rawQuery.orEmpty()
+        // 和 originOf 一样先补协议：不补的话 "192.168.1.5:3092/?token=abc" 连 URI 都解析不了，
+        // token 会被静默吞掉（输入框里手敲地址最容易是这种形态）
+        val raw = url.trim().let { if (it.contains("://")) it else "http://$it" }
+        val q = java.net.URI(raw).rawQuery.orEmpty()
         q.split('&').firstOrNull { it.startsWith("token=") }?.substringAfter("token=").orEmpty()
     } catch (e: Exception) {
         ""

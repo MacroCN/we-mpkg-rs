@@ -548,7 +548,7 @@ public class MainActivity extends ComponentActivity {
     private void startRemote(String rawText, String tokenText) {
         String raw = rawText == null ? "" : rawText.trim();
         if (raw.isEmpty()) {
-            status("先填电脑地址，例如 192.168.1.10:" + PORT);
+            status("先填电脑地址，例如 192.168.1.10:" + AppPorts.REMOTE);
             com.wempkg.app.ui.GlassBridge.gotoSettings();
             return;
         }
@@ -568,8 +568,21 @@ public class MainActivity extends ComponentActivity {
             status("✘ 只支持 http/https 的电脑地址");
             return;
         }
-        Uri.Builder builder = base.buildUpon();
-        if (base.getPath() == null || base.getPath().isEmpty()) builder.path("/");
+        // 没写端口按电脑端默认 3090 补：不补的话浏览器栈会按 80 去连，白等 8 秒 connect timeout
+        // 才报错（诊断包里因此出现过 38s / 78s 的启动）。https 不动——443 就是对的。
+        // 注意 android.net.Uri.Builder 没有 port()，只能重拼 authority。
+        Uri.Builder builder;
+        if (base.getPort() == -1 && !"https".equals(scheme)) {
+            Uri.Builder b = new Uri.Builder()
+                    .scheme(scheme)
+                    .authority(base.getHost() + ":" + AppPorts.REMOTE)
+                    .path(base.getPath() == null || base.getPath().isEmpty() ? "/" : base.getPath());
+            if (base.getQuery() != null) b.encodedQuery(base.getQuery());
+            builder = b;
+        } else {
+            builder = base.buildUpon();
+            if (base.getPath() == null || base.getPath().isEmpty()) builder.path("/");
+        }
         String token = tokenText == null ? "" : tokenText.trim();
         if (!token.isEmpty() && base.getQueryParameter("token") == null) {
             builder.appendQueryParameter("token", token);

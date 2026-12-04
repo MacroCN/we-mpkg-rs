@@ -229,7 +229,10 @@ fun GlassTheme(content: @Composable () -> Unit) {
 @Composable
 fun GlassApp(baseUrl: String, remoteMode: Boolean) {
     // 传进来的可能是 "http://ip:3092/?token=abc"：拆成 origin + token，否则后面拼路径会拼坏
-    var serverUrl by remember { mutableStateOf(Api.originOf(baseUrl)) }
+    // 没写端口的地址按运行模式补：本地是手机自己的 3092，远程是电脑端的 3090
+    var serverUrl by remember {
+        mutableStateOf(Api.originOf(baseUrl, if (remoteMode) com.wempkg.app.AppPorts.REMOTE else com.wempkg.app.AppPorts.WEB))
+    }
     var serverToken by remember { mutableStateOf(Api.tokenOf(baseUrl)) }
     var ready by remember { mutableStateOf(false) }
     var bootError by remember { mutableStateOf<String?>(null) }
