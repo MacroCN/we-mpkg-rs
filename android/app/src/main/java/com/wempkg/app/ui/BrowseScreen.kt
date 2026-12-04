@@ -159,6 +159,17 @@ object BrowseStore {
      * 它拿不到工坊页的局部 state，所以分组放这里共享。
      */
     var groups by mutableStateOf<List<FilterGroup>>(emptyList())
+    /**
+     * 上次 /api/filters 的原始响应和拿到它的时间、所属服务地址。
+     *
+     * 工坊页在 HorizontalPager 里，切到别的页签再切回来会销毁重建；不记这一份的话，
+     * 每次回来都要重读 prefs、重打一次 /api/filters、再写一次盘，日志里就是成对的
+     * 「filters 命中本地缓存，首屏放行／filters 网络刷新完成」。TTL 内直接复用内存这份。
+     * 地址单独存：本地和远程模式的分组结构可能不同，换了服务端必须重拿。
+     */
+    var filtersJson by mutableStateOf<JSONObject?>(null)
+    var filtersAt by mutableStateOf(0L)
+    var filtersBase by mutableStateOf("")
     /** 悬浮层改过条件后自增：工坊页收到就重拉列表 */
     var changedTick by mutableStateOf(0)
     /** 列表缓存：从任务/成品页切回来时直接复用，不重新请求（要新数据就下拉刷新） */
@@ -173,6 +184,11 @@ private val detailCache = HashMap<String, ShopItem>()
 /** 年龄分级的官方分组名 / 默认勾选的官方 tag 名（/api/filters 返回的英文原名） */
 private const val AGE_GROUP = "Age Rating"
 private const val AGE_DEFAULT = "Everyone"
+/**
+ * 进程内分组多久算过期，和服务端 src/workshop.js 的 FILTERS_TTL 对齐：
+ * 过期了才重新请求一次，免得每次切回工坊都白打一遍接口。
+ */
+private const val FiltersTTL = 30L * 60 * 1000
 
 /**
  * 首屏列表磁盘缓存。
@@ -327,11 +343,24 @@ fun BrowseScreen() {
 
     // 筛选分组是异步来的（先本地缓存、再网络）。默认「全年龄」要落到请求里，就得等分组到位：
     // 分组没到时 groupsJson 只认已加载的分组，会把它丢掉，首页就把成人内容一起拉进来了。
-    var filtersReady by remember { mutableStateOf(false) }
+    // 进程里已经有分组（上次进过工坊），就直接放行：默认勾选早搬运好了，不用再等一次。
+    var filtersReady by remember { mutableStateOf(BrowseStore.groups.isNotEmpty()) }
 
     LaunchedEffect(Unit) {
         val prefs = context.getSharedPreferences("ui_prefs", android.content.Context.MODE_PRIVATE)
-        val cached = runCatching {
+        val now = System.currentTimeMillis()
+        // 内存里这份还新鲜、服务端也没换：直接放行首屏，不再读盘、不再请求。
+        // 不拦这一下的话，每次从别的页签切回工坊都会重打一次 /api/filters 再写一次盘。
+        if (BrowseStore.groups.isNotEmpty() && BrowseStore.filtersBase == Api.base &&
+            now - BrowseStore.filtersAt in 0 until FiltersTTL
+        ) {
+            filtersReady = true
+            return@LaunchedEffect
+        }
+        // 换了服务端（本地/远程切换）就不能用旧分组：两边的分组结构可能对不上，宁可重拿一次。
+        // filtersBase 为空表示本次进程还没拿到过分组，盘里那份仍然可用。
+        val sameBase = BrowseStore.filtersBase.isEmpty() || BrowseStore.filtersBase == Api.base
+        val cached = (if (sameBase) BrowseStore.filtersJson else null) ?: runCatching {
             prefs.getString("filters_json", null)?.let { JSONObject(it) }
         }.getOrNull()
         if (cached != null) {
@@ -350,7 +379,14 @@ fun BrowseScreen() {
                 val res = Api.get("/api/filters")
                 // 请求在飞的这段时间用户可能点过筛选：动过就只换分组，不重跑默认勾选搬运
                 applyFilters(res, BrowseStore.pickedTouch == touchAtRequest)
-                runCatching { prefs.edit().putString("filters_json", res.toString()).apply() }
+                val raw = res.toString()
+                // 内容没变就不写盘：切页签回来这条路径一天要走上百次，省掉重复的 IO
+                if (prefs.getString("filters_json", null) != raw) {
+                    runCatching { prefs.edit().putString("filters_json", raw).apply() }
+                }
+                BrowseStore.filtersJson = res
+                BrowseStore.filtersAt = System.currentTimeMillis()
+                BrowseStore.filtersBase = Api.base
                 val stale = res.optBoolean("stale", false)
                 BootTrace.mark(
                     if (stale) "filters 返回缓存分组（后台刷新中，第 ${tries + 1} 次）"
