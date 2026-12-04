@@ -149,7 +149,10 @@ function inspect(projectDir, opts = {}) {
     }
   }
 
-  if (!texFiles.length && (type === 'scene' || type === 'video')) {
+  // video 类型的正片就是 mp4，本来就没有 .tex，别按 scene 的结构去要求它。
+  // 只有 scene 才是「纹理包在 scene.pkg 里」的结构，缺 tex 才说明没解开或下载不全；
+  // video 只在「既没视频也没纹理」时才提示，那才是真的不完整。
+  if (!texFiles.length && (type === 'scene' || (type === 'video' && !videoFiles.length))) {
     warnings.push('没有找到任何 .tex 纹理：可能这个条目用了非常规结构，或下载不完整');
   }
   const rgbaMB = estimateRgba / 1024 / 1024;
