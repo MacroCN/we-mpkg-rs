@@ -24,6 +24,8 @@ public class MainActivity extends ComponentActivity {
     /** Compose 界面容器（GlassHost 创建后挂到 R.id.root 上） */
     private View glass;
     private String glassUrl;
+    /** 当前界面是「远程模式」还是「本地模式」：不能靠地址猜，远程模式也可以填 127.0.0.1 */
+    private boolean glassRemote;
     /** Compose 界面的宿主容器，布局里就是根节点 */
     private android.view.ViewGroup rootView;
 
@@ -182,6 +184,83 @@ public class MainActivity extends ComponentActivity {
                     @Override public void run() { requestStorage(); }
                 });
             }
+
+            @Override public boolean diagMode() {
+                return new File(getFilesDir(), ".diag").exists();
+            }
+
+            @Override public String setDiagMode(boolean on) {
+                try {
+                    File flag = new File(getFilesDir(), ".diag");
+                    // Node 侧网络 trace 靠这个文件判断，路径要和 config.CACHE_DIR 对上
+                    File nodeFlag = new File(NodeRunner.projectDir(MainActivity.this), ".cache/diag-on");
+                    if (on) {
+                        if (!flag.exists()) flag.createNewFile();
+                        // 刷新时间戳：诊断模式按「最后一次开启」起算 24 小时
+                        flag.setLastModified(System.currentTimeMillis());
+                        File parent = nodeFlag.getParentFile();
+                        if (parent != null && !parent.exists()) parent.mkdirs();
+                        if (!nodeFlag.exists()) nodeFlag.createNewFile();
+                        Logx.INSTANCE.setVerbose(true);
+                        PerfSampler.INSTANCE.start(MainActivity.this);
+                        Logx.INSTANCE.i("diag", "诊断模式开启");
+                        return "✔ 诊断模式已开启（网络与性能记录立即生效）";
+                    }
+                    flag.delete();
+                    nodeFlag.delete();
+                    Logx.INSTANCE.i("diag", "诊断模式关闭");
+                    PerfSampler.INSTANCE.stop();
+                    Logx.INSTANCE.setVerbose(false);
+                    return "✔ 诊断模式已关闭";
+                } catch (Throwable t) {
+                    Logx.INSTANCE.e("diag", "切换诊断模式失败", t);
+                    return "✘ 切换失败：" + t.getMessage();
+                }
+            }
+
+            @Override public String exportDiagnostics() {
+                new Thread(new Runnable() {
+                    @Override public void run() {
+                        try {
+                            final File zip = DiagExport.INSTANCE.build(MainActivity.this);
+                            runOnUiThread(new Runnable() {
+                                @Override public void run() { shareDiag(zip); }
+                            });
+                        } catch (final Throwable t) {
+                            Logx.INSTANCE.e("diag", "打包诊断包失败", t);
+                            runOnUiThread(new Runnable() {
+                                @Override public void run() {
+                                    android.widget.Toast.makeText(MainActivity.this,
+                                            "导出失败：" + t.getMessage(), android.widget.Toast.LENGTH_LONG).show();
+                                }
+                            });
+                        }
+                    }
+                }, "diag-export").start();
+                return "正在打包日志…";
+            }
+
+            @Override public String logStats() {
+                try {
+                    long total = 0;
+                    File[] logs = new File(getFilesDir(), "logs").listFiles();
+                    if (logs != null) for (File f : logs) total += f.length();
+                    File[] root = getFilesDir().listFiles();
+                    if (root != null) for (File f : root) if (f.getName().startsWith("node.log")) total += f.length();
+                    return String.format(java.util.Locale.US, "%.1f MB", total / 1048576.0);
+                } catch (Throwable t) {
+                    return "—";
+                }
+            }
+
+            @Override public String clearLogs() {
+                try {
+                    DiagExport.INSTANCE.clearLogs(MainActivity.this);
+                    return "✔ 日志已清空";
+                } catch (Throwable t) {
+                    return "✘ 清空失败：" + t.getMessage();
+                }
+            }
         });
 
         // 冷启动只决定「连本地还是连远程」；其余状态（模式/凭据/目录）都在 Compose 设置页里改。
@@ -190,8 +269,28 @@ public class MainActivity extends ComponentActivity {
         if ("remote".equals(mode) && remoteSaved != null && !remoteSaved.isEmpty()) {
             startRemote(remoteSaved, getPreferences(MODE_PRIVATE).getString("remoteToken", ""));
         } else {
-            showGlass(initialUrl());
+            showGlass(initialUrl(), false);
             startLocal();
+        }
+    }
+
+    /** 诊断包分享：必须带 ClipData，否则部分接收方拿不到临时读权限 */
+    private void shareDiag(File zip) {
+        try {
+            Uri uri = DiagProvider.uriFor(zip);
+            Intent send = new Intent(Intent.ACTION_SEND);
+            send.setType("application/zip");
+            send.putExtra(Intent.EXTRA_STREAM, uri);
+            send.putExtra(Intent.EXTRA_SUBJECT, "we-mpkg-rs 诊断包");
+            send.setClipData(android.content.ClipData.newRawUri("diag", uri));
+            send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            Intent chooser = Intent.createChooser(send, "导出诊断包");
+            chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            startActivity(chooser);
+        } catch (Throwable t) {
+            Logx.INSTANCE.e("diag", "拉起分享失败", t);
+            android.widget.Toast.makeText(this, "分享失败：" + t.getMessage(),
+                    android.widget.Toast.LENGTH_LONG).show();
         }
     }
 
@@ -208,7 +307,7 @@ public class MainActivity extends ComponentActivity {
         // 服务已经在跑就不要再起一次：libnode 只能 Start 一遍，重复调用会让进程直接退出
         if (portOpen()) {
             getPreferences(MODE_PRIVATE).edit().putString("mode", "local").apply();
-            showGlass("http://127.0.0.1:" + PORT + "/");
+            showGlass("http://127.0.0.1:" + PORT + "/", false);
             return;
         }
         status("正在启动本地 Node…（首次安装要解压资源，之后秒开）");
@@ -224,7 +323,7 @@ public class MainActivity extends ComponentActivity {
                     if (portOpen(300)) {
                         BootTrace.mark("Node 端口可连（第 " + i + " 次探测）");
                         getPreferences(MODE_PRIVATE).edit().putString("mode", "local").apply();
-                        showGlass("http://127.0.0.1:" + PORT + "/");
+                        showGlass("http://127.0.0.1:" + PORT + "/", false);
                         return;
                     }
                     try { Thread.sleep(100); } catch (InterruptedException ignored) { }
@@ -449,28 +548,24 @@ public class MainActivity extends ComponentActivity {
     private void startRemote(String rawText, String tokenText) {
         String raw = rawText == null ? "" : rawText.trim();
         if (raw.isEmpty()) {
-            status("先填电脑地址，例如 192.168.1.10:" + PORT);
+            status("先填电脑地址，例如 192.168.1.10:" + AppPorts.REMOTE);
             com.wempkg.app.ui.GlassBridge.gotoSettings();
             return;
         }
         // Android 16 起「本地网络保护」逐步收紧，连 192.168.x.x 属于本地网络访问；
         // 先按需申请附近设备权限，拒绝也不拦着（当前版本未强制，连不上时再提示）
         requestNearbyIfNeeded();
-        if (!raw.matches("(?i)https?://.*")) raw = "http://" + raw;
-        Uri base;
-        try {
-            base = Uri.parse(raw);
-        } catch (Exception e) {
-            status("✘ 地址格式不对: " + e.getMessage());
+        // 补协议/补端口/path/query 全部交给 NetUrl（与设置页提示、Api.apiBaseOf 同一份实现）：
+        // 没写端口按电脑端默认端口（AppPorts.REMOTE）补，但 https 不补（443 才是对的）。
+        // 这里直接拿规范化后的完整 URL 解析，query 原样保留，不再有「解码后再当 encoded 塞回去」
+        // 的问题——token 含 % + = 时访问码会被编坏。
+        String normalized = NetUrl.normalizeForWeb(raw, AppPorts.REMOTE);
+        if (normalized == null) {
+            status("✘ 只支持 http/https 的电脑地址，例如 192.168.1.10:" + AppPorts.REMOTE);
             return;
         }
-        String scheme = base.getScheme() == null ? "" : base.getScheme().toLowerCase();
-        if ((!"http".equals(scheme) && !"https".equals(scheme)) || base.getHost() == null) {
-            status("✘ 只支持 http/https 的电脑地址");
-            return;
-        }
+        Uri base = Uri.parse(normalized);
         Uri.Builder builder = base.buildUpon();
-        if (base.getPath() == null || base.getPath().isEmpty()) builder.path("/");
         String token = tokenText == null ? "" : tokenText.trim();
         if (!token.isEmpty() && base.getQueryParameter("token") == null) {
             builder.appendQueryParameter("token", token);
@@ -481,7 +576,10 @@ public class MainActivity extends ComponentActivity {
                 .putString("remoteToken", token)
                 .putString("mode", "remote")
                 .apply();
-        showGlass(target.toString());
+        // 地址没变也要重建：用户在失败页点「去设置改地址」后原样再连一次，
+        // 不重建的话界面还是旧的失败状态，看着像按钮没反应
+        glassUrl = null;
+        showGlass(target.toString(), true);
     }
     private String tailLog() {
         java.io.File f = NodeRunner.logFile(getApplicationContext());
@@ -575,18 +673,19 @@ public class MainActivity extends ComponentActivity {
      * 挂上 Compose 主界面。url 只决定 Node 服务地址，界面本身固定是 GlassApp；
      * 地址变了就重建一次（本地 127.0.0.1 ↔ 远程主机）。
      */
-    private void showGlass(final String url) {
+    private void showGlass(final String url, final boolean remote) {
         runOnUiThread(new Runnable() {
             @Override
             public void run() {
                 try {
-                    if (glass == null || !url.equals(glassUrl)) {
+                    if (glass == null || !url.equals(glassUrl) || remote != glassRemote) {
                         if (glass != null) rootView.removeView(glass);
                         BootTrace.mark("开始建 Compose 宿主");
-                        glass = com.wempkg.app.ui.GlassHost.create(MainActivity.this, url);
+                        glass = com.wempkg.app.ui.GlassHost.create(MainActivity.this, url, remote);
                         rootView.addView(glass);
                         BootTrace.mark("Compose 宿主已挂上布局树（尚未首帧）");
                         glassUrl = url;
+                        glassRemote = remote;
                     }
                     glass.setVisibility(View.VISIBLE);
                 } catch (Throwable t) {

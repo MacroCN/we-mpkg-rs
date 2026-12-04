@@ -1,5 +1,6 @@
 package com.wempkg.app.ui
 
+import com.wempkg.app.Logx
 import android.graphics.Bitmap
 import android.widget.Toast
 import androidx.compose.foundation.Image
@@ -18,7 +19,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -68,6 +71,23 @@ fun SettingsScreen(
     var login by remember { mutableStateOf<JSONObject?>(null) }
     var loadError by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
+    /**
+     * 带 busy 开关的请求壳。
+     *
+     * 之前每个按钮都是 `busy = true; scope.launch { ...; busy = false }`——协程在请求途中被取消
+     * （切页面、配置变更、宿主重启）时末尾那行赋值就永远执行不到，按钮一路灰着，只能杀进程。
+     * 除非写进 finally，否则 busy 不保证复位。
+     */
+    fun runBusy(block: suspend () -> Unit) {
+        busy = true
+        scope.launch {
+            try {
+                block()
+            } finally {
+                busy = false
+            }
+        }
+    }
     var mode by remember { mutableStateOf("qr") }
     var qrUrl by remember { mutableStateOf<String?>(null) }
     var account by remember { mutableStateOf("") }
@@ -75,6 +95,12 @@ fun SettingsScreen(
     var guardCode by remember { mutableStateOf("") }
     var tokenText by remember { mutableStateOf("") }
     var hint by remember { mutableStateOf<String?>(null) }
+    // 诊断：开关状态从原生侧读（以 files/.diag 是否存在为准），不另存一份
+    var diagOn by remember { mutableStateOf(Native.get()?.diagMode() == true) }
+    var diagMsg by remember { mutableStateOf<String?>(null) }
+    var logSize by remember { mutableStateOf("—") }
+    var confirmDiagExport by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) { logSize = Native.get()?.logStats() ?: "—" }
     // 各面板自己的提示：之前都塞进 hint，导致「输出目录已改」跑到 Steam 账号卡片里
     var dirMsg by remember { mutableStateOf<String?>(null) }
     var cacheMsg by remember { mutableStateOf<String?>(null) }
@@ -209,7 +235,19 @@ fun SettingsScreen(
                 InfoRow(t("当前地址","Current URL"), currentUrl)
                 if (showRemote) {
                     Spacer(Modifier.height(10.dp))
-                    GlassInput(remoteUrl, { remoteUrl = it }, t("电脑端地址，如 http://192.168.1.5:3090","Remote address, e.g. http://192.168.1.5:3090"))
+                    GlassInput(remoteUrl, { remoteUrl = it },
+                        t("电脑端地址，如 http://192.168.1.5:${com.wempkg.app.AppPorts.REMOTE}",
+                          "Remote address, e.g. http://192.168.1.5:${com.wempkg.app.AppPorts.REMOTE}"))
+                    // 判据交给 NetUrl，和实际补端口的地方同一份实现（https 无端口不补、不提示）
+                    val lacksPort = com.wempkg.app.NetUrl.lacksPort(remoteUrl)
+                    if (lacksPort) {
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            t("没写端口，将按 ${com.wempkg.app.AppPorts.REMOTE} 连接（电脑端默认端口；写 ${com.wempkg.app.AppPorts.WEB} 是手机自己的服务）",
+                              "No port given — connecting to ${com.wempkg.app.AppPorts.REMOTE} (the desktop default; ${com.wempkg.app.AppPorts.WEB} is the phone's own service)"),
+                            color = Glass.InkFaint, fontSize = 11.sp,
+                        )
+                    }
                     Spacer(Modifier.height(8.dp))
                     GlassInput(remoteToken, { remoteToken = it }, t("远程访问 token（可留空）","Remote access token (optional)"), password = true)
                     Spacer(Modifier.height(10.dp))
@@ -219,7 +257,7 @@ fun SettingsScreen(
                         val tok = remoteToken.trim().ifEmpty { Api.tokenOf(url) }
                         Native.get()?.startRemote(url, tok)
                         onToken(tok)
-                        onServerChange(Api.originOf(url))
+                        onServerChange(Api.apiBaseOf(url, com.wempkg.app.AppPorts.REMOTE))
                     }
                 } else {
                     Spacer(Modifier.height(6.dp))
@@ -258,8 +296,7 @@ fun SettingsScreen(
                             val url = qrUrl
                             if (url == null) {
                                 GlassButton(t("生成登录二维码","Generate QR"), primary = true, enabled = !busy) {
-                                    busy = true
-                                    scope.launch {
+                                    runBusy {
                                         val r = runCatching { Api.post("/api/login/start") }.getOrNull()
                                         val u = r?.str("url").orEmpty()
                                         if (u.isNotEmpty()) {
@@ -269,7 +306,6 @@ fun SettingsScreen(
                                         } else {
                                             hint = "✘ " + (r?.str("error").orEmpty().ifEmpty { t("生成失败","Generation failed") })
                                         }
-                                        busy = false
                                     }
                                 }
                             } else {
@@ -295,20 +331,17 @@ fun SettingsScreen(
                                 GlassInput(guardCode, { guardCode = it }, t("Steam Guard 验证码","Steam Guard code"))
                                 Spacer(Modifier.height(8.dp))
                                 GlassButton(t("提交验证码","Submit code"), primary = true, enabled = !busy) {
-                                    busy = true
-                                    scope.launch {
+                                    runBusy {
                                         val r = runCatching {
                                             Api.post("/api/login/code", JSONObject().put("code", guardCode.trim()))
                                         }.getOrNull()
                                         hint = if (r?.optBoolean("ok", false) == true) t("验证码已提交","Code submitted") else "✘ " + (r?.str("error").orEmpty())
-                                        busy = false
                                     }
                                 }
                             } else {
                                 Spacer(Modifier.height(10.dp))
                                 GlassButton(t("登录","Sign in"), primary = true, enabled = !busy) {
-                                    busy = true
-                                    scope.launch {
+                                    runBusy {
                                         val r = runCatching {
                                             Api.post(
                                                 "/api/login/credentials",
@@ -323,7 +356,6 @@ fun SettingsScreen(
                                                 .put("error", r.str("error"))
                                             hint = if (r.optBoolean("ok", false)) t("已提交，按提示确认","Submitted — confirm on your phone") else "✘ " + r.str("error")
                                         }
-                                        busy = false
                                     }
                                 }
                             }
@@ -344,13 +376,11 @@ fun SettingsScreen(
                                     primary = true,
                                     enabled = tokenText.isNotBlank() && !busy,
                                 ) {
-                                    busy = true
-                                    scope.launch {
+                                    runBusy {
                                         // 走与扫码/密码登录同一条 HTTP 通道，服务端统一加密落盘（S1）
                                         val r = runCatching {
                                             Api.post("/api/login/import-token", JSONObject().put("blob", tokenText.trim()))
                                         }.getOrNull()
-                                        busy = false
                                         val ok = r?.optBoolean("ok", false) == true
                                         hint = if (ok) {
                                             tokenText = ""
@@ -385,8 +415,7 @@ fun SettingsScreen(
                 Spacer(Modifier.height(10.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     GlassButton(t("保存","Save"), primary = true, enabled = !busy) {
-                        busy = true
-                        scope.launch {
+                        runBusy {
                             val value = proxyText ?: d.str("proxy")
                             runCatching { Api.post("/api/settings", JSONObject().put("proxy", value)) }
                                 .onSuccess {
@@ -395,12 +424,10 @@ fun SettingsScreen(
                                     refresh()
                                 }
                                 .onFailure { proxyMsg = "✘ " + it.message }
-                            busy = false
                         }
                     }
                     GlassButton(t("恢复默认","Reset"), enabled = !busy) {
-                        busy = true
-                        scope.launch {
+                        runBusy {
                             runCatching { Api.post("/api/settings", JSONObject().put("proxy", "")) }
                                 .onSuccess {
                                     proxyMsg = t("✔ 已恢复跟随系统","✔ Back to system proxy")
@@ -408,12 +435,10 @@ fun SettingsScreen(
                                     refresh()
                                 }
                                 .onFailure { proxyMsg = "✘ " + it.message }
-                            busy = false
                         }
                     }
                     GlassButton(t("测试","Test"), enabled = !busy) {
-                        busy = true
-                        scope.launch {
+                        runBusy {
                             // 必须用输入框里的值测，不能测已保存的那份
                             val value = proxyText ?: d.str("proxy")
                             val r = runCatching {
@@ -425,7 +450,6 @@ fun SettingsScreen(
                                     t("✔ 可用：","✔ OK: ") + "HTTP " + r.intOf("status", 0) + " · " + r.intOf("ms", 0) + " ms"
                                 else -> "✘ " + r.str("error").ifEmpty { r.str("message").ifEmpty { t("不可用","Unavailable") } }
                             }
-                            busy = false
                         }
                     }
                 }
@@ -447,10 +471,13 @@ fun SettingsScreen(
                         } else {
                             busy = true
                             scope.launch {
-                                runCatching { Api.post("/api/settings", JSONObject().put("outputDir", def)) }
-                                    .onSuccess { dirMsg = t("✔ 已恢复默认目录","✔ Restored default folder"); refresh() }
-                                    .onFailure { dirMsg = "✘ " + it.message }
-                                busy = false
+                                try {
+                                    runCatching { Api.post("/api/settings", JSONObject().put("outputDir", def)) }
+                                        .onSuccess { dirMsg = t("✔ 已恢复默认目录","✔ Restored default folder"); refresh() }
+                                        .onFailure { dirMsg = "✘ " + it.message }
+                                } finally {
+                                    busy = false
+                                }
                             }
                         }
                     }
@@ -493,16 +520,21 @@ fun SettingsScreen(
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     GlassButton(t("刷新","Refresh"), enabled = !cacheBusy) {
                         cacheBusy = true
-                        scope.launch { loadCache(); cacheBusy = false }
+                        scope.launch {
+                            try { loadCache() } finally { cacheBusy = false }
+                        }
                     }
                     GlassButton(t("清理全部","Clear all"), enabled = !cacheBusy && cacheCount > 0) {
                         cacheBusy = true
                         scope.launch {
-                            runCatching { Api.post("/api/play/cache", JSONObject().put("all", true)) }
-                                .onSuccess { cacheMsg = t("✔ 播放缓存已清空","✔ Play cache cleared") }
-                                .onFailure { cacheMsg = "✘ " + it.message }
-                            loadCache()
-                            cacheBusy = false
+                            try {
+                                runCatching { Api.post("/api/play/cache", JSONObject().put("all", true)) }
+                                    .onSuccess { cacheMsg = t("✔ 播放缓存已清空","✔ Play cache cleared") }
+                                    .onFailure { cacheMsg = "✘ " + it.message }
+                                loadCache()
+                            } finally {
+                                cacheBusy = false
+                            }
                         }
                     }
                 }
@@ -611,12 +643,32 @@ fun SettingsScreen(
                 Spacer(Modifier.height(10.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     GlassButton(t("检查更新","Check update"), enabled = !busy) {
-                        busy = true
-                        scope.launch {
+                        runBusy {
                             val cur = com.wempkg.app.BuildConfig.VERSION_NAME
-                            val r = runCatching {
-                                Api.get("/api/update/check?force=1&channel=" + channel + "&current=" + cur)
-                            }.getOrNull()
+                            // 不能用 runCatching：它会把「离开页面导致协程被取消」抛的 CancellationException 一起吞掉，
+                            // 于是用户切走页面被记成「本地服务不可达」（beta.8 诊断包 13:03 那条就是这么来的）
+                            val res = try {
+                                Result.success(Api.get("/api/update/check?force=1&channel=" + channel + "&current=" + cur))
+                            } catch (c: kotlinx.coroutines.CancellationException) {
+                                throw c
+                            } catch (e: Exception) {
+                                Result.failure(e)
+                            }
+                            val r = res.getOrNull()
+                            val ex = res.exceptionOrNull()
+                            // 服务端要现查 GitHub，弱网下会比客户端的读超时更慢：超时要单独说清，别混成「连不上」
+                            val timedOut = ex != null && (
+                                ex is java.net.SocketTimeoutException ||
+                                    ex.cause is java.net.SocketTimeoutException ||
+                                    ex.message?.contains("timed out", true) == true
+                                )
+                            if (r == null) {
+                                Logx.e(
+                                    "update",
+                                    if (timedOut) "检查更新超时（服务端在查 GitHub）" else "检查更新失败（本地服务不可达）",
+                                    ex,
+                                )
+                            }
                             val apk = r?.objOf("release")?.objOf("assets")?.objOf("apk")
                             // 附件直链没探通时不把用户往一个可能 404 的链接上引，改走「下载页」
                             val unverified = r?.optBoolean("apkUnverified", false) == true
@@ -626,7 +678,10 @@ fun SettingsScreen(
                             } else null
                             val err = r?.str("error") ?: ""
                             updateMsg = when {
-                                r == null -> t("✘ 检查失败：连不上本地服务","✘ Check failed: local service unreachable")
+                                r == null -> if (timedOut)
+                                    t("✘ 检查超时：本地服务正在查 GitHub，稍后再试","✘ Check timed out: the local service is querying GitHub, try again later")
+                                else
+                                    t("✘ 检查失败：连不上本地服务","✘ Check failed: local service unreachable")
                                 err.isNotEmpty() -> t("✘ 检查失败：","✘ Check failed: ") + err
                                 r.optBoolean("hasUpdate", false) && apk == null ->
                                     t("发现 ","Update available: ") + r.str("latest") + t("，但该版本没有 APK 包"," but no APK asset")
@@ -647,7 +702,13 @@ fun SettingsScreen(
                                         t("（当前 ","(current ") + cur + " / " + chName + "）"
                                 }
                             }
-                            busy = false
+                            if (r != null) {
+                                if (r.optBoolean("hasUpdate", false)) {
+                                    Logx.event("update", "检查更新：当前 $cur → 最新 " + r.str("latest") + " channel=$channel")
+                                } else {
+                                    Logx.event("update", "检查更新：已最新 $cur channel=$channel")
+                                }
+                            }
                         }
                     }
                     GlassButton(t("下载页","Releases")) {
@@ -718,6 +779,75 @@ fun SettingsScreen(
                         )
                     }
                 }
+            }
+
+            GlassPanel(Modifier.fillMaxWidth(), padding = PaddingValues(16.dp)) {
+                SectionTitle(t("诊断","Diagnostics"))
+                Text(
+                    t(
+                        "开启后记录网络耗时、启动时间线和性能采样，用于排查卡顿、耗电与下载失败；会增加耗电和日志体积，只在排查问题时开。",
+                        "Records network timings, startup trace and perf samples for diagnosing jank, battery drain and download failures. Costs extra battery and log space — enable only while diagnosing.",
+                    ),
+                    color = Glass.InkFaint, fontSize = 11.sp,
+                )
+                Spacer(Modifier.height(10.dp))
+                InfoRow(t("诊断模式","Diagnostic mode"), if (diagOn) t("开启","On") else t("关闭","Off"))
+                Spacer(Modifier.height(4.dp))
+                InfoRow(t("日志占用","Log size"), logSize)
+                Spacer(Modifier.height(6.dp))
+                GlassButton(if (diagOn) t("关闭诊断模式","Turn off") else t("开启诊断模式","Turn on")) {
+                    val host = Native.get()
+                    if (host == null) {
+                        diagMsg = t("当前环境不支持","Not supported here")
+                    } else {
+                        diagMsg = host.setDiagMode(!diagOn)
+                        diagOn = host.diagMode()
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                GlassButton(t("导出诊断包","Export diagnostics")) {
+                    confirmDiagExport = true
+                }
+                Spacer(Modifier.height(8.dp))
+                GlassButton(t("清空日志","Clear logs")) {
+                    val host = Native.get()
+                    diagMsg = host?.clearLogs() ?: t("当前环境不支持","Not supported here")
+                    logSize = host?.logStats() ?: logSize
+                }
+                diagMsg?.let {
+                    Spacer(Modifier.height(8.dp))
+                    Text(it, color = Glass.InkDim, fontSize = 11.sp)
+                }
+            }
+
+            if (confirmDiagExport) {
+                AlertDialog(
+                    onDismissRequest = { confirmDiagExport = false },
+                    containerColor = Glass.cardHigh,
+                    title = { Text(t("导出诊断包？","Export diagnostics?"), color = Glass.Ink) },
+                    text = {
+                        Text(
+                            t(
+                                "将打包：设备型号与系统版本、应用设置（代理账号密码已脱敏）、最近日志与崩溃记录。\n不含账号凭据、Cookie、下载的壁纸文件。\n导出后请自行确认分享对象。",
+                                "Includes device model, OS version, app settings (proxy credentials redacted), recent logs and crash records.\nNo account credentials, cookies or downloaded wallpapers.\nPlease check who you share it with.",
+                            ),
+                            color = Glass.InkDim, fontSize = 12.sp,
+                        )
+                    },
+                    confirmButton = {
+                        TextButton(onClick = {
+                            confirmDiagExport = false
+                            val host = Native.get()
+                            diagMsg = host?.exportDiagnostics() ?: t("当前环境不支持","Not supported here")
+                            logSize = host?.logStats() ?: logSize
+                        }) { Text(t("导出","Export"), color = Glass.Blue) }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { confirmDiagExport = false }) {
+                            Text(t("取消","Cancel"), color = Glass.InkDim)
+                        }
+                    },
+                )
             }
 
             GlassPanel(Modifier.fillMaxWidth(), padding = PaddingValues(16.dp)) {

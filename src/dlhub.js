@@ -665,9 +665,9 @@ function sendFile(res, file) {
 
 /**
  * 给 hub 配一个 HTTP 服务。
- * @param {{hub:object, port?:number, host?:string, onShutdown?:Function}} opts
+ * @param {{hub:object, port?:number, host?:string, onShutdown?:Function, logger?:Function}} opts
  */
-function createServer({ hub, port = DEFAULT_PORT, host = '127.0.0.1', onShutdown, mainPort = 3090 } = {}) {
+function createServer({ hub, port = DEFAULT_PORT, host = '127.0.0.1', onShutdown, mainPort = 3090, logger = () => {} } = {}) {
   const server = http.createServer(async (req, res) => {
     const u = new URL(req.url, 'http://localhost');
     const pn = u.pathname;
@@ -901,6 +901,17 @@ function createServer({ hub, port = DEFAULT_PORT, host = '127.0.0.1', onShutdown
       return json(res, 500, { error: e.message });
     }
   });
+  // 监听失败（多是最常见的 EADDRINUSE：上一进程的 hub 还占着 3093）时别让整条 Node 挂掉，
+  // 'error' 没有监听者会变成未捕获异常；这里只记一行，随后的 pingHub 会决定是复用还是重试
+  server.on('error', (e) => {
+    console.error('[dlhub] 下载中心监听失败:', (e && e.code) || (e && e.message) || e);
+  });
+  // 「已启动」必须等 listening 事件：listen() 是异步的，提前打印会在 EADDRINUSE 时
+  // 出现「已启动」和「监听失败」两条自相矛盾的日志
+  server.on('listening', () => {
+    const addr = server.address();
+    logger(`下载中心已在应用进程内启动: ${hubUrl(addr && addr.port ? addr.port : port)}`);
+  });
   server.listen(port, host);
   return server;
 }
@@ -970,11 +981,16 @@ async function ensureHub({ port = DEFAULT_PORT, logger = () => {}, mainPort = 30
   if (hubEnsure && hubEnsure.key === key) return hubEnsure.promise;
   const promise = (async () => {
   const alive = await pingHub(p);
-  if (alive) return { port: p, url: hubUrl(p), embedded: !!alive.embedded };
+  if (alive) {
+    // 上一个进程还没退干净（装更新后短暂重叠）时会走到这里：没有这行日志，
+    // 诊断包里就只剩「这次启动没有下载中心」，看起来像启动失败
+    logger(`下载中心已在运行，直接复用: ${hubUrl(p)}（pid=${alive.pid ?? '?'}）`);
+    return { port: p, url: hubUrl(p), embedded: !!alive.embedded };
+  }
 
   const hub = createHub({ logger });
-  createServer({ hub, port: p, onShutdown: () => process.exit(0), mainPort });
-  logger(`下载中心已在应用进程内启动: ${hubUrl(p)}`);
+  // 成功日志挂在 server 的 listening 事件里打（见 createServer），这里不再先打一行
+  createServer({ hub, port: p, onShutdown: () => process.exit(0), mainPort, logger });
   return { port: p, url: hubUrl(p), embedded: true };
   })();
   hubEnsure = { key, promise };

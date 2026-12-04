@@ -13,6 +13,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.wempkg.app.ApkProvider
+import com.wempkg.app.Logx
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -125,11 +126,13 @@ object UpdateDownloader {
             val result = runCatching { fetch(app, url, fileName, version, sha256) }
             result.fold(
                 onSuccess = { file ->
+                    Logx.event("update", "APK 下载完成 v" + version + " " + (file.length() / 1048576) + "MB")
                     state = state.copy(running = false, percent = 100, file = file, done = file.length(), total = file.length())
                     cancelProgress(app)
                     notifyDone(app, version, file)
                 },
                 onFailure = { e ->
+                    Logx.e("update", "APK 下载失败 v" + version + ": " + describe(e), e)
                     // 网络抖动/用户中途取消都保留 .part：下次点下载就是断点续传
                     val kept = if (part.isFile && part.length() > 0) part.length() else 0L
                     state = state.copy(running = false, error = describe(e), resumedFrom = kept)

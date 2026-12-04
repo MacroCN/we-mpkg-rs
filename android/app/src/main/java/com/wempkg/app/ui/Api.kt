@@ -29,26 +29,35 @@ object Api {
     @Volatile
     var uiToken: String = ""
 
-    /** 把 "http://ip:3092/?token=abc" 拆成干净 origin（token 单独存） */
-    fun originOf(url: String): String {
-        val u = try {
-            java.net.URI(url.trim())
-        } catch (e: Exception) {
-            return url.trim().trimEnd('/')
-        }
-        val port = if (u.port > 0) ":${u.port}" else ""
-        val host = u.host ?: return url.trim().trimEnd('/')
-        return "${u.scheme ?: "http"}://$host$port"
-    }
+    /**
+     * 把 "http://ip:3092/?token=abc" 拆成界面拼接口用的基址（token 单独存）。
+     *
+     * defaultPort 必须按目标传：手机自己的 Node 是 3092（见 AppPorts.WEB），
+     * 电脑端 `npm start` 是 3090（见 src/config.js 的 PORT）。补错端口比不补还糟——
+     * 不补按 80 连，补错就按另一个关着的端口连，两种都是白等 connect timeout。
+     *
+     * 实现在 NetUrl：补端口/token/https/路径前缀规则只留一份，免得三处再飘。
+     */
+    fun apiBaseOf(url: String, defaultPort: Int = 3092): String = com.wempkg.app.NetUrl.apiBase(url, defaultPort)
 
-    fun tokenOf(url: String): String = try {
-        val q = java.net.URI(url.trim()).rawQuery.orEmpty()
-        q.split('&').firstOrNull { it.startsWith("token=") }?.substringAfter("token=").orEmpty()
-    } catch (e: Exception) {
-        ""
-    }
+    fun tokenOf(url: String): String = com.wempkg.app.NetUrl.token(url)
 
     private fun isLoopback(b: String) = b.contains("127.0.0.1") || b.contains("localhost") || b.contains("[::1]")
+
+    /** 给界面判断「本地模式还是远程模式」用 */
+    fun isLoopbackBase(b: String = base): Boolean = isLoopback(b)
+
+    /**
+     * 当前是不是远程模式（由 GlassApp 按运行模式写入）。
+     *
+     * 界面判断「要不要按 Node 冷启动处理」只能看这个：远程模式下手机上的 Node 不启动，
+     * 连不上就是连不上，按「还没就绪」重试纯属白等（beta.10 诊断包里白转 6 秒）。
+     */
+    @Volatile
+    var remote: Boolean = false
+
+    /** 指向本机的地址（0.0.0.0 是占位写法，实际连不上任何东西，也算本机） */
+    fun isSelfAddress(b: String = base): Boolean = isLoopback(b) || b.contains("0.0.0.0")
 
     /**
      * 拼出带令牌的完整 URL。SSE 这类不走 call() 的长连接也必须用它，
@@ -69,6 +78,28 @@ object Api {
      */
     private fun readTimeoutFor(path: String): Int =
         if (path.startsWith("/api/play/") || path.startsWith("/api/item")) 120000 else 25000
+
+    /**
+     * 启动探测：只关心「能不能连上、是不是 200」，不读 body。
+     * 超时单独压到 3 秒——地址填错时普通请求要等 connect 8s + read 25s，
+     * 一轮就半分钟，界面会一直卡在启动画面。
+     */
+    suspend fun probe(timeoutMs: Int = 3000): Boolean = withContext(Dispatchers.IO) {
+        runCatching {
+            val conn = (URL(authedUrl("/api/settings")).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = timeoutMs
+                readTimeout = timeoutMs
+                setRequestProperty("Accept", "application/json")
+                if (uiToken.isNotEmpty() && isLoopback(base)) setRequestProperty("X-Wempkg-Ui", uiToken)
+            }
+            try {
+                conn.responseCode in 200..299
+            } finally {
+                conn.disconnect()
+            }
+        }.getOrDefault(false)
+    }
 
     suspend fun get(path: String): JSONObject = call("GET", path, null)
 

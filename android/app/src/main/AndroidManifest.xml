@@ -33,6 +33,7 @@
     </queries>
 
     <application
+        android:name=".WempkgApp"
         android:allowBackup="false"
         android:enableOnBackInvokedCallback="true"
         android:dataExtractionRules="@xml/data_extraction_rules"
@@ -67,6 +68,12 @@
         <provider
             android:name=".ApkProvider"
             android:authorities="com.wempkg.rs.app.apk"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+
+        <provider
+            android:name=".DiagProvider"
+            android:authorities="com.wempkg.rs.app.diag"
             android:exported="false"
             android:grantUriPermissions="true" />
 

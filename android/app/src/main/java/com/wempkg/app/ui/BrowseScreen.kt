@@ -96,8 +96,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import android.content.Intent
@@ -159,6 +161,19 @@ object BrowseStore {
      * 它拿不到工坊页的局部 state，所以分组放这里共享。
      */
     var groups by mutableStateOf<List<FilterGroup>>(emptyList())
+    /**
+     * 上次 /api/filters 的原始响应和拿到它的时间、所属服务地址。
+     *
+     * 工坊页在 HorizontalPager 里，切到别的页签再切回来会销毁重建；不记这一份的话，
+     * 每次回来都要重读 prefs、重打一次 /api/filters、再写一次盘，日志里就是成对的
+     * 「filters 命中本地缓存，首屏放行／filters 网络刷新完成」。TTL 内直接复用内存这份。
+     * 地址单独存：本地和远程模式的分组结构可能不同，换了服务端必须重拿。
+     */
+    var filtersJson by mutableStateOf<JSONObject?>(null)
+    var filtersAt by mutableStateOf(0L)
+    var filtersBase by mutableStateOf("")
+    /** 有一次 /api/filters 正在飞：这期间页面重建不再叠一次同样的请求，等它回来自然就更新了 */
+    var filtersLoading by mutableStateOf(false)
     /** 悬浮层改过条件后自增：工坊页收到就重拉列表 */
     var changedTick by mutableStateOf(0)
     /** 列表缓存：从任务/成品页切回来时直接复用，不重新请求（要新数据就下拉刷新） */
@@ -173,6 +188,20 @@ private val detailCache = HashMap<String, ShopItem>()
 /** 年龄分级的官方分组名 / 默认勾选的官方 tag 名（/api/filters 返回的英文原名） */
 private const val AGE_GROUP = "Age Rating"
 private const val AGE_DEFAULT = "Everyone"
+/**
+ * 进程内分组多久算过期，和服务端 src/workshop.js 的 FILTERS_TTL 对齐：
+ * 过期了才重新请求一次，免得每次切回工坊都白打一遍接口。
+ */
+private const val FiltersTTL = 30L * 60 * 1000
+
+/**
+ * 磁盘里那份首屏列表多久算「还新鲜」。
+ *
+ * 冷启动的 /api/browse 要跨境打一次 Steam，实测 6~12 秒；而界面 77ms 就把磁盘那份铺上了。
+ * 十分钟内列表几乎不会变，干脆不再打这一枪：省掉一整轮跨境请求和随之而来的列表跳动。
+ * 下拉刷新、改筛选、翻页都会走 tick++ 绕开这里，用户想立刻要新的随时能给。
+ */
+private const val BrowseFreshMs = 10L * 60 * 1000
 
 /**
  * 首屏列表磁盘缓存。
@@ -195,6 +224,49 @@ private fun browseCacheKey(): String =
 
 private fun isDefaultPicked(p: Map<String, Set<String>>): Boolean =
     p.size == 1 && p.values.first().contains(AGE_DEFAULT)
+
+/**
+ * 本地服务端口还没起监听时的连接错误。
+ *
+ * 冷启动 200ms 内一定会撞上（诊断包里 filters 在 86ms 就发出了，Node 346ms 才可连），
+ * 这不是「失败」，只是还没好。
+ */
+private fun isPortClosed(e: Throwable): Boolean {
+    val m = (e.message ?: "") + " " + (e.cause?.message ?: "")
+    return m.contains("Failed to connect", true) || m.contains("ECONNREFUSED", true) ||
+        m.contains("Connection refused", true) || m.contains("refused", true) ||
+        m.contains("无法连接", true)
+}
+
+/**
+ * 遇到「端口没开」就退避重试，其它错误原样抛出。
+ *
+ * 之前这里只有列表侧有 warming 兜底，filters 撞上冷启动就直接被 runCatching 吞掉，
+ * 结果首刷分组要等到下一次重组（诊断包里等了 20 秒）才重发。
+ */
+private suspend fun <T> retryWhileNodeStarting(
+    what: String,
+    tries: Int = 15,
+    gapMs: Long = 400L,
+    block: suspend () -> T,
+): T {
+    var attempt = 0
+    while (true) {
+        try {
+            return block()
+        } catch (c: kotlinx.coroutines.CancellationException) {
+            throw c
+        } catch (e: Exception) {
+            // 远程模式连不上跟「本机 Node 还没起来」是两回事：那边服务早就跑着，重试只是白等
+            if (Api.remote || !isPortClosed(e) || attempt >= tries) throw e
+            attempt++
+            if (attempt == 1 || attempt == tries) {
+                BootTrace.mark("$what 撞上 Node 未就绪（第 $attempt 次重试）")
+            }
+            delay(gapMs)
+        }
+    }
+}
 
 private suspend fun saveBrowseCache(
     context: android.content.Context,
@@ -224,6 +296,13 @@ private suspend fun saveBrowseCache(
         }
         browseCacheFile(context).writeText(root.toString())
     }
+}
+
+/** 磁盘那份首屏列表有多旧（毫秒）；文件不存在就当作无穷旧，让调用方照常刷新 */
+private fun browseCacheAgeMs(context: android.content.Context): Long {
+    val f = browseCacheFile(context)
+    if (!f.exists()) return Long.MAX_VALUE
+    return System.currentTimeMillis() - f.lastModified()
 }
 
 private fun loadBrowseCache(context: android.content.Context, key: String): Pair<Int, List<ShopItem>>? {
@@ -327,11 +406,26 @@ fun BrowseScreen() {
 
     // 筛选分组是异步来的（先本地缓存、再网络）。默认「全年龄」要落到请求里，就得等分组到位：
     // 分组没到时 groupsJson 只认已加载的分组，会把它丢掉，首页就把成人内容一起拉进来了。
-    var filtersReady by remember { mutableStateOf(false) }
+    // 进程里已经有分组（上次进过工坊），就直接放行：默认勾选早搬运好了，不用再等一次。
+    var filtersReady by remember { mutableStateOf(BrowseStore.groups.isNotEmpty()) }
 
     LaunchedEffect(Unit) {
         val prefs = context.getSharedPreferences("ui_prefs", android.content.Context.MODE_PRIVATE)
-        val cached = runCatching {
+        val now = System.currentTimeMillis()
+        // 内存里这份还新鲜、服务端也没换：直接放行首屏，不再读盘、不再请求。
+        // 不拦这一下的话，每次从别的页签切回工坊都会重打一次 /api/filters 再写一次盘。
+        // 另外「上一次请求还在飞」时也别再发一次：等它回来会自己 applyFilters，
+        // 否则弱网下首刷要 2~3 秒，这期间的页面重建会叠出第二、第三个同样的请求。
+        if (BrowseStore.groups.isNotEmpty() && BrowseStore.filtersBase == Api.base &&
+            (BrowseStore.filtersLoading || now - BrowseStore.filtersAt in 0 until FiltersTTL)
+        ) {
+            filtersReady = true
+            return@LaunchedEffect
+        }
+        // 换了服务端（本地/远程切换）就不能用旧分组：两边的分组结构可能对不上，宁可重拿一次。
+        // filtersBase 为空表示本次进程还没拿到过分组，盘里那份仍然可用。
+        val sameBase = BrowseStore.filtersBase.isEmpty() || BrowseStore.filtersBase == Api.base
+        val cached = (if (sameBase) BrowseStore.filtersJson else null) ?: runCatching {
             prefs.getString("filters_json", null)?.let { JSONObject(it) }
         }.getOrNull()
         if (cached != null) {
@@ -341,25 +435,45 @@ fun BrowseScreen() {
             filtersReady = true
             BootTrace.mark("filters 命中本地缓存，首屏放行")
         }
-        runCatching {
-            // 服务端有缓存时会先回上次的分组并标 stale=1，同时自己后台刷新。
-            // 这里在空闲时补拉两次：拿到新分组就覆盖，拿不到就继续用旧的，不挡界面。
-            var tries = 0
-            while (true) {
-                val touchAtRequest = BrowseStore.pickedTouch
-                val res = Api.get("/api/filters")
-                // 请求在飞的这段时间用户可能点过筛选：动过就只换分组，不重跑默认勾选搬运
-                applyFilters(res, BrowseStore.pickedTouch == touchAtRequest)
-                runCatching { prefs.edit().putString("filters_json", res.toString()).apply() }
-                val stale = res.optBoolean("stale", false)
-                BootTrace.mark(
-                    if (stale) "filters 返回缓存分组（后台刷新中，第 ${tries + 1} 次）"
-                    else "filters 网络刷新完成（用户已交互=${BrowseStore.pickedTouch != touchAtRequest}）"
-                )
-                if (!stale || tries >= 2) break
-                tries++
-                delay(if (tries == 1) 6_000L else 20_000L)
+        BrowseStore.filtersLoading = true
+        try {
+            // 分组是全进程共用的，而 LaunchedEffect 在离开工坊页时会被取消：
+            // 不用 NonCancellable 的话，切页签会把刚发出的请求连同结果一起丢掉，
+            // 切回来又发一次——弱网下就是日志里那对「命中缓存 + 网络刷新完成」的来源。
+            withContext(NonCancellable) {
+                runCatching {
+                    // 服务端有缓存时会先回上次的分组并标 stale=1，同时自己后台刷新。
+                    // 这里在空闲时补拉两次：拿到新分组就覆盖，拿不到就继续用旧的，不挡界面。
+                    var tries = 0
+                    while (true) {
+                        val touchAtRequest = BrowseStore.pickedTouch
+                        val res = retryWhileNodeStarting("filters") { Api.get("/api/filters") }
+                        // 请求在飞的这段时间用户可能点过筛选：动过就只换分组，不重跑默认勾选搬运
+                        applyFilters(res, BrowseStore.pickedTouch == touchAtRequest)
+                        val raw = res.toString()
+                        // 内容没变就不写盘：切页签回来这条路径一天要走上百次，省掉重复的 IO
+                        if (prefs.getString("filters_json", null) != raw) {
+                            runCatching { prefs.edit().putString("filters_json", raw).apply() }
+                        }
+                        BrowseStore.filtersJson = res
+                        BrowseStore.filtersAt = System.currentTimeMillis()
+                        BrowseStore.filtersBase = Api.base
+                        val stale = res.optBoolean("stale", false)
+                        BootTrace.mark(
+                            if (stale) "filters 返回缓存分组（后台刷新中，第 ${tries + 1} 次）"
+                            else "filters 网络刷新完成（用户已交互=${BrowseStore.pickedTouch != touchAtRequest}）"
+                        )
+                        if (!stale || tries >= 2) break
+                        tries++
+                        delay(if (tries == 1) 6_000L else 20_000L)
+                    }
+                }.onFailure {
+                    // 以前这里是静默的：首刷失败连一行日志都不留，诊断包里只能靠「20 秒后才重试」反推
+                    BootTrace.mark("filters 刷新失败：" + (it.message ?: it::class.simpleName))
+                }
             }
+        } finally {
+            BrowseStore.filtersLoading = false
         }
         // 没有缓存才让网络这次决定首屏；有缓存时这里已经是 true，重复赋值不会触发重组
         filtersReady = true
@@ -393,6 +507,14 @@ fun BrowseScreen() {
             loading = false
             return@LaunchedEffect
         }
+        // 磁盘那份还在新鲜期内：这一轮不打网络。冷启动那 6~12 秒就是为「列表可能变了」付的，
+        // 十分钟内不值得；下拉刷新 / 改条件 / 翻页都会 tick++，这里只挡冷启动这一次。
+        if (tick == 0 && BrowseStore.itemsFromDisk && browseCacheAgeMs(context) < BrowseFreshMs) {
+            BrowseStore.itemsFromDisk = false
+            loading = false
+            BootTrace.mark("工坊首屏列表仍在新鲜期内，跳过网络刷新")
+            return@LaunchedEffect
+        }
         loading = true
         error = null
         // 重新拉第一页：续页状态一起归零，否则上一轮的「到底了」会把下拉续页锁死
@@ -411,41 +533,60 @@ fun BrowseScreen() {
             val q = URLEncoder.encode(store.query, "UTF-8")
             val g = URLEncoder.encode(groupsJson(groups, picked), "UTF-8")
             val d = if (store.sort == "trend" && store.days > 0) store.days else 0
-            val res = Api.get("/api/browse?search=$q&sort=${store.sort}&days=$d&groups=$g&page=${store.page}&perPage=30&pages=${store.depth}")
-            total = res.intOf("total")
+            val res = retryWhileNodeStarting("工坊列表") {
+                Api.get("/api/browse?search=$q&sort=${store.sort}&days=$d&groups=$g&page=${store.page}&perPage=30&pages=${store.depth}")
+            }
             val arr = res.arrOf("items")
-            items = if (arr == null) emptyList() else (0 until arr.length()).mapNotNull { i ->
+            val fetched = if (arr == null) emptyList() else (0 until arr.length()).mapNotNull { i ->
                 arr.optJSONObject(i)?.toShopItem()
             }
-            BrowseStore.items = items
-            BrowseStore.total = total
-            BrowseStore.itemsFromDisk = false
-            warming = false
-            // 只缓存默认筛选下的第一页：其它条件下次冷启动对不上，铺出来会跳
-            if (store.page == 1 && isDefaultPicked(picked)) {
-                saveBrowseCache(context, browseCacheKey(), total, items)
+            val resError = res.str("error")
+            // 空数组不代表「列表真的变空了」：服务端解析不到条目时（风控/网络拦截）会回空列表 + warning。
+            // 照单全收就会把界面清空、还把空列表写进磁盘缓存，下次冷启动连旧的都铺不出来。
+            val keepOld = fetched.isEmpty() && resError.isEmpty() && items.isNotEmpty() && isDefaultPicked(picked)
+            if (keepOld) {
+                warning = res.str("warning").ifEmpty {
+                    t("本次没有取到内容，已保留上次结果", "Nothing fetched this time — kept the previous list")
+                }
+                BrowseStore.itemsFromDisk = false
+                warming = false
+                if (!bootListMarked) {
+                    bootListMarked = true
+                    BootTrace.mark("工坊列表返回空，保留上次 ${items.size} 条")
+                }
+            } else {
+                items = fetched
+                total = res.intOf("total")
+                BrowseStore.items = fetched
+                BrowseStore.total = total
+                BrowseStore.itemsFromDisk = false
+                warming = false
+                // 只缓存默认筛选下的第一页：其它条件下次冷启动对不上，铺出来会跳。
+                // 空列表也不落盘：写进去等于把上一份好缓存抹掉
+                if (store.page == 1 && isDefaultPicked(picked) && fetched.isNotEmpty()) {
+                    saveBrowseCache(context, browseCacheKey(), total, fetched)
+                }
+                if (!bootListMarked) {
+                    bootListMarked = true
+                    BootTrace.mark("工坊首屏列表就绪（${fetched.size} 条）")
+                }
+                // warning 只是「这次抓取有点异常」，不能当致命错误弹大卡片（筛选无结果也会走到这里）
+                warning = res.str("warning").ifEmpty { null }
             }
-            if (!bootListMarked) {
-                bootListMarked = true
-                BootTrace.mark("工坊首屏列表就绪（${items.size} 条）")
-            }
-            // warning 只是「这次抓取有点异常」，不能当致命错误弹大卡片（筛选无结果也会走到这里）
-            warning = res.str("warning").ifEmpty { null }
-            if (items.isEmpty()) {
-                val e = res.str("error")
+            if (fetched.isEmpty() && resError.isNotEmpty()) {
                 val h = res.str("hint")
-                error = if (e.isEmpty()) null else if (h.isEmpty()) e else "$e\n\n$h"
+                error = if (h.isEmpty()) resError else "$resError\n\n$h"
             }
         } catch (e: Exception) {
             val msg = e.message ?: t("无法连接本地服务","Can't reach the local service")
-            error = msg
+            // 手里已经有列表（磁盘缓存/上一轮结果）时不要把红字盖在页面上：能看的内容比报错重要
+            if (items.isEmpty()) {
+                error = msg
+            } else {
+                warning = t("刷新失败，显示的是上次结果：","Refresh failed — showing the previous list: ") + msg
+            }
             // 端口都还没开：冷启动刚打开 App 就是这个样子，别把 connection refused 甩给用户
-            warming = items.isEmpty() && (
-                msg.contains("Failed to connect", true) ||
-                    msg.contains("ECONNREFUSED", true) ||
-                    msg.contains("refused", true) ||
-                    msg.contains("无法连接", true)
-                )
+            warming = items.isEmpty() && isPortClosed(e)
         } finally {
             loading = false
         }

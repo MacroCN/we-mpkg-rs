@@ -6,6 +6,7 @@ import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import com.wempkg.app.ApkProvider
+import com.wempkg.app.Logx
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -121,5 +122,6 @@ object UpdateInstaller {
                 .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK),
         )
         true
-    }.getOrDefault(false)
+    }.onFailure { Logx.e("update", "拉起安装失败：" + file.name, it) }
+        .getOrDefault(false)
 }
