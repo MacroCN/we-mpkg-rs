@@ -13,6 +13,14 @@ interface NativeHost {
     fun startRemote(url: String, token: String)
     fun allFilesAccess(): Boolean
     fun requestAllFiles()
+
+    /** 诊断模式：开启后记 info 日志、性能采样，并让 Node 侧记录网络耗时 */
+    fun diagMode(): Boolean
+    fun setDiagMode(on: Boolean): String
+
+    /** 打包日志并拉起系统分享，返回给界面的一行提示 */
+    fun exportDiagnostics(): String
+    fun clearLogs(): String
 }
 
 object Native {
