@@ -58,6 +58,9 @@ function safeEqual(a, b) {
 }
 
 function requestToken(req, u) {
+  // 本机 ui-token 走这个头；远程模式也允许 query/cookie/Bearer
+  const ui = String(req.headers['x-wempkg-ui'] || '').trim();
+  if (ui) return ui;
   const auth = String(req.headers.authorization || '');
   const bearer = /^Bearer\s+(.+)$/i.exec(auth);
   if (bearer) return bearer[1].trim();
@@ -105,6 +108,14 @@ function guardRequest(req, res, u, pn) {
     if (u.searchParams.get('token')) {
       res.setHeader('Set-Cookie',
         `we_mpkg_token=${encodeURIComponent(config.REMOTE_TOKEN)}; HttpOnly; SameSite=Strict; Path=/; Max-Age=31536000`);
+    }
+  } else if (UI_TOKEN && !(pn === '/api/ping' && req.method === 'GET')) {
+    // 本机请求也要口令：同机其它 App 能连上 127.0.0.1，但没有 App 私有目录里的 token。
+    // /api/ping 只回 ok，用于启动探测，不暴露任何数据。
+    if (!safeEqual(requestToken(req, u), UI_TOKEN)) {
+      if (pn.startsWith('/api/')) json(res, 401, { error: '本机访问口令无效' });
+      else { res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' }); res.end('本机访问口令无效'); }
+      return true;
     }
   }
   if (req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'OPTIONS') {
@@ -200,6 +211,12 @@ const HUB_PORT = dlhub.DEFAULT_PORT;
 let hubReady = null;
 /** 主界面实际监听端口：下载中心页面要靠它拼链接（不能写死 3090） */
 let mainPort = config.PORT;
+/**
+ * 本机接口的共享口令。只在安卓壳带 --ui-auth 启动时启用：
+ * 桌面 `npm start` 没有这个参数，行为保持不变。
+ * 启动时读入内存，运行中 token 文件被删也不降级。
+ */
+let UI_TOKEN = '';
 
 /** 确保下载中心进程在跑；安卓端退回进程内 */
 async function hub() {
@@ -290,6 +307,9 @@ const server = http.createServer(async (req, res) => {
   const pn = u.pathname;
   try {
     if (guardRequest(req, res, u, pn)) return;
+    // 启动探测：只证明端口通了，不带任何业务数据；不要求 token，否则 App 首次冷启动
+    // 在 ui-token 还没读出来时会一直探测失败。
+    if (pn === '/api/ping' && req.method === 'GET') return json(res, 200, { ok: true });
     if (pn === '/api/filters') {
       try {
         // 有磁盘/内存缓存就先给旧的（stale=1），后台自己刷新；前端稍后再拉一次即可拿新分组
@@ -659,6 +679,7 @@ const server = http.createServer(async (req, res) => {
       try {
         const h = await hub();
         const headers = {};
+        if (UI_TOKEN) headers['X-Wempkg-Ui'] = UI_TOKEN;
         for (const k of ['range', 'if-range', 'accept', 'user-agent']) {
           if (req.headers[k]) headers[k] = req.headers[k];
         }
@@ -713,7 +734,10 @@ const server = http.createServer(async (req, res) => {
         host: '127.0.0.1',
         port: h.port,
         path: '/api/hub/events',
-        headers: { Accept: 'text/event-stream', Host: `127.0.0.1:${h.port}` },
+        headers: Object.assign(
+          { Accept: 'text/event-stream', Host: `127.0.0.1:${h.port}` },
+          UI_TOKEN ? { 'X-Wempkg-Ui': UI_TOKEN } : {}
+        ),
       }, (up) => {
         up.on('data', (c) => {
           if (res.writableEnded) return;
@@ -799,7 +823,8 @@ const server = http.createServer(async (req, res) => {
       try {
         const h = await hub();
         const target = new URL(`/api/hub/file/${encodeURIComponent(jobId)}`, h.url);
-        const proxy = http.get({ host: '127.0.0.1', port: h.port, path: target.pathname, timeout: 5000 }, (up) => {
+        const proxy = http.get({ host: '127.0.0.1', port: h.port, path: target.pathname, timeout: 5000,
+          headers: UI_TOKEN ? { 'X-Wempkg-Ui': UI_TOKEN } : {} }, (up) => {
           if (up.statusCode !== 200) {
             up.resume();
             res.writeHead(up.statusCode === 404 ? 404 : 502);
@@ -900,8 +925,14 @@ function pruneStaleDownloads(maxAgeMs = 24 * 3600 * 1000) {
   }
 }
 
-function start(port = config.PORT) {
+function start(port = config.PORT, opts = {}) {
   mainPort = port;
+  // 只有安卓壳显式带 --ui-auth 才开本机鉴权；桌面/测试不传，保持旧行为。
+  UI_TOKEN = opts.uiAuth ? String(opts.uiToken || configMod.uiToken() || '') : '';
+  if (opts.uiAuth && !UI_TOKEN) {
+    console.log('  ⚠ 未读到 ui-token，本次不启用本机鉴权（不影响功能，但同机其它 App 可访问）');
+  }
+  dlhub.setUiToken(UI_TOKEN);
   ensureDirs();
   // 关键：端口要尽早就绪。缓存回收/日志治理会遍历目录（首次冷启动能吃掉好几秒），
   // 一律推到 listen 之后在空跑时段做，界面先连上再慢慢收尾。

@@ -245,7 +245,12 @@ fun GlassApp(baseUrl: String, remoteMode: Boolean) {
     Api.remote = remoteMode
     // 本机共享口令：Node 启动时会写 .cache/ui-token，界面带上它才允许改输出目录
     val appCtx = androidx.compose.ui.platform.LocalContext.current.applicationContext
-    remember { Api.uiToken = com.wempkg.app.NodeRunner.uiToken(appCtx); true }
+    remember {
+        Api.uiToken = com.wempkg.app.NodeRunner.uiToken(appCtx)
+        // 403 时允许 Api 重读一次：token 文件刚重建/首次组合读早了都能自愈
+        Api.uiTokenProvider = { com.wempkg.app.NodeRunner.uiToken(appCtx) }
+        true
+    }
 
     // 首次组合：remember 的初始化块只在第一次组合时跑一次
     remember { BootTrace.mark("Compose 首次组合（GlassApp）"); true }

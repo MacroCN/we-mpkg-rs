@@ -1552,6 +1552,48 @@ await testAsync('HTTP 接口：创建 / 列表 / 取消 / 文件', async () => {
   hub.stop();
 });
 
+await testAsync('HTTP 鉴权：hub 默认拒绝无口令请求，ping 放行，内部 hubJson 自动带头', async () => {
+  const http = require('http');
+  const d = deferredRunner();
+  const hub = dlhub.createHub({ runner: d.runner, file: path.join(tmp('hubauth'), 'state.json'), maxConcurrent: 2 });
+  const token = 'a'.repeat(32);
+  dlhub.setUiToken(token);
+  const server = dlhub.createServer({ hub, port: 0 });
+  await new Promise((r) => server.once('listening', r));
+  const port = server.address().port;
+
+  const req = (p, headers = {}) => new Promise((resolve, reject) => {
+    const r = http.get({ host: '127.0.0.1', port, path: p, headers }, (res) => {
+      let text = '';
+      res.on('data', (c) => { text += c; });
+      res.on('end', () => resolve({ status: res.statusCode, text }));
+    });
+    r.on('error', reject);
+  });
+
+  try {
+    const denied = await req('/api/hub/jobs');
+    assert.strictEqual(denied.status, 401, '没带口令必须 401');
+    assert.ok(!denied.text.includes('jobs'), '401 不能泄露任务列表');
+
+    const ping = await req('/api/hub/ping');
+    assert.strictEqual(ping.status, 200, 'ping 只回健康状态，用于防止重复拉起');
+
+    const byHeader = await req('/api/hub/jobs', { 'X-Wempkg-Ui': token });
+    assert.strictEqual(byHeader.status, 200, '带头应放行');
+
+    const byQuery = await req(`/api/hub/jobs?token=${token}`);
+    assert.strictEqual(byQuery.status, 200, 'query 口令也应放行（SSE/播放器不能带头）');
+
+    const internal = await dlhub.hubJson(port, 'GET', '/api/hub/jobs');
+    assert.strictEqual(internal.status, 200, '主服务内部调用要自动带口令');
+  } finally {
+    dlhub.setUiToken('');
+    server.close();
+    hub.stop();
+  }
+});
+
 await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程）', async () => {
   const d = deferredRunner();
   const hub = dlhub.createHub({ runner: d.runner, file: path.join(tmp('hub8'), 'state.json'), maxConcurrent: 3 });
