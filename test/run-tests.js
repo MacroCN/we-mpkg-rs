@@ -2041,6 +2041,41 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
     assert.strictEqual(u.isNewer(null, '3.2.14-beta.8', 'beta'), false);
     assert.match(u.currentVersion(), /^\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?$/);
   });
+  test('GitHub 加速地址：默认模板、自定义与候选顺序', () => {
+    const cfg = require('../src/config');
+    const u = require('../src/update');
+    const old = cfg.config.GITHUB_MIRRORS;
+    const target = 'https://github.com/a/b/releases/download/v1/x.apk';
+    try {
+      cfg.config.GITHUB_MIRRORS = [];
+      assert.deepStrictEqual(cfg.effectiveGithubMirrors(), cfg.DEFAULT_GITHUB_MIRRORS.slice());
+      assert.deepStrictEqual(
+        cfg.normalizeGithubMirrors('https://ghfast.top/, gh-proxy.com; https://ghfast.top'),
+        ['https://ghfast.top', 'https://gh-proxy.com'],
+      );
+      assert.deepStrictEqual(
+        cfg.normalizeGithubMirrors('https://p.example/?u={urlenc}'),
+        ['https://p.example/?u={urlenc}'],
+        '带 {urlenc} 的占位符模板不能被查询参数校验误杀',
+      );
+      assert.throws(() => cfg.normalizeGithubMirrors('ftp://p.example'), /http/);
+      assert.throws(() => cfg.normalizeGithubMirrors('https://p.example/?a=1'), /查询参数/);
+      assert.deepStrictEqual(u.githubCandidates(target), [
+        'https://ghfast.top/' + target,
+        'https://gh-proxy.com/' + target,
+        'https://ghproxy.net/' + target,
+        target,
+      ]);
+      cfg.config.GITHUB_MIRRORS = ['https://m1.example', 'https://m2.example/?u={urlenc}'];
+      assert.deepStrictEqual(u.githubCandidates(target), [
+        'https://m1.example/' + target,
+        'https://m2.example/?u=' + encodeURIComponent(target),
+        target,
+      ]);
+    } finally {
+      cfg.config.GITHUB_MIRRORS = old;
+    }
+  });
   await testAsync('net.getText 默认不带 Cookie，跨域重定向会剥离 Cookie', async () => {
     const http = require('http');
     const net = require('../src/net');

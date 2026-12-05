@@ -389,6 +389,11 @@ const server = http.createServer(async (req, res) => {
             // 已连接的 Steam 客户端还带着旧代理，下次下载前重建
             try { getPackJob().resetSharedClient(); } catch { /* ignore */ }
           }
+          if (body.githubMirrors !== undefined) {
+            out.githubMirrors = configMod.setGithubMirrors(body.githubMirrors);
+            // 下一次检查必须重新解析附件候选，不能沿用旧加速地址的缓存
+            try { require('./update').clearCache(); } catch { /* ignore */ }
+          }
           return json(res, 200, Object.assign({ ok: true }, out));
         } catch (e) {
           return json(res, 400, { ok: false, error: e.message });
@@ -403,6 +408,10 @@ const server = http.createServer(async (req, res) => {
         // 留空 = 跟随系统：安卓读外壳写的 net.json（系统代理/VPN），其它平台是环境变量/注册表
         defaultProxy: redactProxy(configMod.effectiveProxy()),
         systemNet: configMod.systemNetInfo(),
+        // 更新包下载加速：空数组表示使用内置模板，effective 是本次真正会用的顺序
+        githubMirrors: Array.isArray(config.GITHUB_MIRRORS) ? config.GITHUB_MIRRORS : [],
+        defaultGithubMirrors: configMod.DEFAULT_GITHUB_MIRRORS,
+        effectiveGithubMirrors: configMod.effectiveGithubMirrors(),
         accountName: token ? token.accountName || null : null,
         hasToken: !!token,
         platform: `${process.platform}/${process.arch}`,

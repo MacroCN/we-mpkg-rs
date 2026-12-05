@@ -49,7 +49,14 @@ import kotlinx.coroutines.launch
 import org.json.JSONObject
 
 /** 待装的更新包：版本、APK 直链、发布页、官方 sha256（空串 = 服务端没给，退化成只校验字节数） */
-private data class Upd(val ver: String, val url: String, val page: String, val sha256: String)
+private data class Upd(
+    val ver: String,
+    val url: String,
+    val page: String,
+    val sha256: String,
+    /** 加速地址优先、GitHub 直链兜底；旧服务端没有该字段时只留 url */
+    val urls: List<String> = emptyList(),
+)
 
 /** 设置：登录（扫码/账号密码/凭据导入）、输出目录、运行环境与更新检查 */
 @Composable
@@ -119,6 +126,8 @@ fun SettingsScreen(
     var remoteToken by remember { mutableStateOf("") }
     var proxyText by remember { mutableStateOf<String?>(null) }
     var proxyMsg by remember { mutableStateOf<String?>(null) }
+    var mirrorText by remember { mutableStateOf<String?>(null) }
+    var mirrorMsg by remember { mutableStateOf<String?>(null) }
     var cdnMsg by remember { mutableStateOf<String?>(null) }
     var cdnServers by remember { mutableStateOf<List<Triple<String, String, Int>>>(emptyList()) }
     var cdnTesting by remember { mutableStateOf(false) }
@@ -456,6 +465,65 @@ fun SettingsScreen(
                 proxyMsg?.let { Spacer(Modifier.height(8.dp)); Text(it, color = if (it.startsWith("✘")) Glass.Danger else Glass.InkDim, fontSize = 11.sp) }
             }
 
+            // ---- GitHub 更新加速 ----
+            GlassPanel(Modifier.fillMaxWidth(), padding = PaddingValues(16.dp)) {
+                SectionTitle(t("更新加速","Update mirrors"))
+                val savedMirrors = d.arrOf("githubMirrors")?.let { a ->
+                    (0 until a.length()).mapNotNull { i -> runCatching { a.getString(i) }.getOrNull() }
+                }.orEmpty()
+                val defaultMirrors = d.arrOf("defaultGithubMirrors")?.let { a ->
+                    (0 until a.length()).mapNotNull { i -> runCatching { a.getString(i) }.getOrNull() }
+                }.orEmpty()
+                val effectiveMirrors = d.arrOf("effectiveGithubMirrors")?.let { a ->
+                    (0 until a.length()).mapNotNull { i -> runCatching { a.getString(i) }.getOrNull() }
+                }.orEmpty()
+                InfoRow(t("当前","Current"), savedMirrors.joinToString(", ").ifEmpty { t("内置默认","Built-in default") })
+                InfoRow(t("默认","Default"), defaultMirrors.joinToString(" / ").ifEmpty { "—" })
+                InfoRow(t("生效顺序","Order"), effectiveMirrors.joinToString(" → ").ifEmpty { "—" })
+                Spacer(Modifier.height(10.dp))
+                GlassInput(
+                    mirrorText ?: savedMirrors.joinToString(", "),
+                    { mirrorText = it },
+                    t("留空 = 内置默认；多个用逗号分隔", "Empty = built-in; separate with commas"),
+                )
+                Spacer(Modifier.height(10.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    GlassButton(t("保存","Save"), primary = true, enabled = !busy) {
+                        runBusy {
+                            val value = (mirrorText ?: savedMirrors.joinToString(", ")).trim()
+                            runCatching { Api.post("/api/settings", JSONObject().put("githubMirrors", value)) }
+                                .onSuccess {
+                                    mirrorMsg = t("✔ 已保存，下次检查更新生效","✔ Saved; used on next update check")
+                                    mirrorText = null
+                                    refresh()
+                                }
+                                .onFailure { mirrorMsg = "✘ " + it.message }
+                        }
+                    }
+                    GlassButton(t("恢复默认","Reset"), enabled = !busy) {
+                        runBusy {
+                            runCatching { Api.post("/api/settings", JSONObject().put("githubMirrors", "")) }
+                                .onSuccess {
+                                    mirrorMsg = t("✔ 已恢复内置默认","✔ Back to built-in default")
+                                    mirrorText = null
+                                    refresh()
+                                }
+                                .onFailure { mirrorMsg = "✘ " + it.message }
+                        }
+                    }
+                }
+                mirrorMsg?.let { Spacer(Modifier.height(8.dp)); Text(it, color = if (it.startsWith("✘")) Glass.Danger else Glass.InkDim, fontSize = 11.sp) }
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    t(
+                        "只加速 GitHub 公开的 Release 附件；下载失败会自动回退直链。支持 https://xxx 前缀，或带 {url} / {urlenc} 占位符。",
+                        "Only public GitHub release assets are mirrored; direct GitHub is the fallback. Prefix or {url}/{urlenc} templates are supported.",
+                    ),
+                    color = Glass.InkFaint,
+                    fontSize = 11.sp,
+                )
+            }
+
             // ---- 输出目录 ----
             GlassPanel(Modifier.fillMaxWidth(), padding = PaddingValues(16.dp)) {
                 SectionTitle(t("输出目录","Output folder"))
@@ -670,11 +738,15 @@ fun SettingsScreen(
                                 )
                             }
                             val apk = r?.objOf("release")?.objOf("assets")?.objOf("apk")
+                            // 服务端会把「加速地址 → GitHub 直链」按顺序放进 urls；旧服务端只有 url
+                            val apkUrls = apk?.arrOf("urls")?.let { a ->
+                                (0 until a.length()).mapNotNull { i -> runCatching { a.getString(i) }.getOrNull() }
+                            }.orEmpty()
                             // 附件直链没探通时不把用户往一个可能 404 的链接上引，改走「下载页」
                             val unverified = r?.optBoolean("apkUnverified", false) == true
                             pending = if (r != null && r.optBoolean("hasUpdate", false) && apk != null && !unverified) {
                                 // sha256 由服务端从 Release 附件透传（API 的 digest，或猜直链时的 .apk.sha256）
-                                Upd(r.str("latest"), apk.str("url"), r.objOf("release")?.str("url") ?: "", apk.str("sha256"))
+                                Upd(r.str("latest"), apk.str("url"), r.objOf("release")?.str("url") ?: "", apk.str("sha256"), apkUrls)
                             } else null
                             val err = r?.str("error") ?: ""
                             updateMsg = when {
@@ -720,7 +792,7 @@ fun SettingsScreen(
                 }
                 updateMsg?.let { Spacer(Modifier.height(8.dp)); Text(it, color = Glass.InkDim, fontSize = 11.sp) }
                 // 直接下更新包：下载跑在 UpdateDownloader 里，切页面不会中断
-                pending?.let { (ver, apkUrl, _, apkSha) ->
+                pending?.let { (ver, apkUrl, _, apkSha, apkUrls) ->
                     Spacer(Modifier.height(10.dp))
                     // 附件名带 ABI（Release 里就是 arm64/armv7 两份），本地落盘也照这个命名，
                     // 免得下载目录里分不清下的是哪一份
@@ -746,7 +818,8 @@ fun SettingsScreen(
                             updateMsg = if (ok) t("已打开安装器","Opening installer")
                             else t("请在系统里允许「安装未知应用」后重试","Allow installing unknown apps, then retry")
                         } else {
-                            UpdateDownloader.start(context, apkUrl, name, ver, apkSha)
+                            val urls = if (apkUrls.isNotEmpty()) apkUrls else listOf(apkUrl)
+                            UpdateDownloader.start(context, urls, name, ver, apkSha)
                         }
                     }
                     if (dlBusy && dl.version == ver) {
