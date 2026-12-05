@@ -300,7 +300,8 @@ async function resolveApk(assets) {
     // 客户端会退回到「只校验字节数」，但不会拿错的值去比对
     const sha256 = await fetchSidecarSha(a.url);
     const urls = [hit.url, ...candidates.filter((u) => u !== hit.url)];
-    return { ...assets, apk: { ...a, url: hit.url, urls, sha256 }, verified: true, verifiedSize: hit.size || null };
+    // url 仍保留 GitHub 直链：老客户端不认识 urls，不能被强行带到可能失效的加速节点
+    return { ...assets, apk: { ...a, url: a.url, urls, sha256 }, verified: true, verifiedSize: hit.size || null };
   }
   // 一个候选都没探通：链接大概率是 404，标记出来，界面别把它当成可点的安装包
   return { ...assets, verified: false };

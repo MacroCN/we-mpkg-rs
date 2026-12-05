@@ -474,17 +474,25 @@ fun SettingsScreen(
                 val defaultMirrors = d.arrOf("defaultGithubMirrors")?.let { a ->
                     (0 until a.length()).mapNotNull { i -> runCatching { a.getString(i) }.getOrNull() }
                 }.orEmpty()
-                val effectiveMirrors = d.arrOf("effectiveGithubMirrors")?.let { a ->
-                    (0 until a.length()).mapNotNull { i -> runCatching { a.getString(i) }.getOrNull() }
-                }.orEmpty()
-                InfoRow(t("当前","Current"), savedMirrors.joinToString(", ").ifEmpty { t("内置默认","Built-in default") })
-                InfoRow(t("默认","Default"), defaultMirrors.joinToString(" / ").ifEmpty { "—" })
-                InfoRow(t("生效顺序","Order"), effectiveMirrors.joinToString(" → ").ifEmpty { "—" })
+                Text(
+                    t("当前：","Current: ") + savedMirrors.joinToString(", ").ifEmpty { t("内置默认","Built-in default") },
+                    color = Glass.InkDim,
+                    fontSize = 11.sp,
+                    modifier = Modifier.fillMaxWidth(),
+                )
                 Spacer(Modifier.height(10.dp))
                 GlassInput(
                     mirrorText ?: savedMirrors.joinToString(", "),
                     { mirrorText = it },
                     t("留空 = 内置默认；多个用逗号分隔", "Empty = built-in; separate with commas"),
+                )
+                Spacer(Modifier.height(6.dp))
+                // 默认地址比较长，用可换行的 Text，不要塞进 InfoRow 的单行 value 里
+                Text(
+                    t("内置默认：","Built-in: ") + defaultMirrors.joinToString(" / "),
+                    color = Glass.InkFaint,
+                    fontSize = 11.sp,
+                    modifier = Modifier.fillMaxWidth(),
                 )
                 Spacer(Modifier.height(10.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
