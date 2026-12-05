@@ -44,6 +44,26 @@ function githubCandidates(url) {
   return out;
 }
 
+// 这几家是纯文件代理：Release 资产和 .sha256 能下，但 releases.atom / releases/latest
+// 会返回 403。更新检查只试已知能代理网页的节点（以及用户自定义的未知节点），
+// 避免每次检查都先去撞 403。
+const CHECK_FILE_ONLY_HOSTS = new Set(['ghfast.top', 'ghproxy.net']);
+
+/** 更新检查页（atom / latest HTML）用的候选：跳过已知不支持网页的文件代理，直链兜底 */
+function githubCheckCandidates(url) {
+  const all = githubCandidates(url);
+  if (!all.length) return all;
+  const target = String(url || '').trim();
+  const mirrors = all.filter((u) => u !== target).filter((u) => {
+    try {
+      return !CHECK_FILE_ONLY_HOSTS.has(new URL(u).hostname.toLowerCase());
+    } catch {
+      return true;
+    }
+  });
+  return [...mirrors, target];
+}
+
 /**
  * 当前包的 ABI。安卓 64 位 Node 报 arch 'arm64'，32 位报 'arm'。
  * 附件名一律带 ABI 后缀，同一个 Release（同一个 tag）里靠它区分：
@@ -343,8 +363,8 @@ async function getTextRetry(url, opt, tries = 3) {
  * 直链先试（最多 5 秒），成功就用直链；直链失败/超时才用并行请求里最先返回的加速结果。
  * 加速节点只是通道，不能让它悄悄改写“最新版本”这种信任数据。
  */
-async function getGithubTextPreferDirect(url, opt, validate) {
-  const candidates = githubCandidates(url);
+async function getGithubTextPreferDirect(url, opt, validate, candidateFn = githubCandidates) {
+  const candidates = candidateFn(url);
   const mirrors = candidates.filter((u) => u !== url);
   const check = (body) => {
     try {
@@ -394,6 +414,7 @@ async function fetchFeed() {
     FEED,
     { timeout: 12000, cookie: false },
     (text) => /<entry>[\s\S]*?<id>tag:github\.com/.test(text),
+    githubCheckCandidates,
   );
   const entries = [];
   const re = /<entry>([\s\S]*?)<\/entry>/g;
@@ -439,6 +460,7 @@ async function fetchStableHtml() {
     `https://github.com/${OWNER}/${REPO}/releases/latest`,
     { timeout: 15000, cookie: false },
     (text) => /<meta property="og:url" content="[^"]*\/releases\/tag\//.test(text),
+    githubCheckCandidates,
   );
   const m = /<meta property="og:url" content="[^"]*\/releases\/tag\/([^"\/]+)"/.exec(html);
   if (!m) throw new Error('releases/latest 页面里没解析到版本号');
@@ -618,4 +640,4 @@ async function check({ force = false, channel = 'stable', current: clientVersion
   return data;
 }
 
-module.exports = { check, currentVersion, compare, isNewer, pickAssets, normSha, githubCandidates, mirrorUrl, clearCache };
+module.exports = { check, currentVersion, compare, isNewer, pickAssets, normSha, githubCandidates, githubCheckCandidates, mirrorUrl, clearCache };

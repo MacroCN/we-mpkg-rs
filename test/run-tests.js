@@ -2066,6 +2066,18 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
         'https://ghproxy.net/' + target,
         target,
       ]);
+      // 更新检查页不能走纯文件代理：ghfast/ghproxy.net 对 atom/latest 返回 403
+      assert.deepStrictEqual(u.githubCheckCandidates(target), [
+        'https://gh-proxy.com/' + target,
+        target,
+      ]);
+      cfg.config.GITHUB_MIRRORS = ['https://ghfast.top'];
+      assert.deepStrictEqual(u.githubCheckCandidates(target), [target], '只剩文件代理时检查走直链');
+      cfg.config.GITHUB_MIRRORS = ['https://m1.example', 'https://ghproxy.net'];
+      assert.deepStrictEqual(u.githubCheckCandidates(target), [
+        'https://m1.example/' + target,
+        target,
+      ], '未知自定义节点保留尝试，已知文件代理跳过');
       cfg.config.GITHUB_MIRRORS = ['https://m1.example', 'https://m2.example/?u={urlenc}'];
       assert.deepStrictEqual(u.githubCandidates(target), [
         'https://m1.example/' + target,
