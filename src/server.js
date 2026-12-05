@@ -146,8 +146,42 @@ function guardRequest(req, res, u, pn) {
 /** CDN 测速状态（页面轮询用） */
 let cdnTestState = { state: 'idle', startedAt: 0, finishedAt: 0, error: null, progress: null };
 
+/**
+ * 启动时预热社区站登录的任务。
+ *
+ * 社区站登录和 CDN 测速都会用同一个 Steam refresh token 各建一条 CM 会话；
+ * 以前两者在 start() 里并发执行，Steam 会互踢（LogonSessionReplaced），
+ * Android 上曾在会话被替换/清理时触发 Node native SIGSEGV。
+ * 测速前统一等这个任务结束，保证同一个 token 不会同时 logOn 两次。
+ */
+let webLoginTask = null;
+
+function prewarmWebLogin() {
+  if (!webLoginTask) {
+    webLoginTask = (async () => {
+      try {
+        const webcookie = require('./webcookie');
+        const c = await webcookie.getLoginCookie({ onLog: (m) => console.log(`  ${m}`) });
+        if (c && c.cookie) {
+          require('./net').setLoginCookie(c.cookie);
+          console.log(`  社区站登录态就绪：${logsafe.account(c.accountName || c.steamId)}（创意工坊按账号内容返回）`);
+        } else {
+          console.log('  社区站登录态：未启用（按匿名范围抓取，条目会比客户端少）');
+        }
+      } catch {
+        // 保持匿名态；这里必须吞掉异常，否则 webLoginTask 变成 rejected，所有测速都会被拖死
+      }
+    })();
+  }
+  return webLoginTask;
+}
+
 /** 下载中心在跑就直接问它要（复用它的 CM 连接），否则本进程临时连一次 */
 async function runCdnTest() {
+  if (cdnTestState.state === 'running') return cdnTestState;
+  // 手动测速也可能在启动预热期间被点击：先等社区站登录结束，避免两条 CM 会话互踢。
+  if (webLoginTask) await webLoginTask;
+  // 等待期间可能已经有另一个测速请求把状态置为 running，重新检查一次。
   if (cdnTestState.state === 'running') return cdnTestState;
   const steamjs = require('./steamjs');
   const token = steamjs.readToken();
@@ -959,21 +993,13 @@ function start(port = config.PORT, opts = {}) {
       return !!(st && st.running > 0);
     } catch { return false; }
   });
-  // 启动时预热一次社区站登录态：有凭据就能让创意工坊抓取走「账号范围」，和客户端一致
-  (async () => {
-    try {
-      const webcookie = require('./webcookie');
-      const c = await webcookie.getLoginCookie({ onLog: (m) => console.log(`  ${m}`) });
-      if (c && c.cookie) {
-        require('./net').setLoginCookie(c.cookie);
-        console.log(`  社区站登录态就绪：${logsafe.account(c.accountName || c.steamId)}（创意工坊按账号内容返回）`);
-      } else {
-        console.log('  社区站登录态：未启用（按匿名范围抓取，条目会比客户端少）');
-      }
-    } catch { /* 保持匿名态 */ }
-  })();
+  // 启动时先预热社区站登录态，再跑 CDN 测速。
+  // 两者都会用同一个 refresh token 建 CM 会话；并发 logOn 会触发 Steam 互踢
+  // （LogonSessionReplaced），Android 上曾在会话被替换/清理时触发 Node native SIGSEGV。
+  const webLogin = prewarmWebLogin();
   // 每次启动（打开客户端）测一遍 CDN 节点延迟，结果落 .cache/cdn-ranking.json 给下载层用
   (async () => {
+    await webLogin;
     try {
       const steamjs = require('./steamjs');
       const token = steamjs.readToken();
