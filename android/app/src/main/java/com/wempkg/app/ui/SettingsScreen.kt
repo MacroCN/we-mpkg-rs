@@ -524,8 +524,8 @@ fun SettingsScreen(
                 Spacer(Modifier.height(8.dp))
                 Text(
                     t(
-                        "只加速 GitHub 公开的 Release 附件；下载失败会自动回退直链。支持 https://xxx 前缀，或带 {url} / {urlenc} 占位符。",
-                        "Only public GitHub release assets are mirrored; direct GitHub is the fallback. Prefix or {url}/{urlenc} templates are supported.",
+                        "按前缀填写（如 https://ghfast.top），下载时自动拼成“前缀 + 原始 GitHub 链接”；多个用逗号分隔。只加速公开 Release 附件，失败自动回退直链。",
+                        "Enter a prefix (e.g. https://ghfast.top); the original GitHub URL is appended. Separate multiple with commas. Public release assets only; direct GitHub is the fallback.",
                     ),
                     color = Glass.InkFaint,
                     fontSize = 11.sp,
