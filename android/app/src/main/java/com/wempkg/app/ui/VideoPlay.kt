@@ -125,6 +125,10 @@ private tailrec fun Context.findActivity(): Activity? = when (this) {
  *   - 进页面即沉浸全屏，可切出全屏、可切横竖屏；
  *   - 播放中 3 秒不动自动收起控件。
  */
+/** 播放器异常里可能带完整 URL（含 token），显示/落日志前先打码 */
+private fun redactToken(s: String): String =
+    s.replace(Regex("([?&]token=)[^&\\s]+")) { m -> m.groupValues[1] + "***" }
+
 @Composable
 fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
     val context = LocalContext.current
@@ -169,7 +173,9 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
 
     fun playUrl(seg: String): String {
         val b = Api.base.trimEnd('/')
-        val tok = if (Api.token.isNotEmpty()) "&token=" + URLEncoder.encode(Api.token, "UTF-8") else ""
+        // 播放器不能加自定义头：本机带 ui-token，远程带 WE_MPKG_TOKEN
+        val t = if (Api.isLoopbackBase(b)) Api.uiToken else Api.token
+        val tok = if (t.isNotEmpty()) "&token=" + URLEncoder.encode(t, "UTF-8") else ""
         return "$b/api/play/$seg?id=" + URLEncoder.encode(item.id, "UTF-8") + tok
     }
 
@@ -515,10 +521,10 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
                         }
                         audioPlayer = a
                     }.onFailure {
-                        error = t("播放失败：", "Playback failed: ") + (e.message ?: "")
+                        error = t("播放失败：", "Playback failed: ") + redactToken(e.message ?: "")
                     }
                 } else {
-                    error = t("播放失败：", "Playback failed: ") + (e.message ?: "")
+                    error = t("播放失败：", "Playback failed: ") + redactToken(e.message ?: "")
                 }
             }
         }

@@ -235,7 +235,9 @@ async function cmdServe(args) {
   // 端口在 require server 之前定下来：dlhub 的 DEFAULT_PORT 是在模块加载时读的
   if (args['hub-port']) process.env.WE_MPKG_DLHUB_PORT = String(parseInt(args['hub-port'], 10) || '');
   const server = require('../src/server');
-  await server.start(args.port ? parseInt(args.port, 10) : config.PORT);
+  // --ui-auth 只由安卓壳传入：本机接口要求 X-Wempkg-Ui / ?token=，桌面 npm start 不传。
+  const uiAuth = args['ui-auth'] === true || args['ui-auth'] === '1';
+  await server.start(args.port ? parseInt(args.port, 10) : config.PORT, { uiAuth });
   process.stdin.resume();
 }
 

@@ -418,9 +418,18 @@ public final class NodeRunner {
                     BootTrace.mark("即将进入 node::Start");
                     // 端口走 CLI 参数，不改 JNI 签名：libwempkg-node.so 是预编译产物，
                     // CI 不会重编，给 startNode 加参数只会静默丢掉、端口还是回到 3090。
-                    startNode(new String[]{"node", scriptPath(ctx), "serve",
-                                           "--port", String.valueOf(AppPorts.WEB),
-                                           "--hub-port", String.valueOf(AppPorts.HUB)},
+                    // ui-token 存在才开本机鉴权：写失败时宁可这次不启用，也不让界面连不上。
+                    String[] argv = {
+                        "node", scriptPath(ctx), "serve",
+                        "--port", String.valueOf(AppPorts.WEB),
+                        "--hub-port", String.valueOf(AppPorts.HUB)
+                    };
+                    if (!uiToken(ctx).isEmpty()) {
+                        String[] withAuth = java.util.Arrays.copyOf(argv, argv.length + 1);
+                        withAuth[argv.length] = "--ui-auth";
+                        argv = withAuth;
+                    }
+                    startNode(argv,
                               dir + ":" + dir + "/node_modules",
                               ctx.getCacheDir().getAbsolutePath(),
                               home.getAbsolutePath(),
@@ -456,6 +465,12 @@ public final class NodeRunner {
                     c.setRequestMethod("POST");
                     c.setConnectTimeout(1200);
                     c.setReadTimeout(1200);
+                    // 本机接口开了 ui-auth 后，退出也要带口令；没开时服务端不校验
+                    String ui = uiToken(ctx);
+                    if (!ui.isEmpty()) c.setRequestProperty("X-Wempkg-Ui", ui);
+                    c.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+                    c.setDoOutput(true);
+                    c.getOutputStream().write("{}".getBytes("UTF-8"));
                     c.getResponseCode();
                     c.disconnect();
                     Log.i(TAG, "shutdown request sent");

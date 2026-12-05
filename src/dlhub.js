@@ -11,6 +11,7 @@
 const fs = require('fs');
 const path = require('path');
 const http = require('http');
+const crypto = require('crypto');
 const { URL } = require('url');
 
 const configMod = require('./config');
@@ -23,6 +24,25 @@ try { PKG_VERSION = require('../package.json').version || PKG_VERSION; } catch {
 
 const DEFAULT_PORT = parseInt(String(process.env.WE_MPKG_DLHUB_PORT || '').trim() || '3091', 10);
 const MAX_CONCURRENT = 3;
+
+/**
+ * 本机下载中心的共享口令，由主服务在 start 时同步过来。
+ * 桌面独立跑 `dlhub` 时不设置，行为不变。
+ */
+let HUB_UI_TOKEN = '';
+function setUiToken(token) {
+  HUB_UI_TOKEN = String(token || '');
+}
+
+function safeEqual(a, b) {
+  const x = Buffer.from(String(a || ''));
+  const y = Buffer.from(String(b || ''));
+  return x.length > 0 && x.length === y.length && crypto.timingSafeEqual(x, y);
+}
+
+function uiHeaders() {
+  return HUB_UI_TOKEN ? { 'X-Wempkg-Ui': HUB_UI_TOKEN } : {};
+}
 
 // ---------------- 文件位置 ----------------
 
@@ -675,6 +695,14 @@ function createServer({ hub, port = DEFAULT_PORT, host = '127.0.0.1', onShutdown
       // Host 白名单：下载中心只监听回环，rebinding 过来的请求 Host 是攻击者域名，这里直接拒
       const hc = guard.checkHost(req.headers.host);
       if (!hc.ok) return json(res, 403, { error: `拒绝请求：${hc.reason}` });
+      // 本机共享口令：主服务启动时同步过来；桌面独立跑没有口令，行为不变。
+      // ping 只回健康状态，不要求口令，避免主服务重启后误判 hub 已死而重复拉起。
+      if (HUB_UI_TOKEN && pn !== '/api/hub/ping') {
+        const got = String(req.headers['x-wempkg-ui'] || '').trim() || String(u.searchParams.get('token') || '');
+        if (!safeEqual(got, HUB_UI_TOKEN)) {
+          return json(res, 401, { error: '本机访问口令无效' });
+        }
+      }
       // 写请求必须是 application/json：text/plain 之类是「简单请求」，浏览器不预检
       if (!guard.jsonBodyOk(req)) return json(res, 415, { error: '写请求必须使用 application/json' });
       if (pn.startsWith('/api/') && !sameOriginRequest(req)) {
@@ -950,7 +978,10 @@ function hubJson(port, method, pathname, body, timeoutMs = 30000) {
     const payload = body === undefined ? null : Buffer.from(JSON.stringify(body));
     const req = http.request({
       host: '127.0.0.1', port: portOf(port), path: pathname, method,
-      headers: payload ? { 'Content-Type': 'application/json', 'Content-Length': payload.length } : {},
+      headers: Object.assign(
+        payload ? { 'Content-Type': 'application/json', 'Content-Length': payload.length } : {},
+        uiHeaders()
+      ),
       timeout: timeoutMs,
     }, (res) => {
       let text = '';
@@ -1003,5 +1034,5 @@ async function ensureHub({ port = DEFAULT_PORT, logger = () => {}, mainPort = 30
 
 module.exports = {
   DEFAULT_PORT,
-  createHub, createServer, ensureHub, pingHub, hubJson,
+  createHub, createServer, ensureHub, pingHub, hubJson, setUiToken,
 };

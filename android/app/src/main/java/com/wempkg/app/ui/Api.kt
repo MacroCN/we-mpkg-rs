@@ -30,6 +30,13 @@ object Api {
     var uiToken: String = ""
 
     /**
+     * 重新读取 ui-token 的入口，由 GlassApp 注入（NodeRunner.uiToken 需要 Context）。
+     * token 文件被重建/首次读取过早时，403 后靠它刷新一次再重试，避免整个界面卡死。
+     */
+    @Volatile
+    var uiTokenProvider: (() -> String)? = null
+
+    /**
      * 把 "http://ip:3092/?token=abc" 拆成界面拼接口用的基址（token 单独存）。
      *
      * defaultPort 必须按目标传：手机自己的 Node 是 3092（见 AppPorts.WEB），
@@ -66,8 +73,10 @@ object Api {
     fun authedUrl(path: String): String {
         val b = base.trimEnd('/')
         var full = b + path
-        if (token.isNotEmpty() && !isLoopback(b)) {
-            full += (if (path.contains('?')) "&" else "?") + "token=" + java.net.URLEncoder.encode(token, "UTF-8")
+        // 远程用 WE_MPKG_TOKEN；本机用 ui-token。SSE / 播放器不能加自定义头，只能走 query。
+        val t = if (isLoopback(b)) uiToken else token
+        if (t.isNotEmpty()) {
+            full += (if (path.contains('?')) "&" else "?") + "token=" + java.net.URLEncoder.encode(t, "UTF-8")
         }
         return full
     }
@@ -85,20 +94,33 @@ object Api {
      * 一轮就半分钟，界面会一直卡在启动画面。
      */
     suspend fun probe(timeoutMs: Int = 3000): Boolean = withContext(Dispatchers.IO) {
-        runCatching {
-            val conn = (URL(authedUrl("/api/settings")).openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = timeoutMs
-                readTimeout = timeoutMs
-                setRequestProperty("Accept", "application/json")
-                if (uiToken.isNotEmpty() && isLoopback(base)) setRequestProperty("X-Wempkg-Ui", uiToken)
-            }
-            try {
-                conn.responseCode in 200..299
-            } finally {
-                conn.disconnect()
-            }
-        }.getOrDefault(false)
+        if (probeOnce(timeoutMs)) return@withContext true
+        // 首次组合时 token 可能还没读出来（或刚被重建）：重读一次再试，避免启动页误判连不上
+        if (refreshUiToken()) probeOnce(timeoutMs) else false
+    }
+
+    private fun probeOnce(timeoutMs: Int): Boolean = runCatching {
+        val conn = (URL(authedUrl("/api/settings")).openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = timeoutMs
+            readTimeout = timeoutMs
+            setRequestProperty("Accept", "application/json")
+            if (uiToken.isNotEmpty() && isLoopback(base)) setRequestProperty("X-Wempkg-Ui", uiToken)
+        }
+        try {
+            conn.responseCode in 200..299
+        } finally {
+            conn.disconnect()
+        }
+    }.getOrDefault(false)
+
+    /** 本机 token 失效时重读一次；远程模式不碰（远程 token 由用户输入） */
+    private fun refreshUiToken(): Boolean {
+        if (!isLoopback(base)) return false
+        val fresh = uiTokenProvider?.invoke().orEmpty()
+        if (fresh.isEmpty() || fresh == uiToken) return false
+        uiToken = fresh
+        return true
     }
 
     suspend fun get(path: String): JSONObject = call("GET", path, null)
@@ -107,44 +129,54 @@ object Api {
 
     private suspend fun call(method: String, path: String, body: JSONObject?): JSONObject =
         withContext(Dispatchers.IO) {
-            // 远程（非本机）请求必须带令牌，否则服务端直接 401
-            val full = authedUrl(path)
-            val url = URL(full)
-            val conn = (url.openConnection() as HttpURLConnection).apply {
-                requestMethod = method
-                connectTimeout = 8000
-                readTimeout = readTimeoutFor(path)
-                setRequestProperty("Accept", "application/json")
-                // 本机写操作的身份：Node 侧有 ui-token 时，改输出目录必须带它
-                if (uiToken.isNotEmpty() && isLoopback(base)) {
-                    setRequestProperty("X-Wempkg-Ui", uiToken)
-                }
-            }
-            try {
-                if (body != null) {
-                    conn.doOutput = true
-                    conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
-                    conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
-                }
-                val code = conn.responseCode
-                val text = try {
-                    (if (code in 200..299) conn.inputStream else conn.errorStream)
-                        ?.bufferedReader()?.use { it.readText() }.orEmpty()
-                } catch (e: Exception) {
-                    ""
-                }
-                val obj = try {
-                    JSONObject(text)
-                } catch (e: Exception) {
-                    JSONObject()
-                }
-                if (code !in 200..299 && !obj.has("error")) obj.put("error", "HTTP $code")
-                obj.put("_code", code)
-                obj
-            } finally {
-                conn.disconnect()
+            val first = callOnce(method, path, body)
+            // 本机 token 过期/重建：重读一次再试；远程 token 由 refreshUiToken 内部排除
+            if (first.optInt("_code") == 401 && refreshUiToken()) {
+                callOnce(method, path, body)
+            } else {
+                first
             }
         }
+
+    private fun callOnce(method: String, path: String, body: JSONObject?): JSONObject {
+        // 远程（非本机）请求必须带令牌，否则服务端直接 401
+        val full = authedUrl(path)
+        val url = URL(full)
+        val conn = (url.openConnection() as HttpURLConnection).apply {
+            requestMethod = method
+            connectTimeout = 8000
+            readTimeout = readTimeoutFor(path)
+            setRequestProperty("Accept", "application/json")
+            // 本机的身份头：Node 侧有 ui-token 时，所有接口都认这个头
+            if (uiToken.isNotEmpty() && isLoopback(base)) {
+                setRequestProperty("X-Wempkg-Ui", uiToken)
+            }
+        }
+        try {
+            if (body != null) {
+                conn.doOutput = true
+                conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+            }
+            val code = conn.responseCode
+            val text = try {
+                (if (code in 200..299) conn.inputStream else conn.errorStream)
+                    ?.bufferedReader()?.use { it.readText() }.orEmpty()
+            } catch (e: Exception) {
+                ""
+            }
+            val obj = try {
+                JSONObject(text)
+            } catch (e: Exception) {
+                JSONObject()
+            }
+            if (code !in 200..299 && !obj.has("error")) obj.put("error", "HTTP $code")
+            obj.put("_code", code)
+            return obj
+        } finally {
+            conn.disconnect()
+        }
+    }
 }
 
 /**
