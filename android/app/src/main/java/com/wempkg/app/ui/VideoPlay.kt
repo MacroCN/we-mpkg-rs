@@ -125,11 +125,11 @@ private tailrec fun Context.findActivity(): Activity? = when (this) {
  *   - 进页面即沉浸全屏，可切出全屏、可切横竖屏；
  *   - 播放中 3 秒不动自动收起控件。
  */
-@Composable
 /** 播放器异常里可能带完整 URL（含 token），显示/落日志前先打码 */
 private fun redactToken(s: String): String =
     s.replace(Regex("([?&]token=)[^&\\s]+")) { m -> m.groupValues[1] + "***" }
 
+@Composable
 fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
     val context = LocalContext.current
     val view = LocalView.current
