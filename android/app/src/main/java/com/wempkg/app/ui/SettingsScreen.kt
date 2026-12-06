@@ -465,73 +465,6 @@ fun SettingsScreen(
                 proxyMsg?.let { Spacer(Modifier.height(8.dp)); Text(it, color = if (it.startsWith("✘")) Glass.Danger else Glass.InkDim, fontSize = 11.sp) }
             }
 
-            // ---- GitHub 更新加速 ----
-            GlassPanel(Modifier.fillMaxWidth(), padding = PaddingValues(16.dp)) {
-                SectionTitle(t("更新加速","Update mirrors"))
-                val savedMirrors = d.arrOf("githubMirrors")?.let { a ->
-                    (0 until a.length()).mapNotNull { i -> runCatching { a.getString(i) }.getOrNull() }
-                }.orEmpty()
-                val defaultMirrors = d.arrOf("defaultGithubMirrors")?.let { a ->
-                    (0 until a.length()).mapNotNull { i -> runCatching { a.getString(i) }.getOrNull() }
-                }.orEmpty()
-                Text(
-                    t("当前：","Current: ") + savedMirrors.joinToString(", ").ifEmpty { t("内置默认","Built-in default") },
-                    color = Glass.InkDim,
-                    fontSize = 11.sp,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Spacer(Modifier.height(10.dp))
-                GlassInput(
-                    mirrorText ?: savedMirrors.joinToString(", "),
-                    { mirrorText = it },
-                    t("留空 = 内置默认；多个用逗号分隔", "Empty = built-in; separate with commas"),
-                )
-                Spacer(Modifier.height(6.dp))
-                // 默认地址比较长，用可换行的 Text，不要塞进 InfoRow 的单行 value 里
-                Text(
-                    t("内置默认：","Built-in: ") + defaultMirrors.joinToString(" / "),
-                    color = Glass.InkFaint,
-                    fontSize = 11.sp,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Spacer(Modifier.height(10.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    GlassButton(t("保存","Save"), primary = true, enabled = !busy) {
-                        runBusy {
-                            val value = (mirrorText ?: savedMirrors.joinToString(", ")).trim()
-                            runCatching { Api.post("/api/settings", JSONObject().put("githubMirrors", value)) }
-                                .onSuccess {
-                                    mirrorMsg = t("✔ 已保存，下次检查更新生效","✔ Saved; used on next update check")
-                                    mirrorText = null
-                                    refresh()
-                                }
-                                .onFailure { mirrorMsg = "✘ " + it.message }
-                        }
-                    }
-                    GlassButton(t("恢复默认","Reset"), enabled = !busy) {
-                        runBusy {
-                            runCatching { Api.post("/api/settings", JSONObject().put("githubMirrors", "")) }
-                                .onSuccess {
-                                    mirrorMsg = t("✔ 已恢复内置默认","✔ Back to built-in default")
-                                    mirrorText = null
-                                    refresh()
-                                }
-                                .onFailure { mirrorMsg = "✘ " + it.message }
-                        }
-                    }
-                }
-                mirrorMsg?.let { Spacer(Modifier.height(8.dp)); Text(it, color = if (it.startsWith("✘")) Glass.Danger else Glass.InkDim, fontSize = 11.sp) }
-                Spacer(Modifier.height(8.dp))
-                Text(
-                    t(
-                        "按前缀填写（如 https://ghfast.top），下载时自动拼成“前缀 + 原始 GitHub 链接”；多个用逗号分隔。下载走全部候选，更新检查会自动跳过不支持网页的纯文件代理。",
-                        "Enter a prefix (e.g. https://ghfast.top); the original GitHub URL is appended. Separate multiple with commas. Downloads try all; update checks skip file-only proxies.",
-                    ),
-                    color = Glass.InkFaint,
-                    fontSize = 11.sp,
-                )
-            }
-
             // ---- 输出目录 ----
             GlassPanel(Modifier.fillMaxWidth(), padding = PaddingValues(16.dp)) {
                 SectionTitle(t("输出目录","Output folder"))
@@ -697,9 +630,9 @@ fun SettingsScreen(
                 Text(t("只影响这台设备的界面颜色，不影响打包结果。","Affects this device's UI only — not packing results."), color = Glass.InkFaint, fontSize = 11.sp)
             }
 
-            // ---- 运行环境（原「关于」并进来：版本/项目/发布页都放这一块）----
+            // ---- 版本与更新（运行环境、更新检查、GitHub 加速合并成一张卡）----
             GlassPanel(Modifier.fillMaxWidth(), padding = PaddingValues(16.dp)) {
-                SectionTitle(t("运行环境","Runtime"))
+                SectionTitle(t("版本与更新","Version & updates"))
                 InfoRow(t("平台","Platform"), d.str("platform"))
                 InfoRow(t("打包引擎","Engine"), d.str("engine").ifEmpty { t("未就绪","Not ready") })
                 InfoRow(t("版本","Version"), com.wempkg.app.BuildConfig.VERSION_NAME)
@@ -860,6 +793,85 @@ fun SettingsScreen(
                         )
                     }
                 }
+
+                // 更新加速并进同一张卡：先让用户看到版本/检查，再往下调下载通道
+                Spacer(Modifier.height(16.dp))
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .height(1.dp)
+                        .background(Glass.edge),
+                )
+                Spacer(Modifier.height(14.dp))
+                Text(
+                    t("更新加速","Update mirrors"),
+                    color = Glass.Ink,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Spacer(Modifier.height(8.dp))
+                val savedMirrors = d.arrOf("githubMirrors")?.let { a ->
+                    (0 until a.length()).mapNotNull { i -> runCatching { a.getString(i) }.getOrNull() }
+                }.orEmpty()
+                val defaultMirrors = d.arrOf("defaultGithubMirrors")?.let { a ->
+                    (0 until a.length()).mapNotNull { i -> runCatching { a.getString(i) }.getOrNull() }
+                }.orEmpty()
+                Text(
+                    t("当前：","Current: ") + savedMirrors.joinToString(", ").ifEmpty { t("内置默认","Built-in default") },
+                    color = Glass.InkDim,
+                    fontSize = 11.sp,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Spacer(Modifier.height(10.dp))
+                GlassInput(
+                    mirrorText ?: savedMirrors.joinToString(", "),
+                    { mirrorText = it },
+                    t("留空 = 内置默认；多个用逗号分隔", "Empty = built-in; separate with commas"),
+                )
+                Spacer(Modifier.height(6.dp))
+                // 默认地址比较长，用可换行的 Text，不要塞进 InfoRow 的单行 value 里
+                Text(
+                    t("内置默认：","Built-in: ") + defaultMirrors.joinToString(" / "),
+                    color = Glass.InkFaint,
+                    fontSize = 11.sp,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Spacer(Modifier.height(10.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    GlassButton(t("保存","Save"), primary = true, enabled = !busy) {
+                        runBusy {
+                            val value = (mirrorText ?: savedMirrors.joinToString(", ")).trim()
+                            runCatching { Api.post("/api/settings", JSONObject().put("githubMirrors", value)) }
+                                .onSuccess {
+                                    mirrorMsg = t("✔ 已保存，下次检查更新生效","✔ Saved; used on next update check")
+                                    mirrorText = null
+                                    refresh()
+                                }
+                                .onFailure { mirrorMsg = "✘ " + it.message }
+                        }
+                    }
+                    GlassButton(t("恢复默认","Reset"), enabled = !busy) {
+                        runBusy {
+                            runCatching { Api.post("/api/settings", JSONObject().put("githubMirrors", "")) }
+                                .onSuccess {
+                                    mirrorMsg = t("✔ 已恢复内置默认","✔ Back to built-in default")
+                                    mirrorText = null
+                                    refresh()
+                                }
+                                .onFailure { mirrorMsg = "✘ " + it.message }
+                        }
+                    }
+                }
+                mirrorMsg?.let { Spacer(Modifier.height(8.dp)); Text(it, color = if (it.startsWith("✘")) Glass.Danger else Glass.InkDim, fontSize = 11.sp) }
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    t(
+                        "按前缀填写（如 https://ghfast.top），下载时自动拼成“前缀 + 原始 GitHub 链接”；多个用逗号分隔。下载走全部候选，更新检查会自动跳过不支持网页的纯文件代理。",
+                        "Enter a prefix (e.g. https://ghfast.top); the original GitHub URL is appended. Separate multiple with commas. Downloads try all; update checks skip file-only proxies.",
+                    ),
+                    color = Glass.InkFaint,
+                    fontSize = 11.sp,
+                )
             }
 
             GlassPanel(Modifier.fillMaxWidth(), padding = PaddingValues(16.dp)) {
