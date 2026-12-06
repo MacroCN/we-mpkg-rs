@@ -59,6 +59,7 @@ object UpdateDownloader {
     private const val NOTIFY_ID = 2001
     private const val NOTIFY_DONE_ID = 2002
     private const val CONNECT_TIMEOUT = 20000
+    private const val MIRROR_CONNECT_TIMEOUT = 8000
     private const val READ_TIMEOUT = 20000
 
     /** 进程级作用域：页面来去都不影响它 */
@@ -264,6 +265,20 @@ object UpdateDownloader {
         return dest
     }
 
+    /** 加速节点只给短连接超时，避免第一个节点挂掉时下载按钮干等 20 秒 */
+    private fun connectTimeoutFor(url: String): Int {
+        return try {
+            val host = URL(url).host.lowercase()
+            if (host == "github.com" || host.endsWith(".github.com") || host.endsWith(".githubusercontent.com")) {
+                CONNECT_TIMEOUT
+            } else {
+                MIRROR_CONNECT_TIMEOUT
+            }
+        } catch (_: Exception) {
+            MIRROR_CONNECT_TIMEOUT
+        }
+    }
+
     /** 自己跟 302（GitHub → 对象存储），并把 Range 一起带过去 */
     private fun openFollowRedirects(url: String, startAt: Long): HttpURLConnection {
         var target = url
@@ -271,7 +286,7 @@ object UpdateDownloader {
         while (true) {
             val c = URL(target).openConnection() as HttpURLConnection
             c.instanceFollowRedirects = false
-            c.connectTimeout = CONNECT_TIMEOUT
+            c.connectTimeout = connectTimeoutFor(target)
             c.readTimeout = READ_TIMEOUT
             c.setRequestProperty("User-Agent", "we-mpkg-rs-updater")
             c.setRequestProperty("Accept", "application/octet-stream")

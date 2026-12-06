@@ -15,6 +15,8 @@ const API_LIST = `https://api.github.com/repos/${OWNER}/${REPO}/releases?per_pag
 // 匿名访问 api.github.com 很容易吃 403（限流），应用内检查更新不能赌运气。
 // releases.atom 是公开网页源，不用 token、不限流，正式版和预发布都在里面。
 const FEED = `https://github.com/${OWNER}/${REPO}/releases.atom`;
+// 直链只用于“优先信任”的探测：国内直连经常不可达，不能每次都白等 5 秒
+const DIRECT_TEXT_TIMEOUT_MS = 3000;
 
 /**
  * 把一个 GitHub 地址套到加速前缀上。
@@ -248,6 +250,7 @@ function assetsForTag(tag, version) {
 async function probeApk(url) {
   try {
     const res = await net.request(url, { method: 'HEAD', timeout: 5000, cookie: false, retries: 0 });
+    if (res.status !== 200) return { reachable: false, size: 0 };
     const headers = res.headers || {};
     const type = String(headers['content-type'] || headers['Content-Type'] || '').toLowerCase();
     // 加速节点失败时经常回 200 + HTML 错误页；不能把它当成 APK
@@ -259,16 +262,28 @@ async function probeApk(url) {
   }
   try {
     const res = await net.request(url, {
-      method: 'GET', headers: { Range: 'bytes=0-0' }, timeout: 8000, cookie: false, retries: 0,
+      method: 'GET',
+      headers: { Range: 'bytes=0-0' },
+      timeout: 8000,
+      cookie: false,
+      retries: 0,
+      // 服务端忽略 Range 时可能把整个 APK 发回来；只收 1 字节就断开
+      maxBytes: 1,
     });
     const headers = res.headers || {};
     const type = String(headers['content-type'] || headers['Content-Type'] || '').toLowerCase();
     if (type.includes('text/html') || type.includes('application/json')) return { reachable: false, size: 0 };
+    const len = parseInt(headers['content-length'] || headers['Content-Length'] || '0', 10);
+    // 200 = 服务端不认 Range，只能信 Content-Length；长度为 0 当不可用，别误把错误页当 APK
+    if (res.status === 200) {
+      return len >= MIN_APK_BYTES ? { reachable: true, size: len } : { reachable: false, size: 0 };
+    }
+    if (res.status !== 206) return { reachable: false, size: 0 };
     const cr = headers['content-range'] || headers['Content-Range'] || '';
     const m = /\/(\d+)\s*$/.exec(cr);
     if (m) return { reachable: true, size: parseInt(m[1], 10) };
-    // 206/200 已经能说明链接是活的；体积未知就当未知，别再拿 0 判死
-    return { reachable: res.status === 200 || res.status === 206, size: 0 };
+    // 206 已经能说明链接是活的；体积未知就当未知，别再拿 0 判死
+    return { reachable: true, size: 0 };
   } catch {
     return { reachable: false, size: 0 };
   }
@@ -360,7 +375,7 @@ async function getTextRetry(url, opt, tries = 3) {
 
 /**
  * 更新检查页（releases.atom / releases/latest）也走加速候选。
- * 直链先试（最多 5 秒），成功就用直链；直链失败/超时才用并行请求里最先返回的加速结果。
+ * 直链先试（最多 3 秒），成功就用直链；直链失败/超时才用并行请求里最先返回的加速结果。
  * 加速节点只是通道，不能让它悄悄改写“最新版本”这种信任数据。
  */
 async function getGithubTextPreferDirect(url, opt, validate, candidateFn = githubCandidates) {
@@ -376,7 +391,11 @@ async function getGithubTextPreferDirect(url, opt, validate, candidateFn = githu
   // 直链先试；失败或超时后再并行请求加速节点，避免直链已经成功还留一堆请求在后台
   if (candidates.includes(url)) {
     try {
-      const direct = await net.getText(url, { ...opt, timeout: Math.min(Number(opt.timeout) || 12000, 5000), retries: 0 });
+      const direct = await net.getText(url, {
+        ...opt,
+        timeout: Math.min(Number(opt.timeout) || 12000, DIRECT_TEXT_TIMEOUT_MS),
+        retries: 0,
+      });
       const body = check(direct);
       if (body) return body;
     } catch { /* 直链不通，用加速结果 */ }
