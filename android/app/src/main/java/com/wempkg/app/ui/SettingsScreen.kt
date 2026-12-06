@@ -6,6 +6,7 @@ import android.widget.Toast
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -66,7 +67,7 @@ private data class Upd(
     val urls: List<String> = emptyList(),
 )
 
-/** 设置：5 张分组卡，主页面只放行式入口，复杂表单进入 Material3 底部面板 */
+/** 设置：5 张分组卡；纯选项直接内联，只有复杂表单才进 Material3 底部面板 */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsScreen(
@@ -260,14 +261,6 @@ fun SettingsScreen(
     }
     val cdnOk = cdnServers.count { it.third == 1 }
     val cdnSummary = if (cdnServers.isEmpty()) t("未测速","Not tested") else t("$cdnOk 个可用","$cdnOk available")
-    val themeSummary = when (themeMode) {
-        "light" -> t("浅色","Light")
-        "dark" -> t("深色","Dark")
-        else -> t("跟随系统","System")
-    }
-    val styleSummary = if (uiStyle == "miuix") "Miuix" else t("玻璃","Glass")
-    val langSummary = if (langEn) "English" else "中文"
-    val channelSummary = if (channel == "beta") t("Beta 版","Beta") else t("稳定版","Stable")
 
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
@@ -323,11 +316,25 @@ fun SettingsScreen(
             }
 
             SettingsCard(t("外观","Appearance")) {
-                SettingRow(t("主题","Theme"), themeSummary) { activeSheet = "theme" }
+                SettingChoiceRow(t("主题","Theme")) {
+                    listOf(
+                        "auto" to t("跟随系统","System"),
+                        "light" to t("浅色","Light"),
+                        "dark" to t("深色","Dark"),
+                    ).forEach { (k, label) ->
+                        GlassChoiceChip(label, themeMode == k, dense = true) { onThemeMode(k) }
+                    }
+                }
                 SettingsRowDivider()
-                SettingRow(t("界面风格","UI style"), styleSummary) { activeSheet = "style" }
+                SettingChoiceRow(t("界面风格","UI style")) {
+                    GlassChoiceChip(t("玻璃","Glass"), uiStyle != "miuix", dense = true) { onUiStyle("glass") }
+                    GlassChoiceChip("Miuix", uiStyle == "miuix", dense = true) { onUiStyle("miuix") }
+                }
                 SettingsRowDivider()
-                SettingRow(t("语言","Language"), langSummary) { activeSheet = "language" }
+                SettingChoiceRow(t("语言","Language")) {
+                    GlassChoiceChip("中文", !langEn, dense = true) { onLang(false) }
+                    GlassChoiceChip("English", langEn, dense = true) { onLang(true) }
+                }
             }
 
             SettingsCard(t("更新","Updates")) {
@@ -337,7 +344,14 @@ fun SettingsScreen(
                     chevron = false,
                 )
                 SettingsRowDivider()
-                SettingRow(t("更新通道","Update channel"), channelSummary) { activeSheet = "channel" }
+                SettingChoiceRow(t("更新通道","Update channel")) {
+                    GlassChoiceChip(t("稳定版","Stable"), channel == "stable", dense = true) {
+                        channel = "stable"; UiPrefs.setChannel(context, "stable"); updateMsg = null; pending = null
+                    }
+                    GlassChoiceChip(t("Beta 版","Beta"), channel == "beta", dense = true) {
+                        channel = "beta"; UiPrefs.setChannel(context, "beta"); updateMsg = null; pending = null
+                    }
+                }
                 Spacer(Modifier.height(8.dp))
                 GlassButton(
                     t("检查更新","Check update"),
@@ -910,74 +924,6 @@ fun SettingsScreen(
                         SheetFooter { activeSheet = null }
                     }
 
-                    "theme" -> {
-                        SheetTitle(t("主题","Theme"))
-                        Text(
-                            t("跟随系统会随手机的深色模式切换；浅色和深色只影响这台设备。",
-                              "Follow system tracks your phone's dark mode; Light and Dark only affect this device."),
-                            color = Glass.InkFaint, fontSize = 11.sp,
-                        )
-                        Spacer(Modifier.height(12.dp))
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            listOf(
-                                "auto" to t("跟随系统","System"),
-                                "light" to t("浅色","Light"),
-                                "dark" to t("深色","Dark"),
-                            ).forEach { (k, label) ->
-                                GlassChoiceChip(label, themeMode == k) { onThemeMode(k) }
-                            }
-                        }
-                        SheetFooter { activeSheet = null }
-                    }
-
-                    "style" -> {
-                        SheetTitle(t("界面风格","UI style"))
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            GlassChoiceChip(t("玻璃","Glass"), uiStyle != "miuix") { onUiStyle("glass") }
-                            GlassChoiceChip("Miuix", uiStyle == "miuix") { onUiStyle("miuix") }
-                        }
-                        Spacer(Modifier.height(6.dp))
-                        Text(
-                            t("Miuix：取消玻璃模糊与透镜，回到 HyperOS 实底卡片（低端机更跟手）。",
-                              "Miuix: no blur or lens — flat HyperOS cards, smoother on low-end devices."),
-                            color = Glass.InkFaint, fontSize = 11.sp,
-                        )
-                        SheetFooter { activeSheet = null }
-                    }
-
-                    "language" -> {
-                        SheetTitle(t("语言","Language"))
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            GlassChoiceChip("中文", !langEn) { onLang(false) }
-                            GlassChoiceChip("English", langEn) { onLang(true) }
-                        }
-                        Spacer(Modifier.height(6.dp))
-                        Text(
-                            t("只影响这台设备的界面文字，不影响打包结果。","Affects this device's UI text only — not packing results."),
-                            color = Glass.InkFaint, fontSize = 11.sp,
-                        )
-                        SheetFooter { activeSheet = null }
-                    }
-
-                    "channel" -> {
-                        SheetTitle(t("更新通道","Update channel"))
-                        Text(
-                            t("稳定版只收正式发布；Beta 直接拿最新的预发布包。","Stable receives official releases only; Beta takes the latest prerelease."),
-                            color = Glass.InkFaint,
-                            fontSize = 11.sp,
-                        )
-                        Spacer(Modifier.height(12.dp))
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            GlassChoiceChip(t("稳定版","Stable"), channel == "stable", dense = true) {
-                                channel = "stable"; UiPrefs.setChannel(context, "stable"); updateMsg = null; pending = null
-                            }
-                            GlassChoiceChip(t("Beta 版","Beta"), channel == "beta", dense = true) {
-                                channel = "beta"; UiPrefs.setChannel(context, "beta"); updateMsg = null; pending = null
-                            }
-                        }
-                        SheetFooter { activeSheet = null }
-                    }
-
                     "mirrors" -> {
                         SheetTitle(t("更新加速","Update mirrors"))
                         Text(
@@ -1212,6 +1158,37 @@ private fun SettingRow(
                 modifier = Modifier.padding(start = 8.dp),
             )
         }
+    }
+}
+
+@Composable
+private fun SettingChoiceRow(
+    label: String,
+    content: @Composable () -> Unit,
+) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .heightIn(min = 48.dp)
+            .padding(vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            label,
+            color = Glass.Ink,
+            fontSize = 13.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(0.3f),
+        )
+        Row(
+            Modifier
+                .weight(0.7f)
+                .padding(start = 8.dp)
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) { content() }
     }
 }
 
