@@ -250,13 +250,16 @@ function assetsForTag(tag, version) {
 async function probeApk(url) {
   try {
     const res = await net.request(url, { method: 'HEAD', timeout: 5000, cookie: false, retries: 0 });
-    if (res.status !== 200) return { reachable: false, size: 0 };
     const headers = res.headers || {};
-    const type = String(headers['content-type'] || headers['Content-Type'] || '').toLowerCase();
-    // 加速节点失败时经常回 200 + HTML 错误页；不能把它当成 APK
-    if (type.includes('text/html') || type.includes('application/json')) return { reachable: false, size: 0 };
-    const size = parseInt(headers['content-length'] || headers['Content-Length'] || '0', 10);
-    if (size > 0) return { reachable: true, size };
+    // HEAD 只有 200 才可信；405/403 等交给下面的 Range 探测，别因为服务端不支持 HEAD 就判死
+    if (res.status === 200) {
+      const type = String(headers['content-type'] || headers['Content-Type'] || '').toLowerCase();
+      // 加速节点失败时经常回 200 + HTML 错误页；不能把它当成 APK
+      if (type.includes('text/html') || type.includes('application/json')) return { reachable: false, size: 0 };
+      const size = parseInt(headers['content-length'] || headers['Content-Length'] || '0', 10);
+      // 体积已经像 APK 就直接用；0 或异常小仍走 Range，避免 HEAD 只回了占位头
+      if (size >= MIN_APK_BYTES) return { reachable: true, size };
+    }
   } catch {
     // HEAD 不通就交给 Range 探测
   }
@@ -659,4 +662,4 @@ async function check({ force = false, channel = 'stable', current: clientVersion
   return data;
 }
 
-module.exports = { check, currentVersion, compare, isNewer, pickAssets, normSha, githubCandidates, githubCheckCandidates, mirrorUrl, clearCache };
+module.exports = { check, currentVersion, compare, isNewer, pickAssets, normSha, githubCandidates, githubCheckCandidates, mirrorUrl, clearCache, probeApk };

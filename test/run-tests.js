@@ -2201,6 +2201,35 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
     }
   });
 
+  await testAsync('update.probeApk：HEAD 被拒时会回退到 1 字节 Range 探测', async () => {
+    const http = require('http');
+    const update = require('../src/update');
+    const total = 40656504;
+    const server = http.createServer((req, res) => {
+      if (req.method === 'HEAD') {
+        res.writeHead(405, { 'Content-Type': 'text/html' });
+        res.end('HEAD not allowed');
+        return;
+      }
+      assert.strictEqual(req.headers.range, 'bytes=0-0');
+      res.writeHead(206, {
+        'Content-Type': 'application/vnd.android.package-archive',
+        'Content-Length': '1',
+        'Content-Range': `bytes 0-0/${total}`,
+      });
+      res.end(Buffer.from([0]));
+    });
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    const port = server.address().port;
+    try {
+      const hit = await update.probeApk(`http://127.0.0.1:${port}/a.apk`);
+      assert.strictEqual(hit.reachable, true, 'HEAD 405 不该把链接判死');
+      assert.strictEqual(hit.size, total, '应从 Content-Range 取到真实体积');
+    } finally {
+      await new Promise((r) => server.close(r));
+    }
+  });
+
   await testAsync('并发的 getManifestFrom 不会污染共享 client 的节点选择', async () => {
     const steamjs = require('../src/steamjs');
     const client = {
