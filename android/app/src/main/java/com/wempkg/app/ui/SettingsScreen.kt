@@ -8,6 +8,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -19,7 +20,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -44,10 +45,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
@@ -69,7 +73,7 @@ private data class Upd(
     val urls: List<String> = emptyList(),
 )
 
-/** 设置：5 张分组卡；纯选项直接内联，只有复杂表单才进 Material3 底部面板 */
+/** 设置：5 张分组卡；纯选项用行内下拉，只有复杂表单才进 Material3 底部面板 */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsScreen(
@@ -1201,25 +1205,29 @@ private fun SettingSelectRow(
     onSelect: (String) -> Unit,
 ) {
     var expanded by remember { mutableStateOf(false) }
-    Row(
-        Modifier
-            .fillMaxWidth()
-            .clickable { expanded = true }
-            .heightIn(min = 48.dp)
-            .padding(vertical = 12.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text(
-            label,
-            color = Glass.Ink,
-            fontSize = 13.sp,
-            modifier = Modifier.weight(0.9f),
-        )
-        Box(
-            Modifier.weight(1.1f).padding(start = 12.dp),
-            contentAlignment = Alignment.CenterEnd,
+    var rowHeightPx by remember { mutableStateOf(0) }
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val menuWidth = minOf(maxWidth, 280.dp)
+        val rowHeight = with(LocalDensity.current) { rowHeightPx.toDp() }
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .clickable { expanded = true }
+                .heightIn(min = 48.dp)
+                .onSizeChanged { rowHeightPx = it.height }
+                .padding(vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                label,
+                color = Glass.Ink,
+                fontSize = 13.sp,
+                modifier = Modifier.weight(0.9f),
+            )
+            Row(
+                Modifier.weight(1.1f).padding(start = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 Text(
                     value,
                     color = Glass.InkFaint,
@@ -1227,6 +1235,7 @@ private fun SettingSelectRow(
                     textAlign = TextAlign.End,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
                 )
                 Text(
                     "▾",
@@ -1235,27 +1244,28 @@ private fun SettingSelectRow(
                     modifier = Modifier.padding(start = 6.dp),
                 )
             }
-            DropdownMenu(
-                expanded = expanded,
-                onDismissRequest = { expanded = false },
-                modifier = Modifier.widthIn(min = 168.dp),
-                shape = RoundedCornerShape(14.dp),
-                containerColor = Glass.cardHigh,
-                tonalElevation = 0.dp,
-                shadowElevation = 12.dp,
-            ) {
-                options.forEach { (key, text) ->
-                    DropdownMenuItem(
-                        text = { Text(text, color = Glass.Ink, fontSize = 13.sp) },
-                        trailingIcon = {
-                            if (key == selected) Text("✓", color = Glass.Blue, fontSize = 13.sp)
-                        },
-                        onClick = {
-                            expanded = false
-                            onSelect(key)
-                        },
-                    )
-                }
+        }
+        DropdownMenu(
+            expanded = expanded,
+            onDismissRequest = { expanded = false },
+            modifier = Modifier.width(menuWidth),
+            offset = DpOffset(maxWidth - menuWidth, rowHeight + 2.dp),
+            shape = RoundedCornerShape(14.dp),
+            containerColor = Glass.cardHigh,
+            tonalElevation = 0.dp,
+            shadowElevation = 12.dp,
+        ) {
+            options.forEach { (key, text) ->
+                DropdownMenuItem(
+                    text = { Text(text, color = Glass.Ink, fontSize = 13.sp) },
+                    trailingIcon = {
+                        if (key == selected) Text("✓", color = Glass.Blue, fontSize = 13.sp)
+                    },
+                    onClick = {
+                        expanded = false
+                        onSelect(key)
+                    },
+                )
             }
         }
     }
