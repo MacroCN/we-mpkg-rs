@@ -45,9 +45,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -1205,16 +1203,13 @@ private fun SettingSelectRow(
     onSelect: (String) -> Unit,
 ) {
     var expanded by remember { mutableStateOf(false) }
-    var rowHeightPx by remember { mutableStateOf(0) }
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val menuWidth = minOf(maxWidth, 280.dp)
-        val rowHeight = with(LocalDensity.current) { rowHeightPx.toDp() }
         Row(
             Modifier
                 .fillMaxWidth()
                 .clickable { expanded = true }
                 .heightIn(min = 48.dp)
-                .onSizeChanged { rowHeightPx = it.height }
                 .padding(vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -1249,7 +1244,7 @@ private fun SettingSelectRow(
             expanded = expanded,
             onDismissRequest = { expanded = false },
             modifier = Modifier.width(menuWidth),
-            offset = DpOffset(maxWidth - menuWidth, rowHeight + 2.dp),
+            offset = DpOffset(maxWidth - menuWidth, 2.dp),
             shape = RoundedCornerShape(14.dp),
             containerColor = Glass.cardHigh,
             tonalElevation = 0.dp,
