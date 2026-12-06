@@ -114,6 +114,7 @@ fun SettingsScreen(
     // 诊断：开关状态从原生侧读（以 files/.diag 是否存在为准），不另存一份
     var diagOn by remember { mutableStateOf(Native.get()?.diagMode() == true) }
     var diagMsg by remember { mutableStateOf<String?>(null) }
+    var logMsg by remember { mutableStateOf<String?>(null) }
     var logSize by remember { mutableStateOf("—") }
     var confirmDiagExport by remember { mutableStateOf(false) }
     var confirmExit by remember { mutableStateOf(false) }
@@ -322,11 +323,11 @@ fun SettingsScreen(
             }
 
             SettingsCard(t("外观","Appearance")) {
-                SettingRow(t("主题","Theme"), themeSummary) { activeSheet = "appearance" }
+                SettingRow(t("主题","Theme"), themeSummary) { activeSheet = "theme" }
                 SettingsRowDivider()
-                SettingRow(t("界面风格","UI style"), styleSummary) { activeSheet = "appearance" }
+                SettingRow(t("界面风格","UI style"), styleSummary) { activeSheet = "style" }
                 SettingsRowDivider()
-                SettingRow(t("语言","Language"), langSummary) { activeSheet = "appearance" }
+                SettingRow(t("语言","Language"), langSummary) { activeSheet = "language" }
             }
 
             SettingsCard(t("更新","Updates")) {
@@ -489,9 +490,9 @@ fun SettingsScreen(
                 SettingRow(
                     t("诊断模式","Diagnostic mode"),
                     if (diagOn) t("开启","On") else t("关闭","Off"),
-                ) { activeSheet = "diagnostics" }
+                ) { activeSheet = "diagMode" }
                 SettingsRowDivider()
-                SettingRow(t("日志占用","Log size"), logSize) { activeSheet = "diagnostics" }
+                SettingRow(t("日志占用","Log size"), logSize) { activeSheet = "logs" }
                 SettingsRowDivider()
                 SettingRow(
                     t("文件访问权限","File access"),
@@ -909,9 +910,14 @@ fun SettingsScreen(
                         SheetFooter { activeSheet = null }
                     }
 
-                    "appearance" -> {
-                        SheetTitle(t("外观","Appearance"))
-                        SectionTitle(t("主题","Theme"))
+                    "theme" -> {
+                        SheetTitle(t("主题","Theme"))
+                        Text(
+                            t("跟随系统会随手机的深色模式切换；浅色和深色只影响这台设备。",
+                              "Follow system tracks your phone's dark mode; Light and Dark only affect this device."),
+                            color = Glass.InkFaint, fontSize = 11.sp,
+                        )
+                        Spacer(Modifier.height(12.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             listOf(
                                 "auto" to t("跟随系统","System"),
@@ -921,8 +927,11 @@ fun SettingsScreen(
                                 GlassChoiceChip(label, themeMode == k) { onThemeMode(k) }
                             }
                         }
-                        Spacer(Modifier.height(16.dp))
-                        SectionTitle(t("界面风格","UI style"))
+                        SheetFooter { activeSheet = null }
+                    }
+
+                    "style" -> {
+                        SheetTitle(t("界面风格","UI style"))
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             GlassChoiceChip(t("玻璃","Glass"), uiStyle != "miuix") { onUiStyle("glass") }
                             GlassChoiceChip("Miuix", uiStyle == "miuix") { onUiStyle("miuix") }
@@ -933,15 +942,18 @@ fun SettingsScreen(
                               "Miuix: no blur or lens — flat HyperOS cards, smoother on low-end devices."),
                             color = Glass.InkFaint, fontSize = 11.sp,
                         )
-                        Spacer(Modifier.height(16.dp))
-                        SectionTitle(t("语言","Language"))
+                        SheetFooter { activeSheet = null }
+                    }
+
+                    "language" -> {
+                        SheetTitle(t("语言","Language"))
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             GlassChoiceChip("中文", !langEn) { onLang(false) }
                             GlassChoiceChip("English", langEn) { onLang(true) }
                         }
                         Spacer(Modifier.height(6.dp))
                         Text(
-                            t("只影响这台设备的界面颜色和文字，不影响打包结果。","Affects this device's UI only — not packing results."),
+                            t("只影响这台设备的界面文字，不影响打包结果。","Affects this device's UI text only — not packing results."),
                             color = Glass.InkFaint, fontSize = 11.sp,
                         )
                         SheetFooter { activeSheet = null }
@@ -1020,8 +1032,8 @@ fun SettingsScreen(
                         SheetFooter { activeSheet = null }
                     }
 
-                    "diagnostics" -> {
-                        SheetTitle(t("诊断","Diagnostics"))
+                    "diagMode" -> {
+                        SheetTitle(t("诊断模式","Diagnostic mode"))
                         Text(
                             t(
                                 "开启后记录网络耗时、启动时间线和性能采样，用于排查卡顿、耗电与下载失败；会增加耗电和日志体积，只在排查问题时开。",
@@ -1030,9 +1042,7 @@ fun SettingsScreen(
                             color = Glass.InkFaint, fontSize = 11.sp,
                         )
                         Spacer(Modifier.height(10.dp))
-                        InfoRow(t("诊断模式","Diagnostic mode"), if (diagOn) t("开启","On") else t("关闭","Off"))
-                        InfoRow(t("日志占用","Log size"), logSize)
-                        InfoRow(t("项目","Project"), "MacroCN/we-mpkg-rs")
+                        InfoRow(t("当前状态","Current"), if (diagOn) t("开启","On") else t("关闭","Off"))
                         Spacer(Modifier.height(10.dp))
                         GlassButton(
                             if (diagOn) t("关闭诊断模式","Turn off") else t("开启诊断模式","Turn on"),
@@ -1044,9 +1054,27 @@ fun SettingsScreen(
                             } else {
                                 diagMsg = host.setDiagMode(!diagOn)
                                 diagOn = host.diagMode()
+                                logSize = host.logStats() ?: logSize
                             }
                         }
-                        Spacer(Modifier.height(8.dp))
+                        diagMsg?.let {
+                            Spacer(Modifier.height(8.dp))
+                            Text(it, color = Glass.InkDim, fontSize = 11.sp)
+                        }
+                        SheetFooter { activeSheet = null }
+                    }
+
+                    "logs" -> {
+                        SheetTitle(t("日志占用","Logs"))
+                        InfoRow(t("当前占用","Used"), logSize)
+                        InfoRow(t("项目","Project"), "MacroCN/we-mpkg-rs")
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            t("日志只用于排查问题；导出诊断包会打包设备信息、设置和最近日志，不包含账号凭据。",
+                              "Logs are for diagnostics only. Exporting bundles device info, settings and recent logs — no account credentials."),
+                            color = Glass.InkFaint, fontSize = 11.sp,
+                        )
+                        Spacer(Modifier.height(12.dp))
                         GlassButton(t("导出诊断包","Export diagnostics"), modifier = Modifier.fillMaxWidth()) {
                             activeSheet = null
                             confirmDiagExport = true
@@ -1054,7 +1082,7 @@ fun SettingsScreen(
                         Spacer(Modifier.height(8.dp))
                         GlassButton(t("清空日志","Clear logs"), modifier = Modifier.fillMaxWidth()) {
                             val host = Native.get()
-                            diagMsg = host?.clearLogs() ?: t("当前环境不支持","Not supported here")
+                            logMsg = host?.clearLogs() ?: t("当前环境不支持","Not supported here")
                             logSize = host?.logStats() ?: logSize
                         }
                         Spacer(Modifier.height(12.dp))
@@ -1066,7 +1094,7 @@ fun SettingsScreen(
                                 openUrl(context, "https://github.com/MacroCN/we-mpkg-rs/issues")
                             }
                         }
-                        diagMsg?.let {
+                        logMsg?.let {
                             Spacer(Modifier.height(8.dp))
                             Text(it, color = Glass.InkDim, fontSize = 11.sp)
                         }
@@ -1123,8 +1151,9 @@ fun SettingsScreen(
                 TextButton(onClick = {
                     confirmDiagExport = false
                     val host = Native.get()
-                    diagMsg = host?.exportDiagnostics() ?: t("当前环境不支持","Not supported here")
+                    logMsg = host?.exportDiagnostics() ?: t("当前环境不支持","Not supported here")
                     logSize = host?.logStats() ?: logSize
+                    activeSheet = "logs"
                 }) { Text(t("导出","Export"), color = Glass.Blue) }
             },
             dismissButton = {
@@ -1201,12 +1230,6 @@ private fun SheetTitle(text: String) {
 private fun SheetFooter(onDone: () -> Unit) {
     Spacer(Modifier.height(20.dp))
     GlassButton(t("完成","Done"), modifier = Modifier.fillMaxWidth(), onClick = onDone)
-}
-
-@Composable
-private fun SectionTitle(text: String) {
-    Text(text, color = Glass.Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-    Spacer(Modifier.height(8.dp))
 }
 
 @Composable
