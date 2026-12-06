@@ -24,6 +24,19 @@ function env(...names) {
 const DEFAULT_PROXY = env('WE_MPKG_PROXY', 'HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy', 'ALL_PROXY', 'all_proxy')
   || '';
 
+/**
+ * GitHub Release 下载加速前缀。
+ *
+ * 这些地址只用于「公开的 GitHub 下载链接」：统一按 <mirror>/<原始 GitHub URL> 拼接，
+ * 不携带 Steam Cookie / GitHub token。国内直连 github.com 经常超时，
+ * 更新包几十 MB 走这里更稳；所有地址都能在设置里被用户覆盖。
+ */
+const DEFAULT_GITHUB_MIRRORS = Object.freeze([
+  'https://ghfast.top',
+  'https://gh-proxy.com',
+  'https://ghproxy.net',
+]);
+
 // ---------------- 安卓：跟随系统代理 / VPN ----------------
 /**
  * 安卓外壳（SystemProxy.java）把系统当前代理写到 .cache/net.json：
@@ -120,6 +133,9 @@ const config = {
   LOG_DIR: path.join(ROOT, 'logs'),
   PROXY: DEFAULT_PROXY,
   PROXY_DEFAULT: DEFAULT_PROXY,
+  /** 用户自定义 GitHub 加速前缀；空数组 = 使用内置 DEFAULT_GITHUB_MIRRORS */
+  GITHUB_MIRRORS: [],
+  GITHUB_MIRRORS_DEFAULT: DEFAULT_GITHUB_MIRRORS,
   /** 可选：Steam Web API key，用于 IPublishedFileService/QueryFiles 检索 */
   API_KEY: env('STEAM_API_KEY'),
   /** 语言/地区 Cookie 偏好，影响 steamcommunity 返回的语言 */
@@ -226,6 +242,59 @@ function setProxy(raw) {
   return config.PROXY;
 }
 
+/**
+ * 规范化 GitHub 加速地址。
+ * - 空值 = 使用内置默认列表；
+ * - 支持多个地址（数组，或逗号/分号/换行分隔的字符串）；
+ * - 支持前缀式（https://ghfast.top）和带 {url} 占位符的自定义代理；
+ * - 只接受 http/https，避免把 file:// 等地址带进下载链路。
+ */
+function normalizeGithubMirrors(raw) {
+  const items = Array.isArray(raw)
+    ? raw
+    : String(raw || '').split(/[\s,，;；]+/);
+  const out = [];
+  const seen = new Set();
+  for (const item of items) {
+    let s = String(item || '').trim();
+    if (!s) continue;
+    if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(s)) s = `https://${s}`;
+    if (s.length > 300) throw new Error('GitHub 加速地址太长（最多 300 个字符）');
+    if (!/\{url(?:enc)?\}/.test(s)) s = s.replace(/\/+$/, '');
+    const hasPlaceholder = /\{url(?:enc)?\}/.test(s);
+    let u;
+    try {
+      u = new URL(s.replace(/\{url(?:enc)?\}/g, 'https://github.com/MacroCN/we-mpkg-rs/releases/download/v0/x.apk'));
+    } catch {
+      throw new Error(`GitHub 加速地址格式不对：${s}`);
+    }
+    if (!/^https?:$/.test(u.protocol)) throw new Error('GitHub 加速地址只支持 http:// 或 https://');
+    if (!u.hostname) throw new Error(`GitHub 加速地址格式不对：${s}`);
+    if (!hasPlaceholder && (u.search || u.hash)) {
+      throw new Error('GitHub 加速地址不要带查询参数或 #；需要占位符请用 {url} 或 {urlenc}');
+    }
+    if (seen.has(s)) continue;
+    seen.add(s);
+    out.push(s);
+  }
+  if (out.length > 8) throw new Error('GitHub 加速地址最多填 8 个');
+  return out;
+}
+
+/** 当前生效的加速地址：用户填了就用用户的，否则用内置模板 */
+function effectiveGithubMirrors() {
+  const saved = Array.isArray(config.GITHUB_MIRRORS) ? config.GITHUB_MIRRORS.filter(Boolean) : [];
+  return saved.length ? saved.slice() : DEFAULT_GITHUB_MIRRORS.slice();
+}
+
+/** 保存 GitHub 加速地址；空值恢复内置模板 */
+function setGithubMirrors(raw) {
+  const list = normalizeGithubMirrors(raw);
+  config.GITHUB_MIRRORS = list;
+  writeSettings({ githubMirrors: list });
+  return list;
+}
+
 /** 启动时应用已保存的目录与代理（失效就忽略，回退默认） */
 try {
   const saved = readSettings();
@@ -235,6 +304,9 @@ try {
     config.OUTPUT_DIR = abs;
   }
   if (saved.proxy) config.PROXY = normalizeProxy(saved.proxy);
+  if (Array.isArray(saved.githubMirrors) && saved.githubMirrors.length) {
+    config.GITHUB_MIRRORS = normalizeGithubMirrors(saved.githubMirrors);
+  }
 } catch { /* 目录已不存在/不可写、代理失效 → 用默认 */ }
 
 // 下载缓存目录同样可以由 settings.json 指定（安卓外壳用它把缓存放到外置储存）
@@ -269,4 +341,5 @@ function tempDir(prefix = 'run') {
 }
 
 module.exports = { config, ensureDirs, tempDir, env, os, setOutputDir, setProxy, normalizeProxy, DEFAULT_OUTPUT_DIR, systemProxyFromNet, systemNetInfo, effectiveProxy, uiToken, assertOutputDirAllowed,
+  DEFAULT_GITHUB_MIRRORS, normalizeGithubMirrors, effectiveGithubMirrors, setGithubMirrors,
 };

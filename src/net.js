@@ -155,6 +155,8 @@ function requestOnce(urlStr, opts, proxy) {
     ? (Buffer.isBuffer(opts.body) ? opts.body : Buffer.from(String(opts.body)))
     : null;
   if (bodyBuf) headers['Content-Length'] = String(bodyBuf.length);
+  // 可选：最多读取多少字节，用于 Range/HEAD 探针，避免服务端忽略 Range 时整包下载
+  const maxBytes = Math.max(0, Number(opts.maxBytes) || 0);
 
   return new Promise((resolve, reject) => {
     let settled = false;
@@ -178,8 +180,36 @@ function requestOnce(urlStr, opts, proxy) {
 
     const onResponse = (res) => {
       const chunks = [];
-      res.on('data', (d) => chunks.push(d));
-      res.on('end', () => ok({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks), url: urlStr }));
+      let got = 0;
+      let stopped = false;
+      const done = () => {
+        if (stopped) return;
+        stopped = true;
+        ok({
+          status: res.statusCode,
+          headers: res.headers,
+          body: Buffer.concat(chunks),
+          url: urlStr,
+          truncated: maxBytes > 0 && got >= maxBytes,
+        });
+      };
+      const onData = (d) => {
+        if (stopped) return;
+        const take = maxBytes ? d.subarray(0, Math.max(0, maxBytes - got)) : d;
+        if (take.length) {
+          chunks.push(take);
+          got += take.length;
+        }
+        // 只读探测（如 Range: bytes=0-0）时，服务端不认 Range 可能回整个 APK；
+        // 到上限立刻断开，绝不能把几十 MB 收进内存。
+        if (maxBytes && got >= maxBytes) {
+          res.removeListener('data', onData);
+          done();
+          try { res.destroy(); } catch { /* ignore */ }
+        }
+      };
+      res.on('data', onData);
+      res.on('end', done);
       res.on('error', fail);
     };
 

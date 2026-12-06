@@ -59,6 +59,7 @@ object UpdateDownloader {
     private const val NOTIFY_ID = 2001
     private const val NOTIFY_DONE_ID = 2002
     private const val CONNECT_TIMEOUT = 20000
+    private const val MIRROR_CONNECT_TIMEOUT = 8000
     private const val READ_TIMEOUT = 20000
 
     /** 进程级作用域：页面来去都不影响它 */
@@ -116,14 +117,27 @@ object UpdateDownloader {
     }
 
     fun start(context: Context, url: String, fileName: String, version: String, sha256: String? = null) {
+        start(context, listOf(url), fileName, version, sha256)
+    }
+
+    /**
+     * @param urls 下载候选：先是 GitHub 加速地址，最后是直链。任何一个失败会自动换下一个，
+     *             `.part` 保留，换地址后从已下载字节继续。
+     */
+    fun start(context: Context, urls: List<String>, fileName: String, version: String, sha256: String? = null) {
         if (state.running) return
+        val candidates = urls.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        if (candidates.isEmpty()) {
+            state = State(error = "没有可用的下载地址")
+            return
+        }
         val app = context.applicationContext
         val part = File(ApkProvider.updateDir(app), "$fileName.part")
         val resumeFrom = if (part.isFile) part.length() else 0L
         state = State(running = true, percent = 0, version = version, fileName = fileName, resumedFrom = resumeFrom)
         notifyProgress(app, version, 0, 0, 0)
         job = scope.launch {
-            val result = runCatching { fetch(app, url, fileName, version, sha256) }
+            val result = runCatching { fetch(app, candidates, fileName, version, sha256) }
             result.fold(
                 onSuccess = { file ->
                     Logx.event("update", "APK 下载完成 v" + version + " " + (file.length() / 1048576) + "MB")
@@ -149,7 +163,23 @@ object UpdateDownloader {
         cancelProgress(context.applicationContext)
     }
 
-    private fun fetch(app: Context, url: String, fileName: String, version: String, sha256: String?): File {
+    private fun fetch(app: Context, urls: List<String>, fileName: String, version: String, sha256: String?): File {
+        var last: Throwable? = null
+        for ((index, url) in urls.withIndex()) {
+            try {
+                if (index > 0) Logx.event("update", "下载地址切换 #" + (index + 1) + " " + url)
+                return fetchOne(app, url, fileName, version, sha256)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                last = e
+                Logx.e("update", "下载地址失败 #" + (index + 1) + " " + url + ": " + describe(e), e)
+            }
+        }
+        throw last ?: IllegalStateException("没有可用的下载地址")
+    }
+
+    private fun fetchOne(app: Context, url: String, fileName: String, version: String, sha256: String?): File {
         val dir = ApkProvider.updateDir(app)
         if (!dir.exists()) dir.mkdirs()
         val dest = File(dir, fileName)
@@ -176,8 +206,18 @@ object UpdateDownloader {
             conn.disconnect()
             throw IllegalStateException("HTTP $code")
         }
+        val ctype = (conn.contentType ?: "").lowercase()
+        if (ctype.contains("text/html") || ctype.contains("application/json")) {
+            conn.disconnect()
+            throw IllegalStateException("下载地址返回的是网页而不是 APK（HTTP $code）")
+        }
 
         val bodyLen = conn.contentLengthLong
+        // 全量下载时，正常的 APK 不可能只有几百 KB；加速节点的 200 错误页通常就这个量级
+        if (startAt == 0L && bodyLen in 1L until 1_000_000L) {
+            conn.disconnect()
+            throw IllegalStateException("下载内容太小（$bodyLen 字节，可能不是 APK）")
+        }
         val total = if (bodyLen > 0) startAt + bodyLen else -1L
         var done = startAt
         state = state.copy(done = done, total = total, resumedFrom = startAt)
@@ -225,6 +265,20 @@ object UpdateDownloader {
         return dest
     }
 
+    /** 加速节点只给短连接超时，避免第一个节点挂掉时下载按钮干等 20 秒 */
+    private fun connectTimeoutFor(url: String): Int {
+        return try {
+            val host = URL(url).host.lowercase()
+            if (host == "github.com" || host.endsWith(".github.com") || host.endsWith(".githubusercontent.com")) {
+                CONNECT_TIMEOUT
+            } else {
+                MIRROR_CONNECT_TIMEOUT
+            }
+        } catch (_: Exception) {
+            MIRROR_CONNECT_TIMEOUT
+        }
+    }
+
     /** 自己跟 302（GitHub → 对象存储），并把 Range 一起带过去 */
     private fun openFollowRedirects(url: String, startAt: Long): HttpURLConnection {
         var target = url
@@ -232,7 +286,7 @@ object UpdateDownloader {
         while (true) {
             val c = URL(target).openConnection() as HttpURLConnection
             c.instanceFollowRedirects = false
-            c.connectTimeout = CONNECT_TIMEOUT
+            c.connectTimeout = connectTimeoutFor(target)
             c.readTimeout = READ_TIMEOUT
             c.setRequestProperty("User-Agent", "we-mpkg-rs-updater")
             c.setRequestProperty("Accept", "application/octet-stream")
