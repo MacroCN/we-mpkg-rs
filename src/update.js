@@ -5,6 +5,7 @@
  * 所以这里只负责“告诉你有没有新版本、差在哪、去哪下”，下载与安装交给浏览器/系统。
  */
 const net = require('./net');
+const configMod = require('./config');
 
 const OWNER = 'MacroCN';
 const REPO = 'we-mpkg-rs';
@@ -14,6 +15,56 @@ const API_LIST = `https://api.github.com/repos/${OWNER}/${REPO}/releases?per_pag
 // 匿名访问 api.github.com 很容易吃 403（限流），应用内检查更新不能赌运气。
 // releases.atom 是公开网页源，不用 token、不限流，正式版和预发布都在里面。
 const FEED = `https://github.com/${OWNER}/${REPO}/releases.atom`;
+// 直链只用于“优先信任”的探测：国内直连经常不可达，不能每次都白等 5 秒
+const DIRECT_TEXT_TIMEOUT_MS = 3000;
+
+/**
+ * 把一个 GitHub 地址套到加速前缀上。
+ * 默认模板是「前缀 + 原始 URL」；高级用户也可以用 {url}（原样）或 {urlenc}（URL 编码）占位符。
+ */
+function mirrorUrl(base, target) {
+  const b = String(base || '').trim();
+  if (!b) return target;
+  if (b.includes('{urlenc}')) return b.replace(/\{urlenc\}/g, encodeURIComponent(target)).replace(/\{url\}/g, target);
+  if (b.includes('{url}')) return b.replace(/\{url\}/g, target);
+  return `${b.replace(/\/+$/, '')}/${target}`;
+}
+
+/**
+ * 下载候选地址：先走用户/内置加速地址，最后保留 GitHub 直链兜底。
+ * 只处理 github.com 的公开链接；api.github.com 的检查请求不套代理（代理不一定支持 API）。
+ */
+function githubCandidates(url) {
+  const target = String(url || '').trim();
+  if (!/^https:\/\/github\.com\//i.test(target)) return target ? [target] : [];
+  const out = [];
+  for (const base of configMod.effectiveGithubMirrors()) {
+    const u = mirrorUrl(base, target);
+    if (u && !out.includes(u)) out.push(u);
+  }
+  if (!out.includes(target)) out.push(target);
+  return out;
+}
+
+// 这几家是纯文件代理：Release 资产和 .sha256 能下，但 releases.atom / releases/latest
+// 会返回 403。更新检查只试已知能代理网页的节点（以及用户自定义的未知节点），
+// 避免每次检查都先去撞 403。
+const CHECK_FILE_ONLY_HOSTS = new Set(['ghfast.top', 'ghproxy.net']);
+
+/** 更新检查页（atom / latest HTML）用的候选：跳过已知不支持网页的文件代理，直链兜底 */
+function githubCheckCandidates(url) {
+  const all = githubCandidates(url);
+  if (!all.length) return all;
+  const target = String(url || '').trim();
+  const mirrors = all.filter((u) => u !== target).filter((u) => {
+    try {
+      return !CHECK_FILE_ONLY_HOSTS.has(new URL(u).hostname.toLowerCase());
+    } catch {
+      return true;
+    }
+  });
+  return [...mirrors, target];
+}
 
 /**
  * 当前包的 ABI。安卓 64 位 Node 报 arch 'arm64'，32 位报 'arm'。
@@ -29,6 +80,11 @@ const TAG_ARMV7 = /-armv7$/i;
 const MIN_APK_BYTES = 20 * 1024 * 1024;
 
 let cached = null; // { at, data }
+
+/** 设置变更（例如换加速地址）后让下一次检查重新解析，不沿用旧候选 */
+function clearCache() {
+  cached = null;
+}
 const TTL_MS = 6 * 60 * 60 * 1000;
 
 function currentVersion() {
@@ -109,13 +165,18 @@ function normSha(v) {
 }
 
 function pickAssets(assets, abi = ABI) {
-  const list = (assets || []).map((a) => ({
-    name: a.name,
-    size: a.size,
-    url: a.browser_download_url,
-    // GitHub 的 release asset 自带 digest（"sha256:<hex>"），与抖音/加速器无关，是仓库侧的
-    sha256: normSha(a.digest),
-  }));
+  const list = (assets || []).map((a) => {
+    const url = a.browser_download_url;
+    return {
+      name: a.name,
+      size: a.size,
+      url,
+      // 下载器按顺序回退；url 仍指向原始 GitHub，兼容旧客户端/旧服务端
+      urls: githubCandidates(url),
+      // GitHub 的 release asset 自带 digest（"sha256:<hex>"），与抖音/加速器无关，是仓库侧的
+      sha256: normSha(a.digest),
+    };
+  });
   // .apk.sha256 旁路文件的名字里同样带 ABI 段，挑安装包时必须先排掉，
   // 否则正则会把校验值文件当成 APK 交给下载器（下完 64 字节才炸）
   const apks = list.filter((a) => /\.apk$/i.test(a.name));
@@ -165,12 +226,16 @@ function assetNames(version) {
 }
 
 function assetsForTag(tag, version) {
-  const list = assetNames(version).map((name) => ({
-    name,
-    size: null,
-    url: `https://github.com/${OWNER}/${REPO}/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(name)}`,
-    sha256: '',
-  }));
+  const list = assetNames(version).map((name) => {
+    const url = `https://github.com/${OWNER}/${REPO}/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(name)}`;
+    return {
+      name,
+      size: null,
+      url,
+      urls: githubCandidates(url),
+      sha256: '',
+    };
+  });
   return { all: list, apk: list[0], portable: null, src: null, guessed: true };
 }
 
@@ -184,41 +249,97 @@ function assetsForTag(tag, version) {
  */
 async function probeApk(url) {
   try {
-    const res = await net.request(url, { method: 'HEAD', timeout: 8000, cookie: false, retries: 0 });
-    const size = parseInt((res.headers && (res.headers['content-length'] || res.headers['Content-Length'])) || '0', 10);
-    if (size > 0) return { reachable: true, size };
+    const res = await net.request(url, { method: 'HEAD', timeout: 5000, cookie: false, retries: 0 });
+    const headers = res.headers || {};
+    // HEAD 只有 200 才可信；405/403 等交给下面的 Range 探测，别因为服务端不支持 HEAD 就判死
+    if (res.status === 200) {
+      const type = String(headers['content-type'] || headers['Content-Type'] || '').toLowerCase();
+      // 加速节点失败时经常回 200 + HTML 错误页；不能把它当成 APK
+      if (type.includes('text/html') || type.includes('application/json')) return { reachable: false, size: 0 };
+      const size = parseInt(headers['content-length'] || headers['Content-Length'] || '0', 10);
+      // 体积已经像 APK 就直接用；0 或异常小仍走 Range，避免 HEAD 只回了占位头
+      if (size >= MIN_APK_BYTES) return { reachable: true, size };
+    }
   } catch {
     // HEAD 不通就交给 Range 探测
   }
   try {
     const res = await net.request(url, {
-      method: 'GET', headers: { Range: 'bytes=0-0' }, timeout: 15000, cookie: false, retries: 1,
+      method: 'GET',
+      headers: { Range: 'bytes=0-0' },
+      timeout: 8000,
+      cookie: false,
+      retries: 0,
+      // 服务端忽略 Range 时可能把整个 APK 发回来；只收 1 字节就断开
+      maxBytes: 1,
     });
-    const cr = (res.headers && (res.headers['content-range'] || res.headers['Content-Range'])) || '';
+    const headers = res.headers || {};
+    const type = String(headers['content-type'] || headers['Content-Type'] || '').toLowerCase();
+    if (type.includes('text/html') || type.includes('application/json')) return { reachable: false, size: 0 };
+    const len = parseInt(headers['content-length'] || headers['Content-Length'] || '0', 10);
+    // 200 = 服务端不认 Range，只能信 Content-Length；长度为 0 当不可用，别误把错误页当 APK
+    if (res.status === 200) {
+      return len >= MIN_APK_BYTES ? { reachable: true, size: len } : { reachable: false, size: 0 };
+    }
+    if (res.status !== 206) return { reachable: false, size: 0 };
+    const cr = headers['content-range'] || headers['Content-Range'] || '';
     const m = /\/(\d+)\s*$/.exec(cr);
     if (m) return { reachable: true, size: parseInt(m[1], 10) };
-    // 206/200 已经能说明链接是活的；体积未知就当未知，别再拿 0 判死
-    return { reachable: res.status === 200 || res.status === 206, size: 0 };
+    // 206 已经能说明链接是活的；体积未知就当未知，别再拿 0 判死
+    return { reachable: true, size: 0 };
   } catch {
     return { reachable: false, size: 0 };
   }
 }
 
+/**
+ * 并行探测一组候选地址，谁先返回可用结果就用谁。
+ * 不按顺序等前一个慢节点：默认列表里任何一个加速节点挂掉，都不该把「检查更新」拖十几秒。
+ */
+async function probeApkCandidates(urls) {
+  const list = (urls || []).filter(Boolean);
+  if (!list.length) return null;
+  return await new Promise((resolve) => {
+    let left = list.length;
+    let settled = false;
+    for (const url of list) {
+      probeApk(url).then((p) => {
+        if (settled) return;
+        if (p.reachable && (!p.size || p.size >= MIN_APK_BYTES)) {
+          settled = true;
+          resolve({ url, ...p });
+        } else if (--left === 0) {
+          settled = true;
+          resolve(null);
+        }
+      }).catch(() => {
+        if (!settled && --left === 0) {
+          settled = true;
+          resolve(null);
+        }
+      });
+    }
+  });
+}
+
 /** 按命名规则猜出来的链接要探一次，确认真的存在、体积像 APK 才用 */
 async function resolveApk(assets) {
-  // 只有「按命名规则猜出来的链接」才需要验证；API 给的是真实附件名，直接用
+  // API 给的是真实附件名，直接用；urls 已经由 pickAssets 备好，下载器可以自己回退。
   if (!assets || !assets.guessed || !assets.all || !assets.all.length) return assets;
   for (const a of assets.all) {
     // 名字必须带本机 ABI，这条与网络无关，先判
     if (ABI && !new RegExp(`-${ABI}-`, 'i').test(a.name)) continue;
-    const probe = await probeApk(a.url);
-    if (!probe.reachable) continue;
+    const candidates = a.urls && a.urls.length ? a.urls : githubCandidates(a.url);
+    const hit = await probeApkCandidates(candidates);
+    if (!hit) continue;
     // 体积已知时才做「像不像 APK」的检查；未知（HEAD 给 0、也没有 content-range）按可达处理
-    if (probe.size && probe.size < MIN_APK_BYTES) continue;
+    if (hit.size && hit.size < MIN_APK_BYTES) continue;
     // 猜出来的链接没有 API 的 digest，只能去捡同目录的 .apk.sha256 旁路文件；捡不到就留空，
     // 客户端会退回到「只校验字节数」，但不会拿错的值去比对
     const sha256 = await fetchSidecarSha(a.url);
-    return { ...assets, apk: { ...a, sha256 }, verified: true, verifiedSize: probe.size || null };
+    const urls = [hit.url, ...candidates.filter((u) => u !== hit.url)];
+    // url 仍保留 GitHub 直链：老客户端不认识 urls，不能被强行带到可能失效的加速节点
+    return { ...assets, apk: { ...a, url: a.url, urls, sha256 }, verified: true, verifiedSize: hit.size || null };
   }
   // 一个候选都没探通：链接大概率是 404，标记出来，界面别把它当成可点的安装包
   return { ...assets, verified: false };
@@ -226,8 +347,14 @@ async function resolveApk(assets) {
 
 /** 取 <apk>.sha256（CI 侧生成，内容是 "<hex>" 或 "<hex>  <文件名>"），失败返回空串 */
 async function fetchSidecarSha(apkUrl) {
+  // 旁路文件同样并行探测，但直链优先：sha256 是校验依据，不能只信某个加速节点。
+  const sidecar = `${apkUrl}.sha256`;
   try {
-    const body = await getTextRetry(`${apkUrl}.sha256`, { timeout: 6000, cookie: false }, 1);
+    const body = await getGithubTextPreferDirect(
+      sidecar,
+      { timeout: 6000, cookie: false },
+      (text) => !!normSha(String(text || '').split(/\s+/)[0]),
+    );
     return normSha(String(body || '').split(/\s+/)[0]);
   } catch {
     return '';
@@ -249,8 +376,68 @@ async function getTextRetry(url, opt, tries = 3) {
   throw last;
 }
 
+/**
+ * 更新检查页（releases.atom / releases/latest）也走加速候选。
+ * 直链先试（最多 3 秒），成功就用直链；直链失败/超时才用并行请求里最先返回的加速结果。
+ * 加速节点只是通道，不能让它悄悄改写“最新版本”这种信任数据。
+ */
+async function getGithubTextPreferDirect(url, opt, validate, candidateFn = githubCandidates) {
+  const candidates = candidateFn(url);
+  const mirrors = candidates.filter((u) => u !== url);
+  const check = (body) => {
+    try {
+      return !validate || validate(body) ? body : null;
+    } catch {
+      return null;
+    }
+  };
+  // 直链先试；失败或超时后再并行请求加速节点，避免直链已经成功还留一堆请求在后台
+  if (candidates.includes(url)) {
+    try {
+      const direct = await net.getText(url, {
+        ...opt,
+        timeout: Math.min(Number(opt.timeout) || 12000, DIRECT_TEXT_TIMEOUT_MS),
+        retries: 0,
+      });
+      const body = check(direct);
+      if (body) return body;
+    } catch { /* 直链不通，用加速结果 */ }
+  }
+  if (!mirrors.length) throw new Error(`GitHub 不可达：${url}`);
+  // 谁先返回合法内容就用谁；慢节点不拖住检查（失败的请求各自被 catch，不会冒出 unhandled rejection）
+  return await new Promise((resolve, reject) => {
+    let left = mirrors.length;
+    let settled = false;
+    let lastErr = null;
+    for (const u of mirrors) {
+      net.getText(u, { ...opt, retries: 0 }).then((body) => {
+        if (settled) return;
+        const ok = check(body);
+        if (ok) {
+          settled = true;
+          resolve(ok);
+        } else if (--left === 0) {
+          settled = true;
+          reject(lastErr || new Error(`所有 GitHub 加速地址都不可用：${url}`));
+        }
+      }).catch((e) => {
+        lastErr = lastErr || e;
+        if (!settled && --left === 0) {
+          settled = true;
+          reject(lastErr);
+        }
+      });
+    }
+  });
+}
+
 async function fetchFeed() {
-  const body = await getTextRetry(FEED, { timeout: 12000, cookie: false });
+  const body = await getGithubTextPreferDirect(
+    FEED,
+    { timeout: 12000, cookie: false },
+    (text) => /<entry>[\s\S]*?<id>tag:github\.com/.test(text),
+    githubCheckCandidates,
+  );
   const entries = [];
   const re = /<entry>([\s\S]*?)<\/entry>/g;
   let m;
@@ -291,7 +478,12 @@ function newest(list) {
  * 然后稳定通道就查不到任何正式版（表现为「未检测到更新」）。
  */
 async function fetchStableHtml() {
-  const html = await getTextRetry(`https://github.com/${OWNER}/${REPO}/releases/latest`, { timeout: 15000, cookie: false }, 2);
+  const html = await getGithubTextPreferDirect(
+    `https://github.com/${OWNER}/${REPO}/releases/latest`,
+    { timeout: 15000, cookie: false },
+    (text) => /<meta property="og:url" content="[^"]*\/releases\/tag\//.test(text),
+    githubCheckCandidates,
+  );
   const m = /<meta property="og:url" content="[^"]*\/releases\/tag\/([^"\/]+)"/.exec(html);
   if (!m) throw new Error('releases/latest 页面里没解析到版本号');
   const tag = m[1];
@@ -470,4 +662,4 @@ async function check({ force = false, channel = 'stable', current: clientVersion
   return data;
 }
 
-module.exports = { check, currentVersion, compare, isNewer, pickAssets, normSha };
+module.exports = { check, currentVersion, compare, isNewer, pickAssets, normSha, githubCandidates, githubCheckCandidates, mirrorUrl, clearCache, probeApk };

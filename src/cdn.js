@@ -377,10 +377,10 @@ function installCdnGuard() {
         }, GUARD_IDLE_MS);
         if (timer.unref) timer.unref();
       };
-      req.on('socket', (s) => {
-        bump();
-        s.on('data', bump);
-      });
+      req.on('socket', () => bump());
+      // 不要把 bump 挂到 socket 的 data 上：keep-alive 会复用同一个 TLSSocket，
+      // 每个请求叠一个监听器，下载/刷新多了就会累积到 11+，触发 MaxListenersExceededWarning。
+      // 响应体的 data 已经会在下面按请求重置；socket 只负责开始计时。
       req.on('response', (res) => {
         bump();
         res.on('data', bump);

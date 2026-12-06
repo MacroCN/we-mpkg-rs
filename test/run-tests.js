@@ -1738,6 +1738,50 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
     assert.strictEqual(picker.rounds, 1);
   });
 
+  await testAsync('CDN 守卫不会在 keep-alive 的 socket 上累积 data 监听器', async () => {
+    const http = require('http');
+    const server = http.createServer((req, res) => {
+      res.writeHead(200, {
+        'Content-Type': 'application/octet-stream',
+        'Content-Length': '2',
+        Connection: 'keep-alive',
+      });
+      res.end('ok');
+    });
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    const port = server.address().port;
+    const agent = new http.Agent({ keepAlive: true, maxSockets: 1 });
+    let firstSocket = null;
+    const one = () => new Promise((resolve, reject) => {
+      const req = http.request({
+        hostname: 'steamcontent.test',
+        port,
+        path: '/depot/probe',
+        agent,
+        lookup: (host, opts, cb) => cb(null, [{ address: '127.0.0.1', family: 4 }]),
+      }, (res) => {
+        if (!firstSocket) firstSocket = req.socket;
+        res.resume();
+        res.on('end', () => resolve(req.socket));
+      });
+      req.on('error', reject);
+      req.end();
+    });
+    try {
+      let lastSocket = null;
+      for (let i = 0; i < 16; i++) lastSocket = await one();
+      await sleepMs(30);
+      assert.strictEqual(lastSocket, firstSocket, '下载请求应复用同一个 keep-alive socket');
+      assert.ok(
+        firstSocket.listenerCount('data') <= 4,
+        `socket 上的 data 监听器不应累积（实际 ${firstSocket.listenerCount('data')} 个）`,
+      );
+    } finally {
+      agent.destroy();
+      await new Promise((r) => server.close(r));
+    }
+  });
+
   console.log('\n[17b] 下载引擎：只剩纯 JS（SteamCMD 已移除）');
   test('activeEngine 固定 steamjs，旧的 WE_MPKG_ENGINE=steamcmd 不再生效', () => {
     const packjob = require('../src/packjob');
@@ -2041,6 +2085,53 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
     assert.strictEqual(u.isNewer(null, '3.2.14-beta.8', 'beta'), false);
     assert.match(u.currentVersion(), /^\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?$/);
   });
+  test('GitHub 加速地址：默认模板、自定义与候选顺序', () => {
+    const cfg = require('../src/config');
+    const u = require('../src/update');
+    const old = cfg.config.GITHUB_MIRRORS;
+    const target = 'https://github.com/a/b/releases/download/v1/x.apk';
+    try {
+      cfg.config.GITHUB_MIRRORS = [];
+      assert.deepStrictEqual(cfg.effectiveGithubMirrors(), cfg.DEFAULT_GITHUB_MIRRORS.slice());
+      assert.deepStrictEqual(
+        cfg.normalizeGithubMirrors('https://ghfast.top/, gh-proxy.com; https://ghfast.top'),
+        ['https://ghfast.top', 'https://gh-proxy.com'],
+      );
+      assert.deepStrictEqual(
+        cfg.normalizeGithubMirrors('https://p.example/?u={urlenc}'),
+        ['https://p.example/?u={urlenc}'],
+        '带 {urlenc} 的占位符模板不能被查询参数校验误杀',
+      );
+      assert.throws(() => cfg.normalizeGithubMirrors('ftp://p.example'), /http/);
+      assert.throws(() => cfg.normalizeGithubMirrors('https://p.example/?a=1'), /查询参数/);
+      assert.deepStrictEqual(u.githubCandidates(target), [
+        'https://ghfast.top/' + target,
+        'https://gh-proxy.com/' + target,
+        'https://ghproxy.net/' + target,
+        target,
+      ]);
+      // 更新检查页不能走纯文件代理：ghfast/ghproxy.net 对 atom/latest 返回 403
+      assert.deepStrictEqual(u.githubCheckCandidates(target), [
+        'https://gh-proxy.com/' + target,
+        target,
+      ]);
+      cfg.config.GITHUB_MIRRORS = ['https://ghfast.top'];
+      assert.deepStrictEqual(u.githubCheckCandidates(target), [target], '只剩文件代理时检查走直链');
+      cfg.config.GITHUB_MIRRORS = ['https://m1.example', 'https://ghproxy.net'];
+      assert.deepStrictEqual(u.githubCheckCandidates(target), [
+        'https://m1.example/' + target,
+        target,
+      ], '未知自定义节点保留尝试，已知文件代理跳过');
+      cfg.config.GITHUB_MIRRORS = ['https://m1.example', 'https://m2.example/?u={urlenc}'];
+      assert.deepStrictEqual(u.githubCandidates(target), [
+        'https://m1.example/' + target,
+        'https://m2.example/?u=' + encodeURIComponent(target),
+        target,
+      ]);
+    } finally {
+      cfg.config.GITHUB_MIRRORS = old;
+    }
+  });
   await testAsync('net.getText 默认不带 Cookie，跨域重定向会剥离 Cookie', async () => {
     const http = require('http');
     const net = require('../src/net');
@@ -2083,6 +2174,59 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
       config.PROXY = oldProxy;
       await new Promise((r) => serverA.close(r));
       await new Promise((r) => serverB.close(r));
+    }
+  });
+
+  await testAsync('net.request 的 maxBytes 会在探测时截断响应体', async () => {
+    const http = require('http');
+    const net = require('../src/net');
+    const config = require('../src/config').config;
+    const oldProxy = config.PROXY;
+    config.PROXY = '';
+    const big = Buffer.alloc(64 * 1024, 0x61);
+    const server = http.createServer((req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': String(big.length) });
+      res.end(big);
+    });
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    const port = server.address().port;
+    try {
+      const res = await net.request(`http://127.0.0.1:${port}/apk`, { timeout: 3000, retries: 0, maxBytes: 1 });
+      assert.strictEqual(res.status, 200);
+      assert.strictEqual(res.body.length, 1, '只保留探测需要的 1 字节');
+      assert.strictEqual(res.truncated, true);
+    } finally {
+      config.PROXY = oldProxy;
+      await new Promise((r) => server.close(r));
+    }
+  });
+
+  await testAsync('update.probeApk：HEAD 被拒时会回退到 1 字节 Range 探测', async () => {
+    const http = require('http');
+    const update = require('../src/update');
+    const total = 40656504;
+    const server = http.createServer((req, res) => {
+      if (req.method === 'HEAD') {
+        res.writeHead(405, { 'Content-Type': 'text/html' });
+        res.end('HEAD not allowed');
+        return;
+      }
+      assert.strictEqual(req.headers.range, 'bytes=0-0');
+      res.writeHead(206, {
+        'Content-Type': 'application/vnd.android.package-archive',
+        'Content-Length': '1',
+        'Content-Range': `bytes 0-0/${total}`,
+      });
+      res.end(Buffer.from([0]));
+    });
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    const port = server.address().port;
+    try {
+      const hit = await update.probeApk(`http://127.0.0.1:${port}/a.apk`);
+      assert.strictEqual(hit.reachable, true, 'HEAD 405 不该把链接判死');
+      assert.strictEqual(hit.size, total, '应从 Content-Range 取到真实体积');
+    } finally {
+      await new Promise((r) => server.close(r));
     }
   });
 
