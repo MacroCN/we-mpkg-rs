@@ -37,6 +37,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
@@ -58,7 +60,7 @@ private data class Upd(
     val urls: List<String> = emptyList(),
 )
 
-/** 设置：登录（扫码/账号密码/凭据导入）、输出目录、运行环境与更新检查 */
+/** 设置：连接与账号、存储、网络、外观、更新、诊断与维护 */
 @Composable
 fun SettingsScreen(
     currentUrl: String,
@@ -128,6 +130,7 @@ fun SettingsScreen(
     var proxyMsg by remember { mutableStateOf<String?>(null) }
     var mirrorText by remember { mutableStateOf<String?>(null) }
     var mirrorMsg by remember { mutableStateOf<String?>(null) }
+    var mirrorsExpanded by remember { mutableStateOf(false) }
     var cdnMsg by remember { mutableStateOf<String?>(null) }
     var cdnServers by remember { mutableStateOf<List<Triple<String, String, Int>>>(emptyList()) }
     var cdnTesting by remember { mutableStateOf(false) }
@@ -225,8 +228,11 @@ fun SettingsScreen(
                     top = 4.dp,
                     bottom = if (GlassBridge.navVisible) 96.dp else 16.dp,
                 ),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
+            // ---- 连接与账号 ----
+            SettingsGroupTitle(t("连接与账号","Connection & account"), first = true)
+
             // ---- 运行模式（原启动页的职责收进来）----
             GlassPanel(Modifier.fillMaxWidth(), padding = PaddingValues(16.dp)) {
                 SectionTitle(t("运行模式","Mode"))
@@ -410,70 +416,18 @@ fun SettingsScreen(
                 }
             }
 
-            // ---- 网络代理 ----
+            // ---- 存储：输出目录 + 播放缓存 ----
+            SettingsGroupTitle(t("存储","Storage"))
             GlassPanel(Modifier.fillMaxWidth(), padding = PaddingValues(16.dp)) {
-                SectionTitle(t("网络代理","Proxy"))
-                InfoRow(t("当前","Current"), d.str("proxy").ifEmpty { t("跟随系统","System") })
-                InfoRow(t("系统代理","System proxy"), d.str("defaultProxy").ifEmpty { "—" })
-                Spacer(Modifier.height(10.dp))
-                GlassInput(
-                    proxyText ?: d.str("proxy"),
-                    { proxyText = it },
-                    t("http://127.0.0.1:7890（留空 = 跟随系统）","http://127.0.0.1:7890 (empty = follow system)"),
-                )
-                Spacer(Modifier.height(10.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    GlassButton(t("保存","Save"), primary = true, enabled = !busy) {
-                        runBusy {
-                            val value = proxyText ?: d.str("proxy")
-                            runCatching { Api.post("/api/settings", JSONObject().put("proxy", value)) }
-                                .onSuccess {
-                                    proxyMsg = t("✔ 已保存","✔ Saved")
-                                    proxyText = null
-                                    refresh()
-                                }
-                                .onFailure { proxyMsg = "✘ " + it.message }
-                        }
-                    }
-                    GlassButton(t("恢复默认","Reset"), enabled = !busy) {
-                        runBusy {
-                            runCatching { Api.post("/api/settings", JSONObject().put("proxy", "")) }
-                                .onSuccess {
-                                    proxyMsg = t("✔ 已恢复跟随系统","✔ Back to system proxy")
-                                    proxyText = null
-                                    refresh()
-                                }
-                                .onFailure { proxyMsg = "✘ " + it.message }
-                        }
-                    }
-                    GlassButton(t("测试","Test"), enabled = !busy) {
-                        runBusy {
-                            // 必须用输入框里的值测，不能测已保存的那份
-                            val value = proxyText ?: d.str("proxy")
-                            val r = runCatching {
-                                Api.post("/api/proxy/test", JSONObject().put("proxy", value))
-                            }.getOrNull()
-                            proxyMsg = when {
-                                r == null -> t("✘ 测试失败","✘ Test failed")
-                                r.optBoolean("ok", false) ->
-                                    t("✔ 可用：","✔ OK: ") + "HTTP " + r.intOf("status", 0) + " · " + r.intOf("ms", 0) + " ms"
-                                else -> "✘ " + r.str("error").ifEmpty { r.str("message").ifEmpty { t("不可用","Unavailable") } }
-                            }
-                        }
-                    }
-                }
-                proxyMsg?.let { Spacer(Modifier.height(8.dp)); Text(it, color = if (it.startsWith("✘")) Glass.Danger else Glass.InkDim, fontSize = 11.sp) }
-            }
-
-            // ---- 输出目录 ----
-            GlassPanel(Modifier.fillMaxWidth(), padding = PaddingValues(16.dp)) {
-                SectionTitle(t("输出目录","Output folder"))
+                SubSectionTitle(t("输出目录","Output folder"))
                 InfoRow(t("当前","Current"), d.str("outputDir").ifEmpty { t("未设置","Not set") })
                 InfoRow(t("默认","Default"), d.str("defaultOutputDir"))
                 Spacer(Modifier.height(10.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    GlassButton(t("选择目录","Choose folder")) { Native.get()?.pickFolder() }
-                    GlassButton(t("恢复默认","Reset"), enabled = !busy) {
+                    GlassButton(t("选择目录","Choose folder"), modifier = Modifier.weight(1f), primary = true) {
+                        Native.get()?.pickFolder()
+                    }
+                    GlassButton(t("恢复默认","Reset"), modifier = Modifier.weight(1f), enabled = !busy) {
                         val def = d.str("defaultOutputDir")
                         if (def.isBlank()) {
                             dirMsg = t("当前环境没有默认目录","No default folder here")
@@ -495,11 +449,9 @@ fun SettingsScreen(
                     Spacer(Modifier.height(8.dp))
                     Text(it, color = if (it.startsWith("✘")) Glass.Danger else Glass.InkDim, fontSize = 11.sp)
                 }
-            }
 
-            // ---- 播放缓存（在线播放时边下边播落盘的视频，会一直占空间）----
-            GlassPanel(Modifier.fillMaxWidth(), padding = PaddingValues(16.dp)) {
-                SectionTitle(t("播放缓存","Play cache"))
+                SettingsDivider()
+                SubSectionTitle(t("播放缓存","Play cache"))
                 var cacheLoad by remember { mutableStateOf(true) }
                 var cacheBytes by remember { mutableStateOf(0L) }
                 var cacheCount by remember { mutableStateOf(0) }
@@ -527,13 +479,13 @@ fun SettingsScreen(
                 )
                 Spacer(Modifier.height(10.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    GlassButton(t("刷新","Refresh"), enabled = !cacheBusy) {
+                    GlassButton(t("刷新","Refresh"), modifier = Modifier.weight(1f), enabled = !cacheBusy) {
                         cacheBusy = true
                         scope.launch {
                             try { loadCache() } finally { cacheBusy = false }
                         }
                     }
-                    GlassButton(t("清理全部","Clear all"), enabled = !cacheBusy && cacheCount > 0) {
+                    GlassButton(t("清理全部","Clear all"), modifier = Modifier.weight(1f), enabled = !cacheBusy && cacheCount > 0) {
                         cacheBusy = true
                         scope.launch {
                             try {
@@ -553,30 +505,99 @@ fun SettingsScreen(
                 }
             }
 
-            // ---- 下载节点 ----
+            // ---- 网络：代理 + 下载节点 ----
+            SettingsGroupTitle(t("网络","Network"))
             GlassPanel(Modifier.fillMaxWidth(), padding = PaddingValues(16.dp)) {
-                SectionTitle(t("下载节点","Download nodes"))
+                SubSectionTitle(t("网络代理","Proxy"))
+                InfoRow(t("当前","Current"), d.str("proxy").ifEmpty { t("跟随系统","System") })
+                InfoRow(t("系统代理","System proxy"), d.str("defaultProxy").ifEmpty { "—" })
+                Spacer(Modifier.height(10.dp))
+                GlassInput(
+                    proxyText ?: d.str("proxy"),
+                    { proxyText = it },
+                    t("http://127.0.0.1:7890（留空 = 跟随系统）","http://127.0.0.1:7890 (empty = follow system)"),
+                )
+                Spacer(Modifier.height(10.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    GlassButton(t("保存","Save"), modifier = Modifier.weight(1f), primary = true, enabled = !busy) {
+                        runBusy {
+                            val value = proxyText ?: d.str("proxy")
+                            runCatching { Api.post("/api/settings", JSONObject().put("proxy", value)) }
+                                .onSuccess {
+                                    proxyMsg = t("✔ 已保存","✔ Saved")
+                                    proxyText = null
+                                    refresh()
+                                }
+                                .onFailure { proxyMsg = "✘ " + it.message }
+                        }
+                    }
+                    GlassButton(t("测试","Test"), modifier = Modifier.weight(1f), enabled = !busy) {
+                        runBusy {
+                            // 必须用输入框里的值测，不能测已保存的那份
+                            val value = proxyText ?: d.str("proxy")
+                            val r = runCatching {
+                                Api.post("/api/proxy/test", JSONObject().put("proxy", value))
+                            }.getOrNull()
+                            proxyMsg = when {
+                                r == null -> t("✘ 测试失败","✘ Test failed")
+                                r.optBoolean("ok", false) ->
+                                    t("✔ 可用：","✔ OK: ") + "HTTP " + r.intOf("status", 0) + " · " + r.intOf("ms", 0) + " ms"
+                                else -> "✘ " + r.str("error").ifEmpty { r.str("message").ifEmpty { t("不可用","Unavailable") } }
+                            }
+                        }
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                GlassButton(t("恢复默认","Reset"), modifier = Modifier.fillMaxWidth(), enabled = !busy) {
+                    runBusy {
+                        runCatching { Api.post("/api/settings", JSONObject().put("proxy", "")) }
+                            .onSuccess {
+                                proxyMsg = t("✔ 已恢复跟随系统","✔ Back to system proxy")
+                                proxyText = null
+                                refresh()
+                            }
+                            .onFailure { proxyMsg = "✘ " + it.message }
+                    }
+                }
+                proxyMsg?.let { Spacer(Modifier.height(8.dp)); Text(it, color = if (it.startsWith("✘")) Glass.Danger else Glass.InkDim, fontSize = 11.sp) }
+
+                SettingsDivider()
+                SubSectionTitle(t("下载节点","Download nodes"))
                 Text(
                     t("下载按这里的延迟顺序走，节点失败自动换下一台。","Downloads follow this latency order and fail over to the next node."),
                     color = Glass.InkFaint,
                     fontSize = 11.sp,
                 )
                 Spacer(Modifier.height(8.dp))
+                var cdnExpanded by remember { mutableStateOf(false) }
                 if (cdnServers.isEmpty()) {
                     Text(t("还没有测速结果，点「测速」开始。","No results yet — tap Speed test."), color = Glass.InkFaint, fontSize = 11.sp)
                 } else {
-                    cdnServers.take(8).forEach { (host, ms, ok) ->
+                    val shown = if (cdnExpanded) cdnServers else cdnServers.take(4)
+                    shown.forEach { (host, ms, ok) ->
                         Row(
                             Modifier.fillMaxWidth().padding(vertical = 3.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
                             Text(host, color = Glass.InkDim, fontSize = 11.sp, maxLines = 1, modifier = Modifier.weight(1f))
-                            Text(ms, color = if (ok == 1) Glass.Ok else Glass.Danger, fontSize = 11.sp)
+                            Text(ms, color = if (ok == 1) Glass.Ok else Glass.Danger, fontSize = 11.sp, modifier = Modifier.padding(start = 12.dp))
                         }
+                    }
+                    if (cdnServers.size > 4) {
+                        Spacer(Modifier.height(6.dp))
+                        GlassButton(
+                            if (cdnExpanded) t("收起","Collapse") else t("展开全部（${cdnServers.size}）","Show all (${cdnServers.size})"),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) { cdnExpanded = !cdnExpanded }
                     }
                 }
                 Spacer(Modifier.height(10.dp))
-                GlassButton(if (cdnTesting) t("测速中…","Testing…") else t("测速","Speed test"), enabled = !cdnTesting) {
+                GlassButton(
+                    if (cdnTesting) t("测速中…","Testing…") else t("测速","Speed test"),
+                    modifier = Modifier.fillMaxWidth(),
+                    primary = true,
+                    enabled = !cdnTesting,
+                ) {
                     cdnTesting = true
                     cdnMsg = t("正在测速，可能要点时间…","Testing — this can take a while…")
                     scope.launch {
@@ -596,7 +617,8 @@ fun SettingsScreen(
                 }
             }
 
-            // ---- 显示 ----
+            // ---- 外观 ----
+            SettingsGroupTitle(t("外观","Appearance"))
             GlassPanel(Modifier.fillMaxWidth(), padding = PaddingValues(16.dp)) {
                 SectionTitle(t("显示","Display"))
                 Text(t("界面外观","Appearance"), color = Glass.InkFaint, fontSize = 11.sp)
@@ -630,14 +652,26 @@ fun SettingsScreen(
                 Text(t("只影响这台设备的界面颜色，不影响打包结果。","Affects this device's UI only — not packing results."), color = Glass.InkFaint, fontSize = 11.sp)
             }
 
-            // ---- 版本与更新（运行环境、更新检查、GitHub 加速合并成一张卡）----
+            // ---- 版本与更新 ----
+            SettingsGroupTitle(t("更新","Updates"))
             GlassPanel(Modifier.fillMaxWidth(), padding = PaddingValues(16.dp)) {
                 SectionTitle(t("版本与更新","Version & updates"))
-                InfoRow(t("平台","Platform"), d.str("platform"))
-                InfoRow(t("打包引擎","Engine"), d.str("engine").ifEmpty { t("未就绪","Not ready") })
-                InfoRow(t("版本","Version"), com.wempkg.app.BuildConfig.VERSION_NAME)
-                InfoRow(t("项目","Project"), "MacroCN/we-mpkg-rs")
-                Spacer(Modifier.height(10.dp))
+                Text(
+                    com.wempkg.app.BuildConfig.VERSION_NAME,
+                    color = Glass.Ink,
+                    fontSize = 20.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                )
+                Spacer(Modifier.height(3.dp))
+                Text(
+                    d.str("platform").ifEmpty { "Android" } + " · " + d.str("engine").ifEmpty { t("未就绪","Not ready") },
+                    color = Glass.InkFaint,
+                    fontSize = 11.sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Spacer(Modifier.height(12.dp))
                 // 更新通道：稳定版只收正式发布；Beta 直接拿最新的预发布包
                 Text(t("更新通道","Update channel"), color = Glass.InkFaint, fontSize = 11.sp)
                 Spacer(Modifier.height(6.dp))
@@ -650,8 +684,12 @@ fun SettingsScreen(
                     }
                 }
                 Spacer(Modifier.height(10.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    GlassButton(t("检查更新","Check update"), enabled = !busy) {
+                GlassButton(
+                    t("检查更新","Check update"),
+                    modifier = Modifier.fillMaxWidth(),
+                    primary = true,
+                    enabled = !busy,
+                ) {
                         runBusy {
                             val cur = com.wempkg.app.BuildConfig.VERSION_NAME
                             // 不能用 runCatching：它会把「离开页面导致协程被取消」抛的 CancellationException 一起吞掉，
@@ -724,10 +762,12 @@ fun SettingsScreen(
                             }
                         }
                     }
-                    GlassButton(t("下载页","Releases")) {
+                Spacer(Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    GlassButton(t("下载页","Releases"), modifier = Modifier.weight(1f)) {
                         openUrl(context, pending?.page ?: "https://github.com/MacroCN/we-mpkg-rs/releases")
                     }
-                    GlassButton(t("问题反馈","Issues")) {
+                    GlassButton(t("问题反馈","Issues"), modifier = Modifier.weight(1f)) {
                         openUrl(context, "https://github.com/MacroCN/we-mpkg-rs/issues")
                     }
                 }
@@ -794,86 +834,102 @@ fun SettingsScreen(
                     }
                 }
 
-                // 更新加速并进同一张卡：先让用户看到版本/检查，再往下调下载通道
-                Spacer(Modifier.height(16.dp))
-                Box(
-                    Modifier
-                        .fillMaxWidth()
-                        .height(1.dp)
-                        .background(Glass.edge),
-                )
-                Spacer(Modifier.height(14.dp))
-                Text(
-                    t("更新加速","Update mirrors"),
-                    color = Glass.Ink,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold,
-                )
-                Spacer(Modifier.height(8.dp))
+                SettingsDivider()
                 val savedMirrors = d.arrOf("githubMirrors")?.let { a ->
                     (0 until a.length()).mapNotNull { i -> runCatching { a.getString(i) }.getOrNull() }
                 }.orEmpty()
                 val defaultMirrors = d.arrOf("defaultGithubMirrors")?.let { a ->
                     (0 until a.length()).mapNotNull { i -> runCatching { a.getString(i) }.getOrNull() }
                 }.orEmpty()
-                Text(
-                    t("当前：","Current: ") + savedMirrors.joinToString(", ").ifEmpty { t("内置默认","Built-in default") },
-                    color = Glass.InkDim,
-                    fontSize = 11.sp,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Spacer(Modifier.height(10.dp))
-                GlassInput(
-                    mirrorText ?: savedMirrors.joinToString(", "),
-                    { mirrorText = it },
-                    t("留空 = 内置默认；多个用逗号分隔", "Empty = built-in; separate with commas"),
-                )
-                Spacer(Modifier.height(6.dp))
-                // 默认地址比较长，用可换行的 Text，不要塞进 InfoRow 的单行 value 里
-                Text(
-                    t("内置默认：","Built-in: ") + defaultMirrors.joinToString(" / "),
-                    color = Glass.InkFaint,
-                    fontSize = 11.sp,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Spacer(Modifier.height(10.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    GlassButton(t("保存","Save"), primary = true, enabled = !busy) {
-                        runBusy {
-                            val value = (mirrorText ?: savedMirrors.joinToString(", ")).trim()
-                            runCatching { Api.post("/api/settings", JSONObject().put("githubMirrors", value)) }
-                                .onSuccess {
-                                    mirrorMsg = t("✔ 已保存，下次检查更新生效","✔ Saved; used on next update check")
-                                    mirrorText = null
-                                    refresh()
-                                }
-                                .onFailure { mirrorMsg = "✘ " + it.message }
-                        }
+                val mirrorSummary = if (savedMirrors.isEmpty()) {
+                    if (defaultMirrors.isEmpty()) t("内置默认","Built-in default")
+                    else t("内置默认 · ${defaultMirrors.size} 个节点","Built-in · ${defaultMirrors.size} nodes")
+                } else {
+                    t("自定义 · ${savedMirrors.size} 个节点","Custom · ${savedMirrors.size} nodes")
+                }
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            t("更新加速","Update mirrors"),
+                            color = Glass.Ink,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Spacer(Modifier.height(3.dp))
+                        Text(
+                            mirrorSummary,
+                            color = Glass.InkFaint,
+                            fontSize = 11.sp,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
-                    GlassButton(t("恢复默认","Reset"), enabled = !busy) {
-                        runBusy {
-                            runCatching { Api.post("/api/settings", JSONObject().put("githubMirrors", "")) }
-                                .onSuccess {
-                                    mirrorMsg = t("✔ 已恢复内置默认","✔ Back to built-in default")
-                                    mirrorText = null
-                                    refresh()
-                                }
-                                .onFailure { mirrorMsg = "✘ " + it.message }
+                    Box(Modifier.padding(start = 12.dp)) {
+                        GlassButton(if (mirrorsExpanded) t("收起","Collapse") else t("配置","Configure")) {
+                            mirrorsExpanded = !mirrorsExpanded
                         }
                     }
                 }
-                mirrorMsg?.let { Spacer(Modifier.height(8.dp)); Text(it, color = if (it.startsWith("✘")) Glass.Danger else Glass.InkDim, fontSize = 11.sp) }
-                Spacer(Modifier.height(8.dp))
-                Text(
-                    t(
-                        "按前缀填写（如 https://ghfast.top），下载时自动拼成“前缀 + 原始 GitHub 链接”；多个用逗号分隔。下载走全部候选，更新检查会自动跳过不支持网页的纯文件代理。",
-                        "Enter a prefix (e.g. https://ghfast.top); the original GitHub URL is appended. Separate multiple with commas. Downloads try all; update checks skip file-only proxies.",
-                    ),
-                    color = Glass.InkFaint,
-                    fontSize = 11.sp,
-                )
+                if (mirrorsExpanded) {
+                    Spacer(Modifier.height(10.dp))
+                    GlassInput(
+                        mirrorText ?: savedMirrors.joinToString(", "),
+                        { mirrorText = it },
+                        t("留空 = 内置默认；多个用逗号分隔", "Empty = built-in; separate with commas"),
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    // 默认地址比较长，用可换行的 Text，不要塞进 InfoRow 的单行 value 里
+                    Text(
+                        t("内置默认：","Built-in: ") + defaultMirrors.joinToString(" / "),
+                        color = Glass.InkFaint,
+                        fontSize = 11.sp,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        GlassButton(t("保存","Save"), modifier = Modifier.weight(1f), primary = true, enabled = !busy) {
+                            runBusy {
+                                val value = (mirrorText ?: savedMirrors.joinToString(", ")).trim()
+                                runCatching { Api.post("/api/settings", JSONObject().put("githubMirrors", value)) }
+                                    .onSuccess {
+                                        mirrorMsg = t("✔ 已保存，下次检查更新生效","✔ Saved; used on next update check")
+                                        mirrorText = null
+                                        refresh()
+                                    }
+                                    .onFailure { mirrorMsg = "✘ " + it.message }
+                            }
+                        }
+                        GlassButton(t("恢复默认","Reset"), modifier = Modifier.weight(1f), enabled = !busy) {
+                            runBusy {
+                                runCatching { Api.post("/api/settings", JSONObject().put("githubMirrors", "")) }
+                                    .onSuccess {
+                                        mirrorMsg = t("✔ 已恢复内置默认","✔ Back to built-in default")
+                                        mirrorText = null
+                                        refresh()
+                                    }
+                                    .onFailure { mirrorMsg = "✘ " + it.message }
+                            }
+                        }
+                    }
+                    mirrorMsg?.let { Spacer(Modifier.height(8.dp)); Text(it, color = if (it.startsWith("✘")) Glass.Danger else Glass.InkDim, fontSize = 11.sp) }
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        t(
+                            "按前缀填写（如 https://ghfast.top），下载时自动拼成“前缀 + 原始 GitHub 链接”；多个用逗号分隔。下载走全部候选，更新检查会自动跳过不支持网页的纯文件代理。",
+                            "Enter a prefix (e.g. https://ghfast.top); the original GitHub URL is appended. Separate multiple with commas. Downloads try all; update checks skip file-only proxies.",
+                        ),
+                        color = Glass.InkFaint,
+                        fontSize = 11.sp,
+                    )
+                }
             }
 
+            // ---- 维护 ----
+            SettingsGroupTitle(t("维护","Maintenance"))
             GlassPanel(Modifier.fillMaxWidth(), padding = PaddingValues(16.dp)) {
                 SectionTitle(t("诊断","Diagnostics"))
                 Text(
@@ -887,6 +943,8 @@ fun SettingsScreen(
                 InfoRow(t("诊断模式","Diagnostic mode"), if (diagOn) t("开启","On") else t("关闭","Off"))
                 Spacer(Modifier.height(4.dp))
                 InfoRow(t("日志占用","Log size"), logSize)
+                Spacer(Modifier.height(4.dp))
+                InfoRow(t("项目","Project"), "MacroCN/we-mpkg-rs")
                 Spacer(Modifier.height(6.dp))
                 GlassButton(if (diagOn) t("关闭诊断模式","Turn off") else t("开启诊断模式","Turn on")) {
                     val host = Native.get()
@@ -945,22 +1003,28 @@ fun SettingsScreen(
 
             GlassPanel(Modifier.fillMaxWidth(), padding = PaddingValues(16.dp)) {
                 SectionTitle(t("应用","App"))
-                Text("退出后会关闭本地 Node 服务，下载与打包会中断。", color = Glass.InkFaint, fontSize = 11.sp)
-                Spacer(Modifier.height(10.dp))
-                GlassButton(t("退出应用","Exit app")) { Native.get()?.quitApp() ?: run { hint = t("当前环境不支持退出","Not supported here") } }
-                Spacer(Modifier.height(10.dp))
                 InfoRow(
                     t("文件访问权限","File access"),
                     if (allFiles) t("已授权","Granted") else t("未授权（只能存应用私有目录）","Not granted (app-private only)"),
                 )
-                Spacer(Modifier.height(6.dp))
-                GlassButton(t("去授权","Grant")) {
+                Spacer(Modifier.height(8.dp))
+                GlassButton(t("去授权","Grant"), modifier = Modifier.fillMaxWidth()) {
                     Native.get()?.requestAllFiles()
                     // 有的 ROM 授权后不会立刻走 onResume，稍后再查一次
                     scope.launch {
                         delay(1200)
                         allFiles = Native.get()?.allFilesAccess() == true
                     }
+                }
+                SettingsDivider()
+                Text(
+                    t("退出后会关闭本地 Node 服务，下载与打包会中断。","Exiting closes the local Node service; downloads and packing will stop."),
+                    color = Glass.InkFaint,
+                    fontSize = 11.sp,
+                )
+                Spacer(Modifier.height(10.dp))
+                GlassButton(t("退出应用","Exit app"), modifier = Modifier.fillMaxWidth()) {
+                    Native.get()?.quitApp() ?: run { hint = t("当前环境不支持退出","Not supported here") }
                 }
             }
             Spacer(Modifier.height(if (GlassBridge.navVisible) 84.dp else 12.dp))
@@ -1008,6 +1072,35 @@ private fun stateText(login: JSONObject?): String = when (login?.str("state")) {
 }
 
 @Composable
+private fun SettingsGroupTitle(text: String, first: Boolean = false) {
+    Text(
+        text,
+        color = Glass.InkFaint,
+        fontSize = 11.sp,
+        fontWeight = FontWeight.SemiBold,
+        modifier = Modifier.padding(start = 4.dp, top = if (first) 0.dp else 14.dp),
+    )
+}
+
+@Composable
+private fun SubSectionTitle(text: String) {
+    Text(text, color = Glass.InkDim, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+    Spacer(Modifier.height(6.dp))
+}
+
+@Composable
+private fun SettingsDivider() {
+    Spacer(Modifier.height(14.dp))
+    Box(
+        Modifier
+            .fillMaxWidth()
+            .height(1.dp)
+            .background(Glass.edge),
+    )
+    Spacer(Modifier.height(14.dp))
+}
+
+@Composable
 private fun SectionTitle(text: String) {
     Text(text, color = Glass.Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
     Spacer(Modifier.height(8.dp))
@@ -1015,8 +1108,21 @@ private fun SectionTitle(text: String) {
 
 @Composable
 private fun InfoRow(label: String, value: String) {
-    Row(Modifier.fillMaxWidth().padding(vertical = 3.dp), horizontalArrangement = Arrangement.SpaceBetween) {
-        Text(label, color = Glass.InkFaint, fontSize = 12.sp)
-        Text(value, color = Glass.InkDim, fontSize = 12.sp, maxLines = 1, modifier = Modifier.padding(start = 12.dp))
+    Row(Modifier.fillMaxWidth().padding(vertical = 3.dp)) {
+        Text(
+            label,
+            color = Glass.InkFaint,
+            fontSize = 12.sp,
+            modifier = Modifier.weight(0.4f),
+        )
+        Text(
+            value,
+            color = Glass.InkDim,
+            fontSize = 12.sp,
+            textAlign = TextAlign.End,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(0.6f).padding(start = 12.dp),
+        )
     }
 }
