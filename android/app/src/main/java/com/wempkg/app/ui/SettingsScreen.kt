@@ -6,7 +6,6 @@ import android.widget.Toast
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -20,10 +19,13 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
@@ -261,6 +263,14 @@ fun SettingsScreen(
     }
     val cdnOk = cdnServers.count { it.third == 1 }
     val cdnSummary = if (cdnServers.isEmpty()) t("未测速","Not tested") else t("$cdnOk 个可用","$cdnOk available")
+    val themeSummary = when (themeMode) {
+        "light" -> t("浅色","Light")
+        "dark" -> t("深色","Dark")
+        else -> t("跟随系统","System")
+    }
+    val styleSummary = if (uiStyle == "miuix") "Miuix" else t("玻璃","Glass")
+    val langSummary = if (langEn) "English" else "中文"
+    val channelSummary = if (channel == "beta") t("Beta 版","Beta") else t("稳定版","Stable")
 
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
@@ -316,25 +326,39 @@ fun SettingsScreen(
             }
 
             SettingsCard(t("外观","Appearance")) {
-                SettingChoiceRow(t("主题","Theme")) {
-                    listOf(
+                SettingSelectRow(
+                    label = t("主题","Theme"),
+                    value = themeSummary,
+                    selected = themeMode,
+                    options = listOf(
                         "auto" to t("跟随系统","System"),
                         "light" to t("浅色","Light"),
                         "dark" to t("深色","Dark"),
-                    ).forEach { (k, label) ->
-                        GlassChoiceChip(label, themeMode == k, dense = true) { onThemeMode(k) }
-                    }
-                }
+                    ),
+                    onSelect = onThemeMode,
+                )
                 SettingsRowDivider()
-                SettingChoiceRow(t("界面风格","UI style")) {
-                    GlassChoiceChip(t("玻璃","Glass"), uiStyle != "miuix", dense = true) { onUiStyle("glass") }
-                    GlassChoiceChip("Miuix", uiStyle == "miuix", dense = true) { onUiStyle("miuix") }
-                }
+                SettingSelectRow(
+                    label = t("界面风格","UI style"),
+                    value = styleSummary,
+                    selected = if (uiStyle == "miuix") "miuix" else "glass",
+                    options = listOf(
+                        "glass" to t("玻璃","Glass"),
+                        "miuix" to "Miuix",
+                    ),
+                    onSelect = onUiStyle,
+                )
                 SettingsRowDivider()
-                SettingChoiceRow(t("语言","Language")) {
-                    GlassChoiceChip("中文", !langEn, dense = true) { onLang(false) }
-                    GlassChoiceChip("English", langEn, dense = true) { onLang(true) }
-                }
+                SettingSelectRow(
+                    label = t("语言","Language"),
+                    value = langSummary,
+                    selected = if (langEn) "en" else "zh",
+                    options = listOf(
+                        "zh" to "中文",
+                        "en" to "English",
+                    ),
+                    onSelect = { onLang(it == "en") },
+                )
             }
 
             SettingsCard(t("更新","Updates")) {
@@ -344,14 +368,21 @@ fun SettingsScreen(
                     chevron = false,
                 )
                 SettingsRowDivider()
-                SettingChoiceRow(t("更新通道","Update channel")) {
-                    GlassChoiceChip(t("稳定版","Stable"), channel == "stable", dense = true) {
-                        channel = "stable"; UiPrefs.setChannel(context, "stable"); updateMsg = null; pending = null
-                    }
-                    GlassChoiceChip(t("Beta 版","Beta"), channel == "beta", dense = true) {
-                        channel = "beta"; UiPrefs.setChannel(context, "beta"); updateMsg = null; pending = null
-                    }
-                }
+                SettingSelectRow(
+                    label = t("更新通道","Update channel"),
+                    value = channelSummary,
+                    selected = channel,
+                    options = listOf(
+                        "stable" to t("稳定版","Stable"),
+                        "beta" to t("Beta 版","Beta"),
+                    ),
+                    onSelect = {
+                        channel = it
+                        UiPrefs.setChannel(context, it)
+                        updateMsg = null
+                        pending = null
+                    },
+                )
                 Spacer(Modifier.height(8.dp))
                 GlassButton(
                     t("检查更新","Check update"),
@@ -1162,33 +1193,71 @@ private fun SettingRow(
 }
 
 @Composable
-private fun SettingChoiceRow(
+private fun SettingSelectRow(
     label: String,
-    content: @Composable () -> Unit,
+    value: String,
+    selected: String,
+    options: List<Pair<String, String>>,
+    onSelect: (String) -> Unit,
 ) {
+    var expanded by remember { mutableStateOf(false) }
     Row(
         Modifier
             .fillMaxWidth()
+            .clickable { expanded = true }
             .heightIn(min = 48.dp)
-            .padding(vertical = 6.dp),
+            .padding(vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
             label,
             color = Glass.Ink,
             fontSize = 13.sp,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(0.3f),
+            modifier = Modifier.weight(0.9f),
         )
-        Row(
-            Modifier
-                .weight(0.7f)
-                .padding(start = 8.dp)
-                .horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) { content() }
+        Box(
+            Modifier.weight(1.1f).padding(start = 12.dp),
+            contentAlignment = Alignment.CenterEnd,
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    value,
+                    color = Glass.InkFaint,
+                    fontSize = 12.sp,
+                    textAlign = TextAlign.End,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    "▾",
+                    color = Glass.InkFaint,
+                    fontSize = 14.sp,
+                    modifier = Modifier.padding(start = 6.dp),
+                )
+            }
+            DropdownMenu(
+                expanded = expanded,
+                onDismissRequest = { expanded = false },
+                modifier = Modifier.widthIn(min = 168.dp),
+                shape = RoundedCornerShape(14.dp),
+                containerColor = Glass.cardHigh,
+                tonalElevation = 0.dp,
+                shadowElevation = 12.dp,
+            ) {
+                options.forEach { (key, text) ->
+                    DropdownMenuItem(
+                        text = { Text(text, color = Glass.Ink, fontSize = 13.sp) },
+                        trailingIcon = {
+                            if (key == selected) Text("✓", color = Glass.Blue, fontSize = 13.sp)
+                        },
+                        onClick = {
+                            expanded = false
+                            onSelect(key)
+                        },
+                    )
+                }
+            }
+        }
     }
 }
 
