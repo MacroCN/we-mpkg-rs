@@ -1566,9 +1566,12 @@ private fun SearchField(
                 Box(Modifier.fillMaxWidth()) {
                     if (value.isEmpty()) {
                         Text(
-                            t("搜索名称 / 作者 / 关键词 / ID", "Search title, author, keyword, ID…"),
+                            t("搜索名称 / 作者 / ID", "Search title, author, ID"),
                             color = Glass.InkFaint,
                             fontSize = 13.5.sp,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                     inner()
