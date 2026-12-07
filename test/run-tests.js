@@ -3404,14 +3404,52 @@ test('ffmpeg 候选：只认自备新版与随 APK 的原生库', () => {
   }
 });
 
+test('ffmpeg 探测：源码里不再有 which 兜底', () => {
+  const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'video.js'), 'utf8');
+  assert.ok(!src.includes("execFileSync('which'"), 'findFfmpeg 不能再调用 which');
+});
+
+if (process.platform === 'win32') {
+  skipped++;
+  console.log('  - 跳过「PATH 上的 ffmpeg 不会被选中」：Windows 没有稳定的 which 夹具');
+} else {
+  test('ffmpeg 探测：PATH 上的 ffmpeg 不会被选中', () => {
+    const dir = tmp('ffmpeg-path');
+    const fakeFfmpeg = path.join(dir, 'ffmpeg');
+    fs.writeFileSync(fakeFfmpeg, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    const fakeWhich = path.join(dir, 'which');
+    fs.writeFileSync(fakeWhich, `#!/bin/sh\necho ${fakeFfmpeg}\n`, { mode: 0o755 });
+
+    const oldPath = process.env.PATH;
+    const oldWem = process.env.WEM_FFMPEG;
+    const oldFfmpeg = process.env.FFMPEG;
+    const oldNative = process.env.WEM_NATIVE_LIB_DIR;
+    process.env.PATH = dir + path.delimiter + oldPath;
+    delete process.env.WEM_FFMPEG;
+    delete process.env.FFMPEG;
+    delete process.env.WEM_NATIVE_LIB_DIR;
+    try {
+      assert.strictEqual(videoUtil.findFfmpeg({ ffmpeg: null }), null,
+        'PATH 上的 ffmpeg 不能被选中，必须显式设 FFMPEG/WEM_FFMPEG');
+    } finally {
+      process.env.PATH = oldPath;
+      if (oldWem === undefined) delete process.env.WEM_FFMPEG; else process.env.WEM_FFMPEG = oldWem;
+      if (oldFfmpeg === undefined) delete process.env.FFMPEG; else process.env.FFMPEG = oldFfmpeg;
+      if (oldNative === undefined) delete process.env.WEM_NATIVE_LIB_DIR; else process.env.WEM_NATIVE_LIB_DIR = oldNative;
+    }
+  });
+}
+
 test('ffmpeg 缺失时指向内置库与重装，不静默降级', () => {
   const help = require('../src/ffmpeg');
   const text = help.missingHelp();
   assert.ok(text.includes('libffmpeg.so'), '要说明 ffmpeg 由安装包内置');
   assert.ok(/重新安装|重装/.test(text), '缺失时提示重装 APK');
   assert.ok(text.includes('WEM_FFMPEG'), '要提环境变量这个备选');
+  assert.ok(text.replace(/WEM_FFMPEG/g, '').includes('FFMPEG'), '也要提标准的 FFMPEG 环境变量');
   const short = help.missingHelpShort();
   assert.ok(short.includes('libffmpeg.so') && short.length < 400, '单行版要短，能塞进任务警告');
+  assert.ok(short.replace(/WEM_FFMPEG/g, '').includes('FFMPEG'), '单行版也要给 FFMPEG');
   // 打包流程里的警告必须带上安装指引，而不是只说「没找到」
   const vsrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'video.js'), 'utf8');
   assert.ok(vsrc.includes('missingHelpShort()'), '打包警告要给安装指引');

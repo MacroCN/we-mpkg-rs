@@ -109,11 +109,8 @@ function findFfmpeg(opts = {}) {
     if (!p) continue;
     try { if (fs.existsSync(p) && fs.statSync(p).isFile()) return p; } catch { /* ignore */ }
   }
-  try {
-    const out = execFileSync('which', ['ffmpeg'], { encoding: 'utf8' });
-    const first = out.split(/\r?\n/)[0].trim();
-    if (first && fs.existsSync(first)) return first;
-  } catch { /* PATH 里没有 */ }
+  // 不要补 which / where / PATH 兜底：PATH 上的 ffmpeg 版本不可控，
+  // 会绕过上面“只用新版”的策略。桌面开发请显式设 FFMPEG 或 WEM_FFMPEG。
   return null;
 }
 
