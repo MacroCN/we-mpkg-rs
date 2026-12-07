@@ -49,7 +49,7 @@ object Api {
 
     fun tokenOf(url: String): String = com.wempkg.app.NetUrl.token(url)
 
-    private fun isLoopback(b: String) = b.contains("127.0.0.1") || b.contains("localhost") || b.contains("[::1]")
+    private fun isLoopback(b: String) = com.wempkg.app.NetUrl.isLoopbackBase(b)
 
     /** 给界面判断「本地模式还是远程模式」用 */
     fun isLoopbackBase(b: String = base): Boolean = isLoopback(b)
@@ -63,8 +63,8 @@ object Api {
     @Volatile
     var remote: Boolean = false
 
-    /** 指向本机的地址（0.0.0.0 是占位写法，实际连不上任何东西，也算本机） */
-    fun isSelfAddress(b: String = base): Boolean = isLoopback(b) || b.contains("0.0.0.0")
+    /** 指向本机的地址（0.0.0.0 / :: 是占位写法，实际连不上任何东西，也算本机） */
+    fun isSelfAddress(b: String = base): Boolean = com.wempkg.app.NetUrl.isSelfBase(b)
 
     /**
      * 拼出带令牌的完整 URL。SSE 这类不走 call() 的长连接也必须用它，

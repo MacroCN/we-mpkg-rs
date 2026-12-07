@@ -19,6 +19,7 @@ const netagent = require('./netagent');
 const securestore = require('./securestore');
 const cdn = require('./cdn');
 const logsafe = require('./logsafe');
+const { warnOnce } = require('./warn');
 
 const APP_ID = 431960;
 const DEPOT_ID = 431960;
@@ -268,7 +269,9 @@ async function downloadFileResumable(client, fileManifest, target, opts = {}) {
       fs.ftruncateSync(fd, size);
     }
     // 先落一个断点标记：以后就算进程被杀，也能看出「这个文件是下到一半的」
-    try { fs.writeFileSync(partFile, JSON.stringify({ size, doneOffsets: Array.from(doneOffsets) })); } catch { /* ignore */ }
+    try { fs.writeFileSync(partFile, JSON.stringify({ size, doneOffsets: Array.from(doneOffsets) })); } catch (e) {
+      warnOnce('steam.part.save', '下载断点写入失败，进程被杀后可能需要重下', e);
+    }
   
     const pending = chunks.filter((c) => !doneOffsets.has(chunkOffset(c)));
     const totalDone = chunks
@@ -301,7 +304,9 @@ async function downloadFileResumable(client, fileManifest, target, opts = {}) {
         savePending = false;
         try {
           fs.writeFileSync(partFile, JSON.stringify({ size, doneOffsets: Array.from(doneOffsets) }));
-        } catch { /* ignore */ }
+        } catch (e) {
+          warnOnce('steam.part.save', '下载断点写入失败，进程被杀后可能需要重下', e);
+        }
       }, 400);
     };
   
@@ -400,7 +405,9 @@ async function downloadFileResumable(client, fileManifest, target, opts = {}) {
     await Promise.all(workers);
   
     if (saveTimer) clearTimeout(saveTimer);
-    try { fs.writeFileSync(partFile, JSON.stringify({ size, doneOffsets: Array.from(doneOffsets) })); } catch { /* ignore */ }
+    try { fs.writeFileSync(partFile, JSON.stringify({ size, doneOffsets: Array.from(doneOffsets) })); } catch (e) {
+      warnOnce('steam.part.save', '下载断点写入失败，进程被杀后可能需要重下', e);
+    }
   
     if (failure) throw failure;
   

@@ -182,11 +182,18 @@ function assertOutputDirAllowed(abs) {
   try { real = fs.realpathSync(real); } catch { /* 目录还没建，按字面路径判断 */ }
   const norm = String(real).replace(/\\/g, '/').replace(/\/+$/, '');
   const lower = norm.toLowerCase();
-  if (lower.split('/').filter(Boolean).some((s) => OUTPUT_DENY_SEGMENTS.has(s))) {
+  // Windows 上 path.resolve('/system/etc') 会变成当前盘符下的 D:/system/etc，
+  // 但配置也可能从安卓/测试代码里传入 POSIX 绝对路径；两边都按原样再查一次。
+  const rawPosix = String(abs || '').replace(/\\/g, '/').replace(/\/+$/, '');
+  const candidates = [lower];
+  if (rawPosix.startsWith('/') && !/^[a-z]:\//i.test(rawPosix)) candidates.push(rawPosix.toLowerCase());
+  if (candidates.some((v) => v.split('/').filter(Boolean).some((s) => OUTPUT_DENY_SEGMENTS.has(s)))) {
     throw new Error('输出目录不能指向应用私有数据目录（缓存和凭据在里面）');
   }
-  const withSlash = lower + '/';
-  if (OUTPUT_DENY_PREFIXES.some((p) => withSlash.startsWith(p))) {
+  if (candidates.some((v) => {
+    const withSlash = v + '/';
+    return OUTPUT_DENY_PREFIXES.some((p) => withSlash.startsWith(p));
+  })) {
     throw new Error(`输出目录不能放在系统目录下：${norm}`);
   }
   const rootNorm = String(ROOT).replace(/\\/g, '/').toLowerCase().replace(/\/+$/, '');

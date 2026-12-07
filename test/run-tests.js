@@ -2554,6 +2554,64 @@ test('回环判定：127/8、::1 的各种写法都认，局域网地址不认',
   }
 });
 
+test('回环 host：只认完整 host，不能把 evil 域名当本机', () => {
+  const { isLoopbackHost, isUnspecifiedHost, safeEqual } = require('../src/guard');
+  for (const h of ['127.0.0.1', '127.9.9.9', '::1', '[::1]', '0:0:0:0:0:0:0:1', '::ffff:127.0.0.1', 'localhost', 'localhost:3092', '127.0.0.1:3092']) {
+    assert.strictEqual(isLoopbackHost(h), true, `${h} 是回环 host`);
+  }
+  for (const h of ['127.0.0.1.evil.com', 'localhost.evil.com', '0.0.0.0.evil.com', '192.168.1.9', '::2', '']) {
+    assert.strictEqual(isLoopbackHost(h), false, `${h} 不是回环 host`);
+  }
+  assert.strictEqual(isUnspecifiedHost('0.0.0.0'), true);
+  assert.strictEqual(isUnspecifiedHost('::'), true);
+  assert.strictEqual(isUnspecifiedHost('[::]'), true);
+  assert.strictEqual(isUnspecifiedHost('0.0.0.0.evil.com'), false);
+  assert.strictEqual(safeEqual('abc', 'abc'), true);
+  assert.strictEqual(safeEqual('abc', 'abd'), false);
+  assert.strictEqual(safeEqual('', ''), false);
+  assert.strictEqual(safeEqual(null, ''), false);
+});
+
+test('warnOnce：同一类失败只报一次，且带错误摘要', () => {
+  const { warnOnce, resetWarnOnce } = require('../src/warn');
+  resetWarnOnce();
+  const original = console.warn;
+  const lines = [];
+  console.warn = (...args) => lines.push(args.join(' '));
+  try {
+    warnOnce('test.key', '测试失败', new Error('boom'));
+    warnOnce('test.key', '测试失败', new Error('again'));
+  } finally {
+    console.warn = original;
+    resetWarnOnce();
+  }
+  assert.strictEqual(lines.length, 1);
+  assert.ok(lines[0].includes('测试失败'));
+  assert.ok(lines[0].includes('boom'));
+});
+
+await testAsync('http-util：正常请求体原样返回，超限回 413 且继续读完', async () => {
+  const { EventEmitter } = require('events');
+  const { readBody } = require('../src/http-util');
+
+  const ok = new EventEmitter();
+  ok.resume = () => {};
+  ok.destroy = () => { ok.destroyed = true; };
+  const okPromise = readBody(ok, { max: 4, hard: 8 });
+  ok.emit('data', Buffer.from('ab'));
+  ok.emit('end');
+  assert.strictEqual(await okPromise, 'ab');
+
+  const big = new EventEmitter();
+  let resumed = false;
+  big.resume = () => { resumed = true; };
+  big.destroy = () => { big.destroyed = true; };
+  const bigPromise = readBody(big, { max: 4, hard: 8 });
+  big.emit('data', Buffer.from('12345'));
+  await assert.rejects(bigPromise, (e) => e.statusCode === 413);
+  assert.strictEqual(resumed, true);
+});
+
 test('所有入口都接了 guard（server / dlhub / packjob / workshop / CLI / 前端）', () => {
   const guard = require('../src/guard');
   const root = path.join(__dirname, '..');

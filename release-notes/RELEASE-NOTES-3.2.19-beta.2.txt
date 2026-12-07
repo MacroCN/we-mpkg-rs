@@ -1,0 +1,9 @@
+we-mpkg-rs 3.2.19-beta.2（测试版）
+
+本次是质量与安全加固，功能与 3.2.19-beta.1 一致：
+- 回环地址判定统一：localhost.evil.com、127.0.0.1.evil.com 不再被当成「本机」，避免把本机口令发给外部域名
+- safeEqual 合并到 guard（主服务与下载中心共用一份），json/readBody 抽到 http-util
+- 关键路径的静默失败补一次 warn 日志：登录凭据缓存、下载断点、播放缓存、工坊详情抓取
+- 输出目录校验同时识别 POSIX 系统路径（/system、/data/misc 等）
+
+注意：这是测试版，仅提供 arm64-v8a APK；覆盖安装会保留登录凭据。

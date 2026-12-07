@@ -12,6 +12,7 @@
  *    配上上面的 Host 检查才算完整。
  */
 const net = require('net');
+const crypto = require('crypto');
 
 /** 从 Host 头里取出主机名（去掉端口和 IPv6 方括号） */
 function hostNameOf(hostHeader) {
@@ -23,7 +24,7 @@ function hostNameOf(hostHeader) {
   }
   // 只有「恰好一个冒号」时才是 host:port；裸 IPv6（a:b:c）本身就不是合法 Host
   const first = raw.indexOf(':');
-  if (first > 0 && raw.indexOf(':') === first) return raw.slice(0, first);
+  if (first > 0 && first === raw.lastIndexOf(':')) return raw.slice(0, first);
   return raw;
 }
 
@@ -65,6 +66,33 @@ function isLoopbackAddress(addr) {
   // 展开形式：8 段，前 7 段全 0，最后一段是 1
   const g = low.split(':');
   return g.length === 8 && g.slice(0, 7).every((x) => /^0+$/.test(x)) && /^0*1$/.test(g[7]);
+}
+
+/**
+ * URL hostname / 监听地址是否为本机回环。
+ *
+ * 和 isLoopbackAddress 分开：前者可能是 "localhost" 或带端口的 Host，
+ * 后者只接受 socket 的裸 IP。用 contains 判断会把
+ * 127.0.0.1.evil.com / localhost.evil.com 误认成本机。
+ */
+function isLoopbackHost(host) {
+  const h = hostNameOf(host);
+  if (!h) return false;
+  if (h === 'localhost') return true;
+  return isLoopbackAddress(h);
+}
+
+/** 监听占位地址（0.0.0.0 / ::）：不是回环，但表示「本机所有网卡」 */
+function isUnspecifiedHost(host) {
+  const h = hostNameOf(host);
+  return h === '0.0.0.0' || h === '::';
+}
+
+/** 定长、非空的恒定时间比较；空串一律不相等，避免把「未配置 token」当成匹配 */
+function safeEqual(a, b) {
+  const x = Buffer.from(String(a || ''));
+  const y = Buffer.from(String(b || ''));
+  return x.length > 0 && x.length === y.length && crypto.timingSafeEqual(x, y);
 }
 
 const ITEM_ID_RE = /^\d{1,20}$/;
@@ -121,6 +149,6 @@ function jsonBodyOk(req) {
 }
 
 module.exports = {
-  hostNameOf, checkHost, isLoopbackAddress,
+  hostNameOf, checkHost, isLoopbackAddress, isLoopbackHost, isUnspecifiedHost, safeEqual,
   isValidItemId, assertItemId, isValidJobId, assertJobId, isValidJobAction, jsonBodyOk,
 };

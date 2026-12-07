@@ -9,6 +9,7 @@ const fs = require('fs');
 const path = require('path');
 const net = require('./net');
 const { config } = require('./config');
+const { warnOnce } = require('./warn');
 
 const APP_ID = config.APP_ID;
 
@@ -295,7 +296,10 @@ async function getItemDetail(id, opts = {}) {
   try {
     const list = await getFileDetails([id]);
     base = list[0] || null;
-  } catch { baseFailed = true; }
+  } catch (e) {
+    baseFailed = true;
+    warnOnce('workshop.detail.base', '工坊详情基础数据获取失败', e);
+  }
 
   let html = '';
   try {
@@ -304,7 +308,10 @@ async function getItemDetail(id, opts = {}) {
       retries: 0,
       headers: { Cookie: net.steamCookie(), 'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8' },
     });
-  } catch { /* 国内网络常失败，忽略 */ }
+  } catch (e) {
+    // 国内网络常失败；基础数据还在时只是少了描述/作者，留一行便于区分「没抓到」和「条目不存在」
+    warnOnce('workshop.detail.html', '工坊详情页 HTML 拉取失败，改用基础信息', e);
+  }
 
   const fromHtml = {};
   if (html) {
