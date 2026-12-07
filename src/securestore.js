@@ -12,6 +12,7 @@ const fs = require('fs');
 const path = require('path');
 
 const { config } = require('./config');
+const { warnOnce } = require('./warn');
 
 const MARK = '__we_mpkg_enc';
 const KEY_FILE = path.join(config.CACHE_DIR, '.secret-key');
@@ -33,7 +34,9 @@ function localKey() {
     try {
       fs.renameSync(KEY_FILE, backup);
       console.log(`  ⚠ 本机密钥损坏，已备份到 ${backup}；历史加密凭据需重新登录`);
-    } catch { /* 备份失败也继续重建 */ }
+    } catch (e) {
+      warnOnce('securestore.key.backup', '本机密钥备份失败，仍会继续重建', e);
+    }
   }
   fs.mkdirSync(path.dirname(KEY_FILE), { recursive: true });
   const key = crypto.randomBytes(32);
@@ -71,11 +74,15 @@ function readJson(file) {
   let parsed;
   try { parsed = JSON.parse(text); } catch { return null; }
   if (!parsed || !parsed[MARK]) return parsed || null; // 旧版明文
+  // 旧桌面版用过 DPAPI 信封；移动端只认 AES-GCM，读到这种文件按未登录处理。
+  if (parsed.kind && parsed.kind !== 'aes') return null;
   try {
     const buf = aesOpen(parsed);
     const obj = JSON.parse(buf.toString('utf8'));
     return obj || null;
-  } catch {
+  } catch (e) {
+    // 密钥换了/密文损坏：只能按未登录处理。只报文件名，不把路径或内容带进日志。
+    warnOnce(`securestore.read.${path.basename(file)}`, '加密凭据读取失败，将按未登录处理', e);
     return null;
   }
 }

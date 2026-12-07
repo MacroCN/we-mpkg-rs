@@ -32,6 +32,7 @@ const fs = require('fs');
 const fsp = require('fs').promises;
 const path = require('path');
 const { config } = require('./config');
+const { warnOnce } = require('./warn');
 
 const VIDEO_EXT = new Set(['.mp4', '.webm', '.mkv', '.mov', '.m4v', '.avi', '.wmv']);
 const MIME = {
@@ -201,7 +202,10 @@ function writeMetaNow(s) {
   try {
     fs.writeFileSync(tmp, JSON.stringify(data));
     fs.renameSync(tmp, metaPath(dir));
-  } catch { /* 写不进去不影响播放 */ }
+  } catch (e) {
+    // 播放本身还能继续，但进程重启后无法续传；每类失败只报一次，避免分块循环刷屏
+    warnOnce('videoplay.meta.write', '播放缓存元数据写入失败，断点信息可能丢失', e);
+  }
 }
 
 function saveSoon(s) {

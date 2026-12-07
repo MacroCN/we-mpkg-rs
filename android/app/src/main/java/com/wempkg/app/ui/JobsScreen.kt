@@ -39,6 +39,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
@@ -125,6 +126,38 @@ fun JobsScreen() {
                             onToggle = {
                                 expanded = if (job.id in expanded) expanded - job.id else expanded + job.id
                             },
+                            onOpenDetail = {
+                                if (job.itemId.isBlank()) {
+                                    Toast.makeText(context, t("该任务没有工坊 ID","This job has no Workshop ID"), Toast.LENGTH_SHORT).show()
+                                } else {
+                                    scope.launch {
+                                        val res = runCatching {
+                                            Api.get("/api/item?id=${job.itemId}")
+                                        }.getOrNull()
+                                        val err = res?.str("error").orEmpty()
+                                        val full = res?.takeIf { err.isEmpty() && it.str("id").isNotBlank() }?.toShopItem()
+                                        if (full != null) {
+                                            openShopDetail(
+                                                full,
+                                                cache = full.preview.isNotBlank() || full.description.isNotBlank(),
+                                            )
+                                        } else {
+                                            // 详情页自己还会再拉一次；这里先用手里的标题秒开，别让点击看起来没反应
+                                            val fallback = ShopItem(
+                                                id = job.itemId,
+                                                title = job.title,
+                                                preview = "",
+                                                author = "",
+                                                description = "",
+                                                subscriptions = 0,
+                                                fileSize = 0L,
+                                                tags = emptyList(),
+                                            )
+                                            openShopDetail(fallback, cache = false)
+                                        }
+                                    }
+                                }
+                            },
                             onAction = { action ->
                                 scope.launch {
                                     runCatching { Api.post("/api/jobs/${job.id}/$action") }
@@ -152,21 +185,86 @@ private fun JobCard(
     job: Job,
     expanded: Boolean,
     onToggle: () -> Unit,
+    onOpenDetail: () -> Unit,
     onAction: (String) -> Unit,
     onOpen: (String, String) -> Unit,
 ) {
-    Column(Modifier.fillMaxWidth().miuixCard(20.dp).padding(14.dp)) {
-        Column(Modifier.fillMaxWidth().clickable(onClick = onToggle)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
-                    Text(job.title, color = Glass.Ink, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
-                    Spacer(Modifier.height(4.dp))
-                    Text(stateText(job), color = stateColor(job), fontSize = 11.sp, maxLines = 1)
+    val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
+    Column(Modifier.fillMaxWidth().miuixCard(20.dp).padding(12.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(
+                Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(10.dp))
+                    .clickable(onClick = onOpenDetail),
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        job.title,
+                        color = Glass.Ink,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    if (job.itemId.isNotBlank()) {
+                        Spacer(Modifier.width(4.dp))
+                        Text("›", color = Glass.Blue, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                    }
                 }
-                Text("${job.percent}%", color = Glass.Ink, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                Spacer(Modifier.height(2.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        stateText(job),
+                        color = stateColor(job),
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    if (job.itemId.isNotBlank()) {
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            "ID ${job.itemId}",
+                            color = Glass.Blue,
+                            fontSize = 9.5.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable {
+                                    clipboard.setText(AnnotatedString(job.itemId))
+                                    Toast.makeText(context, t("已复制 ID","ID copied"), Toast.LENGTH_SHORT).show()
+                                }
+                                .padding(horizontal = 2.dp, vertical = 1.dp),
+                        )
+                    }
+                }
             }
-            Spacer(Modifier.height(10.dp))
-            ProgressBar(job.percent)
+            Spacer(Modifier.width(8.dp))
+            Text("${job.percent}%", color = Glass.Ink, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+        }
+        Spacer(Modifier.height(8.dp))
+        // 进度条本身就是日志入口：视觉上仍是细条，外面给足触控高度。
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .clickable(onClick = onToggle)
+                .padding(vertical = 5.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.weight(1f)) { ProgressBar(job.percent) }
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    if (expanded) t("收起日志", "Hide log") else t("日志", "Log"),
+                    color = Glass.Blue,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
             val info = buildList {
                 if (job.total > 0) add(humanSize(job.bytes) + " / " + humanSize(job.total))
                 if (job.state == "downloading" && job.speed > 0) add(humanSize(job.speed) + "/s")
@@ -174,22 +272,22 @@ private fun JobCard(
                 if (job.packTotal > 0) add(t("纹理 ${job.packDone}/${job.packTotal}", "tex ${job.packDone}/${job.packTotal}"))
             }
             if (info.isNotEmpty()) {
-                Spacer(Modifier.height(5.dp))
+                Spacer(Modifier.height(3.dp))
                 Text(info.joinToString(" · "), color = Glass.InkFaint, fontSize = 10.sp, maxLines = 1)
             }
         }
 
         if (job.error.isNotBlank() && job.state != "done") {
-            Spacer(Modifier.height(8.dp))
+            Spacer(Modifier.height(6.dp))
             Text(job.error, color = Glass.Danger, fontSize = 11.sp, maxLines = 2)
         }
 
         when (job.state) {
             "done" -> {
-                Spacer(Modifier.height(10.dp))
+                Spacer(Modifier.height(6.dp))
                 Text(job.outFile.ifEmpty { t("成品已导出","Exported") }, color = Glass.Ok, fontSize = 11.sp, maxLines = 1)
                 if (job.outPath.isNotBlank()) {
-                    Spacer(Modifier.height(10.dp))
+                    Spacer(Modifier.height(6.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         if (job.outPath.endsWith(".mpkg")) {
                             GlassButton(t("导入壁纸引擎","Import to Wallpaper Engine"), primary = true) { onOpen("mpkg", job.outPath) }
@@ -198,16 +296,16 @@ private fun JobCard(
                     }
                 } else {
                     // 远程模式下服务端只回文件名，没有本机绝对路径，导入/打开都没意义
-                    Spacer(Modifier.height(8.dp))
+                    Spacer(Modifier.height(6.dp))
                     Text(t("成品在服务端保存，远程模式下需在电脑上取。","Output is on the server — fetch it on the PC in remote mode."), color = Glass.InkFaint, fontSize = 10.sp)
                 }
             }
             "failed", "cancelled" -> {
-                Spacer(Modifier.height(10.dp))
+                Spacer(Modifier.height(6.dp))
                 GlassButton(t("重试","Retry")) { onAction("retry") }
             }
             else -> {
-                Spacer(Modifier.height(10.dp))
+                Spacer(Modifier.height(6.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     if (job.paused) GlassButton(t("继续","Resume")) { onAction("resume") }
                     else GlassButton(t("暂停","Pause")) { onAction("pause") }
@@ -217,9 +315,7 @@ private fun JobCard(
         }
 
         if (expanded) {
-            Spacer(Modifier.height(12.dp))
-            val clipboard = LocalClipboardManager.current
-            val context = LocalContext.current
+            Spacer(Modifier.height(10.dp))
             val logScroll = rememberScrollState()
             Row(
                 Modifier.fillMaxWidth(),

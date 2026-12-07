@@ -5,7 +5,6 @@
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
-const crypto = require('crypto');
 const { URL } = require('url');
 const configMod = require('./config');
 const { config, ensureDirs } = configMod;
@@ -30,6 +29,8 @@ const ENGINE_NAME = 'steamjs';
 const dlhub = require('./dlhub');
 const cdn = require('./cdn');
 const guard = require('./guard');
+const { json, readBody } = require('./http-util');
+const safeEqual = guard.safeEqual;
 
 function redactProxy(raw) {
   if (!raw) return '';
@@ -50,12 +51,6 @@ function redactProxy(raw) {
 
 // 回环判定统一走 guard，避免两处正则各写一份（原来 :51 带 $、:413 不带，::1 的扩展形式判断不一致）
 const isLoopbackAddress = guard.isLoopbackAddress;
-
-function safeEqual(a, b) {
-  const x = Buffer.from(String(a || ''));
-  const y = Buffer.from(String(b || ''));
-  return x.length > 0 && x.length === y.length && crypto.timingSafeEqual(x, y);
-}
 
 function requestToken(req, u) {
   // 本机 ui-token 走这个头；远程模式也允许 query/cookie/Bearer
@@ -263,40 +258,6 @@ async function hub() {
   return hubReady;
 }
 
-
-function json(res, code, obj) {
-  const body = JSON.stringify(obj);
-  res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
-  res.end(body);
-}
-
-const MAX_BODY = 2 * 1024 * 1024;
-const HARD_BODY = 16 * 1024 * 1024;
-
-function readBody(req) {
-  return new Promise((resolve, reject) => {
-    let size = 0;
-    let tooBig = false;
-    const chunks = [];
-    req.on('data', (c) => {
-      size += c.length;
-      if (!tooBig && size > MAX_BODY) {
-        // 先把 413 抛给上层，但继续把剩余字节读掉：半途停读会让这条连接上的
-        // 请求体与响应错位，keep-alive 复用这条连接的下一个请求直接 RST。
-        tooBig = true;
-        const err = new Error('请求体过大');
-        err.statusCode = 413;
-        reject(err);
-        req.resume();
-      } else if (!tooBig) {
-        chunks.push(c);
-      }
-      if (size > HARD_BODY) req.destroy(); // 太离谱就别陪着读了，直接断这条连接
-    });
-    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
-    req.on('error', reject);
-  });
-}
 
 /**
  * 读并解析 JSON 请求体。畸形 JSON 抛 400 级错误（外层统一回 400），不再落到兜底的 500。
@@ -667,7 +628,7 @@ const server = http.createServer(async (req, res) => {
     if (pn === '/api/item') {
       let id;
       try { id = guard.assertItemId(u.searchParams.get('id')); } catch (e) { return json(res, 400, { error: e.message }); }
-      const item = await workshop.getItemDetail(id);
+      const item = await workshop.getItemDetail(id, { strict: u.searchParams.get('strict') === '1' });
       return json(res, 200, item);
     }
     // 视频壁纸在线播放：真正的取流在下载中心（共享那条 Steam 连接），这里只做转发。
@@ -940,7 +901,7 @@ const server = http.createServer(async (req, res) => {
       return;
     }
     // 请求本身有问题（畸形 JSON、id 不合法、body 过大）按自带状态码回，别一律报 500
-    if (e && e.statusCode) return json(res, e.statusCode, { error: e.message });
+    if (e && e.statusCode) return json(res, e.statusCode, { error: e.message, code: e.code || null });
     return json(res, 500, { error: e.message });
   }
 });
@@ -1030,7 +991,7 @@ function start(port = config.PORT, opts = {}) {
   return new Promise((resolve, reject) => {
     server.once('error', reject);
     let host = config.LISTEN_HOST;
-    const loopback = host === '127.0.0.1' || host === '::1' || host === 'localhost';
+    const loopback = guard.isLoopbackHost(host);
     if (!loopback && !config.REMOTE_TOKEN) {
       console.log('  ⚠ WE_MPKG_HOST 指向局域网，但没有设置 WE_MPKG_TOKEN；为避免局域网裸奔，本次只监听 127.0.0.1');
       host = '127.0.0.1';
@@ -1041,7 +1002,7 @@ function start(port = config.PORT, opts = {}) {
       console.log(`\n  we-mpkg 已启动: http://localhost:${port}`);
       console.log(`  node 冷启动: ${Math.round(process.uptime() * 1000)}ms（含 require 链与解包检查）`);
       deferredMaintenance();
-      if (host !== '127.0.0.1' && host !== '::1' && host !== 'localhost') {
+      if (!guard.isLoopbackHost(host)) {
         console.log(`  网络监听地址: ${host}（已启用访问令牌，请用带 ?token= 的地址打开）`);
       }
       console.log(`  输出目录: ${config.OUTPUT_DIR}`);

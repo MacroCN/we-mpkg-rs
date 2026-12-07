@@ -182,11 +182,18 @@ function assertOutputDirAllowed(abs) {
   try { real = fs.realpathSync(real); } catch { /* 目录还没建，按字面路径判断 */ }
   const norm = String(real).replace(/\\/g, '/').replace(/\/+$/, '');
   const lower = norm.toLowerCase();
-  if (lower.split('/').filter(Boolean).some((s) => OUTPUT_DENY_SEGMENTS.has(s))) {
+  // Windows 上 path.resolve('/system/etc') 会变成当前盘符下的 D:/system/etc，
+  // 但配置也可能从安卓/测试代码里传入 POSIX 绝对路径；两边都按原样再查一次。
+  const rawPosix = String(abs || '').replace(/\\/g, '/').replace(/\/+$/, '');
+  const candidates = [lower];
+  if (rawPosix.startsWith('/') && !/^[a-z]:\//i.test(rawPosix)) candidates.push(rawPosix.toLowerCase());
+  if (candidates.some((v) => v.split('/').filter(Boolean).some((s) => OUTPUT_DENY_SEGMENTS.has(s)))) {
     throw new Error('输出目录不能指向应用私有数据目录（缓存和凭据在里面）');
   }
-  const withSlash = lower + '/';
-  if (OUTPUT_DENY_PREFIXES.some((p) => withSlash.startsWith(p))) {
+  if (candidates.some((v) => {
+    const withSlash = v + '/';
+    return OUTPUT_DENY_PREFIXES.some((p) => withSlash.startsWith(p));
+  })) {
     throw new Error(`输出目录不能放在系统目录下：${norm}`);
   }
   const rootNorm = String(ROOT).replace(/\\/g, '/').toLowerCase().replace(/\/+$/, '');
@@ -214,7 +221,9 @@ function setOutputDir(dir) {
   const raw = String(dir || '').trim();
   if (!raw) throw new Error('目录不能为空');
   const abs = path.resolve(raw);
-  assertOutputDirAllowed(abs);
+  // 必须把用户原始输入交给校验：Windows 下 resolve('/system/etc') 会变成
+  // D:\system\etc，只传 abs 会让 POSIX 系统路径检查失效。
+  assertOutputDirAllowed(raw);
   fs.mkdirSync(abs, { recursive: true });
   fs.accessSync(abs, fs.constants.W_OK); // 不可写会抛错
   config.OUTPUT_DIR = abs;

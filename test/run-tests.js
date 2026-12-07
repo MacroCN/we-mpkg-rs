@@ -2475,6 +2475,9 @@ test('Host 白名单：rebinding 域名一律拒，回环与 IP 字面量放行'
   assert.strictEqual(guard.checkHost('').ok, false, '没有 Host 也要拒');
   assert.strictEqual(guard.hostNameOf('[::1]:3090'), '::1');
   assert.strictEqual(guard.hostNameOf('127.0.0.1:3090'), '127.0.0.1');
+  assert.strictEqual(guard.hostNameOf('[::1]evil'), '', '方括号后不能拼接别的字符');
+  assert.strictEqual(guard.hostNameOf('[::1]:abc'), '', '方括号后的端口必须是数字');
+  assert.strictEqual(guard.isLoopbackHost('[::1]evil'), false, '拼接主机不能被当成回环');
   const old = process.env.WE_MPKG_ALLOW_HOST;
   process.env.WE_MPKG_ALLOW_HOST = 'wempkg.example.com';
   try {
@@ -2546,12 +2549,83 @@ test('写接口必须 application/json（text/plain 简单请求拦掉）', () =
 
 test('回环判定：127/8、::1 的各种写法都认，局域网地址不认', () => {
   const { isLoopbackAddress } = require('../src/guard');
-  for (const a of ['127.0.0.1', '127.9.9.9', '::1', '0:0:0:0:0:0:0:1', '::ffff:127.0.0.1']) {
+  for (const a of ['127.0.0.1', '127.9.9.9', '::1', '0:0:0:0:0:0:0:1', '::ffff:127.0.0.1', '::ffff:7f00:1', '::ffff:7f01:0203']) {
     assert.strictEqual(isLoopbackAddress(a), true, `${a} 是回环`);
   }
-  for (const a of ['192.168.1.9', '10.0.0.2', '::2', '::ffff:192.168.1.9', '', 'localhost']) {
+  for (const a of ['192.168.1.9', '10.0.0.2', '::2', '::ffff:192.168.1.9', '::ffff:c0a8:0101', '', 'localhost']) {
     assert.strictEqual(isLoopbackAddress(a), false, `${a} 不是回环`);
   }
+});
+
+test('回环 host：只认完整 host，不能把 evil 域名当本机', () => {
+  const { isLoopbackHost, isUnspecifiedHost, safeEqual } = require('../src/guard');
+  for (const h of ['127.0.0.1', '127.9.9.9', '::1', '[::1]', '0:0:0:0:0:0:0:1', '::ffff:127.0.0.1', '::ffff:7f00:1', 'localhost', 'localhost:3092', '127.0.0.1:3092']) {
+    assert.strictEqual(isLoopbackHost(h), true, `${h} 是回环 host`);
+  }
+  for (const h of ['127.0.0.1.evil.com', 'localhost.evil.com', '0.0.0.0.evil.com', '192.168.1.9', '::2', '::ffff:c0a8:0101', '[::1]evil', '']) {
+    assert.strictEqual(isLoopbackHost(h), false, `${h} 不是回环 host`);
+  }
+  assert.strictEqual(isUnspecifiedHost('0.0.0.0'), true);
+  assert.strictEqual(isUnspecifiedHost('::'), true);
+  assert.strictEqual(isUnspecifiedHost('[::]'), true);
+  assert.strictEqual(isUnspecifiedHost('0.0.0.0.evil.com'), false);
+  assert.strictEqual(safeEqual('abc', 'abc'), true);
+  assert.strictEqual(safeEqual('abc', 'abd'), false);
+  assert.strictEqual(safeEqual('', ''), false);
+  assert.strictEqual(safeEqual(null, ''), false);
+});
+
+test('warnOnce：同一类失败只报一次，且带错误摘要', () => {
+  const { warnOnce, resetWarnOnce } = require('../src/warn');
+  resetWarnOnce();
+  const original = console.warn;
+  const lines = [];
+  console.warn = (...args) => lines.push(args.join(' '));
+  try {
+    warnOnce('test.key', '测试失败', new Error('boom'));
+    warnOnce('test.key', '测试失败', new Error('again'));
+  } finally {
+    console.warn = original;
+    resetWarnOnce();
+  }
+  assert.strictEqual(lines.length, 1);
+  assert.ok(lines[0].includes('测试失败'));
+  assert.ok(lines[0].includes('boom'));
+});
+
+await testAsync('http-util：正常请求体原样返回，超限回 413 且继续读完', async () => {
+  const { EventEmitter } = require('events');
+  const { readBody } = require('../src/http-util');
+  const ok = new EventEmitter();
+  ok.resume = () => {};
+  ok.destroy = () => { ok.destroyed = true; };
+  const okPromise = readBody(ok, { max: 4, hard: 8 });
+  ok.emit('data', Buffer.from('ab'));
+  ok.emit('end');
+  assert.strictEqual(await okPromise, 'ab');
+
+  const big = new EventEmitter();
+  let resumed = false;
+  big.resume = () => { resumed = true; };
+  big.destroy = () => { big.destroyed = true; };
+  const bigPromise = readBody(big, { max: 4, hard: 8 });
+  big.emit('data', Buffer.from('12345'));
+  await assert.rejects(bigPromise, (e) => e.statusCode === 413);
+  assert.strictEqual(resumed, true);
+});
+
+test('http-util.json：已经发过响应头时只收尾，不再写第二份 JSON', () => {
+  const { json } = require('../src/http-util');
+  const calls = [];
+  const res = {
+    headersSent: true,
+    writableEnded: false,
+    destroyed: false,
+    writeHead() { calls.push('writeHead'); },
+    end() { calls.push('end'); },
+  };
+  json(res, 200, { ok: true });
+  assert.deepStrictEqual(calls, ['end']);
 });
 
 test('所有入口都接了 guard（server / dlhub / packjob / workshop / CLI / 前端）', () => {
@@ -2598,6 +2672,10 @@ test('输出目录：拒绝缓存/系统目录，普通目录照常（SAF 自选
   for (const p of bad) {
     assert.throws(() => assertOutputDirAllowed(p), undefined, `${p} 不该被接受`);
   }
+  // 真实入口也要挡住：Windows 上 setOutputDir 会先 resolve 成 D:\system\etc，
+  // 只在测试里直接调 helper 会漏掉这个入口。
+  const config = require('../src/config');
+  assert.throws(() => config.setOutputDir('/system/etc'), undefined, 'setOutputDir 也不能接受 POSIX 系统路径');
   const good = [path.join(root, 'output'), path.join(os.tmpdir(), 'wempkg-out-ok')];
   for (const p of good) {
     assert.doesNotThrow(() => assertOutputDirAllowed(p), `${p} 应该被接受`);

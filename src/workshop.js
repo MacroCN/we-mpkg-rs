@@ -9,6 +9,7 @@ const fs = require('fs');
 const path = require('path');
 const net = require('./net');
 const { config } = require('./config');
+const { warnOnce } = require('./warn');
 
 const APP_ID = config.APP_ID;
 
@@ -285,16 +286,20 @@ function normalizeDetail(d, hint = {}) {
   };
 }
 
-/** 单条详情（含社区页面上的描述/作者） */
-async function getItemDetail(id) {
+/** 单条详情（含社区页面上的描述/作者）。strict=true 时，查不到条目直接报错。 */
+async function getItemDetail(id, opts = {}) {
   // id 会被拼进社区页 URL，只接受纯数字
   id = require('./guard').assertItemId(id);
   await ensureWebLogin();
   let base = null;
+  let baseFailed = false;
   try {
     const list = await getFileDetails([id]);
     base = list[0] || null;
-  } catch { /* ignore */ }
+  } catch (e) {
+    baseFailed = true;
+    warnOnce('workshop.detail.base', '工坊详情基础数据获取失败', e);
+  }
 
   let html = '';
   try {
@@ -303,7 +308,10 @@ async function getItemDetail(id) {
       retries: 0,
       headers: { Cookie: net.steamCookie(), 'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8' },
     });
-  } catch { /* 国内网络常失败，忽略 */ }
+  } catch (e) {
+    // 国内网络常失败；基础数据还在时只是少了描述/作者，留一行便于区分「没抓到」和「条目不存在」
+    warnOnce('workshop.detail.html', '工坊详情页 HTML 拉取失败，改用基础信息', e);
+  }
 
   const fromHtml = {};
   if (html) {
@@ -330,6 +338,14 @@ async function getItemDetail(id) {
   if (fromHtml.description) merged.description = fromHtml.description;
   if (fromHtml.author) merged.author = fromHtml.author;
   if (fromHtml.tags && fromHtml.tags.length) merged.tags = fromHtml.tags;
+  // 普通详情页允许「先用 id 打开、后面再补」，所以默认不报错；
+  // 按 id 精确搜索必须区分「确实没有这个条目」和「网络查不到」。
+  if (opts.strict && !base && !fromHtml.title) {
+    const err = new Error(baseFailed ? '查询条目失败，请稍后重试' : '没有找到该条目');
+    err.statusCode = baseFailed ? 502 : 404;
+    err.code = baseFailed ? 'ITEM_LOOKUP_FAILED' : 'ITEM_NOT_FOUND';
+    throw err;
+  }
   return merged;
 }
 
