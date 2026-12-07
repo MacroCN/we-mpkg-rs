@@ -1,5 +1,6 @@
 package com.wempkg.app;
 
+import java.net.InetAddress;
 import java.net.URI;
 
 /**
@@ -200,18 +201,31 @@ public final class NetUrl {
     }
 
     private static boolean isIpv6Loopback(String host) {
-        if ("::1".equals(host)) return true;
-        // IPv4-mapped：::ffff:127.x.y.z
-        if (host.startsWith("::ffff:")) {
-            return isIpv4Loopback(host.substring("::ffff:".length()));
+        // 只接受 IPv6 字面量，绝不在这里做 DNS；%scope 是安卓/链路本地地址常见后缀
+        int zone = host.indexOf('%');
+        if (zone >= 0) host = host.substring(0, zone);
+        if (!host.contains(":") || !host.matches("[0-9a-fA-F:.]+")) return false;
+        try {
+            byte[] bytes = InetAddress.getByName(host).getAddress();
+            // Java 会把 ::ffff:7f00:1 归一成 4 字节的 127.0.0.1
+            if (bytes.length == 4) return (bytes[0] & 0xff) == 127;
+            if (bytes.length != 16) return false;
+            // ::1（含 0:0:0:0:0:0:0:1）
+            boolean onlyLastOne = true;
+            for (int i = 0; i < 15; i++) {
+                if (bytes[i] != 0) { onlyLastOne = false; break; }
+            }
+            if (onlyLastOne && bytes[15] == 1) return true;
+            // IPv4-mapped 的十六进制形式：::ffff:7fxx:xxxx
+            for (int i = 0; i < 10; i++) {
+                if (bytes[i] != 0) return false;
+            }
+            return (bytes[10] & 0xff) == 0xff
+                    && (bytes[11] & 0xff) == 0xff
+                    && (bytes[12] & 0xff) == 127;
+        } catch (Exception e) {
+            return false;
         }
-        // 展开形式：前 7 段全 0，最后一段是 1
-        String[] groups = host.split(":", -1);
-        if (groups.length != 8) return false;
-        for (int i = 0; i < 7; i++) {
-            if (!groups[i].matches("0+")) return false;
-        }
-        return groups[7].matches("0*1");
     }
 
     /**

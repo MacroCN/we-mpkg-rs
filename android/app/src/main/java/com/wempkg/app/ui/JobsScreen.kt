@@ -139,7 +139,6 @@ fun JobsScreen() {
                                         if (full != null) {
                                             openShopDetail(
                                                 full,
-                                                switchToWorkshop = true,
                                                 cache = full.preview.isNotBlank() || full.description.isNotBlank(),
                                             )
                                         } else {
@@ -154,7 +153,7 @@ fun JobsScreen() {
                                                 fileSize = 0L,
                                                 tags = emptyList(),
                                             )
-                                            openShopDetail(fallback, switchToWorkshop = true, cache = false)
+                                            openShopDetail(fallback, cache = false)
                                         }
                                     }
                                 }
@@ -190,6 +189,8 @@ private fun JobCard(
     onAction: (String) -> Unit,
     onOpen: (String, String) -> Unit,
 ) {
+    val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
     Column(Modifier.fillMaxWidth().miuixCard(20.dp).padding(14.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(
@@ -218,6 +219,23 @@ private fun JobCard(
                 Text(stateText(job), color = stateColor(job), fontSize = 11.sp, maxLines = 1)
             }
             Text("${job.percent}%", color = Glass.Ink, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+        }
+        if (job.itemId.isNotBlank()) {
+            Spacer(Modifier.height(4.dp))
+            Text(
+                t("ID ${job.itemId} · 点击复制", "ID ${job.itemId} · tap to copy"),
+                color = Glass.InkFaint,
+                fontSize = 10.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .clickable {
+                        clipboard.setText(AnnotatedString(job.itemId))
+                        Toast.makeText(context, t("已复制 ID","ID copied"), Toast.LENGTH_SHORT).show()
+                    }
+                    .padding(horizontal = 4.dp, vertical = 2.dp),
+            )
         }
         Spacer(Modifier.height(10.dp))
         // 进度条本身就是日志入口：视觉上仍是细条，外面给足 44dp 触控高度。
@@ -289,8 +307,6 @@ private fun JobCard(
 
         if (expanded) {
             Spacer(Modifier.height(12.dp))
-            val clipboard = LocalClipboardManager.current
-            val context = LocalContext.current
             val logScroll = rememberScrollState()
             Row(
                 Modifier.fillMaxWidth(),

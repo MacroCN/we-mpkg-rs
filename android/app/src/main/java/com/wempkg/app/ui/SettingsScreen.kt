@@ -121,6 +121,7 @@ fun SettingsScreen(
     var diagMsg by remember { mutableStateOf<String?>(null) }
     var logMsg by remember { mutableStateOf<String?>(null) }
     var logSize by remember { mutableStateOf("—") }
+    var saveHistory by remember { mutableStateOf(BrowseHistory.enabled(context)) }
     var confirmDiagExport by remember { mutableStateOf(false) }
     var confirmExit by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) { logSize = Native.get()?.logStats() ?: "—" }
@@ -136,7 +137,7 @@ fun SettingsScreen(
     // 页面只是观察者——切到别的页面再回来，进度接着走，不会归零重下
     val dl = UpdateDownloader.state
     val dlBusy = dl.running
-    val isLocal = currentUrl.contains("127.0.0.1")
+    val isLocal = !Api.remote
     var showRemote by remember { mutableStateOf(!isLocal) }
     var remoteUrl by remember { mutableStateOf(if (isLocal) "" else currentUrl) }
     var remoteToken by remember { mutableStateOf("") }
@@ -363,6 +364,13 @@ fun SettingsScreen(
                 )
             }
 
+            SettingsCard(t("隐私","Privacy")) {
+                SettingRow(
+                    t("保存搜索与浏览历史","Save search & view history"),
+                    if (saveHistory) t("开启","On") else t("关闭","Off"),
+                ) { activeSheet = "history" }
+            }
+
             SettingsCard(t("更新","Updates")) {
                 SettingRow(
                     t("当前版本","Current version"),
@@ -531,6 +539,10 @@ fun SettingsScreen(
                 Spacer(Modifier.height(10.dp))
                 SettingsRowDivider()
                 SettingRow(t("更新加速","Update mirrors"), mirrorSummary) { activeSheet = "mirrors" }
+                SettingsRowDivider()
+                SettingRow(t("发布页","Releases"), "GitHub Releases") {
+                    openUrl(context, "https://github.com/MacroCN/we-mpkg-rs/releases")
+                }
             }
 
             SettingsCard(t("诊断与维护","Diagnostics & maintenance")) {
@@ -1011,6 +1023,35 @@ fun SettingsScreen(
                         SheetFooter { activeSheet = null }
                     }
 
+                    "history" -> {
+                        SheetTitle(t("搜索与浏览历史","Search & view history"))
+                        Text(
+                            t(
+                                "开启后会在这台手机上记录最近搜索和看过的壁纸，方便下次快速打开；关闭会立即清空已有记录。",
+                                "When on, recent searches and viewed wallpapers are stored on this device. Turning it off clears them immediately.",
+                            ),
+                            color = Glass.InkFaint, fontSize = 11.sp,
+                        )
+                        Spacer(Modifier.height(12.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            GlassChoiceChip(t("开启","On"), saveHistory) {
+                                saveHistory = true
+                                BrowseHistory.setEnabled(context, true)
+                            }
+                            GlassChoiceChip(t("关闭","Off"), !saveHistory) {
+                                saveHistory = false
+                                BrowseHistory.setEnabled(context, false)
+                                BrowseStore.historyOpen = false
+                            }
+                        }
+                        Spacer(Modifier.height(10.dp))
+                        Text(
+                            t("历史只保存在本机，不会上传到服务端。","History stays on this device and is never uploaded."),
+                            color = Glass.InkFaint, fontSize = 10.sp,
+                        )
+                        SheetFooter { activeSheet = null }
+                    }
+
                     "diagMode" -> {
                         SheetTitle(t("诊断模式","Diagnostic mode"))
                         Text(
@@ -1065,13 +1106,8 @@ fun SettingsScreen(
                             logSize = host?.logStats() ?: logSize
                         }
                         Spacer(Modifier.height(12.dp))
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            GlassButton(t("发布页","Releases"), modifier = Modifier.weight(1f)) {
-                                openUrl(context, "https://github.com/MacroCN/we-mpkg-rs/releases")
-                            }
-                            GlassButton(t("问题反馈","Issues"), modifier = Modifier.weight(1f)) {
-                                openUrl(context, "https://github.com/MacroCN/we-mpkg-rs/issues")
-                            }
+                        GlassButton(t("问题反馈","Issues"), modifier = Modifier.fillMaxWidth()) {
+                            openUrl(context, "https://github.com/MacroCN/we-mpkg-rs/issues")
                         }
                         logMsg?.let {
                             Spacer(Modifier.height(8.dp))

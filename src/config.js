@@ -221,7 +221,9 @@ function setOutputDir(dir) {
   const raw = String(dir || '').trim();
   if (!raw) throw new Error('目录不能为空');
   const abs = path.resolve(raw);
-  assertOutputDirAllowed(abs);
+  // 必须把用户原始输入交给校验：Windows 下 resolve('/system/etc') 会变成
+  // D:\system\etc，只传 abs 会让 POSIX 系统路径检查失效。
+  assertOutputDirAllowed(raw);
   fs.mkdirSync(abs, { recursive: true });
   fs.accessSync(abs, fs.constants.W_OK); // 不可写会抛错
   config.OUTPUT_DIR = abs;

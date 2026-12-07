@@ -12,6 +12,12 @@ const HARD_BODY = 16 * 1024 * 1024;
 function json(res, code, obj) {
   // 请求体超限时 req 可能已被 destroy，写响应不应再抛异常
   if (res.writableEnded || res.destroyed) return;
+  // 已经发过响应头（例如 SSE / 代理已接管）时再 writeHead 会抛
+  // ERR_HTTP_HEADERS_SENT；这里只收尾，不再尝试写第二份 JSON。
+  if (res.headersSent) {
+    try { res.end(); } catch { /* 连接已断 */ }
+    return;
+  }
   const body = JSON.stringify(obj);
   res.writeHead(code, {
     'Content-Type': 'application/json; charset=utf-8',
