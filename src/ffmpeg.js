@@ -19,14 +19,14 @@ function missingHelp() {
   return [
     '没有找到 ffmpeg（视频纹理转码 / 音频解码需要它）。',
     '  内置 libffmpeg.so 缺失通常说明安装包损坏：重新安装 APK 即可。',
-    '  开发机调试可设 WEM_FFMPEG=<ffmpeg 可执行文件的完整路径>（请用 7.x 以上新版）。',
+    '  开发机调试可设 WEM_FFMPEG=<ffmpeg 可执行文件的完整路径> 或 FFMPEG=<路径>（请用 7.x 以上新版）。',
     `  需要自备时从这里取：${DOWNLOAD_URL}`,
   ].join('\n');
 }
 
 /** 单行版：塞进任务警告、HTTP 错误这种一行显示的地方 */
 function missingHelpShort() {
-  return '缺少 ffmpeg：内置 libffmpeg.so 异常，请重新安装 APK；开发机可设 WEM_FFMPEG=<路径>';
+  return '缺少 ffmpeg：内置 libffmpeg.so 异常，请重新安装 APK；开发机可设 WEM_FFMPEG/FFMPEG=<路径>';
 }
 
 module.exports = { missingHelp, missingHelpShort, projectRoot};

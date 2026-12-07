@@ -1058,7 +1058,7 @@ function startAudioJob(id, filePath, out) {
       '-vn', '-map', '0:a:0',
       '-c:a', 'aac', '-b:a', '192k',
       '-f', 'mp4', tmp,
-    ], { windowsHide: true });
+    ], { windowsHide: true, timeout: 60 * 1000 });
     cp.on('error', () => {
       try { fs.rmSync(tmp, { force: true }); } catch { /* ignore */ }
       done();
