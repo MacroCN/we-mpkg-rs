@@ -6,6 +6,7 @@
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
+const { writeJsonAtomic } = require('./atomic-file');
 
 const ROOT = path.resolve(__dirname, '..');
 
@@ -156,14 +157,11 @@ function readSettings() {
 }
 
 function writeSettings(patch) {
-  try {
-    fs.mkdirSync(config.CACHE_DIR, { recursive: true });
-    const next = Object.assign(readSettings(), patch);
-    fs.writeFileSync(SETTINGS_FILE, JSON.stringify(next, null, 2));
-    return next;
-  } catch {
-    return null;
-  }
+  const next = Object.assign(readSettings(), patch);
+  // 写失败必须抛给调用方：以前 catch 后返回 null，界面会以为保存成功，
+  // 重启后设置却丢了。
+  writeJsonAtomic(SETTINGS_FILE, next);
+  return next;
 }
 
 /** 输出目录不能落在这些名字的目录里：凭据、密钥、设置就放在里面 */
@@ -226,8 +224,9 @@ function setOutputDir(dir) {
   assertOutputDirAllowed(raw);
   fs.mkdirSync(abs, { recursive: true });
   fs.accessSync(abs, fs.constants.W_OK); // 不可写会抛错
-  config.OUTPUT_DIR = abs;
+  // 先落盘再改内存：写失败时保持旧目录，接口返回错误，避免“界面显示改了、重启又回去”
   writeSettings({ outputDir: abs });
+  config.OUTPUT_DIR = abs;
   return abs;
 }
 
@@ -246,8 +245,8 @@ function normalizeProxy(raw) {
 /** 保存并立即生效；传空串则回退到系统/环境变量里的代理 */
 function setProxy(raw) {
   const v = normalizeProxy(raw);
-  config.PROXY = v || config.PROXY_DEFAULT;
   writeSettings({ proxy: v });
+  config.PROXY = v || config.PROXY_DEFAULT;
   return config.PROXY;
 }
 
@@ -299,8 +298,8 @@ function effectiveGithubMirrors() {
 /** 保存 GitHub 加速地址；空值恢复内置模板 */
 function setGithubMirrors(raw) {
   const list = normalizeGithubMirrors(raw);
-  config.GITHUB_MIRRORS = list;
   writeSettings({ githubMirrors: list });
+  config.GITHUB_MIRRORS = list;
   return list;
 }
 
