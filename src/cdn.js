@@ -17,6 +17,7 @@ const path = require('path');
 const http = require('http');
 const https = require('https');
 const { config, ensureDirs } = require('./config');
+const { writeJsonAtomic } = require('./atomic-file');
 
 const APP_ID = config.APP_ID || '431960';
 const RANK_FILE = path.join(config.CACHE_DIR, 'cdn-ranking.json');
@@ -312,7 +313,7 @@ function readRankingFile() {
 function writeRankingFile(data) {
   try {
     ensureDirs();
-    fs.writeFileSync(RANK_FILE, JSON.stringify(data, null, 2));
+    writeJsonAtomic(RANK_FILE, data);
   } catch { /* 写不进去也不影响本次运行 */ }
 }
 

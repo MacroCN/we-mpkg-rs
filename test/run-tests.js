@@ -2007,6 +2007,7 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
     assert.ok(ma.includes('SystemProxy.watch'), '启动时要开始监听');
     const nr = fs.readFileSync(path.join(dir, 'NodeRunner.java'), 'utf8');
     assert.ok(nr.includes('SystemProxy.writeNow'), '起 Node 前要再采样一次');
+    assert.ok(nr.includes('AtomicFile'), 'settings.json 启动写入也要原子化');
     const manifest = fs.readFileSync(path.join(__dirname, '..', 'android', 'app', 'src', 'main', 'AndroidManifest.xml'), 'utf8');
     assert.ok(manifest.includes('ACCESS_NETWORK_STATE'), '读网络状态需要权限');
   });
@@ -2687,6 +2688,45 @@ test('输出目录：拒绝缓存/系统目录，普通目录照常（SAF 自选
   assert.ok(java.includes('ui-token'), '外壳要生成本机口令');
   const kt = fs.readFileSync(path.join(root, 'android', 'app', 'src', 'main', 'java', 'com', 'wempkg', 'app', 'ui', 'Api.kt'), 'utf8');
   assert.ok(kt.includes('X-Wempkg-Ui'), '客户端要带上口令');
+});
+
+test('atomic-file：成功覆盖，失败保留旧内容并清理 tmp', () => {
+  const { writeJsonAtomic } = require('../src/atomic-file');
+  const dir = tmp('atomic-file');
+  const file = path.join(dir, 'settings.json');
+
+  writeJsonAtomic(file, { version: 1 });
+  assert.deepStrictEqual(JSON.parse(fs.readFileSync(file, 'utf8')), { version: 1 });
+
+  // rename 失败时，旧文件必须原样保留，临时文件不能留在 .cache 里
+  fs.writeFileSync(file, '{"version":0}\n');
+  const realRename = fs.renameSync;
+  fs.renameSync = () => { throw new Error('injected rename failure'); };
+  try {
+    assert.throws(() => writeJsonAtomic(file, { version: 2 }), /injected rename failure/);
+  } finally {
+    fs.renameSync = realRename;
+  }
+  assert.deepStrictEqual(JSON.parse(fs.readFileSync(file, 'utf8')), { version: 0 });
+  assert.deepStrictEqual(fs.readdirSync(dir).filter((n) => n.endsWith('.tmp')), []);
+});
+
+test('设置写入失败：抛错，且不提前改内存配置', () => {
+  const config = require('../src/config');
+  const beforeProxy = config.PROXY;
+  const beforeOutput = config.OUTPUT_DIR;
+  const realRename = fs.renameSync;
+  fs.renameSync = () => { throw new Error('injected settings failure'); };
+  try {
+    assert.throws(() => config.setProxy('http://127.0.0.1:9'), /injected settings failure/);
+    assert.strictEqual(config.PROXY, beforeProxy, '代理写盘失败不能提前生效');
+
+    const out = tmp('settings-fail');
+    assert.throws(() => config.setOutputDir(out), /injected settings failure/);
+    assert.strictEqual(config.OUTPUT_DIR, beforeOutput, '输出目录写盘失败不能提前生效');
+  } finally {
+    fs.renameSync = realRename;
+  }
 });
 
   console.log('\n[24] 健壮性收尾：SSE / 畸形 JSON / 绝对超时 / 缓存治理');

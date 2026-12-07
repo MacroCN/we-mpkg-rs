@@ -4,11 +4,14 @@ import android.content.Context;
 import android.content.res.AssetManager;
 import android.util.Log;
 
+import androidx.core.util.AtomicFile;
+
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
 
 /**
  * 把 assets/nodejs-project 解包到应用私有目录，并在线程里启动 libnode。
@@ -111,12 +114,13 @@ public final class NodeRunner {
         File cache = new File(projectDir(ctx), ".cache");
         if (!cache.exists() && !cache.mkdirs()) throw new IOException("无法创建 .cache 目录");
         File f = new File(cache, "settings.json");
+        AtomicFile af = new AtomicFile(f);
         org.json.JSONObject o = new org.json.JSONObject();
-        if (f.exists()) {
-            try {
-                o = new org.json.JSONObject(readText(f));
-            } catch (Exception ignored) { /* 旧的坏了就直接重建 */ }
-        }
+        // openRead 会在 base 缺失但 .bak 还在时先恢复备份；不能直接读 f，
+        // 否则上次写盘被中断后会把旧设置当成“没有设置”。
+        try (InputStream in = af.openRead()) {
+            o = new org.json.JSONObject(readText(in));
+        } catch (Exception ignored) { /* 没有旧设置或已损坏：按空设置重建 */ }
         String dir = downloadDir(ctx);
         String json;
         try {
@@ -125,8 +129,13 @@ public final class NodeRunner {
         } catch (org.json.JSONException e) {
             throw new IOException("写 settings.json 失败: " + e.getMessage());
         }
-        try (java.io.FileWriter w = new java.io.FileWriter(f, false)) {
-            w.write(json);
+        FileOutputStream out = af.startWrite();
+        try {
+            out.write(json.getBytes(StandardCharsets.UTF_8));
+            af.finishWrite(out);
+        } catch (Exception e) {
+            af.failWrite(out);
+            throw new IOException("写 settings.json 失败: " + e.getMessage(), e);
         }
         Log.i(TAG, "download cache dir = " + dir);
         ensureUiToken(cache);
@@ -195,14 +204,20 @@ public final class NodeRunner {
         f.delete();
     }
 
-    private static String readText(File f) throws IOException {
+    private static String readText(InputStream in) throws IOException {
         StringBuilder sb = new StringBuilder();
         try (java.io.BufferedReader r = new java.io.BufferedReader(
-                new java.io.InputStreamReader(new java.io.FileInputStream(f), "UTF-8"))) {
+                new java.io.InputStreamReader(in, StandardCharsets.UTF_8))) {
             String line;
             while ((line = r.readLine()) != null) sb.append(line).append('\n');
         }
         return sb.toString();
+    }
+
+    private static String readText(File f) throws IOException {
+        try (InputStream in = new java.io.FileInputStream(f)) {
+            return readText(in);
+        }
     }
 
     /**
