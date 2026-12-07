@@ -1,0 +1,9 @@
+we-mpkg-rs 3.2.21-beta.1
+
+测试版，验证 Android 17 设备上 HEVC 视频黑屏有声的问题。
+
+- 播放器从 Media3 1.4.1 升级到 1.11.1，补齐对新系统 MediaCodec 行为的兼容。
+- 开启 ExoPlayer 解码器回退：首选 HEVC 硬解初始化失败时自动尝试备用解码器，不再直接判为整条视频失败。
+- 视频播放失败时把 PlaybackException 的错误码和 cause 写入 app.log，导出诊断包即可看到具体原因。
+
+安装：arm64-v8a，覆盖安装会保留登录凭据。

@@ -78,8 +78,11 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
+import com.wempkg.app.Logx
 import com.wempkg.app.R
 import kotlin.math.cos
 import kotlin.math.sin
@@ -129,6 +132,7 @@ private tailrec fun Context.findActivity(): Activity? = when (this) {
 private fun redactToken(s: String): String =
     s.replace(Regex("([?&]token=)[^&\\s]+")) { m -> m.groupValues[1] + "***" }
 
+@androidx.annotation.OptIn(UnstableApi::class)
 @Composable
 fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
     val context = LocalContext.current
@@ -179,9 +183,12 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
         return "$b/api/play/$seg?id=" + URLEncoder.encode(item.id, "UTF-8") + tok
     }
 
-    // 视频播放器：先只播画面；音轨不行再补一个纯音频播放器
+    // 视频播放器：先只播画面；音轨不行再补一个纯音频播放器。
+    // 打开 decoder fallback：部分机型首选 HEVC 硬解初始化失败时，让 ExoPlayer 换备用解码器，
+    // 而不是直接把整条视频判死（随后静音切纯音频，用户只看到黑屏有声）。
     val video = remember {
-        ExoPlayer.Builder(context).build().apply {
+        val renderers = DefaultRenderersFactory(context).setEnableDecoderFallback(true)
+        ExoPlayer.Builder(context, renderers).build().apply {
             val mi = MediaItem.Builder().setUri(playUrl("video")).build()
             setMediaItem(mi)
             prepare()
@@ -508,10 +515,18 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
             }
 
             override fun onPlayerError(e: PlaybackException) {
+                val cause = e.cause
+                Logx.w(
+                    "player",
+                    "视频播放失败 code=${e.errorCode}/${e.errorCodeName}" +
+                        " cause=${cause?.javaClass?.simpleName}: " +
+                        redactToken(cause?.message ?: e.message ?: ""),
+                )
                 // 画面解不了（HEVC/10bit 之类）：静音视频，改播后端抽出来的纯音频
                 if (audioPlayer == null) {
                     val vol = volume
                     runCatching {
+                        Logx.w("player", "切换到纯音频兜底")
                         video.volume = 0f
                         val a = ExoPlayer.Builder(context).build().apply {
                             setMediaItem(MediaItem.Builder().setUri(playUrl("audio")).build())
