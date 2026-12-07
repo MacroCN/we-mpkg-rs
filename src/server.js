@@ -667,7 +667,7 @@ const server = http.createServer(async (req, res) => {
     if (pn === '/api/item') {
       let id;
       try { id = guard.assertItemId(u.searchParams.get('id')); } catch (e) { return json(res, 400, { error: e.message }); }
-      const item = await workshop.getItemDetail(id);
+      const item = await workshop.getItemDetail(id, { strict: u.searchParams.get('strict') === '1' });
       return json(res, 200, item);
     }
     // 视频壁纸在线播放：真正的取流在下载中心（共享那条 Steam 连接），这里只做转发。
@@ -940,7 +940,7 @@ const server = http.createServer(async (req, res) => {
       return;
     }
     // 请求本身有问题（畸形 JSON、id 不合法、body 过大）按自带状态码回，别一律报 500
-    if (e && e.statusCode) return json(res, e.statusCode, { error: e.message });
+    if (e && e.statusCode) return json(res, e.statusCode, { error: e.message, code: e.code || null });
     return json(res, 500, { error: e.message });
   }
 });

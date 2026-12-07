@@ -243,6 +243,8 @@ data class Job(
     val total: Long = 0,
     val packDone: Int = 0,
     val packTotal: Int = 0,
+    /** 工坊条目 id；旧任务可能为空 */
+    val itemId: String = "",
 )
 
 fun JSONObject.toJob(): Job {
@@ -267,5 +269,6 @@ fun JSONObject.toJob(): Job {
         total = p?.optLong("total", 0L) ?: 0L,
         packDone = p?.intOf("packDone") ?: 0,
         packTotal = p?.intOf("packTotal") ?: 0,
+        itemId = str("itemId"),
     )
 }
