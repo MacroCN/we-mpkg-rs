@@ -197,12 +197,11 @@ object BrowseStore {
 /** 详情缓存：同一张卡第二次点开秒开 */
 private val detailCache = HashMap<String, ShopItem>()
 
-/** 打开详情浮层；从任务页进来时顺带切回工坊 tab。 */
-fun openShopDetail(item: ShopItem, switchToWorkshop: Boolean = false, cache: Boolean = false) {
+/** 打开详情浮层；不切页签，关掉后回到当前页（任务页进来就回下载页）。 */
+fun openShopDetail(item: ShopItem, cache: Boolean = false) {
     if (item.id.isBlank()) return
     if (cache) detailCache[item.id] = item
     BrowseStore.historyOpen = false
-    if (switchToWorkshop) GlassBridge.requestedTab = 0
     GlassBridge.detailItem = item
 }
 
@@ -1401,6 +1400,7 @@ private fun SearchHistoryPanel(
     onOpen: (ViewedHistoryItem) -> Unit,
     onClear: () -> Unit,
 ) {
+    val enabled = BrowseHistory.enabled(LocalContext.current)
     val empty = searches.isEmpty() && viewed.isEmpty()
     Column(
         Modifier
@@ -1420,7 +1420,7 @@ private fun SearchHistoryPanel(
                 fontWeight = FontWeight.SemiBold,
                 modifier = Modifier.weight(1f),
             )
-            if (!empty) {
+            if (!empty && enabled) {
                 Text(
                     t("清空", "Clear"),
                     color = Glass.Blue,
@@ -1433,7 +1433,14 @@ private fun SearchHistoryPanel(
                 )
             }
         }
-        if (empty) {
+        if (!enabled) {
+            Text(
+                t("历史记录已关闭，可在「设置 → 隐私」中开启。", "History is off. Enable it in Settings → Privacy."),
+                color = Glass.InkFaint,
+                fontSize = 11.sp,
+                modifier = Modifier.padding(top = 8.dp),
+            )
+        } else if (empty) {
             Text(
                 t("搜索过的关键词、看过的壁纸会出现在这里", "Your recent searches and viewed wallpapers appear here"),
                 color = Glass.InkFaint,

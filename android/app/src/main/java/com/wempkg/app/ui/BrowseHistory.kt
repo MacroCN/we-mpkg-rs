@@ -33,8 +33,9 @@ object BrowseHistory {
     private const val PREFS = "browse_history"
     private const val KEY_SEARCH = "search"
     private const val KEY_VIEWED = "viewed"
+    private const val KEY_ENABLED = "enabled"
     private const val MAX_SEARCH = 10
-    private const val MAX_VIEWED = 20
+    private const val MAX_VIEWED = 10
 
     // Steam 工坊 id 一般是 9~10 位数字；纯数字输入至少 8 位才当 id，
     // 否则「2024」这种正常关键词会被误判成条目 id。
@@ -48,32 +49,51 @@ object BrowseHistory {
         return URL_ID.find(text)?.groupValues?.getOrNull(1)
     }
 
-    fun searches(context: Context): List<String> = runCatching {
-        val raw = prefs(context).getString(KEY_SEARCH, null) ?: return@runCatching emptyList()
-        val arr = JSONArray(raw)
-        (0 until arr.length()).mapNotNull { i ->
-            arr.optString(i).trim().takeIf { it.isNotEmpty() }
-        }.distinctBy { it.lowercase() }.take(MAX_SEARCH)
-    }.getOrDefault(emptyList())
+    /** 是否记录搜索和浏览历史；关闭时不读旧数据，并清空已有记录。 */
+    fun enabled(context: Context): Boolean = runCatching {
+        prefs(context).getBoolean(KEY_ENABLED, true)
+    }.getOrDefault(true)
 
-    fun viewed(context: Context): List<ViewedHistoryItem> = runCatching {
-        val raw = prefs(context).getString(KEY_VIEWED, null) ?: return@runCatching emptyList()
-        val arr = JSONArray(raw)
-        (0 until arr.length()).mapNotNull { i ->
-            val o = arr.optJSONObject(i) ?: return@mapNotNull null
-            val id = o.str("id")
-            if (id.isBlank()) return@mapNotNull null
-            ViewedHistoryItem(
-                id = id,
-                title = o.str("title"),
-                preview = o.str("preview"),
-                author = o.str("author"),
-                at = o.optLong("at", 0L),
-            )
-        }.distinctBy { it.id }.take(MAX_VIEWED)
-    }.getOrDefault(emptyList())
+    fun setEnabled(context: Context, enabled: Boolean) {
+        runCatching {
+            prefs(context).edit().putBoolean(KEY_ENABLED, enabled).apply()
+            if (!enabled) clear(context)
+        }
+    }
+
+    fun searches(context: Context): List<String> {
+        if (!enabled(context)) return emptyList()
+        return runCatching {
+            val raw = prefs(context).getString(KEY_SEARCH, null) ?: return@runCatching emptyList()
+            val arr = JSONArray(raw)
+            (0 until arr.length()).mapNotNull { i ->
+                arr.optString(i).trim().takeIf { it.isNotEmpty() }
+            }.distinctBy { it.lowercase() }.take(MAX_SEARCH)
+        }.getOrDefault(emptyList())
+    }
+
+    fun viewed(context: Context): List<ViewedHistoryItem> {
+        if (!enabled(context)) return emptyList()
+        return runCatching {
+            val raw = prefs(context).getString(KEY_VIEWED, null) ?: return@runCatching emptyList()
+            val arr = JSONArray(raw)
+            (0 until arr.length()).mapNotNull { i ->
+                val o = arr.optJSONObject(i) ?: return@mapNotNull null
+                val id = o.str("id")
+                if (id.isBlank()) return@mapNotNull null
+                ViewedHistoryItem(
+                    id = id,
+                    title = o.str("title"),
+                    preview = o.str("preview"),
+                    author = o.str("author"),
+                    at = o.optLong("at", 0L),
+                )
+            }.distinctBy { it.id }.take(MAX_VIEWED)
+        }.getOrDefault(emptyList())
+    }
 
     fun addSearch(context: Context, raw: String) {
+        if (!enabled(context)) return
         val text = raw.trim()
         if (text.isEmpty()) return
         val list = searches(context).toMutableList()
@@ -83,7 +103,7 @@ object BrowseHistory {
     }
 
     fun addViewed(context: Context, item: ShopItem) {
-        if (item.id.isBlank()) return
+        if (!enabled(context) || item.id.isBlank()) return
         val list = viewed(context).toMutableList()
         list.removeAll { it.id == item.id }
         list.add(
