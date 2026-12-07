@@ -23,6 +23,7 @@ const path = require('path');
 const { config } = require('./config');
 const securestore = require('./securestore');
 const logsafe = require('./logsafe');
+const { warnOnce } = require('./warn');
 
 const COOKIE_FILE = path.join(config.CACHE_DIR, 'webcookies.json');
 const TOKEN_FILE = path.join(config.CACHE_DIR, 'steam-token.json');
@@ -66,7 +67,10 @@ function writeCache(data) {
   try {
     securestore.writeJson(COOKIE_FILE, data);
     try { fs.chmodSync(COOKIE_FILE, 0o600); } catch { /* Windows 忽略 */ }
-  } catch { /* 缓存写不进去不影响功能 */ }
+  } catch (e) {
+    // 不影响本次会话，但下次要重新走 CM 换 cookie；留一行便于排查权限/磁盘问题
+    warnOnce('webcookie.write', 'Web 会话缓存写入失败，下次会重新登录', e);
+  }
 }
 
 function clear() {

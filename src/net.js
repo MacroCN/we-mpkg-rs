@@ -11,6 +11,7 @@ const { URL } = require('url');
 const fs = require('fs');
 const path = require('path');
 const { config, effectiveProxy } = require('./config');
+const guard = require('./guard');
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
 
@@ -301,7 +302,7 @@ async function request(urlStr, opts = {}) {
   // 显式传 proxy:null 可强制直连；本机回环地址一律直连（代理对 127.0.0.1 只会返回 502）
   let host = '';
   try { host = new URL(urlStr).hostname; } catch { host = ''; }
-  const loopback = host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
+  const loopback = guard.isLoopbackHost(host);
   const proxy = ('proxy' in opts) ? opts.proxy : (loopback ? null : currentProxy());
   let lastErr;
   for (let attempt = 0; attempt <= retries; attempt++) {

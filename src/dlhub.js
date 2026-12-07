@@ -11,12 +11,13 @@
 const fs = require('fs');
 const path = require('path');
 const http = require('http');
-const crypto = require('crypto');
 const { URL } = require('url');
 
 const configMod = require('./config');
 const { config, ensureDirs } = configMod;
 const guard = require('./guard');
+const { json, readBody } = require('./http-util');
+const safeEqual = guard.safeEqual;
 
 // /api/hub/ping 报的版本号直接取 package.json，避免改版本时漏改一处
 let PKG_VERSION = 'unknown';
@@ -32,12 +33,6 @@ const MAX_CONCURRENT = 3;
 let HUB_UI_TOKEN = '';
 function setUiToken(token) {
   HUB_UI_TOKEN = String(token || '');
-}
-
-function safeEqual(a, b) {
-  const x = Buffer.from(String(a || ''));
-  const y = Buffer.from(String(b || ''));
-  return x.length > 0 && x.length === y.length && crypto.timingSafeEqual(x, y);
 }
 
 function uiHeaders() {
@@ -620,17 +615,6 @@ function createHub(opts = {}) {
 
 // ---------------- HTTP ----------------
 
-function json(res, code, obj) {
-  // 请求体超限时 req 已被 destroy，这里的写操作不应该再把异常抛出去
-  if (res.writableEnded || res.destroyed) return;
-  const body = JSON.stringify(obj);
-  res.writeHead(code, {
-    'Content-Type': 'application/json; charset=utf-8',
-    'Cache-Control': 'no-store',
-  });
-  res.end(body);
-}
-
 /** 下载中心的写接口只接受同源请求，避免任意网页跨站操控本机队列 */
 function sameOriginRequest(req) {
   const origin = req.headers.origin;
@@ -644,31 +628,6 @@ function sameOriginRequest(req) {
   const site = req.headers['sec-fetch-site'];
   if (site && site !== 'same-origin' && site !== 'none') return false;
   return true;
-}
-
-function readBody(req) {
-  return new Promise((resolve, reject) => {
-    let size = 0;
-    let tooBig = false;
-    const chunks = [];
-    req.on('data', (c) => {
-      size += c.length;
-      if (!tooBig && size > 2 * 1024 * 1024) {
-        // 回 413 的同时继续把剩余字节读掉：半途停读会让连接上的请求体与响应错位，
-        // keep-alive 复用的下一个请求会被 RST。
-        tooBig = true;
-        const err = new Error('请求体过大');
-        err.statusCode = 413;
-        reject(err);
-        req.resume();
-      } else if (!tooBig) {
-        chunks.push(c);
-      }
-      if (size > 16 * 1024 * 1024) req.destroy();
-    });
-    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
-    req.on('error', reject);
-  });
 }
 
 function sendFile(res, file) {

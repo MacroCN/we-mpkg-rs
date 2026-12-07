@@ -172,4 +172,88 @@ public final class NetUrl {
             return false;
         }
     }
+
+    /** 去掉 IPv6 方括号、统一小写；只做字符串归一化，不做 DNS 解析 */
+    private static String normalizeHost(String host) {
+        String h = trim(host).toLowerCase();
+        if (h.startsWith("[") && h.endsWith("]") && h.length() > 2) {
+            h = h.substring(1, h.length() - 1);
+        }
+        return h;
+    }
+
+    private static boolean isIpv4Loopback(String host) {
+        String[] parts = host.split("\\.", -1);
+        if (parts.length != 4 || !"127".equals(parts[0])) return false;
+        for (String part : parts) {
+            if (part.isEmpty() || part.length() > 3) return false;
+            for (int i = 0; i < part.length(); i++) {
+                if (!Character.isDigit(part.charAt(i))) return false;
+            }
+            try {
+                if (Integer.parseInt(part) > 255) return false;
+            } catch (NumberFormatException e) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean isIpv6Loopback(String host) {
+        if ("::1".equals(host)) return true;
+        // IPv4-mapped：::ffff:127.x.y.z
+        if (host.startsWith("::ffff:")) {
+            return isIpv4Loopback(host.substring("::ffff:".length()));
+        }
+        // 展开形式：前 7 段全 0，最后一段是 1
+        String[] groups = host.split(":", -1);
+        if (groups.length != 8) return false;
+        for (int i = 0; i < 7; i++) {
+            if (!groups[i].matches("0+")) return false;
+        }
+        return groups[7].matches("0*1");
+    }
+
+    /**
+     * hostname / Host 头是否是回环地址。
+     *
+     * 必须是完整 host：127.0.0.1.evil.com、localhost.evil.com 都不能算本机。
+     * 这里只做字符串判定，不解析 DNS，避免把攻击者域名解析后误判。
+     */
+    public static boolean isLoopbackHost(String host) {
+        String h = normalizeHost(host);
+        if (h.isEmpty()) return false;
+        if ("localhost".equals(h)) return true;
+        if (isIpv4Loopback(h)) return true;
+        return isIpv6Loopback(h);
+    }
+
+    /** 0.0.0.0 / :: 是「监听所有网卡」的占位地址，不是回环，但对界面来说都指向本机服务 */
+    public static boolean isUnspecifiedHost(String host) {
+        String h = normalizeHost(host);
+        return "0.0.0.0".equals(h) || "::".equals(h);
+    }
+
+    /** 完整 base URL 是否指向回环；解析失败按「不是」处理 */
+    public static boolean isLoopbackBase(String input) {
+        String t = trim(input);
+        if (t.isEmpty()) return false;
+        try {
+            return isLoopbackHost(new URI(withScheme(t)).getHost());
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /** base URL 是否指向本机（回环，或 0.0.0.0 / :: 这种占位写法） */
+    public static boolean isSelfBase(String input) {
+        String t = trim(input);
+        if (t.isEmpty()) return false;
+        try {
+            String host = new URI(withScheme(t)).getHost();
+            return isLoopbackHost(host) || isUnspecifiedHost(host);
+        } catch (Exception e) {
+            return false;
+        }
+    }
 }
