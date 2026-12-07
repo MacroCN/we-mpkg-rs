@@ -193,6 +193,11 @@ object GlassBridge {
             detailId = null
             return true
         }
+        // API 33+ 的返回键走 MainActivity 自己注册的 OnBackInvokedCallback，不会经过 Compose BackHandler
+        if (BrowseStore.historyOpen) {
+            BrowseStore.historyOpen = false
+            return true
+        }
         return false
     }
 }
@@ -361,6 +366,7 @@ fun GlassApp(baseUrl: String, remoteMode: Boolean) {
         LaunchedEffect(pager.settledPage) {
             GlassBridge.navVisible = true
             GlassBridge.topBarVisible = true
+            BrowseStore.historyOpen = false
         }
         // 切页必须收起输入法：之前搜索框拿着焦点不放，滑到别的页键盘还杵在下面
         val focusManager = LocalFocusManager.current

@@ -1,6 +1,7 @@
 package com.wempkg.app.ui
 
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -84,6 +85,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
@@ -133,6 +135,8 @@ object BrowseStore {
     var page by mutableStateOf(1)
     var depth by mutableStateOf(1)
     var showFilters by mutableStateOf(false)
+    /** 搜索框下方的历史面板是否展开（顶栏和列表不在同一层，状态得共享） */
+    var historyOpen by mutableStateOf(false)
     var openGroups by mutableStateOf(setOf("Type", "Age Rating"))
     /**
      * 已勾选的筛选。key 是官方分组英文名，value 是官方 tag 英文名（requiredtags[] 只认这个名字），
@@ -192,6 +196,15 @@ object BrowseStore {
 
 /** 详情缓存：同一张卡第二次点开秒开 */
 private val detailCache = HashMap<String, ShopItem>()
+
+/** 打开详情浮层；从任务页进来时顺带切回工坊 tab。 */
+fun openShopDetail(item: ShopItem, switchToWorkshop: Boolean = false, cache: Boolean = false) {
+    if (item.id.isBlank()) return
+    if (cache) detailCache[item.id] = item
+    BrowseStore.historyOpen = false
+    if (switchToWorkshop) GlassBridge.requestedTab = 0
+    GlassBridge.detailItem = item
+}
 
 /** 年龄分级的官方分组名 / 默认勾选的官方 tag 名（/api/filters 返回的英文原名） */
 private const val AGE_GROUP = "Age Rating"
@@ -707,6 +720,7 @@ fun BrowseScreen() {
                 acc = 0
                 return@collect
             }
+            BrowseStore.historyOpen = false
             BrowseStore.scrollIndex = gridState.firstVisibleItemIndex
             val d = pos - last
             if ((acc > 0 && d < 0) || (acc < 0 && d > 0)) acc = 0
@@ -878,7 +892,7 @@ fun BrowseScreen() {
                                         }
                                     }
                                 },
-                                onClick = { GlassBridge.detailItem = item },
+                                onClick = { openShopDetail(item) },
                             )
                         }
                         // 底部尾巴：只提示 + 显示加载状态，滚到这里不自动加载（由上面的手势判定触发）
@@ -1073,7 +1087,96 @@ internal fun WorkshopFloatBar() {
     val store = BrowseStore
     val groups = BrowseStore.groups
     val picked = BrowseStore.picked
-    val onChange: () -> Unit = { BrowseStore.changedTick++ }
+    val onChange: () -> Unit = {
+        BrowseStore.historyOpen = false
+        BrowseStore.changedTick++
+    }
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val focus = LocalFocusManager.current
+    val keyboard = LocalSoftwareKeyboardController.current
+    var searchHistory by remember { mutableStateOf(BrowseHistory.searches(context)) }
+    var viewedHistory by remember { mutableStateOf(BrowseHistory.viewed(context)) }
+    var idSearchBusy by remember { mutableStateOf(false) }
+
+    fun refreshHistory() {
+        searchHistory = BrowseHistory.searches(context)
+        viewedHistory = BrowseHistory.viewed(context)
+    }
+
+    fun submit(rawInput: String) {
+        val raw = rawInput.trim()
+        if (raw.isEmpty()) {
+            BrowseStore.historyOpen = false
+            store.query = ""
+            store.page = 1
+            onChange()
+            return
+        }
+        val itemId = BrowseHistory.parseItemId(raw)
+        val term = itemId ?: raw
+        BrowseHistory.addSearch(context, term)
+        searchHistory = BrowseHistory.searches(context)
+        BrowseStore.historyOpen = false
+        focus.clearFocus()
+        keyboard?.hide()
+        if (itemId == null) {
+            store.text = raw
+            store.query = raw
+            store.page = 1
+            onChange()
+            return
+        }
+        // 纯数字 / 工坊链接：按 id 精确打开，不再走关键词检索
+        store.text = itemId
+        if (idSearchBusy) return
+        idSearchBusy = true
+        scope.launch {
+            try {
+                val res = runCatching { Api.get("/api/item?id=$itemId&strict=1") }.getOrNull()
+                val err = res?.str("error").orEmpty()
+                val item = res?.takeIf { err.isEmpty() && it.str("id").isNotBlank() }?.toShopItem()
+                if (item != null) {
+                    openShopDetail(item, cache = true)
+                } else if (res?.str("code") == "ITEM_LOOKUP_FAILED") {
+                    // Steam 查询失败（常见于代理没连上）：先开占位详情，详情页会继续补
+                    val fallback = ShopItem(
+                        id = itemId,
+                        title = "壁纸 $itemId",
+                        preview = "",
+                        author = "",
+                        description = "",
+                        subscriptions = 0,
+                        fileSize = 0L,
+                        tags = emptyList(),
+                    )
+                    openShopDetail(fallback, cache = false)
+                    Toast.makeText(
+                        context,
+                        t("Steam 查询失败，已打开占位详情", "Steam lookup failed — opening a placeholder"),
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                } else {
+                    Toast.makeText(
+                        context,
+                        err.ifEmpty { t("没有找到 ID $itemId", "No item found for ID $itemId") },
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                }
+            } finally {
+                idSearchBusy = false
+            }
+        }
+    }
+
+    LaunchedEffect(BrowseStore.historyOpen) {
+        if (BrowseStore.historyOpen) refreshHistory()
+    }
+    BackHandler(enabled = BrowseStore.historyOpen) {
+        BrowseStore.historyOpen = false
+        keyboard?.hide()
+    }
+
     // 玻璃板比底栏更实一档：底栏底下是卡片缩略图，透一点没关系；
     // 这里底下是标题和文件名，透上去字就叠成一团，所以 alpha 压高、blur 保持底栏那档
     LiquidGlass(
@@ -1108,12 +1211,28 @@ internal fun WorkshopFloatBar() {
                 SearchField(
                     modifier = Modifier.weight(1f),
                     value = store.text,
-                    onValueChange = { store.text = it },
-                    onSearch = {
-                        store.query = store.text
+                    onValueChange = { v ->
+                        store.text = v
+                        if (v.isEmpty()) {
+                            refreshHistory()
+                            BrowseStore.historyOpen = true
+                        } else {
+                            BrowseStore.historyOpen = false
+                        }
+                    },
+                    onOpenHistory = {
+                        refreshHistory()
+                        BrowseStore.historyOpen = true
+                    },
+                    onClear = {
+                        store.text = ""
+                        store.query = ""
                         store.page = 1
                         onChange()
+                        refreshHistory()
+                        BrowseStore.historyOpen = true
                     },
+                    onSearch = { submit(store.text) },
                 )
                 // 筛选键：玻璃板里的一块浅内嵌底，展开时染蓝
                 Row(
@@ -1121,7 +1240,10 @@ internal fun WorkshopFloatBar() {
                         .height(FloatFieldH)
                         .clip(RoundedCornerShape(50))
                         .background(if (store.showFilters) FloatInsetActive else FloatInset)
-                        .clickable { store.showFilters = !store.showFilters }
+                        .clickable {
+                            BrowseStore.historyOpen = false
+                            store.showFilters = !store.showFilters
+                        }
                         .padding(horizontal = 14.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -1136,8 +1258,38 @@ internal fun WorkshopFloatBar() {
                     )
                 }
             }
+            AnimatedVisibility(
+                visible = BrowseStore.historyOpen,
+                enter = expandVertically(
+                    animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing),
+                    expandFrom = Alignment.Top,
+                ) + fadeIn(tween(160)),
+                exit = shrinkVertically(
+                    animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing),
+                    shrinkTowards = Alignment.Top,
+                ) + fadeOut(tween(120)),
+            ) {
+                SearchHistoryPanel(
+                    searches = searchHistory,
+                    viewed = viewedHistory,
+                    onSearch = { s ->
+                        store.text = s
+                        submit(s)
+                    },
+                    onOpen = { v ->
+                        focus.clearFocus()
+                        keyboard?.hide()
+                        openShopDetail(v.toShopItem())
+                    },
+                    onClear = {
+                        BrowseHistory.clear(context)
+                        searchHistory = emptyList()
+                        viewedHistory = emptyList()
+                        Toast.makeText(context, t("历史记录已清空", "History cleared"), Toast.LENGTH_SHORT).show()
+                    },
+                )
+            }
             Spacer(Modifier.height(8.dp))
-            // 排序/时间范围：同一排胶囊，窄屏横向滚动，不再折成两行
             Row(
                 Modifier
                     .fillMaxWidth()
@@ -1239,6 +1391,133 @@ private val FloatInsetActive: Color get() = if (Glass.dark) Color(0x333482FF) el
 private val FloatBarRadius = 30.dp
 private val FloatFieldH = 44.dp
 
+/** 搜索历史/最近浏览：直接长在玻璃板里，跟随搜索行展开 */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun SearchHistoryPanel(
+    searches: List<String>,
+    viewed: List<ViewedHistoryItem>,
+    onSearch: (String) -> Unit,
+    onOpen: (ViewedHistoryItem) -> Unit,
+    onClear: () -> Unit,
+) {
+    val empty = searches.isEmpty() && viewed.isEmpty()
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .padding(top = 8.dp)
+            .heightIn(max = 300.dp)
+            .clip(RoundedCornerShape(16.dp))
+            .background(FloatInset)
+            .verticalScroll(rememberScrollState())
+            .padding(12.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                t("搜索与浏览历史", "Search & view history"),
+                color = Glass.Ink,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.weight(1f),
+            )
+            if (!empty) {
+                Text(
+                    t("清空", "Clear"),
+                    color = Glass.Blue,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(50))
+                        .clickable(onClick = onClear)
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                )
+            }
+        }
+        if (empty) {
+            Text(
+                t("搜索过的关键词、看过的壁纸会出现在这里", "Your recent searches and viewed wallpapers appear here"),
+                color = Glass.InkFaint,
+                fontSize = 11.sp,
+                modifier = Modifier.padding(top = 8.dp),
+            )
+        } else {
+            if (searches.isNotEmpty()) {
+                Text(
+                    t("最近搜索", "Recent searches"),
+                    color = Glass.InkFaint,
+                    fontSize = 10.sp,
+                    modifier = Modifier.padding(top = 10.dp, bottom = 6.dp),
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    searches.forEach { keyword ->
+                        GlassChoiceChip(
+                            keyword,
+                            selected = false,
+                            modifier = Modifier.widthIn(max = 190.dp),
+                            dense = true,
+                            solid = true,
+                        ) { onSearch(keyword) }
+                    }
+                }
+            }
+            if (viewed.isNotEmpty()) {
+                Text(
+                    t("最近浏览", "Recently viewed"),
+                    color = Glass.InkFaint,
+                    fontSize = 10.sp,
+                    modifier = Modifier.padding(top = 10.dp, bottom = 6.dp),
+                )
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    viewed.forEach { v ->
+                        Column(
+                            Modifier
+                                .width(84.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable { onOpen(v) },
+                        ) {
+                            Box(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .height(104.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(Glass.chipSolid),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                if (v.preview.isNotBlank()) {
+                                    AsyncImage(
+                                        model = v.preview,
+                                        contentDescription = v.title,
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier.fillMaxSize(),
+                                    )
+                                } else {
+                                    Text("WE", color = Glass.InkFaint, fontSize = 11.sp)
+                                }
+                            }
+                            Text(
+                                v.title.ifBlank { t("未命名壁纸", "Untitled") },
+                                color = Glass.InkDim,
+                                fontSize = 10.sp,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(top = 4.dp),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /** 搜索行：玻璃板上的一块内嵌输入条（外壳归整片玻璃，这里只画内容） */
 @OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
 @Composable
@@ -1246,6 +1525,8 @@ private fun SearchField(
     modifier: Modifier = Modifier,
     value: String,
     onValueChange: (String) -> Unit,
+    onOpenHistory: () -> Unit,
+    onClear: () -> Unit,
     onSearch: () -> Unit,
 ) {
     val focus = LocalFocusManager.current
@@ -1278,7 +1559,7 @@ private fun SearchField(
                 Box(Modifier.fillMaxWidth()) {
                     if (value.isEmpty()) {
                         Text(
-                            t("搜索名称 / 作者 / 关键词", "Search title, author, keyword…"),
+                            t("搜索名称 / 作者 / 关键词 / ID", "Search title, author, keyword, ID…"),
                             color = Glass.InkFaint,
                             fontSize = 13.5.sp,
                         )
@@ -1286,7 +1567,11 @@ private fun SearchField(
                     inner()
                 }
             },
-            modifier = Modifier.weight(1f),
+            modifier = Modifier
+                .weight(1f)
+                .onFocusChanged { state ->
+                    if (state.isFocused) onOpenHistory()
+                },
         )
         if (value.isNotEmpty()) {
             Box(
@@ -1295,7 +1580,7 @@ private fun SearchField(
                     .clip(RoundedCornerShape(50))
                     .clickable {
                         onValueChange("")
-                        onSearch()
+                        onClear()
                     },
                 contentAlignment = Alignment.Center,
             ) { GlassCloseIcon() }
@@ -1715,9 +2000,24 @@ fun ShopDetail(card: ShopItem, onClose: () -> Unit) {
     val scope = rememberCoroutineScope()
 
     LaunchedEffect(card.id) {
+        // 先用手里已有的摘要落一条浏览记录；后台补全详情后再更新一次预览/标题
+        BrowseHistory.addViewed(context, card)
         if (detailCache[card.id] == null) {
-            runCatching { Api.get("/api/item?id=${card.id}").toShopItem() }
-                .onSuccess { detailCache[card.id] = it; item = it }
+            val fetched = runCatching { Api.get("/api/item?id=${card.id}") }
+                .getOrNull()
+                ?.takeIf { it.str("error").isEmpty() && it.str("id").isNotBlank() }
+                ?.toShopItem()
+            if (fetched != null) {
+                // /api/item 在断网时会回一个「壁纸 <id>」占位；别用它盖掉列表/任务里已有的标题和预览
+                val merged = fetched.copy(
+                    title = if (fetched.title == "壁纸 ${card.id}" && card.title.isNotBlank()) card.title else fetched.title,
+                    preview = fetched.preview.ifBlank { card.preview },
+                    author = fetched.author.ifBlank { card.author },
+                )
+                detailCache[card.id] = merged
+                item = merged
+                BrowseHistory.addViewed(context, merged)
+            }
         }
         // 关掉详情只是停轮询，任务还在跑：重开时按 itemId 把进度接回来（网页版 restoreItemJob）
         val arr = runCatching { Api.get("/api/jobs").arrOf("jobs") }.getOrNull() ?: return@LaunchedEffect
