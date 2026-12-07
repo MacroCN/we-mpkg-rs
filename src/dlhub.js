@@ -788,6 +788,17 @@ function createServer({ hub, port = DEFAULT_PORT, host = '127.0.0.1', onShutdown
           return;
         }
       }
+      // 播放器报错后来问「能不能重排一份索引在头的副本」：先催满缓存，再本地重排
+      if (pn === '/api/hub/play/faststart' && req.method === 'GET') {
+        let id;
+        try { id = guard.assertItemId(u.searchParams.get('id')); } catch (e) { return json(res, 400, { error: e.message }); }
+        const vp = require('./videoplay');
+        try {
+          return json(res, 200, await vp.ensureFaststart(id));
+        } catch (e) {
+          return json(res, e.needLogin ? 401 : 502, { error: e.message, needLogin: !!e.needLogin });
+        }
+      }
       // 音频兜底：视频音轨平台解不了时，原生播放器来这里取「只含音轨」的 AAC；
       // 用内置 ffmpeg 抽（视频还没缓存完就先回 202，客户端过几秒再来）。
       if (pn === '/api/hub/play/audio' && (req.method === 'GET' || req.method === 'HEAD')) {

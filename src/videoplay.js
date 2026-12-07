@@ -52,6 +52,12 @@ const STALL_ROUNDS = 3;         // 连续几轮 sweep 一块都没补上就判�
 const SWEEP_MS = 5 * 60 * 1000;
 const OPEN_TIMEOUT_MS = 100 * 1000;   // 开播放会话总超时：覆盖「取详情 30s + 重连 30s + 再取 30s」+ 余量
 const DETAIL_TIMEOUT_MS = 30 * 1000;  // 单次取壁纸详情超时：Steam 正常 <30s，超了说明 CM 连接半死（socket 还在但不回包）
+// moov 在文件尾（非 faststart）的 mp4，播放器必须先去尾部读索引才肯开播。
+// 这一小段只要读到脏数据，解析出来的 sampleCount 就会是天文数字，
+// Media3 会照它去 new long[]/new byte[]，直接把堆打爆（真机上就是 ERROR_CODE_IO_UNSPECIFIED
+// 包着 OutOfMemoryError，随后静音切音频 → 黑屏有声）。文件不大时干脆本地重排成 faststart，
+// 索引挪到文件头，播放器只读开头那几块就能正常解析，彻底绕开尾部这条路径。
+const FASTSTART_MAX = 160 * 1024 * 1024; // 超过这个体积就不重排（几十秒的整文件读写不划算）
 
 const sessions = new Map();
 
@@ -174,6 +180,37 @@ function pickVideoFile(files) {
   const vids = (files || []).filter((f) => f && !isDirEntry(f) && isVideoName(f.filename));
   if (!vids.length) return null;
   return vids.slice().sort((a, b) => (Number(b.size) || 0) - (Number(a.size) || 0))[0];
+}
+
+/** 重排后的播放副本（moov 挪到文件头）；存在就优先播它 */
+function faststartPath(id) {
+  return path.join(playDir(id), 'video-play.mp4');
+}
+
+function statFile(p) {
+  try {
+    const st = fs.statSync(p);
+    if (st.isFile() && st.size > 0) return st;
+  } catch { /* 没有 */ }
+  return null;
+}
+
+/**
+ * 从文件头往前扫顶层 box，看 moov 是不是在 mdat 之前。
+ * 返回 true=faststart，false=moov 在 mdat 之后（或没扫到），null=读不出来。
+ */
+function moovBeforeMdat(head) {
+  let pos = 0;
+  for (let i = 0; i < 8; i++) {
+    if (pos + 8 > head.length) return null;
+    const size = head.readUInt32BE(pos);
+    const type = head.toString('latin1', pos + 4, pos + 8);
+    if (type === 'moov') return true;
+    if (type === 'mdat') return false;
+    if (size === 0 || size < 8) return null;
+    pos += size;
+  }
+  return null;
 }
 
 function readMeta(dir) {
@@ -485,6 +522,8 @@ async function openSession(id) {
       enqueueFullCache(s);
       // 已经「整份缓存」的老文件也要过一遍 sha：坏块剔掉重新下，别让花屏留在盘上
       if (s.complete) bgVerify(s);
+      // moov 在文件尾的视频顺手重排一份 faststart 副本，播起来就不用去读尾部索引
+      kickFaststart(s);
       return s;
     })
     .catch((e) => {
@@ -812,6 +851,8 @@ function drain(res) {
 /** 把 [start,end] 按分块边下边写出去 */
 async function streamRange(s, res, start, end, isClosed) {
   let pos = start;
+  let written = 0;
+  const expect = end - start + 1;
   let idx = chunkIndexAt(s.chunks, start);
   // 开门就把一批块排上：第一块还在路上时，后面几块已经在并行下载
   prefetch(s, idx, SEEK_AHEAD_CHUNKS, 1);
@@ -819,6 +860,23 @@ async function streamRange(s, res, start, end, isClosed) {
     const c = s.chunks[idx];
     if (!c) break;
     const key = String(c.offset);
+    // 空隙：分块表没覆盖到 pos（offset 断档）。以前会直接把下一块的数据写到 pos 上，
+    // 整条流的字节就此错位 —— 播放器读到的 moov 是错的，解析出天文 sampleCount 直接 OOM。
+    // 现在宁可补零保持偏移不变，并把这件事记进日志，也不许静默错位。
+    if (pos < c.offset) {
+      const gap = Math.min(end + 1, c.offset) - pos;
+      if (gap > 0) {
+        const pad = Buffer.alloc(gap);
+        if (!res.write(pad)) await drain(res);
+        written += gap;
+        pos = c.offset;
+        const msg = `拉流补偿：分块覆盖有 ${gap} 字节空隙（${pos - gap}-${pos - 1}），按零填充保持偏移`;
+        s.lastError = msg;
+        if (s.log) s.log(msg);
+        if (s.diag) s.diag.push(msg);
+        prefetch(s, idx, READAHEAD_CHUNKS, 1);
+      }
+    }
     if (!s.done.has(key)) await ensureChunk(s, c, 1);
     prefetch(s, idx + 1, READAHEAD_CHUNKS, 1);
     const chunkBuf = await readChunkVerified(s, c);
@@ -827,10 +885,18 @@ async function streamRange(s, res, start, end, isClosed) {
     const from = Math.max(pos, c.offset) - c.offset;
     const to = Math.min(end, c.offset + c.size - 1) - c.offset;
     if (to >= from) {
-      if (!res.write(chunkBuf.subarray(from, to + 1))) await drain(res);
+      const slice = chunkBuf.subarray(from, to + 1);
+      if (!res.write(slice)) await drain(res);
+      written += slice.length;
       pos = c.offset + to + 1;
     }
     idx += 1;
+  }
+  if (written !== expect && !isClosed()) {
+    const msg = `拉流字节数不符：应发 ${expect}，实发 ${written}（分块 ${s.chunks.length} 个，size=${s.size}）`;
+    s.lastError = msg;
+    if (s.log) s.log(msg);
+    if (s.diag) s.diag.push(msg);
   }
 }
 
@@ -867,6 +933,10 @@ async function readChunkVerified(s, c) {
 async function serveMedia(id, req, res) {
   const s = await openSession(id);
   s.lastTouch = Date.now();
+  // 有 faststart 副本就直接读本地整份文件：字节完全可控，不再依赖「按分块拼流」
+  const fast = faststartPath(id);
+  if (statFile(fast)) return serveFileRange(req, res, fast, mimeOf(s.fileRel));
+  kickFaststart(s);
   const total = s.size;
   const range = parseRange(req.headers.range, total);
   if (range === 'bad') {
@@ -937,8 +1007,112 @@ async function bgVerify(s) {
   }
 }
 
+// ---------- faststart 重排：moov 在文件尾的视频，先在本地把索引挪到文件头 ----------
+// 背景：moov 在尾部的 mp4，播放器开播前必须先读文件最后那几十 KB。
+// 尾部这段只要拿到的字节不对（节点回脏数据、范围算错、分块覆盖有空隙），
+// 解析出来的 sampleCount 就会是天文数字，Media3 照它去分配 → OutOfMemoryError，
+// 界面表现就是「有声音、没画面」。小文件直接在本地重排一遍，播放器只读文件头就够，
+// 这条路径彻底不存在。
+const faststartJobs = new Map();
+
+function kickFaststart(s) {
+  if (!s || s.faststartChecked) return;
+  s.faststartChecked = true;
+  prepareFaststart(s).catch(() => {});
+}
+
+async function prepareFaststart(s) {
+  const key = String(s.id);
+  if (faststartJobs.has(key)) return false;
+  if (statFile(faststartPath(s.id))) return true;
+  if (!s.complete || !(s.size > 0) || s.size > FASTSTART_MAX) return false;
+  faststartJobs.set(key, true);
+  try {
+    const head = await readAt(s, 0, Math.min(4096, s.size)).catch(() => null);
+    const fast = head ? moovBeforeMdat(head) : null;
+    if (fast === true) {
+      s.noFaststartNeeded = true;
+      if (s.log) s.log('faststart：moov 已在文件头，不需要重排');
+      return false;
+    }
+    if (s.log) s.log(`faststart：moov 在 mdat 之后（判定=${fast}），开始本地重排`);
+    const ok = await runFaststartRemux(s, faststartPath(s.id));
+    if (ok) {
+      if (s.diag) s.diag.push('播放源：已重排为 faststart 副本');
+      if (s.log) s.log('faststart 重排完成，后续播放走本地副本');
+    } else if (s.log) {
+      s.log('faststart 重排失败，继续用原始 mp4 边下边播');
+    }
+    return ok;
+  } finally {
+    faststartJobs.delete(key);
+  }
+}
+
+/** 只用本地文件重排，不联网：-c copy 不重编码，几 MB 的壁纸几百毫秒 */
+function runFaststartRemux(s, out) {
+  return new Promise((resolve) => {
+    const tmp = `${out}.${Date.now()}.tmp`;
+    let cp = null;
+    try {
+      const videoMod = require('./video');
+      const ffmpeg = videoMod.findFfmpeg();
+      if (!ffmpeg) return resolve(false);
+      cp = require('child_process').spawn(ffmpeg, [
+        ...(videoMod.INPUT_GUARD || []),
+        '-y', '-loglevel', 'error',
+        '-i', s.filePath,
+        '-map', '0:v:0', '-map', '0:a?',
+        '-c', 'copy',
+        '-movflags', '+faststart',
+        '-f', 'mp4', tmp,
+      ], { windowsHide: true, timeout: 120 * 1000 });
+    } catch { return resolve(false); }
+    const fail = () => {
+      try { fs.rmSync(tmp, { force: true }); } catch { /* ignore */ }
+      resolve(false);
+    };
+    cp.on('error', fail);
+    cp.on('close', (code) => {
+      if (code !== 0) return fail();
+      try {
+        if (!fs.statSync(tmp).size) return fail();
+        fs.renameSync(tmp, out);
+        resolve(true);
+      } catch { fail(); }
+    });
+  });
+}
+
+/**
+ * GET /api/play/faststart?id=…
+ * 播放器报错后客户端来问「能不能重排一份索引在头的副本」：
+ * 未缓存完整就先催后台补块（preparing），齐了立刻开始重排。
+ */
+async function ensureFaststart(id) {
+  const s = await openSession(id);
+  s.lastTouch = Date.now();
+  enqueueFullCache(s);
+  const has = !!statFile(faststartPath(id));
+  if (!s.complete) {
+    return {
+      ok: false, preparing: true, reason: 'cache-incomplete',
+      size: s.size, bytes: Math.min(s.bytesDone, s.size),
+    };
+  }
+  if (!has) prepareFaststart(s).catch(() => {});
+  return {
+    ok: true,
+    preparing: !has && !s.noFaststartNeeded && !!(s.size <= FASTSTART_MAX),
+    serve: has ? 'faststart' : 'raw',
+    noFaststart: !!s.noFaststartNeeded,
+    size: s.size,
+  };
+}
+
 /** 给页面用的状态摘要 */
 function metaOf(s) {
+  const hasFast = !!statFile(faststartPath(s.id));
   return {
     ok: true,
     id: s.id,
@@ -953,6 +1127,10 @@ function metaOf(s) {
     log: (s.logLines || []).slice(-12),
     diag: (s.diag || []).slice(-3),
     file: s.fileRel || '',
+    // 播放源：faststart 副本（本地整份、索引在头）优先；没有才继续边下边播原始 mp4
+    serve: hasFast ? 'faststart' : 'raw',
+    faststart: hasFast,
+    noFaststart: !!s.noFaststartNeeded,
   };
 }
 
@@ -1141,7 +1319,7 @@ function cacheList() {
     let bytes = 0;
     let meta = {};
     try { meta = JSON.parse(fs.readFileSync(path.join(dir, 'meta.json'), 'utf8')); } catch { /* ignore */ }
-    for (const f of ['video.mp4', 'audio.m4a', 'meta.json']) {
+    for (const f of ['video.mp4', 'audio.m4a', 'video-play.mp4', 'meta.json']) {
       try { bytes += fs.statSync(path.join(dir, f)).size; } catch { /* ignore */ }
     }
     // 稀疏文件的 st.size 是逻辑长度（预分配过），真实占用要看「下完的分块」加总
@@ -1185,4 +1363,5 @@ module.exports = {
   openSession, getSession, serveMedia, metaOf, closeSession,
   pickVideoFile, parseRange, playDir, normalizeChunks,
   serveAudioFallback, cacheList, clearCache, pauseSession, resumeSession,
+  ensureFaststart, faststartPath,
 };

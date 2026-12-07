@@ -92,6 +92,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.net.URLEncoder
 import kotlin.math.abs
 import kotlin.math.hypot
@@ -196,6 +197,11 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
         }
     }
     var audioPlayer by remember { mutableStateOf<ExoPlayer?>(null) }
+
+    // 画面起不来时先问后端能不能重排一份「索引在文件头」的副本，重试一次；
+    // 修不上（文件太大 / moov 本来就在头）才退回纯音频兜底。
+    var recoveryTries by remember { mutableStateOf(0) }
+
 
     /** 彻底停播（退到后台 / 关掉小窗时用）：停 ExoPlayer，音频兜底也停 */
     fun stopAllPlayback() {
@@ -500,6 +506,82 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
         bump(if (immersive) t("全屏", "Fullscreen") else t("显示系统栏", "Show system bars"))
     }
 
+    /** 纯音频兜底：画面彻底修不了时至少保住声音 */
+    fun startAudioFallback(reason: String) {
+        if (audioPlayer != null) {
+            error = t("播放失败：", "Playback failed: ") + reason
+            return
+        }
+        runCatching {
+            Logx.w("player", "切换到纯音频兜底：$reason")
+            val vol = volume
+            video.volume = 0f
+            val a = ExoPlayer.Builder(context).build().apply {
+                setMediaItem(MediaItem.Builder().setUri(playUrl("audio")).build())
+                prepare()
+                playWhenReady = true
+                volume = vol
+            }
+            audioPlayer = a
+        }.onFailure { error = t("播放失败：", "Playback failed: ") + reason }
+    }
+
+    /**
+     * 画面加载失败后的补救：让后端把 moov 挪到文件头（faststart 副本），换源重试一次。
+     *
+     * 边下边播时，moov 在文件尾的 mp4 必须先去读文件最后那几十 KB 的索引才算得清时长/关键帧；
+     * 那一段只要拿到的字节不对，Media3 解析出的 sampleCount 就是天文数字（真机日志里是
+     * 2147483672 字节的分配），直接 OutOfMemoryError —— 界面上就是「有声音、没画面」。
+     * 重排一份索引在头的本地副本后，播放器只读开头几块就能正常解析，这条坑就绕开了。
+     */
+    fun tryFaststartRetry(onGiveUp: () -> Unit) {
+        scope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                val deadline = System.currentTimeMillis() + 30_000
+                while (System.currentTimeMillis() < deadline) {
+                    val r = runCatching {
+                        Api.get("/api/play/faststart?id=" + URLEncoder.encode(item.id, "UTF-8"))
+                    }.getOrNull()
+                    if (r != null) {
+                        val serve = r.str("serve")
+                        if (serve == "faststart") {
+                            Logx.w("player", "后端已重排 faststart 副本，换源重试")
+                            return@withContext true
+                        }
+                        if (r.optBoolean("noFaststart", false)) {
+                            Logx.w("player", "moov 已在文件头，重排帮不上这个失败")
+                            return@withContext false
+                        }
+                        if (!r.optBoolean("preparing", true) && serve == "raw") {
+                            Logx.w("player", "后端未能重排 faststart（preparing=false, serve=raw）")
+                            return@withContext false
+                        }
+                    }
+                    delay(2000)
+                }
+                Logx.w("player", "等 faststart 重排超时")
+                false
+            }
+            if (!ok) {
+                onGiveUp()
+                return@launch
+            }
+            recoveryTries += 1
+            buffering = true
+            error = null
+            val applied = runCatching {
+                video.setMediaItem(MediaItem.Builder().setUri(playUrl("video") + "&retry=" + recoveryTries).build())
+                video.prepare()
+                video.playWhenReady = true
+            }.isSuccess
+            if (applied) {
+                bump(t("已重排索引，重新加载画面", "Index rebuilt, reloading"))
+            } else {
+                onGiveUp()
+            }
+        }
+    }
+
     DisposableEffect(Unit) {
         val listener = object : Player.Listener {
             override fun onPlaybackStateChanged(state: Int) {
@@ -516,30 +598,18 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
 
             override fun onPlayerError(e: PlaybackException) {
                 val cause = e.cause
+                val msg = redactToken(cause?.message ?: e.message ?: "")
                 Logx.w(
                     "player",
                     "视频播放失败 code=${e.errorCode}/${e.errorCodeName}" +
-                        " cause=${cause?.javaClass?.simpleName}: " +
-                        redactToken(cause?.message ?: e.message ?: ""),
+                        " cause=${cause?.javaClass?.simpleName}: $msg",
                 )
-                // 画面解不了（HEVC/10bit 之类）：静音视频，改播后端抽出来的纯音频
-                if (audioPlayer == null) {
-                    val vol = volume
-                    runCatching {
-                        Logx.w("player", "切换到纯音频兜底")
-                        video.volume = 0f
-                        val a = ExoPlayer.Builder(context).build().apply {
-                            setMediaItem(MediaItem.Builder().setUri(playUrl("audio")).build())
-                            prepare()
-                            playWhenReady = true
-                            volume = vol
-                        }
-                        audioPlayer = a
-                    }.onFailure {
-                        error = t("播放失败：", "Playback failed: ") + redactToken(e.message ?: "")
-                    }
+                // 真机上这类失败基本都是「解析尾部 moov 时算出一个天文 sampleCount 然后 OOM」，
+                // 跟解码器无关：先让后端重排一份索引在头的副本重试一次，修不了再退纯音频。
+                if (recoveryTries == 0) {
+                    tryFaststartRetry { startAudioFallback(msg) }
                 } else {
-                    error = t("播放失败：", "Playback failed: ") + redactToken(e.message ?: "")
+                    startAudioFallback(msg)
                 }
             }
         }
