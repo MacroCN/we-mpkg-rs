@@ -196,6 +196,45 @@ function statFile(p) {
   return null;
 }
 
+/** 用 mp4check 自检一个磁盘文件（副本可能是从坏缓存重排出来的，不能盲信） */
+async function inspectPath(p) {
+  const st = statFile(p);
+  if (!st) return null;
+  const fh = await fsp.open(p, 'r');
+  try {
+    return await require('./mp4check').inspectFile(async (pos, len) => {
+      const n = Math.max(0, Math.min(len, st.size - pos));
+      if (!n) return Buffer.alloc(0);
+      const b = Buffer.alloc(n);
+      const r = await fh.read(b, 0, n, pos);
+      return b.subarray(0, r.bytesRead);
+    }, st.size);
+  } finally {
+    await fh.close().catch(() => {});
+  }
+}
+
+/**
+ * 这份 faststart 副本能不能直接播：会话里只判一次。
+ * 副本是从「当时的缓存」重排出来的，缓存后来修过块、或者重排时源文件还没写全，
+ * 副本就可能是一份同样坏的索引 —— 盲信它会永久复现同一处 OOM。
+ */
+async function copyUsable(s, fast) {
+  if (!statFile(fast)) return false;
+  if (s.copyChecked === 'ok') return true;
+  if (s.copyChecked === 'bad') return false;
+  const ins = await inspectPath(fast).catch(() => null);
+  if (ins && ins.ok && !ins.skipped) {
+    s.copyChecked = 'ok';
+    return true;
+  }
+  try { fs.rmSync(fast, { force: true }); } catch { /* ignore */ }
+  s.copyChecked = 'bad';
+  s.noFaststartNeeded = false;
+  if (s.log) s.log(`faststart 副本自检未通过（${(ins && ins.reason) || '读不出来'}），已删除，改回原始 mp4`);
+  return false;
+}
+
 /**
  * 从文件头往前扫顶层 box，看 moov 是不是在 mdat 之前。
  * 返回 true=faststart，false=moov 在 mdat 之后（或没扫到），null=读不出来。
@@ -346,6 +385,9 @@ async function setupFromFile(s, file, manifestId, servers, client) {
   s.containerReason = '';
   s.inspectResult = null;
   s.inspectStamp = '';
+  s.noFaststartNeeded = false;
+  s.copyChecked = '';
+  s.serveMode = '';
   s.client = client;
   s.servers = servers;
   s.picker = new (require('./cdn').ServerPicker)(servers);
@@ -492,7 +534,11 @@ async function openSession(id) {
     // 上次关掉播放页时暂停过补块，重新进来接着补
     if (cur.paused) { cur.paused = false; enqueueFullCache(cur); }
     // 缓存已齐但还没有 faststart 副本（比如上次没走到关页那步）：这次打开顺手补一份
-    if (cur.complete) kickFaststart(cur);
+    // 延后几秒再排，别跟「首帧要用的前几个分块」抢磁盘和 CPU
+    if (cur.complete) {
+      const t = setTimeout(() => kickFaststart(cur), 5000);
+      if (t.unref) t.unref();
+    }
     return cur;
   }
   if (cur && cur.opening) return cur.opening;
@@ -519,6 +565,8 @@ async function openSession(id) {
     // 环形缓冲：只留最近 12 条，给播放页显示用
     s.logLines.push(`${new Date().toTimeString().slice(0, 8)} ${line}`);
     if (s.logLines.length > 20) s.logLines.shift();
+    // 同时写进 node.log：诊断包里只有这份日志，页面日志会随页面关掉就没了
+    try { console.log(`[play ${s.id}] ${line}`); } catch { /* ignore */ }
   };
   s.state = 'opening';
   s.lastTouch = Date.now();
@@ -536,8 +584,12 @@ async function openSession(id) {
         inspectCache(s).catch(() => {});
         bgVerify(s);
       }
-      // moov 在文件尾的视频顺手重排一份 faststart 副本，播起来就不用去读尾部索引
-      kickFaststart(s);
+      // moov 在文件尾的视频顺手重排一份 faststart 副本，播起来就不用去读尾部索引。
+      // 延后几秒：首帧还在等前几个分块，别让 ffmpeg 这时候跟它抢磁盘。
+      {
+        const t = setTimeout(() => kickFaststart(s), 5000);
+        if (t.unref) t.unref();
+      }
       return s;
     })
     .catch((e) => {
@@ -957,7 +1009,22 @@ async function serveMedia(id, req, res) {
   s.lastTouch = Date.now();
   // 有 faststart 副本就直接读本地整份文件：字节完全可控，不再依赖「按分块拼流」
   const fast = faststartPath(id);
-  if (statFile(fast)) return serveFileRange(req, res, fast, mimeOf(s.fileRel));
+  // 播放源在一个会话里只认一次，中途不再改主意：
+  // 副本的索引在文件头、mdat 整体后移，跟原始 mp4 的字节位置不一样；播放器手里还按
+  // 上一份文件算偏移，一旦在播到一半时换源，它读到的就是别的 box，甚至把 mdat 里的
+  // 随机字节当成 stsz 的样本数（真机上就是 8×0x10000003 ≈ 2GB 的分配直接 OOM）。
+  if (!s.serveMode) {
+    s.serveMode = (await copyUsable(s, fast)) ? 'faststart' : 'raw';
+    if (s.log) {
+      s.log(`播放源：${s.serveMode === 'faststart' ? 'faststart 副本（索引在文件头）' : '原始 mp4 分块流'}`);
+    }
+  }
+  if (s.serveMode === 'faststart') {
+    if (statFile(fast)) return serveFileRange(req, res, fast, mimeOf(s.fileRel));
+    // 副本中途被清掉了：本会话退回原始流，不再来回切
+    s.serveMode = 'raw';
+    s.copyChecked = '';
+  }
   // 没有重排副本、但缓存已齐：先自检容器，样本表与文件长度对不上就拒发
   if (s.complete) {
     const ins = await inspectCache(s).catch(() => null);
@@ -972,6 +1039,11 @@ async function serveMedia(id, req, res) {
   }
   const start = range ? range.start : 0;
   const end = range ? range.end : total - 1;
+  // 头几条 Range 记进日志：出问题时能看出播放器到底在要哪一段、我们给了哪一段
+  if (s.log && (s.reqLog || 0) < 6) {
+    s.reqLog = (s.reqLog || 0) + 1;
+    s.log(`Range ${start}-${end}${range ? '' : '（整份）'}`);
+  }
   // 「等很久才开始播」要靠这条日志定位：首个字节迟迟不发，是等分块还是等自检一目了然
   let firstLogged = false;
   const noteFirstByte = () => {
@@ -1171,6 +1243,7 @@ async function prepareFaststart(s) {
     if (s.log) s.log(`faststart：moov 在 mdat 之后（判定=${fast}），开始本地重排`);
     const ok = await runFaststartRemux(s, faststartPath(s.id));
     if (ok) {
+      s.copyChecked = '';
       if (s.diag) s.diag.push('播放源：已重排为 faststart 副本');
       if (s.log) s.log('faststart 重排完成，后续播放走本地副本');
     } else if (s.log) {
@@ -1242,10 +1315,15 @@ async function ensureFaststart(id) {
     };
   }
   if (!has) prepareFaststart(s).catch(() => {});
+  // 副本必须自检通过才认（重排可能产出同样坏的索引），不通过就删掉继续走原始流
+  const usable = await copyUsable(s, faststartPath(id));
+  // 客户端收到 serve=faststart 会重新 prepare 一份新媒体项，等于从头开播，
+  // 这时候放开「一会话一源」的锁是安全的；还在播的旧加载已经死了。
+  if (usable) s.serveMode = 'faststart';
   return {
     ok: true,
-    preparing: !has && !s.noFaststartNeeded && !!(s.size <= FASTSTART_MAX),
-    serve: has ? 'faststart' : 'raw',
+    preparing: !usable && !s.noFaststartNeeded && !!(s.size <= FASTSTART_MAX),
+    serve: usable ? 'faststart' : 'raw',
     noFaststart: !!s.noFaststartNeeded,
     size: s.size,
   };
@@ -1269,7 +1347,7 @@ function metaOf(s) {
     diag: (s.diag || []).slice(-3),
     file: s.fileRel || '',
     // 播放源：faststart 副本（本地整份、索引在头）优先；没有才继续边下边播原始 mp4
-    serve: hasFast ? 'faststart' : 'raw',
+    serve: s.serveMode || (hasFast ? 'faststart' : 'raw'),
     faststart: hasFast,
     noFaststart: !!s.noFaststartNeeded,
     // 容器自检结果：null=还没查完（或还没缓存齐），false 时页面直接显示原因
@@ -1436,6 +1514,9 @@ function pauseSession(id) {
   if (!s) return false;
   s.paused = true;
   if (s.pend) s.pend.clear();
+  // 页面关了，这次「固定播放源」的会话结束：下次打开重新按当时的文件情况选源
+  s.serveMode = '';
+  s.reqLog = 0;
   // 播放页关了、流也停了：这时候再重排 faststart 副本，不会跟播放抢磁盘，
   // 下次打开直接读索引在文件头的本地副本。
   if (s.complete) kickFaststart(s);
