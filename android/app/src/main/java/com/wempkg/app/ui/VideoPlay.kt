@@ -78,8 +78,11 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
+import com.wempkg.app.Logx
 import com.wempkg.app.R
 import kotlin.math.cos
 import kotlin.math.sin
@@ -89,6 +92,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.net.URLEncoder
 import kotlin.math.abs
 import kotlin.math.hypot
@@ -129,6 +133,7 @@ private tailrec fun Context.findActivity(): Activity? = when (this) {
 private fun redactToken(s: String): String =
     s.replace(Regex("([?&]token=)[^&\\s]+")) { m -> m.groupValues[1] + "***" }
 
+@androidx.annotation.OptIn(UnstableApi::class)
 @Composable
 fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
     val context = LocalContext.current
@@ -179,9 +184,12 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
         return "$b/api/play/$seg?id=" + URLEncoder.encode(item.id, "UTF-8") + tok
     }
 
-    // 视频播放器：先只播画面；音轨不行再补一个纯音频播放器
+    // 视频播放器：先只播画面；音轨不行再补一个纯音频播放器。
+    // 打开 decoder fallback：部分机型首选 HEVC 硬解初始化失败时，让 ExoPlayer 换备用解码器，
+    // 而不是直接把整条视频判死（随后静音切纯音频，用户只看到黑屏有声）。
     val video = remember {
-        ExoPlayer.Builder(context).build().apply {
+        val renderers = DefaultRenderersFactory(context).setEnableDecoderFallback(true)
+        ExoPlayer.Builder(context, renderers).build().apply {
             val mi = MediaItem.Builder().setUri(playUrl("video")).build()
             setMediaItem(mi)
             prepare()
@@ -189,6 +197,11 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
         }
     }
     var audioPlayer by remember { mutableStateOf<ExoPlayer?>(null) }
+
+    // 画面起不来时先问后端能不能重排一份「索引在文件头」的副本，重试一次；
+    // 修不上（文件太大 / moov 本来就在头）才退回纯音频兜底。
+    var recoveryTries by remember { mutableStateOf(0) }
+
 
     /** 彻底停播（退到后台 / 关掉小窗时用）：停 ExoPlayer，音频兜底也停 */
     fun stopAllPlayback() {
@@ -493,6 +506,108 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
         bump(if (immersive) t("全屏", "Fullscreen") else t("显示系统栏", "Show system bars"))
     }
 
+    /**
+     * 纯音频兜底：画面彻底修不了时至少保住声音。
+     * showError=true 时同时把原因显示出来 —— 否则就是「黑屏、有声、没提示」，用户只能猜。
+     */
+    fun startAudioFallback(reason: String, showError: Boolean = false) {
+        val text = t("播放失败：", "Playback failed: ") + reason
+        if (audioPlayer != null) {
+            error = text
+            return
+        }
+        runCatching {
+            Logx.w("player", "切换到纯音频兜底：$reason")
+            val vol = volume
+            video.volume = 0f
+            val a = ExoPlayer.Builder(context).build().apply {
+                setMediaItem(MediaItem.Builder().setUri(playUrl("audio")).build())
+                prepare()
+                playWhenReady = true
+                volume = vol
+            }
+            audioPlayer = a
+            if (showError) error = text
+        }.onFailure { error = text }
+    }
+
+    /** 异常链里是否出现过 OutOfMemoryError：Loader 会把任意 Error 包进 UnexpectedLoaderException */
+    fun causedByOom(t: Throwable?): Boolean {
+        var cur = t
+        var depth = 0
+        while (cur != null && depth < 8) {
+            if (cur is OutOfMemoryError) return true
+            cur = cur.cause
+            depth += 1
+        }
+        return false
+    }
+
+    /**
+     * 画面加载失败后的补救：让后端把 moov 挪到文件头（faststart 副本），换源重试一次。
+     *
+     * 边下边播时，moov 在文件尾的 mp4 必须先去读文件最后那几十 KB 的索引才算得清时长/关键帧；
+     * 那一段只要拿到的字节不对，Media3 解析出的 sampleCount 就是天文数字（真机日志里是
+     * 2147483672 字节的分配），直接 OutOfMemoryError —— 界面上就是「有声音、没画面」。
+     * 重排一份索引在头的本地副本后，播放器只读开头几块就能正常解析，这条坑就绕开了。
+     */
+    fun tryFaststartRetry(force: Boolean = false, onGiveUp: (String?) -> Unit) {
+        scope.launch {
+            val res = withContext(Dispatchers.IO) {
+                // 强制重排要等整份缓存补齐（大视频几十秒），给 120 秒；平时 30 秒够
+                val deadline = System.currentTimeMillis() + (if (force) 120_000 else 30_000)
+                val url = "/api/play/faststart?id=" + URLEncoder.encode(item.id, "UTF-8") +
+                    (if (force) "&force=1" else "")
+                while (System.currentTimeMillis() < deadline) {
+                    val r = runCatching {
+                        Api.get(url)
+                    }.getOrNull()
+                    if (r != null) {
+                        // 后端容器自检判定「样本表与文件长度不自洽」：重排没有意义，直接给原因
+                        if (r.optBoolean("containerBad", false)) {
+                            val why = r.str("reason")
+                            Logx.w("player", "后端容器自检未通过：$why")
+                            return@withContext Pair(false, if (why.isEmpty()) null else why)
+                        }
+                        val serve = r.str("serve")
+                        if (serve == "faststart") {
+                            Logx.w("player", "后端已重排 faststart 副本，换源重试")
+                            return@withContext Pair(true, null)
+                        }
+                        if (!force && r.optBoolean("noFaststart", false)) {
+                            Logx.w("player", "moov 已在文件头，重排帮不上这个失败")
+                            return@withContext Pair(false, null)
+                        }
+                        if (!r.optBoolean("preparing", true) && serve == "raw") {
+                            Logx.w("player", "后端未能重排 faststart（preparing=false, serve=raw）")
+                            return@withContext Pair(false, null)
+                        }
+                    }
+                    delay(2000)
+                }
+                Logx.w("player", "等 faststart 重排超时")
+                Pair(false, null)
+            }
+            if (!res.first) {
+                onGiveUp(res.second)
+                return@launch
+            }
+            recoveryTries += 1
+            buffering = true
+            error = null
+            val applied = runCatching {
+                video.setMediaItem(MediaItem.Builder().setUri(playUrl("video") + "&retry=" + recoveryTries).build())
+                video.prepare()
+                video.playWhenReady = true
+            }.isSuccess
+            if (applied) {
+                bump(t("已重排索引，重新加载画面", "Index rebuilt, reloading"))
+            } else {
+                onGiveUp(null)
+            }
+        }
+    }
+
     DisposableEffect(Unit) {
         val listener = object : Player.Listener {
             override fun onPlaybackStateChanged(state: Int) {
@@ -508,23 +623,38 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
             }
 
             override fun onPlayerError(e: PlaybackException) {
-                // 画面解不了（HEVC/10bit 之类）：静音视频，改播后端抽出来的纯音频
-                if (audioPlayer == null) {
-                    val vol = volume
-                    runCatching {
-                        video.volume = 0f
-                        val a = ExoPlayer.Builder(context).build().apply {
-                            setMediaItem(MediaItem.Builder().setUri(playUrl("audio")).build())
-                            prepare()
-                            playWhenReady = true
-                            volume = vol
-                        }
-                        audioPlayer = a
-                    }.onFailure {
-                        error = t("播放失败：", "Playback failed: ") + redactToken(e.message ?: "")
+                val cause = e.cause
+                val msg = redactToken(cause?.message ?: e.message ?: "")
+                // 解析期 OOM：Loader 会把 OutOfMemoryError 包进 UnexpectedLoaderException，
+                // 只看 errorCode 会被报成 ERROR_CODE_IO_UNSPECIFIED，必须翻 cause 链。
+                val oom = causedByOom(cause ?: e)
+                if (oom) {
+                    // 解析期 OOM 只有这一个分配点（stsz 样本数 × 8 字节），调用栈能直接指出是哪一层读错了
+                    val st = runCatching { android.util.Log.getStackTraceString(cause ?: e) }
+                        .getOrDefault("")
+                        .lineSequence().take(14).joinToString(" | ")
+                    Logx.w("player", "OOM 调用栈：$st")
+                }
+                Logx.w(
+                    "player",
+                    "视频播放失败 code=${e.errorCode}/${e.errorCodeName}" +
+                        " oom=$oom cause=${cause?.javaClass?.simpleName}: $msg",
+                )
+                val oomText = t(
+                    "画面无法加载：解析器内存不足（容器索引异常）",
+                    "Video failed: parser out of memory (bad container index)",
+                )
+                // 解析期 OOM 的根因是喂给播放器的索引字节不对，后端重排一份索引在头的副本
+                // 正好绕开这条路径（后端要是判定源文件本身就坏，会立刻回 containerBad，
+                // 不会白等），所以仍然先重排一次；重排不出来再把 OOM 的具体原因显示出来。
+                if (recoveryTries == 0) {
+                    // 结构自检说「moov 在文件头」不代表索引语义没问题：真机上这类 OOM 的样本数
+                    // 明显是错的。让后端用 ffmpeg 强制重写一份索引（force），别被 noFaststart 挡回来。
+                    tryFaststartRetry(force = oom) { why ->
+                        startAudioFallback(why ?: if (oom) oomText else msg, showError = oom || why != null)
                     }
                 } else {
-                    error = t("播放失败：", "Playback failed: ") + redactToken(e.message ?: "")
+                    startAudioFallback(if (oom) oomText else msg, showError = oom)
                 }
             }
         }

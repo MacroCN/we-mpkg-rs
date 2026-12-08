@@ -56,12 +56,16 @@ object DiagExport {
                 }
             }
 
-            // Node 侧日志
+            // Node 侧日志。node.log 本身不能被「清空日志」删掉（Node 还握着 fd），
+            // 清空只记一个字节偏移，这里从偏移之后开始取。
             val filesDir = ctx.filesDir
-            filesDir.listFiles { f -> f.name.startsWith("node.log") }?.sortedBy { it.name }?.forEach { f ->
-                if (written > MAX_TOTAL_BYTES) return@forEach
-                written += put(zos, "node/" + f.name, redact(tailText(f)))
-            }
+            val since = nodeLogSince(ctx)
+            filesDir.listFiles { f -> f.isFile && f.name.startsWith("node.log") && !f.name.endsWith(".since") }
+                ?.sortedBy { it.name }?.forEach { f ->
+                    if (written > MAX_TOTAL_BYTES) return@forEach
+                    val skip = if (f.name == "node.log") since else 0L
+                    written += put(zos, "node/" + f.name, redact(tailText(f, skip)))
+                }
         }
         Logx.w("diag", "诊断包已生成 " + out.name + " (" + out.length() / 1024 + "KB)")
         return out
@@ -69,9 +73,26 @@ object DiagExport {
 
     fun clearLogs(ctx: Context) {
         Logx.dir()?.listFiles()?.forEach { runCatching { it.delete() } }
-        ctx.filesDir.listFiles { f -> f.name.startsWith("node.log") }?.forEach { runCatching { it.delete() } }
+        val filesDir = ctx.filesDir
+        // node.log 是 Node 进程 stdout/stderr 的落点，fd 一直被它持有：
+        // 删掉只是 unlink，之后每一行都写进已经消失的 inode，直到进程重启才重新建文件。
+        // 所以运行中的 node.log 一律不动，只把当前长度记成「清空点」，导出时从这之后截取。
+        val live = File(filesDir, "node.log")
+        val mark = File(filesDir, "node.log.since")
+        runCatching {
+            if (live.exists()) mark.writeText(live.length().toString()) else mark.delete()
+        }
+        // 轮转出来的历史文件没人持 fd，可以直接删
+        filesDir.listFiles { f -> NODE_ROTATED.matches(f.name) }?.forEach { runCatching { it.delete() } }
         Logx.w("diag", "日志已清空")
     }
+
+    private val NODE_ROTATED = Regex("node\\.log\\.\\d+")
+
+    /** 最近一次清空时 node.log 的字节数；文件比它短说明 Node 已经重启过，偏移作废 */
+    private fun nodeLogSince(ctx: Context): Long = runCatching {
+        File(ctx.filesDir, "node.log.since").readText().trim().toLong()
+    }.getOrDefault(0L)
 
     private fun put(zos: ZipOutputStream, name: String, text: String): Long {
         val bytes = text.toByteArray(Charsets.UTF_8)
@@ -122,14 +143,21 @@ object DiagExport {
 
     private fun esc(s: String): String = s.replace("\\", "\\\\").replace("\"", "\\\"")
 
-    private fun tailText(f: File): String = runCatching {
+    private fun tailText(f: File, from: Long = 0L): String = runCatching {
         val len = f.length()
-        val start = if (len > MAX_FILE_BYTES) len - MAX_FILE_BYTES else 0L
+        var start = if (from in 1 until len) from else 0L
+        if (len - start > MAX_FILE_BYTES) start = len - MAX_FILE_BYTES
         java.io.RandomAccessFile(f, "r").use { raf ->
             raf.seek(start)
             val buf = ByteArray((len - start).toInt())
             raf.readFully(buf)
-            String(buf, Charsets.UTF_8)
+            var text = String(buf, Charsets.UTF_8)
+            // 从中间起读会切到半行，丢掉开头那半行
+            if (start > 0) {
+                val nl = text.indexOf('\n')
+                if (nl >= 0) text = text.substring(nl + 1)
+            }
+            text
         }
     }.getOrDefault("")
 

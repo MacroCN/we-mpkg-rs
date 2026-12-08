@@ -3305,6 +3305,130 @@ test('saveToken replace：换账号不继承旧账号名', () => {
   }
 });
 
+  console.log('\n[18] 容器自检：样本表必须与文件长度自洽');
+  const mp4check = require('../src/mp4check');
+
+  /** 造一个 box：size + type + payload */
+  function mp4Box(type, payload) {
+    const b = Buffer.alloc(8 + payload.length);
+    b.writeUInt32BE(8 + payload.length, 0);
+    b.write(type, 4, 'latin1');
+    payload.copy(b, 8);
+    return b;
+  }
+
+  /**
+   * 合成最小可解析 mp4：ftyp + (moov) + mdat + (moov)。
+   * 只有一条视频轨，样本都放在一个 chunk 里，够自检用。
+   */
+  function buildMp4(opts) {
+    const o = opts || {};
+    const sizes = o.sampleSizes || [10, 20, 30];
+    const samples = Buffer.concat(sizes.map((n, i) => Buffer.alloc(n, i + 1)));
+    const ftyp = mp4Box('ftyp', Buffer.concat([
+      Buffer.from('isom', 'latin1'), Buffer.from([0, 0, 2, 0]), Buffer.from('isomiso2', 'latin1'),
+    ]));
+    const hdlrPayload = Buffer.alloc(8 + 4 + 12 + 1);
+    hdlrPayload.write('vide', 8, 'latin1');
+    const hdlr = mp4Box('hdlr', hdlrPayload);
+    const sttsPayload = Buffer.alloc(16);
+    sttsPayload.writeUInt32BE(1, 4);
+    sttsPayload.writeUInt32BE(sizes.length, 8);
+    sttsPayload.writeUInt32BE(10, 12);
+    const stts = mp4Box('stts', sttsPayload);
+    const stscPayload = Buffer.alloc(20);
+    stscPayload.writeUInt32BE(1, 4);
+    stscPayload.writeUInt32BE(1, 8);
+    stscPayload.writeUInt32BE(sizes.length, 12);
+    stscPayload.writeUInt32BE(1, 16);
+    const stsc = mp4Box('stsc', stscPayload);
+    const stszPayload = Buffer.alloc(12 + sizes.length * 4);
+    stszPayload.writeUInt32BE(0, 4);            // sample_size=0：逐样本表
+    stszPayload.writeUInt32BE(sizes.length, 8);
+    sizes.forEach((n, i) => stszPayload.writeUInt32BE(n, 12 + i * 4));
+    const stsz = mp4Box('stsz', stszPayload);
+    const moovWith = (offset) => {
+      const stcoPayload = Buffer.alloc(12);
+      stcoPayload.writeUInt32BE(1, 4);
+      stcoPayload.writeUInt32BE(offset, 8);
+      const stbl = mp4Box('stbl', Buffer.concat([stts, stsc, stsz, mp4Box('stco', stcoPayload)]));
+      const minf = mp4Box('minf', stbl);
+      const mdia = mp4Box('mdia', Buffer.concat([hdlr, minf]));
+      return mp4Box('moov', mp4Box('trak', mdia));
+    };
+    const mdat = mp4Box('mdat', samples);
+    if (!o.moovFirst) {
+      const offset = ftyp.length + 8;
+      return Buffer.concat([ftyp, mdat, moovWith(offset)]);
+    }
+    // moov 在前：先拿长度（stco 里 4 字节定长，改动不影响总长）再回填真实偏移
+    const probe = moovWith(0);
+    const offset = ftyp.length + probe.length + 8;
+    return Buffer.concat([ftyp, moovWith(offset), mdat]);
+  }
+
+  await testAsync('正常 mp4（moov 在尾）：通过自检，并识别为非 faststart', async () => {
+    const r = await mp4check.inspectBuffer(buildMp4({ moovFirst: false }));
+    assert.strictEqual(r.ok, true, r.reason);
+    assert.strictEqual(r.faststart, false, 'moov 在 mdat 之后应判为非 faststart');
+    assert.strictEqual(r.tracks.length, 1);
+    assert.strictEqual(r.tracks[0].samples, 3);
+    assert.strictEqual(r.tracks[0].chunks, 1);
+  });
+
+  await testAsync('正常 mp4（moov 在头）：通过自检，faststart=true', async () => {
+    const r = await mp4check.inspectBuffer(buildMp4({ moovFirst: true }));
+    assert.strictEqual(r.ok, true, r.reason);
+    assert.strictEqual(r.faststart, true, 'moov 在 mdat 之前应判为 faststart');
+  });
+
+  await testAsync('伪造 stsz 样本数（0x10000003）：被自检拦住，且给出具体数字', async () => {
+    const buf = buildMp4();
+    const at = buf.indexOf('stsz', 0, 'latin1');
+    assert.ok(at > 0, '夹具里应有 stsz');
+    buf.writeUInt32BE(0x10000003, at + 12); // 样本数字段
+    const r = await mp4check.inspectBuffer(buf);
+    assert.strictEqual(r.ok, false, '与 box 长度不符的样本数必须判失败');
+    assert.match(r.reason, /stsz 声明 268435459 个样本/);
+  });
+
+  await testAsync('chunk 偏移越出 mdat：被自检拦住', async () => {
+    const buf = buildMp4();
+    const at = buf.indexOf('stco', 0, 'latin1');
+    buf.writeUInt32BE(buf.length + 4096, at + 12);
+    const r = await mp4check.inspectBuffer(buf);
+    assert.strictEqual(r.ok, false);
+    assert.match(r.reason, /不在 mdat 数据区内/);
+  });
+
+  await testAsync('缺 moov：判为不完整 mp4', async () => {
+    const buf = buildMp4();
+    const at = buf.indexOf('moov', 0, 'latin1');
+    buf.write('junk', at, 'latin1');
+    const r = await mp4check.inspectBuffer(buf);
+    assert.strictEqual(r.ok, false);
+    assert.match(r.reason, /没有 moov|顶层 box 损坏/);
+  });
+
+  await testAsync('box 长度越界：判为结构损坏，不抛异常', async () => {
+    const buf = buildMp4();
+    buf.writeUInt32BE(buf.length + 100, 0); // ftyp size 撑爆文件
+    const r = await mp4check.inspectBuffer(buf);
+    assert.strictEqual(r.ok, false);
+    assert.match(r.reason, /超出文件末尾/);
+  });
+
+  await testAsync('非 mp4（webm 头）：跳过自检，不判死', async () => {
+    const buf = Buffer.concat([
+      Buffer.from([0x1a, 0x45, 0xdf, 0xa3, 0x9f, 0x42, 0x86, 0x81]),
+      Buffer.alloc(200, 1),
+    ]);
+    const r = await mp4check.inspectBuffer(buf);
+    assert.strictEqual(r.ok, true, r.reason);
+    assert.strictEqual(r.skipped, true);
+    assert.strictEqual(r.notMp4, true);
+  });
+
   console.log(`\n结果: ${passed} 通过 / ${failed} 失败${skipped ? ` / ${skipped} 跳过` : ''}`);
   if (failed) {
     for (const f of failures) console.error(`\n失败: ${f.name}\n${f.error.stack}`);

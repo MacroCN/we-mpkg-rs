@@ -33,6 +33,7 @@ const fsp = require('fs').promises;
 const path = require('path');
 const { config } = require('./config');
 const { warnOnce } = require('./warn');
+const mp4check = require('./mp4check');
 
 const VIDEO_EXT = new Set(['.mp4', '.webm', '.mkv', '.mov', '.m4v', '.avi', '.wmv']);
 const MIME = {
@@ -52,6 +53,15 @@ const STALL_ROUNDS = 3;         // 连续几轮 sweep 一块都没补上就判�
 const SWEEP_MS = 5 * 60 * 1000;
 const OPEN_TIMEOUT_MS = 100 * 1000;   // 开播放会话总超时：覆盖「取详情 30s + 重连 30s + 再取 30s」+ 余量
 const DETAIL_TIMEOUT_MS = 30 * 1000;  // 单次取壁纸详情超时：Steam 正常 <30s，超了说明 CM 连接半死（socket 还在但不回包）
+// moov 在文件尾（非 faststart）的 mp4，播放器必须先去尾部读索引才肯开播。
+// 这一小段只要读到脏数据，解析出来的 sampleCount 就会是天文数字，
+// Media3 会照它去 new long[]/new byte[]，直接把堆打爆（真机上就是 ERROR_CODE_IO_UNSPECIFIED
+// 包着 OutOfMemoryError，随后静音切音频 → 黑屏有声）。文件不大时干脆本地重排成 faststart，
+// 索引挪到文件头，播放器只读开头那几块就能正常解析，彻底绕开尾部这条路径。
+const FASTSTART_MAX = 160 * 1024 * 1024; // 超过这个体积就不重排（几十秒的整文件读写不划算）
+// 副本的重排版本标记：beta.7 起重排时用 -use_editlist 0 丢掉编辑列表，
+// 旧副本没有这个标记，一律作废重建。
+const COPY_MARK = '.v2';
 
 const sessions = new Map();
 
@@ -176,6 +186,110 @@ function pickVideoFile(files) {
   return vids.slice().sort((a, b) => (Number(b.size) || 0) - (Number(a.size) || 0))[0];
 }
 
+/** 重排后的播放副本（moov 挪到文件头）；存在就优先播它 */
+function faststartPath(id) {
+  return path.join(playDir(id), 'video-play.mp4');
+}
+
+function statFile(p) {
+  try {
+    const st = fs.statSync(p);
+    if (st.isFile() && st.size > 0) return st;
+  } catch { /* 没有 */ }
+  return null;
+}
+
+/** 用 mp4check 自检一个磁盘文件（副本可能是从坏缓存重排出来的，不能盲信） */
+async function inspectPath(p) {
+  const st = statFile(p);
+  if (!st) return null;
+  const fh = await fsp.open(p, 'r');
+  try {
+    return await require('./mp4check').inspectFile(async (pos, len) => {
+      const n = Math.max(0, Math.min(len, st.size - pos));
+      if (!n) return Buffer.alloc(0);
+      const b = Buffer.alloc(n);
+      const r = await fh.read(b, 0, n, pos);
+      return b.subarray(0, r.bytesRead);
+    }, st.size);
+  } finally {
+    await fh.close().catch(() => {});
+  }
+}
+
+/**
+ * 副本头部有没有编辑列表（elst）。faststart 副本的 moov 在文件头，
+ * 扫前 4MB 足够覆盖；有 elst 就让 Media3 有概率在 parseEdts 里读爆。
+ */
+async function copyHasNoEdts(p) {
+  const st = statFile(p);
+  if (!st) return false;
+  const n = Math.min(st.size, 4 * 1024 * 1024);
+  const fh = await fsp.open(p, 'r');
+  try {
+    const b = Buffer.alloc(n);
+    const r = await fh.read(b, 0, n, 0);
+    return !b.subarray(0, r.bytesRead).includes('elst');
+  } catch {
+    return false;
+  } finally {
+    await fh.close().catch(() => {});
+  }
+}
+
+/**
+ * 这份 faststart 副本能不能直接播：会话里只判一次。
+ * 副本是从「当时的缓存」重排出来的，缓存后来修过块、或者重排时源文件还没写全，
+ * 副本就可能是一份同样坏的索引 —— 盲信它会永久复现同一处 OOM。
+ */
+async function copyUsable(s, fast) {
+  if (!statFile(fast)) return false;
+  // beta.6 及以前重排出来的副本还带着原文件的编辑列表（elst），
+  // 真机上播放器就是在 parseEdts 里按条目数分配 2GB 炸掉的。
+  // 老副本先扫一眼头部有没有 elst：没有就补标记继续用，有就作废重建。
+  if (!statFile(fast + COPY_MARK)) {
+    const clean = await copyHasNoEdts(fast);
+    if (!clean) {
+      try { fs.rmSync(fast, { force: true }); } catch { /* ignore */ }
+      s.copyChecked = '';
+      if (s.log) s.log('faststart：旧副本带编辑列表（elst），作废重建');
+      return false;
+    }
+    try { fs.writeFileSync(fast + COPY_MARK, ''); } catch { /* ignore */ }
+  }
+  if (s.copyChecked === 'ok') return true;
+  if (s.copyChecked === 'bad') return false;
+  const ins = await inspectPath(fast).catch(() => null);
+  if (ins && ins.ok && !ins.skipped) {
+    s.copyChecked = 'ok';
+    return true;
+  }
+  try { fs.rmSync(fast, { force: true }); } catch { /* ignore */ }
+  try { fs.rmSync(fast + COPY_MARK, { force: true }); } catch { /* ignore */ }
+  s.copyChecked = 'bad';
+  s.noFaststartNeeded = false;
+  if (s.log) s.log(`faststart 副本自检未通过（${(ins && ins.reason) || '读不出来'}），已删除，改回原始 mp4`);
+  return false;
+}
+
+/**
+ * 从文件头往前扫顶层 box，看 moov 是不是在 mdat 之前。
+ * 返回 true=faststart，false=moov 在 mdat 之后（或没扫到），null=读不出来。
+ */
+function moovBeforeMdat(head) {
+  let pos = 0;
+  for (let i = 0; i < 8; i++) {
+    if (pos + 8 > head.length) return null;
+    const size = head.readUInt32BE(pos);
+    const type = head.toString('latin1', pos + 4, pos + 8);
+    if (type === 'moov') return true;
+    if (type === 'mdat') return false;
+    if (size === 0 || size < 8) return null;
+    pos += size;
+  }
+  return null;
+}
+
 function readMeta(dir) {
   try {
     const j = JSON.parse(fs.readFileSync(metaPath(dir), 'utf8'));
@@ -196,6 +310,7 @@ function writeMetaNow(s) {
     preview: s.preview || '',
     chunks: s.chunks,
     done: Array.from(s.done),
+    repairCount: s.repairCount || 0,
     updatedAt: Date.now(),
   };
   const tmp = metaPath(dir) + '.tmp';
@@ -302,6 +417,14 @@ async function setupFromFile(s, file, manifestId, servers, client) {
   s.verified = new Set();
   s.bytesDone = 0;
   s.complete = false;
+  // 换了文件，上一份的容器结论作废
+  s.containerBad = false;
+  s.containerReason = '';
+  s.inspectResult = null;
+  s.inspectStamp = '';
+  s.noFaststartNeeded = false;
+  s.copyChecked = '';
+  s.serveMode = '';
   s.client = client;
   s.servers = servers;
   s.picker = new (require('./cdn').ServerPicker)(servers);
@@ -326,6 +449,7 @@ async function hydrateFromMeta(s, meta) {
   s.manifestId = meta.manifestId || '';
   s.title = meta.title || s.title;
   s.preview = meta.preview || s.preview;
+  s.repairCount = Number(meta.repairCount) || 0;
   s.done = new Set((meta.done || []).map(String));
   // 磁盘上这些块的成色未知（可能是杀进程/断电留下的），播放时再逐个校验
   s.verified = new Set();
@@ -446,6 +570,12 @@ async function openSession(id) {
     cur.lastTouch = Date.now();
     // 上次关掉播放页时暂停过补块，重新进来接着补
     if (cur.paused) { cur.paused = false; enqueueFullCache(cur); }
+    // 缓存已齐但还没有 faststart 副本（比如上次没走到关页那步）：这次打开顺手补一份
+    // 延后几秒再排，别跟「首帧要用的前几个分块」抢磁盘和 CPU
+    if (cur.complete) {
+      const t = setTimeout(() => kickFaststart(cur), 5000);
+      if (t.unref) t.unref();
+    }
     return cur;
   }
   if (cur && cur.opening) return cur.opening;
@@ -472,6 +602,8 @@ async function openSession(id) {
     // 环形缓冲：只留最近 12 条，给播放页显示用
     s.logLines.push(`${new Date().toTimeString().slice(0, 8)} ${line}`);
     if (s.logLines.length > 20) s.logLines.shift();
+    // 同时写进 node.log：诊断包里只有这份日志，页面日志会随页面关掉就没了
+    try { console.log(`[play ${s.id}] ${line}`); } catch { /* ignore */ }
   };
   s.state = 'opening';
   s.lastTouch = Date.now();
@@ -484,7 +616,17 @@ async function openSession(id) {
       // 一就绪就开始后台全量缓存：不占前台带宽，但播完这遍文件就齐了
       enqueueFullCache(s);
       // 已经「整份缓存」的老文件也要过一遍 sha：坏块剔掉重新下，别让花屏留在盘上
-      if (s.complete) bgVerify(s);
+      if (s.complete) {
+        // 先做容器自检：样本表不自洽的缓存不能当可播源，顺手触发一次修块
+        inspectCache(s).catch(() => {});
+        bgVerify(s);
+      }
+      // moov 在文件尾的视频顺手重排一份 faststart 副本，播起来就不用去读尾部索引。
+      // 延后几秒：首帧还在等前几个分块，别让 ffmpeg 这时候跟它抢磁盘。
+      {
+        const t = setTimeout(() => kickFaststart(s), 5000);
+        if (t.unref) t.unref();
+      }
       return s;
     })
     .catch((e) => {
@@ -578,6 +720,10 @@ function runJob(s, job) {
       s.bytesDone += chunk.size;
       if (s.done.size >= s.chunks.length) {
         s.complete = true;
+        // 刚补齐：做容器自检。重排不在这里做 —— 边播边重排会把播放源换掉、字节偏移对不上，
+        // 播放器只能反复缓冲；等这批流播完（关播放页）或客户端明确来要时再排。
+        s.faststartChecked = false;
+        inspectCache(s).catch(() => {});
         // 队列里剩下的（理论上已全被 done 覆盖）也要放行，别让等着的请求永远挂住
         for (const j of s.pend.values()) settleJob(j, null);
         s.pend.clear();
@@ -810,8 +956,11 @@ function drain(res) {
 }
 
 /** 把 [start,end] 按分块边下边写出去 */
-async function streamRange(s, res, start, end, isClosed) {
+async function streamRange(s, res, start, end, isClosed, onFirstByte) {
   let pos = start;
+  let written = 0;
+  let first = true;
+  const expect = end - start + 1;
   let idx = chunkIndexAt(s.chunks, start);
   // 开门就把一批块排上：第一块还在路上时，后面几块已经在并行下载
   prefetch(s, idx, SEEK_AHEAD_CHUNKS, 1);
@@ -819,6 +968,24 @@ async function streamRange(s, res, start, end, isClosed) {
     const c = s.chunks[idx];
     if (!c) break;
     const key = String(c.offset);
+    // 空隙：分块表没覆盖到 pos（offset 断档）。以前会直接把下一块的数据写到 pos 上，
+    // 整条流的字节就此错位 —— 播放器读到的 moov 是错的，解析出天文 sampleCount 直接 OOM。
+    // 现在宁可补零保持偏移不变，并把这件事记进日志，也不许静默错位。
+    if (pos < c.offset) {
+      const gap = Math.min(end + 1, c.offset) - pos;
+      if (gap > 0) {
+        const pad = Buffer.alloc(gap);
+        if (!res.write(pad)) await drain(res);
+        if (first) { first = false; if (onFirstByte) onFirstByte(); }
+        written += gap;
+        pos = c.offset;
+        const msg = `拉流补偿：分块覆盖有 ${gap} 字节空隙（${pos - gap}-${pos - 1}），按零填充保持偏移`;
+        s.lastError = msg;
+        if (s.log) s.log(msg);
+        if (s.diag) s.diag.push(msg);
+        prefetch(s, idx, READAHEAD_CHUNKS, 1);
+      }
+    }
     if (!s.done.has(key)) await ensureChunk(s, c, 1);
     prefetch(s, idx + 1, READAHEAD_CHUNKS, 1);
     const chunkBuf = await readChunkVerified(s, c);
@@ -827,10 +994,19 @@ async function streamRange(s, res, start, end, isClosed) {
     const from = Math.max(pos, c.offset) - c.offset;
     const to = Math.min(end, c.offset + c.size - 1) - c.offset;
     if (to >= from) {
-      if (!res.write(chunkBuf.subarray(from, to + 1))) await drain(res);
+      const slice = chunkBuf.subarray(from, to + 1);
+      if (!res.write(slice)) await drain(res);
+      if (first) { first = false; if (onFirstByte) onFirstByte(); }
+      written += slice.length;
       pos = c.offset + to + 1;
     }
     idx += 1;
+  }
+  if (written !== expect && !isClosed()) {
+    const msg = `拉流字节数不符：应发 ${expect}，实发 ${written}（分块 ${s.chunks.length} 个，size=${s.size}）`;
+    s.lastError = msg;
+    if (s.log) s.log(msg);
+    if (s.diag) s.diag.push(msg);
   }
 }
 
@@ -865,8 +1041,33 @@ async function readChunkVerified(s, c) {
 
 /** 响应一个媒体请求（支持 Range / HEAD，边下边播的核心入口） */
 async function serveMedia(id, req, res) {
+  const t0 = Date.now();
   const s = await openSession(id);
   s.lastTouch = Date.now();
+  // 有 faststart 副本就直接读本地整份文件：字节完全可控，不再依赖「按分块拼流」
+  const fast = faststartPath(id);
+  // 播放源在一个会话里只认一次，中途不再改主意：
+  // 副本的索引在文件头、mdat 整体后移，跟原始 mp4 的字节位置不一样；播放器手里还按
+  // 上一份文件算偏移，一旦在播到一半时换源，它读到的就是别的 box，甚至把 mdat 里的
+  // 随机字节当成 stsz 的样本数（真机上就是 8×0x10000003 ≈ 2GB 的分配直接 OOM）。
+  if (!s.serveMode) {
+    s.serveMode = (await copyUsable(s, fast)) ? 'faststart' : 'raw';
+    if (s.log) {
+      s.log(`播放源：${s.serveMode === 'faststart' ? 'faststart 副本（索引在文件头）' : '原始 mp4 分块流'}`);
+    }
+  }
+  if (s.serveMode === 'faststart') {
+    if (statFile(fast)) return serveFileRange(req, res, fast, mimeOf(s.fileRel));
+    // 副本中途被清掉了：本会话退回原始流，不再来回切
+    s.serveMode = 'raw';
+    s.copyChecked = '';
+  }
+  // 没有重排副本、但缓存已齐：先自检容器，样本表与文件长度对不上就拒发
+  if (s.complete) {
+    const ins = await inspectCache(s).catch(() => null);
+    if (ins && !ins.ok) return refuseContainer(s, res);
+  }
+  kickFaststart(s);
   const total = s.size;
   const range = parseRange(req.headers.range, total);
   if (range === 'bad') {
@@ -875,6 +1076,23 @@ async function serveMedia(id, req, res) {
   }
   const start = range ? range.start : 0;
   const end = range ? range.end : total - 1;
+  // 头几条 Range 记进日志：出问题时能看出播放器到底在要哪一段、我们给了哪一段
+  if (s.log && (s.reqLog || 0) < 6) {
+    s.reqLog = (s.reqLog || 0) + 1;
+    s.log(`Range ${start}-${end}${range ? '' : '（整份）'}`);
+  }
+  // 「等很久才开始播」要靠这条日志定位：首个字节迟迟不发，是等分块还是等自检一目了然
+  let firstLogged = false;
+  const noteFirstByte = () => {
+    if (firstLogged) return;
+    firstLogged = true;
+    const ms = Date.now() - t0;
+    if (ms < 1000) return;
+    const msg = `起播慢：Range ${start}-${end} 首字节 ${ms}ms（缓存${s.complete ? '已齐' : ` ${Math.round((s.bytesDone / (s.size || 1)) * 100)}%`}）`;
+    // 只记日志，不写 lastError：慢不等于错，别让页面把它当失败原因显示
+    if (s.log) s.log(msg);
+    if (s.diag) s.diag.push(msg);
+  };
   const headers = {
     'Content-Type': mimeOf(s.fileRel),
     'Content-Length': String(end - start + 1),
@@ -895,12 +1113,14 @@ async function serveMedia(id, req, res) {
 
   try {
     if (s.complete) {
-      fs.createReadStream(s.filePath, { start, end }).on('error', () => {
+      const rs = fs.createReadStream(s.filePath, { start, end });
+      rs.once('data', noteFirstByte);
+      rs.on('error', () => {
         try { res.destroy(); } catch { /* ignore */ }
       }).pipe(res);
       return;
     }
-    await streamRange(s, res, start, end, () => closed);
+    await streamRange(s, res, start, end, () => closed, noteFirstByte);
     if (!closed) res.end();
   } catch (e) {
     s.lastError = e && e.message ? e.message : String(e);
@@ -937,8 +1157,249 @@ async function bgVerify(s) {
   }
 }
 
+// ---------- 容器自检：样本表与文件长度不自洽，就不把这份文件当可播源 ----------
+// moov 在文件尾的 mp4，播放器要先读尾部索引；服务端一旦把错位字节喂出去，
+// Media3 会按伪造的 sampleCount 去 new long[count] → 2GB 分配 → OOM（有声无画）。
+// 所以整份缓存完成后先读一遍 moov：结构与长度对不上就不下发，并且限次重下坏块。
+
+/**
+ * 对一个「已缓存完整」的会话做容器自检。
+ * 结果按 size+manifestId 缓存；不作为就不阻塞调用方（内部 catch）。
+ */
+async function inspectCache(s) {
+  if (!s || !s.complete || !(s.size > 0)) return null;
+  const stamp = `${s.size}:${s.manifestId || ''}`;
+  if (s.inspectResult && s.inspectStamp === stamp) return s.inspectResult;
+  if (s.inspecting) return s.inspecting;
+  s.inspecting = (async () => {
+    let r;
+    try {
+      r = await mp4check.inspectFile((pos, len) => readAt(s, pos, len), s.size);
+    } catch (e) {
+      // 读不出来时不阻断播放：这条路径播放本身也会失败，交给播放器报错
+      r = { ok: true, skipped: true, faststart: false, reason: `容器自检读取失败（已放行）：${e && e.message ? e.message : e}`, tracks: [] };
+    }
+    s.inspectResult = r;
+    s.inspectStamp = stamp;
+    if (!r.ok) {
+      s.containerBad = true;
+      s.containerReason = r.reason || '容器结构异常';
+      if (s.log) s.log(`容器自检失败：${s.containerReason}`);
+      if (s.diag) s.diag.push(`容器自检失败：${s.containerReason}`);
+      repairContainer(s).catch(() => {});
+    } else {
+      s.containerBad = false;
+      s.containerReason = '';
+      if (s.log && !r.skipped) {
+        s.log(`容器自检通过：${r.tracks.length} 条轨，moov ${r.faststart ? '在文件头' : '在文件尾'}`);
+      }
+    }
+    return r;
+  })().finally(() => { s.inspecting = null; });
+  return s.inspecting;
+}
+
+/**
+ * 自检失败后的修复：逐块重算 sha，坏的剔掉重下，齐了再复检一次。
+ * 每个文件最多两次（跨进程记在 meta 里），避免每次播放都把整部片子重下。
+ */
+async function repairContainer(s) {
+  if (!s || s.repairing) return;
+  if ((s.repairCount || 0) >= 2) {
+    if (s.log) s.log('容器自检连续失败，已停止自动重下（源文件本身可能损坏）');
+    return;
+  }
+  s.repairing = true;
+  s.repairCount = (s.repairCount || 0) + 1;
+  saveSoon(s);
+  try {
+    if (s.log) s.log(`容器自检未通过，逐块核验并补下坏块（第 ${s.repairCount} 次）`);
+    s.verified.clear();
+    for (const c of s.chunks.slice()) {
+      if (!sessions.has(s.id)) return;
+      try { await readChunkVerified(s, c); } catch { return; }
+    }
+    // 复检：清掉缓存结果，强制重新解析一遍
+    s.inspectResult = null;
+    s.inspectStamp = '';
+    const r = await inspectCache(s);
+    if (r && !r.ok && s.diag) s.diag.push(`容器自检复检仍失败：${r.reason || '未知'}`);
+  } finally {
+    s.repairing = false;
+  }
+}
+
+/** 容器结构不可信时拒绝下发：给播放端一个能看懂的错误，而不是一坨错位字节 */
+function refuseContainer(s, res) {
+  const msg = s.containerReason || '样本表与文件长度不一致';
+  const body = JSON.stringify({ ok: false, error: `视频容器结构异常：${msg}` });
+  if (s && s.log) s.log(`拒绝下发：${msg}`);
+  try {
+    res.writeHead(502, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Content-Length': Buffer.byteLength(body),
+      'Cache-Control': 'no-store',
+    });
+    res.end(body);
+  } catch { /* 连接已断 */ }
+}
+
+// ---------- faststart 重排：moov 在文件尾的视频，先在本地把索引挪到文件头 ----------
+// 背景：moov 在尾部的 mp4，播放器开播前必须先读文件最后那几十 KB。
+// 尾部这段只要拿到的字节不对（节点回脏数据、范围算错、分块覆盖有空隙），
+// 解析出来的 sampleCount 就会是天文数字，Media3 照它去分配 → OutOfMemoryError，
+// 界面表现就是「有声音、没画面」。小文件直接在本地重排一遍，播放器只读文件头就够，
+// 这条路径彻底不存在。
+const faststartJobs = new Map();
+
+function kickFaststart(s) {
+  if (!s || s.faststartChecked) return;
+  s.faststartChecked = true;
+  prepareFaststart(s).catch(() => {});
+}
+
+async function prepareFaststart(s, force) {
+  const key = String(s.id);
+  if (faststartJobs.has(key)) return false;
+  const copy = faststartPath(s.id);
+  // 已有副本先判能不能用：能用就直接沿用。客户端 force 时会每 2 秒轮询一次，
+  // 以前每次都把上一轮刚重排好的副本删掉重建，导致永远轮不到「可用」那一刻。
+  if (statFile(copy)) {
+    const usable = await copyUsable(s, copy);
+    if (usable) {
+      if (force && s.log) s.log('faststart：已有可用副本，直接沿用');
+      return true;
+    }
+    try { fs.rmSync(copy, { force: true }); } catch { /* ignore */ }
+    try { fs.rmSync(copy + COPY_MARK, { force: true }); } catch { /* ignore */ }
+    s.copyChecked = '';
+  }
+  // force：播放器已经按原文件解析失败（比如索引里的样本数明显不对），
+  // 不管 moov 在不在文件头，都让 ffmpeg 重写一份干净的索引。
+  if (force) {
+    s.serveMode = '';
+    // 强制重排期间要让客户端继续轮询，别被之前的「moov 在文件头」结论劝退
+    s.noFaststartNeeded = false;
+  }
+  if (!s.complete || !(s.size > 0) || s.size > FASTSTART_MAX) return false;
+  const ins = await inspectCache(s).catch(() => null);
+  if (ins && !ins.ok) {
+    if (s.log) s.log(`faststart：容器自检未通过（${ins.reason}），不重排`);
+    return false;
+  }
+  faststartJobs.set(key, true);
+  try {
+    const head = ins ? null : await readAt(s, 0, Math.min(4096, s.size)).catch(() => null);
+    const fast = ins ? !!ins.faststart : (head ? moovBeforeMdat(head) : null);
+    if (fast === true && !force) {
+      s.noFaststartNeeded = true;
+      if (s.log) s.log('faststart：moov 已在文件头，不需要重排');
+      return false;
+    }
+    if (s.log) s.log(force
+      ? `faststart：按播放失败强制重排（moov ${fast ? '在文件头' : '在文件尾'}），让 ffmpeg 重写索引`
+      : `faststart：moov 在 mdat 之后（判定=${fast}），开始本地重排`);
+    const ok = await runFaststartRemux(s, copy);
+    if (ok) {
+      s.copyChecked = '';
+      // 打上版本标记：没有它的副本会被 copyUsable 判成旧版并删除
+      try { fs.writeFileSync(copy + COPY_MARK, ''); } catch { /* ignore */ }
+      if (s.diag) s.diag.push('播放源：已重排为 faststart 副本');
+      if (s.log) s.log('faststart 重排完成，后续播放走本地副本');
+    } else if (s.log) {
+      s.log('faststart 重排失败，继续用原始 mp4 边下边播');
+    }
+    return ok;
+  } finally {
+    faststartJobs.delete(key);
+  }
+}
+
+/** 只用本地文件重排，不联网：-c copy 不重编码，几 MB 的壁纸几百毫秒 */
+function runFaststartRemux(s, out) {
+  return new Promise((resolve) => {
+    const tmp = `${out}.${Date.now()}.tmp`;
+    let cp = null;
+    try {
+      const videoMod = require('./video');
+      const ffmpeg = videoMod.findFfmpeg();
+      if (!ffmpeg) return resolve(false);
+      cp = require('child_process').spawn(ffmpeg, [
+        ...(videoMod.INPUT_GUARD || []),
+        '-y', '-loglevel', 'error',
+        '-i', s.filePath,
+        '-map', '0:v:0', '-map', '0:a?',
+        '-c', 'copy',
+        // 丢掉原文件的编辑列表：这几个条目就是死在 elst 的条目数上，
+        // 副本里没有 edts，播放器走到 parseEdts 也没东西可读。
+        '-use_editlist', '0',
+        '-movflags', '+faststart',
+        '-f', 'mp4', tmp,
+      ], { windowsHide: true, timeout: 120 * 1000 });
+    } catch { return resolve(false); }
+    const fail = () => {
+      try { fs.rmSync(tmp, { force: true }); } catch { /* ignore */ }
+      resolve(false);
+    };
+    cp.on('error', fail);
+    cp.on('close', (code) => {
+      if (code !== 0) return fail();
+      try {
+        if (!fs.statSync(tmp).size) return fail();
+        fs.renameSync(tmp, out);
+        // 紧跟 rename 写标记，别留出「副本已出现但还没有标记」的窗口，
+        // 否则并发的 copyUsable 会把刚重排好的副本当成旧版删掉
+        try { fs.writeFileSync(out + COPY_MARK, ''); } catch { /* ignore */ }
+        resolve(true);
+      } catch { fail(); }
+    });
+  });
+}
+
+/**
+ * GET /api/play/faststart?id=…
+ * 播放器报错后客户端来问「能不能重排一份索引在头的副本」：
+ * 未缓存完整就先催后台补块（preparing），齐了立刻开始重排。
+ */
+async function ensureFaststart(id, force) {
+  const s = await openSession(id);
+  s.lastTouch = Date.now();
+  enqueueFullCache(s);
+  const has = !!statFile(faststartPath(id));
+  if (!s.complete) {
+    return {
+      ok: false, preparing: true, reason: 'cache-incomplete',
+      size: s.size, bytes: Math.min(s.bytesDone, s.size),
+    };
+  }
+  // 重排之前先自检：源容器本身不自洽，重排只会产出一份同样坏的副本
+  const ins = await inspectCache(s).catch(() => null);
+  if (ins && !ins.ok) {
+    return {
+      ok: false, serve: 'raw', containerBad: true,
+      reason: ins.reason || '容器结构异常', size: s.size,
+    };
+  }
+  if (!has || force) prepareFaststart(s, force).catch(() => {});
+  // 副本必须自检通过才认（重排可能产出同样坏的索引），不通过就删掉继续走原始流
+  const usable = await copyUsable(s, faststartPath(id));
+  // 客户端收到 serve=faststart 会重新 prepare 一份新媒体项，等于从头开播，
+  // 这时候放开「一会话一源」的锁是安全的；还在播的旧加载已经死了。
+  if (usable) s.serveMode = 'faststart';
+  return {
+    ok: true,
+    preparing: !usable && !s.noFaststartNeeded && !!(s.size <= FASTSTART_MAX),
+    serve: usable ? 'faststart' : 'raw',
+    // force 重排时不再用「moov 在文件头」劝客户端放弃：这个结论来自结构自检，
+    // 跟「播放器解析失败」并不矛盾（索引可能语义上就是坏的）。
+    noFaststart: force ? false : !!s.noFaststartNeeded,
+    size: s.size,
+  };
+}
+
 /** 给页面用的状态摘要 */
 function metaOf(s) {
+  const hasFast = !!statFile(faststartPath(s.id));
   return {
     ok: true,
     id: s.id,
@@ -953,6 +1414,14 @@ function metaOf(s) {
     log: (s.logLines || []).slice(-12),
     diag: (s.diag || []).slice(-3),
     file: s.fileRel || '',
+    // 播放源：faststart 副本（本地整份、索引在头）优先；没有才继续边下边播原始 mp4
+    serve: s.serveMode || (hasFast ? 'faststart' : 'raw'),
+    faststart: hasFast,
+    noFaststart: !!s.noFaststartNeeded,
+    // 容器自检结果：null=还没查完（或还没缓存齐），false 时页面直接显示原因
+    containerOk: s.inspectResult ? !!s.inspectResult.ok : null,
+    containerBad: !!s.containerBad,
+    containerReason: s.containerReason || '',
   };
 }
 
@@ -1113,6 +1582,12 @@ function pauseSession(id) {
   if (!s) return false;
   s.paused = true;
   if (s.pend) s.pend.clear();
+  // 页面关了，这次「固定播放源」的会话结束：下次打开重新按当时的文件情况选源
+  s.serveMode = '';
+  s.reqLog = 0;
+  // 播放页关了、流也停了：这时候再重排 faststart 副本，不会跟播放抢磁盘，
+  // 下次打开直接读索引在文件头的本地副本。
+  if (s.complete) kickFaststart(s);
   return true;
 }
 
@@ -1141,7 +1616,7 @@ function cacheList() {
     let bytes = 0;
     let meta = {};
     try { meta = JSON.parse(fs.readFileSync(path.join(dir, 'meta.json'), 'utf8')); } catch { /* ignore */ }
-    for (const f of ['video.mp4', 'audio.m4a', 'meta.json']) {
+    for (const f of ['video.mp4', 'audio.m4a', 'video-play.mp4', 'meta.json']) {
       try { bytes += fs.statSync(path.join(dir, f)).size; } catch { /* ignore */ }
     }
     // 稀疏文件的 st.size 是逻辑长度（预分配过），真实占用要看「下完的分块」加总
@@ -1185,4 +1660,5 @@ module.exports = {
   openSession, getSession, serveMedia, metaOf, closeSession,
   pickVideoFile, parseRange, playDir, normalizeChunks,
   serveAudioFallback, cacheList, clearCache, pauseSession, resumeSession,
+  ensureFaststart, faststartPath,
 };

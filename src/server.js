@@ -665,6 +665,18 @@ const server = http.createServer(async (req, res) => {
         return json(res, 502, { error: `下载中心不可用：${e.message}` });
       }
     }
+    if (pn === '/api/play/faststart') {
+      let id;
+      try { id = guard.assertItemId(u.searchParams.get('id')); } catch (e) { return json(res, 400, { error: e.message }); }
+      try {
+        const h = await hub();
+        const force = u.searchParams.get('force') ? '&force=1' : '';
+        const r = await dlhub.hubJson(h.port, 'GET', `/api/hub/play/faststart?id=${encodeURIComponent(id)}${force}`, undefined, 110000);
+        return json(res, r.status, r.body);
+      } catch (e) {
+        return json(res, 502, { error: `下载中心不可用：${e.message}` });
+      }
+    }
     if (pn === '/api/play/meta') {
       let id;
       try { id = guard.assertItemId(u.searchParams.get('id')); } catch (e) { return json(res, 400, { error: e.message }); }

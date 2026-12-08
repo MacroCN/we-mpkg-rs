@@ -410,6 +410,8 @@ public final class NodeRunner {
                             + (android.os.SystemClock.elapsedRealtime() - t) + "ms）");
                     ensureProject(ctx);
                     rotateNodeLog(ctx);
+                    // node.log 每次启动都会被 redirect 重新截断，"清空点"只对上一次运行有效
+                    new File(ctx.getFilesDir(), "node.log.since").delete();
                     BootTrace.mark("资源解包/校验完成");
                     cleanLegacyDownloadCache(ctx);
                     prepareSettings(ctx);
