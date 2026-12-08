@@ -631,7 +631,7 @@ const server = http.createServer(async (req, res) => {
       const item = await workshop.getItemDetail(id, { strict: u.searchParams.get('strict') === '1' });
       return json(res, 200, item);
     }
-    // 视频壁纸在线播放：真正的取流在下载中心（共享那条 Steam 连接），这里只做转发。
+    // 视频壁纸预览：真正的取流在下载中心（共享那条 Steam 连接），这里只做转发。
     if (pn === '/api/play/close' && req.method === 'POST') {
       let body = {};
       try { body = await readJsonBody(req); } catch (e) { return json(res, 400, { error: `请求体不是合法 JSON：${e.message}` }); }

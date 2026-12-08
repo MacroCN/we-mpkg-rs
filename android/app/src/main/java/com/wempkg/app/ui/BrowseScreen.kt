@@ -2074,14 +2074,14 @@ fun ShopDetail(card: ShopItem, onClose: () -> Unit) {
                     .background(Color(0xFF0B0C10)),
             )
             Column(Modifier.padding(horizontal = 18.dp, vertical = 14.dp)) {
-                // 顶栏：关闭 + 在线播放放在图片下方的文字区，
+                // 顶栏：关闭 + 预览壁纸放在图片下方的文字区，
                 // 一是浅色主题下压在封面上那种半透明白字几乎看不见，二是样式和下面
                 // 的画质档位/打包按钮统一成同一套胶囊按钮
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     GlassButton(t("关闭","Close")) { onClose() }
                     // 网页类型没有可抽的 mp4，只有视频/场景类才有得播
                     if (!isWeb) {
-                        GlassButton(t("在线播放","Play online"), primary = true) { GlassBridge.playingItem = item }
+                        GlassButton(t("预览壁纸","Preview wallpaper"), primary = true) { GlassBridge.playingItem = item }
                     }
                 }
                 Spacer(Modifier.height(14.dp))

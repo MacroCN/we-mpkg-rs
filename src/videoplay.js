@@ -1,6 +1,6 @@
 'use strict';
 /**
- * 视频壁纸「在线播放」：不打包、不进下载中心，直接抽 manifest 里的 mp4 边下边播。
+ * 视频壁纸「预览壁纸」：不打包、不进下载中心，直接抽 manifest 里的 mp4 边下边播。
  *
  * 为什么不是「先下完再播」：WE 的视频壁纸动辄几百 MB，等下载 + 打包完成再播体验很差。
  * Steam 内容 CDN 是按 chunk（通常 1 MB）给数据的，chunk 自带 offset 与 sha，
@@ -384,7 +384,7 @@ function sha1Of(buf) {
 }
 
 function needLoginError() {
-  const e = new Error('还没有登录 Steam：在线播放要先用你的账号取内容，请先在设置里登录（或导入 Steam 凭据）');
+  const e = new Error('还没有登录 Steam：预览壁纸要先用你的账号取内容，请先在设置里登录（或导入 Steam 凭据）');
   e.needLogin = true;
   return e;
 }

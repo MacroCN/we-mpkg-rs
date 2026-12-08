@@ -124,7 +124,7 @@ dependencies {
     implementation 'com.google.zxing:core:3.5.3'
     // 真·背景模糊（液态玻璃）：把下层内容渲染成 RenderEffect 再画到玻璃层上
     implementation 'dev.chrisbanes.haze:haze:1.2.2'
-    // 视频壁纸在线播放（边下边播）：/api/play/video 的 Range 流直接喂给 ExoPlayer
+    // 视频壁纸预览（边下边播）：/api/play/video 的 Range 流直接喂给 ExoPlayer
     implementation 'androidx.media3:media3-exoplayer:1.11.1'
     implementation 'androidx.media3:media3-ui:1.11.1'
 }
