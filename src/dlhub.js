@@ -794,7 +794,7 @@ function createServer({ hub, port = DEFAULT_PORT, host = '127.0.0.1', onShutdown
         try { id = guard.assertItemId(u.searchParams.get('id')); } catch (e) { return json(res, 400, { error: e.message }); }
         const vp = require('./videoplay');
         try {
-          return json(res, 200, await vp.ensureFaststart(id));
+          return json(res, 200, await vp.ensureFaststart(id, !!u.searchParams.get('force')));
         } catch (e) {
           return json(res, e.needLogin ? 401 : 502, { error: e.message, needLogin: !!e.needLogin });
         }

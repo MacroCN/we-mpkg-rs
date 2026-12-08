@@ -1221,10 +1221,21 @@ function kickFaststart(s) {
   prepareFaststart(s).catch(() => {});
 }
 
-async function prepareFaststart(s) {
+async function prepareFaststart(s, force) {
   const key = String(s.id);
   if (faststartJobs.has(key)) return false;
-  if (statFile(faststartPath(s.id))) return true;
+  const copy = faststartPath(s.id);
+  // force：播放器已经按原文件解析失败（比如索引里的样本数明显不对），
+  // 不管 moov 在不在文件头，都让 ffmpeg 重写一份干净的索引。
+  if (force) {
+    try { fs.rmSync(copy, { force: true }); } catch { /* ignore */ }
+    s.copyChecked = '';
+    s.serveMode = '';
+    // 强制重排期间要让客户端继续轮询，别被之前的「moov 在文件头」结论劝退
+    s.noFaststartNeeded = false;
+  } else if (statFile(copy)) {
+    return true;
+  }
   if (!s.complete || !(s.size > 0) || s.size > FASTSTART_MAX) return false;
   const ins = await inspectCache(s).catch(() => null);
   if (ins && !ins.ok) {
@@ -1235,13 +1246,15 @@ async function prepareFaststart(s) {
   try {
     const head = ins ? null : await readAt(s, 0, Math.min(4096, s.size)).catch(() => null);
     const fast = ins ? !!ins.faststart : (head ? moovBeforeMdat(head) : null);
-    if (fast === true) {
+    if (fast === true && !force) {
       s.noFaststartNeeded = true;
       if (s.log) s.log('faststart：moov 已在文件头，不需要重排');
       return false;
     }
-    if (s.log) s.log(`faststart：moov 在 mdat 之后（判定=${fast}），开始本地重排`);
-    const ok = await runFaststartRemux(s, faststartPath(s.id));
+    if (s.log) s.log(force
+      ? `faststart：按播放失败强制重排（moov ${fast ? '在文件头' : '在文件尾'}），让 ffmpeg 重写索引`
+      : `faststart：moov 在 mdat 之后（判定=${fast}），开始本地重排`);
+    const ok = await runFaststartRemux(s, copy);
     if (ok) {
       s.copyChecked = '';
       if (s.diag) s.diag.push('播放源：已重排为 faststart 副本');
@@ -1295,7 +1308,7 @@ function runFaststartRemux(s, out) {
  * 播放器报错后客户端来问「能不能重排一份索引在头的副本」：
  * 未缓存完整就先催后台补块（preparing），齐了立刻开始重排。
  */
-async function ensureFaststart(id) {
+async function ensureFaststart(id, force) {
   const s = await openSession(id);
   s.lastTouch = Date.now();
   enqueueFullCache(s);
@@ -1314,7 +1327,7 @@ async function ensureFaststart(id) {
       reason: ins.reason || '容器结构异常', size: s.size,
     };
   }
-  if (!has) prepareFaststart(s).catch(() => {});
+  if (!has || force) prepareFaststart(s, force).catch(() => {});
   // 副本必须自检通过才认（重排可能产出同样坏的索引），不通过就删掉继续走原始流
   const usable = await copyUsable(s, faststartPath(id));
   // 客户端收到 serve=faststart 会重新 prepare 一份新媒体项，等于从头开播，
@@ -1324,7 +1337,9 @@ async function ensureFaststart(id) {
     ok: true,
     preparing: !usable && !s.noFaststartNeeded && !!(s.size <= FASTSTART_MAX),
     serve: usable ? 'faststart' : 'raw',
-    noFaststart: !!s.noFaststartNeeded,
+    // force 重排时不再用「moov 在文件头」劝客户端放弃：这个结论来自结构自检，
+    // 跟「播放器解析失败」并不矛盾（索引可能语义上就是坏的）。
+    noFaststart: force ? false : !!s.noFaststartNeeded,
     size: s.size,
   };
 }

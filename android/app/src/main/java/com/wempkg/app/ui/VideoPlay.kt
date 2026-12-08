@@ -551,13 +551,16 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
      * 2147483672 字节的分配），直接 OutOfMemoryError —— 界面上就是「有声音、没画面」。
      * 重排一份索引在头的本地副本后，播放器只读开头几块就能正常解析，这条坑就绕开了。
      */
-    fun tryFaststartRetry(onGiveUp: (String?) -> Unit) {
+    fun tryFaststartRetry(force: Boolean = false, onGiveUp: (String?) -> Unit) {
         scope.launch {
             val res = withContext(Dispatchers.IO) {
-                val deadline = System.currentTimeMillis() + 30_000
+                // 强制重排要等整份缓存补齐（大视频几十秒），给 120 秒；平时 30 秒够
+                val deadline = System.currentTimeMillis() + (if (force) 120_000 else 30_000)
+                val url = "/api/play/faststart?id=" + URLEncoder.encode(item.id, "UTF-8") +
+                    (if (force) "&force=1" else "")
                 while (System.currentTimeMillis() < deadline) {
                     val r = runCatching {
-                        Api.get("/api/play/faststart?id=" + URLEncoder.encode(item.id, "UTF-8"))
+                        Api.get(url)
                     }.getOrNull()
                     if (r != null) {
                         // 后端容器自检判定「样本表与文件长度不自洽」：重排没有意义，直接给原因
@@ -571,7 +574,7 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
                             Logx.w("player", "后端已重排 faststart 副本，换源重试")
                             return@withContext Pair(true, null)
                         }
-                        if (r.optBoolean("noFaststart", false)) {
+                        if (!force && r.optBoolean("noFaststart", false)) {
                             Logx.w("player", "moov 已在文件头，重排帮不上这个失败")
                             return@withContext Pair(false, null)
                         }
@@ -625,6 +628,13 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
                 // 解析期 OOM：Loader 会把 OutOfMemoryError 包进 UnexpectedLoaderException，
                 // 只看 errorCode 会被报成 ERROR_CODE_IO_UNSPECIFIED，必须翻 cause 链。
                 val oom = causedByOom(cause ?: e)
+                if (oom) {
+                    // 解析期 OOM 只有这一个分配点（stsz 样本数 × 8 字节），调用栈能直接指出是哪一层读错了
+                    val st = runCatching { android.util.Log.getStackTraceString(cause ?: e) }
+                        .getOrDefault("")
+                        .lineSequence().take(14).joinToString(" | ")
+                    Logx.w("player", "OOM 调用栈：$st")
+                }
                 Logx.w(
                     "player",
                     "视频播放失败 code=${e.errorCode}/${e.errorCodeName}" +
@@ -638,7 +648,9 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
                 // 正好绕开这条路径（后端要是判定源文件本身就坏，会立刻回 containerBad，
                 // 不会白等），所以仍然先重排一次；重排不出来再把 OOM 的具体原因显示出来。
                 if (recoveryTries == 0) {
-                    tryFaststartRetry { why ->
+                    // 结构自检说「moov 在文件头」不代表索引语义没问题：真机上这类 OOM 的样本数
+                    // 明显是错的。让后端用 ffmpeg 强制重写一份索引（force），别被 noFaststart 挡回来。
+                    tryFaststartRetry(force = oom) { why ->
                         startAudioFallback(why ?: if (oom) oomText else msg, showError = oom || why != null)
                     }
                 } else {
