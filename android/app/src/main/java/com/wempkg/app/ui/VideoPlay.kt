@@ -506,10 +506,14 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
         bump(if (immersive) t("全屏", "Fullscreen") else t("显示系统栏", "Show system bars"))
     }
 
-    /** 纯音频兜底：画面彻底修不了时至少保住声音 */
-    fun startAudioFallback(reason: String) {
+    /**
+     * 纯音频兜底：画面彻底修不了时至少保住声音。
+     * showError=true 时同时把原因显示出来 —— 否则就是「黑屏、有声、没提示」，用户只能猜。
+     */
+    fun startAudioFallback(reason: String, showError: Boolean = false) {
+        val text = t("播放失败：", "Playback failed: ") + reason
         if (audioPlayer != null) {
-            error = t("播放失败：", "Playback failed: ") + reason
+            error = text
             return
         }
         runCatching {
@@ -523,7 +527,20 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
                 volume = vol
             }
             audioPlayer = a
-        }.onFailure { error = t("播放失败：", "Playback failed: ") + reason }
+            if (showError) error = text
+        }.onFailure { error = text }
+    }
+
+    /** 异常链里是否出现过 OutOfMemoryError：Loader 会把任意 Error 包进 UnexpectedLoaderException */
+    fun causedByOom(t: Throwable?): Boolean {
+        var cur = t
+        var depth = 0
+        while (cur != null && depth < 8) {
+            if (cur is OutOfMemoryError) return true
+            cur = cur.cause
+            depth += 1
+        }
+        return false
     }
 
     /**
@@ -534,36 +551,42 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
      * 2147483672 字节的分配），直接 OutOfMemoryError —— 界面上就是「有声音、没画面」。
      * 重排一份索引在头的本地副本后，播放器只读开头几块就能正常解析，这条坑就绕开了。
      */
-    fun tryFaststartRetry(onGiveUp: () -> Unit) {
+    fun tryFaststartRetry(onGiveUp: (String?) -> Unit) {
         scope.launch {
-            val ok = withContext(Dispatchers.IO) {
+            val res = withContext(Dispatchers.IO) {
                 val deadline = System.currentTimeMillis() + 30_000
                 while (System.currentTimeMillis() < deadline) {
                     val r = runCatching {
                         Api.get("/api/play/faststart?id=" + URLEncoder.encode(item.id, "UTF-8"))
                     }.getOrNull()
                     if (r != null) {
+                        // 后端容器自检判定「样本表与文件长度不自洽」：重排没有意义，直接给原因
+                        if (r.optBoolean("containerBad", false)) {
+                            val why = r.str("reason")
+                            Logx.w("player", "后端容器自检未通过：$why")
+                            return@withContext Pair(false, if (why.isEmpty()) null else why)
+                        }
                         val serve = r.str("serve")
                         if (serve == "faststart") {
                             Logx.w("player", "后端已重排 faststart 副本，换源重试")
-                            return@withContext true
+                            return@withContext Pair(true, null)
                         }
                         if (r.optBoolean("noFaststart", false)) {
                             Logx.w("player", "moov 已在文件头，重排帮不上这个失败")
-                            return@withContext false
+                            return@withContext Pair(false, null)
                         }
                         if (!r.optBoolean("preparing", true) && serve == "raw") {
                             Logx.w("player", "后端未能重排 faststart（preparing=false, serve=raw）")
-                            return@withContext false
+                            return@withContext Pair(false, null)
                         }
                     }
                     delay(2000)
                 }
                 Logx.w("player", "等 faststart 重排超时")
-                false
+                Pair(false, null)
             }
-            if (!ok) {
-                onGiveUp()
+            if (!res.first) {
+                onGiveUp(res.second)
                 return@launch
             }
             recoveryTries += 1
@@ -577,7 +600,7 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
             if (applied) {
                 bump(t("已重排索引，重新加载画面", "Index rebuilt, reloading"))
             } else {
-                onGiveUp()
+                onGiveUp(null)
             }
         }
     }
@@ -599,15 +622,29 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
             override fun onPlayerError(e: PlaybackException) {
                 val cause = e.cause
                 val msg = redactToken(cause?.message ?: e.message ?: "")
+                // 解析期 OOM：Loader 会把 OutOfMemoryError 包进 UnexpectedLoaderException，
+                // 只看 errorCode 会被报成 ERROR_CODE_IO_UNSPECIFIED，必须翻 cause 链。
+                val oom = causedByOom(cause ?: e)
                 Logx.w(
                     "player",
                     "视频播放失败 code=${e.errorCode}/${e.errorCodeName}" +
-                        " cause=${cause?.javaClass?.simpleName}: $msg",
+                        " oom=$oom cause=${cause?.javaClass?.simpleName}: $msg",
                 )
+                if (oom) {
+                    // 重排再试只会按同一个假 sampleCount 再分配一次，白等 30 秒：直接给明确原因
+                    startAudioFallback(
+                        t(
+                            "画面无法加载：解析器内存不足（容器索引异常）",
+                            "Video failed: parser out of memory (bad container index)",
+                        ),
+                        showError = true,
+                    )
+                    return
+                }
                 // 真机上这类失败基本都是「解析尾部 moov 时算出一个天文 sampleCount 然后 OOM」，
                 // 跟解码器无关：先让后端重排一份索引在头的副本重试一次，修不了再退纯音频。
                 if (recoveryTries == 0) {
-                    tryFaststartRetry { startAudioFallback(msg) }
+                    tryFaststartRetry { why -> startAudioFallback(why ?: msg, showError = why != null) }
                 } else {
                     startAudioFallback(msg)
                 }
