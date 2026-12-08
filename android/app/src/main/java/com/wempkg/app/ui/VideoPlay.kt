@@ -630,23 +630,19 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
                     "视频播放失败 code=${e.errorCode}/${e.errorCodeName}" +
                         " oom=$oom cause=${cause?.javaClass?.simpleName}: $msg",
                 )
-                if (oom) {
-                    // 重排再试只会按同一个假 sampleCount 再分配一次，白等 30 秒：直接给明确原因
-                    startAudioFallback(
-                        t(
-                            "画面无法加载：解析器内存不足（容器索引异常）",
-                            "Video failed: parser out of memory (bad container index)",
-                        ),
-                        showError = true,
-                    )
-                    return
-                }
-                // 真机上这类失败基本都是「解析尾部 moov 时算出一个天文 sampleCount 然后 OOM」，
-                // 跟解码器无关：先让后端重排一份索引在头的副本重试一次，修不了再退纯音频。
+                val oomText = t(
+                    "画面无法加载：解析器内存不足（容器索引异常）",
+                    "Video failed: parser out of memory (bad container index)",
+                )
+                // 解析期 OOM 的根因是喂给播放器的索引字节不对，后端重排一份索引在头的副本
+                // 正好绕开这条路径（后端要是判定源文件本身就坏，会立刻回 containerBad，
+                // 不会白等），所以仍然先重排一次；重排不出来再把 OOM 的具体原因显示出来。
                 if (recoveryTries == 0) {
-                    tryFaststartRetry { why -> startAudioFallback(why ?: msg, showError = why != null) }
+                    tryFaststartRetry { why ->
+                        startAudioFallback(why ?: if (oom) oomText else msg, showError = oom || why != null)
+                    }
                 } else {
-                    startAudioFallback(msg)
+                    startAudioFallback(if (oom) oomText else msg, showError = oom)
                 }
             }
         }

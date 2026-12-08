@@ -491,6 +491,8 @@ async function openSession(id) {
     cur.lastTouch = Date.now();
     // 上次关掉播放页时暂停过补块，重新进来接着补
     if (cur.paused) { cur.paused = false; enqueueFullCache(cur); }
+    // 缓存已齐但还没有 faststart 副本（比如上次没走到关页那步）：这次打开顺手补一份
+    if (cur.complete) kickFaststart(cur);
     return cur;
   }
   if (cur && cur.opening) return cur.opening;
@@ -629,10 +631,10 @@ function runJob(s, job) {
       s.bytesDone += chunk.size;
       if (s.done.size >= s.chunks.length) {
         s.complete = true;
-        // 刚补齐：允许补一次 faststart 重排，并做容器自检（自检不过会拒发并限次修块）
+        // 刚补齐：做容器自检。重排不在这里做 —— 边播边重排会把播放源换掉、字节偏移对不上，
+        // 播放器只能反复缓冲；等这批流播完（关播放页）或客户端明确来要时再排。
         s.faststartChecked = false;
         inspectCache(s).catch(() => {});
-        kickFaststart(s);
         // 队列里剩下的（理论上已全被 done 覆盖）也要放行，别让等着的请求永远挂住
         for (const j of s.pend.values()) settleJob(j, null);
         s.pend.clear();
@@ -865,9 +867,10 @@ function drain(res) {
 }
 
 /** 把 [start,end] 按分块边下边写出去 */
-async function streamRange(s, res, start, end, isClosed) {
+async function streamRange(s, res, start, end, isClosed, onFirstByte) {
   let pos = start;
   let written = 0;
+  let first = true;
   const expect = end - start + 1;
   let idx = chunkIndexAt(s.chunks, start);
   // 开门就把一批块排上：第一块还在路上时，后面几块已经在并行下载
@@ -884,6 +887,7 @@ async function streamRange(s, res, start, end, isClosed) {
       if (gap > 0) {
         const pad = Buffer.alloc(gap);
         if (!res.write(pad)) await drain(res);
+        if (first) { first = false; if (onFirstByte) onFirstByte(); }
         written += gap;
         pos = c.offset;
         const msg = `拉流补偿：分块覆盖有 ${gap} 字节空隙（${pos - gap}-${pos - 1}），按零填充保持偏移`;
@@ -903,6 +907,7 @@ async function streamRange(s, res, start, end, isClosed) {
     if (to >= from) {
       const slice = chunkBuf.subarray(from, to + 1);
       if (!res.write(slice)) await drain(res);
+      if (first) { first = false; if (onFirstByte) onFirstByte(); }
       written += slice.length;
       pos = c.offset + to + 1;
     }
@@ -947,6 +952,7 @@ async function readChunkVerified(s, c) {
 
 /** 响应一个媒体请求（支持 Range / HEAD，边下边播的核心入口） */
 async function serveMedia(id, req, res) {
+  const t0 = Date.now();
   const s = await openSession(id);
   s.lastTouch = Date.now();
   // 有 faststart 副本就直接读本地整份文件：字节完全可控，不再依赖「按分块拼流」
@@ -966,6 +972,18 @@ async function serveMedia(id, req, res) {
   }
   const start = range ? range.start : 0;
   const end = range ? range.end : total - 1;
+  // 「等很久才开始播」要靠这条日志定位：首个字节迟迟不发，是等分块还是等自检一目了然
+  let firstLogged = false;
+  const noteFirstByte = () => {
+    if (firstLogged) return;
+    firstLogged = true;
+    const ms = Date.now() - t0;
+    if (ms < 1000) return;
+    const msg = `起播慢：Range ${start}-${end} 首字节 ${ms}ms（缓存${s.complete ? '已齐' : ` ${Math.round((s.bytesDone / (s.size || 1)) * 100)}%`}）`;
+    // 只记日志，不写 lastError：慢不等于错，别让页面把它当失败原因显示
+    if (s.log) s.log(msg);
+    if (s.diag) s.diag.push(msg);
+  };
   const headers = {
     'Content-Type': mimeOf(s.fileRel),
     'Content-Length': String(end - start + 1),
@@ -986,12 +1004,14 @@ async function serveMedia(id, req, res) {
 
   try {
     if (s.complete) {
-      fs.createReadStream(s.filePath, { start, end }).on('error', () => {
+      const rs = fs.createReadStream(s.filePath, { start, end });
+      rs.once('data', noteFirstByte);
+      rs.on('error', () => {
         try { res.destroy(); } catch { /* ignore */ }
       }).pipe(res);
       return;
     }
-    await streamRange(s, res, start, end, () => closed);
+    await streamRange(s, res, start, end, () => closed, noteFirstByte);
     if (!closed) res.end();
   } catch (e) {
     s.lastError = e && e.message ? e.message : String(e);
@@ -1416,6 +1436,9 @@ function pauseSession(id) {
   if (!s) return false;
   s.paused = true;
   if (s.pend) s.pend.clear();
+  // 播放页关了、流也停了：这时候再重排 faststart 副本，不会跟播放抢磁盘，
+  // 下次打开直接读索引在文件头的本地副本。
+  if (s.complete) kickFaststart(s);
   return true;
 }
 
