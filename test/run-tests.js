@@ -3418,6 +3418,17 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     assert.match(r.reason, /超出文件末尾/);
   });
 
+  await testAsync('非 mp4（webm 头）：跳过自检，不判死', async () => {
+    const buf = Buffer.concat([
+      Buffer.from([0x1a, 0x45, 0xdf, 0xa3, 0x9f, 0x42, 0x86, 0x81]),
+      Buffer.alloc(200, 1),
+    ]);
+    const r = await mp4check.inspectBuffer(buf);
+    assert.strictEqual(r.ok, true, r.reason);
+    assert.strictEqual(r.skipped, true);
+    assert.strictEqual(r.notMp4, true);
+  });
+
   console.log(`\n结果: ${passed} 通过 / ${failed} 失败${skipped ? ` / ${skipped} 跳过` : ''}`);
   if (failed) {
     for (const f of failures) console.error(`\n失败: ${f.name}\n${f.error.stack}`);

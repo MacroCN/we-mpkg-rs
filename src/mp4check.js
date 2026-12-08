@@ -18,6 +18,11 @@ const MAX_TOP_BOXES = 64;
 const MAX_BOX_HEADER = 16;
 const MAX_CHILD_BOXES = 512;
 const PER_SAMPLE_LIMIT = 2000000;
+// 合法的顶层 box 类型：第一个 box 不在这里面就当成非 mp4（webm/mkv 等）直接放行
+const MP4_TOP = new Set([
+  'ftyp', 'styp', 'moov', 'mdat', 'free', 'skip', 'wide', 'uuid',
+  'sidx', 'moof', 'meta', 'pdin', 'junk', 'prfl', 'emsg',
+]);
 
 /** 读一个 box 头（size/type/头部长度），位置相对 buf 起点 */
 function boxHeader(buf, pos, end) {
@@ -289,6 +294,23 @@ function analyzeTrack(buf, trak, dataStart, dataEnd) {
 async function inspectFile(readAt, fileSize) {
   const res = { ok: false, faststart: false, reason: '', moov: null, mdat: null, tracks: [] };
   if (!Number.isFinite(fileSize) || fileSize <= 0) { res.reason = '文件长度无效'; return res; }
+
+  // 先认容器类型：webm/mkv/avi 这些没有 moov，不能按 mp4 判死
+  const first = await readAt(0, Math.min(8, fileSize)).catch(() => null);
+  if (!first || first.length < 8) {
+    res.ok = true;
+    res.skipped = true;
+    res.reason = '文件头不足 8 字节，跳过自检';
+    return res;
+  }
+  const firstType = first.toString('latin1', 4, 8);
+  if (!MP4_TOP.has(firstType)) {
+    res.ok = true;
+    res.skipped = true;
+    res.notMp4 = true;
+    res.reason = `不是 mp4（首个 box 是 ${firstType}），跳过自检`;
+    return res;
+  }
 
   let top;
   try {
