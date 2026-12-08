@@ -3429,6 +3429,59 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     assert.strictEqual(r.notMp4, true);
   });
 
+  console.log('\n[19] 视频播放：条目更新作废旧副本、重排失败要有终态');
+  const vp = require('../src/videoplay');
+  const cfg = require('../src/config');
+
+  await testAsync('条目更新重建会话时，旧的 faststart 副本与版本标记一起删掉', async () => {
+    const oldOut = cfg.OUTPUT_DIR;
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'we-faststart-'));
+    cfg.OUTPUT_DIR = dir;
+    try {
+      const id = 'upd-1001';
+      const pd = vp.playDir(id);
+      fs.mkdirSync(pd, { recursive: true });
+      const copy = vp.faststartPath(id);
+      fs.writeFileSync(copy, Buffer.alloc(32, 7));
+      fs.writeFileSync(copy + '.v2', '');
+      const s = { id };
+      const file = {
+        filename: 'video.mp4', size: 16,
+        chunks: [{ offset: 0, size: 16, sha: 'a'.repeat(40) }],
+      };
+      await vp.setupFromFile(s, file, 'manifest-new', [], null);
+      assert.strictEqual(fs.existsSync(copy), false, '旧副本必须删掉，否则会继续播上一版视频');
+      assert.strictEqual(fs.existsSync(copy + '.v2'), false, '版本标记也要删，避免被 copyUsable 判成可用');
+      assert.strictEqual(fs.statSync(s.filePath).size, 16);
+      await s.fh.close();
+    } finally {
+      cfg.OUTPUT_DIR = oldOut;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  await testAsync('重排失败返回 failed 终态，客户端不必再等到超时', async () => {
+    const s = { id: 'fail-1', size: 50 * 1024 * 1024, complete: true };
+    assert.strictEqual(vp.faststartStatus(s, false).preparing, true, '正常情况应继续 preparing');
+    // ffmpeg 缺失：非 force 失败
+    vp.markFaststartFail(s, 'ffmpeg-missing', false);
+    const st = vp.faststartStatus(s, false);
+    assert.strictEqual(st.failed, true);
+    assert.strictEqual(st.preparing, false);
+    assert.match(st.reason, /ffmpeg/);
+    // 客户端 force 允许再试一次，但 force 也失败后不再重跑
+    assert.strictEqual(vp.canRetryFaststart(s, false), false);
+    assert.strictEqual(vp.canRetryFaststart(s, true), true);
+    vp.markFaststartFail(s, 'remux-failed', true);
+    assert.strictEqual(vp.canRetryFaststart(s, true), false, 'force 失败后不能被 2 秒轮询反复重跑');
+    // 文件过大同样要有终态文案
+    const big = { id: 'fail-2', size: 200 * 1024 * 1024, complete: true };
+    vp.markFaststartFail(big, 'too-large', false);
+    const bst = vp.faststartStatus(big, false);
+    assert.strictEqual(bst.failed, true);
+    assert.match(bst.reason, /160MB/);
+  });
+
   console.log(`\n结果: ${passed} 通过 / ${failed} 失败${skipped ? ` / ${skipped} 跳过` : ''}`);
   if (failed) {
     for (const f of failures) console.error(`\n失败: ${f.name}\n${f.error.stack}`);
