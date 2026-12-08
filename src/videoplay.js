@@ -59,6 +59,9 @@ const DETAIL_TIMEOUT_MS = 30 * 1000;  // 单次取壁纸详情超时：Steam 正
 // 包着 OutOfMemoryError，随后静音切音频 → 黑屏有声）。文件不大时干脆本地重排成 faststart，
 // 索引挪到文件头，播放器只读开头那几块就能正常解析，彻底绕开尾部这条路径。
 const FASTSTART_MAX = 160 * 1024 * 1024; // 超过这个体积就不重排（几十秒的整文件读写不划算）
+// 副本的重排版本标记：beta.7 起重排时用 -use_editlist 0 丢掉编辑列表，
+// 旧副本没有这个标记，一律作废重建。
+const COPY_MARK = '.v2';
 
 const sessions = new Map();
 
@@ -215,12 +218,45 @@ async function inspectPath(p) {
 }
 
 /**
+ * 副本头部有没有编辑列表（elst）。faststart 副本的 moov 在文件头，
+ * 扫前 4MB 足够覆盖；有 elst 就让 Media3 有概率在 parseEdts 里读爆。
+ */
+async function copyHasNoEdts(p) {
+  const st = statFile(p);
+  if (!st) return false;
+  const n = Math.min(st.size, 4 * 1024 * 1024);
+  const fh = await fsp.open(p, 'r');
+  try {
+    const b = Buffer.alloc(n);
+    const r = await fh.read(b, 0, n, 0);
+    return !b.subarray(0, r.bytesRead).includes('elst');
+  } catch {
+    return false;
+  } finally {
+    await fh.close().catch(() => {});
+  }
+}
+
+/**
  * 这份 faststart 副本能不能直接播：会话里只判一次。
  * 副本是从「当时的缓存」重排出来的，缓存后来修过块、或者重排时源文件还没写全，
  * 副本就可能是一份同样坏的索引 —— 盲信它会永久复现同一处 OOM。
  */
 async function copyUsable(s, fast) {
   if (!statFile(fast)) return false;
+  // beta.6 及以前重排出来的副本还带着原文件的编辑列表（elst），
+  // 真机上播放器就是在 parseEdts 里按条目数分配 2GB 炸掉的。
+  // 老副本先扫一眼头部有没有 elst：没有就补标记继续用，有就作废重建。
+  if (!statFile(fast + COPY_MARK)) {
+    const clean = await copyHasNoEdts(fast);
+    if (!clean) {
+      try { fs.rmSync(fast, { force: true }); } catch { /* ignore */ }
+      s.copyChecked = '';
+      if (s.log) s.log('faststart：旧副本带编辑列表（elst），作废重建');
+      return false;
+    }
+    try { fs.writeFileSync(fast + COPY_MARK, ''); } catch { /* ignore */ }
+  }
   if (s.copyChecked === 'ok') return true;
   if (s.copyChecked === 'bad') return false;
   const ins = await inspectPath(fast).catch(() => null);
@@ -229,6 +265,7 @@ async function copyUsable(s, fast) {
     return true;
   }
   try { fs.rmSync(fast, { force: true }); } catch { /* ignore */ }
+  try { fs.rmSync(fast + COPY_MARK, { force: true }); } catch { /* ignore */ }
   s.copyChecked = 'bad';
   s.noFaststartNeeded = false;
   if (s.log) s.log(`faststart 副本自检未通过（${(ins && ins.reason) || '读不出来'}），已删除，改回原始 mp4`);
@@ -1225,16 +1262,24 @@ async function prepareFaststart(s, force) {
   const key = String(s.id);
   if (faststartJobs.has(key)) return false;
   const copy = faststartPath(s.id);
+  // 已有副本先判能不能用：能用就直接沿用。客户端 force 时会每 2 秒轮询一次，
+  // 以前每次都把上一轮刚重排好的副本删掉重建，导致永远轮不到「可用」那一刻。
+  if (statFile(copy)) {
+    const usable = await copyUsable(s, copy);
+    if (usable) {
+      if (force && s.log) s.log('faststart：已有可用副本，直接沿用');
+      return true;
+    }
+    try { fs.rmSync(copy, { force: true }); } catch { /* ignore */ }
+    try { fs.rmSync(copy + COPY_MARK, { force: true }); } catch { /* ignore */ }
+    s.copyChecked = '';
+  }
   // force：播放器已经按原文件解析失败（比如索引里的样本数明显不对），
   // 不管 moov 在不在文件头，都让 ffmpeg 重写一份干净的索引。
   if (force) {
-    try { fs.rmSync(copy, { force: true }); } catch { /* ignore */ }
-    s.copyChecked = '';
     s.serveMode = '';
     // 强制重排期间要让客户端继续轮询，别被之前的「moov 在文件头」结论劝退
     s.noFaststartNeeded = false;
-  } else if (statFile(copy)) {
-    return true;
   }
   if (!s.complete || !(s.size > 0) || s.size > FASTSTART_MAX) return false;
   const ins = await inspectCache(s).catch(() => null);
@@ -1257,6 +1302,8 @@ async function prepareFaststart(s, force) {
     const ok = await runFaststartRemux(s, copy);
     if (ok) {
       s.copyChecked = '';
+      // 打上版本标记：没有它的副本会被 copyUsable 判成旧版并删除
+      try { fs.writeFileSync(copy + COPY_MARK, ''); } catch { /* ignore */ }
       if (s.diag) s.diag.push('播放源：已重排为 faststart 副本');
       if (s.log) s.log('faststart 重排完成，后续播放走本地副本');
     } else if (s.log) {
@@ -1283,6 +1330,9 @@ function runFaststartRemux(s, out) {
         '-i', s.filePath,
         '-map', '0:v:0', '-map', '0:a?',
         '-c', 'copy',
+        // 丢掉原文件的编辑列表：这几个条目就是死在 elst 的条目数上，
+        // 副本里没有 edts，播放器走到 parseEdts 也没东西可读。
+        '-use_editlist', '0',
         '-movflags', '+faststart',
         '-f', 'mp4', tmp,
       ], { windowsHide: true, timeout: 120 * 1000 });
@@ -1297,6 +1347,9 @@ function runFaststartRemux(s, out) {
       try {
         if (!fs.statSync(tmp).size) return fail();
         fs.renameSync(tmp, out);
+        // 紧跟 rename 写标记，别留出「副本已出现但还没有标记」的窗口，
+        // 否则并发的 copyUsable 会把刚重排好的副本当成旧版删掉
+        try { fs.writeFileSync(out + COPY_MARK, ''); } catch { /* ignore */ }
         resolve(true);
       } catch { fail(); }
     });
