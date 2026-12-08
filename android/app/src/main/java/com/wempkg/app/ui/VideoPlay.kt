@@ -116,7 +116,7 @@ private tailrec fun Context.findActivity(): Activity? = when (this) {
 }
 
 /**
- * 视频壁纸在线播放（对齐 we-mpkg 的视频播放模块）。
+ * 视频壁纸预览（对齐 we-mpkg 的视频播放模块）。
  *
  * 后端 /api/play/video 是「边下边播」：按 Range 只从 Steam CDN 拉播放器真正要的 chunk，
  * 不用等整个 mpkg 下完、打包完。这里直接用 ExoPlayer 播这个 URL，拖动进度条也只补新位置的块。
@@ -846,7 +846,7 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
             }
             if (!pipMode) Text(
                 buildString {
-                    append(if (buffering) t("正在拉流…", "Streaming…") else t("在线播放", "Playing"))
+                    append(if (buffering) t("正在加载…", "Loading…") else t("预览壁纸", "Previewing"))
                     if (totalMb.isNotEmpty()) append(" · $totalMb")
                     if (cachedPct >= 0) append(t(" · 已缓存 $cachedPct%", " · cached $cachedPct%"))
                 },

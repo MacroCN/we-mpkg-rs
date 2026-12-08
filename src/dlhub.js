@@ -759,7 +759,7 @@ function createServer({ hub, port = DEFAULT_PORT, host = '127.0.0.1', onShutdown
         if (!job || !job.result || !job.result.outFile) { res.writeHead(404); return res.end('Not Found'); }
         return sendFile(res, job.result.outFile);
       }
-      // 视频壁纸在线播放：直接抽 manifest 里的 mp4，按 Range 边下边播。
+      // 视频壁纸预览：直接抽 manifest 里的 mp4，按 Range 边下边播。
       // 必须跑在下载中心这条共享 Steam 连接上：播放与下载不会各自开一条会话
       // （Steam 不允许同一 refresh token 同时开两条 CM 会话）。
       if (pn === '/api/hub/play/meta' && req.method === 'GET') {

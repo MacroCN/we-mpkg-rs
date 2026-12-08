@@ -818,7 +818,7 @@ fun SettingsScreen(
                         SheetTitle(t("播放缓存","Play cache"))
                         InfoRow(t("已占用","Used"), cacheSummary)
                         Text(
-                            t("在线播放过的视频会完整缓存在输出目录的 play 下，方便下次秒开；清掉不影响已打包的 mpkg。","Videos you streamed are cached under play/ in the output folder for instant replay. Clearing does not touch packed mpkg files."),
+                            t("预览壁纸时加载的视频会完整缓存在输出目录的 play 下，方便下次秒开；清掉不影响已打包的 mpkg。","Videos loaded while previewing wallpapers are cached under play/ in the output folder for instant replay. Clearing does not touch packed mpkg files."),
                             color = Glass.InkFaint,
                             fontSize = 11.sp,
                             modifier = Modifier.padding(top = 4.dp),

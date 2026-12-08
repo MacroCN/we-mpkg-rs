@@ -172,7 +172,7 @@ object GlassBridge {
     var refreshActive by mutableStateOf(false)
     /** 整块页面内容录成的图层：底栏和工坊悬浮搜索栏都拿它做透镜折射/背景模糊 */
     var contentLens by mutableStateOf<androidx.compose.ui.graphics.layer.GraphicsLayer?>(null)
-    /** 正在在线播放的条目：放最外层渲染，避开 safeDrawing padding 留下的白边 */
+    /** 正在预览壁纸的条目：放最外层渲染，避开 safeDrawing padding 留下的白边 */
     var playingItem by mutableStateOf<ShopItem?>(null)
     /** 双击底栏 tab：每加一次就代表「当前页回到顶部」的一次请求（用计数而不是布尔，避免复位时打断滚动动画） */
     var scrollTopTick by mutableStateOf(0)
@@ -534,7 +534,7 @@ fun GlassApp(baseUrl: String, remoteMode: Boolean) {
                     }
                 }
             }
-            // 在线播放：画在最外层（不吃 safeDrawing padding），整屏铺满、不挡系统栏
+            // 预览壁纸：画在最外层（不吃 safeDrawing padding），整屏铺满、不挡系统栏
             GlassBridge.playingItem?.let { item ->
                 VideoPlayScreen(item) { GlassBridge.playingItem = null }
             }
