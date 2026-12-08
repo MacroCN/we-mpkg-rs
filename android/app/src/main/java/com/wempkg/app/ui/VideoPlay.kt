@@ -569,6 +569,13 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
                             Logx.w("player", "后端容器自检未通过：$why")
                             return@withContext Pair(false, if (why.isEmpty()) null else why)
                         }
+                        // 后端已判定重排做不成（ffmpeg 缺失 / 文件超过 160MB / remux 失败）：
+                        // 这是终态，别再把 30s/120s 的轮询时间浪费掉
+                        if (r.optBoolean("failed", false)) {
+                            val why = r.str("reason")
+                            Logx.w("player", "后端判定无法重排：$why")
+                            return@withContext Pair(false, if (why.isEmpty()) null else why)
+                        }
                         val serve = r.str("serve")
                         if (serve == "faststart") {
                             Logx.w("player", "后端已重排 faststart 副本，换源重试")

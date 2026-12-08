@@ -191,6 +191,13 @@ function faststartPath(id) {
   return path.join(playDir(id), 'video-play.mp4');
 }
 
+/** 作废重排副本：原始文件换了、或者判定重排失败时调用 */
+function invalidateFaststart(id) {
+  const fast = faststartPath(id);
+  try { fs.rmSync(fast, { force: true }); } catch { /* ignore */ }
+  try { fs.rmSync(fast + COPY_MARK, { force: true }); } catch { /* ignore */ }
+}
+
 function statFile(p) {
   try {
     const st = fs.statSync(p);
@@ -406,6 +413,9 @@ async function setupFromFile(s, file, manifestId, servers, client) {
   // 换了 manifest（条目被作者更新）就把旧缓存清掉重来
   if (s.fh) { try { await s.fh.close(); } catch { /* ignore */ } s.fh = null; }
   if (s.filePath) { try { fs.rmSync(s.filePath, { force: true }); } catch { /* ignore */ } }
+  // 重排副本必须跟原始缓存一起作废：它只按容器结构自检，原始文件换了它照样「可用」，
+  // 结果就是条目更新后一直播上一版视频。
+  invalidateFaststart(s.id);
 
   s.fileRel = rel;
   s.fileName = 'video' + (path.extname(rel).toLowerCase() || '.mp4');
@@ -425,6 +435,9 @@ async function setupFromFile(s, file, manifestId, servers, client) {
   s.noFaststartNeeded = false;
   s.copyChecked = '';
   s.serveMode = '';
+  // 新文件重新判定重排可行性：上一版「做不成」的结论不能带过来
+  s.faststartFail = null;
+  s.faststartChecked = false;
   s.client = client;
   s.servers = servers;
   s.picker = new (require('./cdn').ServerPicker)(servers);
@@ -1252,14 +1265,49 @@ function refuseContainer(s, res) {
 // 这条路径彻底不存在。
 const faststartJobs = new Map();
 
+// 重排不可行的几种终态：客户端要立刻知道「等下去也不会有副本」，
+// 不能一直回 preparing 让它空等到 30s/120s 超时再退纯音频。
+const FASTSTART_FAIL_TEXT = {
+  'too-large': '视频超过 160MB，本机不做索引重排',
+  'ffmpeg-missing': '内置 ffmpeg 不可用，无法重排索引',
+  'remux-failed': '索引重排失败',
+  'container-bad': '容器结构异常，重排没有意义',
+};
+
+function markFaststartFail(s, code, force) {
+  // force 是客户端明确要求「再试一次」：允许覆盖一次非 force 的失败结论；
+  // 但 force 自己失败后不再覆盖，免得 2 秒一轮的轮询把重排无限重跑。
+  if (s.faststartFail && s.faststartFail.force) return;
+  s.faststartFail = { code, text: FASTSTART_FAIL_TEXT[code] || '索引重排失败', force: !!force };
+}
+
 function kickFaststart(s) {
   if (!s || s.faststartChecked) return;
   s.faststartChecked = true;
   prepareFaststart(s).catch(() => {});
 }
 
+/** 同一条目还能不能再试重排：失败结论只允许被客户端的一次 force 覆盖 */
+function canRetryFaststart(s, force) {
+  return !s.faststartFail || (!!force && !s.faststartFail.force);
+}
+
+/** 副本状态 → 给客户端的三态：可播 / 继续等 / 别再等 */
+function faststartStatus(s, usable) {
+  if (usable) return { usable: true, failed: false, preparing: false, reason: '' };
+  const fail = s.faststartFail || null;
+  return {
+    usable: false,
+    failed: !!fail,
+    preparing: !fail && !s.noFaststartNeeded && s.size > 0 && s.size <= FASTSTART_MAX,
+    reason: fail ? fail.text : '',
+  };
+}
+
 async function prepareFaststart(s, force) {
   const key = String(s.id);
+  // 已经判定做不成（ffmpeg 缺失、重排失败、文件过大）：同一份内容不再反复试
+  if (!canRetryFaststart(s, force)) return false;
   if (faststartJobs.has(key)) return false;
   const copy = faststartPath(s.id);
   // 已有副本先判能不能用：能用就直接沿用。客户端 force 时会每 2 秒轮询一次，
@@ -1281,9 +1329,15 @@ async function prepareFaststart(s, force) {
     // 强制重排期间要让客户端继续轮询，别被之前的「moov 在文件头」结论劝退
     s.noFaststartNeeded = false;
   }
-  if (!s.complete || !(s.size > 0) || s.size > FASTSTART_MAX) return false;
+  if (!s.complete || !(s.size > 0)) return false;
+  if (s.size > FASTSTART_MAX) {
+    markFaststartFail(s, 'too-large', force);
+    if (s.log) s.log(`faststart：文件 ${Math.round(s.size / 1024 / 1024)}MB 超过 ${Math.round(FASTSTART_MAX / 1024 / 1024)}MB，不重排`);
+    return false;
+  }
   const ins = await inspectCache(s).catch(() => null);
   if (ins && !ins.ok) {
+    markFaststartFail(s, 'container-bad', force);
     if (s.log) s.log(`faststart：容器自检未通过（${ins.reason}），不重排`);
     return false;
   }
@@ -1299,17 +1353,19 @@ async function prepareFaststart(s, force) {
     if (s.log) s.log(force
       ? `faststart：按播放失败强制重排（moov ${fast ? '在文件头' : '在文件尾'}），让 ffmpeg 重写索引`
       : `faststart：moov 在 mdat 之后（判定=${fast}），开始本地重排`);
-    const ok = await runFaststartRemux(s, copy);
-    if (ok) {
+    const r = await runFaststartRemux(s, copy);
+    if (r.ok) {
       s.copyChecked = '';
+      s.faststartFail = null;
       // 打上版本标记：没有它的副本会被 copyUsable 判成旧版并删除
       try { fs.writeFileSync(copy + COPY_MARK, ''); } catch { /* ignore */ }
       if (s.diag) s.diag.push('播放源：已重排为 faststart 副本');
       if (s.log) s.log('faststart 重排完成，后续播放走本地副本');
-    } else if (s.log) {
-      s.log('faststart 重排失败，继续用原始 mp4 边下边播');
+    } else {
+      markFaststartFail(s, r.reason || 'remux-failed', force);
+      if (s.log) s.log(`faststart 重排失败（${r.reason || 'remux-failed'}），继续用原始 mp4 边下边播`);
     }
-    return ok;
+    return r.ok;
   } finally {
     faststartJobs.delete(key);
   }
@@ -1323,7 +1379,7 @@ function runFaststartRemux(s, out) {
     try {
       const videoMod = require('./video');
       const ffmpeg = videoMod.findFfmpeg();
-      if (!ffmpeg) return resolve(false);
+      if (!ffmpeg) return resolve({ ok: false, reason: 'ffmpeg-missing' });
       cp = require('child_process').spawn(ffmpeg, [
         ...(videoMod.INPUT_GUARD || []),
         '-y', '-loglevel', 'error',
@@ -1336,10 +1392,10 @@ function runFaststartRemux(s, out) {
         '-movflags', '+faststart',
         '-f', 'mp4', tmp,
       ], { windowsHide: true, timeout: 120 * 1000 });
-    } catch { return resolve(false); }
+    } catch { return resolve({ ok: false, reason: 'remux-failed' }); }
     const fail = () => {
       try { fs.rmSync(tmp, { force: true }); } catch { /* ignore */ }
-      resolve(false);
+      resolve({ ok: false, reason: 'remux-failed' });
     };
     cp.on('error', fail);
     cp.on('close', (code) => {
@@ -1350,7 +1406,7 @@ function runFaststartRemux(s, out) {
         // 紧跟 rename 写标记，别留出「副本已出现但还没有标记」的窗口，
         // 否则并发的 copyUsable 会把刚重排好的副本当成旧版删掉
         try { fs.writeFileSync(out + COPY_MARK, ''); } catch { /* ignore */ }
-        resolve(true);
+        resolve({ ok: true });
       } catch { fail(); }
     });
   });
@@ -1386,9 +1442,17 @@ async function ensureFaststart(id, force) {
   // 客户端收到 serve=faststart 会重新 prepare 一份新媒体项，等于从头开播，
   // 这时候放开「一会话一源」的锁是安全的；还在播的旧加载已经死了。
   if (usable) s.serveMode = 'faststart';
+  const st = faststartStatus(s, usable);
+  if (st.failed) {
+    // 终态：明确告诉客户端别再等了，直接按原因处理（退纯音频或报错）
+    return {
+      ok: false, failed: true, preparing: false, serve: 'raw',
+      reason: st.reason, code: (s.faststartFail && s.faststartFail.code) || '', size: s.size,
+    };
+  }
   return {
     ok: true,
-    preparing: !usable && !s.noFaststartNeeded && !!(s.size <= FASTSTART_MAX),
+    preparing: st.preparing,
     serve: usable ? 'faststart' : 'raw',
     // force 重排时不再用「moov 在文件头」劝客户端放弃：这个结论来自结构自检，
     // 跟「播放器解析失败」并不矛盾（索引可能语义上就是坏的）。
@@ -1661,4 +1725,6 @@ module.exports = {
   pickVideoFile, parseRange, playDir, normalizeChunks,
   serveAudioFallback, cacheList, clearCache, pauseSession, resumeSession,
   ensureFaststart, faststartPath,
+  // 给测试用的内部件：副本作废、终态判定
+  setupFromFile, invalidateFaststart, markFaststartFail, canRetryFaststart, faststartStatus,
 };
