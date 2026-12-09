@@ -27,10 +27,14 @@ const { warnOnce } = require('./warn');
 
 const COOKIE_FILE = path.join(config.CACHE_DIR, 'webcookies.json');
 const TOKEN_FILE = path.join(config.CACHE_DIR, 'steam-token.json');
+const LOCK_FILE = path.join(config.CACHE_DIR, 'webcookie.lock');
 const TTL_MS = Number(process.env.WE_MPKG_WEBSESSION_TTL_MS || 12 * 60 * 60 * 1000);
+const LOCK_STALE_MS = 120 * 1000;
+const LOCK_WAIT_MS = 20000;
 
 function proxyOptions() {
-  const raw = config.PROXY;
+  // 手动代理优先；没填时跟随系统（安卓从 net.json 读，见 config.effectiveProxy）。
+  const raw = config.effectiveProxy();
   if (!raw) return {};
   try {
     const u = new URL(/^\w+:\/\//.test(raw) ? raw : `http://${raw}`);
@@ -112,6 +116,51 @@ function fetchCookies(refreshToken) {
 
 let inflight = null;
 
+function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+/**
+ * 跨进程登录锁：主服务和下载中心是两个 Node 进程，各自内存里的 inflight 互不可见。
+ * 两边同时用同一个 refresh token logOn 会触发 LogonSessionReplaced，下载中心的
+ * CM 连接随后收到 403。锁文件放在共享的 .cache 下，拿不到就等，超时则退回缓存/匿名。
+ */
+async function acquireLoginLock(onLog) {
+  const token = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  const deadline = Date.now() + LOCK_WAIT_MS;
+  for (;;) {
+    try {
+      const fd = fs.openSync(LOCK_FILE, 'wx');
+      try { fs.writeFileSync(fd, token); } finally { fs.closeSync(fd); }
+      return token;
+    } catch (e) {
+      if (!e || e.code !== 'EEXIST') {
+        onLog(`⚠ 创建登录锁失败（${e && e.message ? e.message : e}），本次不预热`);
+        return null;
+      }
+      try {
+        const st = fs.statSync(LOCK_FILE);
+        if (Date.now() - st.mtimeMs > LOCK_STALE_MS) {
+          // 上次进程被杀留下的锁：超过 2 分钟直接清掉重试
+          fs.rmSync(LOCK_FILE, { force: true });
+          continue;
+        }
+      } catch { /* 文件刚好被删除，下一轮重试 */ }
+      if (Date.now() >= deadline) {
+        onLog('⚠ 另一个进程正在刷新社区站登录态，本次先用现有缓存');
+        return null;
+      }
+      await sleep(200);
+    }
+  }
+}
+
+function releaseLoginLock(token) {
+  try {
+    if (fs.readFileSync(LOCK_FILE, 'utf8') === token) fs.rmSync(LOCK_FILE, { force: true });
+  } catch { /* 没有或已被清理 */ }
+}
+
 /**
  * 取社区站登录 cookie（带缓存）。
  * @returns {Promise<{cookie:string, steamId:string, accountName?:string, at:number}|null>}
@@ -128,16 +177,24 @@ async function getLoginCookie({ force = false, onLog = () => {}, allowFetch = tr
   if (inflight) return inflight;
 
   inflight = (async () => {
-    const r = await fetchCookies(token.refreshToken);
-    const data = { cookie: r.cookie, steamId: r.steamId, accountName: token.accountName || null, at: Date.now() };
-    writeCache(data);
-    onLog(`✔ 已启用社区站登录态（${logsafe.account(data.accountName || data.steamId)}），内容范围跟随账号`);
-    return data;
-  })()
-    .catch((e) => {
+    const lock = await acquireLoginLock(onLog);
+    if (!lock) return cached || null;
+    try {
+      // 等锁期间别的进程可能刚刷新完，再读一次缓存，避免重复 logOn
+      const again = freshCache();
+      if (again && !force) return again;
+      const r = await fetchCookies(token.refreshToken);
+      const data = { cookie: r.cookie, steamId: r.steamId, accountName: token.accountName || null, at: Date.now() };
+      writeCache(data);
+      onLog(`✔ 已启用社区站登录态（${logsafe.account(data.accountName || data.steamId)}），内容范围跟随账号`);
+      return data;
+    } catch (e) {
       onLog(`⚠ 取社区站登录态失败（${e.message}），本次按匿名态抓取`);
       return cached || null;
-    })
+    } finally {
+      releaseLoginLock(lock);
+    }
+  })()
     .finally(() => { inflight = null; });
 
   return inflight;

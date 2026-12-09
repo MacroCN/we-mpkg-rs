@@ -536,7 +536,23 @@ public class MainActivity extends ComponentActivity {
         Socket so = new Socket();
         try {
             so.connect(new InetSocketAddress("127.0.0.1", PORT), timeoutMs);
-            return true;
+            so.setSoTimeout(timeoutMs);
+            // 只验证 TCP 可连不够：端口被别的进程/旧版本服务占用时也会“可连”，
+            // 随后 WebView 打开的是未知页面。这里要求对端对 /api/ping 回 200 + {"ok":true}。
+            java.io.OutputStream out = so.getOutputStream();
+            out.write(("GET /api/ping HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+                .getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+            out.flush();
+            java.io.InputStream in = so.getInputStream();
+            byte[] buf = new byte[4096];
+            int n = in.read(buf);
+            if (n <= 0) return false;
+            String resp = new String(buf, 0, n, java.nio.charset.StandardCharsets.UTF_8);
+            int lineEnd = resp.indexOf('\r', 0);
+            String statusLine = lineEnd > 0 ? resp.substring(0, lineEnd) : resp;
+            return statusLine.startsWith("HTTP/1.1 200") || statusLine.startsWith("HTTP/1.0 200")
+                ? resp.contains("\"ok\":true")
+                : false;
         } catch (Exception e) {
             return false;
         } finally {

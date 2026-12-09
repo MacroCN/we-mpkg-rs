@@ -57,9 +57,12 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.LifecycleOwner
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.qrcode.QRCodeWriter
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import java.io.File
 
 /** 待装的更新包：版本、APK 直链、发布页、官方 sha256（空串 = 服务端没给，退化成只校验字节数） */
 private data class Upd(
@@ -133,10 +136,29 @@ fun SettingsScreen(
     var channel by remember { mutableStateOf(UiPrefs.channel(context)) }
     // 检查到的新版本包：{version, apkUrl, pageUrl}，拿到就显示「下载更新」
     var pending by remember { mutableStateOf<Upd?>(null) }
+    // 已下载/可复用的更新包。SHA-256 是几十 MB 的整文件读，不能在 Composable 里同步算，
+    // 统一放到 LaunchedEffect + Dispatchers.IO，避免设置页组合时 ANR。
+    var pendingDone by remember { mutableStateOf<File?>(null) }
     // 应用内下载：自己下（不走系统下载器）。状态放在 UpdateDownloader 单例里，
     // 页面只是观察者——切到别的页面再回来，进度接着走，不会归零重下
     val dl = UpdateDownloader.state
     val dlBusy = dl.running
+    // 更新包的复用检查（可能要对几十 MB 的 APK 做 SHA-256）放到 IO 线程，
+    // 组合阶段只读 pendingDone，别在 UI 线程扫整份文件。
+    LaunchedEffect(pending, dl.version, dl.file) {
+        val p = pending
+        if (p == null) {
+            pendingDone = null
+            return@LaunchedEffect
+        }
+        val abi = if (android.os.Build.SUPPORTED_ABIS.any { it.contains("arm64") }) "arm64" else "armv7"
+        val name = "we-mpkg-rs-android-$abi-${p.ver}.apk"
+        pendingDone = withContext(Dispatchers.IO) {
+            if (dl.version == p.ver) dl.file
+            else UpdateDownloader.existing(context, name, p.sha256)
+                ?: UpdateDownloader.adoptLegacy(context, "we-mpkg-rs-android-${p.ver}.apk", name, p.sha256)
+        }
+    }
     val isLocal = !Api.remote
     var showRemote by remember { mutableStateOf(!isLocal) }
     var remoteUrl by remember { mutableStateOf(if (isLocal) "" else currentUrl) }
@@ -481,11 +503,8 @@ fun SettingsScreen(
                     // 免得下载目录里分不清下的是哪一份
                     val abi = if (android.os.Build.SUPPORTED_ABIS.any { it.contains("arm64") }) "arm64" else "armv7"
                     val name = "we-mpkg-rs-android-$abi-$ver.apk"
-                    // apkSha 为空（老版本服务端 / 猜直链且没旁路文件）时退化成只校验字节数；
-                    // 有值就一定是官方摘要，下载完/复用前都会核一遍
-                    val done = if (dl.version == ver) dl.file
-                    else UpdateDownloader.existing(context, name, apkSha)
-                        ?: UpdateDownloader.adoptLegacy(context, "we-mpkg-rs-android-$ver.apk", name, apkSha)
+                    // pendingDone 已由 IO 线程算好；这里不再同步对 APK 做 SHA-256
+                    val done = if (pending?.ver == ver) pendingDone else null
                     GlassButton(
                         when {
                             dlBusy && dl.version == ver ->

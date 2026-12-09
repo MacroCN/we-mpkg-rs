@@ -84,13 +84,12 @@ android {
         jvmTarget = '17'
     }
 
-    // .so 以未压缩方式存入 APK，并按 16 KB 对齐（见 build-apk.ps1 里的 zipalign -P 16）
+    // 原生库必须未压缩存储，才能由 zipalign16.js 对齐到 16 KB 页。
+    // useLegacyPackaging=true 会把 .so 压进 APK，zipalign 对压缩条目是 no-op，
+    // Android 16 的 16 KB 页设备就会拒绝安装/加载。
     packaging {
         jniLibs {
-            // 压缩存放 .so：不压缩会让 APK 从 ~45MB 涨到 ~84MB（libnode 就 62MB）。
-            // 之前在 AndroidManifest 里写 extractNativeLibs=true 也是这个效果，
-            // 但 AGP 8.13 会警告不该写在清单里，改成这里显式声明。
-            useLegacyPackaging = true
+            useLegacyPackaging = false
         }
         resources {
             excludes += ['META-INF/*.kotlin_module']

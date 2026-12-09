@@ -179,6 +179,9 @@ jobs:
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TOOLCHAIN/aarch64-linux-android24-clang"
           export CC_aarch64_linux_android="$TOOLCHAIN/aarch64-linux-android24-clang"
           export AR_aarch64_linux_android="$TOOLCHAIN/llvm-ar"
+          # Android 16 的 16 KB 页要求：ELF 的 PT_LOAD 必须按 16 KB 对齐。
+          # 不传这两个 linker 参数，librusttex.so 会在安装/加载时被系统拒绝。
+          export RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-z,common-page-size=16384"
           cargo build --release --target aarch64-linux-android --manifest-path rust/tex-cli/Cargo.toml
           cp rust/tex-cli/target/aarch64-linux-android/release/rust-tex bin/rust-tex
           # 安卓禁止 exec 应用数据目录里的文件：可执行文件必须以 .so 形态进 nativeLibraryDir
@@ -186,6 +189,9 @@ jobs:
           cp rust/tex-cli/target/aarch64-linux-android/release/rust-tex android/app/src/main/jniLibs/arm64-v8a/librusttex.so
           file bin/rust-tex
           ls -lh bin/rust-tex
+
+      - name: Rust unit tests
+        run: cargo test --manifest-path rust/tex-cli/Cargo.toml
 
       # 打进 APK assets 的 package.json 会被 pack.js（.mpkg 元数据）和 update.js（版本兜底）读到，
       # 仓库里那份只是本地开发占位。用 tag 回写，免得包里带着上一个版本的号；
@@ -210,8 +216,24 @@ jobs:
           ls -lh android/app/src/main/assets
           du -sh android/app/src/main/assets
 
+      - name: Run self checks before packaging
+        run: npm test
+
       - name: Write local.properties
         run: echo "sdk.dir=$ANDROID_HOME" > android/local.properties
+
+      - name: Ensure native libraries are 16 KB aligned
+        run: |
+          set -e
+          JNI=android/app/src/main/jniLibs/arm64-v8a
+          for lib in "$JNI"/*.so; do
+            echo "checking $(basename "$lib")"
+            if ! node tools/check-16k.js "$lib"; then
+              echo "::warning::$(basename "$lib") 未按 16 KB 对齐，尝试重排 ELF 段"
+              node tools/align16k.js "$lib" "$lib"
+              node tools/check-16k.js "$lib"
+            fi
+          done
 
       # Gradle 8.14.8 与 AGP 8.13 匹配；CI 会提示版本过旧（Gradle 9 尚未与 AGP 8.13 兼容），升级 AGP 时再一起动
       - uses: gradle/actions/setup-gradle@v6

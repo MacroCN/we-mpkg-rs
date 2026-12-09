@@ -1612,6 +1612,33 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
     const res = await packer.packFromItemDir(itemDir, { id: '999', title: 'Async', outDir, onLog: () => {} });
     assert.ok(fs.existsSync(res.outFile));
   });
+
+  await testAsync('打包失败不能留下半截成品，也不能截断同名旧成品', async () => {
+    const itemDir = makeItemDir();
+    const outDir = tmp('out-atomic');
+    const old = path.join(outDir, 'Atomic_atomic.mpkg');
+    fs.mkdirSync(outDir, { recursive: true });
+    fs.writeFileSync(old, 'OLD-GOOD');
+    const rt = require('../src/rusttex');
+    const orig = rt.pkgPack;
+    let tmpPath = null;
+    rt.pkgPack = (dir, out) => {
+      tmpPath = out;
+      fs.writeFileSync(out, 'partial');
+      throw new Error('simulated rust-tex crash');
+    };
+    try {
+      await assert.rejects(
+        () => packer.packFromItemDir(itemDir, { id: 'atomic', title: 'Atomic', outDir, onLog: () => {} }),
+        /simulated rust-tex crash/,
+      );
+      assert.strictEqual(fs.readFileSync(old, 'utf8'), 'OLD-GOOD', '旧成品必须保持原样');
+      assert.ok(tmpPath, '应先把 Rust 输出写到临时路径');
+      assert.strictEqual(fs.existsSync(tmpPath), false, '失败后临时文件必须删除');
+    } finally {
+      rt.pkgPack = orig;
+    }
+  });
   await testAsync('打包接入档位 / 计划 / 音频 / 视频 magic（2.0）', async () => {
     const itemDir = makeItemDir();
     const outDir = tmp('out2v');
@@ -2348,6 +2375,34 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
     }
   });
 
+  await testAsync('伪造“全部 done”的断点不能绕过最终 SHA 校验', async () => {
+    const steamjs = require('../src/steamjs');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'we-mpkg-fake-part-'));
+    const target = path.join(dir, 'fake.bin');
+    const partFile = target + '.part.json';
+    fs.writeFileSync(target, Buffer.alloc(4, 0x41));
+    fs.writeFileSync(partFile, JSON.stringify({ size: 4, doneOffsets: [0, 2] }));
+    let err = null;
+    try {
+      await steamjs.downloadFileResumable({}, {
+        size: 4,
+        sha: '0'.repeat(40),
+        chunks: [
+          { offset: 0, sha: 'a', size: 2 },
+          { offset: 2, sha: 'b', size: 2 },
+        ],
+      }, target, {});
+    } catch (e) {
+      err = e;
+    } finally {
+      const gone = !fs.existsSync(target) && !fs.existsSync(partFile);
+      fs.rmSync(dir, { recursive: true, force: true });
+      assert.ok(err, '伪造断点必须报错');
+      assert.match(err.message, /校验失败|断点记录/);
+      assert.strictEqual(gone, true, '校验失败后应删除坏文件和断点');
+    }
+  });
+
   test('GitHub Actions 打 tag 自动构建 APK 并发布', () => {
     const wf = fs.readFileSync(path.join(__dirname, '..', '.github', 'workflows', 'release.yml'), 'utf8');
     assert.match(wf, /tags:\s*\n\s*- 'v\*'/);
@@ -2371,6 +2426,26 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
     assert.strictEqual(r.buffer.readUInt32LE(eocd), 0x06054b50, '缺少 EOCD');
     assert.strictEqual(r.buffer.readUInt16LE(eocd + 8), 2, 'EOCD 记录数不对');
     assert.ok(r.buffer.readUInt32LE(eocd + 12) > 0, '中央目录大小应大于 0');
+    assert.throws(() => zipmod.zipDirToBuffer(dir, { maxBufferBytes: 1 }), /超过内存打包上限/,
+      'zipDirToBuffer 没有流式退路，超限必须明确拒绝而不是 OOM');
+  });
+
+  test('大目录走流式 store zip，且原子替换旧成品', () => {
+    const zipmod = require('../src/zip');
+    const dir = tmp('zip-stream');
+    fs.writeFileSync(path.join(dir, 'a.txt'), 'hello');
+    fs.mkdirSync(path.join(dir, 'sub'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'sub', 'b.bin'), Buffer.alloc(3, 7));
+    const outDir = tmp('zip-stream-out');
+    const out = path.join(outDir, 'o.zip');
+    fs.writeFileSync(out, 'OLD');
+    // maxBufferBytes 设成 1，强制走 zipDirToFileStreaming
+    const r = zipmod.zipDirToFile(dir, out, { maxBufferBytes: 1 });
+    assert.strictEqual(r.entries, 2);
+    assert.ok(fs.statSync(out).size > 3);
+    const entries = readZipEntries(fs.readFileSync(out));
+    assert.strictEqual(entries.get('a.txt').toString(), 'hello');
+    assert.strictEqual(entries.get('sub/b.bin').length, 3);
   });
 
   test('离线网页包：注入 viewport / 触屏脚本 / manifest / sw，产出 zip', () => {
@@ -2988,6 +3063,9 @@ await testAsync('安卓首启优化：node_modules 瘦身 + assets 单 zip + bui
   mk('foo/index.d.ts', 'x');
   mk('foo/index.js.map', '{}');
   mk('foo/.eslintrc.js', 'x');
+  mk('foo/LICENSE.md', 'license');
+  mk('foo/NOTICE.txt', 'notice');
+  mk('foo/COPYING', 'copying');
   mk('protobufjs/index.js', 'module.exports=2;');
   mk('protobufjs/cli/bin/pbjs', 'x');
   mk('protobufjs/cli/node_modules/lodash/lodash.js', 'x');
@@ -3000,6 +3078,9 @@ await testAsync('安卓首启优化：node_modules 瘦身 + assets 单 zip + bui
 
   assert.ok(fs.existsSync(path.join(nm, 'foo', 'index.js')), '运行时 .js 要留');
   assert.ok(!fs.existsSync(path.join(nm, 'foo', 'README.md')), '*.md 要删');
+  assert.ok(fs.existsSync(path.join(nm, 'foo', 'LICENSE.md')), 'LICENSE.md 不能当文档删掉');
+  assert.ok(fs.existsSync(path.join(nm, 'foo', 'NOTICE.txt')), 'NOTICE.txt 要保留');
+  assert.ok(fs.existsSync(path.join(nm, 'foo', 'COPYING')), 'COPYING 要保留');
   assert.ok(!fs.existsSync(path.join(nm, 'foo', 'test')), 'test/ 要删');
   assert.ok(!fs.existsSync(path.join(nm, 'foo', 'index.d.ts')), '*.d.ts 要删');
   assert.ok(!fs.existsSync(path.join(nm, 'foo', 'index.js.map')), '*.map 要删');
@@ -3492,7 +3573,28 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     buf.writeUInt32BE(0x10000003, at + 12); // 样本数字段
     const r = await mp4check.inspectBuffer(buf);
     assert.strictEqual(r.ok, false, '与 box 长度不符的样本数必须判失败');
-    assert.match(r.reason, /stsz 声明 268435459 个样本/);
+    assert.match(r.reason, /stsz.*268435459.*超过上限|stsz 声明 268435459 个样本/);
+  });
+
+  await testAsync('fixed stsz 的超大样本数：在进入逐样本循环前拒绝', async () => {
+    const buf = buildMp4();
+    const at = buf.indexOf('stsz', 0, 'latin1');
+    assert.ok(at > 0, '夹具里应有 stsz');
+    buf.writeUInt32BE(1, at + 8);              // sample_size=1，固定大小
+    buf.writeUInt32BE(2000001, at + 12);       // count 超过 PER_SAMPLE_LIMIT
+    const r = await mp4check.inspectBuffer(buf);
+    assert.strictEqual(r.ok, false);
+    assert.match(r.reason, /超过上限|样本数不一致/);
+  });
+
+  await testAsync('stsc 的超大 samplesPerChunk：解析阶段拒绝', async () => {
+    const buf = buildMp4();
+    const at = buf.indexOf('stsc', 0, 'latin1');
+    assert.ok(at > 0, '夹具里应有 stsc');
+    buf.writeUInt32BE(0xffffffff, at + 16);     // samplesPerChunk
+    const r = await mp4check.inspectBuffer(buf);
+    assert.strictEqual(r.ok, false);
+    assert.match(r.reason, /samplesPerChunk|超出上限/);
   });
 
   await testAsync('chunk 偏移越出 mdat：被自检拦住', async () => {
@@ -3560,6 +3662,59 @@ test('saveToken replace：换账号不继承旧账号名', () => {
       assert.strictEqual(fs.existsSync(audio), false, '旧音频兜底也要删，避免播上一版声音');
       assert.strictEqual(fs.statSync(s.filePath).size, 16);
       await s.fh.close();
+    } finally {
+      cfg.OUTPUT_DIR = oldOut;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  await testAsync('发现坏块后旧 faststart 副本和会话状态一起作废', async () => {
+    const oldOut = cfg.OUTPUT_DIR;
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'we-faststart-drop-'));
+    cfg.OUTPUT_DIR = dir;
+    try {
+      const id = 'drop-1001';
+      const pd = vp.playDir(id);
+      fs.mkdirSync(pd, { recursive: true });
+      const copy = vp.faststartPath(id);
+      fs.writeFileSync(copy, Buffer.alloc(32, 7));
+      fs.writeFileSync(copy + '.v2', '');
+      const s = {
+        id,
+        copyChecked: 'ok',
+        serveMode: 'faststart',
+        faststartChecked: true,
+        noFaststartNeeded: true,
+        faststartFail: { code: 'remux-failed' },
+      };
+      vp.dropFaststartState(s);
+      assert.strictEqual(fs.existsSync(copy), false, '旧副本必须删除');
+      assert.strictEqual(fs.existsSync(copy + '.v2'), false, '旧标记必须删除');
+      assert.strictEqual(s.copyChecked, 'bad');
+      assert.strictEqual(s.serveMode, 'raw');
+      assert.strictEqual(s.faststartChecked, false);
+      assert.strictEqual(s.noFaststartNeeded, false);
+      assert.strictEqual(s.faststartFail, null);
+    } finally {
+      cfg.OUTPUT_DIR = oldOut;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  await testAsync('prepare 被取消后 setupFromFile 不能再打开/泄漏 fd', async () => {
+    const oldOut = cfg.OUTPUT_DIR;
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'we-abort-'));
+    cfg.OUTPUT_DIR = dir;
+    try {
+      const s = { id: 'aborted-1', aborted: true };
+      await assert.rejects(
+        () => vp.setupFromFile(s, {
+          filename: 'video.mp4', size: 4,
+          chunks: [{ offset: 0, size: 4, sha: 'a'.repeat(40) }],
+        }, 'm', [], null),
+        /播放会话已取消/,
+      );
+      assert.strictEqual(s.fh, undefined, '被取消的会话不应留下文件句柄');
     } finally {
       cfg.OUTPUT_DIR = oldOut;
       fs.rmSync(dir, { recursive: true, force: true });
@@ -3696,6 +3851,22 @@ test('安卓 assets 里的 JS 必须与仓库源码一致（防止提交旧 zip�
     checked++;
   }
   assert.ok(checked > 20, 'zip 里 JS 文件数量异常');
+  // 反向检查：仓库新增了 bin/ src/ 文件但忘记重打 zip 时，上面的循环看不到它（zip 里没有）。
+  const zipNames = new Set(entries.keys());
+  const walkDisk = (rel) => {
+    const abs = path.join(root, rel);
+    for (const ent of fs.readdirSync(abs, { withFileTypes: true })) {
+      const childRel = rel + '/' + ent.name;
+      if (ent.isDirectory()) { walkDisk(childRel); continue; }
+      if (/^bin\/rust-tex(\.exe)?$/.test(childRel)) continue;
+      assert.ok(zipNames.has(childRel), `仓库新增文件 ${childRel} 没进 assets zip，请重打`);
+    }
+  };
+  for (const d of dirs) walkDisk(d);
+  // 清单里的文件数必须和 zip 实际条目一致，避免 nodejs-build.json 落后
+  const manifest = JSON.parse(fs.readFileSync(path.join(root, 'android', 'app', 'src', 'main', 'assets', 'nodejs-build.json'), 'utf8'));
+  assert.strictEqual(Number(manifest.files), entries.size, 'nodejs-build.json 的 files 与 zip 条目数不一致');
+  assert.strictEqual(Number(manifest.zipBytes), fs.statSync(zipPath).size, 'nodejs-build.json 的 zipBytes 与 zip 实际大小不一致');
   // 单独兜一道：临时目录修复必须在包里（这个 bug 就是靠它才没进 2.4.13 的 APK）
   const video = entries.get('src/video.js').toString('utf8');
   assert.ok(video.includes('function tempRoot'), 'assets 里的 video.js 缺少 tempRoot 修复');

@@ -203,10 +203,15 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
     // 画面起不来时先问后端能不能重排一份「索引在文件头」的副本，重试一次；
     // 修不上（文件太大 / moov 本来就在头）才退回纯音频兜底。
     var recoveryTries by remember { mutableStateOf(0) }
+    var faststartJob by remember { mutableStateOf<Job?>(null) }
 
 
     /** 彻底停播（退到后台 / 关掉小窗时用）：停 ExoPlayer，音频兜底也停 */
     fun stopAllPlayback() {
+        faststartJob?.cancel()
+        faststartJob = null
+        audioRetryJob?.cancel()
+        audioRetryJob = null
         runCatching { if (video.isPlaying) video.pause() }
         runCatching { video.stop() }
         runCatching { audioPlayer?.pause() }
@@ -587,7 +592,13 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
      * 重排一份索引在头的本地副本后，播放器只读开头几块就能正常解析，这条坑就绕开了。
      */
     fun tryFaststartRetry(force: Boolean = false, onGiveUp: (String?) -> Unit) {
-        scope.launch {
+        // 多个 onPlayerError 可能在同一轮里连续到达（尤其 OOM 后），不能并发起多次
+        // faststart 轮询/换源；否则后一次会把前一次刚设好的 source 又改掉。
+        if (faststartJob?.isActive == true) {
+            Logx.w("player", "已有 faststart 重试在跑，忽略重复错误回调")
+            return
+        }
+        val job = scope.launch {
             val res = withContext(Dispatchers.IO) {
                 // 强制重排要等整份缓存补齐（大视频几十秒），给 120 秒；平时 30 秒够
                 val deadline = System.currentTimeMillis() + (if (force) 120_000 else 30_000)
@@ -648,6 +659,8 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
                 onGiveUp(null)
             }
         }
+        faststartJob = job
+        job.invokeOnCompletion { if (faststartJob === job) faststartJob = null }
     }
 
     DisposableEffect(Unit) {
@@ -704,6 +717,8 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
         onDispose {
             video.removeListener(listener)
             video.release()
+            faststartJob?.cancel()
+            faststartJob = null
             audioRetryJob?.cancel()
             audioRetryJob = null
             audioPlayer?.release()

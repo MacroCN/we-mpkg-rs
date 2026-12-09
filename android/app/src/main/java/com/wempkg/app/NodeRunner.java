@@ -242,6 +242,9 @@ public final class NodeRunner {
                 cleanRuntimeDirs(ctx);
                 extractZip(ctx, want);
             } else {
+                if (!hasAssetDir(ctx, ASSET_PROJECT)) {
+                    throw new IOException("assets 里既没有 " + ASSET_ZIP + "，也没有展开的 " + ASSET_PROJECT);
+                }
                 copyAssetDir(ctx.getAssets(), ASSET_PROJECT, new File(projectDir(ctx)));
             }
             writeStamp(ctx, key);
@@ -263,13 +266,48 @@ public final class NodeRunner {
     }
 
     private static String assetBuildId(Context ctx) {
+        // 清单和 zip 必须同时存在才走 zip 路径。release 正常两者都有；
+        // 但也允许手工替换 assets 时只剩 zip（没有 nodejs-build.json），
+        // 这时用 zip 长度 + versionCode 做一个本地指纹，仍然按 zip 解包，
+        // 不能因为缺清单就退回不存在的展开目录。
+        long zipLen = assetLength(ctx, ASSET_ZIP);
+        if (zipLen < 0) {
+            Log.i(TAG, "no " + ASSET_ZIP + " in assets, fallback to dir copy");
+            return null;
+        }
         try (InputStream in = ctx.getAssets().open(ASSET_MANIFEST)) {
             org.json.JSONObject o = new org.json.JSONObject(readAll(in));
             String id = o.optString("buildId", "");
-            return id.isEmpty() ? null : id;
+            if (!id.isEmpty()) return id;
         } catch (Exception e) {
-            Log.i(TAG, "no " + ASSET_MANIFEST + " in assets, fallback to dir copy");
-            return null;
+            Log.i(TAG, "no usable " + ASSET_MANIFEST + ", use zip fingerprint");
+        }
+        return "zip:" + zipLen + ":" + versionCode(ctx);
+    }
+
+    /** 返回 assets 文件长度；不存在/不是可直接 mmap 的资源时返回 -1 */
+    private static long assetLength(Context ctx, String name) {
+        try (android.content.res.AssetFileDescriptor fd = ctx.getAssets().openFd(name)) {
+            return fd.getLength();
+        } catch (Exception e) {
+            try (InputStream in = ctx.getAssets().open(name)) {
+                long n = 0;
+                byte[] buf = new byte[8192];
+                int r;
+                while ((r = in.read(buf)) > 0) n += r;
+                return n;
+            } catch (Exception ignored) {
+                return -1;
+            }
+        }
+    }
+
+    private static boolean hasAssetDir(Context ctx, String name) {
+        try {
+            String[] list = ctx.getAssets().list(name);
+            return list != null && list.length > 0;
+        } catch (Exception e) {
+            return false;
         }
     }
 

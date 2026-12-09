@@ -347,14 +347,16 @@ async function resolveApk(assets) {
 
 /** 取 <apk>.sha256（CI 侧生成，内容是 "<hex>" 或 "<hex>  <文件名>"），失败返回空串 */
 async function fetchSidecarSha(apkUrl) {
-  // 旁路文件同样并行探测，但直链优先：sha256 是校验依据，不能只信某个加速节点。
-  const sidecar = `${apkUrl}.sha256`;
+  // 校验值必须和 APK 的下载通道解耦：如果 APK 走了加速节点，旁路 sha256 又走同一个
+  // 节点，恶意/被污染的节点可以同时改包和改校验值，等于没校验。
+  // 这里只从 github.com 直链取；直链不可达时宁可留空，让客户端退回长度校验，
+  // 也不把镜像提供的 sha256 当成官方值。
   try {
-    const body = await getGithubTextPreferDirect(
-      sidecar,
-      { timeout: 6000, cookie: false },
-      (text) => !!normSha(String(text || '').split(/\s+/)[0]),
-    );
+    const body = await net.getText(`${apkUrl}.sha256`, {
+      timeout: 6000,
+      cookie: false,
+      retries: 0,
+    });
     return normSha(String(body || '').split(/\s+/)[0]);
   } catch {
     return '';

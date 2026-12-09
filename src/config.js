@@ -307,6 +307,9 @@ function setGithubMirrors(raw) {
 try {
   const saved = readSettings();
   if (saved.outputDir) {
+    // 启动时不能只检查“可写”：settings.json 可能被手工改成 .cache、系统目录，
+    // 或从旧版本保留了一个已经不安全的路径。与 setOutputDir 使用同一套校验。
+    assertOutputDirAllowed(saved.outputDir);
     const abs = path.resolve(saved.outputDir);
     fs.accessSync(abs, fs.constants.W_OK);
     config.OUTPUT_DIR = abs;

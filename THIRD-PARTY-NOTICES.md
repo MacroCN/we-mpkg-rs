@@ -25,9 +25,10 @@
 |---|---|---|
 | [node-steam-user](https://github.com/DoctorMcKay/node-steam-user) · [node-steam-session](https://github.com/DoctorMcKay/node-steam-session) · [steam-appticket](https://github.com/DoctorMcKay/node-steam-appticket) 等 | MIT | `node_modules/<包>/LICENSE` |
 | 其余 npm 依赖（protobufjs、pngjs、qrcode、adm-zip…） | MIT / BSD / Apache-2.0 | 各包目录内的 `LICENSE` / `NOTICE` |
-| [nodejs-mobile](https://github.com/nodejs-mobile/nodejs-mobile)（Node.js 运行时） | MIT（含内置 OpenSSL / ICU / V8 等声明） | 随 APK 分发（`libnode.so` 与 `nodejs-project.zip`）；`licenses/NodeJS-MIT.txt` 为兜底声明 |
+| [nodejs-mobile](https://github.com/nodejs-mobile/nodejs-mobile)（Node.js 运行时） | MIT（含内置 OpenSSL / ICU / V8 等声明） | 随 APK 分发（`libnode.so` 与 `nodejs-project.zip`）；`licenses/NodeJS-MIT.txt` 为兜底声明；Node.js 内置组件的许可见 <https://github.com/nodejs/node/blob/main/LICENSE> |
+| Android NDK / libc++（`libc++_shared.so`、JNI shim） | Apache-2.0 / LLVM | 随 APK 分发；许可原文见 `licenses/Apache-2.0.txt`、`licenses/LLVM-LICENSE.txt` |
 | Chromium（Edge headless） | BSD 等 | **不随本项目分发**，仅在用户本机作为外部程序调用，用于网页类壁纸的渲染与封装 |
-| FFmpeg Android arm64（`libffmpeg.so`） | LGPL v2.1+（不含 GPL 组件，启用 MediaCodec） | 随 APK 分发，用于手机本地把视频纹理和 video 类型降到当前画质档位。构建来源：<https://github.com/hzw1199/Android-FFmpeg-Prebuilt>（`ffmpeg-9.0/bin/ffmpeg`，SHA-256 `9085507B0DC32643B4D6D084A7E7D3469EF17907A7BA15C22D3997ED09C932AA`）；源码见 <https://github.com/FFmpeg/FFmpeg>。 |
+| FFmpeg Android arm64（`libffmpeg.so`） | LGPL v2.1+（不含 GPL 组件，启用 MediaCodec） | 随 APK 分发，用于手机本地把视频纹理和 video 类型降到当前画质档位。构建来源：<https://github.com/hzw1199/Android-FFmpeg-Prebuilt>（`ffmpeg-9.0/bin/ffmpeg`，SHA-256 `9085507B0DC32643B4D6D084A7E7D3469EF17907A7BA15C22D3997ED09C932AA`）；源码见 <https://github.com/FFmpeg/FFmpeg>；LGPL 2.1 全文见 `licenses/FFmpeg-LGPL-2.1.txt`。 |
 
 ## 再分发要求
 
