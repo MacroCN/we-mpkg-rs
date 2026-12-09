@@ -1,0 +1,22 @@
+we-mpkg-rs 3.2.24-beta.5（测试版）
+
+基线为 3.2.24-beta.4。本版修 beta.4 的下载/打包失败回归。
+
+修复
+
+- beta.3 把原生库改成 `useLegacyPackaging=false` 后，`librusttex.so` 只存在 APK 内，不会解压到 `nativeLibraryDir`
+- 但 rust-tex 是独立的可执行文件，Node 侧需要用 `execFileSync` 启动它；Android 10+ 禁止执行应用数据目录里的文件，`nativeLibraryDir` 是唯一合法位置
+- 因此下载完成后的纹理处理/打包会报「未找到可用的 rust-tex」，任务表现为下载失败
+- 恢复 `useLegacyPackaging=true`，安装时把 `.so` 解压到 `nativeLibraryDir`；16 KB 页兼容性继续由 ELF 的 PT_LOAD 对齐检查保证，不依赖 APK 内 zip 对齐
+- 新增构建配置回归测试，防止再次把原生库改成只存 APK
+
+验证
+
+- 本地 npm test：207 通过 / 0 失败 / 1 跳过
+- 发布流水线会重新打 APK、执行 16KB ELF 检查和 Gradle assembleRelease
+- 安装后请重点验证：下载壁纸、打包 mpkg、原始资源导出
+
+说明
+
+- APK 会从 beta.4 的约 95MB 回到约 40MB，因为原生库重新压缩存储
+- 覆盖安装可保留登录凭据；如果仍旧下载失败，请复现后立刻导诊断包，node.log 里会有具体分块/校验错误

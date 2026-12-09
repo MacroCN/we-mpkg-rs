@@ -206,6 +206,19 @@ object UpdateDownloader {
             conn.disconnect()
             throw IllegalStateException("HTTP $code")
         }
+
+        // 206 必须确认服务端从我们请求的偏移开始返回；某些 CDN/代理会忽略 Range
+        // 却仍回 206 + 整包（或错误区间），直接 append 会把 .part 写坏，最后只能得到
+        // 一个长度看似正常、sha256 对不上的包。没有 Content-Range 也一律拒绝。
+        var rangeTotal = -1L
+        if (code == HttpURLConnection.HTTP_PARTIAL) {
+            val cr = parseContentRange(conn.getHeaderField("Content-Range"))
+            if (cr == null || cr.first != startAt) {
+                conn.disconnect()
+                throw IllegalStateException("服务端 Range 起点不符（请求 $startAt，返回 ${cr?.first ?: "无 Content-Range"}）")
+            }
+            rangeTotal = cr.third
+        }
         val ctype = (conn.contentType ?: "").lowercase()
         if (ctype.contains("text/html") || ctype.contains("application/json")) {
             conn.disconnect()
@@ -218,7 +231,11 @@ object UpdateDownloader {
             conn.disconnect()
             throw IllegalStateException("下载内容太小（$bodyLen 字节，可能不是 APK）")
         }
-        val total = if (bodyLen > 0) startAt + bodyLen else -1L
+        val total = when {
+            rangeTotal > 0 -> rangeTotal
+            bodyLen > 0 -> startAt + bodyLen
+            else -> -1L
+        }
         var done = startAt
         state = state.copy(done = done, total = total, resumedFrom = startAt)
         notifyProgress(app, version, if (total > 0) ((done * 100) / total).toInt() else -1, done, total)
@@ -263,6 +280,20 @@ object UpdateDownloader {
             part.delete()
         }
         return dest
+    }
+
+    /**
+     * 解析 `Content-Range: bytes start-end/total`；total 为 `*` 时返回 -1。
+     * 返回 (start, end, total)；格式不对返回 null，调用方必须拒绝这次 206。
+     */
+    private fun parseContentRange(value: String?): Triple<Long, Long, Long>? {
+        val m = Regex("""bytes\s+(\d+)-(\d+)/(\d+|\*)""").find(value ?: return null) ?: return null
+        val start = m.groupValues[1].toLongOrNull() ?: return null
+        val end = m.groupValues[2].toLongOrNull() ?: return null
+        val total = if (m.groupValues[3] == "*") -1L else (m.groupValues[3].toLongOrNull() ?: return null)
+        if (end < start) return null
+        if (total >= 0 && end >= total) return null
+        return Triple(start, end, total)
     }
 
     /** 加速节点只给短连接超时，避免第一个节点挂掉时下载按钮干等 20 秒 */

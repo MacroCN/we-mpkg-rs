@@ -1,0 +1,26 @@
+we-mpkg-rs 3.2.24-beta.6（测试版）
+
+基线为 3.2.24-beta.5。本版修真实 Steam manifest 下的下载失败。
+
+原因
+
+- Steam 的 ContentManifestPayload.ChunkData 没有 `size` 字段，原始块长度叫 `cb_original`
+- beta.3 起的断点下载代码按 `c.size` 读取，日志里就是「期望 undefined，实际 109665」
+- 同一处还按 `fileManifest.sha` 取整文件校验值，真实字段是 `sha_content`，导致旧文件被误判、重下
+
+修复
+
+- 新增 manifest chunks 规整：兼容 cb_original / cbOriginal / cb_compressed / cbCompressed / size
+- 缺少逐块长度时按相邻 offset 推算，最后一块补到文件总大小
+- 整文件校验兼容 sha_content / shaContent / sha；分块 sha 兼容 Buffer、hex、base64
+- 重打 assets zip，新增真实字段和缺失长度的回归测试
+
+验证
+
+- 本地 npm test：209 通过 / 0 失败 / 1 跳过
+- 新增用例覆盖：cb_original + sha_content 单块下载；缺少 cb_original 时按 offset 推算
+- 安装后请重点验证：下载大体积壁纸、断点续传、打包 mpkg
+
+说明
+
+- 本版保留 beta.5 的原生库解压打包方式，rust-tex 仍可在 nativeLibraryDir 执行

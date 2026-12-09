@@ -260,7 +260,7 @@ async function getFileDetails(ids) {
   const text = await net.postForm(
     'https://api.steampowered.com/ISteamRemoteStorage/GetPublishedFileDetails/v1/',
     parts,
-    { timeout: 15000, retries: 0 }
+    { timeout: 15000, totalTimeout: 20_000, retries: 0 }
   );
   const data = JSON.parse(text);
   const list = (data && data.response && data.response.publishedfiledetails) || [];
@@ -305,6 +305,7 @@ async function getItemDetail(id, opts = {}) {
   try {
     html = await net.getText(`https://steamcommunity.com/sharedfiles/filedetails/?id=${id}`, {
       timeout: 12000,
+      totalTimeout: 20_000,
       retries: 0,
       headers: { Cookie: net.steamCookie(), 'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8' },
     });
@@ -445,10 +446,14 @@ async function withWorkshopLock(fn) {
   }
 }
 
+/** 单页/单次工坊请求的硬上限：socket 的 timeout 只是空闲超时，慢速滴漏时仍可能拖到一分多钟 */
+const BROWSE_REQUEST_TOTAL_MS = 22_000;
+
 async function browseHtmlOnce(opts) {
   const url = buildBrowseUrl(opts);
   const html = await withWorkshopLock(() => net.getText(url, {
     timeout: 20000,
+    totalTimeout: BROWSE_REQUEST_TOTAL_MS,
     retries: 0,
     headers: {
       Cookie: net.steamCookie({ anon: !!opts.anon }),
@@ -546,7 +551,7 @@ async function browseApi(opts) {
     if (sort === 'trend') fields.push(`days=${trendDays(days)}`);
     for (const t of tagList) fields.push(`requiredtags[]=${encodeURIComponent(t)}`);
 
-    const text = await withWorkshopLock(() => net.postForm('https://api.steampowered.com/IPublishedFileService/QueryFiles/v1/', fields, { timeout: 25000, retries: 0 }));
+    const text = await withWorkshopLock(() => net.postForm('https://api.steampowered.com/IPublishedFileService/QueryFiles/v1/', fields, { timeout: 25000, totalTimeout: BROWSE_REQUEST_TOTAL_MS, retries: 0 }));
     const data = JSON.parse(text);
     const resp = (data && data.response) || {};
     if (resp.total) total = Math.max(total, resp.total);
@@ -824,6 +829,7 @@ async function fetchFilterPage(lang) {
     `https://steamcommunity.com/app/${APP_ID}/workshop/?l=${lang}`,
     {
       timeout: 25000,
+      totalTimeout: 30_000,
       retries: 1,
       headers: {
         Cookie: cookie,

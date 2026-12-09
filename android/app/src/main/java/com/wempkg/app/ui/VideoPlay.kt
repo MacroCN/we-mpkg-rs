@@ -176,12 +176,13 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
     var lastTapAt by remember { mutableStateOf(0L) }
     var singleTapJob by remember { mutableStateOf<Job?>(null) }
 
-    fun playUrl(seg: String): String {
+    fun playUrl(seg: String, forceRaw: Boolean = false): String {
         val b = Api.base.trimEnd('/')
         // 播放器不能加自定义头：本机带 ui-token，远程带 WE_MPKG_TOKEN
         val t = if (Api.isLoopbackBase(b)) Api.uiToken else Api.token
         val tok = if (t.isNotEmpty()) "&token=" + URLEncoder.encode(t, "UTF-8") else ""
-        return "$b/api/play/$seg?id=" + URLEncoder.encode(item.id, "UTF-8") + tok
+        val raw = if (forceRaw) "&raw=1" else ""
+        return "$b/api/play/$seg?id=" + URLEncoder.encode(item.id, "UTF-8") + raw + tok
     }
 
     // 视频播放器：先只播画面；音轨不行再补一个纯音频播放器。
@@ -190,7 +191,9 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
     val video = remember {
         val renderers = DefaultRenderersFactory(context).setEnableDecoderFallback(true)
         ExoPlayer.Builder(context, renderers).build().apply {
-            val mi = MediaItem.Builder().setUri(playUrl("video")).build()
+            // 首次播放强制原始 mp4 分块流：即使本地已有 faststart 副本也不先用。
+            // 原始流失败后才由 onPlayerError 触发重排/换源，避免所有视频都先等重排。
+            val mi = MediaItem.Builder().setUri(playUrl("video", forceRaw = true)).build()
             setMediaItem(mi)
             prepare()
             playWhenReady = true
@@ -203,10 +206,17 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
     // 画面起不来时先问后端能不能重排一份「索引在文件头」的副本，重试一次；
     // 修不上（文件太大 / moov 本来就在头）才退回纯音频兜底。
     var recoveryTries by remember { mutableStateOf(0) }
+    var faststartJob by remember { mutableStateOf<Job?>(null) }
+    // 原始流已经重试过一次没有：首次播放失败先重试原始流，仍失败才考虑重排。
+    var rawRetries by remember { mutableStateOf(0) }
 
 
     /** 彻底停播（退到后台 / 关掉小窗时用）：停 ExoPlayer，音频兜底也停 */
     fun stopAllPlayback() {
+        faststartJob?.cancel()
+        faststartJob = null
+        audioRetryJob?.cancel()
+        audioRetryJob = null
         runCatching { if (video.isPlaying) video.pause() }
         runCatching { video.stop() }
         runCatching { audioPlayer?.pause() }
@@ -587,7 +597,13 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
      * 重排一份索引在头的本地副本后，播放器只读开头几块就能正常解析，这条坑就绕开了。
      */
     fun tryFaststartRetry(force: Boolean = false, onGiveUp: (String?) -> Unit) {
-        scope.launch {
+        // 多个 onPlayerError 可能在同一轮里连续到达（尤其 OOM 后），不能并发起多次
+        // faststart 轮询/换源；否则后一次会把前一次刚设好的 source 又改掉。
+        if (faststartJob?.isActive == true) {
+            Logx.w("player", "已有 faststart 重试在跑，忽略重复错误回调")
+            return
+        }
+        val job = scope.launch {
             val res = withContext(Dispatchers.IO) {
                 // 强制重排要等整份缓存补齐（大视频几十秒），给 120 秒；平时 30 秒够
                 val deadline = System.currentTimeMillis() + (if (force) 120_000 else 30_000)
@@ -648,6 +664,8 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
                 onGiveUp(null)
             }
         }
+        faststartJob = job
+        job.invokeOnCompletion { if (faststartJob === job) faststartJob = null }
     }
 
     DisposableEffect(Unit) {
@@ -686,6 +704,26 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
                     "画面无法加载：解析器内存不足（容器索引异常）",
                     "Video failed: parser out of memory (bad container index)",
                 )
+                // 非 OOM 的首次失败先重试原始流：网络抖动、首块慢、CDN 临时错误都可能自愈，
+                // 不应该一报错就进重排队列干等。OOM 是容器索引问题，重放原始流没意义。
+                if (!oom && rawRetries == 0) {
+                    rawRetries += 1
+                    buffering = true
+                    error = null
+                    val applied = runCatching {
+                        video.setMediaItem(
+                            MediaItem.Builder()
+                                .setUri(playUrl("video", forceRaw = true) + "&rawretry=" + rawRetries)
+                                .build(),
+                        )
+                        video.prepare()
+                        video.playWhenReady = true
+                    }.isSuccess
+                    if (applied) {
+                        bump(t("重新加载原始视频…", "Reloading original stream…"))
+                        return
+                    }
+                }
                 // 解析期 OOM 的根因是喂给播放器的索引字节不对，后端重排一份索引在头的副本
                 // 正好绕开这条路径（后端要是判定源文件本身就坏，会立刻回 containerBad，
                 // 不会白等），所以仍然先重排一次；重排不出来再把 OOM 的具体原因显示出来。
@@ -704,6 +742,8 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
         onDispose {
             video.removeListener(listener)
             video.release()
+            faststartJob?.cancel()
+            faststartJob = null
             audioRetryJob?.cancel()
             audioRetryJob = null
             audioPlayer?.release()

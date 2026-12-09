@@ -11,6 +11,7 @@
  */
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 const zip = require('./zip');
 
 function safeName(s) {
@@ -54,7 +55,7 @@ function detectKind(dir, project) {
  * @param {string} itemDir 下载下来的条目目录
  * @param {{id:string,title:string,outDir:string,onLog?:Function,onProgress?:Function}} opts
  */
-function exportRaw(itemDir, opts = {}) {
+async function exportRaw(itemDir, opts = {}) {
   const onLog = opts.onLog || (() => {});
   const onProgress = opts.onProgress || (() => {});
   const id = String(opts.id || path.basename(itemDir));
@@ -70,14 +71,17 @@ function exportRaw(itemDir, opts = {}) {
   if (kind === 'web') {
     const webexport = require('./webexport');
     const r = webexport.exportWebProject(itemDir, {
-      id, title, outDir, onLog, onProgress, nameSuffix: 'raw',
+      id, title, outDir, onLog, onProgress, nameSuffix: 'raw', isCancelled: opts.isCancelled,
     });
-    return Object.assign({}, r, { rawExport: true, mode: 'raw' });
+    return Object.assign({}, await r, { rawExport: true, mode: 'raw' });
   }
 
-  const workRoot = path.join(path.dirname(itemDir), 'rawexport');
+  const workRoot = path.join(
+    path.dirname(itemDir),
+    `rawexport-${safeName(id)}-${crypto.randomBytes(4).toString('hex')}`,
+  );
   fs.rmSync(workRoot, { recursive: true, force: true });
-
+  try {
   let zipFrom = itemDir;
   let extra = 0;
   const warnings = [];
@@ -123,11 +127,13 @@ function exportRaw(itemDir, opts = {}) {
   }
 
   const outFile = path.join(outDir, `${safeName(title)}_${id}_raw.zip`);
-  fs.rmSync(outFile, { force: true });
+  // 输出文件由 zip 写入器用临时文件 + rename 保护旧成品；这里不能再先删旧文件。
   onProgress({ phase: 'rawexport', percent: null, detail: '压缩成 zip' });
-  const zipped = zip.zipDirToFile(zipFrom, outFile);
+  const zipped = await zip.zipDirToFile(zipFrom, outFile, {
+    onProgress: (p) => onProgress({ phase: 'rawexport', percent: p.percent, detail: p.detail }),
+    isCancelled: opts.isCancelled,
+  });
   const rawBytes = zip.listFiles(zipFrom).reduce((n, f) => n + fs.statSync(f.abs).size, 0);
-  try { fs.rmSync(workRoot, { recursive: true, force: true }); } catch { /* ignore */ }
 
   onLog(`✔ 原始资源包: ${outFile} (${(zipped.size / 1048576).toFixed(2)} MB, ${zipped.entries} 个文件)`);
   return {
@@ -141,6 +147,10 @@ function exportRaw(itemDir, opts = {}) {
     unpacked: extra || undefined,
     warnings,
   };
+  } finally {
+    // 成功、失败、取消都清理本次任务独有的工作目录；并发任务不会再互相删除。
+    try { fs.rmSync(workRoot, { recursive: true, force: true }); } catch { /* ignore */ }
+  }
 }
 
 module.exports = { exportRaw, readProject};

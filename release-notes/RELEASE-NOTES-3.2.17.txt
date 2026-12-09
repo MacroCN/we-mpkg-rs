@@ -1,0 +1,6 @@
+we-mpkg-rs 3.2.17
+
+## 修复启动时 Steam 会话互踢
+
+- 启动时社区站登录预热与 CDN 测速会各建一条 CM 会话；两者并发 logOn 时 Steam 会触发 `LogonSessionReplaced`，下载中心随后收到 403，Android 上还曾触发 Node native SIGSEGV。
+- 现在测速会先等社区站登录预热结束，保证同一个 refresh token 不会同时建立两条 CM 会话。

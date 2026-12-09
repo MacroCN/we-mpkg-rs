@@ -9,6 +9,32 @@
 const MAX_BODY = 2 * 1024 * 1024;
 const HARD_BODY = 16 * 1024 * 1024;
 
+/**
+ * 给 promise 套一个“整段操作”的截止时间。
+ *
+ * 只用于 HTTP 层这种“用户已经在等一个响应”的场景：底层请求（例如工坊翻页）
+ * 可能由多次网络请求串起来，单次 timeout 加起来仍然很久；到点就先把响应发出去，
+ * 前端就能立刻保留旧列表。底层 promise 仍在跑，必须挂上 then/catch，
+ * 否则超时后才失败会变成 unhandledRejection。
+ */
+function withDeadline(promise, ms, message = '操作超时', code = 'DEADLINE_EXCEEDED') {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      const err = new Error(message);
+      err.code = code;
+      err.timeout = true;
+      reject(err);
+    }, Math.max(1, Number(ms) || 1));
+    promise.then(
+      (v) => { if (!settled) { settled = true; clearTimeout(timer); resolve(v); } },
+      (e) => { if (!settled) { settled = true; clearTimeout(timer); reject(e); } },
+    );
+  });
+}
+
 function json(res, code, obj) {
   // 请求体超限时 req 可能已被 destroy，写响应不应再抛异常
   if (res.writableEnded || res.destroyed) return;
@@ -56,4 +82,4 @@ function readBody(req, { max = MAX_BODY, hard = HARD_BODY } = {}) {
   });
 }
 
-module.exports = { json, readBody, MAX_BODY, HARD_BODY };
+module.exports = { json, readBody, withDeadline, MAX_BODY, HARD_BODY };

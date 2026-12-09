@@ -2,11 +2,12 @@
 
 打 tag 之前按顺序过一遍，前四步任一失败就先修，别急着发。
 
-## 1. 升版本（三处必须一致）
+## 1. 升版本（版本口径一致）
 
-- `package.json` 的 `version`
-- `android/app/build.gradle` 的 `versionCode`（+1）与 `versionName`
-- `public/index.html` 里所有 `?v=<版本>`（静态资源防缓存）
+- `package.json` 的 `version`（CI 会按 tag 回写，提交时先对齐当前版本）
+- `package-lock.json` 的根版本与 `packages[""]`（跑 `npm install --package-lock-only` 或手动对齐）
+- `android/app/build.gradle` 的 `versionName`；`versionCode` 由版本号自动推导，不再手改
+- `public/` 已在 3.2 移除，不再有静态资源 `?v=` 需要改
 
 ## 2. 写发版说明
 
@@ -21,7 +22,8 @@ node test/run-tests.js     # 全绿，0 失败
 ```
 
 其中一条是 **assets 新鲜度守卫**：它会解包 `android/app/src/main/assets/nodejs-project.zip`，
-与仓库里的 `bin/`、`src/`、`public/` 逐文件比对，不一致直接失败。
+与仓库里的 `bin/`、`src/` 逐文件比对，并重算 `nodejs-build.json` 的 `buildId` / `bytes` /
+`files` / `zipBytes`，不一致直接失败。
 
 ## 4. 重打 assets 并提交（容易忘的一步）
 
@@ -38,7 +40,7 @@ git commit -m "chore(assets): 重打 nodejs-project.zip (<版本>)"
 ```
 
 只想重打 zip、不想整包编译时，可以手动走 build-apk.ps1 里 `[3/5]` 那套：
-把 `bin`/`src`/`public`/`package.json` 复制到 `android/app/src/main/assets/nodejs-project/`，
+把 `bin`/`src`/`package.json` 复制到 `android/app/src/main/assets/nodejs-project/`，
 复制并 `node tools/prune-node-modules.js` 瘦身 `node_modules`，最后 `node tools/make-assets-bundle.js`。
 
 ## 5. 打 tag 发布
@@ -48,12 +50,13 @@ git tag v<版本> && git push origin v<版本>
 ```
 
 `Release` 工作流只产出移动端资产：安卓 APK + 发版说明。
-tag 里带 `beta` 时不建 Release，APK 留在本次 run 的 `android` artifact 里。
+tag 里带 `beta` 时一样会发 **预发布 Release**（`prerelease=true`），因为应用内 Beta 通道靠
+`/releases` 列表和 asset 直链升级；正式版与 beta 只差 `prerelease` / `make_latest` 两个字段。
 
 ## 6. 发完自查
 
-- 两个 job（Android APK / Publish release）是否全绿；只剩 `Gradle ... is out of date` 这条 notice 属正常（AGP 8.13 还不兼容 Gradle 9）。
-- 下载 `we-mpkg-android-<版本>.apk`，拆 `assets/nodejs-project.zip` 看关键改动是否在里面
+- Release 工作流是否全绿；只剩 `Gradle ... is out of date` 这条 notice 属正常（AGP 8.13 还不兼容 Gradle 9）。
+- 下载 `we-mpkg-rs-android-arm64-<版本>.apk`，拆 `assets/nodejs-project.zip` 看关键改动是否在里面
   （`python -c "import zipfile..."`，或直接看 zip 里对应文件的修改）。
 - 本机仓库 `git status -sb` 应为 `main...origin/main`，不带 ahead/behind。
 

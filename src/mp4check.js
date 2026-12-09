@@ -17,7 +17,15 @@ const MAX_MOOV = 8 * 1024 * 1024;
 const MAX_TOP_BOXES = 64;
 const MAX_BOX_HEADER = 16;
 const MAX_CHILD_BOXES = 512;
+// 样本表条目上限：正常长视频的样本数通常远低于这个数；超过后不再分配逐样本表，
+// 改走 coarse 校验（只校验总数、chunk 区间和 stsc 总样本数），避免大样本表拖死手机。
+// 这里必须同时限制 fixed stsz 与 stsc 的 samplesPerChunk，否则伪造 count 可以绕过逐样本循环。
 const PER_SAMPLE_LIMIT = 2000000;
+const MAX_COARSE_SAMPLES = 100000000;
+const MAX_TIMING_ENTRIES = 1000000;
+const MAX_STSC_ENTRIES = 200000;
+const MAX_CHUNKS = 2000000;
+const MAX_SAMPLES_PER_CHUNK = MAX_COARSE_SAMPLES;
 // 合法的顶层 box 类型：第一个 box 不在这里面就当成非 mp4（webm/mkv 等）直接放行
 const MP4_TOP = new Set([
   'ftyp', 'styp', 'moov', 'mdat', 'free', 'skip', 'wide', 'uuid',
@@ -97,17 +105,23 @@ function parseStsz(buf, b) {
   if (b.size < 20) return { error: 'stsz box 太短' };
   const fixed = buf.readUInt32BE(b.pos + 12);
   const count = buf.readUInt32BE(b.pos + 16);
+  if (count > MAX_COARSE_SAMPLES) {
+    return { error: `stsz 样本数 ${count} 超过上限 ${MAX_COARSE_SAMPLES}` };
+  }
   if (fixed === 0) {
     // 头部 20 字节之后才是样本表：4 字节/条，装不下就说明 count 是假的
     const maxByBox = Math.floor((b.size - 20) / 4);
     if (count > maxByBox) {
       return { error: `stsz 声明 ${count} 个样本，但 box 长度只装得下 ${maxByBox} 个` };
     }
+    // 超大样本表不分配 Uint32Array：正常长视频可能有几百万个样本，
+    // 逐样本建表和边界检查会把手机内存/CPU 拖死；总数和 chunk 表仍由 coarse 校验。
     if (count > PER_SAMPLE_LIMIT) return { count, fixed, sizes: null, coarse: true };
     const sizes = new Uint32Array(count);
     for (let i = 0; i < count; i++) sizes[i] = buf.readUInt32BE(b.pos + 20 + i * 4);
     return { count, fixed, sizes };
   }
+  if (count > PER_SAMPLE_LIMIT) return { count, fixed, sizes: null, coarse: true };
   return { count, fixed, sizes: null };
 }
 
@@ -116,6 +130,9 @@ function parseStz2(buf, b) {
   if (b.size < 20) return { error: 'stz2 box 太短' };
   const fieldSize = buf.readUInt8(b.pos + 15);
   const count = buf.readUInt32BE(b.pos + 16);
+  if (count > MAX_COARSE_SAMPLES) {
+    return { error: `stz2 样本数 ${count} 超过上限 ${MAX_COARSE_SAMPLES}` };
+  }
   if (fieldSize !== 4 && fieldSize !== 8 && fieldSize !== 16) {
     return { error: `stz2 字段宽度非法（${fieldSize}）` };
   }
@@ -142,6 +159,7 @@ function parseStz2(buf, b) {
 function parseStts(buf, b) {
   if (b.size < 16) return { error: 'stts box 太短' };
   const n = buf.readUInt32BE(b.pos + 12);
+  if (n > MAX_TIMING_ENTRIES) return { error: `stts 记录数 ${n} 超过上限 ${MAX_TIMING_ENTRIES}` };
   if (16 + n * 8 > b.size) return { error: `stts 声明 ${n} 条记录，超出 box 长度` };
   let total = 0;
   for (let i = 0; i < n; i++) total += buf.readUInt32BE(b.pos + 16 + i * 8);
@@ -152,13 +170,16 @@ function parseStts(buf, b) {
 function parseStsc(buf, b) {
   if (b.size < 16) return { error: 'stsc box 太短' };
   const n = buf.readUInt32BE(b.pos + 12);
+  if (n > MAX_STSC_ENTRIES) return { error: `stsc 记录数 ${n} 超过上限 ${MAX_STSC_ENTRIES}` };
   if (16 + n * 12 > b.size) return { error: `stsc 声明 ${n} 条记录，超出 box 长度` };
   const entries = [];
   for (let i = 0; i < n; i++) {
-    entries.push({
-      firstChunk: buf.readUInt32BE(b.pos + 16 + i * 12),
-      samplesPerChunk: buf.readUInt32BE(b.pos + 20 + i * 12),
-    });
+    const firstChunk = buf.readUInt32BE(b.pos + 16 + i * 12);
+    const samplesPerChunk = buf.readUInt32BE(b.pos + 20 + i * 12);
+    if (!samplesPerChunk || samplesPerChunk > MAX_SAMPLES_PER_CHUNK) {
+      return { error: `stsc 第 ${i + 1} 条 samplesPerChunk=${samplesPerChunk} 超出上限 ${MAX_SAMPLES_PER_CHUNK}` };
+    }
+    entries.push({ firstChunk, samplesPerChunk });
   }
   return { entries };
 }
@@ -167,6 +188,7 @@ function parseStsc(buf, b) {
 function parseChunkOffsets(buf, b, is64) {
   if (b.size < 16) return { error: `${b.type} box 太短` };
   const n = buf.readUInt32BE(b.pos + 12);
+  if (n > MAX_CHUNKS) return { error: `${b.type} chunk 数 ${n} 超过上限 ${MAX_CHUNKS}` };
   const unit = is64 ? 8 : 4;
   if (16 + n * unit > b.size) return { error: `${b.type} 声明 ${n} 个 chunk，超出 box 长度` };
   const offsets = new Array(n);
@@ -213,14 +235,20 @@ function checkSamples(stsz, chunkOffsets, stsc, mdatRanges) {
     if (nextFirst <= cur.firstChunk) return { error: 'stsc 记录没有按 chunk 递增' };
     const to = Math.min(nextFirst - 1, nChunks);
     const chunksInRange = to - cur.firstChunk + 1;
-    total += chunksInRange * cur.samplesPerChunk;
+    const add = chunksInRange * cur.samplesPerChunk;
+    // 先做溢出/超额判断：即使伪造了一条超大 stsc，也不能等到这里把 total 累加到天文数字。
+    if (!Number.isSafeInteger(add) || add > count - total) {
+      return { error: `样本数不一致：stsz 声明 ${count}，stsc 推出的数量已超过它` };
+    }
+    total += add;
     ranges.push({ from: cur.firstChunk - 1, to: to - 1, spc: cur.samplesPerChunk });
   }
   if (total !== count) {
     return { error: `样本数不一致：stsz 声明 ${count}，stsc 推出 ${total}` };
   }
-  // 只有逐样本大小已知时才做逐样本边界检查；否则总数对上就够了
-  if (fixed === 0 && !sizes) return { total, coarse: true };
+  // 只有逐样本大小已知时才做逐样本边界检查；否则总数对上就够了。
+  // 超大样本表（coarse）不分配 sizes，也不逐样本扫描；固定样本大小 > 上限时同理。
+  if (stsz.coarse || (fixed === 0 && !sizes)) return { total, coarse: true };
   let idx = 0;
   for (const r of ranges) {
     for (let ci = r.from; ci <= r.to; ci++) {

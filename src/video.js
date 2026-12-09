@@ -299,6 +299,20 @@ function transcodeBuffer(buf, { width, height, target, ffmpeg, opts = {} }) {
 }
 
 /**
+ * 原子替换：POSIX 的 rename 直接覆盖，Windows 目标存在时会 EEXIST/EPERM，
+ * 退化成先删目标再 rename。只在同一个输出目录里调用，避免跨盘失败。
+ */
+function replaceFileSync(from, to) {
+  try {
+    fs.renameSync(from, to);
+  } catch (e) {
+    if (e.code !== 'EEXIST' && e.code !== 'EPERM' && e.code !== 'EACCES') throw e;
+    fs.rmSync(to, { force: true });
+    fs.renameSync(from, to);
+  }
+}
+
+/**
  * 转码 video 类型 mpkg 的 project.json 指向的原始视频。
  * 输出沿用原文件名（非 mp4 容器改成同名 .mp4，并同步改 project.json）。
  */
@@ -356,12 +370,19 @@ function transcodeProjectVideo(projectDir, preset, opts = {}) {
     }
     if (!res) throw lastErr;
     if (outRel === rel) {
-      fs.copyFileSync(tmp, src);
+      // 不能用 copyFileSync(tmp, src) 直接覆盖源文件：拷贝中途失败/断电会把原视频
+      // 截成半截，原来的好文件也没了。rename 在同一目录内是原子的。
+      replaceFileSync(tmp, src);
     } else {
-      fs.renameSync(tmp, out);
-      fs.rmSync(src, { force: true });
+      // 先把新视频放到位，再原子替换 project.json，最后才删旧源文件。
+      // 这样任何一步失败，旧 project.json 仍指向仍然存在的旧视频，不会出现「引用已删文件」。
+      const projectFile = path.join(projectDir, 'project.json');
+      const tmpProject = projectFile + '.tmp-' + process.pid;
       project.file = outRel;
-      fs.writeFileSync(path.join(projectDir, 'project.json'), JSON.stringify(project, null, 2));
+      fs.writeFileSync(tmpProject, JSON.stringify(project, null, 2));
+      replaceFileSync(tmp, out);
+      replaceFileSync(tmpProject, projectFile);
+      fs.rmSync(src, { force: true });
     }
     if (fs.existsSync(tmp)) fs.rmSync(tmp, { force: true });
     onLog(`  视频 ${rel} ${dims.width}x${dims.height} -> ${res.width}x${res.height}（${isAndroidRuntime(ffmpeg) ? 'MediaCodec' : 'libx264'}）`);

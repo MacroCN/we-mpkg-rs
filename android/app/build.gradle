@@ -84,12 +84,15 @@ android {
         jvmTarget = '17'
     }
 
-    // .so 以未压缩方式存入 APK，并按 16 KB 对齐（见 build-apk.ps1 里的 zipalign -P 16）
+    // 原生库必须解压到 nativeLibraryDir：
+    //   - librusttex.so 是 rust-tex 可执行文件，Node 侧要用 execFileSync 启动它；
+    //   - Android 10+ 禁止 exec 应用数据目录里的文件，nativeLibraryDir 是唯一合法位置；
+    //   - useLegacyPackaging=false 时 .so 只存在 APK 里，nativeLibraryDir 没有可执行文件，
+    //     下载/打包阶段会报「未找到可用的 rust-tex」。
+    // 16 KB 页兼容性仍由 ELF 的 PT_LOAD 对齐保证（release workflow 会跑 check-16k/align16k），
+    // 不依赖 APK 内 .so 的 zip 对齐。
     packaging {
         jniLibs {
-            // 压缩存放 .so：不压缩会让 APK 从 ~45MB 涨到 ~84MB（libnode 就 62MB）。
-            // 之前在 AndroidManifest 里写 extractNativeLibs=true 也是这个效果，
-            // 但 AGP 8.13 会警告不该写在清单里，改成这里显式声明。
             useLegacyPackaging = true
         }
         resources {

@@ -11,13 +11,23 @@ import android.provider.Settings;
 import android.view.View;
 import android.widget.TextView;
 
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.SecureRandom;
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
+import org.json.JSONObject;
 
 public class MainActivity extends ComponentActivity {
 
     private static final int PORT = AppPorts.WEB;
+    private static final int PING_DOWN = 0;
+    private static final int PING_OK = 1;
+    private static final int PING_OCCUPIED = 2;
     private static final int REQ_PICK_TREE = 7001;
     private static final String TAG = "wempkg";
 
@@ -305,9 +315,15 @@ public class MainActivity extends ComponentActivity {
     private void startLocal() {
         BootTrace.mark("startLocal 开始（本地模式）");
         // 服务已经在跑就不要再起一次：libnode 只能 Start 一遍，重复调用会让进程直接退出
-        if (portOpen()) {
+        int existing = pingLocal(1000);
+        if (existing == PING_OK) {
             getPreferences(MODE_PRIVATE).edit().putString("mode", "local").apply();
             showGlass("http://127.0.0.1:" + PORT + "/", false);
+            return;
+        }
+        if (existing == PING_OCCUPIED) {
+            status("本地端口 " + PORT + " 已被其它程序占用（/api/ping 身份校验失败）。"
+                    + "可能是旧版服务或同机其它 App，请重启手机后再试。");
             return;
         }
         status("正在启动本地 Node…（首次安装要解压资源，之后秒开）");
@@ -318,13 +334,25 @@ public class MainActivity extends ComponentActivity {
             @Override
             public void run() {
                 // 100ms 探一次：Node 的 listen 一般落在两次探测之间，500ms 一次等于平均白等 250ms。
-                // 窗口还是 45 秒（450 × 100ms），超时行为不变。
+                // 窗口还是 45 秒（450 × 100ms），超时行为不变；连续身份校验失败则提前报端口占用。
+                int occupied = 0;
                 for (int i = 0; i < 450; i++) {
-                    if (portOpen(300)) {
+                    int r = pingLocal(300);
+                    if (r == PING_OK) {
                         BootTrace.mark("Node 端口可连（第 " + i + " 次探测）");
                         getPreferences(MODE_PRIVATE).edit().putString("mode", "local").apply();
                         showGlass("http://127.0.0.1:" + PORT + "/", false);
                         return;
+                    }
+                    if (r == PING_OCCUPIED) {
+                        occupied++;
+                        if (occupied >= 10) {
+                            status("本地端口 " + PORT + " 已被其它程序占用（/api/ping 身份校验失败）。"
+                                    + "请重启手机，或检查是否有旧版服务仍在运行。\n最近日志:\n" + tailLog());
+                            return;
+                        }
+                    } else {
+                        occupied = 0;
                     }
                     try { Thread.sleep(100); } catch (InterruptedException ignored) { }
                 }
@@ -527,21 +555,76 @@ public class MainActivity extends ComponentActivity {
         }
     }
 
-    private boolean portOpen() {
-        return portOpen(1000);
-    }
-
-    /** 探测用更短的超时：本地回环未监听会立刻 RST，等满 1000ms 没意义 */
-    private boolean portOpen(int timeoutMs) {
+    /**
+     * 本机启动探测。只连 TCP 不够：端口被旧版服务/其它 App 占用时也会“可连”。
+     * 有 ui-token 时要求 Node 对一次性 nonce 回 HMAC proof。Android 正常启动会在起 Node 前
+     * 写 token；读不到 token 时不能接受旧版 {"ok":true}，否则首次安装遇到占端口的假服务会被骗。
+     * @return PING_OK / PING_OCCUPIED / PING_DOWN
+     */
+    private int pingLocal(int timeoutMs) {
         Socket so = new Socket();
+        boolean connected = false;
         try {
             so.connect(new InetSocketAddress("127.0.0.1", PORT), timeoutMs);
-            return true;
+            connected = true;
+            so.setSoTimeout(timeoutMs);
+            String nonce = randomNonce();
+            java.io.OutputStream out = so.getOutputStream();
+            out.write(("GET /api/ping?nonce=" + nonce + " HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+                .getBytes(StandardCharsets.US_ASCII));
+            out.flush();
+            java.io.InputStream in = so.getInputStream();
+            ByteArrayOutputStream body = new ByteArrayOutputStream();
+            byte[] buf = new byte[1024];
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                body.write(buf, 0, n);
+                if (body.size() >= 8192) break;
+            }
+            String resp = new String(body.toByteArray(), StandardCharsets.UTF_8);
+            int sep = resp.indexOf("\r\n\r\n");
+            String head = sep >= 0 ? resp.substring(0, sep) : resp;
+            String payload = sep >= 0 ? resp.substring(sep + 4) : "";
+            int lineEnd = head.indexOf('\r');
+            String statusLine = lineEnd > 0 ? head.substring(0, lineEnd) : head;
+            boolean httpOk = statusLine.startsWith("HTTP/1.1 200") || statusLine.startsWith("HTTP/1.0 200");
+            if (!httpOk) return PING_OCCUPIED;
+            String token = NodeRunner.uiToken(this);
+            if (token.isEmpty()) {
+                // 没有 token 时宁可报占用（让用户重启），也不把任意 {"ok":true} 当成自己的 Node。
+                return PING_OCCUPIED;
+            }
+            JSONObject j = new JSONObject(payload);
+            if (!j.optBoolean("ok", false) || !nonce.equals(j.optString("nonce", ""))) {
+                return PING_OCCUPIED;
+            }
+            String want = hmacHex(token, nonce);
+            String got = j.optString("proof", "");
+            return MessageDigest.isEqual(
+                want.getBytes(StandardCharsets.US_ASCII),
+                got.toLowerCase().getBytes(StandardCharsets.US_ASCII)) ? PING_OK : PING_OCCUPIED;
         } catch (Exception e) {
-            return false;
+            return connected ? PING_OCCUPIED : PING_DOWN;
         } finally {
             try { so.close(); } catch (Exception ignored) { }
         }
+    }
+
+    private static String randomNonce() {
+        byte[] b = new byte[16];
+        new SecureRandom().nextBytes(b);
+        StringBuilder sb = new StringBuilder(32);
+        for (byte x : b) sb.append(String.format("%02x", x));
+        return sb.toString();
+    }
+
+    private static String hmacHex(String token, String nonce) throws Exception {
+        Mac mac = Mac.getInstance("HmacSHA256");
+        mac.init(new SecretKeySpec(token.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
+        byte[] out = mac.doFinal(nonce.getBytes(StandardCharsets.UTF_8));
+        StringBuilder sb = new StringBuilder(out.length * 2);
+        for (byte x : out) sb.append(String.format("%02x", x));
+        return sb.toString();
     }
 
     /** 连远程：界面同样走 Compose，url/token 只决定服务地址与请求凭据 */

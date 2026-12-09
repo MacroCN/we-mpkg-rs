@@ -179,13 +179,13 @@ function tmpDir() {
   return null;
 }
 
-function run(bin, args, timeout = 60000) {
+function run(bin, args, timeout = 60000, maxBuffer = 16 * 1024 * 1024) {
   let out;
   try {
     out = execFileSync(bin, args, {
       encoding: 'utf8',
       timeout,
-      maxBuffer: 1 << 20,
+      maxBuffer,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
   } catch (e) {
@@ -217,7 +217,9 @@ function scratch(name) {
  */
 function pkgList(file) {
   const bin = requireEngine();
-  const info = run(bin, ['pkg-list', file], 120000);
+  // 大工程的 --entries 目录表可能有几十万条，1MB 的默认 stdout 上限会直接
+  // 让 pkg-list / pkg-pack 以 "maxBuffer exceeded" 失败。这里按元数据留足空间。
+  const info = run(bin, ['pkg-list', file], 120000, 128 * 1024 * 1024);
   stats.pkg++;
   return { magic: info.magic, entryCount: info.entryCount, dataStart: info.dataStart, entries: info.entries };
 }
@@ -226,7 +228,7 @@ function pkgList(file) {
 function pkgPack(dir, outFile, opts = {}) {
   const bin = requireEngine();
   const args = ['pkg-pack', dir, outFile, '--magic', opts.magic || 'PKGM0020', '--entries'];
-  const info = run(bin, args, opts.timeout || 300000);
+  const info = run(bin, args, opts.timeout || 300000, opts.maxBuffer || 128 * 1024 * 1024);
   stats.pkg++;
   return { magic: info.magic, entries: info.list || [], size: fs.statSync(outFile).size, dataBytes: info.dataBytes };
 }
@@ -235,7 +237,7 @@ function pkgPack(dir, outFile, opts = {}) {
 function pkgExtract(file, outDir) {
   const bin = requireEngine();
   const list = pkgList(file);
-  const info = run(bin, ['pkg-extract', file, outDir], 300000);
+  const info = run(bin, ['pkg-extract', file, outDir], 300000, 16 * 1024 * 1024);
   stats.pkg++;
   return {
     magic: info.magic,

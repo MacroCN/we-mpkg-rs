@@ -585,12 +585,17 @@ fun BrowseScreen() {
                 arr.optJSONObject(i)?.toShopItem()
             }
             val resError = res.str("error")
+            // 504 是后端主动给的「工坊刷新超时」，不是列表真空了；此时必须保留旧列表。
+            // 注意 Api 对非 2xx 不抛异常，而是回一个带 error/_code 的 JSON，不能只靠下面的 catch。
+            val browseTimedOut = res.intOf("_code") == 504
             // 空数组不代表「列表真的变空了」：服务端解析不到条目时（风控/网络拦截）会回空列表 + warning。
             // 照单全收就会把界面清空、还把空列表写进磁盘缓存，下次冷启动连旧的都铺不出来。
-            val keepOld = fetched.isEmpty() && resError.isEmpty() && items.isNotEmpty() && isDefaultPicked(picked)
+            val keepOld = fetched.isEmpty() && items.isNotEmpty() &&
+                ((resError.isEmpty() && isDefaultPicked(picked)) || browseTimedOut)
             if (keepOld) {
                 warning = res.str("warning").ifEmpty {
-                    t("本次没有取到内容，已保留上次结果", "Nothing fetched this time — kept the previous list")
+                    if (browseTimedOut) resError
+                    else t("本次没有取到内容，已保留上次结果", "Nothing fetched this time — kept the previous list")
                 }
                 BrowseStore.itemsFromDisk = false
                 warming = false
@@ -621,7 +626,7 @@ fun BrowseScreen() {
                 // warning 只是「这次抓取有点异常」，不能当致命错误弹大卡片（筛选无结果也会走到这里）
                 warning = res.str("warning").ifEmpty { null }
             }
-            if (fetched.isEmpty() && resError.isNotEmpty()) {
+            if (!keepOld && fetched.isEmpty() && resError.isNotEmpty()) {
                 val h = res.str("hint")
                 error = if (h.isEmpty()) resError else "$resError\n\n$h"
             }

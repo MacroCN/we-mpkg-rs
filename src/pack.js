@@ -20,6 +20,7 @@ const tex = require('./tex');
 const videoUtil = require('./video');
 const shadercompat = require('./shadercompat');
 const convertplan = require('./convertplan');
+const { writeJsonAtomic } = require('./atomic-file');
 const { config, ensureDirs, tempDir } = require('./config');
 
 const VIDEO_EXT = new Set(['.mp4', '.webm', '.avi', '.wmv', '.mkv', '.mov', '.m4v']);
@@ -111,7 +112,7 @@ function prepareProjectDir(itemDir, opts = {}) {
 
   // 保证 project.json 存在
   if (!fs.existsSync(path.join(projectDir, 'project.json')) && project) {
-    fs.writeFileSync(path.join(projectDir, 'project.json'), JSON.stringify(project, null, 2));
+    writeJsonAtomic(path.join(projectDir, 'project.json'), project);
   }
 
   return { projectDir, type, project, warnings, workDir };
@@ -801,13 +802,54 @@ function stripAudio(projectDir, opts = {}) {
 /**
  * 目录 -> mpkg 文件
  */
+function tempOutputPath(outFile) {
+  return `${outFile}.tmp-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
+}
+
+/** 先写临时文件，完成后替换目标；POSIX rename 是原子的，Windows 旧文件需要先移除 */
+function replaceFile(tmp, outFile) {
+  try {
+    fs.renameSync(tmp, outFile);
+  } catch (e) {
+    if (process.platform !== 'win32' || (e.code !== 'EEXIST' && e.code !== 'EPERM')) throw e;
+    // Windows 的 rename 不能覆盖已有文件；临时文件已经完整，先移走旧文件再换上。
+    // 这是 Windows 兼容路径，Android/桌面 POSIX 不会走到。
+    fs.rmSync(outFile, { force: true });
+    fs.renameSync(tmp, outFile);
+  }
+}
+
 function writeMpkg(projectDir, outFile, opts = {}) {
   const magic = opts.magic || pkgformat.MAGIC_MOBILE;
   fs.mkdirSync(path.dirname(outFile), { recursive: true });
-  // 3.0.5 起容器写入也走 Rust：目录排序、头部生成、数据流式追加都在引擎里，
-  // JS 侧不再整包 Buffer 拼装（几 GB 的包也不炸内存）
-  const res = rusttex.pkgPack(projectDir, outFile, { magic });
-  return { outFile, size: res.size, entries: res.entries, magic };
+  const tmp = tempOutputPath(outFile);
+  try {
+    // 3.0.5 起容器写入也走 Rust：目录排序、头部生成、数据流式追加都在引擎里，
+    // JS 侧不再整包 Buffer 拼装（几 GB 的包也不炸内存）
+    const res = rusttex.pkgPack(projectDir, tmp, { magic });
+    // 只有临时文件完整写完才替换成品，打包失败/超时不会留下半截 .mpkg，
+    // 也不会把同名旧成品截断。
+    replaceFile(tmp, outFile);
+    return { outFile, size: res.size, entries: res.entries, magic };
+  } finally {
+    try { fs.rmSync(tmp, { force: true }); } catch { /* ignore */ }
+  }
+}
+
+/** 把已有 mpkg 复制到输出目录；同样先写临时文件，避免源/目标同路径或复制中断 */
+function copyMpkgFile(inputPath, outFile) {
+  if (path.resolve(inputPath) === path.resolve(outFile)) {
+    return { outFile, size: fs.statSync(inputPath).size };
+  }
+  fs.mkdirSync(path.dirname(outFile), { recursive: true });
+  const tmp = tempOutputPath(outFile);
+  try {
+    fs.copyFileSync(inputPath, tmp);
+    replaceFile(tmp, outFile);
+    return { outFile, size: fs.statSync(outFile).size };
+  } finally {
+    try { fs.rmSync(tmp, { force: true }); } catch { /* ignore */ }
+  }
 }
 
 /**
@@ -1034,10 +1076,13 @@ async function packFromPath(inputPath, opts = {}) {
     const outDir = opts.outDir || config.OUTPUT_DIR;
     const name = safeFileName(opts.title || path.basename(inputPath, ext));
     const outFile = path.join(outDir, `${name}.mpkg`);
-    fs.mkdirSync(outDir, { recursive: true });
-    fs.copyFileSync(inputPath, outFile);
+    if (path.resolve(inputPath) === path.resolve(outFile)) {
+      onLog(`✔ 源文件就是输出: ${outFile}`);
+      return { outFile, size: stat.size, entryCount: 0, type: 'mpkg', warnings: [] };
+    }
+    const copied = copyMpkgFile(inputPath, outFile);
     onLog(`✔ 直接复制: ${outFile}`);
-    return { outFile, size: stat.size, entryCount: 0, type: 'mpkg', warnings: [] };
+    return { outFile, size: copied.size, entryCount: 0, type: 'mpkg', warnings: [] };
   }
   // .pkg：解包后按目录流程处理
   const workDir = tempDir('pkg');

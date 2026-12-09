@@ -85,8 +85,12 @@ object Api {
      * 按路由给读超时：/api/play 与 /api/item 在后端要等下载中心建 Steam 会话
      * （/api/play/meta 后端给了 110s），统一 25s 会让前端先放弃、后端却继续跑。
      */
-    private fun readTimeoutFor(path: String): Int =
-        if (path.startsWith("/api/play/") || path.startsWith("/api/item")) 120000 else 25000
+    private fun readTimeoutFor(path: String): Int = when {
+        // 工坊列表后端最多等 25s 再回 504；客户端留 5s 余量，避免先超时看不到后端提示
+        path.startsWith("/api/browse") -> 30000
+        path.startsWith("/api/play/") || path.startsWith("/api/item") -> 120000
+        else -> 25000
+    }
 
     /**
      * 启动探测：只关心「能不能连上、是不是 200」，不读 body。

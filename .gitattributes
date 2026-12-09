@@ -1,0 +1,28 @@
+# 统一换行策略：仓库里的文本文件一律 LF，Windows 检出也不会把 assets 里的
+# JS/JSON 改成 CRLF（否则重打 nodejs-project.zip 会改 buildId、产生脏 diff）。
+* text=auto eol=lf
+
+# 这些是二进制资源，不能参与换行归一化
+*.apk binary
+*.zip binary
+*.jar binary
+*.so binary
+*.dll binary
+*.exe binary
+*.bin binary
+*.pkg binary
+*.woj binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.mp4 binary
+*.webm binary
+*.mp3 binary
+*.m4a binary
+*.ogg binary
+*.woff binary
+*.woff2 binary
+*.ttf binary
+*.otf binary

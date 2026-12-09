@@ -12,6 +12,7 @@
  */
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 const zip = require('./zip');
 
 const TOUCH_SCRIPT = 'we-touch.js';
@@ -380,7 +381,7 @@ function pickEntryHtml(root) {
  * @param {string} srcDir 解包后的工程目录
  * @param {{id:string,title:string,outDir:string,onLog?:Function,onProgress?:Function}} opts
  */
-function exportWebProject(srcDir, opts = {}) {
+async function exportWebProject(srcDir, opts = {}) {
   const onLog = opts.onLog || (() => {});
   const onProgress = opts.onProgress || (() => {});
   const id = String(opts.id || path.basename(srcDir));
@@ -396,9 +397,14 @@ function exportWebProject(srcDir, opts = {}) {
   onProgress({ phase: 'webexport', percent: null, detail: '复制网页资源' });
   onLog(`  web 类型：入口 ${entry}，开始导出离线网页包`);
 
-  const workRoot = path.join(path.dirname(srcDir), 'webexport');
+  const workRoot = path.join(
+    path.dirname(srcDir),
+    `webexport-${safeName(id)}-${crypto.randomBytes(4).toString('hex')}`,
+  );
   const pkgDir = path.join(workRoot, `${safeName(title)}_${id}_web`);
-  fs.rmSync(pkgDir, { recursive: true, force: true });
+  const keepDir = !!opts.keepDir;
+  fs.rmSync(workRoot, { recursive: true, force: true });
+  try {
   fs.mkdirSync(pkgDir, { recursive: true });
   copyTree(srcDir, pkgDir, onLog);
 
@@ -439,13 +445,14 @@ function exportWebProject(srcDir, opts = {}) {
   onProgress({ phase: 'webexport', percent: null, detail: '压缩成 zip' });
   const suffix = opts.nameSuffix || 'web';
   const outFile = path.join(outDir, `${safeName(title)}_${id}_${suffix}.zip`);
-  fs.rmSync(outFile, { force: true });
-  const zipped = zip.zipDirToFile(pkgDir, outFile);
+  const zipped = await zip.zipDirToFile(pkgDir, outFile, {
+    onProgress: (p) => onProgress({ phase: 'webexport', percent: p.percent, detail: p.detail }),
+    isCancelled: opts.isCancelled,
+  });
   const totalBytes = zip.listFiles(pkgDir).reduce((n, f) => n + fs.statSync(f.abs).size, 0);
 
-  // 工作目录用完就删，只在输出目录留一个 zip（keepDir 留给测试/调试）
-  if (opts.keepDir) onLog(`  调试：保留解包目录 ${pkgDir}`);
-  else { try { fs.rmSync(pkgDir, { recursive: true, force: true }); } catch { /* ignore */ } }
+  // 工作目录用完就删；keepDir 留给测试/调试，返回的 dir 仍指向它。
+  if (keepDir) onLog(`  调试：保留解包目录 ${pkgDir}`);
 
   onLog(`✔ 离线网页包: ${outFile} (${(zipped.size / 1048576).toFixed(2)} MB, ${zipped.entries} 个文件, 原始 ${(totalBytes / 1048576).toFixed(2)} MB)`);
 
@@ -457,7 +464,7 @@ function exportWebProject(srcDir, opts = {}) {
     mode: 'web',
     webExport: true,
     entry,
-    dir: opts.keepDir ? pkgDir : null,
+    dir: keepDir ? pkgDir : null,
     htmlCount: patched,
     rawBytes: totalBytes,
     warnings: [
@@ -465,6 +472,12 @@ function exportWebProject(srcDir, opts = {}) {
       '「添加到桌面」需要 http(s) 或 localhost，file:// 下 service worker 会自动跳过',
     ],
   };
+  } finally {
+    // 成功、失败、取消都清理本次任务独有的工作目录；并发导出不会互删。
+    if (!keepDir) {
+      try { fs.rmSync(workRoot, { recursive: true, force: true }); } catch { /* ignore */ }
+    }
+  }
 }
 
 module.exports = {
