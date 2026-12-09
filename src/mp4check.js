@@ -183,20 +183,27 @@ function parseChunkOffsets(buf, b, is64) {
 
 /**
  * 按 stsc/stco/stsz 重建样本布局，检查：
- *   1. 每个 chunk 偏移落在 mdat 数据区内；
+ *   1. 每个 chunk 偏移落在某个 mdat 数据区内；
  *   2. stsc 推出的样本总数等于 stsz 声明；
- *   3. 逐样本时每个样本的 [offset, offset+size) 不越出 mdat。
+ *   3. 逐样本时每个样本的 [offset, offset+size) 不越出它所在的 mdat。
+ *
+ * mdatRanges 是数组：MP4 允许出现多个 mdat，不能只看第一个。
  */
-function checkSamples(stsz, chunkOffsets, stsc, dataStart, dataEnd) {
+function checkSamples(stsz, chunkOffsets, stsc, mdatRanges) {
+  const inMdat = (pos, end) => mdatRanges.some((r) => pos >= r.start && end <= r.end);
   for (const off of chunkOffsets) {
-    if (!(off >= dataStart && off <= dataEnd)) {
-      return { error: `chunk 偏移 ${off} 不在 mdat 数据区内（${dataStart}-${dataEnd}）` };
+    if (!mdatRanges.some((r) => off >= r.start && off <= r.end)) {
+      const desc = mdatRanges.map((r) => `${r.start}-${r.end}`).join('、');
+      return { error: `chunk 偏移 ${off} 不在 mdat 数据区内（${desc}）` };
     }
   }
   const { count, fixed, sizes } = stsz;
   const nChunks = chunkOffsets.length;
   const ranges = [];
   let total = 0;
+  if (stsc.length && stsc[0].firstChunk !== 1) {
+    return { error: `stsc 的第一条记录必须从 chunk 1 开始（实际 ${stsc[0].firstChunk}）` };
+  }
   for (let i = 0; i < stsc.length; i++) {
     const cur = stsc[i];
     const nextFirst = i + 1 < stsc.length ? stsc[i + 1].firstChunk : nChunks + 1;
@@ -220,8 +227,8 @@ function checkSamples(stsz, chunkOffsets, stsc, dataStart, dataEnd) {
       let pos = chunkOffsets[ci];
       for (let k = 0; k < r.spc; k++) {
         const size = fixed > 0 ? fixed : sizes[idx];
-        if (pos + size > dataEnd) {
-          return { error: `第 ${idx + 1} 个样本越出 mdat（${pos}+${size}>${dataEnd}）` };
+        if (!inMdat(pos, pos + size)) {
+          return { error: `第 ${idx + 1} 个样本越出 mdat（${pos}+${size}）` };
         }
         pos += size;
         idx++;
@@ -240,7 +247,7 @@ function handlerOf(buf, mdia) {
 }
 
 /** 校验单条轨道；没有样本表的轨道（提示轨等）返回 skip */
-function analyzeTrack(buf, trak, dataStart, dataEnd) {
+function analyzeTrack(buf, trak, mdatRanges) {
   const mdia = childOf(buf, trak, 'mdia');
   if (!mdia) return { skip: true };
   const minf = childOf(buf, mdia, 'minf');
@@ -280,7 +287,7 @@ function analyzeTrack(buf, trak, dataStart, dataEnd) {
   if (co.error) return { ok: false, reason: `${label}：${co.error}` };
   if (!co.offsets.length) return { ok: false, reason: `${label}的 chunk 表为空` };
 
-  const s = checkSamples(stsz, co.offsets, stsc.entries, dataStart, dataEnd);
+  const s = checkSamples(stsz, co.offsets, stsc.entries, mdatRanges);
   if (s.error) return { ok: false, reason: `${label}：${s.error}` };
   return { ok: true, info: { handler, samples: stsz.count, chunks: co.offsets.length, coarse: !!s.coarse } };
 }
@@ -322,15 +329,27 @@ async function inspectFile(readAt, fileSize) {
   if (top.error) { res.reason = top.error; return res; }
 
   const moovs = top.boxes.filter((b) => b.type === 'moov');
-  const mdat = top.boxes.find((b) => b.type === 'mdat');
+  const mdats = top.boxes.filter((b) => b.type === 'mdat');
   if (!moovs.length) { res.reason = '没有 moov（不是完整的 mp4）'; return res; }
   if (moovs.length > 1) { res.reason = `存在 ${moovs.length} 个 moov`; return res; }
-  if (!mdat) { res.reason = '没有 mdat 数据区'; return res; }
+  if (!mdats.length) { res.reason = '没有 mdat 数据区'; return res; }
 
   const moov = moovs[0];
+  const mdat = mdats[0];
   res.faststart = moov.pos < mdat.pos;
   res.moov = { offset: moov.pos, size: moov.size };
   res.mdat = { offset: mdat.pos, size: mdat.size };
+  res.mdats = mdats.map((m) => ({ offset: m.pos, size: m.size }));
+
+  // 分片 MP4（moof/trun）用 moof 描述样本，moov 里通常没有完整 stsz/stco。
+  // 这类文件是合法的，不能按传统 MP4 的样本表去判死；直接跳过结构校验。
+  if (top.boxes.some((b) => b.type === 'moof')) {
+    res.ok = true;
+    res.skipped = true;
+    res.fragmented = true;
+    res.reason = '分片 MP4（含 moof），跳过结构校验';
+    return res;
+  }
 
   if (moov.size > MAX_MOOV) {
     res.ok = true;
@@ -353,14 +372,20 @@ async function inspectFile(readAt, fileSize) {
 
   const kids = children(buf, moov.header, moov.size);
   if (kids.error) { res.reason = `moov 内部结构损坏：${kids.error}`; return res; }
+  if (kids.out.some((k) => k.type === 'mvex')) {
+    res.ok = true;
+    res.skipped = true;
+    res.fragmented = true;
+    res.reason = '分片 MP4（moov 含 mvex），跳过结构校验';
+    return res;
+  }
   const traks = kids.out.filter((k) => k.type === 'trak');
   if (!traks.length) { res.reason = 'moov 里没有 trak'; return res; }
 
-  const dataStart = mdat.pos + mdat.header;
-  const dataEnd = mdat.pos + mdat.size;
+  const mdatRanges = mdats.map((m) => ({ start: m.pos + m.header, end: m.pos + m.size }));
   let checked = 0;
   for (const trak of traks) {
-    const r = analyzeTrack(buf, trak, dataStart, dataEnd);
+    const r = analyzeTrack(buf, trak, mdatRanges);
     if (r.skip) continue;
     checked++;
     if (!r.ok) {

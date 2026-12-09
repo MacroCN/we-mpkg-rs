@@ -197,6 +197,8 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
         }
     }
     var audioPlayer by remember { mutableStateOf<ExoPlayer?>(null) }
+    var audioRetries by remember { mutableStateOf(0) }
+    var audioRetryJob by remember { mutableStateOf<Job?>(null) }
 
     // 画面起不来时先问后端能不能重排一份「索引在文件头」的副本，重试一次；
     // 修不上（文件太大 / moov 本来就在头）才退回纯音频兜底。
@@ -507,6 +509,48 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
     }
 
     /**
+     * 后端抽音轨是异步的，第一次 /audio 请求很可能拿到 202 + JSON。
+     * ExoPlayer 会把它当媒体解析失败；这里监听错误，释放后延迟重试，
+     * 避免「第一次退纯音频必静音、之后再也不重试」。
+     */
+    fun startAudioAttempt(reason: String, text: String, showError: Boolean) {
+        runCatching {
+            Logx.w("player", "切换到纯音频兜底：$reason（第 ${audioRetries + 1} 次）")
+            val vol = volume
+            video.volume = 0f
+            val a = ExoPlayer.Builder(context).build()
+            a.addListener(object : Player.Listener {
+                override fun onPlaybackStateChanged(state: Int) {
+                    if (state == Player.STATE_READY && audioPlayer === a) error = null
+                }
+
+                override fun onPlayerError(e: PlaybackException) {
+                    if (audioPlayer !== a) return
+                    Logx.w("player", "纯音频兜底失败：${e.errorCodeName}")
+                    runCatching { a.release() }
+                    audioPlayer = null
+                    if (audioRetries >= 2) {
+                        error = text
+                        return
+                    }
+                    audioRetries += 1
+                    audioRetryJob?.cancel()
+                    audioRetryJob = scope.launch {
+                        delay(1500)
+                        if (audioPlayer == null) startAudioAttempt(reason, text, showError)
+                    }
+                }
+            })
+            a.setMediaItem(MediaItem.Builder().setUri(playUrl("audio")).build())
+            a.prepare()
+            a.playWhenReady = true
+            a.volume = vol
+            audioPlayer = a
+            if (showError) error = text
+        }.onFailure { error = text }
+    }
+
+    /**
      * 纯音频兜底：画面彻底修不了时至少保住声音。
      * showError=true 时同时把原因显示出来 —— 否则就是「黑屏、有声、没提示」，用户只能猜。
      */
@@ -516,19 +560,10 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
             error = text
             return
         }
-        runCatching {
-            Logx.w("player", "切换到纯音频兜底：$reason")
-            val vol = volume
-            video.volume = 0f
-            val a = ExoPlayer.Builder(context).build().apply {
-                setMediaItem(MediaItem.Builder().setUri(playUrl("audio")).build())
-                prepare()
-                playWhenReady = true
-                volume = vol
-            }
-            audioPlayer = a
-            if (showError) error = text
-        }.onFailure { error = text }
+        audioRetries = 0
+        audioRetryJob?.cancel()
+        audioRetryJob = null
+        startAudioAttempt(reason, text, showError)
     }
 
     /** 异常链里是否出现过 OutOfMemoryError：Loader 会把任意 Error 包进 UnexpectedLoaderException */
@@ -669,6 +704,8 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
         onDispose {
             video.removeListener(listener)
             video.release()
+            audioRetryJob?.cancel()
+            audioRetryJob = null
             audioPlayer?.release()
             audioPlayer = null
             // 关掉播放页就通知后端停掉后台补块，不然会一直下完整个文件白耗流量
