@@ -53,6 +53,62 @@ function sha1Hex(buf) {
   return require('crypto').createHash('sha1').update(buf).digest('hex');
 }
 
+/** Steam 的 bytes 字段可能是 Buffer、hex 或 base64；统一成小写 hex */
+function shaHex(v) {
+  if (Buffer.isBuffer(v)) return v.length === 20 ? v.toString('hex') : '';
+  const s = String(v == null ? '' : v);
+  if (/^[0-9a-f]{40}$/i.test(s)) return s.toLowerCase();
+  if (s.length >= 20 && /^[A-Za-z0-9+/=]+$/.test(s)) {
+    const b = Buffer.from(s, 'base64');
+    if (b.length === 20) return b.toString('hex');
+  }
+  // 保留测试/自定义 manifest 里的非标准 sha 字符串；真实 Steam manifest 都是 40 位 hex。
+  return s ? s.toLowerCase() : '';
+}
+
+function intOf(v, fallback = 0) {
+  const n = Number(v);
+  return Number.isSafeInteger(n) && n >= 0 ? n : fallback;
+}
+
+/**
+ * 把 Steam manifest 的 chunks 规整成 { offset, size, sha }。
+ *
+ * Steam 的 ContentManifestPayload.ChunkData 没有 `size` 字段：原始长度叫
+ * `cb_original`（protobufjs 可能转成 cbOriginal），压缩后叫 `cb_compressed`。
+ * 我们不能拿压缩长度当写入长度，否则 preview.jpg 这类单块文件会直接报
+ * 「期望 undefined」。有些 manifest 不写逐块长度，则用相邻 offset 推算，
+ * 最后一块补到文件总大小。
+ */
+function normalizeChunks(fileManifest) {
+  const list = (fileManifest && Array.isArray(fileManifest.chunks) ? fileManifest.chunks : [])
+    .map((c) => {
+      const rawSize = c.cb_original != null ? c.cb_original
+        : c.cbOriginal != null ? c.cbOriginal
+          : c.size != null ? c.size
+            : c.cb_compressed != null ? c.cb_compressed
+              : c.cbCompressed;
+      return {
+        offset: intOf(c.offset),
+        size: intOf(rawSize),
+        sha: shaHex(c.sha),
+      };
+    })
+    .filter((c) => c.sha)
+    .sort((a, b) => a.offset - b.offset);
+
+  const fileSize = intOf(fileManifest && fileManifest.size);
+  const total = fileSize
+    || (list.length ? list[list.length - 1].offset + list[list.length - 1].size : 0);
+  for (let i = 0; i < list.length; i++) {
+    if (!list[i].size) {
+      const next = i + 1 < list.length ? list[i + 1].offset : total;
+      list[i].size = Math.max(0, next - list[i].offset);
+    }
+  }
+  return list.filter((c) => c.size > 0);
+}
+
 /**
  * 没有整文件 sha 时的兜底：按 offset 校验分块覆盖连续、无重叠，并逐块校验 sha。
  * 有整文件 sha 时不需要再逐块读一遍。
@@ -86,12 +142,17 @@ function verifyChunks(target, chunks, size) {
   }
 }
 
-/** 成功返回前的最终完整性检查：优先整文件 sha，没有则逐块校验 */
+/** 成功返回前的最终完整性检查：优先整文件 sha（sha_content），没有则逐块校验 */
 async function verifyDownloaded(target, fileManifest) {
-  if (fileManifest.sha) {
-    return (await sha1File(target)) === String(fileManifest.sha).toLowerCase();
+  const chunks = normalizeChunks(fileManifest);
+  const size = intOf(fileManifest && fileManifest.size)
+    || (chunks.length ? chunks[chunks.length - 1].offset + chunks[chunks.length - 1].size : 0);
+  const fileSha = shaHex(fileManifest && (fileManifest.sha_content != null ? fileManifest.sha_content
+    : fileManifest.shaContent != null ? fileManifest.shaContent : fileManifest.sha));
+  if (fileSha) {
+    return (await sha1File(target)) === fileSha;
   }
-  return verifyChunks(target, fileManifest.chunks, fileManifest.size);
+  return verifyChunks(target, chunks, size);
 }
 
 /** 代理选项：Node 不读系统代理，必须显式传 */
@@ -273,8 +334,9 @@ async function getPublishedFileDetails(client, ids) {
 async function downloadFileResumable(client, fileManifest, target, opts = {}) {
   const onLog = opts.onLog || (() => {});
   const onProgress = opts.onProgress || (() => {});
-  const size = parseInt(fileManifest.size, 10) || 0;
-  const chunks = fileManifest.chunks || [];
+  const chunks = normalizeChunks(fileManifest);
+  const size = parseInt(fileManifest.size, 10)
+    || (chunks.length ? chunks[chunks.length - 1].offset + chunks[chunks.length - 1].size : 0);
   const partFile = target + '.part.json';
 
   let have = -1;
@@ -324,7 +386,7 @@ async function downloadFileResumable(client, fileManifest, target, opts = {}) {
     const pending = chunks.filter((c) => !doneOffsets.has(chunkOffset(c)));
     const totalDone = chunks
       .filter((c) => doneOffsets.has(chunkOffset(c)))
-      .reduce((s, c) => s + (parseInt(c.size, 10) || 0), 0);
+      .reduce((s, c) => s + (Number(c.size) || 0), 0);
     let bytesDone = totalDone;
     if (totalDone > 0) onLog(`断点续传: 已有 ${(totalDone / 1048576).toFixed(1)} MB，还需 ${pending.length} 个分块`);
     onProgress({ bytesDownloaded: bytesDone, totalSizeBytes: size });
@@ -440,7 +502,7 @@ async function downloadFileResumable(client, fileManifest, target, opts = {}) {
           }
           await writeChunk(c, res.data);
           doneOffsets.add(chunkOffset(c));
-          bytesDone += c.size;
+          bytesDone += Number(c.size);
           onProgress({ bytesDownloaded: bytesDone, totalSizeBytes: size });
           saveState();
           return;

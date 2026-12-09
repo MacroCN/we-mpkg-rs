@@ -2369,6 +2369,60 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
     }
   });
 
+  await testAsync('Steam manifest 使用 cb_original/sha_content 字段时也能下载校验', async () => {
+    const steamjs = require('../src/steamjs');
+    const crypto = require('crypto');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'we-mpkg-cborig-'));
+    const target = path.join(dir, 'preview.jpg');
+    const data = Buffer.from('JPEG-DATA');
+    const fileSha = crypto.createHash('sha1').update(data).digest('hex');
+    let calls = 0;
+    const client = {
+      downloadChunk(appId, depotId, sha, server, cb) {
+        calls++;
+        setImmediate(() => cb(null, data));
+      },
+    };
+    try {
+      await steamjs.downloadFileResumable(client, {
+        size: data.length,
+        sha_content: fileSha,
+        chunks: [{ offset: 0, sha: 'same-sha', cb_original: data.length }],
+      }, target, { servers: [{ Host: 'fake' }], onLog: () => {} });
+      assert.strictEqual(calls, 1);
+      assert.deepStrictEqual(fs.readFileSync(target), data);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  await testAsync('manifest 缺少逐块 cb_original 时按相邻 offset 推算最后一块', async () => {
+    const steamjs = require('../src/steamjs');
+    const crypto = require('crypto');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'we-mpkg-cbderive-'));
+    const target = path.join(dir, 'derive.bin');
+    const data = Buffer.from('ABCDEF');
+    const fileSha = crypto.createHash('sha1').update(data).digest('hex');
+    const client = {
+      downloadChunk(appId, depotId, sha, server, cb) {
+        setImmediate(() => cb(null, sha === 'a' ? data.subarray(0, 3) : data.subarray(3)));
+      },
+    };
+    try {
+      await steamjs.downloadFileResumable(client, {
+        size: data.length,
+        sha_content: fileSha,
+        chunks: [
+          { offset: 0, sha: 'a' },
+          { offset: 3, sha: 'b' },
+        ],
+      }, target, { servers: [{ Host: 'fake' }], onLog: () => {} });
+      assert.deepStrictEqual(fs.readFileSync(target), data);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   await testAsync('旧的 sha 断点记录会被丢弃并按 offset 重下', async () => {
     const steamjs = require('../src/steamjs');
     const crypto = require('crypto');
