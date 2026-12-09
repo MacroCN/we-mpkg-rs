@@ -13,7 +13,15 @@ const path = require('path');
 const { execFileSync } = require('child_process');
 
 const VIDEO_EXT = new Set(['.mp4', '.webm', '.avi', '.wmv', '.mkv', '.mov', '.m4v']);
-const DEFAULT_VIDEO_MAX_WIDTH = 1920;
+
+/**
+ * 硬上限的缺省值：0 表示不额外限制，由画质档位自己决定。
+ *
+ * 原来固定 1920 是早期「手机只认 Full HD」的保守假设，副作用是 1440p/2K 屏
+ * 也被一起压到 1080p，而且 high 档声明的 4096 永远被它盖掉。现在交给档位，
+ * 这里只保留显式兜底（--video-max-width / WE_MPKG_VIDEO_MAX_WIDTH）。
+ */
+const DEFAULT_VIDEO_MAX_WIDTH = 0;
 
 /**
  * 调 ffmpeg 时统一的输入侧参数（放在 -i 之前）。
@@ -24,12 +32,68 @@ const DEFAULT_VIDEO_MAX_WIDTH = 1920;
  * crypto 与 data 是部分容器内部引用的协议，保留以免影响正常解码。
  */
 const INPUT_GUARD = ['-nostdin', '-protocol_whitelist', 'file,crypto,data'];
-const PRESETS = {
-  high: { id: 'high', reduction: 1, maxDimension: 4096 },
-  balanced: { id: 'balanced', reduction: 2, maxDimension: 2048 },
-  smooth: { id: 'smooth', reduction: 4, maxDimension: 1024 },
-  original: { id: 'original', reduction: 1, maxDimension: 0 },
+/**
+ * 视频档位：按「目标最长边」定上限，码率跟着分辨率走。
+ *
+ * 和图片档位（tex.js 的 reduction 比例）解耦：图片按 1/2、1/4 缩是官方语义，
+ * 视频更关心「最终播放在什么屏幕上」，所以直接给目标长边和对应码率。
+ * 1080p 是 Android 兼容性定义里所有设备都保证能解码的底线，1440p/2160p
+ * 只有部分机型能稳，默认档位由 recommendPresetForScreen() 按屏幕决定。
+ */
+const VIDEO_TARGETS = {
+  high: { id: 'high', label: '2160p', maxLongEdge: 3840, kbps: 24000 },
+  balanced: { id: 'balanced', label: '1440p', maxLongEdge: 2560, kbps: 14000 },
+  smooth: { id: 'smooth', label: '1080p', maxLongEdge: 1920, kbps: 8000 },
+  original: { id: 'original', label: '原尺寸', maxLongEdge: 0, kbps: 0 },
 };
+
+/** 档位可能是字符串（CLI/请求）或 tex.js 的 preset 对象，统一取 id。 */
+function videoPresetId(preset) {
+  if (typeof preset === 'string') return preset.toLowerCase();
+  if (preset && typeof preset === 'object' && preset.id) return String(preset.id).toLowerCase();
+  return 'high';
+}
+
+function videoTarget(preset) {
+  return VIDEO_TARGETS[videoPresetId(preset)] || VIDEO_TARGETS.high;
+}
+
+/** 码率（kbps）按输出最长边取档：1080p→8M、1440p→14M、2160p→24M。 */
+function bitrateForLongEdge(edge) {
+  const n = Number(edge) || 0;
+  if (n <= 1920) return VIDEO_TARGETS.smooth.kbps;
+  if (n <= 2560) return VIDEO_TARGETS.balanced.kbps;
+  return VIDEO_TARGETS.high.kbps;
+}
+
+/**
+ * 按设备屏幕最长边推荐档位：1080p 屏→1080p、2K 屏→1440p、2K 以上→2160p。
+ * 目标是不超过屏幕、也不低于屏幕，避免「4K 素材在 1080p 屏上白占体积」。
+ * 拿不到屏幕信息（桌面端/旧外壳）时回落到 high，保持原行为。
+ */
+function recommendPresetForScreen(longEdge) {
+  const long = Number(longEdge) || 0;
+  if (long <= 0) return 'high';
+  if (long <= 1920) return 'smooth';
+  if (long <= 2560) return 'balanced';
+  return 'high';
+}
+
+/**
+ * 视频档位优先级：显式指定 > 按设备屏幕推荐 > high。
+ * 和图片档位分开，避免「按屏幕推荐」把 1080p 手机的静态纹理也压到 1/4。
+ */
+function resolveVideoPreset(explicit, screenLongEdge) {
+  if (typeof explicit === 'string') {
+    const id = explicit.toLowerCase();
+    if (VIDEO_TARGETS[id]) return id;
+  }
+  if (explicit && typeof explicit === 'object' && explicit.id) {
+    const id = String(explicit.id).toLowerCase();
+    if (VIDEO_TARGETS[id]) return id;
+  }
+  return recommendPresetForScreen(screenLongEdge);
+}
 
 function videoMaxWidth(opts = {}) {
   const raw = opts.videoMaxWidth !== undefined
@@ -40,17 +104,14 @@ function videoMaxWidth(opts = {}) {
   return Number.isFinite(n) && n >= 0 ? n : DEFAULT_VIDEO_MAX_WIDTH;
 }
 
-/** 目标最长边：0 表示原样保留。high 仍受 1920 上限约束，balanced/smooth 再按 1/2、1/4 缩。 */
+/** 目标最长边：0 表示原样保留。上限由档位决定（1080p/1440p/2160p）。 */
 function targetLongEdge(width, height, preset, opts = {}) {
   const w = Number(width) || 0;
   const h = Number(height) || 0;
   const long = Math.max(w, h);
-  if (typeof preset === 'string') preset = PRESETS[preset] || PRESETS.high;
-  if (!preset) preset = PRESETS.high;
-  if (long <= 0 || preset.id === 'original') return 0;
-  let target = long;
-  if (preset.reduction > 1) target = long / preset.reduction;
-  if (preset.maxDimension) target = Math.min(target, preset.maxDimension);
+  const t = videoTarget(preset);
+  if (long <= 0 || t.maxLongEdge <= 0) return 0;
+  let target = Math.min(long, t.maxLongEdge);
   const cap = videoMaxWidth(opts);
   if (cap > 0) target = Math.min(target, cap);
   target = Math.floor(target / 2) * 2;
@@ -146,13 +207,15 @@ function scaleFilter(width, height, target) {
     : `scale=${target}:-2:flags=lanczos`;
 }
 
-function encoderArgs(ffmpeg) {
+function encoderArgs(ffmpeg, kbps) {
+  const k = Math.max(1000, Math.round(Number(kbps) || VIDEO_TARGETS.smooth.kbps));
   if (isAndroidRuntime(ffmpeg)) {
     // Android 预编译 ffmpeg 走 MediaCodec 硬件 H.264 编码，不依赖 libx264/GPL。
-    return ['-c:v', 'h264_mediacodec', '-b:v', '4M', '-pix_fmt', 'yuv420p'];
+    // 码率必须跟分辨率走：4K 喂 4Mbps 会比 1080p 糊得更厉害。
+    return ['-c:v', 'h264_mediacodec', '-b:v', `${k}k`, '-pix_fmt', 'yuv420p'];
   }
-  // 手机端看的是循环播放的短片，压到 6Mbps 上限就够；不设上限时雨帘这种高频画面能涨到 20Mbps
-  return ['-c:v', 'libx264', '-profile:v', 'baseline', '-pix_fmt', 'yuv420p', '-preset', 'medium', '-crf', '23', '-maxrate', '6M', '-bufsize', '12M'];
+  // 桌面端用 CRF 控质量，maxrate 只是防高频画面（雨帘/粒子）码率暴涨的上限
+  return ['-c:v', 'libx264', '-profile:v', 'baseline', '-pix_fmt', 'yuv420p', '-preset', 'medium', '-crf', '23', '-maxrate', `${k}k`, '-bufsize', `${k * 4}k`];
 }
 
 function runTranscode(ffmpeg, src, dst, width, height, target, opts = {}) {
@@ -162,7 +225,7 @@ function runTranscode(ffmpeg, src, dst, width, height, target, opts = {}) {
     '-i', src,
     '-an',
     '-vf', scaleFilter(width, height, target),
-    ...encoderArgs(ffmpeg),
+    ...encoderArgs(ffmpeg, bitrateForLongEdge(target)),
     // frameOnly：码流被截断/解不开时的兜底，只取一帧编成 H.264（图层还在，但不再动）
     ...(opts.frameOnly ? ['-frames:v', '1'] : []),
     '-movflags', '+faststart',
@@ -217,8 +280,19 @@ function transcodeBuffer(buf, { width, height, target, ffmpeg, opts = {} }) {
     const src = path.join(tmp, 'in' + (isWebm ? '.webm' : '.mp4'));
     const dst = path.join(tmp, 'out.mp4');
     fs.writeFileSync(src, buf);
-    const dims = runTranscode(ffmpeg, src, dst, width, height, target, opts);
-    return { mp4: fs.readFileSync(dst), width: dims.width, height: dims.height };
+    // 部分机型的 MediaCodec 编码器不认 2K/4K 尺寸：先按目标编，失败再退 1080p。
+    // 比直接交给上层退化成单帧（画面静止）体验好得多。桌面 libx264 不需要这层。
+    const targets = isAndroidRuntime(ffmpeg) && target > 1920 ? [target, 1920] : [target];
+    let lastErr = null;
+    for (const t of targets) {
+      try {
+        const dims = runTranscode(ffmpeg, src, dst, width, height, t, opts);
+        return { mp4: fs.readFileSync(dst), width: dims.width, height: dims.height };
+      } catch (e) {
+        lastErr = e;
+      }
+    }
+    throw lastErr;
   } finally {
     try { fs.rmSync(tmp, { recursive: true, force: true }); } catch { /* ignore */ }
   }
@@ -253,7 +327,7 @@ function transcodeProjectVideo(projectDir, preset, opts = {}) {
     return { changed: false, warnings };
   }
   const dims = probeVideoDims(ffmpeg, src, opts);
-  const target = targetLongEdge(dims && dims.width, dims && dims.height, preset, opts);
+  const target = targetLongEdge(dims && dims.width, dims && dims.height, opts.videoPreset || preset, opts);
   if (!dims) {
     warnings.push(`无法读取视频尺寸，跳过转码: ${rel}`);
     return { changed: false, warnings };
@@ -268,7 +342,19 @@ function transcodeProjectVideo(projectDir, preset, opts = {}) {
   const out = path.resolve(projectDir, outRel);
   const tmp = out + '.tmp.mp4';
   try {
-    const res = runTranscode(ffmpeg, src, tmp, dims.width, dims.height, target, opts);
+    // 与 transcodeBuffer 一致：安卓上高分辨率编码失败时退到 1080p 再试一次
+    const retryTargets = isAndroidRuntime(ffmpeg) && target > 1920 ? [target, 1920] : [target];
+    let res = null;
+    let lastErr = null;
+    for (const t of retryTargets) {
+      try {
+        res = runTranscode(ffmpeg, src, tmp, dims.width, dims.height, t, opts);
+        break;
+      } catch (e) {
+        lastErr = e;
+      }
+    }
+    if (!res) throw lastErr;
     if (outRel === rel) {
       fs.copyFileSync(tmp, src);
     } else {
@@ -291,7 +377,13 @@ function transcodeProjectVideo(projectDir, preset, opts = {}) {
 module.exports = {
   VIDEO_EXT,
   INPUT_GUARD,
+  VIDEO_TARGETS,
   videoMaxWidth,
+  videoPresetId,
+  videoTarget,
+  bitrateForLongEdge,
+  recommendPresetForScreen,
+  resolveVideoPreset,
   targetLongEdge,
   findFfmpeg,
   ffmpegCandidates,

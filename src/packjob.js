@@ -112,7 +112,7 @@ function purgeDownloadDir(dir, onLog) {
 /**
  * 执行一条任务。
  * @param {{itemId:string,title:string,raw:boolean,reference?:string,preset?:string,
- *          preserveAudio?:boolean,videoMagic?:string}} job
+ *          videoPreset?:string,preserveAudio?:boolean,videoMagic?:string}} job
  * @param {{onLog?:Function,onProgress?:Function,isCancelled?:Function}} hooks
  */
 async function runJob(job, hooks = {}) {
@@ -180,6 +180,7 @@ async function runJob(job, hooks = {}) {
     title: job.title,
     reference,
     preset: job.preset,
+    videoPreset: job.videoPreset,
     preserveAudio: job.preserveAudio,
     videoMagic: job.videoMagic,
     onLog,

@@ -18,6 +18,16 @@ const { config, ensureDirs } = configMod;
 const guard = require('./guard');
 const { json, readBody } = require('./http-util');
 const safeEqual = guard.safeEqual;
+const videoUtil = require('./video');
+
+/**
+ * 视频档位的默认值：按设备屏幕推荐。
+ * 1080p 屏→1080p 档、2K 屏→1440p、2K 以上→2160p；拿不到屏幕信息回落 high。
+ * 只影响视频（含视频纹理），图片档位仍由用户选择的 preset 决定。
+ */
+function defaultVideoPreset() {
+  return videoUtil.resolveVideoPreset(config.VIDEO_PRESET, config.SCREEN ? config.SCREEN.longEdge : 0);
+}
 
 // /api/hub/ping 报的版本号直接取 package.json，避免改版本时漏改一处
 let PKG_VERSION = 'unknown';
@@ -62,7 +72,7 @@ function readJsonSafe(file) {
 // ---------------- 队列 ----------------
 
 const KEEP_HISTORY = 20;
-const JOB_PARAMS = ['itemId', 'title', 'raw', 'preset', 'preserveAudio', 'videoMagic', 'reference', 'mode'];
+const JOB_PARAMS = ['itemId', 'title', 'raw', 'preset', 'videoPreset', 'preserveAudio', 'videoMagic', 'reference', 'mode'];
 
 function defaultProgress() {
   return {
@@ -92,7 +102,7 @@ function createHub(opts = {}) {
   function serializeJob(j) {
     return {
       id: j.id, itemId: j.itemId, title: j.title,
-      raw: !!j.raw, preset: j.preset, preserveAudio: !!j.preserveAudio,
+      raw: !!j.raw, preset: j.preset, videoPreset: j.videoPreset, preserveAudio: !!j.preserveAudio,
       mode: j.mode || null,
       videoMagic: j.videoMagic, engine: j.engine || null, reference: j.reference || null,
       state: j.state, progress: j.progress, error: j.error,
@@ -182,7 +192,8 @@ function createHub(opts = {}) {
       if (!raw || !raw.id || !raw.itemId) continue;
       const job = {
         id: raw.id, itemId: String(raw.itemId), title: raw.title || `wallpaper_${raw.itemId}`,
-        raw: !!raw.raw, preset: raw.preset || 'high', preserveAudio: !!raw.preserveAudio,
+        raw: !!raw.raw, preset: raw.preset || 'high', videoPreset: raw.videoPreset || defaultVideoPreset(),
+        preserveAudio: !!raw.preserveAudio,
         mode: raw.mode || null,
         videoMagic: raw.videoMagic || '0020', engine: raw.engine || null, reference: raw.reference || null,
         state: raw.state === 'downloading' || raw.state === 'packing' ? 'queued' : (raw.state || 'queued'),
@@ -426,6 +437,7 @@ function createHub(opts = {}) {
       raw: !!req.raw,
       mode: req.mode === 'web' ? 'web' : null,
       preset: typeof req.preset === 'string' && req.preset ? req.preset : 'high',
+      videoPreset: typeof req.videoPreset === 'string' && req.videoPreset ? req.videoPreset : defaultVideoPreset(),
       preserveAudio: !!req.preserveAudio,
       videoMagic: typeof req.videoMagic === 'string' ? req.videoMagic : '0020',
       engine: req.engine || null,
@@ -560,7 +572,7 @@ function createHub(opts = {}) {
   function view(j, { logs = false } = {}) {
     const base = {
       id: j.id, itemId: j.itemId, title: j.title, state: j.state,
-      raw: j.raw, preset: j.preset, preserveAudio: j.preserveAudio, videoMagic: j.videoMagic,
+      raw: j.raw, preset: j.preset, videoPreset: j.videoPreset, preserveAudio: j.preserveAudio, videoMagic: j.videoMagic,
       progress: j.progress, error: j.error, createdAt: j.createdAt,
       finishedAt: j.finishedAt, hasResult: !!j.result, paused: !!j.paused,
       outFile: j.result && j.result.outFile ? path.basename(j.result.outFile) : null,

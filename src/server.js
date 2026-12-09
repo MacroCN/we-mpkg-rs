@@ -786,6 +786,7 @@ const server = http.createServer(async (req, res) => {
           reference: body.reference,
           raw: body.raw,
           preset: body.preset,
+          videoPreset: body.videoPreset,
           preserveAudio: body.preserveAudio,
           videoMagic: body.videoMagic,
           // 让「暂停」按钮能按引擎区分：历史记录里的 steamcmd 任务（旧版本）不支持暂停
