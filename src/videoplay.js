@@ -373,11 +373,19 @@ function chunkIndexAt(chunks, pos) {
   return ans;
 }
 
+/** 客户端是否要求强制原始 mp4（raw=1）；用于绕开已有 faststart 副本 */
+function isForceRaw(url) {
+  return /(?:^|[?&])raw=1(?:&|$)/.test(String(url || ''));
+}
+
 /** 单条 Range 头；不支持多段（浏览器会另发请求） */
 function parseRange(header, size) {
   if (!header) return null;
   const raw = String(header).trim();
-  const m = /^bytes=(\d*)-(\d*)$/.exec(raw);
+  // 媒体播放器偶尔会带逗号多段 Range（代理/重试合并都可能）；HTTP 语义应回
+  // multipart，但播放器只等一条媒体流，这里按第一段处理，别用一个 416 把播放打死。
+  const first = raw.split(',')[0].trim();
+  const m = /^bytes=(\d*)-(\d*)$/i.exec(first);
   if (!m) return 'bad';
   const [, a, b] = m;
   if (!a && !b) return 'bad';
@@ -391,7 +399,16 @@ function parseRange(header, size) {
   } else {
     start = parseInt(a, 10);
     end = b === '' ? size - 1 : parseInt(b, 10);
-    if (start > end || start >= size) return 'bad';
+    // 个别播放器在 EOF 会再探一次 start=size（把末尾当独占下标）。按 416 回
+    // 会让 Media3 直接判 IO_BAD_HTTP_STATUS；这里夹到最后一个字节，代价只是
+    // 多读 1 字节，换来的是播放器能正常收尾。
+    if (start === size) {
+      if (!(size > 0)) return 'bad';
+      start = size - 1;
+      end = size - 1;
+    } else if (start > end || start >= size) {
+      return 'bad';
+    }
     end = Math.min(end, size - 1);
   }
   return { start, end, partial: true };
@@ -721,12 +738,6 @@ async function openSession(id) {
     cur.lastTouch = Date.now();
     // 上次关掉播放页时暂停过补块，重新进来接着补
     if (cur.paused) { cur.paused = false; enqueueFullCache(cur); }
-    // 缓存已齐但还没有 faststart 副本（比如上次没走到关页那步）：这次打开顺手补一份
-    // 延后几秒再排，别跟「首帧要用的前几个分块」抢磁盘和 CPU
-    if (cur.complete) {
-      const t = setTimeout(() => kickFaststart(cur), 5000);
-      if (t.unref) t.unref();
-    }
     return cur;
   }
   if (cur && cur.opening) return cur.opening;
@@ -775,12 +786,6 @@ async function openSession(id) {
         // 先做容器自检：样本表不自洽的缓存不能当可播源，顺手触发一次修块
         inspectCache(s).catch(() => {});
         bgVerify(s);
-      }
-      // moov 在文件尾的视频顺手重排一份 faststart 副本，播起来就不用去读尾部索引。
-      // 延后几秒：首帧还在等前几个分块，别让 ffmpeg 这时候跟它抢磁盘。
-      {
-        const t = setTimeout(() => kickFaststart(s), 5000);
-        if (t.unref) t.unref();
       }
       return s;
     })
@@ -1205,6 +1210,13 @@ async function serveMedia(id, req, res) {
   const t0 = Date.now();
   const s = await openSession(id);
   s.lastTouch = Date.now();
+  // 客户端明确要求先播原始流（raw=1）：本会话即使已有 faststart 副本也先用原始 mp4。
+  // 只有原始流真的播不了，客户端才会再请求 /api/play/faststart 重排后换源。
+  const forceRaw = isForceRaw(req.url);
+  if (forceRaw) {
+    if (s.serveMode !== 'raw' && s.log) s.log('播放源：原始 mp4 分块流（客户端要求 raw=1，不用重排副本）');
+    s.serveMode = 'raw';
+  }
   // 有 faststart 副本就直接读本地整份文件：字节完全可控，不再依赖「按分块拼流」
   const fast = faststartPath(id);
   // 播放源在一个会话里只认一次，中途不再改主意：
@@ -1228,10 +1240,13 @@ async function serveMedia(id, req, res) {
     const ins = await inspectCache(s).catch(() => null);
     if (ins && !ins.ok) return refuseContainer(s, res);
   }
-  kickFaststart(s);
+  // 原始流优先：播放页打开时不在后台抢 CPU/磁盘做重排；
+  // 等客户端真的报错来 /api/play/faststart 时再重排。
   const total = s.size;
   const range = parseRange(req.headers.range, total);
   if (range === 'bad') {
+    // 416 必须是可定位的：把原始 Range 和当前 size 记下来，避免只看到播放器一脸问号。
+    if (s.log) s.log(`Range 被拒：${String(req.headers.range || '(无)')} size=${total}`);
     res.writeHead(416, { 'Content-Range': `bytes */${total}`, 'Accept-Ranges': 'bytes' });
     return res.end();
   }
@@ -1745,6 +1760,7 @@ function serveFileRange(req, res, file, contentType) {
   const total = st.size;
   const range = parseRange(req.headers.range, total);
   if (range === 'bad') {
+    console.warn(`[play] Range 被拒：${String(req.headers.range || '(无)')} size=${total}`);
     res.writeHead(416, { 'Content-Range': `bytes */${total}`, 'Accept-Ranges': 'bytes' });
     return res.end();
   }
@@ -1878,9 +1894,6 @@ function pauseSession(id) {
   // 页面关了，这次「固定播放源」的会话结束：下次打开重新按当时的文件情况选源
   s.serveMode = '';
   s.reqLog = 0;
-  // 播放页关了、流也停了：这时候再重排 faststart 副本，不会跟播放抢磁盘，
-  // 下次打开直接读索引在文件头的本地副本。
-  if (s.complete) kickFaststart(s);
   return true;
 }
 
@@ -1950,7 +1963,7 @@ async function clearCache(id) {
 }
 
 module.exports = {
-  openSession, getSession, serveMedia, metaOf, closeSession,
+  openSession, getSession, serveMedia, metaOf, closeSession, isForceRaw,
   pickVideoFile, parseRange, playDir, normalizeChunks,
   serveAudioFallback, cacheList, clearCache, pauseSession, resumeSession,
   ensureFaststart, faststartPath,
