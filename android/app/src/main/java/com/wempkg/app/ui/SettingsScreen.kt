@@ -64,7 +64,7 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
 
-/** 待装的更新包：版本、APK 直链、发布页、官方 sha256（空串 = 服务端没给，退化成只校验字节数） */
+/** 待装的更新包：版本、APK 直链、发布页、官方 sha256（空串不会进入待装状态，服务端会标成 unverified） */
 private data class Upd(
     val ver: String,
     val url: String,
@@ -453,7 +453,7 @@ fun SettingsScreen(
                         val apkUrls = apk?.arrOf("urls")?.let { a ->
                             (0 until a.length()).mapNotNull { i -> runCatching { a.getString(i) }.getOrNull() }
                         }.orEmpty()
-                        // 附件直链没探通时不把用户往一个可能 404 的链接上引，改走「下载页」
+                        // 附件直链没探通或没有可信 sha256 时不把用户往可能 404/不可信的链接上引，改走「下载页」
                         val unverified = r?.optBoolean("apkUnverified", false) == true
                         pending = if (r != null && r.optBoolean("hasUpdate", false) && apk != null && !unverified) {
                             // sha256 由服务端从 Release 附件透传（API 的 digest，或猜直链时的 .apk.sha256）
@@ -470,7 +470,7 @@ fun SettingsScreen(
                                 t("发现 ","Update available: ") + r.str("latest") + t("，但该版本没有 APK 包"," but no APK asset")
                             r.optBoolean("hasUpdate", false) && unverified ->
                                 t("发现 ","Update available: ") + r.str("latest") +
-                                    t("，附件直链没校验通，去「诊断与维护 → 发布页」装"," — the APK link could not be verified, use Releases under Diagnostics & maintenance")
+                                    t("，附件直链没校验通或缺少可信 sha256，去「诊断与维护 → 发布页」装"," — the APK link or its sha256 could not be verified, use Releases under Diagnostics & maintenance")
                             r.optBoolean("hasUpdate", false) ->
                                 t("发现新版本 ","Update available: ") + r.str("latest") + t("（当前 "," (current ") + r.str("current") + t("）",")")
                             channel == "stable" && cur.contains("-") && r.str("betaLatest").isNotEmpty() ->

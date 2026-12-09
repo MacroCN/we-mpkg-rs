@@ -312,8 +312,19 @@ const server = http.createServer(async (req, res) => {
   try {
     if (guardRequest(req, res, u, pn)) return;
     // 启动探测：只证明端口通了，不带任何业务数据；不要求 token，否则 App 首次冷启动
-    // 在 ui-token 还没读出来时会一直探测失败。
-    if (pn === '/api/ping' && req.method === 'GET') return json(res, 200, { ok: true });
+    // 在 ui-token 还没读出来时会一直探测失败。带 nonce 时额外回 HMAC proof，让 App
+    // 确认对端不是同机恶意 App 伪造的 /api/ping。
+    if (pn === '/api/ping' && req.method === 'GET') {
+      const nonce = String(u.searchParams.get('nonce') || '').trim().slice(0, 128);
+      if (nonce && UI_TOKEN) {
+        return json(res, 200, {
+          ok: true,
+          nonce,
+          proof: require('./ping-auth').proof(UI_TOKEN, nonce),
+        });
+      }
+      return json(res, 200, { ok: true });
+    }
     if (pn === '/api/filters') {
       try {
         // 有磁盘/内存缓存就先给旧的（stale=1），后台自己刷新；前端稍后再拉一次即可拿新分组

@@ -6,7 +6,7 @@
 
 > **非官方项目**：与 Valve、Wallpaper Engine 及其各自关联方没有隶属、授权或背书关系。「Wallpaper Engine」「Steam」等名称和商标归各自权利人所有。
 
-当前稳定版：(https://github.com/MacroCN/we-mpkg-rs/releases)
+当前稳定版：[Releases](https://github.com/MacroCN/we-mpkg-rs/releases)
 
 ---
 

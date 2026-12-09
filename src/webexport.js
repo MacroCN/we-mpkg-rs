@@ -381,7 +381,7 @@ function pickEntryHtml(root) {
  * @param {string} srcDir 解包后的工程目录
  * @param {{id:string,title:string,outDir:string,onLog?:Function,onProgress?:Function}} opts
  */
-function exportWebProject(srcDir, opts = {}) {
+async function exportWebProject(srcDir, opts = {}) {
   const onLog = opts.onLog || (() => {});
   const onProgress = opts.onProgress || (() => {});
   const id = String(opts.id || path.basename(srcDir));
@@ -445,7 +445,10 @@ function exportWebProject(srcDir, opts = {}) {
   onProgress({ phase: 'webexport', percent: null, detail: '压缩成 zip' });
   const suffix = opts.nameSuffix || 'web';
   const outFile = path.join(outDir, `${safeName(title)}_${id}_${suffix}.zip`);
-  const zipped = zip.zipDirToFile(pkgDir, outFile);
+  const zipped = await zip.zipDirToFile(pkgDir, outFile, {
+    onProgress: (p) => onProgress({ phase: 'webexport', percent: p.percent, detail: p.detail }),
+    isCancelled: opts.isCancelled,
+  });
   const totalBytes = zip.listFiles(pkgDir).reduce((n, f) => n + fs.statSync(f.abs).size, 0);
 
   // 工作目录用完就删；keepDir 留给测试/调试，返回的 dir 仍指向它。

@@ -17,13 +17,15 @@ const MAX_MOOV = 8 * 1024 * 1024;
 const MAX_TOP_BOXES = 64;
 const MAX_BOX_HEADER = 16;
 const MAX_CHILD_BOXES = 512;
-// 样本/时间表条目上限：正常长视频远低于这个数，超过它的一律按恶意样本表拒绝。
+// 样本表条目上限：正常长视频的样本数通常远低于这个数；超过后不再分配逐样本表，
+// 改走 coarse 校验（只校验总数、chunk 区间和 stsc 总样本数），避免大样本表拖死手机。
 // 这里必须同时限制 fixed stsz 与 stsc 的 samplesPerChunk，否则伪造 count 可以绕过逐样本循环。
 const PER_SAMPLE_LIMIT = 2000000;
+const MAX_COARSE_SAMPLES = 100000000;
 const MAX_TIMING_ENTRIES = 1000000;
 const MAX_STSC_ENTRIES = 200000;
 const MAX_CHUNKS = 2000000;
-const MAX_SAMPLES_PER_CHUNK = PER_SAMPLE_LIMIT;
+const MAX_SAMPLES_PER_CHUNK = MAX_COARSE_SAMPLES;
 // 合法的顶层 box 类型：第一个 box 不在这里面就当成非 mp4（webm/mkv 等）直接放行
 const MP4_TOP = new Set([
   'ftyp', 'styp', 'moov', 'mdat', 'free', 'skip', 'wide', 'uuid',
@@ -103,8 +105,8 @@ function parseStsz(buf, b) {
   if (b.size < 20) return { error: 'stsz box 太短' };
   const fixed = buf.readUInt32BE(b.pos + 12);
   const count = buf.readUInt32BE(b.pos + 16);
-  if (count > PER_SAMPLE_LIMIT) {
-    return { error: `stsz 样本数 ${count} 超过上限 ${PER_SAMPLE_LIMIT}` };
+  if (count > MAX_COARSE_SAMPLES) {
+    return { error: `stsz 样本数 ${count} 超过上限 ${MAX_COARSE_SAMPLES}` };
   }
   if (fixed === 0) {
     // 头部 20 字节之后才是样本表：4 字节/条，装不下就说明 count 是假的
@@ -112,10 +114,14 @@ function parseStsz(buf, b) {
     if (count > maxByBox) {
       return { error: `stsz 声明 ${count} 个样本，但 box 长度只装得下 ${maxByBox} 个` };
     }
+    // 超大样本表不分配 Uint32Array：正常长视频可能有几百万个样本，
+    // 逐样本建表和边界检查会把手机内存/CPU 拖死；总数和 chunk 表仍由 coarse 校验。
+    if (count > PER_SAMPLE_LIMIT) return { count, fixed, sizes: null, coarse: true };
     const sizes = new Uint32Array(count);
     for (let i = 0; i < count; i++) sizes[i] = buf.readUInt32BE(b.pos + 20 + i * 4);
     return { count, fixed, sizes };
   }
+  if (count > PER_SAMPLE_LIMIT) return { count, fixed, sizes: null, coarse: true };
   return { count, fixed, sizes: null };
 }
 
@@ -124,8 +130,8 @@ function parseStz2(buf, b) {
   if (b.size < 20) return { error: 'stz2 box 太短' };
   const fieldSize = buf.readUInt8(b.pos + 15);
   const count = buf.readUInt32BE(b.pos + 16);
-  if (count > PER_SAMPLE_LIMIT) {
-    return { error: `stz2 样本数 ${count} 超过上限 ${PER_SAMPLE_LIMIT}` };
+  if (count > MAX_COARSE_SAMPLES) {
+    return { error: `stz2 样本数 ${count} 超过上限 ${MAX_COARSE_SAMPLES}` };
   }
   if (fieldSize !== 4 && fieldSize !== 8 && fieldSize !== 16) {
     return { error: `stz2 字段宽度非法（${fieldSize}）` };
@@ -134,6 +140,7 @@ function parseStz2(buf, b) {
   if (count > maxByBox) {
     return { error: `stz2 声明 ${count} 个样本，但 box 长度只装得下 ${maxByBox} 个` };
   }
+  if (count > PER_SAMPLE_LIMIT) return { count, fixed: 0, sizes: null, coarse: true };
   const sizes = new Uint32Array(count);
   for (let i = 0; i < count; i++) {
     const bit = i * fieldSize;
@@ -239,8 +246,9 @@ function checkSamples(stsz, chunkOffsets, stsc, mdatRanges) {
   if (total !== count) {
     return { error: `样本数不一致：stsz 声明 ${count}，stsc 推出 ${total}` };
   }
-  // 只有逐样本大小已知时才做逐样本边界检查；否则总数对上就够了
-  if (fixed === 0 && !sizes) return { total, coarse: true };
+  // 只有逐样本大小已知时才做逐样本边界检查；否则总数对上就够了。
+  // 超大样本表（coarse）不分配 sizes，也不逐样本扫描；固定样本大小 > 上限时同理。
+  if (stsz.coarse || (fixed === 0 && !sizes)) return { total, coarse: true };
   let idx = 0;
   for (const r of ranges) {
     for (let ci = r.from; ci <= r.to; ci++) {
