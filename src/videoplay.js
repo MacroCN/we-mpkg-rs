@@ -67,6 +67,12 @@ const COPY_MARK = '.v2';
 
 const sessions = new Map();
 
+/** 会话是否仍是 map 里那一个（测试里的独立对象没有注册，视为当前） */
+function sessionIsCurrent(s) {
+  const cur = sessions.get(String(s.id));
+  return !cur || cur === s;
+}
+
 // Steam CDN 的 keep-alive 连接空闲几秒就会被对端关掉，复用旧 socket 会得到
 // "socket hang up"。这类错误不代表节点坏了：清掉闲置连接、原地重试即可。
 // 下载中心（steamjs.depotDownload）就是这么处理的，播放这边之前没做，
@@ -198,6 +204,20 @@ function invalidateFaststart(id) {
   const fast = faststartPath(id);
   try { fs.rmSync(fast, { force: true }); } catch { /* ignore */ }
   try { fs.rmSync(fast + COPY_MARK, { force: true }); } catch { /* ignore */ }
+}
+
+/**
+ * 原始缓存出现坏块/换了内容时，faststart 副本也失去可信度。
+ * 除了删文件，还要把会话里的“已验证/播放源”状态一起清掉；
+ * 否则 Windows 上删文件失败、或正在播旧副本时，下一轮仍会信任它。
+ */
+function dropFaststartState(s) {
+  invalidateFaststart(s.id);
+  s.copyChecked = 'bad';
+  s.serveMode = 'raw';
+  s.faststartChecked = false;
+  s.noFaststartNeeded = false;
+  s.faststartFail = null;
 }
 
 function statFile(p) {
@@ -405,9 +425,20 @@ async function fetchManifest(client, manifestId, servers, s) {
   throw new Error(`取内容 manifest 失败（账号是否拥有 Wallpaper Engine 431960？）: ${lastErr ? lastErr.message : '无可用节点'}`);
 }
 
+function sessionAbortedError() {
+  const e = new Error('播放会话已取消（准备超时或被新会话替换）');
+  e.code = 'PLAY_SESSION_ABORTED';
+  return e;
+}
+
+function assertSessionAlive(s) {
+  if (s && s.aborted) throw sessionAbortedError();
+}
+
 /** 用 manifest 里的文件信息初始化会话 */
 async function setupFromFile(s, file, manifestId, servers, client) {
   const dir = playDir(s.id);
+  assertSessionAlive(s);
   fs.mkdirSync(dir, { recursive: true });
   const rel = String(file.filename || '').replace(/\\/g, '/');
   const chunks = normalizeChunks(file);
@@ -415,11 +446,13 @@ async function setupFromFile(s, file, manifestId, servers, client) {
 
   // 换了 manifest（条目被作者更新）就把旧缓存清掉重来
   if (s.fh) { try { await s.fh.close(); } catch { /* ignore */ } s.fh = null; }
+  assertSessionAlive(s);
   if (s.filePath) { try { fs.rmSync(s.filePath, { force: true }); } catch { /* ignore */ } }
   // 重排副本必须跟原始缓存一起作废：它只按容器结构自检，原始文件换了它照样「可用」，
   // 结果就是条目更新后一直播上一版视频。
   invalidateFaststart(s.id);
   // 音频兜底是旧视频抽出来的，换了 manifest 也必须一起作废，否则会播上一版声音。
+  cancelAudioJob(s.id);
   try { fs.rmSync(path.join(dir, 'audio.m4a'), { force: true }); } catch { /* ignore */ }
 
   s.fileRel = rel;
@@ -449,7 +482,15 @@ async function setupFromFile(s, file, manifestId, servers, client) {
   s.picker = new (require('./cdn').ServerPicker)(servers);
 
   s.fh = await fsp.open(s.filePath, 'w+');
+  // open 是异步的：等它返回时 prepare 可能已经超时/被新会话替换。
+  // 这时必须自己关掉这个 fd，否则每次超时都会泄漏一个文件句柄。
+  if (s.aborted) {
+    try { await s.fh.close(); } catch { /* ignore */ }
+    s.fh = null;
+    throw sessionAbortedError();
+  }
   await s.fh.truncate(s.size);
+  assertSessionAlive(s);
   writeMetaNow(s);
 }
 
@@ -708,6 +749,10 @@ async function openSession(id) {
   s.lastProgressAt = s.lastProgressAt || Date.now();
   if (!s.logLines) s.logLines = [];
   if (!s.diag) s.diag = [];
+  // 新一轮打开：上一轮的 prepare 如果还在后台跑，它看到 aborted 就会自行退出，
+  // 不能把旧会话的 fh / faststart 结论写回这个会话。
+  s.aborted = false;
+  s.generation = (s.generation || 0) + 1;
   if (!s.log) s.log = (line) => {
     // 环形缓冲：只留最近 12 条，给播放页显示用
     s.logLines.push(`${new Date().toTimeString().slice(0, 8)} ${line}`);
@@ -740,9 +785,12 @@ async function openSession(id) {
       return s;
     })
     .catch((e) => {
+      // 超时后 prepare 可能还在跑：标记 aborted，setupFromFile 会在打开/写入前自行退出；
+      // 同时只有当前 map 里还是这个会话时才删除，别把用户刚重试创建的新会话删掉。
+      s.aborted = true;
       s.state = 'error';
-      s.opening = null;
-      sessions.delete(key);
+      if (s.opening === opening) s.opening = null;
+      if (sessions.get(key) === s) sessions.delete(key);
       if (s.fh) { try { s.fh.close(); } catch { /* ignore */ } s.fh = null; }
       throw e;
     });
@@ -1139,6 +1187,9 @@ async function readChunkVerified(s, c) {
   // 坏块：抹掉重新拉
   s.done.delete(key);
   s.bytesDone = Math.max(0, s.bytesDone - c.size);
+  s.complete = false;
+  // 坏块说明现有缓存已经不可信，旧的 faststart 副本不能再用。
+  dropFaststartState(s);
   saveSoon(s);
   await ensureChunk(s, c, 1);
   buf = await readAt(s, c.offset, c.size);
@@ -1259,6 +1310,8 @@ async function bgVerify(s) {
       s.done.delete(key);
       s.bytesDone = Math.max(0, s.bytesDone - c.size);
       s.complete = false;
+      // 旧 faststart 副本是从坏缓存重排出来的，必须一起作废，不能下一次继续下发。
+      dropFaststartState(s);
       saveSoon(s);
       requestChunk(s, c, 0).catch(() => {});
     }
@@ -1325,6 +1378,8 @@ async function repairContainer(s) {
   }
   s.repairing = true;
   s.repairCount = (s.repairCount || 0) + 1;
+  // 容器自检失败意味着缓存内容不可信；旧的 faststart 副本不能继续被 serveMedia 优先选中。
+  dropFaststartState(s);
   saveSoon(s);
   try {
     if (s.log) s.log(`容器自检未通过，逐块核验并补下坏块（第 ${s.repairCount} 次）`);
@@ -1407,6 +1462,9 @@ function faststartStatus(s, usable) {
 
 async function prepareFaststart(s, force) {
   const key = String(s.id);
+  // 会话已经被关闭/替换时，旧的后台任务不能再生成副本（否则会把新会话的文件或
+  // 新 manifest 的副本覆盖成上一版）。
+  if (s.aborted || !sessionIsCurrent(s)) return false;
   // 已经判定做不成（ffmpeg 缺失、重排失败、文件过大）：同一份内容不再反复试
   if (!canRetryFaststart(s, force)) return false;
   if (faststartJobs.has(key)) return false;
@@ -1438,6 +1496,7 @@ async function prepareFaststart(s, force) {
   }
   if (!s.complete || !(s.size > 0)) return false;
   const ins = await inspectCache(s).catch(() => null);
+  if (s.aborted || !sessionIsCurrent(s)) return false;
   if (ins && !ins.ok) {
     markFaststartFail(s, 'container-bad', force);
     if (s.log) s.log(`faststart：容器自检未通过（${ins.reason}），不重排`);
@@ -1456,6 +1515,7 @@ async function prepareFaststart(s, force) {
       ? `faststart：按播放失败强制重排（moov ${fast ? '在文件头' : '在文件尾'}），让 ffmpeg 重写索引`
       : `faststart：moov 在 mdat 之后（判定=${fast}），开始本地重排`);
     const r = await runFaststartRemux(s, copy);
+    if (s.aborted || !sessionIsCurrent(s)) return false;
     if (r.ok) {
       s.copyChecked = '';
       s.faststartFail = null;
@@ -1502,6 +1562,11 @@ function runFaststartRemux(s, out) {
     cp.on('error', fail);
     cp.on('close', (code) => {
       if (code !== 0) return fail();
+      // 生成期间会话被关掉/换掉了：临时文件不能 rename 成正式副本，否则新会话会播到旧索引。
+      if (s.aborted || !sessionIsCurrent(s)) {
+        try { fs.rmSync(tmp, { force: true }); } catch { /* ignore */ }
+        return resolve({ ok: false, reason: 'stale-session' });
+      }
       try {
         if (!fs.statSync(tmp).size) return fail();
         fs.renameSync(tmp, out);
@@ -1601,6 +1666,9 @@ function metaOf(s) {
 }
 
 async function closeSession(s) {
+  // 让仍在后台跑的 prepare/faststart/音频任务看到终止标记，别再操作已关闭会话的文件。
+  s.aborted = true;
+  cancelAudioJob(s.id);
   if (s.fh) { try { await s.fh.close(); } catch { /* ignore */ } s.fh = null; }
   if (s.saveTimer) { clearTimeout(s.saveTimer); s.saveTimer = null; writeMetaNow(s); }
 }
@@ -1653,8 +1721,18 @@ if (sweeper.unref) sweeper.unref();
 // ---------- 音频兜底：视频里的音轨平台解不了时，用内置 ffmpeg 抽成 AAC ----------
 // 原生播放器（Media3）硬解失败会先回退软解；软解也解不了音轨时（少数 vorbis/opus/ac3 之类），
 // 客户端来要这一份「只含音轨」的 m4a，画面照常播、声音从这条流走。
-const audioJobs = new Map();
+const audioJobs = new Map(); // id -> { cp, tmp, out }
 const AUDIO_WAIT_MS = 3000; // 抽音轨很快，首次请求先等一小会儿，减少客户端拿到 202 再重试
+
+/** 取消某条目的抽音轨任务；换 manifest/关会话时旧任务不能再覆盖新会话的 audio.m4a */
+function cancelAudioJob(id) {
+  const job = audioJobs.get(String(id));
+  if (!job) return;
+  audioJobs.delete(String(id));
+  try { if (job.cp) job.cp.kill('SIGKILL'); } catch { /* ignore */ }
+  try { fs.rmSync(job.tmp, { force: true }); } catch { /* ignore */ }
+}
+
 
 /** 单文件按 Range 输出（音频兜底专用，内容已经在本地） */
 function serveFileRange(req, res, file, contentType) {
@@ -1686,10 +1764,15 @@ function serveFileRange(req, res, file, contentType) {
     .pipe(res);
 }
 
-function startAudioJob(id, filePath, out) {
-  if (audioJobs.has(id)) return true;
-  const done = () => audioJobs.delete(id);
-  audioJobs.set(id, true);
+function startAudioJob(id, filePath, out, generation) {
+  const key = String(id);
+  if (audioJobs.has(key)) return true;
+  const tag = { id: key, gen: generation, cp: null, tmp: '', out };
+  const done = () => {
+    // 只有当前任务才能删 map；被 cancelAudioJob 取消后，旧 close 回调不能删掉新任务。
+    if (audioJobs.get(key) === tag) audioJobs.delete(key);
+  };
+  audioJobs.set(key, tag);
   try {
     // 上次异常退出可能留下零字节 audio.m4a；Windows 上 rename 覆盖它会失败，
     // 不清理就会每次都「抽完了但文件一直不可用」。
@@ -1700,7 +1783,8 @@ function startAudioJob(id, filePath, out) {
     const videoMod = require('./video');
     const ffmpeg = videoMod.findFfmpeg();
     if (!ffmpeg) { done(); return false; }
-    const tmp = `${out}.${Date.now()}.tmp`;
+    const tmp = `${out}.${process.pid}.${Date.now()}.tmp`;
+    tag.tmp = tmp;
     const cp = require('child_process').spawn(ffmpeg, [
       // 与转码共用一套输入侧加固：不读 stdin、只认本地文件类协议
       ...videoMod.INPUT_GUARD,
@@ -1710,12 +1794,23 @@ function startAudioJob(id, filePath, out) {
       '-c:a', 'aac', '-b:a', '192k',
       '-f', 'mp4', tmp,
     ], { windowsHide: true, timeout: 60 * 1000 });
+    tag.cp = cp;
+    const stale = () => {
+      // 会话换了 generation 或已经被关闭：旧任务绝不能 rename 成新的 audio.m4a。
+      const s = sessions.get(key);
+      if (s && generation != null && s.generation !== generation) return true;
+      return s ? s.aborted === true : false;
+    };
     cp.on('error', () => {
       try { fs.rmSync(tmp, { force: true }); } catch { /* ignore */ }
       done();
     });
     cp.on('close', (code) => {
       try {
+        if (audioJobs.get(key) !== tag || stale()) {
+          try { fs.rmSync(tmp, { force: true }); } catch { /* ignore */ }
+          return;
+        }
         if (code === 0) {
           try { fs.rmSync(out, { force: true }); } catch { /* ignore */ }
           fs.renameSync(tmp, out);
@@ -1755,7 +1850,7 @@ async function serveAudioFallback(id, req, res) {
     res.writeHead(202, preparing);
     return res.end(JSON.stringify({ preparing: true, reason: 'cache-incomplete' }));
   }
-  const started = audioJobs.has(id) || startAudioJob(id, s.filePath, out);
+  const started = audioJobs.has(id) || startAudioJob(id, s.filePath, out, s.generation);
   if (!started) {
     res.writeHead(503, preparing);
     return res.end(JSON.stringify({ error: 'ffmpeg-missing' }));
@@ -1860,6 +1955,6 @@ module.exports = {
   serveAudioFallback, cacheList, clearCache, pauseSession, resumeSession,
   ensureFaststart, faststartPath,
   // 给测试用的内部件：副本作废、终态判定
-  setupFromFile, invalidateFaststart, markFaststartFail, canRetryFaststart, faststartStatus,
+  setupFromFile, invalidateFaststart, dropFaststartState, markFaststartFail, canRetryFaststart, faststartStatus,
   prepareFaststart, manifestCheckDue,
 };

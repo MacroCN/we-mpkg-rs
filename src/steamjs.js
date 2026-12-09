@@ -48,9 +48,58 @@ function clearToken() {
   try { fs.unlinkSync(TOKEN_FILE); } catch { /* ignore */ }
 }
 
+/** 计算一段数据的 SHA-1（Steam 分块和整文件都用这个格式） */
+function sha1Hex(buf) {
+  return require('crypto').createHash('sha1').update(buf).digest('hex');
+}
+
+/**
+ * 没有整文件 sha 时的兜底：按 offset 校验分块覆盖连续、无重叠，并逐块校验 sha。
+ * 有整文件 sha 时不需要再逐块读一遍。
+ */
+function verifyChunks(target, chunks, size) {
+  try {
+    const fd = fs.openSync(target, 'r');
+    try {
+      let expected = 0;
+      const sorted = (chunks || []).slice().sort((a, b) => Number(a.offset) - Number(b.offset));
+      for (const c of sorted) {
+        const offset = Number(c.offset);
+        const len = Number(c.size);
+        if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(len) || offset !== expected || len <= 0) return false;
+        const buf = Buffer.alloc(len);
+        let read = 0;
+        while (read < len) {
+          const n = fs.readSync(fd, buf, read, len - read, offset + read);
+          if (!n) return false;
+          read += n;
+        }
+        if (c.sha && sha1Hex(buf) !== String(c.sha).toLowerCase()) return false;
+        expected += len;
+      }
+      return expected === Number(size);
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return false;
+  }
+}
+
+/** 成功返回前的最终完整性检查：优先整文件 sha，没有则逐块校验 */
+async function verifyDownloaded(target, fileManifest) {
+  if (fileManifest.sha) {
+    return (await sha1File(target)) === String(fileManifest.sha).toLowerCase();
+  }
+  return verifyChunks(target, fileManifest.chunks, fileManifest.size);
+}
+
 /** 代理选项：Node 不读系统代理，必须显式传 */
 function proxyOptions() {
-  return config.PROXY ? { httpProxy: config.PROXY } : {};
+  // 安卓「跟随系统代理」写入的是 net.json，而不是 settings.json 的 PROXY；
+  // 这里必须走 effectiveProxy()，否则 Steam 登录/CDN 会绕过系统代理直连。
+  const proxy = config.effectiveProxy();
+  return proxy ? { httpProxy: proxy } : {};
 }
 
 /** 把回调风格方法包成 Promise */
@@ -233,11 +282,10 @@ async function downloadFileResumable(client, fileManifest, target, opts = {}) {
   const partExists = fs.existsSync(partFile);
 
   // 没有断点记录但大小已经对：可能是上一次完整下完的，也可能是老版本中断留下的
-  // 「整份长度但内容是空洞」的文件 —— 用 sha1 确认一遍，确认过才跳过。
+  // 「整份长度但内容是空洞」的文件 —— 必须做一次完整性检查，确认过才跳过。
   if (have === size && !partExists) {
-    if (!fileManifest.sha) return { resumed: false, skipped: true, bytes: 0 };
-    const okHash = (await sha1File(target)) === String(fileManifest.sha).toLowerCase();
-    if (okHash) {
+    const ok = await verifyDownloaded(target, fileManifest).catch(() => false);
+    if (ok) {
       onLog(`跳过（已下载完成 ${have} B）`);
       return { resumed: false, skipped: true, bytes: 0 };
     }
@@ -282,6 +330,14 @@ async function downloadFileResumable(client, fileManifest, target, opts = {}) {
     onProgress({ bytesDownloaded: bytesDone, totalSizeBytes: size });
   
     if (!pending.length) {
+      // 兼容旧断点：.part.json 可能是伪造/写坏的，不能因为“所有 offset 都在”
+      // 就把文件当完成。成功返回前再做一次最终校验。
+      const ok = await verifyDownloaded(target, fileManifest).catch(() => false);
+      if (!ok) {
+        try { fs.rmSync(target, { force: true }); } catch { /* ignore */ }
+        try { fs.rmSync(partFile, { force: true }); } catch { /* ignore */ }
+        throw new Error('下载校验失败（断点记录与文件内容不一致），已删除重下');
+      }
       try { fs.rmSync(partFile, { force: true }); } catch { /* ignore */ }
       return { resumed: totalDone > 0, bytes: totalDone };
     }
@@ -341,7 +397,23 @@ async function downloadFileResumable(client, fileManifest, target, opts = {}) {
     };
 
     const writeChunk = (c, data) => new Promise((resolve, reject) => {
-      fs.write(fd, data, 0, data.length, parseInt(c.offset, 10), (err) => (err ? reject(err) : resolve()));
+      const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
+      const want = Number(c.size);
+      if (!Number.isSafeInteger(want) || buf.length !== want) {
+        reject(new Error(`分块长度不一致：期望 ${want}，实际 ${buf.length}`));
+        return;
+      }
+      let written = 0;
+      const next = () => {
+        fs.write(fd, buf, written, buf.length - written, Number(c.offset) + written, (err, n) => {
+          if (err) return reject(err);
+          if (!n) return reject(new Error('分块写入 0 字节'));
+          written += n;
+          if (written < buf.length) return next();
+          resolve();
+        });
+      };
+      next();
     });
   
     const oneChunk = async (c) => {
@@ -358,9 +430,17 @@ async function downloadFileResumable(client, fileManifest, target, opts = {}) {
         });
         lastChunkAt = Date.now();
         if (!res.err && res.data) {
+          // CDN 返回短块/长块时绝不能写进文件：否则会留下空洞或错位，
+          // 最终 SHA 能兜底，但没有 sha 的分块只能靠这里拦住。
+          if (res.data.length !== Number(c.size)) {
+            lastErr = new Error(`分块长度不一致：期望 ${c.size}，实际 ${res.data.length}`);
+            onLog(`分块长度异常：${server.Host || '?'} 返回 ${res.data.length}/${c.size} B，换下一台节点`);
+            picker.fail(server);
+            continue;
+          }
           await writeChunk(c, res.data);
           doneOffsets.add(chunkOffset(c));
-          bytesDone += res.data.length;
+          bytesDone += c.size;
           onProgress({ bytesDownloaded: bytesDone, totalSizeBytes: size });
           saveState();
           return;
@@ -411,14 +491,13 @@ async function downloadFileResumable(client, fileManifest, target, opts = {}) {
   
     if (failure) throw failure;
   
-    // 整体校验（steam-user 也这么做，能发现截断/错位）
-    if (fileManifest.sha) {
-      const actual = await sha1File(target);
-      if (actual !== String(fileManifest.sha).toLowerCase()) {
-        try { fs.rmSync(target, { force: true }); } catch { /* ignore */ }
-        try { fs.rmSync(partFile, { force: true }); } catch { /* ignore */ }
-        throw new Error('下载校验失败（文件 hash 不匹配），已删除重下');
-      }
+    // 整体校验：优先整文件 sha；没有 sha 时逐块校验覆盖和 hash。
+    // 这一步必须放在删除 .part.json 之前，否则坏文件会被下一次当成“已完成”。
+    const verified = await verifyDownloaded(target, fileManifest).catch(() => false);
+    if (!verified) {
+      try { fs.rmSync(target, { force: true }); } catch { /* ignore */ }
+      try { fs.rmSync(partFile, { force: true }); } catch { /* ignore */ }
+      throw new Error('下载校验失败（文件 hash 或分块不一致），已删除重下');
     }
     try { fs.rmSync(partFile, { force: true }); } catch { /* ignore */ }
     return { resumed: totalDone > 0, bytes: bytesDone };
@@ -526,6 +605,29 @@ async function downloadItem({ id, outDir, refreshToken, client: extClient, onLog
 
     const root = path.resolve(outDir);
     fs.mkdirSync(root, { recursive: true });
+    // 作者更新条目后 manifest 里的文件列表可能变了；旧版本下载留下的文件如果不清掉，
+    // 打包时会把上一版的废弃资源/旧 project.json 一起带进去。只删 manifest 里没有的
+    // 普通文件（不跟随符号链接），保留目录本身和本次要下载的目标。
+    const keep = new Set(files.map((f) => String(f.filename || '').replace(/\\/g, '/')));
+    const stale = [];
+    const sweep = (dir, relBase) => {
+      let entries = [];
+      try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+      for (const ent of entries) {
+        const abs = path.join(dir, ent.name);
+        const rel = relBase ? `${relBase}/${ent.name}` : ent.name;
+        if (ent.isDirectory()) {
+          sweep(abs, rel);
+          try { if (!fs.readdirSync(abs).length) fs.rmdirSync(abs); } catch { /* ignore */ }
+          continue;
+        }
+        if (ent.isFile() && !keep.has(rel)) {
+          try { fs.rmSync(abs, { force: true }); stale.push(rel); } catch { /* ignore */ }
+        }
+      }
+    };
+    sweep(root, '');
+    if (stale.length) onLog(`清理旧版本残留 ${stale.length} 个文件`);
     const written = [];
     const skipped = [];
     // 整个条目的进度：manifest 里所有文件大小的总和，按已完成文件 + 当前文件字节累计
