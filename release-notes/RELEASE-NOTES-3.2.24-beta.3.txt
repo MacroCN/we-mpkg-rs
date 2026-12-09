@@ -1,0 +1,14 @@
+we-mpkg-rs 3.2.24-beta.3（测试版）
+
+基线为 3.2.24-beta.2。本版只修发布流水线自检失败，功能修补与 beta.2 一致。
+
+修复
+
+- Release 先为 Android arm64 构建 rust-tex，导致 bin/rust-tex 是 Android ELF，ubuntu runner 上的 npm test 误把它当宿主编译，纹理/容器相关用例全部报“未找到可用的 rust-tex”
+- 现在在 Rust unit tests 之后补编宿主编译的 rust-tex，并通过 WE_RUST_TEX 显式指定给后续 npm test；Android 侧仍使用 librusttex.so，不影响 APK
+
+验证
+
+- 本地 npm test：205 通过 / 0 失败 / 1 跳过
+- 发布流水线会重新执行 npm test、16KB 对齐检查和 Gradle assembleRelease
+- 本版为测试版，重点验证大视频断点续传、faststart 重排、原始资源导出和应用内更新

@@ -193,6 +193,16 @@ jobs:
       - name: Rust unit tests
         run: cargo test --manifest-path rust/tex-cli/Cargo.toml
 
+      # 上面的 bin/rust-tex 是 Android arm64 产物，不能在 ubuntu runner 上执行；
+      # 而 npm test 的纹理/容器用例需要宿主编译的同一版引擎。这里补编宿主编译，
+      # 并显式指定 WE_RUST_TEX，避免测试误用 bin/ 下的 Android ELF。
+      - name: Build host rust-tex for self checks
+        run: |
+          cargo build --release --manifest-path rust/tex-cli/Cargo.toml
+          test -x rust/tex-cli/target/release/rust-tex
+          echo "WE_RUST_TEX=$GITHUB_WORKSPACE/rust/tex-cli/target/release/rust-tex" >> "$GITHUB_ENV"
+          rust/tex-cli/target/release/rust-tex version
+
       # 打进 APK assets 的 package.json 会被 pack.js（.mpkg 元数据）和 update.js（版本兜底）读到，
       # 仓库里那份只是本地开发占位。用 tag 回写，免得包里带着上一个版本的号；
       # 放在 npm ci 之后、Sync 之前，不干扰依赖安装。
