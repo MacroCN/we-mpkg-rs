@@ -49,6 +49,21 @@ function collect(root) {
   return out.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
 }
 
+/**
+ * 旧版 nodejs-project 在根目录还留了一份 src 的副本。入口 bin/wempkg.js 只 require
+ * ../src/*，这些根目录副本不会被用到，但升级时很容易只覆盖 src、把旧代码留在包里。
+ * 一旦根目录文件和 src/ 重名，直接拒绝打包，强制先删干净再重打。
+ */
+function assertNoLegacyDuplicates(files) {
+  const names = new Set(files.map((f) => f.name));
+  const dups = files
+    .map((f) => f.name)
+    .filter((name) => !name.includes('/') && names.has(`src/${name}`));
+  if (dups.length) {
+    throw new Error(`nodejs-project 顶层存在与 src/ 重名的旧副本：${dups.join(', ')}；请先删除这些文件再打包`);
+  }
+}
+
 function dosTime(d) {
   const time = ((d.getHours() & 31) << 11) | ((d.getMinutes() & 63) << 5) | ((d.getSeconds() / 2) & 31);
   const date = (((d.getFullYear() - 1980) & 127) << 9) | (((d.getMonth() + 1) & 15) << 5) | (d.getDate() & 31);
@@ -149,6 +164,7 @@ function main() {
   }
 
   const files = collect(srcDir);
+  assertNoLegacyDuplicates(files);
   const bytes = files.reduce((n, f) => n + fs.statSync(f.abs).size, 0);
   const buildId = writeZip(zipPath, files);
   const zipSize = fs.statSync(zipPath).size;
