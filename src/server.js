@@ -727,9 +727,10 @@ const server = http.createServer(async (req, res) => {
         for (const k of ['range', 'if-range', 'accept', 'user-agent']) {
           if (req.headers[k]) headers[k] = req.headers[k];
         }
+        const raw = u.searchParams.get('raw') === '1' ? '&raw=1' : '';
         const proxy = http.request({
           host: '127.0.0.1', port: h.port,
-          path: `/api/hub/play/${tail}?id=${encodeURIComponent(id)}`,
+          path: `/api/hub/play/${tail}?id=${encodeURIComponent(id)}${raw}`,
           method: req.method, headers,
         }, (up) => {
           const out = {};

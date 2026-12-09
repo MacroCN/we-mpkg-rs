@@ -3859,6 +3859,25 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     }
   });
 
+  test('Range 解析：多段取第一段、EOF 后一位夹到最后一个字节', () => {
+    assert.deepStrictEqual(vp.parseRange('bytes=48-100', 101), { start: 48, end: 100, partial: true });
+    assert.deepStrictEqual(vp.parseRange('bytes=101-101', 101), { start: 100, end: 100, partial: true });
+    assert.deepStrictEqual(vp.parseRange('bytes=0-100, 200-300', 101), { start: 0, end: 100, partial: true });
+    assert.strictEqual(vp.parseRange('bytes=102-', 101), 'bad');
+    assert.strictEqual(vp.parseRange('bytes=0-0', 0), 'bad');
+  });
+
+  test('播放请求强制原始流：客户端初始/重试都带 raw=1，服务端会转发', () => {
+    const kt = fs.readFileSync(path.join(__dirname, '..', 'android/app/src/main/java/com/wempkg/app/ui/VideoPlay.kt'), 'utf8');
+    const server = fs.readFileSync(path.join(__dirname, '..', 'src/server.js'), 'utf8');
+    assert.match(kt, /playUrl\("video", forceRaw = true\)/, '首次播放应强制原始流');
+    assert.match(kt, /rawretry=/, '原始流失败后应能再重试一次');
+    assert.match(server, /u\.searchParams\.get\('raw'\) === '1'/, '代理必须把 raw=1 转发给下载中心');
+    assert.strictEqual(vp.isForceRaw('/api/hub/play/video?id=1&raw=1'), true);
+    assert.strictEqual(vp.isForceRaw('/api/hub/play/video?id=1&raw=1&token=x'), true);
+    assert.strictEqual(vp.isForceRaw('/api/hub/play/video?id=1'), false);
+  });
+
   await testAsync('prepare 被取消后 setupFromFile 不能再打开/泄漏 fd', async () => {
     const oldOut = cfg.OUTPUT_DIR;
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'we-abort-'));
