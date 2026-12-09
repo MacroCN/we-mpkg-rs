@@ -14,7 +14,7 @@ we-mpkg-rs 3.2.10
 
 二、ffmpeg 调用加输入侧加固
 
-- 视频纹理转码、尺寸探测、在线播放抽音频三处调用统一加：
+- 视频纹理转码、尺寸探测、预览壁纸抽音频三处调用统一加：
   -nostdin 与 -protocol_whitelist file,crypto,data。
 - 只挡「输入被当成 http / hls / concat / rtmp 去拉网络」这条路，本地文件走 file 协议不受影响。
 - 没有硬编码输入格式：mp4 / webm / avi / wmv / mkv / mov / m4v 仍交给 ffmpeg 自行探测，

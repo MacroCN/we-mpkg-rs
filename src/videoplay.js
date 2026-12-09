@@ -53,6 +53,8 @@ const STALL_ROUNDS = 3;         // 连续几轮 sweep 一块都没补上就判�
 const SWEEP_MS = 5 * 60 * 1000;
 const OPEN_TIMEOUT_MS = 100 * 1000;   // 开播放会话总超时：覆盖「取详情 30s + 重连 30s + 再取 30s」+ 余量
 const DETAIL_TIMEOUT_MS = 30 * 1000;  // 单次取壁纸详情超时：Steam 正常 <30s，超了说明 CM 连接半死（socket 还在但不回包）
+const META_REVALIDATE_MS = 10 * 60 * 1000; // 完整缓存的 manifest 校验间隔；作者更新后不能一直播旧视频
+const META_REVALIDATE_TIMEOUT_MS = 6 * 1000; // 完整缓存已经能离线播，校验失败不能把开播卡住
 // moov 在文件尾（非 faststart）的 mp4，播放器必须先去尾部读索引才肯开播。
 // 这一小段只要读到脏数据，解析出来的 sampleCount 就会是天文数字，
 // Media3 会照它去 new long[]/new byte[]，直接把堆打爆（真机上就是 ERROR_CODE_IO_UNSPECIFIED
@@ -318,6 +320,7 @@ function writeMetaNow(s) {
     chunks: s.chunks,
     done: Array.from(s.done),
     repairCount: s.repairCount || 0,
+    manifestCheckedAt: s.manifestCheckedAt || 0,
     updatedAt: Date.now(),
   };
   const tmp = metaPath(dir) + '.tmp';
@@ -416,6 +419,8 @@ async function setupFromFile(s, file, manifestId, servers, client) {
   // 重排副本必须跟原始缓存一起作废：它只按容器结构自检，原始文件换了它照样「可用」，
   // 结果就是条目更新后一直播上一版视频。
   invalidateFaststart(s.id);
+  // 音频兜底是旧视频抽出来的，换了 manifest 也必须一起作废，否则会播上一版声音。
+  try { fs.rmSync(path.join(dir, 'audio.m4a'), { force: true }); } catch { /* ignore */ }
 
   s.fileRel = rel;
   s.fileName = 'video' + (path.extname(rel).toLowerCase() || '.mp4');
@@ -423,6 +428,7 @@ async function setupFromFile(s, file, manifestId, servers, client) {
   s.size = num(file.size) || chunks.reduce((n, c) => n + c.size, 0);
   s.chunks = chunks;
   s.manifestId = String(manifestId);
+  s.manifestCheckedAt = Date.now();
   s.done = new Set();
   s.verified = new Set();
   s.bytesDone = 0;
@@ -460,6 +466,7 @@ async function hydrateFromMeta(s, meta) {
   s.size = Number(meta.size);
   s.chunks = meta.chunks.map((c) => ({ offset: parseInt(c.offset, 10), size: parseInt(c.size, 10), sha: String(c.sha) }));
   s.manifestId = meta.manifestId || '';
+  s.manifestCheckedAt = Number(meta.manifestCheckedAt) || 0;
   s.title = meta.title || s.title;
   s.preview = meta.preview || s.preview;
   s.repairCount = Number(meta.repairCount) || 0;
@@ -478,6 +485,92 @@ async function hydrateFromMeta(s, meta) {
   return valid;
 }
 
+/** 完整缓存是否到了该重新核对 manifest 的时间 */
+function manifestCheckDue(s) {
+  const at = Number(s.manifestCheckedAt) || 0;
+  return !at || Date.now() - at >= META_REVALIDATE_MS;
+}
+
+/**
+ * 完整缓存也要偶尔回源核对 hcontent_file：作者更新条目后 manifestId 会变，
+ * 但旧逻辑在 prepare() 里看到 s.complete 就直接返回，用户会一直播上一版视频。
+ *
+ * 这里只用短超时取详情。离线/Steam 不可用时保留旧缓存继续播，不能因为核对失败把
+ * 本来能离线播放的文件变成打不开；只有确认 manifest 变了才清缓存重下。
+ */
+async function revalidateCompleteCache(s) {
+  const steamjs = require('./steamjs');
+  const token = steamjs.readToken();
+  if (!token || !token.refreshToken) {
+    s.manifestCheckedAt = Date.now();
+    if (s.log) s.log('完整缓存：未登录，跳过 manifest 核对，继续播本地缓存');
+    return false;
+  }
+  const packjob = require('./packjob');
+  let client;
+  try {
+    client = await withTimeout(
+      packjob.getSharedClient(() => {}),
+      META_REVALIDATE_TIMEOUT_MS,
+      '连接 Steam 超时',
+    );
+  } catch (e) {
+    s.manifestCheckedAt = Date.now();
+    if (s.log) s.log(`完整缓存：连接 Steam 失败，先播本地缓存（${e.message}）`);
+    return false;
+  }
+  let details;
+  try {
+    details = await withTimeout(
+      steamjs.getPublishedFileDetails(client, [s.id]),
+      META_REVALIDATE_TIMEOUT_MS,
+      '核对壁纸 manifest 超时',
+    );
+  } catch (e) {
+    s.manifestCheckedAt = Date.now();
+    if (s.log) s.log(`完整缓存：核对 manifest 失败，先播本地缓存（${e.message}）`);
+    return false;
+  }
+  const d = details && details[0];
+  const manifestId = d ? String(d.hcontent_file || '') : '';
+  if (!manifestId) {
+    s.manifestCheckedAt = Date.now();
+    if (s.log) s.log('完整缓存：详情里没有 manifest，先播本地缓存');
+    return false;
+  }
+  s.title = s.title || d.title || '';
+  s.preview = s.preview || d.preview_url || '';
+  s.manifestCheckedAt = Date.now();
+  if (manifestId === String(s.manifestId)) {
+    writeMetaNow(s);
+    return false;
+  }
+
+  if (s.log) s.log(`完整缓存：manifest 已更新（${s.manifestId} → ${manifestId}），清掉旧缓存重新下载`);
+  const cdn = require('./cdn');
+  let servers;
+  let manifest;
+  try {
+    servers = await cdn.getOrderedServers(client, { onLog: () => {} });
+    if (!servers.length) throw new Error('拿不到 Steam 内容服务器列表');
+    await prewarmKey(client, s);
+    manifest = await fetchManifest(client, manifestId, servers, s);
+  } catch (e) {
+    // 新 manifest 还没取到，旧缓存还在盘上：宁可先播旧内容，也别把能播的缓存变成打不开。
+    s.manifestCheckedAt = Date.now();
+    if (s.log) s.log(`完整缓存：新 manifest 拉取失败，先播本地缓存（${e.message}）`);
+    return false;
+  }
+  const file = pickVideoFile(manifest && manifest.files);
+  if (!file) {
+    s.manifestCheckedAt = Date.now();
+    if (s.log) s.log('完整缓存：新 manifest 里没有视频文件，先播本地缓存');
+    return false;
+  }
+  await setupFromFile(s, file, manifestId, servers, client);
+  return true;
+}
+
 async function prepare(s) {
   const dir = playDir(s.id);
   adoptLegacy(s, dir);
@@ -485,7 +578,11 @@ async function prepare(s) {
   const meta = readMeta(dir);
   if (meta) {
     await hydrateFromMeta(s, meta);
-    if (s.complete) return; // 已经整份缓存好了，完全不需要联网
+    if (s.complete) {
+      if (!manifestCheckDue(s)) return; // 刚核对过，完全不需要联网
+      await revalidateCompleteCache(s);
+      return;
+    }
   }
 
   const steamjs = require('./steamjs');
@@ -1203,7 +1300,11 @@ async function inspectCache(s) {
     } else {
       s.containerBad = false;
       s.containerReason = '';
-      if (s.log && !r.skipped) {
+      if (r.skipped) {
+        const why = r.reason || '未知原因';
+        if (s.log) s.log(`容器自检跳过（已放行）：${why}`);
+        if (s.diag) s.diag.push(`容器自检跳过：${why}`);
+      } else if (s.log) {
         s.log(`容器自检通过：${r.tracks.length} 条轨，moov ${r.faststart ? '在文件头' : '在文件尾'}`);
       }
     }
@@ -1329,12 +1430,13 @@ async function prepareFaststart(s, force) {
     // 强制重排期间要让客户端继续轮询，别被之前的「moov 在文件头」结论劝退
     s.noFaststartNeeded = false;
   }
-  if (!s.complete || !(s.size > 0)) return false;
+  // 体积是 manifest 一开始就确定的终态：不能等整份文件下载完才告诉客户端做不了。
   if (s.size > FASTSTART_MAX) {
     markFaststartFail(s, 'too-large', force);
     if (s.log) s.log(`faststart：文件 ${Math.round(s.size / 1024 / 1024)}MB 超过 ${Math.round(FASTSTART_MAX / 1024 / 1024)}MB，不重排`);
     return false;
   }
+  if (!s.complete || !(s.size > 0)) return false;
   const ins = await inspectCache(s).catch(() => null);
   if (ins && !ins.ok) {
     markFaststartFail(s, 'container-bad', force);
@@ -1422,6 +1524,15 @@ async function ensureFaststart(id, force) {
   s.lastTouch = Date.now();
   enqueueFullCache(s);
   const has = !!statFile(faststartPath(id));
+  // 体积终态先判：大文件即使还没缓存完，也没必要让客户端等 30/120 秒再失败。
+  if (s.size > FASTSTART_MAX) markFaststartFail(s, 'too-large', force);
+  if (s.faststartFail && (!force || s.faststartFail.force)) {
+    const st = faststartStatus(s, false);
+    return {
+      ok: false, failed: true, preparing: false, serve: 'raw',
+      reason: st.reason, code: (s.faststartFail && s.faststartFail.code) || '', size: s.size,
+    };
+  }
   if (!s.complete) {
     return {
       ok: false, preparing: true, reason: 'cache-incomplete',
@@ -1543,6 +1654,7 @@ if (sweeper.unref) sweeper.unref();
 // 原生播放器（Media3）硬解失败会先回退软解；软解也解不了音轨时（少数 vorbis/opus/ac3 之类），
 // 客户端来要这一份「只含音轨」的 m4a，画面照常播、声音从这条流走。
 const audioJobs = new Map();
+const AUDIO_WAIT_MS = 3000; // 抽音轨很快，首次请求先等一小会儿，减少客户端拿到 202 再重试
 
 /** 单文件按 Range 输出（音频兜底专用，内容已经在本地） */
 function serveFileRange(req, res, file, contentType) {
@@ -1575,15 +1687,21 @@ function serveFileRange(req, res, file, contentType) {
 }
 
 function startAudioJob(id, filePath, out) {
+  if (audioJobs.has(id)) return true;
   const done = () => audioJobs.delete(id);
   audioJobs.set(id, true);
-  let cp = null;
   try {
+    // 上次异常退出可能留下零字节 audio.m4a；Windows 上 rename 覆盖它会失败，
+    // 不清理就会每次都「抽完了但文件一直不可用」。
+    try {
+      const st = fs.statSync(out);
+      if (st.isFile() && st.size === 0) fs.rmSync(out, { force: true });
+    } catch { /* 没有旧文件 */ }
     const videoMod = require('./video');
     const ffmpeg = videoMod.findFfmpeg();
-    if (!ffmpeg) { done(); return; }
+    if (!ffmpeg) { done(); return false; }
     const tmp = `${out}.${Date.now()}.tmp`;
-    cp = require('child_process').spawn(ffmpeg, [
+    const cp = require('child_process').spawn(ffmpeg, [
       // 与转码共用一套输入侧加固：不读 stdin、只认本地文件类协议
       ...videoMod.INPUT_GUARD,
       '-y', '-loglevel', 'error',
@@ -1598,13 +1716,19 @@ function startAudioJob(id, filePath, out) {
     });
     cp.on('close', (code) => {
       try {
-        if (code === 0) fs.renameSync(tmp, out);
-        else fs.rmSync(tmp, { force: true });
+        if (code === 0) {
+          try { fs.rmSync(out, { force: true }); } catch { /* ignore */ }
+          fs.renameSync(tmp, out);
+        } else {
+          fs.rmSync(tmp, { force: true });
+        }
       } catch { /* ignore */ }
       done();
     });
+    return true;
   } catch {
     done();
+    return false;
   }
 }
 
@@ -1631,7 +1755,17 @@ async function serveAudioFallback(id, req, res) {
     res.writeHead(202, preparing);
     return res.end(JSON.stringify({ preparing: true, reason: 'cache-incomplete' }));
   }
-  if (!audioJobs.has(id)) startAudioJob(id, s.filePath, out);
+  const started = audioJobs.has(id) || startAudioJob(id, s.filePath, out);
+  if (!started) {
+    res.writeHead(503, preparing);
+    return res.end(JSON.stringify({ error: 'ffmpeg-missing' }));
+  }
+  // 刚起任务时音频往往只差几百毫秒；先等一小会儿，能直接返回文件就别让客户端吃 202。
+  const deadline = Date.now() + AUDIO_WAIT_MS;
+  while (Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    if (statFile(out)) return serveFileRange(req, res, out, 'audio/mp4');
+  }
   res.writeHead(202, preparing);
   res.end(JSON.stringify({ preparing: true }));
 }
@@ -1727,4 +1861,5 @@ module.exports = {
   ensureFaststart, faststartPath,
   // 给测试用的内部件：副本作废、终态判定
   setupFromFile, invalidateFaststart, markFaststartFail, canRetryFaststart, faststartStatus,
+  prepareFaststart, manifestCheckDue,
 };

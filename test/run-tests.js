@@ -3382,6 +3382,76 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     assert.strictEqual(r.faststart, true, 'moov 在 mdat 之前应判为 faststart');
   });
 
+  /** 两个 mdat：第一个放 1 个样本，第二个放 2 个样本，chunk 偏移分别指向两个数据区 */
+  function buildMp4MultiMdat() {
+    const sizes = [10, 20, 30];
+    const ftyp = mp4Box('ftyp', Buffer.concat([
+      Buffer.from('isom', 'latin1'), Buffer.from([0, 0, 2, 0]), Buffer.from('isomiso2', 'latin1'),
+    ]));
+    const hdlrPayload = Buffer.alloc(8 + 4 + 12 + 1);
+    hdlrPayload.write('vide', 8, 'latin1');
+    const hdlr = mp4Box('hdlr', hdlrPayload);
+    const sttsPayload = Buffer.alloc(16);
+    sttsPayload.writeUInt32BE(1, 4);
+    sttsPayload.writeUInt32BE(sizes.length, 8);
+    sttsPayload.writeUInt32BE(10, 12);
+    const stts = mp4Box('stts', sttsPayload);
+    const stscPayload = Buffer.alloc(4 + 4 + 24);
+    stscPayload.writeUInt32BE(2, 4);
+    stscPayload.writeUInt32BE(1, 8);   // 第一条：chunk 1 起
+    stscPayload.writeUInt32BE(1, 12);  // 每 chunk 1 个样本
+    stscPayload.writeUInt32BE(2, 20);  // 第二条：chunk 2 起
+    stscPayload.writeUInt32BE(2, 24);  // 每 chunk 2 个样本
+    const stsc = mp4Box('stsc', stscPayload);
+    const stszPayload = Buffer.alloc(12 + sizes.length * 4);
+    stszPayload.writeUInt32BE(0, 4);
+    stszPayload.writeUInt32BE(sizes.length, 8);
+    sizes.forEach((n, i) => stszPayload.writeUInt32BE(n, 12 + i * 4));
+    const stsz = mp4Box('stsz', stszPayload);
+    const moovWith = (off1, off2) => {
+      const stcoPayload = Buffer.alloc(4 + 4 + 8);
+      stcoPayload.writeUInt32BE(2, 4);
+      stcoPayload.writeUInt32BE(off1, 8);
+      stcoPayload.writeUInt32BE(off2, 12);
+      const stbl = mp4Box('stbl', Buffer.concat([stts, stsc, stsz, mp4Box('stco', stcoPayload)]));
+      const minf = mp4Box('minf', stbl);
+      const mdia = mp4Box('mdia', Buffer.concat([hdlr, minf]));
+      return mp4Box('moov', mp4Box('trak', mdia));
+    };
+    const mdat1 = mp4Box('mdat', Buffer.alloc(sizes[0], 1));
+    const mdat2 = mp4Box('mdat', Buffer.concat([Buffer.alloc(sizes[1], 2), Buffer.alloc(sizes[2], 3)]));
+    const probe = moovWith(0, 0);
+    const off1 = ftyp.length + probe.length + 8;
+    const off2 = ftyp.length + probe.length + mdat1.length + 8;
+    return Buffer.concat([ftyp, moovWith(off1, off2), mdat1, mdat2]);
+  }
+
+  await testAsync('多个 mdat：chunk 分布在两个数据区也应通过自检', async () => {
+    const r = await mp4check.inspectBuffer(buildMp4MultiMdat());
+    assert.strictEqual(r.ok, true, r.reason);
+    assert.strictEqual(r.mdats.length, 2);
+    assert.strictEqual(r.tracks[0].chunks, 2);
+  });
+
+  await testAsync('分片 MP4（含 moof）：跳过自检，不判成容器损坏', async () => {
+    const r = await mp4check.inspectBuffer(Buffer.concat([
+      buildMp4(),
+      mp4Box('moof', Buffer.alloc(8)),
+    ]));
+    assert.strictEqual(r.ok, true, r.reason);
+    assert.strictEqual(r.skipped, true);
+    assert.strictEqual(r.fragmented, true);
+  });
+
+  await testAsync('stsc 第一条必须从 chunk 1 开始', async () => {
+    const buf = buildMp4();
+    const at = buf.indexOf('stsc', 0, 'latin1');
+    buf.writeUInt32BE(2, at + 12); // at 指向 type，box 起点是 at-4，firstChunk 在起点 +16
+    const r = await mp4check.inspectBuffer(buf);
+    assert.strictEqual(r.ok, false);
+    assert.match(r.reason, /第一条记录必须从 chunk 1 开始/);
+  });
+
   await testAsync('伪造 stsz 样本数（0x10000003）：被自检拦住，且给出具体数字', async () => {
     const buf = buildMp4();
     const at = buf.indexOf('stsz', 0, 'latin1');
@@ -3444,6 +3514,8 @@ test('saveToken replace：换账号不继承旧账号名', () => {
       const copy = vp.faststartPath(id);
       fs.writeFileSync(copy, Buffer.alloc(32, 7));
       fs.writeFileSync(copy + '.v2', '');
+      const audio = path.join(pd, 'audio.m4a');
+      fs.writeFileSync(audio, Buffer.alloc(16, 3));
       const s = { id };
       const file = {
         filename: 'video.mp4', size: 16,
@@ -3452,6 +3524,7 @@ test('saveToken replace：换账号不继承旧账号名', () => {
       await vp.setupFromFile(s, file, 'manifest-new', [], null);
       assert.strictEqual(fs.existsSync(copy), false, '旧副本必须删掉，否则会继续播上一版视频');
       assert.strictEqual(fs.existsSync(copy + '.v2'), false, '版本标记也要删，避免被 copyUsable 判成可用');
+      assert.strictEqual(fs.existsSync(audio), false, '旧音频兜底也要删，避免播上一版声音');
       assert.strictEqual(fs.statSync(s.filePath).size, 16);
       await s.fh.close();
     } finally {
@@ -3480,6 +3553,33 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     const bst = vp.faststartStatus(big, false);
     assert.strictEqual(bst.failed, true);
     assert.match(bst.reason, /160MB/);
+  });
+
+  await testAsync('完整缓存的 manifest 核对按 TTL 触发', async () => {
+    const now = Date.now();
+    assert.strictEqual(vp.manifestCheckDue({}), true, '旧 meta 没有核对时间，应核对一次');
+    assert.strictEqual(vp.manifestCheckDue({ manifestCheckedAt: now }), false, '刚核对过不应再联网');
+    assert.strictEqual(
+      vp.manifestCheckDue({ manifestCheckedAt: now - 11 * 60 * 1000 }),
+      true,
+      '超过 10 分钟应重新核对',
+    );
+  });
+
+  await testAsync('大文件未缓存完也立即判定为无法重排', async () => {
+    const oldOut = cfg.OUTPUT_DIR;
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'we-faststart-big-'));
+    cfg.OUTPUT_DIR = dir;
+    try {
+      const s = { id: 'big-incomplete', size: 200 * 1024 * 1024, complete: false };
+      const r = await vp.prepareFaststart(s, false);
+      assert.strictEqual(r, false);
+      assert.ok(s.faststartFail, '应写入终态，不能只返回 preparing');
+      assert.strictEqual(s.faststartFail.code, 'too-large');
+    } finally {
+      cfg.OUTPUT_DIR = oldOut;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   console.log(`\n结果: ${passed} 通过 / ${failed} 失败${skipped ? ` / ${skipped} 跳过` : ''}`);

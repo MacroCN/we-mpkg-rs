@@ -145,6 +145,9 @@ object DiagExport {
 
     private fun tailText(f: File, from: Long = 0L): String = runCatching {
         val len = f.length()
+        // 清空日志时记下的就是当前长度：之后没有新日志时 len == from。
+        // 这时必须导出空内容，不能回退到 0 把清空前的日志又带进诊断包。
+        if (from > 0 && from == len) return@runCatching ""
         var start = if (from in 1 until len) from else 0L
         if (len - start > MAX_FILE_BYTES) start = len - MAX_FILE_BYTES
         java.io.RandomAccessFile(f, "r").use { raf ->
