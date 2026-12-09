@@ -2076,6 +2076,12 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
   });
 
 
+  test('Android 原生库必须解压到 nativeLibraryDir（rust-tex 是可执行文件）', () => {
+    const gradle = fs.readFileSync(path.join(__dirname, '..', 'android', 'app', 'build.gradle'), 'utf8');
+    assert.match(gradle, /useLegacyPackaging\s*=\s*true/,
+      'librusttex.so 必须解压到 nativeLibraryDir；否则 Node 侧无法 exec，下载/打包会失败');
+  });
+
   test('安卓外壳把系统代理/VPN 状态写给 Node', () => {
     const dir = path.join(__dirname, '..', 'android', 'app', 'src', 'main', 'java', 'com', 'wempkg', 'app');
     const sp = fs.readFileSync(path.join(dir, 'SystemProxy.java'), 'utf8');
