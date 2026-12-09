@@ -4,14 +4,13 @@
 
 ## 1. 升版本（版本口径一致）
 
-- `package.json` 的 `version`（CI 会按 tag 回写，提交时先对齐当前版本）
-- `package-lock.json` 的根版本与 `packages[""]`（跑 `npm install --package-lock-only` 或手动对齐）
+- 版本号以 tag 为唯一来源：CI 会用 tag 回写 `package.json` 并注入 Gradle；仓库里的 `package.json` 版本只是本地开发占位，不需要为发版手改
 - `android/app/build.gradle` 的 `versionName`；`versionCode` 由版本号自动推导，不再手改
 - `public/` 已在 3.2 移除，不再有静态资源 `?v=` 需要改
 
 ## 2. 写发版说明
 
-`release-notes/RELEASE-NOTES-<版本>.txt`，UTF-8 纯文本，第一行 `we-mpkg <版本>`，下面按 `##` 分块。
+`release-notes/RELEASE-NOTES-<版本>.txt`，UTF-8 纯文本，第一行 `we-mpkg-rs <版本>`，下面按 `##` 分块。
 文件名不带 `v`，要和 tag 去掉 `v` 后一致；CI 会把它原样当 Release 正文。
 
 ## 3. 跑测试
@@ -62,6 +61,5 @@ tag 里带 `beta` 时一样会发 **预发布 Release**（`prerelease=true`）�
 
 ## 两个已知的坑
 
-- **同步本机时别先 `git reset --hard`**：本机连不上 GitHub，靠快照/bundle 同步，
-  `reset --hard` 会把刚覆盖的文件还原回旧版；先 `git add -A` 提交，再核对。
+- **同步本机时别先 `git reset --hard`**：如果因为网络问题改用快照/bundle 覆盖，`reset --hard` 会把刚覆盖的文件还原回旧版；先 `git add -A` 提交，再核对。
 - PowerShell 脚本必须带 UTF-8 BOM，JS 文件必须不带 BOM，测试有守卫。

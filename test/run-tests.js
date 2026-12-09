@@ -4049,6 +4049,14 @@ test('安卓 assets 里的 JS 必须与仓库源码一致（防止提交旧 zip�
   assert.ok(fs.existsSync(zipPath), '缺少 nodejs-project.zip：安卓 assets 必须要有一份 JS');
   const entries = readZipEntries(fs.readFileSync(zipPath));
   const dirs = ['bin', 'src'];
+  // 根目录只允许 package.json：旧版曾把 src/*.js 平铺到根目录，还夹带 bin/rust-tex.exe；
+  // 这些副本不会被加载，却会随着 IDE 构建进入 APK。
+  const rootEntries = Array.from(entries.keys()).filter((name) => !name.includes('/')).sort();
+  assert.deepStrictEqual(rootEntries, ['package.json'],
+    `assets zip 根目录只允许 package.json，发现旧副本：${rootEntries.join(', ')}`);
+  const exeEntries = Array.from(entries.keys()).filter((name) => /\.exe$/i.test(name));
+  assert.deepStrictEqual(exeEntries, [],
+    `assets zip 不应包含 Windows 可执行文件：${exeEntries.join(', ')}`);
   let checked = 0;
   for (const [name, data] of entries) {
     if (!dirs.some((d) => name.startsWith(d + '/'))) continue;

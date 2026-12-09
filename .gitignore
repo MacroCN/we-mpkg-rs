@@ -15,10 +15,9 @@ android/build/
 android/.gradle/
 android/app/src/main/jniLibs/
 android/backup/
-android/app/assets/nodejs-project/
+android/app/src/main/assets/nodejs-project/
 
-# ---- 第三方二进制（Valve 的 SteamCMD，版权归 Valve，别进仓库）----
-steamcmd/
+# ---- 第三方二进制与安装包（版权归各自权利人，别进仓库）----
 *.dll
 *.so
 *.so.bak
