@@ -26,10 +26,19 @@ function getPackJob() {
  */
 const ENGINE_NAME = 'steamjs';
 
+/**
+ * 工坊列表一次请求最多让界面等多久。
+ *
+ * workshop.browse 可能串行翻多页 / 跑多个标签组合，单次 20s 的 timeout 加起来
+ * 会拖到一分半以上；缓存列表已经先铺在屏幕上时，后台刷新不该把用户卡这么久。
+ * 到点回 504，客户端会保留旧列表并显示“刷新失败，显示的是上次结果”。
+ */
+const BROWSE_DEADLINE_MS = 25_000;
+
 const dlhub = require('./dlhub');
 const cdn = require('./cdn');
 const guard = require('./guard');
-const { json, readBody } = require('./http-util');
+const { json, readBody, withDeadline } = require('./http-util');
 const safeEqual = guard.safeEqual;
 
 function redactProxy(raw) {
@@ -604,7 +613,7 @@ const server = http.createServer(async (req, res) => {
         } catch { groups = null; }
       }
       try {
-        const out = await workshop.browse({
+        const out = await withDeadline(workshop.browse({
           search: u.searchParams.get('search') || '',
           sort: u.searchParams.get('sort') || 'trend',
           tags,
@@ -616,9 +625,17 @@ const server = http.createServer(async (req, res) => {
           days: Math.max(0, parseInt(u.searchParams.get('days') || '0', 10)),
           // 诊断用：anon=1 强制按匿名范围抓（对比「匿名 vs 账号」差多少）
           anon: u.searchParams.get('anon') === '1',
-        });
+        }), BROWSE_DEADLINE_MS, `创意工坊检索超过 ${BROWSE_DEADLINE_MS / 1000} 秒`, 'BROWSE_TIMEOUT');
         return json(res, 200, out);
       } catch (e) {
+        // 单次请求的总超时（net 的 totalTimeout）也归到 504，别让前端显示成
+        // “创意工坊检索失败”并清空列表 —— 它手里通常还有上次的缓存。
+        if (e && (e.code === 'BROWSE_TIMEOUT' || e.code === 'ETIMEDOUT_TOTAL' || e.timeout)) {
+          return json(res, 504, {
+            error: `创意工坊检索超时（${BROWSE_DEADLINE_MS / 1000} 秒），已保留上次列表`,
+            hint: 'Steam 社区站当前响应慢或被网络拦截，可以稍后下拉刷新，或在设置页检查代理。',
+          });
+        }
         return json(res, 502, {
           error: `创意工坊检索失败：${e.message}`,
           hint: 'steamcommunity.com 在国内常被阻断。开着 VPN/系统代理时应用会自动跟随（设置页可看检测结果），也可手动填代理地址；或配置 STEAM_API_KEY 走 api.steampowered.com。',

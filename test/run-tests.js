@@ -2879,6 +2879,15 @@ test('输出目录：拒绝缓存/系统目录，普通目录照常（SAF 自选
   assert.ok(kt.includes('X-Wempkg-Ui'), '客户端要带上口令');
 });
 
+test('工坊 504 超时要保留旧列表，客户端读超时不能先于服务端截止', () => {
+  const root = path.join(__dirname, '..');
+  const browse = fs.readFileSync(path.join(root, 'android', 'app', 'src', 'main', 'java', 'com', 'wempkg', 'app', 'ui', 'BrowseScreen.kt'), 'utf8');
+  assert.ok(browse.includes('browseTimedOut'), '列表刷新要识别 504 超时');
+  assert.ok(browse.includes('res.intOf("_code") == 504'), '非 2xx 是 JSON，不能只靠 catch');
+  const api = fs.readFileSync(path.join(root, 'android', 'app', 'src', 'main', 'java', 'com', 'wempkg', 'app', 'ui', 'Api.kt'), 'utf8');
+  assert.ok(api.includes('path.startsWith("/api/browse") -> 30000'), '客户端 /api/browse 读超时至少 30s');
+});
+
 test('atomic-file：成功覆盖，失败保留旧内容并清理 tmp', () => {
   const { writeJsonAtomic } = require('../src/atomic-file');
   const dir = tmp('atomic-file');
@@ -3849,6 +3858,41 @@ test('saveToken replace：换账号不继承旧账号名', () => {
       cfg.OUTPUT_DIR = oldOut;
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  await testAsync('工坊列表单页请求带总超时，慢速滴漏不会拖到一分多钟', async () => {
+    const net = require('../src/net');
+    const oldGetText = net.getText;
+    const data = {
+      eresult: 1, current_page: 1, total_count: 1,
+      results: [{ publishedfileid: '3841811070', title: '超时测试', preview_url: '', file_size: '1', time_created: 1, time_updated: 1, tags: [] }],
+    };
+    const state = { queryCache: [{ state: { data } }] };
+    const page = `<!DOCTYPE html><html><head><script type="application/json" id="valve-ssr-data">${JSON.stringify({ route: '/workshop/browse', loaderData: [JSON.stringify(state)] })}</script></head><body></body></html>`;
+    let seen = null;
+    net.getText = async (url, opts) => { seen = opts; return page; };
+    try {
+      const out = await workshop.browseHtml({ page: 1, perPage: 30 });
+      assert.strictEqual(out.items.length, 1);
+      assert.ok(seen, '应该真的走到 net.getText');
+      assert.strictEqual(seen.totalTimeout, 22_000, '单页 HTML 请求要带 22s 总超时');
+    } finally {
+      net.getText = oldGetText;
+    }
+  });
+
+  await testAsync('withDeadline：到点先回超时，底层晚失败也不会变成未处理异常', async () => {
+    const { withDeadline } = require('../src/http-util');
+    let rejectLate;
+    const late = new Promise((_, reject) => { rejectLate = reject; });
+    await assert.rejects(
+      () => withDeadline(late, 30, '工坊检索超时', 'BROWSE_TIMEOUT'),
+      (e) => e.code === 'BROWSE_TIMEOUT' && e.timeout === true,
+      '应带 BROWSE_TIMEOUT 和 timeout 标记',
+    );
+    rejectLate(new Error('底层请求最后还是失败了'));
+    await sleepMs(20); // 有 then/catch 兜底，这里不应触发 unhandledRejection
+    assert.strictEqual(await withDeadline(Promise.resolve('ok'), 100), 'ok');
   });
 
   console.log(`\n结果: ${passed} 通过 / ${failed} 失败${skipped ? ` / ${skipped} 跳过` : ''}`);
