@@ -14,7 +14,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const { config, ensureDirs } = require('./config');
+const { config, ensureDirs, effectiveProxy } = require('./config');
 const netagent = require('./netagent');
 const securestore = require('./securestore');
 const cdn = require('./cdn');
@@ -98,7 +98,7 @@ async function verifyDownloaded(target, fileManifest) {
 function proxyOptions() {
   // 安卓「跟随系统代理」写入的是 net.json，而不是 settings.json 的 PROXY；
   // 这里必须走 effectiveProxy()，否则 Steam 登录/CDN 会绕过系统代理直连。
-  const proxy = config.effectiveProxy();
+  const proxy = effectiveProxy();
   return proxy ? { httpProxy: proxy } : {};
 }
 

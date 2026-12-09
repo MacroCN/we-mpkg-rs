@@ -20,7 +20,7 @@
  */
 const fs = require('fs');
 const path = require('path');
-const { config } = require('./config');
+const { config, effectiveProxy } = require('./config');
 const securestore = require('./securestore');
 const logsafe = require('./logsafe');
 const { warnOnce } = require('./warn');
@@ -34,7 +34,7 @@ const LOCK_WAIT_MS = 20000;
 
 function proxyOptions() {
   // 手动代理优先；没填时跟随系统（安卓从 net.json 读，见 config.effectiveProxy）。
-  const raw = config.effectiveProxy();
+  const raw = effectiveProxy();
   if (!raw) return {};
   try {
     const u = new URL(/^\w+:\/\//.test(raw) ? raw : `http://${raw}`);

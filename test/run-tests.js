@@ -2054,6 +2054,27 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
     assert.strictEqual(typeof info.proxy, 'string');
   });
 
+  test('代理读取走 config 导出的函数，不再调用 config.config.effectiveProxy', () => {
+    const cfg = require('../src/config');
+    assert.strictEqual(typeof cfg.effectiveProxy, 'function');
+    const oldProxy = cfg.config.PROXY;
+    cfg.config.PROXY = '';
+    try {
+      // netagent.currentProxy 以前写成 config.effectiveProxy()，直连失败回退时会抛
+      // TypeError 把 Node 进程带走；当前环境有代理也不应抛。
+      const netagent = require('../src/netagent');
+      const p = netagent.currentProxy();
+      assert.ok(p === null || (p && p.hostname), '有代理时应返回解析结果，空代理返回 null');
+    } finally {
+      cfg.config.PROXY = oldProxy;
+    }
+    for (const f of ['netagent.js', 'steamjs.js', 'webcookie.js']) {
+      const src = fs.readFileSync(path.join(__dirname, '..', 'src', f), 'utf8');
+      assert.ok(!/config\.effectiveProxy\s*\(/.test(src), `${f} 不能调用不存在的 config.effectiveProxy`);
+      assert.ok(/effectiveProxy\s*\(/.test(src), `${f} 应使用导出的 effectiveProxy()`);
+    }
+  });
+
 
   test('安卓外壳把系统代理/VPN 状态写给 Node', () => {
     const dir = path.join(__dirname, '..', 'android', 'app', 'src', 'main', 'java', 'com', 'wempkg', 'app');

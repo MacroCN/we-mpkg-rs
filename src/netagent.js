@@ -15,7 +15,7 @@ const https = require('https');
 const net = require('net');
 const tls = require('tls');
 const { URL } = require('url');
-const { config } = require('./config');
+const { config, effectiveProxy } = require('./config');
 
 const DIRECT_TIMEOUT = Math.max(1000, parseInt(process.env.WE_MPKG_DIRECT_TIMEOUT_MS || '5000', 10));
 
@@ -42,7 +42,7 @@ function parseProxy(raw) {
 
 /** 设置页随时可能改代理，所以每个新连接都重新读一次（手动代理优先，否则跟随系统） */
 function currentProxy() {
-  return parseProxy(config.effectiveProxy());
+  return parseProxy(effectiveProxy());
 }
 
 /** 通过 HTTP 代理 CONNECT 出一条到 host:port 的原始 TCP 连接 */
