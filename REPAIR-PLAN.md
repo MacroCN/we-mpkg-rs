@@ -84,7 +84,7 @@
 ## P2：健壮性与资料
 
 - [~] **P2-01 更新镜像信任边界**
-  - 状态：（sha256 旁路已改为 GitHub 直链，releases 元数据镜像信任仍需后续签名清单）
+  - 状态：（已改为无可信 sha 时关闭自动下载；签名清单/证书指纹仍需发布端密钥，未做）
   - 直链不可达时 `.sha256` 与 APK 可来自同一镜像；releases 元数据也可能来自镜像。
   - 修：优先 GitHub API digest；发布端提供签名清单/证书指纹校验。
 
@@ -96,9 +96,9 @@
   - `nodejs-build.json` 缺失时回退 `nodejs-project`，但 release APK 只剩 zip。
   - 修：manifest 缺失/损坏时回退解 zip；CI 校验 buildId 非空且匹配。
 
-- [~] **P2-04 assets 新鲜度测试双向校验**
-  - 状态：（已补磁盘→zip 反向检查和 files/zipBytes；buildId 重算待补）
-  - 只检查 zip 内文件在磁盘存在，不检查磁盘新增源码是否进 zip，不重算 buildId。
+- [x] **P2-04 assets 新鲜度测试双向校验**
+  - 状态：（已补磁盘→zip 反向检查，并从 zip 重算 buildId/bytes/files/zipBytes）
+  - 原问题：只检查 zip 内文件在磁盘存在，不检查磁盘新增源码是否进 zip，不重算 buildId。
   - 修：`git ls-files bin src package.json` ↔ zip 双向 diff，重算 buildId/files/bytes。
 
 - [x] **P2-05 `downloadItem` 旧版本残留**
@@ -113,20 +113,33 @@
   - 组合期对整份 APK 做 SHA-256，可能 ANR。
   - 修：移到 `LaunchedEffect + Dispatchers.IO` 并缓存。
 
-- [~] **P2-08 `MainActivity.java` 本地端口身份**
-  - 状态：已从“仅 TCP 可连”升级为要求 `/api/ping` 返回 200 + `{"ok":true}`；nonce/HMAC 双向确认与端口被占显式报错仍待做。
-  - `portOpen()` 只验证 TCP，可被同设备恶意 App 冒充，窃取 UI token/登录信息。
+- [x] **P2-08 `MainActivity.java` 本地端口身份**
+  - 状态：`/api/ping?nonce=` 返回 HMAC proof，Android 用 ui-token 校验；端口被占会显式报错。
+  - 原问题：`portOpen()` 只验证 TCP，可被同设备恶意 App 冒充，窃取 UI token/登录信息。
   - 修：nonce + HMAC 确认 Node 身份；端口被占直接报错。
 
 - [x] **P2-09 启动预热与下载中心并发登录**
   - `prewarmWebLogin` 与下载任务各建 CM 会话，可能触发 `LogonSessionReplaced`/403。
-  - 修：跨进程登录锁，或下载任务等待预热结束。
+  - 修：下载中心 `getSharedClient` 复用 `webcookie` 的跨进程登录锁，锁覆盖 connect/logOn 阶段。
 
-- [ ] **P2-10 文档与发版资料**
-  - `RELEASING.md` 过期；`README.md` 第 9 行链接缺文字；`v3.2.16/17/23` 缺 release notes；`package-lock` 根版本 3.0.7；assets CRLF/LF 导致 buildId 漂移。
-  - 修：逐项更新，补缺失说明，统一换行策略。
+- [x] **P2-10 文档与发版资料**
+  - 已修 README 链接、RELEASING 的 public/beta 行为、package-lock 版本；补 3.2.16/17/23 发版说明；新增 `.gitattributes` 统一 LF，并标记二进制资源。
+
+- [x] **P2-11 mp4check 大样本 coarse 放行**
+  - `stsz/stz2` 超过 200 万样本不再分配逐样本表，改走 coarse；硬上限 1 亿，超过才拒绝。
+  - 补固定样本大表正常放行、超过硬上限拒绝两条测试。
+
+- [x] **P2-12 流式 ZIP 改异步**
+  - `zipDirToFile` 改为 async；大文件按 1MB 分块异步读写，支持 `onProgress`/`isCancelled`。
+  - `rawexport`/`webexport`/`packjob` 全链路 await，导出时不再占满 Node 线程。
+
+- [x] **P2-13 下载校验避免整文件二次扫盘**
+  - 下载时即时校验 40 位分块 sha，记录已验证 offset；最终按块校验时跳过本次已验证块。
+  - 只有缺少逐块 sha 时才退回整文件 sha 全量读盘。
 
 ## 执行记录
 
 - 2026-12-09：建立清单，分支 `fix/review-findings`，基线测试 198/0/1。
 - 2026-12-09：完成 P0-01..P0-07、P1-02..P1-07、P2-02/03/05/06/07/08/09；补测后 205/0/1，assets 重打为 1270 文件 / 3.34MB；P1-01 的 prepare/faststart/音频任务终止标记与 fd 清理已完成。
+- 2026-12-09：完成 P2-04/P2-08/P2-09/P2-10，并补 P2-11/12/13；全量测试 216 通过 / 0 失败 / 1 跳过，assets 重打为 1268 文件 / buildId f9b29eef3168c604c57d518e0e602648a1f4ee19。
+- 2026-12-09：提交分支 `fix/p2-hardening` 并开 PR #100（base `beta`）；GitHub 离线自检通过。

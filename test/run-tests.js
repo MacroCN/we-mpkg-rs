@@ -11,6 +11,7 @@ const os = require('os');
 const path = require('path');
 const assert = require('assert');
 const zlib = require('zlib');
+const crypto = require('crypto');
 
 const pkgformat = require('../src/pkgformat');
 const packer = require('../src/pack');
@@ -2456,6 +2457,29 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
     }
   });
 
+  await testAsync('真实 40 位分块 sha 会在写入前校验，坏块不落盘', async () => {
+    const steamjs = require('../src/steamjs');
+    const crypto = require('crypto');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'we-mpkg-chunk-sha-'));
+    const target = path.join(dir, 'bad.bin');
+    const badSha = crypto.createHash('sha1').update('CD').digest('hex');
+    let err = null;
+    try {
+      await steamjs.downloadFileResumable({
+        downloadChunk(appId, depotId, sha, server, cb) { setImmediate(() => cb(null, Buffer.from('AB'))); },
+      }, { size: 2, chunks: [{ offset: 0, sha: badSha, size: 2 }] }, target, {
+        servers: [{ Host: 'fake' }], onLog: () => {},
+      });
+    } catch (e) { err = e; }
+    try {
+      assert.ok(err, '分块 hash 不符必须失败');
+      assert.match(err.message, /分块 hash 不一致/);
+      assert.ok(!fs.existsSync(target) || fs.statSync(target).size === 2, '坏块不应被当成完整文件');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   await testAsync('伪造“全部 done”的断点不能绕过最终 SHA 校验', async () => {
     const steamjs = require('../src/steamjs');
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'we-mpkg-fake-part-'));
@@ -2511,7 +2535,7 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
       'zipDirToBuffer 没有流式退路，超限必须明确拒绝而不是 OOM');
   });
 
-  test('大目录走流式 store zip，且原子替换旧成品', () => {
+  await testAsync('大目录走流式 store zip，且原子替换旧成品', async () => {
     const zipmod = require('../src/zip');
     const dir = tmp('zip-stream');
     fs.writeFileSync(path.join(dir, 'a.txt'), 'hello');
@@ -2520,8 +2544,8 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
     const outDir = tmp('zip-stream-out');
     const out = path.join(outDir, 'o.zip');
     fs.writeFileSync(out, 'OLD');
-    // maxBufferBytes 设成 1，强制走 zipDirToFileStreaming
-    const r = zipmod.zipDirToFile(dir, out, { maxBufferBytes: 1 });
+    // maxBufferBytes 设成 1，强制走异步流式路径
+    const r = await zipmod.zipDirToFile(dir, out, { maxBufferBytes: 1 });
     assert.strictEqual(r.entries, 2);
     assert.ok(fs.statSync(out).size > 3);
     const entries = readZipEntries(fs.readFileSync(out));
@@ -2529,7 +2553,7 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
     assert.strictEqual(entries.get('sub/b.bin').length, 3);
   });
 
-  test('离线网页包：注入 viewport / 触屏脚本 / manifest / sw，产出 zip', () => {
+  await testAsync('离线网页包：注入 viewport / 触屏脚本 / manifest / sw，产出 zip', async () => {
     const webe = require('../src/webexport');
     const jpeg = require('jpeg-js');
     const dir = tmp('webexp');
@@ -2541,7 +2565,7 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
     // 4x4 的预览图，验证图标生成链路
     const px = Buffer.alloc(4 * 4 * 4, 200);
     fs.writeFileSync(path.join(dir, 'preview.jpg'), jpeg.encode({ data: px, width: 4, height: 4 }, 80).data);
-    const out = webe.exportWebProject(dir, {
+    const out = await webe.exportWebProject(dir, {
       id: '3843961367', title: '测试 网页/壁纸', outDir: path.join(dir, 'out'), keepDir: true,
     });
     assert.ok(out.webExport, '应标记为离线网页包');
@@ -2566,24 +2590,24 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
     assert.strictEqual(webe.pickEntryHtml(dir), 'index.html');
   });
 
-  test('离线网页包：非 web 条目直接报错，不产出 zip', () => {
+  await testAsync('离线网页包：非 web 条目直接报错，不产出 zip', async () => {
     const webe = require('../src/webexport');
     const dir = tmp('notweb');
     fs.writeFileSync(path.join(dir, 'scene.pkg'), 'x');
     let err = null;
     try {
-      webe.exportWebProject(dir, { id: '1', title: 'scene', outDir: path.join(dir, 'out') });
+      await webe.exportWebProject(dir, { id: '1', title: 'scene', outDir: path.join(dir, 'out') });
     } catch (e) { err = e; }
     assert.ok(err, '应抛错');
     assert.strictEqual(err.code, 'NOT_WEB');
   });
 
-  test('原始资源：video 类型原样打成 zip（mp4 与 project.json 都在）', () => {
+  await testAsync('原始资源：video 类型原样打成 zip（mp4 与 project.json 都在）', async () => {
     const re = require('../src/rawexport');
     const dir = tmp('rawvideo');
     fs.writeFileSync(path.join(dir, 'project.json'), JSON.stringify({ type: 'video', file: 'a.mp4', title: 'v' }));
     fs.writeFileSync(path.join(dir, 'a.mp4'), Buffer.alloc(2048, 7));
-    const out = re.exportRaw(dir, { id: '1001', title: '视频 测试', outDir: path.join(dir, 'out') });
+    const out = await re.exportRaw(dir, { id: '1001', title: '视频 测试', outDir: path.join(dir, 'out') });
     assert.ok(out.rawExport, '应标记为原始资源包');
     assert.strictEqual(out.type, 'video');
     assert.ok(out.outFile.endsWith('_1001_raw.zip'), '命名应为 _raw.zip');
@@ -2591,7 +2615,7 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
     assert.strictEqual(out.entries, 2, '应包含 mp4 与 project.json');
   });
 
-  test('原始资源：scene 类型先解包 scene.pkg 再打包', () => {
+  await testAsync('原始资源：scene 类型先解包 scene.pkg 再打包', async () => {
     const re = require('../src/rawexport');
     const pkgformat = require('../src/pkgformat');
     const dir = tmp('rawscene');
@@ -2601,19 +2625,19 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
     fs.writeFileSync(path.join(src, 'shader.vert'), 'void main(){}');
     require('../src/rusttex').pkgPack(src, path.join(dir, 'scene.pkg'), { magic: pkgformat.MAGIC_PC });
     fs.writeFileSync(path.join(dir, 'project.json'), JSON.stringify({ type: 'scene', file: 'scene.pkg', title: 's' }));
-    const out = re.exportRaw(dir, { id: '1002', title: '场景测试', outDir: path.join(dir, 'out') });
+    const out = await re.exportRaw(dir, { id: '1002', title: '场景测试', outDir: path.join(dir, 'out') });
     assert.strictEqual(out.type, 'scene');
     assert.strictEqual(out.unpacked, 2, '应解出 2 个文件');
     assert.strictEqual(out.entries, 2, 'zip 里应只有解包出来的文件');
     assert.ok(out.warnings.some((w) => /scene\.pkg/.test(w)));
   });
 
-  test('原始资源：web 类型走离线网页包，并统一命名 _raw.zip', () => {
+  await testAsync('原始资源：web 类型走离线网页包，并统一命名 _raw.zip', async () => {
     const re = require('../src/rawexport');
     const dir = tmp('rawweb');
     fs.writeFileSync(path.join(dir, 'index.html'), '<html><head></head><body>hi</body></html>');
     fs.writeFileSync(path.join(dir, 'project.json'), JSON.stringify({ type: 'web', file: 'index.html' }));
-    const out = re.exportRaw(dir, { id: '1003', title: '网页测试', outDir: path.join(dir, 'out') });
+    const out = await re.exportRaw(dir, { id: '1003', title: '网页测试', outDir: path.join(dir, 'out') });
     assert.strictEqual(out.type, 'web');
     assert.ok(out.rawExport && out.webExport, 'web 包同时应带 webExport 标记');
     assert.ok(out.outFile.endsWith('_1003_raw.zip'));
@@ -3233,7 +3257,7 @@ test('依赖树：steam-appticket 的 protobufjs 被 override 到 7.x，不再�
   assert.deepStrictEqual(stray, [], `锁里不该再有 protobufjs 6.x: ${stray.join(', ')}`);
 });
 
-test('导出原始资源：project.json 的 file 写成 scene.json 时，仍按目录里的 scene.pkg 导出', () => {
+await testAsync('导出原始资源：project.json 的 file 写成 scene.json 时，仍按目录里的 scene.pkg 导出', async () => {
   const rawexport = require('../src/rawexport');
   const pkgformat = require('../src/pkgformat');
   const os = require('os');
@@ -3246,7 +3270,7 @@ test('导出原始资源：project.json 的 file 写成 scene.json 时，仍按�
     fs.writeFileSync(path.join(dir, 'project.json'), JSON.stringify({ type: 'Scene', file: 'scene.json', title: 't' }));
     let threw = null;
     try {
-      const r = rawexport.exportRaw(dir, { id: '1', title: 't', outDir: dir });
+      const r = await rawexport.exportRaw(dir, { id: '1', title: 't', outDir: dir });
       assert.ok(fs.existsSync(r.outFile), '应产出 raw zip');
     } catch (e) { threw = e; }
     assert.ok(!threw, `不应报错，实际: ${threw && threw.message}`);
@@ -3666,15 +3690,59 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     assert.match(r.reason, /stsz.*268435459.*超过上限|stsz 声明 268435459 个样本/);
   });
 
-  await testAsync('fixed stsz 的超大样本数：在进入逐样本循环前拒绝', async () => {
+  /** 构造一个 fixed stsz、超大样本数但只需要粗校验的 mp4（mdat 很小，验证不会逐样本扫） */
+  function buildMp4LargeFixed(count) {
+    const ftyp = mp4Box('ftyp', Buffer.concat([
+      Buffer.from('isom', 'latin1'), Buffer.from([0, 0, 2, 0]), Buffer.from('isomiso2', 'latin1'),
+    ]));
+    const hdlrPayload = Buffer.alloc(8 + 4 + 12 + 1);
+    hdlrPayload.write('vide', 8, 'latin1');
+    const hdlr = mp4Box('hdlr', hdlrPayload);
+    const sttsPayload = Buffer.alloc(16);
+    sttsPayload.writeUInt32BE(1, 4);
+    sttsPayload.writeUInt32BE(count, 8);
+    sttsPayload.writeUInt32BE(10, 12);
+    const stts = mp4Box('stts', sttsPayload);
+    const stscPayload = Buffer.alloc(20);
+    stscPayload.writeUInt32BE(1, 4);
+    stscPayload.writeUInt32BE(1, 8);
+    stscPayload.writeUInt32BE(count, 12);
+    stscPayload.writeUInt32BE(1, 16);
+    const stsc = mp4Box('stsc', stscPayload);
+    const stszPayload = Buffer.alloc(12);
+    stszPayload.writeUInt32BE(1, 4);            // fixed sample_size=1，不存逐样本表
+    stszPayload.writeUInt32BE(count, 8);
+    const stsz = mp4Box('stsz', stszPayload);
+    const moovWith = (offset) => {
+      const stcoPayload = Buffer.alloc(12);
+      stcoPayload.writeUInt32BE(1, 4);
+      stcoPayload.writeUInt32BE(offset, 8);
+      const stbl = mp4Box('stbl', Buffer.concat([stts, stsc, stsz, mp4Box('stco', stcoPayload)]));
+      const minf = mp4Box('minf', stbl);
+      const mdia = mp4Box('mdia', Buffer.concat([hdlr, minf]));
+      return mp4Box('moov', mp4Box('trak', mdia));
+    };
+    const mdat = mp4Box('mdat', Buffer.alloc(count, 0));
+    const offset = ftyp.length + 8;
+    return Buffer.concat([ftyp, mdat, moovWith(offset)]);
+  }
+
+  await testAsync('fixed stsz 的 200 万级样本数：走 coarse 放行，不逐样本扫描', async () => {
+    const r = await mp4check.inspectBuffer(buildMp4LargeFixed(2000001));
+    assert.strictEqual(r.ok, true, r.reason);
+    assert.strictEqual(r.tracks[0].samples, 2000001);
+    assert.strictEqual(r.tracks[0].coarse, true, '超大样本表应标记 coarse');
+  });
+
+  await testAsync('fixed stsz 的样本数超过 coarse 硬上限：解析阶段拒绝', async () => {
     const buf = buildMp4();
     const at = buf.indexOf('stsz', 0, 'latin1');
     assert.ok(at > 0, '夹具里应有 stsz');
     buf.writeUInt32BE(1, at + 8);              // sample_size=1，固定大小
-    buf.writeUInt32BE(2000001, at + 12);       // count 超过 PER_SAMPLE_LIMIT
+    buf.writeUInt32BE(100000001, at + 12);     // count 超过 MAX_COARSE_SAMPLES
     const r = await mp4check.inspectBuffer(buf);
     assert.strictEqual(r.ok, false);
-    assert.match(r.reason, /超过上限|样本数不一致/);
+    assert.match(r.reason, /超过上限/);
   });
 
   await testAsync('stsc 的超大 samplesPerChunk：解析阶段拒绝', async () => {
@@ -3992,6 +4060,17 @@ test('安卓 assets 里的 JS 必须与仓库源码一致（防止提交旧 zip�
   const manifest = JSON.parse(fs.readFileSync(path.join(root, 'android', 'app', 'src', 'main', 'assets', 'nodejs-build.json'), 'utf8'));
   assert.strictEqual(Number(manifest.files), entries.size, 'nodejs-build.json 的 files 与 zip 条目数不一致');
   assert.strictEqual(Number(manifest.zipBytes), fs.statSync(zipPath).size, 'nodejs-build.json 的 zipBytes 与 zip 实际大小不一致');
+  // buildId/bytes 必须能从 zip 重算出来：只校验 files 数会漏掉“换了内容但清单没换”的旧包。
+  const ordered = Array.from(entries.entries()).sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  const buildHash = crypto.createHash('sha1');
+  let totalBytes = 0;
+  for (const [name, data] of ordered) {
+    totalBytes += data.length;
+    buildHash.update(name).update('\0').update(String(data.length)).update('\0')
+      .update(String(crc32(data))).update('\n');
+  }
+  assert.strictEqual(Number(manifest.bytes), totalBytes, 'nodejs-build.json 的 bytes 与 zip 解压后总字节数不一致');
+  assert.strictEqual(String(manifest.buildId), buildHash.digest('hex'), 'nodejs-build.json 的 buildId 无法从 zip 内容重算');
   // 单独兜一道：临时目录修复必须在包里（这个 bug 就是靠它才没进 2.4.13 的 APK）
   const video = entries.get('src/video.js').toString('utf8');
   assert.ok(video.includes('function tempRoot'), 'assets 里的 video.js 缺少 tempRoot 修复');
@@ -4184,6 +4263,32 @@ test('更新包带 sha256：CI 产出旁路文件、服务端透传、客户端�
   const st = read(path.join('android', 'app', 'src', 'main', 'java', 'com', 'wempkg', 'app', 'ui', 'SettingsScreen.kt'));
   assert.ok(/apk\.str\("sha256"\)/.test(st), '设置页要从 /api/update/check 读 sha256');
   assert.match(st, /UpdateDownloader\.start\([^)]*apkSha\)/, '下载要带上 sha256');
+});
+
+test('本机 ping 的 nonce HMAC：没有正确 proof 不能当成 Node 已就绪', () => {
+  const pingAuth = require('../src/ping-auth');
+  const token = 'a'.repeat(32);
+  const nonce = '0123456789abcdef0123456789abcdef';
+  const p = pingAuth.proof(token, nonce);
+  assert.match(p, /^[0-9a-f]{64}$/);
+  assert.strictEqual(pingAuth.verify(token, nonce, p), true);
+  const bad = (p[0] === '0' ? '1' : '0') + p.slice(1);
+  assert.strictEqual(pingAuth.verify(token, nonce, bad), false);
+  assert.strictEqual(pingAuth.verify(token, nonce, ''), false);
+  assert.strictEqual(pingAuth.verify('', nonce, p), false, '没有 token 时不能把 HMAC 当成可信');
+});
+
+test('本机服务身份与下载登录锁：Android/Node 两侧都走 challenge-HMAC', () => {
+  const root = path.join(__dirname, '..');
+  const act = fs.readFileSync(path.join(root, 'android/app/src/main/java/com/wempkg/app/MainActivity.java'), 'utf8');
+  const server = fs.readFileSync(path.join(root, 'src/server.js'), 'utf8');
+  const pack = fs.readFileSync(path.join(root, 'src/packjob.js'), 'utf8');
+  const update = fs.readFileSync(path.join(root, 'src/update.js'), 'utf8');
+  assert.ok(act.includes('HmacSHA256') && act.includes('/api/ping?nonce='), 'Android ping 必须带 nonce 并校验 HMAC');
+  assert.ok(act.includes('PING_OCCUPIED'), '端口被其它进程占用要有显式分支');
+  assert.ok(server.includes("require('./ping-auth').proof"), 'Node /api/ping 必须返回 HMAC proof');
+  assert.ok(pack.includes('acquireLoginLock') && pack.includes('releaseLoginLock'), '下载中心建连必须复用 webcookie 登录锁');
+  assert.ok(update.includes('if (!sha256)') && /apk\.sha256/.test(update), '无可信 sha 时不能降级到只校验长度');
 });
 
 test('脚本里不留开发机绝对路径：node / 工具链 / 调试脚本都自动探测', () => {

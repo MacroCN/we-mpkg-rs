@@ -219,4 +219,13 @@ function steamIdFromCookie(cookie) {
   return m ? m[1] : '';
 }
 
-module.exports = { getLoginCookie, cachedStatus, clear, steamIdFromCookie, COOKIE_FILE, TTL_MS };
+module.exports = {
+  getLoginCookie,
+  cachedStatus,
+  clear,
+  steamIdFromCookie,
+  acquireLoginLock,
+  releaseLoginLock,
+  COOKIE_FILE,
+  TTL_MS,
+};

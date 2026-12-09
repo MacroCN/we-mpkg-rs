@@ -334,10 +334,15 @@ async function resolveApk(assets) {
     if (!hit) continue;
     // 体积已知时才做「像不像 APK」的检查；未知（HEAD 给 0、也没有 content-range）按可达处理
     if (hit.size && hit.size < MIN_APK_BYTES) continue;
-    // 猜出来的链接没有 API 的 digest，只能去捡同目录的 .apk.sha256 旁路文件；捡不到就留空，
-    // 客户端会退回到「只校验字节数」，但不会拿错的值去比对
+    // 猜出来的链接没有 API 的 digest，只能去捡同目录的 .apk.sha256 旁路文件；
+    // 捡不到就不能把“镜像 + 长度校验”当成可信更新：镜像可以同时改包和长度。
+    // 这里返回 verified=false，让上层尝试 API digest；API 也不可用时客户端只给发布页，
+    // 不再降级到“只校验字节数”的自动下载。
     const sha256 = await fetchSidecarSha(a.url);
     const urls = [hit.url, ...candidates.filter((u) => u !== hit.url)];
+    if (!sha256) {
+      return { ...assets, apk: { ...a, url: a.url, urls, sha256: '' }, verified: false, verifiedSize: hit.size || null };
+    }
     // url 仍保留 GitHub 直链：老客户端不认识 urls，不能被强行带到可能失效的加速节点
     return { ...assets, apk: { ...a, url: a.url, urls, sha256 }, verified: true, verifiedSize: hit.size || null };
   }
@@ -349,11 +354,11 @@ async function resolveApk(assets) {
 async function fetchSidecarSha(apkUrl) {
   // 校验值必须和 APK 的下载通道解耦：如果 APK 走了加速节点，旁路 sha256 又走同一个
   // 节点，恶意/被污染的节点可以同时改包和改校验值，等于没校验。
-  // 这里只从 github.com 直链取；直链不可达时宁可留空，让客户端退回长度校验，
-  // 也不把镜像提供的 sha256 当成官方值。
+  // 这里只从 github.com 直链取；直链不可达时返回空串，上层会关闭自动下载（只给发布页），
+  // 不再把镜像提供的 sha256 或“只校验字节数”当成官方校验。
   try {
     const body = await net.getText(`${apkUrl}.sha256`, {
-      timeout: 6000,
+      timeout: 3000,
       cookie: false,
       retries: 0,
     });
@@ -652,8 +657,12 @@ async function check({ force = false, channel = 'stable', current: clientVersion
     betaLatest,
     // 版本号说了算：附件探测只是给下载按钮用的，不能因为一次 HEAD 失败就把「有新版本」吞掉
     hasUpdate: !!(release && isNewer(release.version, current, ch)),
-    // 附件直链没探通（可能 404）时给客户端一个提示位，仍然允许用户走「下载页」手工装
-    apkUnverified: !!(release && release.assets && release.assets.verified === false),
+    // 附件直链没探通（可能 404）或没有可信 sha256 时给客户端一个提示位，仍然允许用户走「下载页」手工装。
+    // 没有 sha 不允许进入自动下载：镜像可以同时改 APK 和长度，长度校验不能当完整性校验。
+    apkUnverified: !!(release && release.assets && (
+      release.assets.verified === false
+      || (release.assets.apk && !release.assets.apk.sha256)
+    )),
     release,
     platform: process.platform,
     checkedAt: new Date().toISOString(),

@@ -42,14 +42,27 @@ function resetSharedClient() {
   if (c) { try { c.logOff(); } catch { /* ignore */ } }
 }
 
-async function getSharedClient(onLog) {
+async function getSharedClient(onLog = () => {}) {
   if (sharedClient) return sharedClient;
   if (!sharedClientPending) {
     const steamjs = require('./steamjs');
     const token = steamjs.readToken();
     if (!token || !token.refreshToken) throw new Error(noLoginMessage());
-    sharedClientPending = steamjs.connect(token.refreshToken, { onLog })
+    const webcookie = require('./webcookie');
+    sharedClientPending = (async () => {
+      // 主服务的社区站预热也会用同一个 refresh token 登录。两边同时 logOn 会触发
+      // LogonSessionReplaced，下载连接随后 403；这里复用 webcookie 的跨进程锁，
+      // 把 connect 的 logOn 阶段和预热串行化。锁只覆盖建连，不覆盖整条下载连接。
+      const lock = await webcookie.acquireLoginLock(onLog);
+      if (!lock) throw new Error('另一个进程正在建立 Steam 登录，请稍后重试');
+      try {
+        return await steamjs.connect(token.refreshToken, { onLog });
+      } finally {
+        webcookie.releaseLoginLock(lock);
+      }
+    })()
       .then((c) => {
+        sharedClientPending = null;
         c.on('error', () => { if (sharedClient === c) sharedClient = null; });
         c.on('disconnected', () => { if (sharedClient === c) sharedClient = null; });
         sharedClient = c;
@@ -149,12 +162,13 @@ async function runJob(job, hooks = {}) {
   if (job.raw) {
     onLog('导出模式：下载原始资源（打包 zip）');
     const rawexport = require('./rawexport');
-    const res = rawexport.exportRaw(dl.dir, {
+    const res = await rawexport.exportRaw(dl.dir, {
       id: itemId,
       title: job.title,
       outDir: config.OUTPUT_DIR,
       onLog,
       onProgress: (p) => onProgress(Object.assign({ phase: p.phase || 'rawexport' }, p)),
+      isCancelled: hooks.isCancelled,
     });
     if (cancelled()) {
       try { if (res.outFile) fs.rmSync(res.outFile, { force: true }); } catch { /* ignore */ }

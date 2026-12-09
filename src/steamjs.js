@@ -113,9 +113,10 @@ function normalizeChunks(fileManifest) {
  * 没有整文件 sha 时的兜底：按 offset 校验分块覆盖连续、无重叠，并逐块校验 sha。
  * 有整文件 sha 时不需要再逐块读一遍。
  */
-function verifyChunks(target, chunks, size) {
+function verifyChunks(target, chunks, size, verifiedOffsets) {
   try {
     const fd = fs.openSync(target, 'r');
+    const skip = verifiedOffsets instanceof Set ? verifiedOffsets : null;
     try {
       let expected = 0;
       const sorted = (chunks || []).slice().sort((a, b) => Number(a.offset) - Number(b.offset));
@@ -123,14 +124,17 @@ function verifyChunks(target, chunks, size) {
         const offset = Number(c.offset);
         const len = Number(c.size);
         if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(len) || offset !== expected || len <= 0) return false;
-        const buf = Buffer.alloc(len);
-        let read = 0;
-        while (read < len) {
-          const n = fs.readSync(fd, buf, read, len - read, offset + read);
-          if (!n) return false;
-          read += n;
+        // 本次下载已经逐块校验过的 offset 不再重复读盘；续传遗留的块仍会在这里读一遍。
+        if (!skip || !skip.has(String(offset))) {
+          const buf = Buffer.alloc(len);
+          let read = 0;
+          while (read < len) {
+            const n = fs.readSync(fd, buf, read, len - read, offset + read);
+            if (!n) return false;
+            read += n;
+          }
+          if (c.sha && sha1Hex(buf) !== String(c.sha).toLowerCase()) return false;
         }
-        if (c.sha && sha1Hex(buf) !== String(c.sha).toLowerCase()) return false;
         expected += len;
       }
       return expected === Number(size);
@@ -142,17 +146,22 @@ function verifyChunks(target, chunks, size) {
   }
 }
 
-/** 成功返回前的最终完整性检查：优先整文件 sha（sha_content），没有则逐块校验 */
-async function verifyDownloaded(target, fileManifest) {
+/** 成功返回前的最终完整性检查：优先逐块 sha；没有逐块 sha 时才整文件 sha。 */
+async function verifyDownloaded(target, fileManifest, opts = {}) {
   const chunks = normalizeChunks(fileManifest);
   const size = intOf(fileManifest && fileManifest.size)
     || (chunks.length ? chunks[chunks.length - 1].offset + chunks[chunks.length - 1].size : 0);
   const fileSha = shaHex(fileManifest && (fileManifest.sha_content != null ? fileManifest.sha_content
     : fileManifest.shaContent != null ? fileManifest.shaContent : fileManifest.sha));
+  // Steam manifest 的每个 chunk 都带 sha；逐块校验 + offset 连续性足以确认文件内容，
+  // 不需要再把几 GB 文件完整读一遍。只有缺少逐块 sha 时才退回整文件 sha。
+  if (chunks.length && chunks.every((c) => /^[0-9a-f]{40}$/i.test(String(c.sha)))) {
+    return verifyChunks(target, chunks, size, opts.verifiedOffsets);
+  }
   if (fileSha) {
     return (await sha1File(target)) === fileSha;
   }
-  return verifyChunks(target, chunks, size);
+  return verifyChunks(target, chunks, size, opts.verifiedOffsets);
 }
 
 /** 代理选项：Node 不读系统代理，必须显式传 */
@@ -338,6 +347,8 @@ async function downloadFileResumable(client, fileManifest, target, opts = {}) {
   const size = parseInt(fileManifest.size, 10)
     || (chunks.length ? chunks[chunks.length - 1].offset + chunks[chunks.length - 1].size : 0);
   const partFile = target + '.part.json';
+  // 本次进程里已经按 manifest 逐块校验过的 offset；最终校验不再重复读这些块。
+  const verifiedOffsets = new Set();
 
   let have = -1;
   try { have = fs.statSync(target).size; } catch { /* 没有 */ }
@@ -465,6 +476,13 @@ async function downloadFileResumable(client, fileManifest, target, opts = {}) {
         reject(new Error(`分块长度不一致：期望 ${want}，实际 ${buf.length}`));
         return;
       }
+      // 真实 Steam manifest 的 chunk sha 是 40 位十六进制；下载完立刻校验，
+      // 避免坏块写进文件、最后再靠整文件扫盘才发现。测试里的合成 sha 不强校验。
+      const wantSha = String(c.sha || '').toLowerCase();
+      if (/^[0-9a-f]{40}$/.test(wantSha) && sha1Hex(buf) !== wantSha) {
+        reject(new Error(`分块 hash 不一致：${c.offset}`));
+        return;
+      }
       let written = 0;
       const next = () => {
         fs.write(fd, buf, written, buf.length - written, Number(c.offset) + written, (err, n) => {
@@ -502,6 +520,7 @@ async function downloadFileResumable(client, fileManifest, target, opts = {}) {
           }
           await writeChunk(c, res.data);
           doneOffsets.add(chunkOffset(c));
+          verifiedOffsets.add(chunkOffset(c));
           bytesDone += Number(c.size);
           onProgress({ bytesDownloaded: bytesDone, totalSizeBytes: size });
           saveState();
@@ -555,7 +574,7 @@ async function downloadFileResumable(client, fileManifest, target, opts = {}) {
   
     // 整体校验：优先整文件 sha；没有 sha 时逐块校验覆盖和 hash。
     // 这一步必须放在删除 .part.json 之前，否则坏文件会被下一次当成“已完成”。
-    const verified = await verifyDownloaded(target, fileManifest).catch(() => false);
+    const verified = await verifyDownloaded(target, fileManifest, { verifiedOffsets }).catch(() => false);
     if (!verified) {
       try { fs.rmSync(target, { force: true }); } catch { /* ignore */ }
       try { fs.rmSync(partFile, { force: true }); } catch { /* ignore */ }
