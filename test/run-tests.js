@@ -1812,23 +1812,56 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
     assert.strictEqual(tex.inspectTex(makeVideoTex(1920, 1080)).route, 'video-texture');
   });
 
-  test('4K 视频纹理被判为需转码（不是 raw 像素）', () => {
-    const info = tex.inspectTex(makeVideoTex(3840, 2160));
-    assert.strictEqual(info.route, 'video-texture-shrink');
-    assert.strictEqual(info.width, 3840);
-    assert.ok(!/原始像素/.test(info.reason));
+  test('4K 视频纹理：1080p 档需要转码，2160p 档原样保留（不是 raw 像素）', () => {
+    const shrink = tex.inspectTex(makeVideoTex(3840, 2160), { preset: 'smooth' });
+    assert.strictEqual(shrink.route, 'video-texture-shrink');
+    assert.strictEqual(shrink.width, 3840);
+    assert.ok(!/原始像素/.test(shrink.reason));
+    // 2160p 档正好匹配 4K 屏，不该再动码流
+    const keep = tex.inspectTex(makeVideoTex(3840, 2160), { preset: 'high' });
+    assert.strictEqual(keep.route, 'video-texture');
   });
 
-  test('视频目标尺寸跟随画质档位，且按最长边缩', () => {
+  test('视频目标尺寸按档位（1080p/1440p/2160p）定上限，不再被固定 1920 压死', () => {
     const high = { id: 'high', reduction: 1, maxDimension: 4096 };
     const balanced = { id: 'balanced', reduction: 2, maxDimension: 2048 };
     const smooth = { id: 'smooth', reduction: 4, maxDimension: 1024 };
-    assert.strictEqual(videoUtil.targetLongEdge(3840, 2160, high), 1920);
-    assert.strictEqual(videoUtil.targetLongEdge(3840, 2160, balanced), 1920);
-    assert.strictEqual(videoUtil.targetLongEdge(3840, 2160, smooth), 960);
-    assert.strictEqual(videoUtil.targetLongEdge(1080, 1920, smooth), 480);
+    // 4K 源：2160p 档不缩，1440p 档 2560，1080p 档 1920
+    assert.strictEqual(videoUtil.targetLongEdge(3840, 2160, high), 0);
+    assert.strictEqual(videoUtil.targetLongEdge(3840, 2160, balanced), 2560);
+    assert.strictEqual(videoUtil.targetLongEdge(3840, 2160, smooth), 1920);
+    // 正好等于档位上限就不再缩
+    assert.strictEqual(videoUtil.targetLongEdge(1080, 1920, smooth), 0);
     assert.strictEqual(videoUtil.targetLongEdge(1920, 1080, high), 0);
+    // 超过 2160p 的源按 3840 收
+    assert.strictEqual(videoUtil.targetLongEdge(7680, 4320, high), 3840);
     assert.strictEqual(videoUtil.targetLongEdge(3840, 2160, { id: 'original', reduction: 1, maxDimension: 0 }), 0);
+  });
+
+  test('码率跟随输出分辨率：1080p→8M、1440p→14M、2160p→24M', () => {
+    assert.strictEqual(videoUtil.bitrateForLongEdge(1920), 8000);
+    assert.strictEqual(videoUtil.bitrateForLongEdge(1080), 8000);
+    assert.strictEqual(videoUtil.bitrateForLongEdge(2560), 14000);
+    assert.strictEqual(videoUtil.bitrateForLongEdge(3840), 24000);
+    assert.strictEqual(videoUtil.bitrateForLongEdge(0), 8000);
+  });
+
+  test('视频档位优先级：显式指定 > 屏幕推荐 > high', () => {
+    assert.strictEqual(videoUtil.resolveVideoPreset('smooth', 3840), 'smooth');
+    assert.strictEqual(videoUtil.resolveVideoPreset('high', 1920), 'high');
+    assert.strictEqual(videoUtil.resolveVideoPreset({ id: 'Balanced' }, 1080), 'balanced');
+    assert.strictEqual(videoUtil.resolveVideoPreset(null, 1920), 'smooth');
+    assert.strictEqual(videoUtil.resolveVideoPreset(undefined, 3840), 'high');
+    // 非法值不生效，回到屏幕推荐
+    assert.strictEqual(videoUtil.resolveVideoPreset('bogus', 2560), 'balanced');
+  });
+
+  test('按屏幕最长边推荐档位', () => {
+    assert.strictEqual(videoUtil.recommendPresetForScreen(1920), 'smooth');   // 1080p 屏
+    assert.strictEqual(videoUtil.recommendPresetForScreen(2340), 'balanced'); // 常见 2K 屏
+    assert.strictEqual(videoUtil.recommendPresetForScreen(2560), 'balanced');
+    assert.strictEqual(videoUtil.recommendPresetForScreen(3200), 'high');     // 2K 以上
+    assert.strictEqual(videoUtil.recommendPresetForScreen(0), 'high');        // 拿不到屏幕
   });
 
   // 安卓上 os.tmpdir() 会退回只读的 /tmp：临时根目录必须自己验证可写
@@ -1857,7 +1890,7 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
     const buf = makeVideoTex(3840, 2160);
     const smoothInfo = tex.inspectTex(buf, { preset: 'smooth' });
     assert.strictEqual(smoothInfo.route, 'video-texture-shrink');
-    assert.ok(/960/.test(smoothInfo.reason));
+    assert.ok(/1920/.test(smoothInfo.reason));
     const original = tex.convertTexBuffer(buf, { preset: 'original' });
     assert.strictEqual(original.changed, false);
   });

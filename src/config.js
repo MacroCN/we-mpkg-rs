@@ -317,7 +317,7 @@ try {
   }
 } catch { /* 目录已不存在/不可写、代理失效 → 用默认 */ }
 
-// 下载缓存目录同样可以由 settings.json 指定（安卓外壳用它把缓存放到外置储存）
+/** 下载缓存目录同样可以由 settings.json 指定（安卓外壳用它把缓存放到外置储存） */
 if (!env('WE_MPKG_DOWNLOAD_DIR')) {
   try {
     const savedDown = readSettings();
@@ -329,6 +329,34 @@ if (!env('WE_MPKG_DOWNLOAD_DIR')) {
     }
   } catch { /* 外置储存没挂载/不可写 → 用默认 */ }
 }
+
+/**
+ * 设备屏幕参数（安卓外壳 NodeRunner 启动前写进 settings.json）。
+ *
+ * 用途只有一个：视频档位选默认值。1080p 屏给 1080p 档、2K 屏给 1440p 档，
+ * 拿不到屏幕信息（桌面端、旧外壳）时为 null，调用方回落到 high 档。
+ */
+config.SCREEN = null;
+try {
+  const s = readSettings();
+  const w = parseInt(s.screenWidth, 10);
+  const h = parseInt(s.screenHeight, 10);
+  if (Number.isFinite(w) && Number.isFinite(h) && w > 0 && h > 0) {
+    const dpi = parseInt(s.screenDensityDpi, 10);
+    config.SCREEN = {
+      width: w, height: h,
+      dpi: Number.isFinite(dpi) ? dpi : 0,
+      longEdge: Math.max(w, h),
+    };
+  }
+} catch { /* 读不到就不按屏幕推荐 */ }
+
+/** 用户显式选的视频档位（settings.json 的 videoQuality）；没选就按屏幕推荐。 */
+config.VIDEO_PRESET = null;
+try {
+  const v = String(readSettings().videoQuality || '').toLowerCase();
+  if (['high', 'balanced', 'smooth', 'original'].includes(v)) config.VIDEO_PRESET = v;
+} catch { /* 忽略 */ }
 
 /** 下载任务结束后是否保留原始缓存（调试用 WE_MPKG_KEEP_DOWNLOAD=1） */
 config.KEEP_DOWNLOAD = env('WE_MPKG_KEEP_DOWNLOAD') === '1';

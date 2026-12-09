@@ -694,7 +694,7 @@ function adaptForMobile(projectDir, opts = {}) {
   const stats0 = { ...engine0.stats };
 
   const preset = typeof opts.preset === 'string' ? tex.presetOf(opts.preset) : (opts.preset || tex.presetOf('high'));
-  onLog(`  画质档位: ${preset.label}（reduction=${preset.reduction}, maxDimension=${preset.maxDimension || '不限'}）`);
+  onLog(`  画质档位: ${preset.label}（图片 reduction=${preset.reduction}；视频 ${videoUtil.videoTarget(preset).label} 上限 ${videoUtil.videoTarget(preset).maxLongEdge || '不限'}px）`);
 
   onProgress({ phase: 'convert', done: 0, total: textureTotal, detail: '纹理转换' });
   const autosizeInfo = collectAutosizeInfo(projectDir);
@@ -705,6 +705,8 @@ function adaptForMobile(projectDir, opts = {}) {
     onLog,
     preset,
     maxRgbaBytes: opts.maxRgbaBytes,
+    videoMaxWidth: opts.videoMaxWidth,
+    videoPreset: opts.videoPreset,
     checkpoint: opts.checkpoint,
     onResource: () => {
       textureDone++;
@@ -922,6 +924,8 @@ async function packFromItemDir(itemDir, opts = {}) {
     onLog,
     preset,
     maxRgbaBytes: opts.maxRgbaBytes,
+    videoMaxWidth: opts.videoMaxWidth,
+    videoPreset: opts.videoPreset,
     checkpoint,
     textureTotal,
     onProgress,
@@ -1052,7 +1056,7 @@ async function packFromPath(inputPath, opts = {}) {
   const checkpoint = new convertplan.Checkpoint(checkpointFile);
   checkpoint.bind(`${preset.id}|v3|audio=${opts.preserveAudio ? 1 : 0}`);
   onLog('纹理/着色器适配（手机端）...');
-  const adapted = adaptForMobile(projectDir, { onLog, preset, maxRgbaBytes: opts.maxRgbaBytes, checkpoint, preservePropertyLayers: opts.preservePropertyLayers });
+  const adapted = adaptForMobile(projectDir, { onLog, preset, maxRgbaBytes: opts.maxRgbaBytes, videoMaxWidth: opts.videoMaxWidth, videoPreset: opts.videoPreset, checkpoint, preservePropertyLayers: opts.preservePropertyLayers });
   warnings.push(...adapted.warnings);
   checkpoint.flush();
   if (opts.reference) {

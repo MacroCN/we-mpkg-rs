@@ -202,7 +202,7 @@ async function cmdPack(args) {
 /** 打包结果摘要：体积变化、纹理转换、着色器改写、音频、告警 */
 function printSummary(out) {
   if (!out) return;
-  if (out.preset) console.log(`  画质档位: ${out.preset.label}（reduction=${out.preset.reduction}）  容器: ${out.magic || 'PKGM0020'}`);
+  if (out.preset) console.log(`  画质档位: ${out.preset.label}（图片 reduction=${out.preset.reduction}；视频上限 ${require('../src/video').videoTarget(out.preset).label}）  容器: ${out.magic || 'PKGM0020'}`);
   const t = out.tex;
   if (t) {
     console.log(`  纹理: 共 ${t.total}，转换 ${t.converted}（降采样 ${t.downsampled}），保留 ${t.kept}，视频 ${t.video}，超预算 ${t.budget}，失败 ${t.failed}${t.resumed ? `，续转跳过 ${t.resumed}` : ''}`);
@@ -388,7 +388,9 @@ function webOptions(args) {
 
 /**
  * 打包相关参数
- *   --quality high|balanced|smooth|original  画质档位（默认 high）
+ *   --quality high|balanced|smooth|original  画质档位（high=2160p / balanced=1440p / smooth=1080p，默认 high）
+ *   --video-max-width N                      视频最长边硬上限（0 = 不限，默认按档位）
+ *   --video-quality high|balanced|smooth     视频档位（2160p/1440p/1080p，默认跟 --quality）
  *   --keep-audio                             保留壁纸自带音频（默认：有音频交互才保留）
  *   --drop-audio                             强制剥离音频（即使检测到音频交互）
  *   --drop-audio-layers                      强制移除音频频谱可视化层（默认修复并保留）
@@ -406,6 +408,11 @@ function packOptions(args) {
   if (typeof args['video-magic'] === 'string') o.videoMagic = args['video-magic'];
   const mb = Number(args['max-texture-mb']);
   if (Number.isFinite(mb) && mb > 0) o.maxRgbaBytes = Math.round(mb * 1048576);
+  // 视频最长边硬上限：0 = 不限（交给 --quality 档位），不传则按档位走
+  const vmw = Number(args['video-max-width']);
+  if (Number.isFinite(vmw) && vmw >= 0) o.videoMaxWidth = Math.round(vmw);
+  // 视频档位独立于图片档位：不指定时按档位/屏幕推荐，指定了就只影响视频
+  if (typeof args['video-quality'] === 'string') o.videoPreset = args['video-quality'];
   return o;
 }
 
@@ -465,7 +472,9 @@ async function main() {
   get      下载并打包成 .mpkg（一步到位）
   fetch    只下载原始文件
   pack     把本地目录 / .pkg 打成 .mpkg
-            --quality high|balanced|smooth|original  画质档位（默认 high）
+            --quality high|balanced|smooth|original  画质档位（high=2160p / balanced=1440p / smooth=1080p，默认 high）
+            --video-max-width N  视频最长边硬上限（0 = 不限，默认按档位）
+            --video-quality high|balanced|smooth  视频档位（2160p/1440p/1080p，默认跟 --quality）
             --keep-audio   保留壁纸自带音频（默认：检测到音频交互才保留）
             --drop-audio   强制剥离音频（即使检测到音频交互）
             --drop-audio-layers  强制移除音频频谱可视化层（默认修复后保留）
