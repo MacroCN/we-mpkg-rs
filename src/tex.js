@@ -515,7 +515,7 @@ function inspectTex(buf, opts = {}) {
   const animated = (header.flags & TEX_FLAGS.IsGif) !== 0;
   const video = videoPayload(tex);
   if (video) {
-    const target = videoUtil.targetLongEdge(video.width, video.height, opts.preset, opts);
+    const target = videoUtil.targetLongEdge(video.width, video.height, opts.videoPreset || opts.preset, opts);
     const health = videoHealth(video.data) || { codec: '', truncated: false };
     // 手机端只认 tex 头：缺 IsVideoTexture 会把 MP4 码流当裸像素上传（整屏雪花），
     // AV1/WebM 多数机器没有解码器，被截断的 MP4 播到断点就没画面。这三种都得重做，不能原样保留。
@@ -525,7 +525,7 @@ function inspectTex(buf, opts = {}) {
     return {
       route: target > 0 || needsRepair ? 'video-texture-shrink' : 'video-texture',
       reason: target > 0
-        ? `视频纹理 ${video.width}x${video.height}，当前画质档位将缩到最长边 ${target}px`
+        ? `视频纹理 ${video.width}x${video.height}，档位 ${videoUtil.videoTarget(opts.videoPreset || opts.preset).label} 将缩到最长边 ${target}px`
         : (needsRepair
           ? `视频纹理 ${video.width}x${video.height}（${health.truncated ? 'MP4 被截断' : (health.codec || '编码未知')}），要按 H.264 重做一份`
           : '视频纹理（H.264 载荷 + IsVideoTexture 标志，手机端可直接解码）'),
@@ -625,7 +625,7 @@ function shrinkVideoTex(buf, info, opts = {}) {
   const health = videoHealth(video.data) || { codec: '', truncated: false };
   const missingFlag = (tex.header.flags & TEX_FLAGS.IsVideoTexture) === 0;
   const naturalLong = Math.max(video.width, video.height);
-  const target = videoUtil.targetLongEdge(video.width, video.height, opts.preset, opts) || naturalLong;
+  const target = videoUtil.targetLongEdge(video.width, video.height, opts.videoPreset || opts.preset, opts) || naturalLong;
   const flags = (tex.header.flags & ~TEX_FLAGS.IsGif) | TEX_FLAGS.IsVideoTexture;
   const format = tex.header.format;
   const unk = tex.header.unk;
@@ -909,7 +909,7 @@ function convertTexDir(dir, opts = {}) {
       }
       let r;
       try {
-        r = convertTexBuffer(buf, { relPath: rel, preset, maxRgbaBytes, semantic: semanticFn(rel), scale });
+        r = convertTexBuffer(buf, { relPath: rel, preset, maxRgbaBytes, semantic: semanticFn(rel), scale, videoMaxWidth: opts.videoMaxWidth, videoPreset: opts.videoPreset });
       } catch (e) {
         stats.failed++;
         warnings.push(`${rel}: 转换失败，已保留原文件（${e.message}）`);
