@@ -57,6 +57,8 @@ function tunnelViaProxy(host, port, cb) {
     method: 'CONNECT',
     path: `${host}:${port}`,
     headers,
+    // 代理连接本身必须直连，不能再走全局 Agent 的代理回退
+    agent: new http.Agent({ keepAlive: false }),
   });
   req.setTimeout(DIRECT_TIMEOUT, () => req.destroy(new Error('Proxy CONNECT timed out')));
   req.once('error', (e) => cb(e));
@@ -68,6 +70,26 @@ function tunnelViaProxy(host, port, cb) {
     cb(null, socket);
   });
   req.end();
+}
+
+const proxyRouteHosts = new Set();
+
+/** 给当前下载任务设置“优先走代理”的 CDN 主机；其它主机保持直连优先 */
+function setRoutePlan(servers) {
+  proxyRouteHosts.clear();
+  for (const s of servers || []) {
+    const host = String((s && (s.Host || s.host)) || '').toLowerCase();
+    const route = String((s && (s.__route || s.route)) || '').toLowerCase();
+    if (host && route === 'proxy') proxyRouteHosts.add(host);
+  }
+}
+
+function clearRoutePlan() {
+  proxyRouteHosts.clear();
+}
+
+function routeFor(host) {
+  return proxyRouteHosts.has(String(host || '').toLowerCase()) ? 'proxy' : 'auto';
 }
 
 class DirectFirstHttpsAgent extends https.Agent {
@@ -82,6 +104,23 @@ class DirectFirstHttpsAgent extends https.Agent {
       if (timer) clearTimeout(timer);
       cb(err, socket);
     };
+    const route = routeFor(host);
+    if (route === 'proxy') {
+      // 排序选了代理：先走代理；代理挂了再回落直连，避免这条路线直接失败
+      tunnelViaProxy(host, port, (err, socket) => {
+        if (!err) {
+          const secure = tls.connect({ socket, servername: options.servername || host });
+          secure.once('secureConnect', () => finish(null, secure));
+          secure.once('error', (e) => { secure.destroy(); finish(e); });
+          return;
+        }
+        const direct = tls.connect({ ...options, host, port, servername: options.servername || host });
+        timer = setTimeout(() => direct.destroy(new Error('直连回退超时')), DIRECT_TIMEOUT);
+        direct.once('secureConnect', () => finish(null, direct));
+        direct.once('error', (e) => finish(e));
+      });
+      return;
+    }
     const direct = tls.connect({ ...options, host, port, servername: options.servername || host });
     const fallback = () => {
       if (settled) return;
@@ -115,6 +154,17 @@ class DirectFirstHttpAgent extends http.Agent {
       if (timer) clearTimeout(timer);
       cb(err, socket);
     };
+    if (routeFor(host) === 'proxy') {
+      // 排序选了代理：先走代理；代理挂了再回落直连
+      tunnelViaProxy(host, port, (err, socket) => {
+        if (!err) return finish(null, socket);
+        const direct = net.connect({ ...options, host, port });
+        timer = setTimeout(() => direct.destroy(new Error('直连回退超时')), DIRECT_TIMEOUT);
+        direct.once('connect', () => finish(null, direct));
+        direct.once('error', (e) => finish(e));
+      });
+      return;
+    }
     const direct = net.connect({ ...options, host, port });
     const fallback = () => {
       if (settled) return;
@@ -143,4 +193,5 @@ function installDirectFirstAgents() {
 }
 
 module.exports = { installDirectFirstAgents, parseProxy, currentProxy,
+  setRoutePlan, clearRoutePlan, routeFor,
 };

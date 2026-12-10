@@ -26,7 +26,7 @@ const RANK_FILE = path.join(config.CACHE_DIR, 'cdn-ranking.json');
 const HEALTH_FILE = path.join(config.CACHE_DIR, 'cdn-health.json');
 const DISK_TTL = 24 * 3600 * 1000; // 排序结果 24 小时内可直接用（网络变化走各自槽）
 const MEM_TTL = 10 * 60 * 1000;    // 进程内 10 分钟内不重复测
-const RANK_PROBE_VERSION = 3;      // 探测规则升级（双通道测速）后，旧缓存必须重测
+const RANK_PROBE_VERSION = 4;      // 探测规则升级（双通道测速 + 下载路线）后，旧缓存必须重测
 const FAIL_COOLDOWN = 5 * 60 * 1000; // 运行时判死的节点 5 分钟内排在最后
 const HEALTH_FAIL_COOLDOWN = 15 * 60 * 1000; // 连续失败的节点跨进程降权 15 分钟
 const HEALTH_KEEP_MS = 7 * 24 * 3600 * 1000; // 健康记录最多保留 7 天
@@ -210,7 +210,8 @@ function probeServer(server, { timeoutMs = 5000, sampleTimeoutMs = 1500, sampleB
         path: '/',
         method: 'GET',
         headers,
-        agent: false,
+        // 这里必须是“真直连”：不能用全局 Agent，否则排序里标了 proxy 的主机会把探测也带进代理
+        agent: new mod.Agent({ keepAlive: false }),
       }, (res) => {
         headersAt = process.hrtime.bigint();
         statusCode = res.statusCode;
@@ -256,7 +257,7 @@ function configuredProxy() {
 
 /**
  * 通过当前代理探测一次节点（只取 1 字节，延迟口径与直连的首字节接近）。
- * 这里主要用于设置页展示；直连失败时它也作为可用性兜底，下载仍然直连优先，失败才由 netagent 回退代理。
+ * 这里既用于设置页展示，也作为排序里“代理路线”的依据；下载时由 netagent 按节点路线分流。
  */
 function probeServerViaProxy(server, { timeoutMs = 5000 } = {}) {
   const host = server.Host || server.host;
@@ -359,6 +360,14 @@ function probeView(p, fallback) {
   };
 }
 
+/** 两条路都可用时，选实测延迟更低的那条；只有一条可用就用那条 */
+function chooseRoute(direct, proxy) {
+  if (direct.ok && proxy.ok) {
+    return (Number(proxy.latencyMs) || 0) < (Number(direct.latencyMs) || 0) ? 'proxy' : 'direct';
+  }
+  return proxy.ok ? 'proxy' : 'direct';
+}
+
 /** 按 tier + 最优通道延迟 + 吞吐排序，失败节点排最后；直连/代理两列都保留给设置页 */
 function rankResults(results, countryCode) {
   return results
@@ -387,6 +396,7 @@ function rankResults(results, countryCode) {
         error: ok ? null : (direct.error || proxy.error || 'fail'),
         direct,
         proxy,
+        route: chooseRoute(direct, proxy),
         provider: cls.provider,
         cluster: cls.cluster,
         region: cls.region,
@@ -457,7 +467,7 @@ function getJsonDirect(urlStr, timeoutMs = 6000) {
       path: u.pathname + u.search,
       method: 'GET',
       headers: { 'User-Agent': 'we-mpkg/2.0 (geo lookup)', Accept: 'application/json' },
-      agent: false,
+      agent: new mod.Agent({ keepAlive: false }),
     }, (res) => {
       const chunks = [];
       res.on('data', (c) => chunks.push(c));
@@ -852,6 +862,19 @@ async function getRanking(client, { force = false, onLog = () => {} } = {}) {
   return testRanking(client, { onLog });
 }
 
+/** 把排序里的路线选择带到 steam-user 的真实 server 对象上，netagent 靠 __route 分流 */
+function applyRouteHints(servers, ranking) {
+  const routes = new Map(((ranking && ranking.servers) || [])
+    .filter((s) => s && s.host)
+    .map((s) => [String(s.host).toLowerCase(), s.route || 'direct']));
+  for (const srv of servers || []) {
+    const route = routes.get(String(srv.Host || '').toLowerCase());
+    if (route === 'proxy') srv.__route = 'proxy';
+    else delete srv.__route;
+  }
+  return servers;
+}
+
 /** 按一份排序结果重排「当前真实 server 对象」，运行时/跨进程失败节点挪到最后 */
 function orderServers(servers, ranking) {
   const order = new Map(((ranking && ranking.servers) || []).map((s, i) => [s.host, i]));
@@ -877,6 +900,7 @@ function orderServers(servers, ranking) {
 async function getOrderedServers(client, { onLog = () => {} } = {}) {
   const ranking = await getRanking(client, { onLog });
   const servers = await fetchServers(client);
+  applyRouteHints(servers, ranking);
   return orderServers(servers, ranking);
 }
 
@@ -888,6 +912,7 @@ async function getCachedOrderedServers(client) {
   const entry = readRankingStore().networks[networkInfo().key];
   if (!entry || Number(entry.probeVersion) < RANK_PROBE_VERSION || !isFresh(entry, DISK_TTL)) return [];
   const servers = await fetchServers(client);
+  applyRouteHints(servers, entry);
   return orderServers(servers, entry);
 }
 

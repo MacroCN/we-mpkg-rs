@@ -74,7 +74,7 @@ private data class Upd(
     val urls: List<String> = emptyList(),
 )
 
-/** 测速结果的一行：直连和代理分开显示，下载排序仍以服务端排序为准 */
+/** 测速结果的一行：直连和代理分开显示，route 是服务端为下载选定的通道 */
 private data class CdnNodeRow(
     val host: String,
     val direct: String,
@@ -83,6 +83,7 @@ private data class CdnNodeRow(
     val proxyOk: Boolean,
     val proxyConfigured: Boolean,
     val anyOk: Boolean,
+    val route: String,
 )
 
 /** 设置：5 张分组卡；纯选项用行内下拉，只有复杂表单才进 Material3 底部面板 */
@@ -226,6 +227,7 @@ fun SettingsScreen(
                 proxyOk,
                 proxyConfigured,
                 directOk || proxyOk,
+                o.str("route").ifEmpty { "direct" },
             )
         }
         return r
@@ -317,7 +319,8 @@ fun SettingsScreen(
         String.format("%.1f MB · %d 个视频", cacheBytes / 1048576.0, cacheCount)
     }
     val cdnOk = cdnServers.count { it.anyOk }
-    val cdnSummary = if (cdnServers.isEmpty()) t("未测速","Not tested") else t("$cdnOk 个可用","$cdnOk available")
+    val cdnProxyRoutes = cdnServers.count { it.route == "proxy" && it.proxyOk }
+    val cdnSummary = if (cdnServers.isEmpty()) t("未测速","Not tested") else t("$cdnOk 个可用 · 代理分流 $cdnProxyRoutes","$cdnOk available · $cdnProxyRoutes via proxy")
     val themeSummary = when (themeMode) {
         "light" -> t("浅色","Light")
         "dark" -> t("深色","Dark")
@@ -961,7 +964,7 @@ fun SettingsScreen(
                     "cdn" -> {
                         SheetTitle(t("下载节点","Download nodes"))
                         Text(
-                            t("下载优先直连，直连失败再走代理；两列分别是直连和当前代理的测速延迟。","Downloads try direct first and fall back to the proxy; the two columns show direct and current-proxy latency."),
+                            t("两列分别是直连和当前代理的测速延迟；下载会按每台节点较快的通道分流。","The two columns show direct and current-proxy latency; downloads use the faster route for each node."),
                             color = Glass.InkFaint,
                             fontSize = 11.sp,
                         )
@@ -988,6 +991,7 @@ fun SettingsScreen(
                                         row.direct,
                                         color = if (row.directOk) Glass.Ok else Glass.Danger,
                                         fontSize = 12.sp,
+                                        fontWeight = if (row.route == "direct") FontWeight.SemiBold else FontWeight.Normal,
                                         textAlign = TextAlign.End,
                                         modifier = Modifier.width(62.dp).padding(start = 6.dp),
                                     )
@@ -999,6 +1003,7 @@ fun SettingsScreen(
                                             else -> Glass.InkFaint
                                         },
                                         fontSize = 12.sp,
+                                        fontWeight = if (row.route == "proxy") FontWeight.SemiBold else FontWeight.Normal,
                                         textAlign = TextAlign.End,
                                         modifier = Modifier.width(70.dp),
                                     )

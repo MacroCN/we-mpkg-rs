@@ -1774,11 +1774,24 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
     const none = dual.find((s) => s.host === 'none.example.com');
     assert.strictEqual(direct.direct.latencyMs, 120);
     assert.strictEqual(direct.proxy.ok, false);
+    assert.strictEqual(direct.route, 'direct', '直连更快时应选直连');
     assert.strictEqual(proxy.direct.ok, false);
     assert.strictEqual(proxy.proxy.latencyMs, 240);
+    assert.strictEqual(proxy.route, 'proxy', '代理更快时应选代理');
     assert.strictEqual(proxy.ok, true, '代理可用时节点应算可用');
     assert.strictEqual(none.proxy.configured, false, '未配置代理要能明确区分');
     assert.strictEqual(none.ok, false);
+  });
+
+  test('下载路由计划：proxy 节点进入代理分流，direct 节点保持直连优先', () => {
+    const na = require('../src/netagent');
+    na.setRoutePlan([
+      { Host: 'cdn.example.com', __route: 'proxy' },
+      { Host: 'direct.example.com', __route: 'direct' },
+    ]);
+    assert.strictEqual(na.routeFor('CDN.EXAMPLE.COM'), 'proxy');
+    assert.strictEqual(na.routeFor('direct.example.com'), 'auto');
+    na.clearRoutePlan();
   });
 
   test('网络指纹：相同网络匹配，排序文件不保存代理原文', () => {
@@ -1811,7 +1824,7 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
       assert.strictEqual(cdn.loadCached(), null, '旧探测规则生成的排序缓存必须失效，否则 403 节点会被当成可用');
       const entry = {
         testedAt: Date.now(),
-        probeVersion: 3,
+        probeVersion: 4,
         geo: { countryCode: 'CN' },
         network: net,
         servers: [{ host: 'b.example.com' }, { host: 'a.example.com' }],
