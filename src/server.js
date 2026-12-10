@@ -148,7 +148,7 @@ function guardRequest(req, res, u, pn) {
 }
 
 /** CDN 测速状态（页面轮询用） */
-let cdnTestState = { state: 'idle', startedAt: 0, finishedAt: 0, error: null, progress: null };
+let cdnTestState = { state: 'idle', startedAt: 0, finishedAt: 0, error: null, progress: null, network: null };
 
 /**
  * 启动时预热社区站登录的任务。
@@ -190,7 +190,7 @@ async function runCdnTest() {
   const steamjs = require('./steamjs');
   const token = steamjs.readToken();
   if (!token || !token.refreshToken) throw new Error('还没有登录 Steam，无法测速');
-  cdnTestState = { state: 'running', startedAt: Date.now(), finishedAt: 0, error: null, progress: null };
+  cdnTestState = { state: 'running', startedAt: Date.now(), finishedAt: 0, error: null, progress: null, network: cdn.networkInfo() };
   try {
     let data = null;
     const alive = await dlhub.pingHub(HUB_PORT, 800);
@@ -221,6 +221,7 @@ async function runCdnTest() {
       progress: null,
       testedAt: data.testedAt,
       geo: data.geo,
+      network: data.network || cdn.networkInfo(),
       servers: data.servers,
     };
     return cdnTestState;
@@ -233,10 +234,17 @@ async function runCdnTest() {
 /** 当前的节点排序：优先内存测速结果，其次磁盘缓存 */
 function currentRanking() {
   if (cdnTestState.servers) {
-    return { testedAt: cdnTestState.testedAt, geo: cdnTestState.geo, servers: cdnTestState.servers };
+    return {
+      testedAt: cdnTestState.testedAt,
+      geo: cdnTestState.geo,
+      network: cdnTestState.network || cdn.networkInfo(),
+      servers: cdnTestState.servers,
+    };
   }
   const cached = cdn.loadCached();
-  return cached ? { testedAt: cached.testedAt, geo: cached.geo, servers: cached.servers } : { testedAt: 0, geo: null, servers: [] };
+  return cached
+    ? { testedAt: cached.testedAt, geo: cached.geo, network: cached.network || cdn.networkInfo(), servers: cached.servers }
+    : { testedAt: 0, geo: null, network: cdn.networkInfo(), servers: [] };
 }
 
 /** 手机端登录会话状态（/api/login/*） */
@@ -596,8 +604,10 @@ const server = http.createServer(async (req, res) => {
     }
     if (pn === '/api/cdn/nodes') {
       const rank = currentRanking();
+      const hosts = (rank.servers || []).map((s) => s.host).filter(Boolean);
       return json(res, 200, {
         ...rank,
+        health: cdn.healthSnapshot(hosts),
         state: cdnTestState.state,
         error: cdnTestState.error,
         progress: cdnTestState.progress,
@@ -1023,12 +1033,17 @@ function start(port = config.PORT, opts = {}) {
           const token = steamjs.readToken();
           if (!token || !token.refreshToken) return;
           const cached = cdn.loadCached();
-          // 两小时内测过就不重复测（避免反复重启也一直占带宽）
-          if (cached && Date.now() - cached.testedAt < 2 * 3600 * 1000) {
+          // 两小时内测过、且网络指纹没变（没开关 UU/代理）就不重复测；
+          // 网络变了必须重测，否则旧排序会在新网络里继续把节点排错。
+          if (cached && Date.now() - cached.testedAt < 2 * 3600 * 1000 && cdn.matchesCurrentNetwork(cached)) {
             console.log(`  CDN 节点: 使用 ${Math.round((Date.now() - cached.testedAt) / 60000)} 分钟前的测速结果`);
             return;
           }
-          console.log('  CDN 节点: 开始启动测速…');
+          if (cached && !cdn.matchesCurrentNetwork(cached)) {
+            console.log(`  CDN 节点: 网络状态已变化，重新测速（${cdn.networkInfo().label}）`);
+          } else {
+            console.log('  CDN 节点: 开始启动测速…');
+          }
           const st = await runCdnTest();
           console.log(`  CDN 节点: 测速完成（${(st.servers || []).filter((s) => s.ok).length}/${(st.servers || []).length} 可用）`);
         } catch (e) {

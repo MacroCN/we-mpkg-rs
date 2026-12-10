@@ -1009,6 +1009,7 @@ async function diagnose(s) {
 
 function chunkOnce(s, chunk) {
   const steamjs = require('./steamjs');
+  const cdn = require('./cdn');
   return new Promise((resolve, reject) => {
     let tries = 0;
     let sameNode = 0;
@@ -1019,13 +1020,14 @@ function chunkOnce(s, chunk) {
       const server = s.picker && s.picker.next();
       if (!server) { clear(); return reject(lastErr || new Error('没有可用的内容服务器')); }
       dropIdleIfStale();
+      const t0 = Date.now();
       let settled = false;
       timer = setTimeout(() => {
         if (settled) return;
         settled = true;
         clear();
         // 弱网下长时间没回音 = 这个节点走不通，换一个接着来
-        if (s.picker) s.picker.fail(server);
+        if (s.picker) s.picker.fail(server, `timeout ${CHUNK_TIMEOUT_MS}ms`);
         tries += 1;
         if (tries < CHUNK_RETRY) return attempt();
         reject(new Error('内容分块下载超时（当前网络太慢）'));
@@ -1036,6 +1038,7 @@ function chunkOnce(s, chunk) {
         clear();
         lastChunkAt = Date.now();
         if (!err && data && data.length && (!chunk.sha || sha1Of(data) === chunk.sha)) {
+          cdn.recordSuccess(server.Host, { bytes: data.length, ms: Date.now() - t0 });
           resolve(data);
           return;
         }
@@ -1049,7 +1052,7 @@ function chunkOnce(s, chunk) {
         lastErr = err || new Error('内容分块校验失败（CDN 返回的数据不完整）');
         if (s.log) s.log(`分块重试：${server.Host || '?'} 失败（${lastErr.message}），换下一台节点`);
         // 数据对不上 sha 也算这台节点这一轮不行
-        if (s.picker) s.picker.fail(server);
+        if (s.picker) s.picker.fail(server, lastErr.message);
         tries += 1;
         if (tries < CHUNK_RETRY) return attempt();
         if (s.log) s.log(`分块彻底失败：${lastErr && lastErr.message}${lastErr && lastErr.eresult !== undefined ? ' EResult=' + lastErr.eresult : ''}`);

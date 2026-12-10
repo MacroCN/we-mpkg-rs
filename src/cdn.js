@@ -14,16 +14,23 @@
  */
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 const http = require('http');
 const https = require('https');
-const { config, ensureDirs } = require('./config');
+const { config, ensureDirs, effectiveProxy, systemNetInfo } = require('./config');
 const { writeJsonAtomic } = require('./atomic-file');
 
 const APP_ID = config.APP_ID || '431960';
 const RANK_FILE = path.join(config.CACHE_DIR, 'cdn-ranking.json');
-const DISK_TTL = 24 * 3600 * 1000; // 排序结果 24 小时内可直接用
+const HEALTH_FILE = path.join(config.CACHE_DIR, 'cdn-health.json');
+const DISK_TTL = 24 * 3600 * 1000; // 排序结果 24 小时内可直接用（网络变化会提前失效）
 const MEM_TTL = 10 * 60 * 1000;    // 进程内 10 分钟内不重复测
 const FAIL_COOLDOWN = 5 * 60 * 1000; // 运行时判死的节点 5 分钟内排在最后
+const HEALTH_FAIL_COOLDOWN = 15 * 60 * 1000; // 连续失败的节点跨进程降权 15 分钟
+const HEALTH_KEEP_MS = 7 * 24 * 3600 * 1000; // 健康记录最多保留 7 天
+const SPEED_SAMPLE_BYTES = Math.max(0, Math.min(512 * 1024,
+  parseInt(process.env.WE_MPKG_CDN_PROBE_BYTES || '65536', 10) || 0));
+const MIN_SPEED_SAMPLE_BYTES = 4096;
 
 /** 集群代码 → 大致地域（只用于「是否就近」的判断，不求精确） */
 const CLUSTER_REGION = {
@@ -87,6 +94,33 @@ function preferredClusters(countryCode) {
 }
 
 /**
+ * 当前网络指纹。排序结果绑定“代理 / VPN / Wi-Fi/移动网络”，
+ * 这样 UU 开关、系统代理切换后不会继续拿旧网络测出来的顺序用 24 小时。
+ * key 里只放哈希，不把带账号密码的代理字符串写进 cdn-ranking.json。
+ */
+function networkInfo() {
+  const net = typeof systemNetInfo === 'function' ? (systemNetInfo() || {}) : {};
+  const proxy = String(effectiveProxy() || '');
+  const transport = String(net.transport || '');
+  const vpn = !!net.vpn;
+  const key = crypto.createHash('sha256')
+    .update(`${proxy}\n${vpn ? 'vpn' : 'direct'}\n${transport}`)
+    .digest('hex')
+    .slice(0, 24);
+  const parts = [];
+  if (vpn) parts.push('VPN');
+  else if (transport) parts.push(transport);
+  if (proxy) parts.push('应用代理');
+  else parts.push('无应用代理');
+  return { key, vpn, transport, proxy: proxy ? 'configured' : '', label: parts.join(' / ') };
+}
+
+/** 磁盘里的排序是否属于当前网络；老版本没有 network 字段时视为失效，重新测一次 */
+function matchesCurrentNetwork(ranking) {
+  return !!(ranking && ranking.network && ranking.network.key && ranking.network.key === networkInfo().key);
+}
+
+/**
  * 给节点打 tier：越小越优先。
  *  - 客户端在国内：国内厂商/国内集群 = 0，港台新日韩 = 1，其它 = 2，欧美远端 = 3
  *  - 其它地区：按客户端国家对应的就近集群顺序排，越靠前越小
@@ -109,25 +143,55 @@ function tierOf(server, countryCode) {
   return pref.length + 1;
 }
 
-/** 单台节点测延迟：TLS/TCP 建连 + 首个响应字节。返回 { ok, latencyMs, error } */
-function probeServer(server, { timeoutMs = 5000 } = {}) {
+/**
+ * 单台节点测延迟与吞吐：TLS/TCP 建连 + 首个响应字节，再取一小段做速度样本。
+ * 只测延迟会被“延迟低但吞吐烂”的节点骗到；64KB 样本足够做排序惩罚，又不会把测速本身跑成下载。
+ */
+function probeServer(server, { timeoutMs = 5000, sampleTimeoutMs = 1500, sampleBytes = SPEED_SAMPLE_BYTES } = {}) {
   const host = server.Host || server.host;
   if (!host) return Promise.resolve({ ok: false, error: 'no host' });
   const secure = server.https_support === 'mandatory';
   const mod = secure ? https : http;
+  const want = Math.max(1024, Number(sampleBytes) || 0);
   const headers = {
     Host: server.vhost || host,
     'User-Agent': 'Valve/Steam HTTP Client 1.0',
     Connection: 'close',
-    Range: 'bytes=0-1023',
+    Range: want ? `bytes=0-${want - 1}` : 'bytes=0-1023',
   };
   return new Promise((resolve) => {
     let settled = false;
     const t0 = process.hrtime.bigint();
+    let headersAt = 0;
+    let statusCode = 0;
+    let firstByteAt = 0;
+    let received = 0;
+    let sampleTimer = null;
+    const clearSampleTimer = () => {
+      if (sampleTimer) {
+        clearTimeout(sampleTimer);
+        sampleTimer = null;
+      }
+    };
     const done = (v) => {
       if (settled) return;
       settled = true;
+      clearSampleTimer();
       resolve(v);
+    };
+    const finishOk = (status) => {
+      const now = process.hrtime.bigint();
+      const first = firstByteAt || now;
+      const sampleMs = Number(now - first) / 1e6;
+      const latencyMs = Number((headersAt || first) - t0) / 1e6;
+      const speedBps = received > 0 && sampleMs > 0 ? Math.round(received / (sampleMs / 1000)) : 0;
+      done({
+        ok: true,
+        latencyMs: Math.round(latencyMs),
+        speedBps,
+        sampleBytes: received,
+        status,
+      });
     };
     let req;
     try {
@@ -139,15 +203,39 @@ function probeServer(server, { timeoutMs = 5000 } = {}) {
         headers,
         agent: false,
       }, (res) => {
-        const ms = Number(process.hrtime.bigint() - t0) / 1e6;
-        res.resume();
-        done({ ok: true, latencyMs: Math.round(ms), status: res.statusCode });
+        headersAt = process.hrtime.bigint();
+        statusCode = res.statusCode;
+        // 响应头到了就算节点延迟可用；body 只采一小段速度，最多再等 1.5 秒
+        if (sampleTimeoutMs > 0) {
+          sampleTimer = setTimeout(() => {
+            finishOk(statusCode);
+            try { res.destroy(); } catch { /* ignore */ }
+          }, sampleTimeoutMs);
+          if (sampleTimer.unref) sampleTimer.unref();
+        }
+        res.on('data', (chunk) => {
+          if (!firstByteAt) firstByteAt = process.hrtime.bigint();
+          received += chunk.length;
+          if (want && received >= want) {
+            finishOk(statusCode);
+            try { res.destroy(); } catch { /* ignore */ }
+          }
+        });
+        res.on('end', () => finishOk(statusCode));
+        res.on('error', (e) => {
+          // 已经拿到响应头就按可用处理，body 中断不否定节点延迟
+          if (headersAt) finishOk(statusCode);
+          else done({ ok: false, error: e.message });
+        });
       });
     } catch (e) {
       return done({ ok: false, error: e.message });
     }
     req.setTimeout(timeoutMs, () => req.destroy(new Error(`timeout ${timeoutMs}ms`)));
-    req.on('error', (e) => done({ ok: false, error: e.message }));
+    req.on('error', (e) => {
+      if (headersAt) finishOk(statusCode);
+      else done({ ok: false, error: e.message });
+    });
     req.end();
   });
 }
@@ -157,7 +245,7 @@ async function probeAll(servers, { timeoutMs = 5000, concurrency = 6, onProgress
   const results = [];
   let idx = 0;
   let finished = 0;
-    const worker = async () => {
+  const worker = async () => {
     while (idx < servers.length) {
       const s = servers[idx++];
       let r = await probeServer(s, { timeoutMs });
@@ -178,12 +266,26 @@ async function probeAll(servers, { timeoutMs = 5000, concurrency = 6, onProgress
 /** tier 折算成毫秒惩罚：同等延迟下就近/国内节点优先，但慢太多就不该排前面 */
 const TIER_PENALTY_MS = 1200;
 
-/** 按 tier + 延迟排序，失败节点排最后 */
+/**
+ * 吞吐惩罚：64KB 样本只用来识别“延迟低但几乎不动”的节点。
+ * 10Mbps 约 30ms，1Mbps 约 300ms，0.1Mbps 约 3000ms；最多 4 秒，避免样本抖动直接判死。
+ */
+function speedPenaltyMs(speedBps) {
+  const bps = Number(speedBps) || 0;
+  if (bps <= 0) return 0;
+  return Math.min(4000, Math.round(300 * (131072 / bps)));
+}
+
+/** 按 tier + 延迟 + 吞吐排序，失败节点排最后 */
 function rankResults(results, countryCode) {
   return results
     .map((r) => {
       const cls = classifyHost(r.server.Host || r.server.host);
       const tier = tierOf(r.server, countryCode);
+      const speedBps = r.ok ? (Number(r.speedBps) || 0) : 0;
+      const speedPenalty = r.ok && (Number(r.sampleBytes) || 0) >= MIN_SPEED_SAMPLE_BYTES
+        ? speedPenaltyMs(speedBps)
+        : 0;
       return {
         host: r.server.Host || r.server.host,
         vhost: r.server.vhost || '',
@@ -191,13 +293,15 @@ function rankResults(results, countryCode) {
         https_support: r.server.https_support || '',
         ok: !!r.ok,
         latencyMs: r.ok ? r.latencyMs : null,
+        speedBps: r.ok ? speedBps : null,
+        sampleBytes: r.ok ? (Number(r.sampleBytes) || 0) : 0,
         error: r.ok ? null : (r.error || 'fail'),
         provider: cls.provider,
         cluster: cls.cluster,
         region: cls.region,
         domestic: cls.domestic,
         tier,
-        score: r.ok ? tier * TIER_PENALTY_MS + r.latencyMs : Number.MAX_SAFE_INTEGER,
+        score: r.ok ? tier * TIER_PENALTY_MS + r.latencyMs + speedPenalty : Number.MAX_SAFE_INTEGER,
       };
     })
     .sort((a, b) => a.score - b.score);
@@ -292,8 +396,124 @@ async function detectGeo({ timeoutMs = 6000 } = {}) {
 
 // ---------------- 排序结果的读写 ----------------
 
-let memory = null; // { at, geo, servers, testedAt }
+let memory = null; // { at, geo, servers, testedAt, network }
 const runtimeFailed = new Map(); // host → 时间戳
+
+/** 跨进程 CDN 健康记录：节点连续超时后，下次任务直接排到最后，不用再白撞 3 次 */
+let healthMemory = { mtimeMs: -1, data: null };
+let healthWriteTimer = null;
+
+function blankHealth() {
+  return { updatedAt: 0, hosts: {} };
+}
+
+function readHealth() {
+  try {
+    const st = fs.statSync(HEALTH_FILE);
+    if (healthMemory.data && healthMemory.mtimeMs === st.mtimeMs) return healthMemory.data;
+    const j = JSON.parse(fs.readFileSync(HEALTH_FILE, 'utf8'));
+    const data = j && j.hosts && typeof j.hosts === 'object' ? j : blankHealth();
+    healthMemory = { mtimeMs: st.mtimeMs, data };
+    return data;
+  } catch {
+    if (!healthMemory.data) healthMemory = { mtimeMs: -1, data: blankHealth() };
+    return healthMemory.data;
+  }
+}
+
+function pruneHealth(data) {
+  const cutoff = Date.now() - HEALTH_KEEP_MS;
+  for (const [host, e] of Object.entries(data.hosts || {})) {
+    const last = Math.max(Number(e && e.lastOkAt) || 0, Number(e && e.lastFailAt) || 0);
+    if (!last || last < cutoff) delete data.hosts[host];
+  }
+}
+
+function writeHealth() {
+  healthWriteTimer = null;
+  const data = healthMemory.data || blankHealth();
+  pruneHealth(data);
+  data.updatedAt = Date.now();
+  try {
+    ensureDirs();
+    writeJsonAtomic(HEALTH_FILE, data);
+    try { healthMemory.mtimeMs = fs.statSync(HEALTH_FILE).mtimeMs; } catch { /* ignore */ }
+  } catch { /* 健康记录写不进去不影响下载 */ }
+}
+
+function scheduleHealthWrite() {
+  if (healthWriteTimer) return;
+  healthWriteTimer = setTimeout(writeHealth, 1000);
+  if (healthWriteTimer.unref) healthWriteTimer.unref();
+}
+
+/** 下载成功后记一笔真实吞吐；失败记录只用于排序，不影响当前任务继续换点 */
+function recordSuccess(host, { bytes, ms } = {}) {
+  const h = String(host || '');
+  const n = Number(bytes) || 0;
+  const elapsed = Number(ms) || 0;
+  if (!h || elapsed <= 0) return;
+  const data = readHealth();
+  const e = data.hosts[h] || {};
+  e.okCount = (Number(e.okCount) || 0) + 1;
+  e.lastOkAt = Date.now();
+  if (n > 0) {
+    const instBps = Math.round(n / (elapsed / 1000));
+    e.lastBytes = n;
+    e.lastMs = Math.round(elapsed);
+    e.avgBps = e.avgBps ? Math.round(e.avgBps * 0.7 + instBps * 0.3) : instBps;
+  }
+  e.failStreak = 0;
+  data.hosts[h] = e;
+  runtimeFailed.delete(h);
+  scheduleHealthWrite();
+}
+
+function recordFailure(host, reason) {
+  const h = String(host || '');
+  if (!h) return;
+  const data = readHealth();
+  const e = data.hosts[h] || {};
+  e.failCount = (Number(e.failCount) || 0) + 1;
+  e.failStreak = (Number(e.failStreak) || 0) + 1;
+  e.lastFailAt = Date.now();
+  e.lastError = String(reason || 'fail').replace(/\s+/g, ' ').slice(0, 120);
+  data.hosts[h] = e;
+  scheduleHealthWrite();
+}
+
+function isHealthBad(host) {
+  const e = readHealth().hosts[String(host || '')];
+  if (!e || !e.failStreak || !e.lastFailAt) return false;
+  return Number(e.failStreak) >= 2 && Date.now() - Number(e.lastFailAt) < HEALTH_FAIL_COOLDOWN;
+}
+
+/** 真实下载长期明显偏慢（<1Mbps，至少 3 次成功样本）的节点，下次也先排后面 */
+function isHealthSlow(host) {
+  const e = readHealth().hosts[String(host || '')];
+  if (!e || Number(e.okCount) < 3 || !Number(e.avgBps)) return false;
+  if (Number(e.avgBps) >= 128 * 1024) return false;
+  return Date.now() - Number(e.lastOkAt || 0) < HEALTH_KEEP_MS;
+}
+
+/** 给 /api/cdn/nodes 和诊断用的精简健康快照，不返回 error 正文 */
+function healthSnapshot(hosts) {
+  const data = readHealth();
+  const out = {};
+  for (const host of hosts || []) {
+    const e = data.hosts[host];
+    if (!e) continue;
+    out[host] = {
+      okCount: Number(e.okCount) || 0,
+      failCount: Number(e.failCount) || 0,
+      failStreak: Number(e.failStreak) || 0,
+      avgBps: Number(e.avgBps) || 0,
+      lastOkAt: Number(e.lastOkAt) || 0,
+      lastFailAt: Number(e.lastFailAt) || 0,
+    };
+  }
+  return out;
+}
 
 function isFresh(file, ttl) {
   if (!file || !file.testedAt) return false;
@@ -318,9 +538,10 @@ function writeRankingFile(data) {
 }
 
 /** 运行时把某台节点判定为失败（5 分钟内排到最后） */
-function markFailed(host) {
+function markFailed(host, reason) {
   if (!host) return;
   runtimeFailed.set(String(host), Date.now());
+  recordFailure(host, reason);
 }
 
 function isRuntimeFailed(host) {
@@ -413,23 +634,32 @@ async function testRanking(client, { onLog = () => {}, onProgress = null, countr
   const probes = await probeAll(servers, { onProgress });
   const ranked = rankResults(probes, geo.countryCode);
   const okCount = ranked.filter((s) => s.ok).length;
-  onLog(`节点测速完成：${okCount}/${ranked.length} 可用，最快 ${ranked.find((s) => s.ok) ? `${ranked.find((s) => s.ok).host} ${ranked.find((s) => s.ok).latencyMs}ms` : '无'}`);
-  const data = { testedAt: Date.now(), geo, servers: ranked };
+  const network = networkInfo();
+  onLog(`节点测速完成：${okCount}/${ranked.length} 可用，网络 ${network.label}，最快 ${ranked.find((s) => s.ok) ? `${ranked.find((s) => s.ok).host} ${ranked.find((s) => s.ok).latencyMs}ms` : '无'}`);
+  const data = { testedAt: Date.now(), geo, network, servers: ranked };
   writeRankingFile(data);
-  memory = { at: Date.now(), geo: data.geo, servers: data.servers, testedAt: data.testedAt };
+  memory = { at: Date.now(), geo: data.geo, servers: data.servers, testedAt: data.testedAt, network };
   return data;
 }
 
 /**
- * 拿排序结果：内存 → 磁盘（24h 内）→ 现测。
+ * 拿排序结果：内存 → 磁盘（24h 内且网络一致）→ 现测。
+ * 网络指纹不一致时不能复用旧排序：UU/系统代理切换后，原来的“最快节点”可能已经不可达。
  */
 async function getRanking(client, { force = false, onLog = () => {} } = {}) {
   if (force) return testRanking(client, { onLog });
-  if (memory && Date.now() - memory.at < MEM_TTL) return memory;
+  const current = networkInfo();
+  if (memory && Date.now() - memory.at < MEM_TTL
+      && memory.network && memory.network.key === current.key) {
+    return memory;
+  }
   const disk = readRankingFile();
   if (disk && isFresh(disk, DISK_TTL)) {
-    memory = { at: Date.now(), geo: disk.geo || {}, servers: disk.servers, testedAt: disk.testedAt };
-    return memory;
+    if (disk.network && disk.network.key === current.key) {
+      memory = { at: Date.now(), geo: disk.geo || {}, servers: disk.servers, testedAt: disk.testedAt, network: disk.network };
+      return memory;
+    }
+    onLog(`网络状态已变化（${current.label}），重新测速 CDN 节点`);
   }
   return testRanking(client, { onLog });
 }
@@ -448,9 +678,12 @@ async function getOrderedServers(client, { onLog = () => {} } = {}) {
     if (ia !== ib) return ia - ib;
     return 0;
   });
-  // 运行时判死的挪到最后，但仍留在候选里（全挂了还能兜底）
-  const dead = sorted.filter((s) => isRuntimeFailed(s.Host));
-  const alive = sorted.filter((s) => !isRuntimeFailed(s.Host));
+  // 运行时判死 + 跨进程连续失败/长期偏慢的挪到最后，但仍留在候选里（全挂了还能兜底）
+  const bad = new Set(servers
+    .filter((s) => isHealthBad(s.Host) || isHealthSlow(s.Host))
+    .map((s) => s.Host));
+  const dead = sorted.filter((s) => isRuntimeFailed(s.Host) || bad.has(s.Host));
+  const alive = sorted.filter((s) => !isRuntimeFailed(s.Host) && !bad.has(s.Host));
   return alive.concat(dead);
 }
 
@@ -484,10 +717,10 @@ class ServerPicker {
   }
 
   /** 本轮失败：标记该节点，后面的请求自然落到下一台 */
-  fail(server) {
+  fail(server, reason) {
     if (!server || !server.Host) return;
     this.failed.add(String(server.Host));
-    markFailed(server.Host);
+    markFailed(server.Host, reason);
   }
 
   reset() {
@@ -499,5 +732,7 @@ module.exports = {
   APP_ID,
   classifyHost, tierOf, rankResults, testRanking, getOrderedServers,
   loadCached: readRankingFile, releaseIdleSockets,
+  networkInfo, matchesCurrentNetwork, healthSnapshot,
+  recordSuccess,
   ServerPicker,
 };

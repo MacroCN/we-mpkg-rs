@@ -505,9 +505,11 @@ async function downloadFileResumable(client, fileManifest, target, opts = {}) {
         const server = picker.next();
         if (!server) break;
         dropIdleIfStale();
+        const t0 = Date.now();
         const res = await new Promise((resolve) => {
           client.downloadChunk(APP_ID, DEPOT_ID, c.sha, server, (err, data) => resolve({ err, data }));
         });
+        const elapsedMs = Date.now() - t0;
         lastChunkAt = Date.now();
         if (!res.err && res.data) {
           // CDN 返回短块/长块时绝不能写进文件：否则会留下空洞或错位，
@@ -515,9 +517,12 @@ async function downloadFileResumable(client, fileManifest, target, opts = {}) {
           if (res.data.length !== Number(c.size)) {
             lastErr = new Error(`分块长度不一致：期望 ${c.size}，实际 ${res.data.length}`);
             onLog(`分块长度异常：${server.Host || '?'} 返回 ${res.data.length}/${c.size} B，换下一台节点`);
-            picker.fail(server);
+            picker.fail(server, lastErr.message);
             continue;
           }
+          // 真实下载吞吐比测速首字节更能识别“延迟低但几乎不动”的节点，
+          // 成功一次也会清掉跨进程健康记录里的连续失败。
+          cdn.recordSuccess(server.Host, { bytes: res.data.length, ms: elapsedMs });
           await writeChunk(c, res.data);
           doneOffsets.add(chunkOffset(c));
           verifiedOffsets.add(chunkOffset(c));
@@ -539,7 +544,7 @@ async function downloadFileResumable(client, fileManifest, target, opts = {}) {
         // 任何失败（含 Request timed out）都算这台节点这一轮不行：换排序里的下一台，
         // 而不是对着同一个节点重试到整份文件失败。
         onLog(`分块重试：${server.Host || '?'} 失败（${(res.err && res.err.message) || '无数据'}），换下一台节点`);
-        picker.fail(server);
+        picker.fail(server, (res.err && res.err.message) || '无数据');
         if (!picker.alive().length) await new Promise((r) => setTimeout(r, 300));
       }
       throw new Error(`分块 ${c.sha} 下载失败: ${lastErr ? lastErr.message : '未知错误'}`);
@@ -639,12 +644,15 @@ async function getManifestWithFailover(client, manifestId, orderedServers, { onL
     const t0 = Date.now();
     try {
       const m = await getManifestFrom(client, manifestId, server);
-      onLog(`manifest 已取回（${server.Host}，${Date.now() - t0}ms）`);
+      const ms = Date.now() - t0;
+      // manifest 成功也清掉该节点的连续失败；不把 manifest 字节算进吞吐均值
+      cdn.recordSuccess(server.Host, { ms });
+      onLog(`manifest 已取回（${server.Host}，${ms}ms）`);
       return m;
     } catch (err) {
       lastErr = err;
       onLog(`manifest 节点 ${server.Host} 失败（${Date.now() - t0}ms）：${err.message}，按测速顺序换下一台`);
-      picker.fail(server);
+      picker.fail(server, err.message);
     }
   }
   throw lastErr || new Error('取 manifest 失败：没有可用节点');

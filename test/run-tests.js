@@ -1750,6 +1750,21 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
       { server: { Host: 'cache10-hkg1.steamcontent.com' }, ok: true, latencyMs: 600 },
     ], 'CN');
     assert.strictEqual(ranked2[0].host, 'alibaba.cdn.steampipe.steamcontent.com');
+    // 吞吐样本足够时，低延迟但几乎不动的节点要被压后
+    const ranked3 = cdn.rankResults([
+      { server: { Host: 'alibaba.cdn.steampipe.steamcontent.com' }, ok: true, latencyMs: 300, speedBps: 13107, sampleBytes: 65536 },
+      { server: { Host: 'cache10-hkg1.steamcontent.com' }, ok: true, latencyMs: 600, speedBps: 1310720, sampleBytes: 65536 },
+    ], 'CN');
+    assert.strictEqual(ranked3[0].host, 'cache10-hkg1.steamcontent.com', '0.1Mbps 的阿里节点不该压过 10Mbps 的香港节点');
+  });
+
+  test('网络指纹：相同网络匹配，排序文件不保存代理原文', () => {
+    const n = cdn.networkInfo();
+    assert.ok(n.key && n.key.length >= 16);
+    assert.strictEqual(cdn.matchesCurrentNetwork({ network: n }), true);
+    assert.strictEqual(cdn.matchesCurrentNetwork({ network: { key: 'different' } }), false);
+    assert.ok(!JSON.stringify(n).includes('http://'), '网络指纹里不应出现代理 URL');
+    assert.ok(!JSON.stringify(n).includes('https://'), '网络指纹里不应出现代理 URL');
   });
 
   test('失败换点：按排序依次换，全部失败后自动重置再来一轮', () => {
