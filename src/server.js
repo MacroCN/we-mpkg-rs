@@ -231,20 +231,21 @@ async function runCdnTest() {
   }
 }
 
-/** 当前的节点排序：优先内存测速结果，其次磁盘缓存 */
+/** 当前的节点排序：优先当前网络的内存测速结果，其次当前网络的磁盘缓存 */
 function currentRanking() {
-  if (cdnTestState.servers) {
+  const nowNet = cdn.networkInfo();
+  if (cdnTestState.servers && cdnTestState.network && cdnTestState.network.key === nowNet.key) {
     return {
       testedAt: cdnTestState.testedAt,
       geo: cdnTestState.geo,
-      network: cdnTestState.network || cdn.networkInfo(),
+      network: cdnTestState.network,
       servers: cdnTestState.servers,
     };
   }
   const cached = cdn.loadCached();
   return cached
-    ? { testedAt: cached.testedAt, geo: cached.geo, network: cached.network || cdn.networkInfo(), servers: cached.servers }
-    : { testedAt: 0, geo: null, network: cdn.networkInfo(), servers: [] };
+    ? { testedAt: cached.testedAt, geo: cached.geo, network: cached.network || nowNet, servers: cached.servers }
+    : { testedAt: 0, geo: null, network: nowNet, servers: [] };
 }
 
 /** 手机端登录会话状态（/api/login/*） */
@@ -1033,17 +1034,12 @@ function start(port = config.PORT, opts = {}) {
           const token = steamjs.readToken();
           if (!token || !token.refreshToken) return;
           const cached = cdn.loadCached();
-          // 两小时内测过、且网络指纹没变（没开关 UU/代理）就不重复测；
-          // 网络变了必须重测，否则旧排序会在新网络里继续把节点排错。
-          if (cached && Date.now() - cached.testedAt < 2 * 3600 * 1000 && cdn.matchesCurrentNetwork(cached)) {
-            console.log(`  CDN 节点: 使用 ${Math.round((Date.now() - cached.testedAt) / 60000)} 分钟前的测速结果`);
+          // 两小时内测过、且就是当前网络（UU/直连各自有槽）就复用，不重复测。
+          if (cached && Date.now() - cached.testedAt < 2 * 3600 * 1000) {
+            console.log(`  CDN 节点: 使用 ${Math.round((Date.now() - cached.testedAt) / 60000)} 分钟前的测速结果（${cdn.networkInfo().label}）`);
             return;
           }
-          if (cached && !cdn.matchesCurrentNetwork(cached)) {
-            console.log(`  CDN 节点: 网络状态已变化，重新测速（${cdn.networkInfo().label}）`);
-          } else {
-            console.log('  CDN 节点: 开始启动测速…');
-          }
+          console.log(`  CDN 节点: 当前网络（${cdn.networkInfo().label}）没有测速缓存，开始测速…`);
           const st = await runCdnTest();
           console.log(`  CDN 节点: 测速完成（${(st.servers || []).filter((s) => s.ok).length}/${(st.servers || []).length} 可用）`);
         } catch (e) {

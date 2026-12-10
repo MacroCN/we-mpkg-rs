@@ -149,7 +149,7 @@ async function runJob(job, hooks = {}) {
         bytes: p.bytesDownloaded,
         total: p.totalSizeBytes,
         currentFile: p.currentFile,
-        detail: p.currentFile ? `下载 ${p.currentFile}` : '下载中',
+        detail: p.detail || (p.currentFile ? `下载 ${p.currentFile}` : '下载中'),
       });
     },
   });

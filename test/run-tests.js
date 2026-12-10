@@ -1767,6 +1767,45 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
     assert.ok(!JSON.stringify(n).includes('https://'), '网络指纹里不应出现代理 URL');
   });
 
+  await testAsync('排序缓存按网络分槽：切换网络时只读当前网络槽，不误用别的网络', async () => {
+    const rankFile = path.join(require('../src/config').config.CACHE_DIR, 'cdn-ranking.json');
+    let backup = null;
+    try { backup = fs.readFileSync(rankFile); } catch { /* 没有旧缓存 */ }
+    try {
+      const net = cdn.networkInfo();
+      fs.mkdirSync(path.dirname(rankFile), { recursive: true });
+      const entry = {
+        testedAt: Date.now(),
+        geo: { countryCode: 'CN' },
+        network: net,
+        servers: [{ host: 'b.example.com' }, { host: 'a.example.com' }],
+      };
+      fs.writeFileSync(rankFile, JSON.stringify({
+        version: 2,
+        networks: {
+          [net.key]: entry,
+          other: {
+            testedAt: Date.now(),
+            geo: { countryCode: 'US' },
+            network: { key: 'other', label: 'other' },
+            servers: [{ host: 'a.example.com' }, { host: 'b.example.com' }],
+          },
+        },
+      }));
+      const client = {
+        cellID: 0,
+        _apiRequest: async () => ({ response: { servers: [{ Host: 'a.example.com' }, { Host: 'b.example.com' }] } }),
+      };
+      const ordered = await cdn.getCachedOrderedServers(client);
+      assert.deepStrictEqual(ordered.map((s) => s.Host), ['b.example.com', 'a.example.com'], '应按当前网络槽排序，不能拿 other 槽的顺序');
+    } finally {
+      try {
+        if (backup) fs.writeFileSync(rankFile, backup);
+        else fs.rmSync(rankFile, { force: true });
+      } catch { /* ignore */ }
+    }
+  });
+
   test('失败换点：按排序依次换，全部失败后自动重置再来一轮', () => {
     const a = { Host: 'a' };
     const b = { Host: 'b' };
@@ -1779,6 +1818,17 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
     const again = picker.next();
     assert.ok(again === a || again === b, '全部判死后要能重置再试');
     assert.strictEqual(picker.rounds, 1);
+  });
+
+  test('切换网络后 picker 可按新排序重排，并给之前失败的节点一次机会', () => {
+    const a = { Host: 'a' };
+    const b = { Host: 'b' };
+    const picker = new cdn.ServerPicker([a, b]);
+    picker.fail(a);
+    picker.reorder([b, a]);
+    assert.strictEqual(picker.next(), b);
+    picker.fail(b);
+    assert.strictEqual(picker.next(), a, '重排后失败记录应清空，旧节点可再次尝试');
   });
 
   await testAsync('CDN 守卫不会在 keep-alive 的 socket 上累积 data 监听器', async () => {
@@ -3150,6 +3200,15 @@ await testAsync('cachegc：临时目录 / 着色器缓存 / 续转计划 / 日�
   const busyLog = path.join(logDir, 'node.log');
   fs.writeFileSync(busyLog, `head\n${'x'.repeat(2 * 1024 * 1024)}`);
 
+  // manifest 缓存：40 天前的按天数额度清掉，最近的保留
+  const manifestDir = path.join(cacheDir, 'manifests');
+  fs.mkdirSync(manifestDir, { recursive: true });
+  const oldManifest = path.join(manifestDir, '111.json');
+  const newManifest = path.join(manifestDir, '222.json');
+  fs.writeFileSync(oldManifest, '{}');
+  fs.writeFileSync(newManifest, '{}');
+  fs.utimesSync(oldManifest, at(40 * DAY), at(40 * DAY));
+
   const r = cachegc.run({
     cacheDir, logDir, logger: () => {},
     tempMaxAgeMs: 3 * DAY, tempKeepNewest: 1,
@@ -3169,6 +3228,8 @@ await testAsync('cachegc：临时目录 / 着色器缓存 / 续转计划 / 日�
   assert.ok(!fs.existsSync(path.join(planRoot, 'evictByShortStamp')), '名额外的计划：指纹超 3 天就该清，不受 30 天线约束');
   const left = fs.readdirSync(planRoot).length;
   assert.strictEqual(left, 9, `pack-plan 应剩 9 份（8 新 + 1 靠指纹保住），实际 ${left}`);
+  assert.ok(!fs.existsSync(oldManifest), '超过 30 天的 manifest 缓存应清掉');
+  assert.ok(fs.existsSync(newManifest), '新 manifest 缓存要保留');
   assert.ok(fs.statSync(quietLog).size < 1024 * 1024, '静默的大日志应被截尾');
   assert.strictEqual(fs.statSync(busyLog).size, 2 * 1024 * 1024 + 5, '正在写的日志不能动');
   assert.strictEqual(r.logs.skipped, 1, '正在写的日志应记为跳过');

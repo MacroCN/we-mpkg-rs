@@ -320,6 +320,7 @@ function normalizeServer(srv) {
     Host: srv.host || srv.Host,
     vhost: srv.vhost,
     https_support: srv.https_support,
+    usetokenauth: srv.usetokenauth,
   };
 }
 
@@ -397,31 +398,60 @@ async function detectGeo({ timeoutMs = 6000 } = {}) {
 // ---------------- 排序结果的读写 ----------------
 
 let memory = null; // { at, geo, servers, testedAt, network }
-const runtimeFailed = new Map(); // host → 时间戳
+const runtimeFailed = new Map(); // `${networkKey}:${host}` → 时间戳
 
-/** 跨进程 CDN 健康记录：节点连续超时后，下次任务直接排到最后，不用再白撞 3 次 */
+function runtimeFailedKey(host) {
+  return `${networkInfo().key}:${String(host || '')}`;
+}
+
+/** 跨进程 CDN 健康记录：按网络分开，避免 UU 下的超时把直连节点也拉黑 */
 let healthMemory = { mtimeMs: -1, data: null };
 let healthWriteTimer = null;
 
-function blankHealth() {
+function blankHealthNetwork() {
   return { updatedAt: 0, hosts: {} };
 }
 
-function readHealth() {
+function blankHealthStore() {
+  return { version: 2, networks: {} };
+}
+
+function normalizeHealthStore(j) {
+  if (j && j.version === 2 && j.networks && typeof j.networks === 'object') {
+    return { version: 2, networks: j.networks };
+  }
+  // 兼容 beta.2 的全网共用格式：老数据归到当前网络，下一次换网后自然分开。
+  if (j && j.hosts && typeof j.hosts === 'object') {
+    return {
+      version: 2,
+      networks: { [networkInfo().key]: { updatedAt: Number(j.updatedAt) || 0, hosts: j.hosts } },
+    };
+  }
+  return blankHealthStore();
+}
+
+function readHealthStore() {
   try {
     const st = fs.statSync(HEALTH_FILE);
     if (healthMemory.data && healthMemory.mtimeMs === st.mtimeMs) return healthMemory.data;
-    const j = JSON.parse(fs.readFileSync(HEALTH_FILE, 'utf8'));
-    const data = j && j.hosts && typeof j.hosts === 'object' ? j : blankHealth();
+    const data = normalizeHealthStore(JSON.parse(fs.readFileSync(HEALTH_FILE, 'utf8')));
     healthMemory = { mtimeMs: st.mtimeMs, data };
     return data;
   } catch {
-    if (!healthMemory.data) healthMemory = { mtimeMs: -1, data: blankHealth() };
+    if (!healthMemory.data) healthMemory = { mtimeMs: -1, data: blankHealthStore() };
     return healthMemory.data;
   }
 }
 
-function pruneHealth(data) {
+/** 当前网络槽；不同 VPN/直连互不影响 */
+function currentHealth() {
+  const store = readHealthStore();
+  const key = networkInfo().key;
+  if (!store.networks[key]) store.networks[key] = blankHealthNetwork();
+  return { store, key, data: store.networks[key] };
+}
+
+function pruneHealthNetwork(data) {
   const cutoff = Date.now() - HEALTH_KEEP_MS;
   for (const [host, e] of Object.entries(data.hosts || {})) {
     const last = Math.max(Number(e && e.lastOkAt) || 0, Number(e && e.lastFailAt) || 0);
@@ -429,14 +459,24 @@ function pruneHealth(data) {
   }
 }
 
+function pruneHealthStore(store) {
+  for (const data of Object.values(store.networks || {})) pruneHealthNetwork(data);
+  const entries = Object.entries(store.networks || {})
+    .filter(([, data]) => data && Object.keys(data.hosts || {}).length)
+    .sort((a, b) => Number(b[1].updatedAt) - Number(a[1].updatedAt))
+    .slice(0, 6);
+  store.networks = Object.fromEntries(entries);
+}
+
 function writeHealth() {
   healthWriteTimer = null;
-  const data = healthMemory.data || blankHealth();
-  pruneHealth(data);
-  data.updatedAt = Date.now();
+  const store = healthMemory.data || blankHealthStore();
+  pruneHealthStore(store);
+  store.version = 2;
+  store.updatedAt = Date.now();
   try {
     ensureDirs();
-    writeJsonAtomic(HEALTH_FILE, data);
+    writeJsonAtomic(HEALTH_FILE, store);
     try { healthMemory.mtimeMs = fs.statSync(HEALTH_FILE).mtimeMs; } catch { /* ignore */ }
   } catch { /* 健康记录写不进去不影响下载 */ }
 }
@@ -452,8 +492,9 @@ function recordSuccess(host, { bytes, ms } = {}) {
   const h = String(host || '');
   const n = Number(bytes) || 0;
   const elapsed = Number(ms) || 0;
-  if (!h || elapsed <= 0) return;
-  const data = readHealth();
+  // 测试桩/本地服务的伪主机（a、b、fake）不写真实缓存，避免污染用户网络槽
+  if (!h || !h.includes('.') || elapsed <= 0) return;
+  const { store, key, data } = currentHealth();
   const e = data.hosts[h] || {};
   e.okCount = (Number(e.okCount) || 0) + 1;
   e.lastOkAt = Date.now();
@@ -465,32 +506,36 @@ function recordSuccess(host, { bytes, ms } = {}) {
   }
   e.failStreak = 0;
   data.hosts[h] = e;
-  runtimeFailed.delete(h);
+  data.updatedAt = Date.now();
+  store.networks[key] = data;
+  runtimeFailed.delete(`${key}:${h}`);
   scheduleHealthWrite();
 }
 
 function recordFailure(host, reason) {
   const h = String(host || '');
-  if (!h) return;
-  const data = readHealth();
+  if (!h || !h.includes('.')) return;
+  const { store, key, data } = currentHealth();
   const e = data.hosts[h] || {};
   e.failCount = (Number(e.failCount) || 0) + 1;
   e.failStreak = (Number(e.failStreak) || 0) + 1;
   e.lastFailAt = Date.now();
   e.lastError = String(reason || 'fail').replace(/\s+/g, ' ').slice(0, 120);
   data.hosts[h] = e;
+  data.updatedAt = Date.now();
+  store.networks[key] = data;
   scheduleHealthWrite();
 }
 
 function isHealthBad(host) {
-  const e = readHealth().hosts[String(host || '')];
+  const e = currentHealth().data.hosts[String(host || '')];
   if (!e || !e.failStreak || !e.lastFailAt) return false;
   return Number(e.failStreak) >= 2 && Date.now() - Number(e.lastFailAt) < HEALTH_FAIL_COOLDOWN;
 }
 
 /** 真实下载长期明显偏慢（<1Mbps，至少 3 次成功样本）的节点，下次也先排后面 */
 function isHealthSlow(host) {
-  const e = readHealth().hosts[String(host || '')];
+  const e = currentHealth().data.hosts[String(host || '')];
   if (!e || Number(e.okCount) < 3 || !Number(e.avgBps)) return false;
   if (Number(e.avgBps) >= 128 * 1024) return false;
   return Date.now() - Number(e.lastOkAt || 0) < HEALTH_KEEP_MS;
@@ -498,7 +543,7 @@ function isHealthSlow(host) {
 
 /** 给 /api/cdn/nodes 和诊断用的精简健康快照，不返回 error 正文 */
 function healthSnapshot(hosts) {
-  const data = readHealth();
+  const data = currentHealth().data;
   const out = {};
   for (const host of hosts || []) {
     const e = data.hosts[host];
@@ -520,35 +565,70 @@ function isFresh(file, ttl) {
   return Date.now() - file.testedAt < ttl;
 }
 
-function readRankingFile() {
+/** 排序缓存按网络指纹分槽：UU 下和直连下各保留一份，切网时不用重测 */
+function emptyRankingStore() {
+  return { version: 2, networks: {} };
+}
+
+function normalizeRankingStore(j) {
+  if (j && j.version === 2 && j.networks && typeof j.networks === 'object') {
+    return { version: 2, networks: j.networks };
+  }
+  // 兼容 beta.2 的单网络格式；更早没有 network 字段的旧缓存直接丢弃。
+  if (j && Array.isArray(j.servers) && j.testedAt && j.network && j.network.key) {
+    return { version: 2, networks: { [j.network.key]: j } };
+  }
+  return emptyRankingStore();
+}
+
+function readRankingStore() {
   try {
-    const j = JSON.parse(fs.readFileSync(RANK_FILE, 'utf8'));
-    if (!j || !Array.isArray(j.servers) || !j.testedAt) return null;
-    return j;
+    return normalizeRankingStore(JSON.parse(fs.readFileSync(RANK_FILE, 'utf8')));
   } catch {
-    return null;
+    return emptyRankingStore();
   }
 }
 
+/** loadCached 给启动/API 用：只返回当前网络的排序 */
+function readRankingFile() {
+  const entry = readRankingStore().networks[networkInfo().key];
+  return entry && Array.isArray(entry.servers) && entry.testedAt ? entry : null;
+}
+
+function pruneRankingStore(store) {
+  const cutoff = Date.now() - 30 * 24 * 3600 * 1000;
+  const entries = Object.entries(store.networks || {});
+  const kept = entries
+    .filter(([, e]) => e && Number(e.testedAt) > cutoff)
+    .sort((a, b) => Number(b[1].testedAt) - Number(a[1].testedAt))
+    .slice(0, 6);
+  store.networks = Object.fromEntries(kept);
+}
+
 function writeRankingFile(data) {
+  if (!data || !data.network || !data.network.key) return;
   try {
     ensureDirs();
-    writeJsonAtomic(RANK_FILE, data);
+    const store = readRankingStore();
+    store.networks[data.network.key] = data;
+    pruneRankingStore(store);
+    writeJsonAtomic(RANK_FILE, store);
   } catch { /* 写不进去也不影响本次运行 */ }
 }
 
-/** 运行时把某台节点判定为失败（5 分钟内排到最后） */
+/** 运行时把某台节点判定为失败（5 分钟内排到最后）；同样按网络隔离 */
 function markFailed(host, reason) {
   if (!host) return;
-  runtimeFailed.set(String(host), Date.now());
+  runtimeFailed.set(runtimeFailedKey(host), Date.now());
   recordFailure(host, reason);
 }
 
 function isRuntimeFailed(host) {
-  const t = runtimeFailed.get(String(host));
+  const key = runtimeFailedKey(host);
+  const t = runtimeFailed.get(key);
   if (!t) return false;
   if (Date.now() - t > FAIL_COOLDOWN) {
-    runtimeFailed.delete(String(host));
+    runtimeFailed.delete(key);
     return false;
   }
   return true;
@@ -643,8 +723,8 @@ async function testRanking(client, { onLog = () => {}, onProgress = null, countr
 }
 
 /**
- * 拿排序结果：内存 → 磁盘（24h 内且网络一致）→ 现测。
- * 网络指纹不一致时不能复用旧排序：UU/系统代理切换后，原来的“最快节点”可能已经不可达。
+ * 拿排序结果：内存 → 当前网络的磁盘槽（24h 内）→ 现测。
+ * 每个网络各存一份，UU/代理切换时优先复用直连槽，避免刚好在切网时重新测速。
  */
 async function getRanking(client, { force = false, onLog = () => {} } = {}) {
   if (force) return testRanking(client, { onLog });
@@ -653,25 +733,18 @@ async function getRanking(client, { force = false, onLog = () => {} } = {}) {
       && memory.network && memory.network.key === current.key) {
     return memory;
   }
-  const disk = readRankingFile();
+  const disk = readRankingStore().networks[current.key];
   if (disk && isFresh(disk, DISK_TTL)) {
-    if (disk.network && disk.network.key === current.key) {
-      memory = { at: Date.now(), geo: disk.geo || {}, servers: disk.servers, testedAt: disk.testedAt, network: disk.network };
-      return memory;
-    }
-    onLog(`网络状态已变化（${current.label}），重新测速 CDN 节点`);
+    memory = { at: Date.now(), geo: disk.geo || {}, servers: disk.servers, testedAt: disk.testedAt, network: disk.network || current };
+    return memory;
   }
+  onLog(`没有当前网络（${current.label}）的可用测速缓存，重新测速 CDN 节点`);
   return testRanking(client, { onLog });
 }
 
-/**
- * 给下载层用：返回「已登录 client 现取的真实 server 对象」，按排序结果重排。
- * 用现取对象而不是磁盘里的副本，是为了保留 steam-user 需要的字段（vhost/type/cell 等）。
- */
-async function getOrderedServers(client, { onLog = () => {} } = {}) {
-  const ranking = await getRanking(client, { onLog });
-  const servers = await fetchServers(client);
-  const order = new Map((ranking.servers || []).map((s, i) => [s.host, i]));
+/** 按一份排序结果重排「当前真实 server 对象」，运行时/跨进程失败节点挪到最后 */
+function orderServers(servers, ranking) {
+  const order = new Map(((ranking && ranking.servers) || []).map((s, i) => [s.host, i]));
   const sorted = servers.slice().sort((a, b) => {
     const ia = order.has(a.Host) ? order.get(a.Host) : 9999;
     const ib = order.has(b.Host) ? order.get(b.Host) : 9999;
@@ -685,6 +758,27 @@ async function getOrderedServers(client, { onLog = () => {} } = {}) {
   const dead = sorted.filter((s) => isRuntimeFailed(s.Host) || bad.has(s.Host));
   const alive = sorted.filter((s) => !isRuntimeFailed(s.Host) && !bad.has(s.Host));
   return alive.concat(dead);
+}
+
+/**
+ * 给下载层用：返回「已登录 client 现取的真实 server 对象」，按排序结果重排。
+ * 用现取对象而不是磁盘里的副本，是为了保留 steam-user 需要的字段（vhost/type/cell 等）。
+ */
+async function getOrderedServers(client, { onLog = () => {} } = {}) {
+  const ranking = await getRanking(client, { onLog });
+  const servers = await fetchServers(client);
+  return orderServers(servers, ranking);
+}
+
+/**
+ * 网络切换时用：只读当前网络的磁盘排序，不测速；仍需要向 client 取一次真实 server 对象。
+ * 没有缓存时返回空数组，由调用方沿用原顺序。
+ */
+async function getCachedOrderedServers(client) {
+  const entry = readRankingStore().networks[networkInfo().key];
+  if (!entry || !isFresh(entry, DISK_TTL)) return [];
+  const servers = await fetchServers(client);
+  return orderServers(servers, entry);
 }
 
 /** 下载用的节点选择器：严格按排序走，失败自动换下一台，全挂一轮后重置再来 */
@@ -723,6 +817,14 @@ class ServerPicker {
     markFailed(server.Host, reason);
   }
 
+  /** 换网络后按新排序重排；已经失败的节点也清掉，给新线路一次机会 */
+  reorder(servers) {
+    if (!Array.isArray(servers) || !servers.length) return;
+    this.servers = servers.slice();
+    this.failed.clear();
+    this.cursor = 0;
+  }
+
   reset() {
     this.failed.clear();
   }
@@ -731,6 +833,7 @@ class ServerPicker {
 module.exports = {
   APP_ID,
   classifyHost, tierOf, rankResults, testRanking, getOrderedServers,
+  getCachedOrderedServers,
   loadCached: readRankingFile, releaseIdleSockets,
   networkInfo, matchesCurrentNetwork, healthSnapshot,
   recordSuccess,

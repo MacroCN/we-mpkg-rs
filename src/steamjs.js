@@ -19,11 +19,14 @@ const netagent = require('./netagent');
 const securestore = require('./securestore');
 const cdn = require('./cdn');
 const logsafe = require('./logsafe');
+const { writeJsonAtomic } = require('./atomic-file');
 const { warnOnce } = require('./warn');
 
 const APP_ID = 431960;
 const DEPOT_ID = 431960;
 const TOKEN_FILE = path.join(config.CACHE_DIR, 'steam-token.json');
+const MANIFEST_CACHE_DIR = path.join(config.CACHE_DIR, 'manifests');
+const MANIFEST_CACHE_TTL = 30 * 24 * 3600 * 1000;
 
 // CDN 分块下载：先直连，直连不上再走代理（配置了代理时才会接管全局 Agent）
 netagent.installDirectFirstAgents();
@@ -421,6 +424,34 @@ async function downloadFileResumable(client, fileManifest, target, opts = {}) {
       : await cdn.getOrderedServers(client, { onLog });
     if (!allServers.length) throw new Error('拿不到 Steam 内容服务器列表');
     const picker = new cdn.ServerPicker(allServers);
+    // 下载途中如果 UU/代理被关掉，网络指纹会变化：这时不重新测速，只把当前网络的
+    // 缓存排序读出来重排（直连槽通常就是启动时/之前测好的那份）。
+    let pickerNetKey = cdn.networkInfo().key;
+    let switchTask = null;
+    const refreshServersForNetwork = async () => {
+      const key = cdn.networkInfo().key;
+      if (key === pickerNetKey) return;
+      if (!switchTask) {
+        switchTask = (async () => {
+          const nextKey = key;
+          try {
+            const next = opts.onNetworkSwitch ? await opts.onNetworkSwitch(nextKey) : null;
+            if (next && next.length) {
+              picker.reorder(next);
+              onLog('网络已切换：按新网络缓存重排 CDN 节点（不重新测速）');
+            } else {
+              onLog('网络已切换：当前网络暂无缓存排序，沿用现有节点顺序');
+            }
+          } catch (e) {
+            onLog(`网络已切换，但重排节点失败（${e.message}），沿用现有顺序`);
+          } finally {
+            pickerNetKey = nextKey;
+            switchTask = null;
+          }
+        })();
+      }
+      await switchTask;
+    };
     // 上一轮遗留的 keep-alive 连接可能已经被对端静默丢弃，先清掉，免得首个请求撞死
     cdn.releaseIdleSockets();
   
@@ -502,6 +533,7 @@ async function downloadFileResumable(client, fileManifest, target, opts = {}) {
         // 每个重试回合前也响应暂停/取消：否则网络差时一个分块要重试 8 次，
         // 点取消/暂停要等半分钟以上才生效
         await gate();
+        await refreshServersForNetwork();
         const server = picker.next();
         if (!server) break;
         dropIdleIfStale();
@@ -647,6 +679,7 @@ async function getManifestWithFailover(client, manifestId, orderedServers, { onL
       const ms = Date.now() - t0;
       // manifest 成功也清掉该节点的连续失败；不把 manifest 字节算进吞吐均值
       cdn.recordSuccess(server.Host, { ms });
+      writeManifestCache(manifestId, m);
       onLog(`manifest 已取回（${server.Host}，${ms}ms）`);
       return m;
     } catch (err) {
@@ -656,6 +689,66 @@ async function getManifestWithFailover(client, manifestId, orderedServers, { onL
     }
   }
   throw lastErr || new Error('取 manifest 失败：没有可用节点');
+}
+
+/** manifest 是不可变内容，按 manifestId 缓存；重复下载同一条目可跳过启动握手 */
+function manifestCachePath(manifestId) {
+  const id = String(manifestId || '');
+  if (!/^\d+$/.test(id)) return null;
+  return path.join(MANIFEST_CACHE_DIR, `${id}.json`);
+}
+
+function readManifestCache(manifestId) {
+  const file = manifestCachePath(manifestId);
+  if (!file) return null;
+  try {
+    const st = fs.statSync(file);
+    if (Date.now() - st.mtimeMs > MANIFEST_CACHE_TTL) return null;
+    const m = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (!m || !Array.isArray(m.files)) return null;
+    return m;
+  } catch {
+    return null;
+  }
+}
+
+function writeManifestCache(manifestId, manifest) {
+  const file = manifestCachePath(manifestId);
+  if (!file || !manifest || !Array.isArray(manifest.files)) return;
+  try {
+    ensureDirs();
+    fs.mkdirSync(MANIFEST_CACHE_DIR, { recursive: true });
+    writeJsonAtomic(file, manifest);
+  } catch { /* 缓存失败不影响下载 */ }
+}
+
+/**
+ * 启动握手的最后一步：把分块下载真正需要的 depot key / CDN token 先拿到。
+ * 之后即使关闭加速器、CM 连接被切走，已缓存的密钥和 token 仍能支撑当前任务。
+ */
+async function prewarmTransferAuth(client, servers, onLog = () => {}) {
+  let keyOk = false;
+  try {
+    await client.getDepotDecryptionKey(APP_ID, DEPOT_ID);
+    keyOk = true;
+  } catch (e) {
+    onLog(`⚠ depot key 预热失败（${e.message}），首块可能仍会走一次 CM`);
+  }
+  const candidates = (servers || []).slice(0, 4);
+  const needToken = candidates.filter((s) => {
+    const v = s && s.usetokenauth;
+    return v === 1 || v === '1' || v === true;
+  });
+  let tokenOk = 0;
+  if (needToken.length && typeof client.getCDNAuthToken === 'function') {
+    await Promise.all(needToken.map(async (s) => {
+      try {
+        await client.getCDNAuthToken(APP_ID, DEPOT_ID, s.vhost || s.Host);
+        tokenOk += 1;
+      } catch { /* 某个节点 token 失败不影响整体，失败后由分块重试处理 */ }
+    }));
+  }
+  onLog(`传输准备：depot key ${keyOk ? '已就绪' : '未就绪'}，CDN token ${needToken.length ? `${tokenOk}/${needToken.length}` : '无需（节点未要求）'}`);
 }
 
 /**
@@ -681,11 +774,16 @@ async function downloadItem({ id, outDir, refreshToken, client: extClient, onLog
     const orderedServers = await cdn.getOrderedServers(client, { onLog });
     if (!orderedServers.length) throw new Error('拿不到 Steam 内容服务器列表');
 
-    let manifest;
-    try {
-      manifest = await getManifestWithFailover(client, manifestId, orderedServers, { onLog });
-    } catch (err) {
-      throw new Error(`取内容 manifest 失败（账号是否拥有 Wallpaper Engine 431960？）: ${err.message}`);
+    // manifest 不可变，优先命中本地缓存：重复下载同一条目时连 CM/manifest 都不需要再走
+    let manifest = readManifestCache(manifestId);
+    if (manifest) {
+      onLog(`manifest 缓存命中（${manifestId}），跳过启动阶段的 manifest 请求`);
+    } else {
+      try {
+        manifest = await getManifestWithFailover(client, manifestId, orderedServers, { onLog });
+      } catch (err) {
+        throw new Error(`取内容 manifest 失败（账号是否拥有 Wallpaper Engine 431960？）: ${err.message}`);
+      }
     }
     if (!manifest || !manifest.files) throw new Error('manifest 结构异常（没有 files 字段）');
 
@@ -721,7 +819,27 @@ async function downloadItem({ id, outDir, refreshToken, client: extClient, onLog
     const skipped = [];
     // 整个条目的进度：manifest 里所有文件大小的总和，按已完成文件 + 当前文件字节累计
     const grandTotal = files.reduce((s, f) => s + (Number(f.size) || 0), 0);
+    // 启动握手到此结束：先预热传输阶段需要的密钥和 token，再开始分块。
+    // 这样用户可以在这时关掉加速器，后面的分块继续走直连。
+    await prewarmTransferAuth(client, orderedServers, onLog);
+    onLog('启动握手完成：可以关闭加速器，后续分块下载将直连 CDN');
+    onProgress({
+      bytesDownloaded: 0,
+      totalSizeBytes: grandTotal,
+      detail: '启动握手完成，可关闭加速器，后续下载走直连',
+    });
     let doneBytes = 0;
+    // 网络切换可能发生在两个文件之间；把最新排序带到下一条文件，避免下一条又用回启动时的 UU 顺序。
+    let currentServers = orderedServers;
+    let lastNetworkKey = cdn.networkInfo().key;
+    const refreshCurrentServers = async () => {
+      const key = cdn.networkInfo().key;
+      if (key === lastNetworkKey) return [];
+      const next = await cdn.getCachedOrderedServers(client);
+      lastNetworkKey = key;
+      if (next && next.length) currentServers = next;
+      return next || [];
+    };
     const progressTo = (rel) => (p) => {
       const cur = Number(p.bytesDownloaded) || 0;
       const total = Number(p.totalSizeBytes) || 0;
@@ -745,9 +863,18 @@ async function downloadItem({ id, outDir, refreshToken, client: extClient, onLog
       // 只看文件大小是不够的（预分配会把文件撑到完整长度，内容其实是空洞），
       // 它会在没有断点记录时用 sha1 校验，有断点记录时按 chunk 补齐。
       onLog(`下载 ${rel} (${f.size} B)…`);
+      // 网络在文件之间切换时，先读当前网络缓存重排，再开始下一条文件。
+      await refreshCurrentServers().catch((e) => onLog(`网络切换后重排节点失败（${e.message}），沿用现有顺序`));
       let r;
       try {
-        r = await downloadFileResumable(client, f, target, { onLog, onProgress: progressTo(rel), servers: orderedServers, isCancelled, isPaused });
+        r = await downloadFileResumable(client, f, target, {
+          onLog,
+          onProgress: progressTo(rel),
+          servers: currentServers,
+          onNetworkSwitch: refreshCurrentServers,
+          isCancelled,
+          isPaused,
+        });
       } catch (e) {
         if (e && e.cancelled) throw e;
         throw new Error(`下载 ${rel} 失败: ${e.message}`);
