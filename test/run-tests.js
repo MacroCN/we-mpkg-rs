@@ -1614,6 +1614,18 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
     assert.ok(fs.existsSync(res.outFile));
   });
 
+  await testAsync('打包 worker：outDir 穿过 worker 并产出成品', async () => {
+    const packjob = require('../src/packjob');
+    const itemDir = makeItemDir();
+    const outDir = tmp('out-worker');
+    const logs = [];
+    const res = await packjob.packInWorker(itemDir, {
+      id: 'worker', title: 'Worker', outDir, onLog: (m) => logs.push(m),
+    }, { onLog: (m) => logs.push(m) });
+    assert.ok(fs.existsSync(res.outFile), 'worker 打包应产出 mpkg');
+    assert.ok(logs.some((l) => l.includes('=== 打包')), 'worker 的日志应回传到主线程');
+  });
+
   await testAsync('打包失败不能留下半截成品，也不能截断同名旧成品', async () => {
     const itemDir = makeItemDir();
     const outDir = tmp('out-atomic');

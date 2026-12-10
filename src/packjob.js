@@ -8,6 +8,8 @@ const path = require('path');
 const configMod = require('./config');
 const { config } = configMod;
 const packer = require('./pack');
+let Worker = null;
+try { ({ Worker } = require('worker_threads')); } catch { /* 不支持 worker 的旧运行时走同步兜底 */ }
 
 /** 取消信号：由调用方在阶段边界检查 */
 class CancelledError extends Error {
@@ -102,7 +104,7 @@ async function downloadWithEngine(itemId, opts = {}) {
  * 删除下载缓存目录，但只在 config.DOWNLOAD_DIR 之内动手：
  * 传进来的目录若是其它地方（比如 Steam 自己的 steamapps），一律不碰。
  */
-function purgeDownloadDir(dir, onLog) {
+async function purgeDownloadDir(dir, onLog) {
   if (!dir) return null;
   if (config.KEEP_DOWNLOAD) {
     if (onLog) onLog(`下载缓存保留（WE_MPKG_KEEP_DOWNLOAD=1）: ${dir}`);
@@ -113,13 +115,97 @@ function purgeDownloadDir(dir, onLog) {
     const abs = path.resolve(dir);
     const rel = path.relative(base, abs);
     if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return null;
-    fs.rmSync(abs, { recursive: true, force: true });
+    // 缓存可能有几百 MB；用异步删除，别在打包完成后再把本机 API 卡住一次
+    await fs.promises.rm(abs, { recursive: true, force: true });
     if (onLog) onLog(`✔ 已清理下载缓存: ${abs}`);
     return abs;
   } catch (e) {
     if (onLog) onLog(`⚠ 清理下载缓存失败: ${e.message}`);
     return null;
   }
+}
+
+/**
+ * 打包 worker 串行队列：手机上同时跑 3 个 worker 会把 CPU/内存打满，
+ * 下载可以并发，但纹理转换和 ZIP 写入一次只做一个。
+ */
+let packQueue = Promise.resolve();
+
+/**
+ * 在 worker 线程里跑同步打包，避免把主 Node 线程（本机 API）一起堵死。
+ * worker 不可用时退回同步执行：功能不变，只是老运行时仍会有卡 UI 的风险。
+ */
+function packInWorker(itemDir, opts, hooks = {}) {
+  const run = () => packInWorkerOnce(itemDir, opts, hooks);
+  const p = packQueue.then(run, run);
+  packQueue = p.catch(() => {});
+  return p;
+}
+
+function packInWorkerOnce(itemDir, opts, hooks) {
+  if (!Worker) return packer.packFromItemDir(itemDir, opts);
+  const onLog = hooks.onLog || (() => {});
+  const onProgress = hooks.onProgress || (() => {});
+  // 只传可结构化克隆的字段；回调函数不能进 workerData
+  const workerOpts = {};
+  for (const [k, v] of Object.entries(opts)) {
+    if (typeof v !== 'function') workerOpts[k] = v;
+  }
+  return new Promise((resolve, reject) => {
+    let worker;
+    try {
+      worker = new Worker(path.join(__dirname, 'packworker.js'), {
+        workerData: { itemDir, opts: workerOpts },
+      });
+    } catch (e) {
+      // 个别 Android Node 运行时没有 worker_threads 实现：退回同步打包
+      onLog(`⚠ 打包线程不可用，退回主线程: ${e.message}`);
+      resolve(packer.packFromItemDir(itemDir, opts));
+      return;
+    }
+    let settled = false;
+    let sawMessage = false;
+    const fail = (e) => {
+      if (settled) return;
+      // 少数 Android Node 构建能 new Worker，但初始化线程时失败；这时退回同步打包，
+      // 至少任务能完成，不要让用户只看到「打包线程意外退出」。
+      if (!sawMessage && /ERR_WORKER_INIT_FAILED|ERR_WORKER_PATH|Cannot find module/i.test(String(e && e.message || e))) {
+        settled = true;
+        try { worker.terminate(); } catch { /* ignore */ }
+        onLog(`⚠ 打包线程初始化失败，退回主线程: ${e.message}`);
+        resolve(packer.packFromItemDir(itemDir, opts));
+        return;
+      }
+      settled = true;
+      try { worker.terminate(); } catch { /* ignore */ }
+      reject(e);
+    };
+    worker.on('message', (msg) => {
+      if (!msg || !msg.type) return;
+      sawMessage = true;
+      if (msg.type === 'log') {
+        onLog(msg.message);
+      } else if (msg.type === 'progress') {
+        onProgress(msg.progress);
+      } else if (msg.type === 'done') {
+        if (settled) return;
+        settled = true;
+        resolve(msg.result);
+        // 结果已经传回，worker 里没有需要保留的状态；主动回收线程，避免连续打包堆积线程
+        try { worker.terminate(); } catch { /* ignore */ }
+      } else if (msg.type === 'error') {
+        const e = new Error((msg.error && msg.error.message) || '打包线程失败');
+        if (msg.error && msg.error.code) e.code = msg.error.code;
+        if (msg.error && msg.error.stack) e.stack = msg.error.stack;
+        fail(e);
+      }
+    });
+    worker.once('error', fail);
+    worker.once('exit', (code) => {
+      if (settled) return;
+      fail(new Error(`打包线程意外退出（code=${code}）`));
+    });
+  });
 }
 
 /**
@@ -176,7 +262,7 @@ async function runJob(job, hooks = {}) {
     }
     checkpoint();
     onLog('全部完成');
-    purgeDownloadDir(dlDir, onLog);
+    await purgeDownloadDir(dlDir, onLog);
     return { result: res, dlDir: null };
   }
 
@@ -189,7 +275,7 @@ async function runJob(job, hooks = {}) {
     }
   }
   checkpoint();
-  const res = await packer.packFromItemDir(dl.dir, {
+  const res = await packInWorker(dl.dir, {
     id: itemId,
     title: job.title,
     reference,
@@ -197,9 +283,10 @@ async function runJob(job, hooks = {}) {
     videoPreset: job.videoPreset,
     preserveAudio: job.preserveAudio,
     videoMagic: job.videoMagic,
+    outDir: config.OUTPUT_DIR,
     onLog,
     onProgress: (p) => onProgress(Object.assign({ phase: p.phase }, p)),
-  });
+  }, { onLog, onProgress });
   // 打包中途被「移除」：成品已经落盘了，删掉它，别留下没人认领的 mpkg（缓存保留可续传）
   if (cancelled()) {
     try { if (res.outFile) fs.rmSync(res.outFile, { force: true }); } catch { /* ignore */ }
@@ -207,11 +294,12 @@ async function runJob(job, hooks = {}) {
   }
   checkpoint();
   onLog('全部完成');
-  purgeDownloadDir(dlDir, onLog);
+  await purgeDownloadDir(dlDir, onLog);
   return { result: res, dlDir: null };
 }
 
 module.exports = {
   CancelledError, activeEngine, purgeDownloadDir, runJob,
   getSharedClient, resetSharedClient,
+  packInWorker, // 测试/诊断用：确认打包确实跑在 worker 线程
 };
