@@ -17,6 +17,7 @@ const path = require('path');
 const crypto = require('crypto');
 const http = require('http');
 const https = require('https');
+const net = require('./net');
 const { config, ensureDirs, effectiveProxy, systemNetInfo } = require('./config');
 const { writeJsonAtomic } = require('./atomic-file');
 
@@ -25,7 +26,7 @@ const RANK_FILE = path.join(config.CACHE_DIR, 'cdn-ranking.json');
 const HEALTH_FILE = path.join(config.CACHE_DIR, 'cdn-health.json');
 const DISK_TTL = 24 * 3600 * 1000; // 排序结果 24 小时内可直接用（网络变化走各自槽）
 const MEM_TTL = 10 * 60 * 1000;    // 进程内 10 分钟内不重复测
-const RANK_PROBE_VERSION = 2;      // 探测规则升级（只认 2xx）后，旧缓存必须重测
+const RANK_PROBE_VERSION = 3;      // 探测规则升级（双通道测速）后，旧缓存必须重测
 const FAIL_COOLDOWN = 5 * 60 * 1000; // 运行时判死的节点 5 分钟内排在最后
 const HEALTH_FAIL_COOLDOWN = 15 * 60 * 1000; // 连续失败的节点跨进程降权 15 分钟
 const HEALTH_KEEP_MS = 7 * 24 * 3600 * 1000; // 健康记录最多保留 7 天
@@ -248,23 +249,82 @@ function probeServer(server, { timeoutMs = 5000, sampleTimeoutMs = 1500, sampleB
   });
 }
 
-/** 并发测一整批节点；失败的会再补一次（抖动很强，一次失败不代表节点废了） */
-async function probeAll(servers, { timeoutMs = 5000, concurrency = 6, onProgress } = {}) {
+/** 当前设置里真正配置了 HTTP 代理时才测“代理”列；VPN 直连没有可单独拨的代理地址 */
+function configuredProxy() {
+  try { return net.parseProxy(effectiveProxy()); } catch { return null; }
+}
+
+/**
+ * 通过当前代理探测一次节点（只取 1 字节，延迟口径与直连的首字节接近）。
+ * 这里主要用于设置页展示；直连失败时它也作为可用性兜底，下载仍然直连优先，失败才由 netagent 回退代理。
+ */
+function probeServerViaProxy(server, { timeoutMs = 5000 } = {}) {
+  const host = server.Host || server.host;
+  if (!host) return Promise.resolve({ ok: false, configured: true, error: 'no host' });
+  const proxy = configuredProxy();
+  if (!proxy) {
+    return Promise.resolve({ ok: false, configured: false, error: '未配置代理' });
+  }
+  const secure = server.https_support === 'mandatory';
+  const port = Number(server.port) || (secure ? 443 : 80);
+  const url = `${secure ? 'https' : 'http'}://${host}${server.port ? ':' + port : ''}/`;
+  const t0 = Date.now();
+  return net.request(url, {
+    proxy,
+    method: 'GET',
+    retries: 0,
+    timeout: timeoutMs,
+    totalTimeout: timeoutMs + 1500,
+    maxBytes: 1,
+    // 这里就是要验证代理本身：安卓上代理失败也别让 net.request 自动回退直连，否则代理列会假绿
+    _directRetry: true,
+    headers: {
+      Host: server.vhost || host,
+      Range: 'bytes=0-0',
+      'User-Agent': 'Valve/Steam HTTP Client 1.0',
+    },
+  }).then((r) => {
+    const ms = Date.now() - t0;
+    let finalHost = host;
+    try { finalHost = new URL(r.url || url).hostname; } catch { /* ignore */ }
+    if (r.status < 200 || r.status >= 300) {
+      return { ok: false, configured: true, error: `HTTP ${r.status}`, status: r.status };
+    }
+    if (String(finalHost).toLowerCase() !== String(host).toLowerCase()) {
+      return { ok: false, configured: true, error: `重定向到 ${finalHost}`, status: r.status };
+    }
+    return { ok: true, configured: true, latencyMs: ms, status: r.status, sampleBytes: r.body ? r.body.length : 0 };
+  }).catch((e) => ({ ok: false, configured: true, error: e.message }));
+}
+
+/** 并发测一整批节点；直连失败会再补一次（抖动很强），有代理时并行补一列代理延迟。 */
+async function probeAll(servers, { timeoutMs = 5000, concurrency = 6, onProgress, withProxy = false } = {}) {
   const results = [];
   let idx = 0;
   let finished = 0;
+  const proxyReady = withProxy && !!configuredProxy();
   const worker = async () => {
     while (idx < servers.length) {
       const s = servers[idx++];
+      const proxyProbe = withProxy
+        ? (proxyReady ? probeServerViaProxy(s, { timeoutMs }) : Promise.resolve({ ok: false, configured: false, error: '未配置代理' }))
+        : Promise.resolve(null);
       let r = await probeServer(s, { timeoutMs });
-      // 抖动很常见：失败补一次，慢得离谱（>3s）也补一次取更小的
+      // 抖动很常见：直连失败补一次，慢得离谱（>3s）也补一次取更小的
       if (!r.ok || r.latencyMs > 3000) {
         const r2 = await probeServer(s, { timeoutMs });
         if (r2.ok && (!r.ok || r2.latencyMs < r.latencyMs)) r = r2;
       }
-      results.push({ server: s, ...r });
+      const proxy = await proxyProbe;
+      results.push({ server: s, ...r, direct: r, proxy });
       finished++;
-      if (onProgress) onProgress({ finished, total: servers.length, host: s.Host, ok: r.ok, latencyMs: r.latencyMs });
+      if (onProgress) {
+        onProgress({
+          finished, total: servers.length, host: s.Host,
+          ok: r.ok, latencyMs: r.latencyMs,
+          directOk: r.ok, proxyOk: !!(proxy && proxy.ok),
+        });
+      }
     }
   };
   await Promise.all(Array.from({ length: Math.max(1, concurrency) }, worker));
@@ -284,14 +344,35 @@ function speedPenaltyMs(speedBps) {
   return Math.min(4000, Math.round(300 * (131072 / bps)));
 }
 
-/** 按 tier + 延迟 + 吞吐排序，失败节点排最后 */
+/** 把一次探测裁剪成前端能直接用的字段，避免把内部重试细节写进排序文件 */
+function probeView(p, fallback) {
+  const src = p || fallback || {};
+  const ok = !!src.ok;
+  return {
+    ok,
+    latencyMs: ok ? (Number(src.latencyMs) || 0) : null,
+    speedBps: ok ? (Number(src.speedBps) || 0) : null,
+    sampleBytes: ok ? (Number(src.sampleBytes) || 0) : 0,
+    status: Number(src.status) || 0,
+    error: ok ? null : (src.error || 'fail'),
+    ...(src.configured !== undefined ? { configured: !!src.configured } : {}),
+  };
+}
+
+/** 按 tier + 最优通道延迟 + 吞吐排序，失败节点排最后；直连/代理两列都保留给设置页 */
 function rankResults(results, countryCode) {
   return results
     .map((r) => {
       const cls = classifyHost(r.server.Host || r.server.host);
       const tier = tierOf(r.server, countryCode);
-      const speedBps = r.ok ? (Number(r.speedBps) || 0) : 0;
-      const speedPenalty = r.ok && (Number(r.sampleBytes) || 0) >= MIN_SPEED_SAMPLE_BYTES
+      const direct = probeView(r.direct, r);
+      const proxy = probeView(r.proxy, { ok: false, configured: false, error: '未配置代理' });
+      const directOk = direct.ok;
+      const proxyOk = proxy.ok;
+      const ok = directOk || proxyOk;
+      const latencyMs = directOk ? direct.latencyMs : (proxyOk ? proxy.latencyMs : null);
+      const speedBps = directOk ? direct.speedBps : null;
+      const speedPenalty = directOk && (Number(direct.sampleBytes) || 0) >= MIN_SPEED_SAMPLE_BYTES
         ? speedPenaltyMs(speedBps)
         : 0;
       return {
@@ -299,17 +380,19 @@ function rankResults(results, countryCode) {
         vhost: r.server.vhost || '',
         type: r.server.type || '',
         https_support: r.server.https_support || '',
-        ok: !!r.ok,
-        latencyMs: r.ok ? r.latencyMs : null,
-        speedBps: r.ok ? speedBps : null,
-        sampleBytes: r.ok ? (Number(r.sampleBytes) || 0) : 0,
-        error: r.ok ? null : (r.error || 'fail'),
+        ok,
+        latencyMs,
+        speedBps,
+        sampleBytes: directOk ? (Number(direct.sampleBytes) || 0) : 0,
+        error: ok ? null : (direct.error || proxy.error || 'fail'),
+        direct,
+        proxy,
         provider: cls.provider,
         cluster: cls.cluster,
         region: cls.region,
         domestic: cls.domestic,
         tier,
-        score: r.ok ? tier * TIER_PENALTY_MS + r.latencyMs + speedPenalty : Number.MAX_SAFE_INTEGER,
+        score: ok ? tier * TIER_PENALTY_MS + latencyMs + speedPenalty : Number.MAX_SAFE_INTEGER,
       };
     })
     .sort((a, b) => a.score - b.score);
@@ -736,11 +819,13 @@ async function testRanking(client, { onLog = () => {}, onProgress = null, countr
   const servers = await fetchServers(client);
   if (!servers.length) throw new Error('拿不到 Steam 内容服务器列表');
   onLog(`节点测速：${servers.length} 台，客户端地区 ${geo.countryCode || '未知'}`);
-  const probes = await probeAll(servers, { onProgress });
+  const probes = await probeAll(servers, { onProgress, withProxy: true });
   const ranked = rankResults(probes, geo.countryCode);
   const okCount = ranked.filter((s) => s.ok).length;
+  const directOk = ranked.filter((s) => s.direct && s.direct.ok).length;
+  const proxyOk = ranked.filter((s) => s.proxy && s.proxy.ok).length;
   const network = networkInfo();
-  onLog(`节点测速完成：${okCount}/${ranked.length} 可用，网络 ${network.label}，最快 ${ranked.find((s) => s.ok) ? `${ranked.find((s) => s.ok).host} ${ranked.find((s) => s.ok).latencyMs}ms` : '无'}`);
+  onLog(`节点测速完成：${okCount}/${ranked.length} 可用（直连 ${directOk}，代理 ${proxyOk}），网络 ${network.label}，最快 ${ranked.find((s) => s.ok) ? `${ranked.find((s) => s.ok).host} ${ranked.find((s) => s.ok).latencyMs}ms` : '无'}`);
   const data = { testedAt: Date.now(), probeVersion: RANK_PROBE_VERSION, geo, network, servers: ranked };
   writeRankingFile(data);
   memory = { at: Date.now(), geo: data.geo, servers: data.servers, testedAt: data.testedAt, network };

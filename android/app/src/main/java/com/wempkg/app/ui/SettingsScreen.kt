@@ -74,6 +74,17 @@ private data class Upd(
     val urls: List<String> = emptyList(),
 )
 
+/** 测速结果的一行：直连和代理分开显示，下载排序仍以服务端排序为准 */
+private data class CdnNodeRow(
+    val host: String,
+    val direct: String,
+    val directOk: Boolean,
+    val proxy: String,
+    val proxyOk: Boolean,
+    val proxyConfigured: Boolean,
+    val anyOk: Boolean,
+)
+
 /** 设置：5 张分组卡；纯选项用行内下拉，只有复杂表单才进 Material3 底部面板 */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -168,7 +179,7 @@ fun SettingsScreen(
     var mirrorText by remember { mutableStateOf<String?>(null) }
     var mirrorMsg by remember { mutableStateOf<String?>(null) }
     var cdnMsg by remember { mutableStateOf<String?>(null) }
-    var cdnServers by remember { mutableStateOf<List<Triple<String, String, Int>>>(emptyList()) }
+    var cdnServers by remember { mutableStateOf<List<CdnNodeRow>>(emptyList()) }
     var cdnTesting by remember { mutableStateOf(false) }
     var cdnExpanded by remember { mutableStateOf(false) }
     // 文件访问权限要在回到设置页时重查：去系统设置里授完权，返回后立刻要看到「已授权」
@@ -196,10 +207,25 @@ fun SettingsScreen(
         val arr = r.arrOf("servers")
         cdnServers = if (arr == null) emptyList() else (0 until arr.length()).mapNotNull { i ->
             val o = arr.optJSONObject(i) ?: return@mapNotNull null
-            Triple(
+            val directObj = o.optJSONObject("direct")
+            val proxyObj = o.optJSONObject("proxy")
+            val directOk = directObj?.optBoolean("ok", false) ?: o.optBoolean("ok", false)
+            val proxyConfigured = proxyObj?.optBoolean("configured", true) ?: false
+            val proxyOk = proxyObj?.optBoolean("ok", false) == true
+            val directMs = directObj?.optInt("latencyMs", 0) ?: o.optInt("latencyMs", 0)
+            val proxyMs = proxyObj?.optInt("latencyMs", 0) ?: 0
+            CdnNodeRow(
                 o.str("host"),
-                if (o.optBoolean("ok", false)) "${o.optInt("latencyMs", 0)} ms" else "✘",
-                if (o.optBoolean("ok", false)) 1 else 0,
+                if (directOk) "$directMs ms" else "✘",
+                directOk,
+                when {
+                    !proxyConfigured -> t("未配置","Not set")
+                    proxyOk -> "$proxyMs ms"
+                    else -> "✘"
+                },
+                proxyOk,
+                proxyConfigured,
+                directOk || proxyOk,
             )
         }
         return r
@@ -290,7 +316,7 @@ fun SettingsScreen(
     } else {
         String.format("%.1f MB · %d 个视频", cacheBytes / 1048576.0, cacheCount)
     }
-    val cdnOk = cdnServers.count { it.third == 1 }
+    val cdnOk = cdnServers.count { it.anyOk }
     val cdnSummary = if (cdnServers.isEmpty()) t("未测速","Not tested") else t("$cdnOk 个可用","$cdnOk available")
     val themeSummary = when (themeMode) {
         "light" -> t("浅色","Light")
@@ -935,7 +961,7 @@ fun SettingsScreen(
                     "cdn" -> {
                         SheetTitle(t("下载节点","Download nodes"))
                         Text(
-                            t("下载按这里的延迟顺序走，节点失败自动换下一台。","Downloads follow this latency order and fail over to the next node."),
+                            t("下载优先直连，直连失败再走代理；两列分别是直连和当前代理的测速延迟。","Downloads try direct first and fall back to the proxy; the two columns show direct and current-proxy latency."),
                             color = Glass.InkFaint,
                             fontSize = 11.sp,
                         )
@@ -944,14 +970,38 @@ fun SettingsScreen(
                             Text(t("还没有测速结果，点「测速」开始。","No results yet — tap Speed test."), color = Glass.InkFaint, fontSize = 11.sp)
                         } else {
                             val shown = if (cdnExpanded) cdnServers else cdnServers.take(4)
-                            shown.forEach { (host, ms, ok) ->
+                            Row(
+                                Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(t("节点","Node"), color = Glass.InkFaint, fontSize = 10.sp, modifier = Modifier.weight(1f))
+                                Text(t("直连","Direct"), color = Glass.InkFaint, fontSize = 10.sp, textAlign = TextAlign.End, modifier = Modifier.width(62.dp))
+                                Text(t("代理","Proxy"), color = Glass.InkFaint, fontSize = 10.sp, textAlign = TextAlign.End, modifier = Modifier.width(70.dp))
+                            }
+                            shown.forEach { row ->
                                 Row(
                                     Modifier.fillMaxWidth().padding(vertical = 4.dp),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
-                                    Text(host, color = Glass.InkDim, fontSize = 12.sp, maxLines = 1, modifier = Modifier.weight(1f))
-                                    Text(ms, color = if (ok == 1) Glass.Ok else Glass.Danger, fontSize = 12.sp, modifier = Modifier.padding(start = 12.dp))
+                                    Text(row.host, color = Glass.InkDim, fontSize = 12.sp, maxLines = 1, modifier = Modifier.weight(1f))
+                                    Text(
+                                        row.direct,
+                                        color = if (row.directOk) Glass.Ok else Glass.Danger,
+                                        fontSize = 12.sp,
+                                        textAlign = TextAlign.End,
+                                        modifier = Modifier.width(62.dp).padding(start = 6.dp),
+                                    )
+                                    Text(
+                                        row.proxy,
+                                        color = when {
+                                            row.proxyOk -> Glass.Ok
+                                            row.proxyConfigured -> Glass.Danger
+                                            else -> Glass.InkFaint
+                                        },
+                                        fontSize = 12.sp,
+                                        textAlign = TextAlign.End,
+                                        modifier = Modifier.width(70.dp),
+                                    )
                                 }
                             }
                             if (cdnServers.size > 4) {
