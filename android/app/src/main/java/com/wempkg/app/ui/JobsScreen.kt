@@ -299,10 +299,15 @@ private fun JobCard(
                     Spacer(Modifier.height(6.dp))
                     Text(t("成品在服务端保存，远程模式下需在电脑上取。","Output is on the server — fetch it on the PC in remote mode."), color = Glass.InkFaint, fontSize = 10.sp)
                 }
+                Spacer(Modifier.height(6.dp))
+                GlassButton(t("移除","Remove")) { onAction("forget") }
             }
             "failed", "cancelled" -> {
                 Spacer(Modifier.height(6.dp))
-                GlassButton(t("重试","Retry")) { onAction("retry") }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    GlassButton(t("重试","Retry")) { onAction("retry") }
+                    GlassButton(t("移除","Remove")) { onAction("forget") }
+                }
             }
             else -> {
                 Spacer(Modifier.height(6.dp))
@@ -310,6 +315,7 @@ private fun JobCard(
                     if (job.paused) GlassButton(t("继续","Resume")) { onAction("resume") }
                     else GlassButton(t("暂停","Pause")) { onAction("pause") }
                     GlassButton(t("取消","Cancel")) { onAction("cancel") }
+                    GlassButton(t("移除","Remove")) { onAction("forget") }
                 }
             }
         }

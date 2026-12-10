@@ -4121,6 +4121,63 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     assert.strictEqual(await withDeadline(Promise.resolve('ok'), 100), 'ok');
   });
 
+  await testAsync('下载缓存：完整标记 + 复用 + 清理', async () => {
+    const packjob = require('../src/packjob');
+    const configMod = require('../src/config');
+    const oldDown = configMod.config.DOWNLOAD_DIR;
+    const oldCache = configMod.config.CACHE_DIR;
+    const base = tmp('dlcache');
+    try {
+      configMod.config.DOWNLOAD_DIR = path.join(base, 'downloads');
+      configMod.config.CACHE_DIR = path.join(base, 'cache');
+      fs.mkdirSync(configMod.config.DOWNLOAD_DIR, { recursive: true });
+      fs.mkdirSync(configMod.config.CACHE_DIR, { recursive: true });
+      const dir = packjob.downloadCacheDir('12345');
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'project.json'), '{}');
+      assert.strictEqual(packjob.reusableDownloadDir('12345'), null, '没有完整标记不能复用');
+      packjob.markDownloadComplete('12345', dir);
+      assert.strictEqual(packjob.reusableDownloadDir('12345'), dir, '有标记 + project.json 才能复用');
+      await packjob.clearDownloadCache('12345');
+      assert.strictEqual(fs.existsSync(dir), false, '清理后缓存目录应删除');
+      assert.strictEqual(packjob.reusableDownloadDir('12345'), null, '清理后不能再复用');
+    } finally {
+      configMod.config.DOWNLOAD_DIR = oldDown;
+      configMod.config.CACHE_DIR = oldCache;
+    }
+  });
+
+  await testAsync('移除任务卡片时清理下载缓存', async () => {
+    const packjob = require('../src/packjob');
+    const configMod = require('../src/config');
+    const oldDown = configMod.config.DOWNLOAD_DIR;
+    const oldCache = configMod.config.CACHE_DIR;
+    const base = tmp('dlhub-cache');
+    const hub = dlhub.createHub({
+      runner: () => Promise.resolve({ result: { outFile: '/tmp/x.mpkg', size: 1, type: 'scene' } }),
+      file: path.join(tmp('hub-cache'), 'state.json'),
+      maxConcurrent: 3,
+    });
+    try {
+      configMod.config.DOWNLOAD_DIR = path.join(base, 'downloads');
+      configMod.config.CACHE_DIR = path.join(base, 'cache');
+      const itemId = '424242';
+      const dir = packjob.downloadCacheDir(itemId);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'project.json'), '{}');
+      packjob.markDownloadComplete(itemId, dir);
+      const job = hub.add({ id: itemId });
+      await waitUntil(() => hub.get(job.id) && hub.get(job.id).state === 'done');
+      assert.strictEqual(hub.forget(job.id), true);
+      await waitUntil(() => !fs.existsSync(dir));
+      assert.strictEqual(fs.existsSync(dir), false, '移除卡片后下载缓存应删除');
+    } finally {
+      hub.stop();
+      configMod.config.DOWNLOAD_DIR = oldDown;
+      configMod.config.CACHE_DIR = oldCache;
+    }
+  });
+
   console.log(`\n结果: ${passed} 通过 / ${failed} 失败${skipped ? ` / ${skipped} 跳过` : ''}`);
   if (failed) {
     for (const f of failures) console.error(`\n失败: ${f.name}\n${f.error.stack}`);

@@ -125,6 +125,57 @@ async function purgeDownloadDir(dir, onLog) {
   }
 }
 
+/** 一条条目的下载缓存目录：config.DOWNLOAD_DIR/js-<id> */
+function downloadCacheDir(itemId) {
+  const safeId = require('./guard').assertItemId(itemId);
+  return path.join(config.DOWNLOAD_DIR, `js-${safeId}`);
+}
+
+/**
+ * 「下载完整」标记文件。下载缓存目录不能塞标记文件，否则会被打包器当项目资源带进 mpkg；
+ * 放在 .cache 下与目录分离，复用与否只看这个标记 + 目录里的 project.json 双保险。
+ */
+function downloadCompleteMark(itemId) {
+  const safeId = require('./guard').assertItemId(itemId);
+  return path.join(config.CACHE_DIR, 'downloads-complete', `${safeId}.json`);
+}
+
+/** 下载缓存是否完整可复用；是则返回缓存目录，否则返回 null */
+function reusableDownloadDir(itemId) {
+  try {
+    const dir = downloadCacheDir(itemId);
+    if (!fs.existsSync(downloadCompleteMark(itemId))) return null;
+    if (!fs.existsSync(path.join(dir, 'project.json'))) return null;
+    return dir;
+  } catch { return null; }
+}
+
+/** 下载完整后落一个标记，供下次「降画质重打包」跳过下载直接复用 */
+function markDownloadComplete(itemId, dir) {
+  try {
+    const safeId = require('./guard').assertItemId(itemId);
+    const mdir = path.join(config.CACHE_DIR, 'downloads-complete');
+    fs.mkdirSync(mdir, { recursive: true });
+    fs.writeFileSync(path.join(mdir, `${safeId}.json`), JSON.stringify({ itemId: safeId, dir, completedAt: Date.now() }));
+  } catch { /* 标记写不进去只影响下次复用，不影响本次任务 */ }
+}
+
+/**
+ * 清理某条条目的下载缓存与完整标记。
+ * 现在是「任务卡片移除时」才删：任务还挂在列表里时保留缓存，方便降画质重打包不再下载。
+ */
+async function clearDownloadCache(itemId, onLog = () => {}) {
+  try {
+    const dir = downloadCacheDir(itemId);
+    const mark = downloadCompleteMark(itemId);
+    await fs.promises.rm(dir, { recursive: true, force: true });
+    await fs.promises.rm(mark, { force: true });
+    if (onLog) onLog(`已清理下载缓存: ${dir}`);
+  } catch (e) {
+    if (onLog) onLog(`⚠ 清理下载缓存失败: ${e.message}`);
+  }
+}
+
 /**
  * 打包 worker 串行队列：手机上同时跑 3 个 worker 会把 CPU/内存打满，
  * 下载可以并发，但纹理转换和 ZIP 写入一次只做一个。
@@ -223,26 +274,35 @@ async function runJob(job, hooks = {}) {
   const itemId = String(job.itemId);
   onLog(`开始处理条目 ${itemId}`);
 
-  // 下载阶段：0-100% 由字节数推进（下载器逐文件汇总）
-  const dl = await downloadWithEngine(itemId, {
-    onLog,
-    isCancelled: hooks.isCancelled,
-    isPaused: hooks.isPaused,
-    onProgress: (p) => {
-      onProgress({
-        phase: 'download',
-        percent: p.totalSizeBytes ? Math.min(99, Math.floor((p.bytesDownloaded / p.totalSizeBytes) * 100)) : null,
-        bytes: p.bytesDownloaded,
-        total: p.totalSizeBytes,
-        currentFile: p.currentFile,
-        detail: p.detail || (p.currentFile ? `下载 ${p.currentFile}` : '下载中'),
-      });
-    },
-  });
+  // 同一条目已有完整下载缓存时直接复用：换画质档位重打包不用重新下载原始资源。
+  let dl;
+  const cachedDir = reusableDownloadDir(itemId);
+  if (cachedDir) {
+    onLog('下载缓存完整，跳过下载直接打包');
+    dl = { ok: true, dir: cachedDir, reused: true };
+  } else {
+    // 下载阶段：0-100% 由字节数推进（下载器逐文件汇总）
+    dl = await downloadWithEngine(itemId, {
+      onLog,
+      isCancelled: hooks.isCancelled,
+      isPaused: hooks.isPaused,
+      onProgress: (p) => {
+        onProgress({
+          phase: 'download',
+          percent: p.totalSizeBytes ? Math.min(99, Math.floor((p.bytesDownloaded / p.totalSizeBytes) * 100)) : null,
+          bytes: p.bytesDownloaded,
+          total: p.totalSizeBytes,
+          currentFile: p.currentFile,
+          detail: p.detail || (p.currentFile ? `下载 ${p.currentFile}` : '下载中'),
+        });
+      },
+    });
+  }
   if (!dl.ok) throw new Error(dl.reason || '下载失败（匿名与账号尝试均未产出文件）');
   checkpoint();
 
   const dlDir = dl.dir || null;
+  if (!dl.reused) markDownloadComplete(itemId, dlDir);
 
   // 「下载原始资源」：不产出 mpkg，把原始资源打成 zip（scene 先解包 pkg，web 走离线网页包）
   if (job.raw) {
@@ -262,8 +322,8 @@ async function runJob(job, hooks = {}) {
     }
     checkpoint();
     onLog('全部完成');
-    await purgeDownloadDir(dlDir, onLog);
-    return { result: res, dlDir: null };
+    // 缓存保留：任务卡片移除时才清，便于同条目再次导出不用重新下载
+    return { result: res, dlDir };
   }
 
   let reference = job.reference || null;
@@ -294,12 +354,13 @@ async function runJob(job, hooks = {}) {
   }
   checkpoint();
   onLog('全部完成');
-  await purgeDownloadDir(dlDir, onLog);
-  return { result: res, dlDir: null };
+  // 缓存保留：任务卡片移除时才清，便于同条目降画质/换档重打包不重新下载
+  return { result: res, dlDir };
 }
 
 module.exports = {
   CancelledError, activeEngine, purgeDownloadDir, runJob,
   getSharedClient, resetSharedClient,
   packInWorker, // 测试/诊断用：确认打包确实跑在 worker 线程
+  downloadCacheDir, reusableDownloadDir, markDownloadComplete, clearDownloadCache,
 };
