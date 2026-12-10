@@ -64,16 +64,6 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
 
-/** 待装的更新包：版本、APK 直链、发布页、官方 sha256（空串不会进入待装状态，服务端会标成 unverified） */
-private data class Upd(
-    val ver: String,
-    val url: String,
-    val page: String,
-    val sha256: String,
-    /** 加速地址优先、GitHub 直链兜底；旧服务端没有该字段时只留 url */
-    val urls: List<String> = emptyList(),
-)
-
 /** 测速结果的一行：直连和代理分开显示；代理列只作为资源下载的失败兜底 */
 private data class CdnNodeRow(
     val host: String,
@@ -145,8 +135,7 @@ fun SettingsScreen(
     var updateMsg by remember { mutableStateOf<String?>(null) }
     // 更新通道：稳定 / Beta（存本机偏好，默认稳定）
     var channel by remember { mutableStateOf(UiPrefs.channel(context)) }
-    // 检查到的新版本包：{version, apkUrl, pageUrl}，拿到就显示「下载更新」
-    var pending by remember { mutableStateOf<Upd?>(null) }
+    // 检查到的新版本包放在 UpdateDownloader.pending 单例里：切到别的页签再回来，更新卡与下载进度不丢
     // 已下载/可复用的更新包。SHA-256 是几十 MB 的整文件读，不能在 Composable 里同步算，
     // 统一放到 LaunchedEffect + Dispatchers.IO，避免设置页组合时 ANR。
     var pendingDone by remember { mutableStateOf<File?>(null) }
@@ -156,8 +145,8 @@ fun SettingsScreen(
     val dlBusy = dl.running
     // 更新包的复用检查（可能要对几十 MB 的 APK 做 SHA-256）放到 IO 线程，
     // 组合阶段只读 pendingDone，别在 UI 线程扫整份文件。
-    LaunchedEffect(pending, dl.version, dl.file) {
-        val p = pending
+    LaunchedEffect(UpdateDownloader.pending, dl.version, dl.file) {
+        val p = UpdateDownloader.pending
         if (p == null) {
             pendingDone = null
             return@LaunchedEffect
@@ -442,14 +431,14 @@ fun SettingsScreen(
                         channel = it
                         UiPrefs.setChannel(context, it)
                         updateMsg = null
-                        pending = null
+                        UpdateDownloader.pending = null
                     },
                 )
                 Spacer(Modifier.height(8.dp))
                 GlassButton(
                     t("检查更新","Check update"),
                     modifier = Modifier.fillMaxWidth(),
-                    primary = pending == null,
+                    primary = UpdateDownloader.pending == null,
                     enabled = !busy,
                 ) {
                     runBusy {
@@ -485,7 +474,7 @@ fun SettingsScreen(
                         }.orEmpty()
                         // 附件直链没探通或没有可信 sha256 时不把用户往可能 404/不可信的链接上引，改走「下载页」
                         val unverified = r?.optBoolean("apkUnverified", false) == true
-                        pending = if (r != null && r.optBoolean("hasUpdate", false) && apk != null && !unverified) {
+                        UpdateDownloader.pending = if (r != null && r.optBoolean("hasUpdate", false) && apk != null && !unverified) {
                             // sha256 由服务端从 Release 附件透传（API 的 digest，或猜直链时的 .apk.sha256）
                             Upd(r.str("latest"), apk.str("url"), r.objOf("release")?.str("url") ?: "", apk.str("sha256"), apkUrls)
                         } else null
@@ -527,14 +516,14 @@ fun SettingsScreen(
                     Spacer(Modifier.height(8.dp))
                     Text(it, color = Glass.InkDim, fontSize = 11.sp)
                 }
-                pending?.let { (ver, apkUrl, _, apkSha, apkUrls) ->
+                UpdateDownloader.pending?.let { (ver, apkUrl, _, apkSha, apkUrls) ->
                     Spacer(Modifier.height(10.dp))
                     // 附件名带 ABI（Release 里就是 arm64/armv7 两份），本地落盘也照这个命名，
                     // 免得下载目录里分不清下的是哪一份
                     val abi = if (android.os.Build.SUPPORTED_ABIS.any { it.contains("arm64") }) "arm64" else "armv7"
                     val name = "we-mpkg-rs-android-$abi-$ver.apk"
                     // pendingDone 已由 IO 线程算好；这里不再同步对 APK 做 SHA-256
-                    val done = if (pending?.ver == ver) pendingDone else null
+                    val done = if (UpdateDownloader.pending?.ver == ver) pendingDone else null
                     GlassButton(
                         when {
                             dlBusy && dl.version == ver ->

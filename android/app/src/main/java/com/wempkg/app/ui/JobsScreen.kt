@@ -284,9 +284,10 @@ private fun JobCard(
                 if (job.outPath.isNotBlank()) {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                         if (job.outPath.endsWith(".mpkg")) {
-                            GlassButton(t("导入","Import"), primary = true, modifier = Modifier.weight(1f)) { onOpen("mpkg", job.outPath) }
+                            GlassButton(t("导入","Import"), primary = true) { onOpen("mpkg", job.outPath) }
                         }
-                        GlassButton(t("打开","Open"), modifier = Modifier.weight(1f)) { onOpen("file", job.outPath) }
+                        GlassButton(t("打开","Open")) { onOpen("file", job.outPath) }
+                        Spacer(Modifier.weight(1f))
                         GlassButton(t("移除","Remove"), danger = true) { onAction("forget") }
                     }
                 } else {
@@ -301,17 +302,19 @@ private fun JobCard(
             }
             "failed", "cancelled" -> {
                 Spacer(Modifier.height(6.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                     GlassButton(t("重试","Retry"), primary = true) { onAction("retry") }
+                    Spacer(Modifier.weight(1f))
                     GlassButton(t("移除","Remove"), danger = true) { onAction("forget") }
                 }
             }
             else -> {
                 Spacer(Modifier.height(6.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                     if (job.paused) GlassButton(t("继续","Resume"), primary = true) { onAction("resume") }
                     else GlassButton(t("暂停","Pause")) { onAction("pause") }
                     GlassButton(t("取消","Cancel")) { onAction("cancel") }
+                    Spacer(Modifier.weight(1f))
                     GlassButton(t("移除","Remove"), danger = true) { onAction("forget") }
                 }
             }
