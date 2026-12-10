@@ -1005,30 +1005,39 @@ function start(port = config.PORT, opts = {}) {
       return !!(st && st.running > 0);
     } catch { return false; }
   });
-  // 启动时先预热社区站登录态，再跑 CDN 测速。
-  // 两者都会用同一个 refresh token 建 CM 会话；并发 logOn 会触发 Steam 互踢
-  // （LogonSessionReplaced），Android 上曾在会话被替换/清理时触发 Node native SIGSEGV。
-  const webLogin = prewarmWebLogin();
-  // 每次启动（打开客户端）测一遍 CDN 节点延迟，结果落 .cache/cdn-ranking.json 给下载层用
-  (async () => {
-    await webLogin;
-    try {
-      const steamjs = require('./steamjs');
-      const token = steamjs.readToken();
-      if (!token || !token.refreshToken) return;
-      const cached = cdn.loadCached();
-      // 两小时内测过就不重复测（避免反复重启也一直占带宽）
-      if (cached && Date.now() - cached.testedAt < 2 * 3600 * 1000) {
-        console.log(`  CDN 节点: 使用 ${Math.round((Date.now() - cached.testedAt) / 60000)} 分钟前的测速结果`);
-        return;
-      }
-      console.log('  CDN 节点: 开始启动测速…');
-      const st = await runCdnTest();
-      console.log(`  CDN 节点: 测速完成（${(st.servers || []).filter((s) => s.ok).length}/${(st.servers || []).length} 可用）`);
-    } catch (e) {
-      console.log(`  CDN 节点: 测速失败 ${e.message}`);
-    }
-  })();
+  // 端口先 listen，再预热社区站登录态和 CDN 测速。
+  // 这两项都要走网络，放在 listen 前会和首个 /api/settings 抢启动窗口；
+  // 但顺序必须保持：先社区站登录，再测速，避免同一 refresh token 建两条 CM 会话互踢。
+  let warmupStarted = false;
+  const startWarmup = () => {
+    if (warmupStarted) return;
+    warmupStarted = true;
+    const webLogin = prewarmWebLogin();
+    // 每次启动（打开客户端）测一遍 CDN 节点延迟，结果落 .cache/cdn-ranking.json 给下载层用。
+    // 再等 1.5s，让界面先完成首帧和 /api/settings；测速本身不阻塞浏览。
+    const timer = setTimeout(() => {
+      (async () => {
+        await webLogin;
+        try {
+          const steamjs = require('./steamjs');
+          const token = steamjs.readToken();
+          if (!token || !token.refreshToken) return;
+          const cached = cdn.loadCached();
+          // 两小时内测过就不重复测（避免反复重启也一直占带宽）
+          if (cached && Date.now() - cached.testedAt < 2 * 3600 * 1000) {
+            console.log(`  CDN 节点: 使用 ${Math.round((Date.now() - cached.testedAt) / 60000)} 分钟前的测速结果`);
+            return;
+          }
+          console.log('  CDN 节点: 开始启动测速…');
+          const st = await runCdnTest();
+          console.log(`  CDN 节点: 测速完成（${(st.servers || []).filter((s) => s.ok).length}/${(st.servers || []).length} 可用）`);
+        } catch (e) {
+          console.log(`  CDN 节点: 测速失败 ${e.message}`);
+        }
+      })();
+    }, 1500);
+    if (timer.unref) timer.unref();
+  };
 
   return new Promise((resolve, reject) => {
     server.once('error', reject);
@@ -1044,6 +1053,8 @@ function start(port = config.PORT, opts = {}) {
       console.log(`\n  we-mpkg 已启动: http://localhost:${port}`);
       console.log(`  node 冷启动: ${Math.round(process.uptime() * 1000)}ms（含 require 链与解包检查）`);
       deferredMaintenance();
+      // 端口已就绪后再同步设置 webLoginTask；这样手动测速也不会和预热并发建 CM 会话。
+      startWarmup();
       if (!guard.isLoopbackHost(host)) {
         console.log(`  网络监听地址: ${host}（已启用访问令牌，请用带 ?token= 的地址打开）`);
       }
