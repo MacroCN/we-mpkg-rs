@@ -270,10 +270,11 @@ private fun OutputCard(
             )
             if (!selecting) {
                 Spacer(Modifier.height(10.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                     GlassButton(t("导入","Import"), primary = true, onClick = onImport)
                     GlassButton(t("打开","Open"), onClick = onOpen)
-                    GlassButton(t("删除","Delete"), onClick = onDelete)
+                    Spacer(Modifier.weight(1f))
+                    GlassButton(t("删除","Delete"), danger = true, onClick = onDelete)
                 }
             }
         }

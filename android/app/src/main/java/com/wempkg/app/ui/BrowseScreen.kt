@@ -1176,6 +1176,9 @@ internal fun WorkshopFloatBar() {
     LaunchedEffect(BrowseStore.historyOpen) {
         if (BrowseStore.historyOpen) refreshHistory()
     }
+    BackHandler(enabled = BrowseStore.pickedItems.isNotEmpty()) {
+        BrowseStore.pickedItems.clear()
+    }
     BackHandler(enabled = BrowseStore.historyOpen) {
         BrowseStore.historyOpen = false
         keyboard?.hide()
