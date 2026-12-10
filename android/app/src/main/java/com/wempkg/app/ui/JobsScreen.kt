@@ -248,6 +248,7 @@ private fun JobCard(
         }
         Spacer(Modifier.height(8.dp))
         // 进度条本身就是日志入口：视觉上仍是细条，外面给足触控高度。
+        // 已完成/失败/取消的任务没有进行中进度，只留一行大小/日志，卡片更紧凑。
         Column(
             Modifier
                 .fillMaxWidth()
@@ -255,25 +256,47 @@ private fun JobCard(
                 .clickable(onClick = onToggle)
                 .padding(vertical = 5.dp),
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Box(Modifier.weight(1f)) { ProgressBar(job.percent) }
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    if (expanded) t("收起日志", "Hide log") else t("日志", "Log"),
-                    color = Glass.Blue,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.SemiBold,
-                )
-            }
+            val running = job.state == "downloading" || job.state == "packing"
             val info = buildList {
                 if (job.total > 0) add(humanSize(job.bytes) + " / " + humanSize(job.total))
                 if (job.state == "downloading" && job.speed > 0) add(humanSize(job.speed) + "/s")
                 if (job.state == "downloading" && job.eta > 0) add(t("剩 ${job.eta}s", "${job.eta}s left"))
                 if (job.packTotal > 0) add(t("纹理 ${job.packDone}/${job.packTotal}", "tex ${job.packDone}/${job.packTotal}"))
             }
-            if (info.isNotEmpty()) {
-                Spacer(Modifier.height(3.dp))
-                Text(info.joinToString(" · "), color = Glass.InkFaint, fontSize = 10.sp, maxLines = 1)
+            if (running) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.weight(1f)) { ProgressBar(job.percent) }
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        if (expanded) t("收起日志", "Hide log") else t("日志", "Log"),
+                        color = Glass.Blue,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+                if (info.isNotEmpty()) {
+                    Spacer(Modifier.height(3.dp))
+                    Text(info.joinToString(" · "), color = Glass.InkFaint, fontSize = 10.sp, maxLines = 1)
+                }
+            } else {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (info.isNotEmpty()) {
+                        Text(
+                            info.joinToString(" · "),
+                            color = Glass.InkFaint,
+                            fontSize = 10.sp,
+                            maxLines = 1,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                    }
+                    Spacer(Modifier.weight(1f))
+                    Text(
+                        if (expanded) t("收起日志", "Hide log") else t("日志", "Log"),
+                        color = Glass.Blue,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
             }
         }
 
@@ -288,34 +311,36 @@ private fun JobCard(
                 Text(job.outFile.ifEmpty { t("成品已导出","Exported") }, color = Glass.Ok, fontSize = 11.sp, maxLines = 1)
                 if (job.outPath.isNotBlank()) {
                     Spacer(Modifier.height(6.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                         if (job.outPath.endsWith(".mpkg")) {
-                            GlassButton(t("导入壁纸引擎","Import to Wallpaper Engine"), primary = true) { onOpen("mpkg", job.outPath) }
+                            GlassButton(t("导入壁纸引擎","Import to Wallpaper Engine"), primary = true, modifier = Modifier.weight(1f)) { onOpen("mpkg", job.outPath) }
                         }
-                        GlassButton(t("打开文件","Open file")) { onOpen("file", job.outPath) }
+                        GlassButton(t("打开文件","Open file"), modifier = Modifier.weight(1f)) { onOpen("file", job.outPath) }
                     }
                 } else {
                     // 远程模式下服务端只回文件名，没有本机绝对路径，导入/打开都没意义
                     Spacer(Modifier.height(6.dp))
                     Text(t("成品在服务端保存，远程模式下需在电脑上取。","Output is on the server — fetch it on the PC in remote mode."), color = Glass.InkFaint, fontSize = 10.sp)
                 }
-                Spacer(Modifier.height(6.dp))
-                GlassButton(t("移除","Remove")) { onAction("forget") }
+                Spacer(Modifier.height(8.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    GlassButton(t("移除","Remove"), danger = true) { onAction("forget") }
+                }
             }
             "failed", "cancelled" -> {
                 Spacer(Modifier.height(6.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    GlassButton(t("重试","Retry")) { onAction("retry") }
-                    GlassButton(t("移除","Remove")) { onAction("forget") }
+                    GlassButton(t("重试","Retry"), primary = true) { onAction("retry") }
+                    GlassButton(t("移除","Remove"), danger = true) { onAction("forget") }
                 }
             }
             else -> {
                 Spacer(Modifier.height(6.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (job.paused) GlassButton(t("继续","Resume")) { onAction("resume") }
+                    if (job.paused) GlassButton(t("继续","Resume"), primary = true) { onAction("resume") }
                     else GlassButton(t("暂停","Pause")) { onAction("pause") }
                     GlassButton(t("取消","Cancel")) { onAction("cancel") }
-                    GlassButton(t("移除","Remove")) { onAction("forget") }
+                    GlassButton(t("移除","Remove"), danger = true) { onAction("forget") }
                 }
             }
         }
