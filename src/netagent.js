@@ -1,11 +1,12 @@
 'use strict';
 /**
- * CDN 分块下载用的「直连优先」Agent。
+ * 应用层分流 Agent：元信息优先代理、资源 CDN 直连优先、本机强制直连。
  *
- * Steam 的 CDN 请求由 steam-user 内部用 https.request 发出，不经过我们的 net.js；
- * 网络直连 CDN 偶发超时/被断，配置里又可能有系统代理。这里换掉进程的全局
- * http/https Agent：每个新连接先直连目标，DIRECT_TIMEOUT 内连不上（拒绝 / 超时 /
- * TLS 失败）再走 config.PROXY 的 CONNECT 隧道。直连通畅时完全不走代理。
+ * Steam 的 CDN 请求由 steam-user 内部用 https.request 发出，不经过我们的 net.js。
+ * 这里换掉进程的全局 http/https Agent：
+ * - 资源 CDN：先直连，DIRECT_TIMEOUT 内失败才走代理；
+ * - Steam/更新元信息：先走代理，代理失败再直连；
+ * - 本机/局域网：只直连。
  *
  * 只影响没显式传 agent 的请求（steam-user 的 CDN 下载、少量库内部请求）；
  * steam-session 登录、webcookie 等都自带显式 agent，不受影响。
@@ -57,6 +58,8 @@ function tunnelViaProxy(host, port, cb) {
     method: 'CONNECT',
     path: `${host}:${port}`,
     headers,
+    // 代理连接本身必须直连，不能再走全局 Agent 的代理回退
+    agent: new http.Agent({ keepAlive: false }),
   });
   req.setTimeout(DIRECT_TIMEOUT, () => req.destroy(new Error('Proxy CONNECT timed out')));
   req.once('error', (e) => cb(e));
@@ -68,6 +71,45 @@ function tunnelViaProxy(host, port, cb) {
     cb(null, socket);
   });
   req.end();
+}
+
+// 元信息请求优先代理；资源 CDN 不在这些域名里，保持直连优先
+const META_DOMAINS = [
+  'steampowered.com',
+  'steamcommunity.com',
+  'steamchina.com',
+  'api.github.com',
+];
+
+function normalizeHost(host) {
+  return String(host || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+}
+
+function isLocalHost(host) {
+  const h = normalizeHost(host);
+  if (!h) return false;
+  if (h === 'localhost' || h.endsWith('.localhost')) return true;
+  if (h === '::1' || h === '0:0:0:0:0:0:0:1') return true;
+  if (h.includes(':') && (h.startsWith('fe80:') || h.startsWith('fc') || h.startsWith('fd'))) return true;
+  if (/^(127\.|10\.|192\.168\.|169\.254\.)/.test(h)) return true;
+  return /^172\.(1[6-9]|2\d|3[01])\./.test(h);
+}
+
+function isMetaHost(host) {
+  const h = normalizeHost(host);
+  return META_DOMAINS.some((d) => h === d || h.endsWith('.' + d));
+}
+
+/**
+ * 应用层分流策略：
+ * - meta：Steam API / community / 更新检查等小请求，优先代理，失败回落直连
+ * - local：本机/局域网，绝不走代理（ui-token、SSE、播放器回环）
+ * - auto：资源 CDN，直连优先，只有直连失败才回退代理
+ */
+function routeFor(host) {
+  if (isLocalHost(host)) return 'direct';
+  if (isMetaHost(host)) return 'proxy';
+  return 'auto';
 }
 
 class DirectFirstHttpsAgent extends https.Agent {
@@ -82,6 +124,30 @@ class DirectFirstHttpsAgent extends https.Agent {
       if (timer) clearTimeout(timer);
       cb(err, socket);
     };
+    const route = routeFor(host);
+    if (route === 'proxy') {
+      // 元信息请求：先走代理；代理挂了再回落直连
+      tunnelViaProxy(host, port, (err, socket) => {
+        if (!err) {
+          const secure = tls.connect({ socket, servername: options.servername || host });
+          secure.once('secureConnect', () => finish(null, secure));
+          secure.once('error', (e) => { secure.destroy(); finish(e); });
+          return;
+        }
+        const direct = tls.connect({ ...options, host, port, servername: options.servername || host });
+        timer = setTimeout(() => direct.destroy(new Error('直连回退超时')), DIRECT_TIMEOUT);
+        direct.once('secureConnect', () => finish(null, direct));
+        direct.once('error', (e) => finish(e));
+      });
+      return;
+    }
+    if (route === 'direct') {
+      const direct = tls.connect({ ...options, host, port, servername: options.servername || host });
+      timer = setTimeout(() => direct.destroy(new Error('直连超时')), DIRECT_TIMEOUT);
+      direct.once('secureConnect', () => finish(null, direct));
+      direct.once('error', (e) => finish(e));
+      return;
+    }
     const direct = tls.connect({ ...options, host, port, servername: options.servername || host });
     const fallback = () => {
       if (settled) return;
@@ -115,6 +181,25 @@ class DirectFirstHttpAgent extends http.Agent {
       if (timer) clearTimeout(timer);
       cb(err, socket);
     };
+    const route = routeFor(host);
+    if (route === 'proxy') {
+      // 元信息请求：先走代理；代理挂了再回落直连
+      tunnelViaProxy(host, port, (err, socket) => {
+        if (!err) return finish(null, socket);
+        const direct = net.connect({ ...options, host, port });
+        timer = setTimeout(() => direct.destroy(new Error('直连回退超时')), DIRECT_TIMEOUT);
+        direct.once('connect', () => finish(null, direct));
+        direct.once('error', (e) => finish(e));
+      });
+      return;
+    }
+    if (route === 'direct') {
+      const direct = net.connect({ ...options, host, port });
+      timer = setTimeout(() => direct.destroy(new Error('直连超时')), DIRECT_TIMEOUT);
+      direct.once('connect', () => finish(null, direct));
+      direct.once('error', (e) => finish(e));
+      return;
+    }
     const direct = net.connect({ ...options, host, port });
     const fallback = () => {
       if (settled) return;
@@ -133,7 +218,7 @@ class DirectFirstHttpAgent extends http.Agent {
 
 let installed = false;
 
-/** 接管全局 Agent：直连优先，连不上再用“当前设置里的代理”（没代理时就只直连） */
+/** 接管全局 Agent：资源直连优先、元信息代理优先、本机强制直连 */
 function installDirectFirstAgents() {
   if (installed) return false;
   http.globalAgent = new DirectFirstHttpAgent({ keepAlive: true });
@@ -142,5 +227,4 @@ function installDirectFirstAgents() {
   return true;
 }
 
-module.exports = { installDirectFirstAgents, parseProxy, currentProxy,
-};
+module.exports = { installDirectFirstAgents, parseProxy, currentProxy, routeFor, isMetaHost, isLocalHost };

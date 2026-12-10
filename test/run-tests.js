@@ -1614,6 +1614,18 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
     assert.ok(fs.existsSync(res.outFile));
   });
 
+  await testAsync('打包 worker：outDir 穿过 worker 并产出成品', async () => {
+    const packjob = require('../src/packjob');
+    const itemDir = makeItemDir();
+    const outDir = tmp('out-worker');
+    const logs = [];
+    const res = await packjob.packInWorker(itemDir, {
+      id: 'worker', title: 'Worker', outDir, onLog: (m) => logs.push(m),
+    }, { onLog: (m) => logs.push(m) });
+    assert.ok(fs.existsSync(res.outFile), 'worker 打包应产出 mpkg');
+    assert.ok(logs.some((l) => l.includes('=== 打包')), 'worker 的日志应回传到主线程');
+  });
+
   await testAsync('打包失败不能留下半截成品，也不能截断同名旧成品', async () => {
     const itemDir = makeItemDir();
     const outDir = tmp('out-atomic');
@@ -1750,6 +1762,111 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
       { server: { Host: 'cache10-hkg1.steamcontent.com' }, ok: true, latencyMs: 600 },
     ], 'CN');
     assert.strictEqual(ranked2[0].host, 'alibaba.cdn.steampipe.steamcontent.com');
+    // 吞吐样本足够时，低延迟但几乎不动的节点要被压后
+    const ranked3 = cdn.rankResults([
+      { server: { Host: 'alibaba.cdn.steampipe.steamcontent.com' }, ok: true, latencyMs: 300, speedBps: 13107, sampleBytes: 65536 },
+      { server: { Host: 'cache10-hkg1.steamcontent.com' }, ok: true, latencyMs: 600, speedBps: 1310720, sampleBytes: 65536 },
+    ], 'CN');
+    assert.strictEqual(ranked3[0].host, 'cache10-hkg1.steamcontent.com', '0.1Mbps 的阿里节点不该压过 10Mbps 的香港节点');
+
+    // 直连和代理各自保留结果；代理未配置时不能伪造一条可用记录
+    const dual = cdn.rankResults([
+      { server: { Host: 'direct.example.com' }, ok: true, latencyMs: 120,
+        direct: { ok: true, latencyMs: 120, speedBps: 1000000, sampleBytes: 65536 },
+        proxy: { ok: false, configured: true, error: 'timeout' } },
+      { server: { Host: 'proxy.example.com' }, ok: true, latencyMs: 240,
+        direct: { ok: false, error: 'timeout' },
+        proxy: { ok: true, configured: true, latencyMs: 240 } },
+      { server: { Host: 'none.example.com' }, ok: false, error: 'timeout',
+        direct: { ok: false, error: 'timeout' },
+        proxy: { ok: false, configured: false, error: '未配置代理' } },
+    ], 'CN');
+    const direct = dual.find((s) => s.host === 'direct.example.com');
+    const proxy = dual.find((s) => s.host === 'proxy.example.com');
+    const none = dual.find((s) => s.host === 'none.example.com');
+    assert.strictEqual(direct.direct.latencyMs, 120);
+    assert.strictEqual(direct.proxy.ok, false);
+    assert.strictEqual(proxy.direct.ok, false);
+    assert.strictEqual(proxy.proxy.latencyMs, 240);
+    assert.strictEqual(proxy.ok, true, '代理可用时节点应算可用');
+    assert.strictEqual(none.proxy.configured, false, '未配置代理要能明确区分');
+    assert.strictEqual(none.ok, false);
+  });
+
+  test('分流策略：Steam 元信息优先代理，资源 CDN 直连优先，本机强制直连', () => {
+    const na = require('../src/netagent');
+    assert.strictEqual(na.routeFor('api.steampowered.com'), 'proxy');
+    assert.strictEqual(na.routeFor('steamcommunity.com'), 'proxy');
+    assert.strictEqual(na.routeFor('api.github.com'), 'proxy');
+    assert.strictEqual(na.routeFor('cache12-tyo3.steamcontent.com'), 'auto');
+    assert.strictEqual(na.routeFor('127.0.0.1'), 'direct');
+    assert.strictEqual(na.routeFor('localhost'), 'direct');
+  });
+
+  test('网络指纹：相同网络匹配，排序文件不保存代理原文', () => {
+    const n = cdn.networkInfo();
+    assert.ok(n.key && n.key.length >= 16);
+    assert.strictEqual(cdn.matchesCurrentNetwork({ network: n }), true);
+    assert.strictEqual(cdn.matchesCurrentNetwork({ network: { key: 'different' } }), false);
+    assert.ok(!JSON.stringify(n).includes('http://'), '网络指纹里不应出现代理 URL');
+    assert.ok(!JSON.stringify(n).includes('https://'), '网络指纹里不应出现代理 URL');
+  });
+
+  await testAsync('排序缓存按网络分槽：切换网络时只读当前网络槽，不误用别的网络', async () => {
+    const rankFile = path.join(require('../src/config').config.CACHE_DIR, 'cdn-ranking.json');
+    let backup = null;
+    try { backup = fs.readFileSync(rankFile); } catch { /* 没有旧缓存 */ }
+    try {
+      const net = cdn.networkInfo();
+      fs.mkdirSync(path.dirname(rankFile), { recursive: true });
+      fs.writeFileSync(rankFile, JSON.stringify({
+        version: 2,
+        networks: {
+          [net.key]: {
+            testedAt: Date.now(),
+            geo: { countryCode: 'CN' },
+            network: net,
+            servers: [{ host: 'old.example.com' }],
+          },
+        },
+      }));
+      assert.strictEqual(cdn.loadCached(), null, '旧探测规则生成的排序缓存必须失效，否则 403 节点会被当成可用');
+      const entry = {
+        testedAt: Date.now(),
+        probeVersion: 4,
+        geo: { countryCode: 'CN' },
+        network: net,
+        servers: [{ host: 'b.example.com' }, { host: 'a.example.com' }],
+      };
+      fs.writeFileSync(rankFile, JSON.stringify({
+        version: 2,
+        networks: {
+          [net.key]: entry,
+          other: {
+            testedAt: Date.now(),
+            geo: { countryCode: 'US' },
+            network: { key: 'other', label: 'other' },
+            servers: [{ host: 'a.example.com' }, { host: 'b.example.com' }],
+          },
+        },
+      }));
+      const client = {
+        cellID: 0,
+        _apiRequest: async () => ({ response: { servers: [
+          { Host: 'blocked.example.com', type: 'CDN', allowed_app_ids: [730] },
+          { Host: 'xz.pphimalayanrt.com', type: 'CDN' },
+          { Host: 'a.example.com', type: 'CDN' },
+          { Host: 'b.example.com', type: 'CDN' },
+        ] } }),
+      };
+      const ordered = await cdn.getCachedOrderedServers(client);
+      assert.deepStrictEqual(ordered.map((s) => s.Host), ['b.example.com', 'a.example.com'], '应按当前网络槽排序，不能拿 other 槽的顺序');
+    } finally {
+      try {
+        if (backup) fs.writeFileSync(rankFile, backup);
+        else fs.rmSync(rankFile, { force: true });
+      } catch { /* ignore */ }
+    }
   });
 
   test('失败换点：按排序依次换，全部失败后自动重置再来一轮', () => {
@@ -1764,6 +1881,17 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
     const again = picker.next();
     assert.ok(again === a || again === b, '全部判死后要能重置再试');
     assert.strictEqual(picker.rounds, 1);
+  });
+
+  test('切换网络后 picker 可按新排序重排，并给之前失败的节点一次机会', () => {
+    const a = { Host: 'a' };
+    const b = { Host: 'b' };
+    const picker = new cdn.ServerPicker([a, b]);
+    picker.fail(a);
+    picker.reorder([b, a]);
+    assert.strictEqual(picker.next(), b);
+    picker.fail(b);
+    assert.strictEqual(picker.next(), a, '重排后失败记录应清空，旧节点可再次尝试');
   });
 
   await testAsync('CDN 守卫不会在 keep-alive 的 socket 上累积 data 监听器', async () => {
@@ -3135,6 +3263,15 @@ await testAsync('cachegc：临时目录 / 着色器缓存 / 续转计划 / 日�
   const busyLog = path.join(logDir, 'node.log');
   fs.writeFileSync(busyLog, `head\n${'x'.repeat(2 * 1024 * 1024)}`);
 
+  // manifest 缓存：40 天前的按天数额度清掉，最近的保留
+  const manifestDir = path.join(cacheDir, 'manifests');
+  fs.mkdirSync(manifestDir, { recursive: true });
+  const oldManifest = path.join(manifestDir, '111.json');
+  const newManifest = path.join(manifestDir, '222.json');
+  fs.writeFileSync(oldManifest, '{}');
+  fs.writeFileSync(newManifest, '{}');
+  fs.utimesSync(oldManifest, at(40 * DAY), at(40 * DAY));
+
   const r = cachegc.run({
     cacheDir, logDir, logger: () => {},
     tempMaxAgeMs: 3 * DAY, tempKeepNewest: 1,
@@ -3154,6 +3291,8 @@ await testAsync('cachegc：临时目录 / 着色器缓存 / 续转计划 / 日�
   assert.ok(!fs.existsSync(path.join(planRoot, 'evictByShortStamp')), '名额外的计划：指纹超 3 天就该清，不受 30 天线约束');
   const left = fs.readdirSync(planRoot).length;
   assert.strictEqual(left, 9, `pack-plan 应剩 9 份（8 新 + 1 靠指纹保住），实际 ${left}`);
+  assert.ok(!fs.existsSync(oldManifest), '超过 30 天的 manifest 缓存应清掉');
+  assert.ok(fs.existsSync(newManifest), '新 manifest 缓存要保留');
   assert.ok(fs.statSync(quietLog).size < 1024 * 1024, '静默的大日志应被截尾');
   assert.strictEqual(fs.statSync(busyLog).size, 2 * 1024 * 1024 + 5, '正在写的日志不能动');
   assert.strictEqual(r.logs.skipped, 1, '正在写的日志应记为跳过');
@@ -3980,6 +4119,63 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     rejectLate(new Error('底层请求最后还是失败了'));
     await sleepMs(20); // 有 then/catch 兜底，这里不应触发 unhandledRejection
     assert.strictEqual(await withDeadline(Promise.resolve('ok'), 100), 'ok');
+  });
+
+  await testAsync('下载缓存：完整标记 + 复用 + 清理', async () => {
+    const packjob = require('../src/packjob');
+    const configMod = require('../src/config');
+    const oldDown = configMod.config.DOWNLOAD_DIR;
+    const oldCache = configMod.config.CACHE_DIR;
+    const base = tmp('dlcache');
+    try {
+      configMod.config.DOWNLOAD_DIR = path.join(base, 'downloads');
+      configMod.config.CACHE_DIR = path.join(base, 'cache');
+      fs.mkdirSync(configMod.config.DOWNLOAD_DIR, { recursive: true });
+      fs.mkdirSync(configMod.config.CACHE_DIR, { recursive: true });
+      const dir = packjob.downloadCacheDir('12345');
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'project.json'), '{}');
+      assert.strictEqual(packjob.reusableDownloadDir('12345'), null, '没有完整标记不能复用');
+      packjob.markDownloadComplete('12345', dir);
+      assert.strictEqual(packjob.reusableDownloadDir('12345'), dir, '有标记 + project.json 才能复用');
+      await packjob.clearDownloadCache('12345');
+      assert.strictEqual(fs.existsSync(dir), false, '清理后缓存目录应删除');
+      assert.strictEqual(packjob.reusableDownloadDir('12345'), null, '清理后不能再复用');
+    } finally {
+      configMod.config.DOWNLOAD_DIR = oldDown;
+      configMod.config.CACHE_DIR = oldCache;
+    }
+  });
+
+  await testAsync('移除任务卡片时清理下载缓存', async () => {
+    const packjob = require('../src/packjob');
+    const configMod = require('../src/config');
+    const oldDown = configMod.config.DOWNLOAD_DIR;
+    const oldCache = configMod.config.CACHE_DIR;
+    const base = tmp('dlhub-cache');
+    const hub = dlhub.createHub({
+      runner: () => Promise.resolve({ result: { outFile: '/tmp/x.mpkg', size: 1, type: 'scene' } }),
+      file: path.join(tmp('hub-cache'), 'state.json'),
+      maxConcurrent: 3,
+    });
+    try {
+      configMod.config.DOWNLOAD_DIR = path.join(base, 'downloads');
+      configMod.config.CACHE_DIR = path.join(base, 'cache');
+      const itemId = '424242';
+      const dir = packjob.downloadCacheDir(itemId);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'project.json'), '{}');
+      packjob.markDownloadComplete(itemId, dir);
+      const job = hub.add({ id: itemId });
+      await waitUntil(() => hub.get(job.id) && hub.get(job.id).state === 'done');
+      assert.strictEqual(hub.forget(job.id), true);
+      await waitUntil(() => !fs.existsSync(dir));
+      assert.strictEqual(fs.existsSync(dir), false, '移除卡片后下载缓存应删除');
+    } finally {
+      hub.stop();
+      configMod.config.DOWNLOAD_DIR = oldDown;
+      configMod.config.CACHE_DIR = oldCache;
+    }
   });
 
   console.log(`\n结果: ${passed} 通过 / ${failed} 失败${skipped ? ` / ${skipped} 跳过` : ''}`);

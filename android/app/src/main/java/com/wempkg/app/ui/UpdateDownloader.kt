@@ -35,6 +35,16 @@ import java.net.URL
  *    到对象存储，两边都支持 Range）。服务端不认 Range 返回 200 时自动退回从头下。
  *  • 完成通知：下完发一条可点击的通知，点一下直接进系统安装器，不用再回设置页找按钮。
  */
+/** 检查到的待装更新包：版本、APK 直链、发布页、官方 sha256（空串不进入待装状态，服务端会标 unverified） */
+data class Upd(
+    val ver: String,
+    val url: String,
+    val page: String,
+    val sha256: String,
+    /** 加速地址优先、GitHub 直链兜底；旧服务端没有该字段时只留 url */
+    val urls: List<String> = emptyList(),
+)
+
 object UpdateDownloader {
 
     /** 下载状态。percent < 0 表示总大小未知（服务端没给 Content-Length） */
@@ -69,6 +79,12 @@ object UpdateDownloader {
     /** Compose 可观察状态，设置页直接读 */
     var state by mutableStateOf(State())
         private set
+
+    /**
+     * 最近一次「检查更新」得到的待装包。以前放在设置页的 remember 里，切到别的页签再回来就丢了，
+     * 更新卡和下载进度条跟着一起消失；提升到单例后，页面只是观察者，切走再切回状态仍在。
+     */
+    var pending by mutableStateOf<Upd?>(null)
 
     /** 已有同一版本的完整包（上次下完没装）：不必重下。给了 sha256 就顺手核一遍，坏文件当场删掉 */
     fun existing(context: Context, fileName: String, sha256: String? = null): File? {

@@ -16,10 +16,29 @@
 const fs = require('fs');
 const path = require('path');
 const { config, ensureDirs } = require('../src/config');
-const workshop = require('../src/workshop');
-const steamjs = require('../src/steamjs');
-const guard = require('../src/guard');
-const packer = require('../src/pack');
+
+// serve 只需要 config + server；pack/steamjs/workshop/guard 都按命令懒加载，
+// 避免打开应用时把纹理、视频、Steam 登录一整条依赖链全部解析一遍。
+let packerMod = null;
+function getPacker() {
+  if (!packerMod) packerMod = require('../src/pack');
+  return packerMod;
+}
+let workshopMod = null;
+function getWorkshop() {
+  if (!workshopMod) workshopMod = require('../src/workshop');
+  return workshopMod;
+}
+let steamjsMod = null;
+function getSteamjs() {
+  if (!steamjsMod) steamjsMod = require('../src/steamjs');
+  return steamjsMod;
+}
+let guardMod = null;
+function getGuard() {
+  if (!guardMod) guardMod = require('../src/guard');
+  return guardMod;
+}
 
 function parseArgs(argv) {
   const args = { _: [] };
@@ -65,24 +84,24 @@ async function ensureLogin(args) {
     const pass = args.pass || process.env.STEAM_PASSWORD;
     if (!pass) throw new Error('密码登录需要 --pass 或 STEAM_PASSWORD 环境变量；也可以改用 --interactive 扫码登录');
     console.log(`\n账号密码登录: ${args.user}`);
-    await steamjs.passwordLogin({
+    await getSteamjs().passwordLogin({
       user: String(args.user),
       pass: String(pass),
       onLog: (l) => console.log(`[steam] ${l}`),
       onPrompt: (m) => console.log(`[steam] ${m}`),
       getCode: () => ask('请输入 Steam Guard 验证码: '),
     });
-    return steamjs.readToken();
+    return getSteamjs().readToken();
   }
   if (args.interactive) {
     console.log('\n=== 扫码登录（用手机 Steam App 扫下面二维码）===');
-    await steamjs.qrLogin({
+    await getSteamjs().qrLogin({
       onLog: (l) => console.log(`[steam] ${l}`),
-      onQr: (url) => steamjs.printQr(url),
+      onQr: (url) => getSteamjs().printQr(url),
     });
-    return steamjs.readToken();
+    return getSteamjs().readToken();
   }
-  const saved = steamjs.readToken();
+  const saved = getSteamjs().readToken();
   if (saved && saved.refreshToken) return saved;
   throw new Error('还没有登录 Steam：先运行 node bin/wempkg.js steamjs login，或给命令加 --user 账号 --pass 密码 / --interactive 扫码');
 }
@@ -90,7 +109,7 @@ async function ensureLogin(args) {
 /** 用纯 JS 引擎把一个条目下载到指定目录 */
 async function downloadToDir(id, args, outDir, onLog) {
   const token = await ensureLogin(args);
-  const res = await steamjs.downloadItem({
+  const res = await getSteamjs().downloadItem({
     id,
     outDir,
     refreshToken: token.refreshToken,
@@ -117,7 +136,7 @@ async function cmdBrowse(args) {
       return name && list.length ? { name, tags: list } : null;
     })
     .filter(Boolean);
-  const res = await workshop.browse({
+  const res = await getWorkshop().browse({
     search: args.search || '',
     sort: args.sort || 'trend',
     tags,
@@ -137,7 +156,7 @@ async function cmdBrowse(args) {
 async function cmdInfo(args) {
   const id = args._[0];
   if (!id) throw new Error('用法: info <创意工坊 id>');
-  const d = await workshop.getItemDetail(id);
+  const d = await getWorkshop().getItemDetail(id);
   console.log(`\n标题: ${d.title}\n作者: ${d.author || '—'}\n订阅: ${d.subscriptions}  收藏: ${d.favorited}  浏览: ${d.views}`);
   console.log(`大小: ${human(d.fileSize)}  更新: ${dateStr(d.timeUpdated)}  发布: ${dateStr(d.timeCreated)}`);
   console.log(`标签: ${(d.tags || []).join(', ')}`);
@@ -147,7 +166,7 @@ async function cmdInfo(args) {
 
 async function cmdFetch(args) {
   if (!args._[0]) throw new Error('用法: fetch <id> [--user 账号 --pass 密码 | --interactive]');
-  const id = guard.assertItemId(args._[0]);
+  const id = getGuard().assertItemId(args._[0]);
   const res = await downloadToDir(id, args, path.join(config.DOWNLOAD_DIR, `js-${id}`), (l) => console.log(`[js] ${l}`));
   ensureDirs();
   const dest = path.join(config.DOWNLOAD_DIR, String(id));
@@ -164,12 +183,12 @@ async function cmdFetch(args) {
 
 async function cmdGet(args) {
   if (!args._[0]) throw new Error('用法: get <id> [--title 名称] [--ref 参考.mpkg] [--user 账号 --pass 密码 | --interactive]');
-  const id = guard.assertItemId(args._[0]);
-  const detail = await workshop.getItemDetail(id).catch(() => ({ title: `wallpaper_${id}` }));
+  const id = getGuard().assertItemId(args._[0]);
+  const detail = await getWorkshop().getItemDetail(id).catch(() => ({ title: `wallpaper_${id}` }));
   console.log(`\n条目: ${detail.title || id}`);
   const res = await downloadToDir(id, args, path.join(config.DOWNLOAD_DIR, `js-${id}`), (l) => console.log(`[js] ${l}`));
   const ref = args.ref || (fs.existsSync(path.join(config.ROOT, 'refs', `${id}.mpkg`)) ? path.join(config.ROOT, 'refs', `${id}.mpkg`) : null);
-  const out = await packer.packFromItemDir(res.dir, {
+  const out = await getPacker().packFromItemDir(res.dir, {
     id,
     title: args.title || detail.title || `wallpaper_${id}`,
     reference: ref,
@@ -186,7 +205,7 @@ async function cmdPack(args) {
   const input = args._[0];
   if (!input) throw new Error('用法: pack <目录|.pkg|.mpkg> [--title 名称] [--out x.mpkg] [--ref ref.mpkg] [--quality high|balanced|smooth|original] [--keep-audio] [--drop-audio] [--resume]');
   if (!fs.existsSync(input)) throw new Error(`路径不存在: ${input}`);
-  const out = await packer.packFromPath(input, {
+  const out = await getPacker().packFromPath(input, {
     title: args.title,
     reference: args.ref,
     outDir: args.out ? path.dirname(path.resolve(args.out)) : config.OUTPUT_DIR,
@@ -219,7 +238,7 @@ function printSummary(out) {
 async function cmdInspect(args) {
   const input = args._[0];
   if (!input) throw new Error('用法: inspect <目录|.pkg|.mpkg>');
-  const a = packer.analyze(input);
+  const a = getPacker().analyze(input);
   console.log(`\n输入: ${a.input}\n类型: ${a.kind}${a.magic ? `  标记: ${a.magic}` : ''}${a.type ? `  壁纸类型: ${a.type}` : ''}`);
   console.log(`文件数: ${a.files.length}`);
   for (const f of a.files.slice(0, 80)) console.log(`  ${f.path}  ${human(f.size)}`);
@@ -252,28 +271,27 @@ async function cmdDlHub(args) {
 }
 
 async function cmdSteamjs(args) {
-  const steamjs = require('../src/steamjs');
   const sub = (args._.shift() || 'status').toLowerCase();
 
   if (sub === 'status' || sub === 'whoami') {
-    const t = steamjs.readToken();
+    const t = getSteamjs().readToken();
     if (!t) {
       console.log('\n未登录。执行: node bin/wempkg.js steamjs login\n');
       return;
     }
     console.log(`\n已保存凭据: ${t.accountName || '(未知账号)'}  保存于 ${t.savedAt || '?'}`);
-    console.log(`文件: ${steamjs.TOKEN_FILE}\n`);
+    console.log(`文件: ${getSteamjs().TOKEN_FILE}\n`);
     return;
   }
 
   if (sub === 'logout') {
-    steamjs.clearToken();
+    getSteamjs().clearToken();
     console.log('\n✔ 已删除本地登录凭据\n');
     return;
   }
 
   if (sub === 'token') {
-    const t = steamjs.readToken();
+    const t = getSteamjs().readToken();
     if (!t) throw new Error('还没登录，先执行: node bin/wempkg.js steamjs login');
     const blob = Buffer.from(JSON.stringify({ refreshToken: t.refreshToken, accountName: t.accountName }), 'utf8').toString('base64');
     console.log('\n把下面整段粘贴到手机 App 的“登录凭据”输入框（这是一段 Base64，不是密码）：\n');
@@ -311,7 +329,7 @@ async function cmdSteamjs(args) {
       const pass = args.pass || process.env.STEAM_PASSWORD;
       if (!pass) throw new Error('密码登录需要 --pass 或 STEAM_PASSWORD 环境变量；推荐直接用扫码登录（不带参数）');
       console.log(`\n账号密码登录: ${args.user}`);
-      await steamjs.passwordLogin({
+      await getSteamjs().passwordLogin({
         user: args.user,
         pass,
         onLog: (l) => console.log(`[steam] ${l}`),
@@ -321,7 +339,7 @@ async function cmdSteamjs(args) {
       return;
     }
     console.log('\n=== 扫码登录（推荐）===');
-    await steamjs.qrLogin({
+    await getSteamjs().qrLogin({
       onLog: (l) => console.log(`[steam] ${l}`),
       onQr: (url) => {
         const { printQr } = require('../src/steamjs');
@@ -335,15 +353,15 @@ async function cmdSteamjs(args) {
 
   if (sub === 'get' || sub === 'download') {
     if (!args._[0]) throw new Error('用法: steamjs get <创意工坊id> [--title 名称] [--ref 参考.mpkg]');
-    const id = guard.assertItemId(args._[0]);
-    const token = steamjs.readToken();
+    const id = getGuard().assertItemId(args._[0]);
+    const token = getSteamjs().readToken();
     if (!token) throw new Error('还没有登录凭据，先执行: node bin/wempkg.js steamjs login');
 
-    const detail = await workshop.getItemDetail(id).catch(() => ({ title: `wallpaper_${id}` }));
+    const detail = await getWorkshop().getItemDetail(id).catch(() => ({ title: `wallpaper_${id}` }));
     console.log(`\n条目: ${detail.title || id}`);
 
     const outDir = path.join(config.DOWNLOAD_DIR, `js-${id}`);
-    const res = await steamjs.downloadItem({
+    const res = await getSteamjs().downloadItem({
       id,
       outDir,
       refreshToken: token.refreshToken,
@@ -355,7 +373,7 @@ async function cmdSteamjs(args) {
     process.stdout.write('\n');
 
     const ref = args.ref || (fs.existsSync(path.join(config.ROOT, 'refs', `${id}.mpkg`)) ? path.join(config.ROOT, 'refs', `${id}.mpkg`) : null);
-    const out = await packer.packFromItemDir(res.dir, {
+    const out = await getPacker().packFromItemDir(res.dir, {
       id,
       title: args.title || res.title || `wallpaper_${id}`,
       reference: ref,
@@ -425,7 +443,6 @@ function ask(question) {
 }
 
 async function cmdCdn(args) {
-  const steamjs = require('../src/steamjs');
   const cdn = require('../src/cdn');
   const show = (data) => {
     const geo = data.geo || {};
@@ -446,9 +463,9 @@ async function cmdCdn(args) {
     show(cached);
     return;
   }
-  const token = steamjs.readToken();
+  const token = getSteamjs().readToken();
   if (!token || !token.refreshToken) throw new Error('还没有登录 Steam，先执行: node bin/wempkg.js steamjs login');
-  const client = await steamjs.connect(token.refreshToken, { onLog: (m) => console.log(`  ${m}`) });
+  const client = await getSteamjs().connect(token.refreshToken, { onLog: (m) => console.log(`  ${m}`) });
   try {
     const data = await cdn.testRanking(client, { onLog: (m) => console.log(`  ${m}`) });
     show(data);

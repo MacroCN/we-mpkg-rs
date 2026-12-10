@@ -339,6 +339,8 @@ fun GlassButton(
     text: String,
     modifier: Modifier = Modifier,
     primary: Boolean = false,
+    /** 破坏性操作（移除/删除）：文字与描边用危险色，但底仍是浅胶囊，不抢主按钮 */
+    danger: Boolean = false,
     enabled: Boolean = true,
     onClick: () -> Unit,
 ) {
@@ -355,7 +357,12 @@ fun GlassButton(
             )
             .border(
                 1.dp,
-                if (primary && enabled) Color(0x33FFFFFF) else Glass.stroke,
+                when {
+                    !enabled -> Glass.stroke
+                    danger -> Glass.Danger.copy(alpha = 0.55f)
+                    primary -> Color(0x33FFFFFF)
+                    else -> Glass.stroke
+                },
                 shape,
             )
             .clickable(enabled = enabled, onClick = onClick)
@@ -365,7 +372,11 @@ fun GlassButton(
     ) {
         Text(
             text,
-            color = if (enabled) Glass.Ink else Glass.InkFaint,
+            color = when {
+                !enabled -> Glass.InkFaint
+                danger -> Glass.Danger
+                else -> Glass.Ink
+            },
             fontSize = 13.sp,
             fontWeight = FontWeight.SemiBold,
             maxLines = 1,

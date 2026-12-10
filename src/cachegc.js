@@ -36,6 +36,9 @@ const DEFAULT = {
   planKeepNewest: 8,
   planEvictMinAgeMs: 3 * DAY,
   planActiveMs: 30 * 60 * 1000,
+  // manifest 缓存（按 manifestId 存），不可变但可能越积越多
+  manifestMaxAgeMs: 30 * DAY,
+  manifestKeepNewest: 100,
   // 日志
   logMaxBytes: 8 * 1024 * 1024,
   logTailBytes: 2 * 1024 * 1024,
@@ -147,7 +150,33 @@ function pruneCache(cacheDir, opts = {}) {
     if (rmDir(p.abs)) { result.removed++; result.bytes += bytes; }
   });
 
-  // 4) pack-plan 里的 item-<id> 残骸（旧版遗留，跟 blob 缓存同一条天数线）
+  // 4) manifest 缓存：不可变，但按天数 + 条数回收，避免长期下载把 .cache 撑大
+  const manifestRoot = path.join(cacheDir, 'manifests');
+  let manifests = [];
+  try {
+    manifests = fs.readdirSync(manifestRoot, { withFileTypes: true })
+      .filter((e) => e.isFile() && e.name.endsWith('.json'))
+      .map((e) => {
+        const abs = path.join(manifestRoot, e.name);
+        try {
+          const st = fs.statSync(abs);
+          return { abs, mtimeMs: st.mtimeMs, size: st.size };
+        } catch { return null; }
+      })
+      .filter(Boolean)
+      .sort((a, b) => b.mtimeMs - a.mtimeMs);
+  } catch { /* 没有 manifest 缓存 */ }
+  manifests.forEach((f, rank) => {
+    const age = now - f.mtimeMs;
+    if (rank < o.manifestKeepNewest && age <= o.manifestMaxAgeMs) return;
+    try {
+      fs.unlinkSync(f.abs);
+      result.removed++;
+      result.bytes += f.size;
+    } catch { /* ignore */ }
+  });
+
+  // 5) pack-plan 里的 item-<id> 残骸（旧版遗留，跟 blob 缓存同一条天数线）
   for (const name of readNames(planRoot)) {
     if (!name.startsWith(o.itemPrefix)) continue;
     const abs = path.join(planRoot, name);

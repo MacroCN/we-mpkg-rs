@@ -400,7 +400,10 @@ function createHub(opts = {}) {
       running--;
       // 「移除」运行中任务时记录先隐藏，等这里真的停下来再从队列里彻底删掉，
       // 避免下载器还在写目录、记录却已经没了（同条目立刻重下会互相踩文件）
-      if (job.hidden) jobs.delete(job.id);
+      if (job.hidden) {
+        jobs.delete(job.id);
+        purgeJobCache(job);
+      }
       pruneHistory();
       persist();
       // 每个任务结束后顺手治理一次缓存/日志，但最多一小时一次（扫描目录别太勤）
@@ -543,6 +546,20 @@ function createHub(opts = {}) {
   }
 
   /**
+   * 任务卡片移除时清理下载缓存。缓存现在默认保留到「移除卡片」才删：
+   * 同一条目换画质档位重打包时不重新下载。若还有同条目的活跃任务在跑，缓存先留着。
+   */
+  function purgeJobCache(job) {
+    if (!job || !job.itemId) return;
+    const active = [...jobs.values()].some((j) => j !== job && j.itemId === job.itemId
+      && (j.state === 'queued' || j.state === 'downloading' || j.state === 'packing'));
+    if (active) return;
+    try {
+      require('./packjob').clearDownloadCache(job.itemId).catch((e) => logger(`清理下载缓存失败: ${e.message}`));
+    } catch (e) { /* 清理失败不影响移除记录 */ }
+  }
+
+  /**
    * 从列表移除。
    * 已完成/失败/取消 → 直接删记录；
    * 排队中/下载中/打包中 → 发取消信号 + 标 hidden（立刻从列表消失），
@@ -564,7 +581,10 @@ function createHub(opts = {}) {
         job.log.push('已移除：任务正在停止，停止后自动清理记录');
       }
     }
-    if (!job.hidden) jobs.delete(job.id);
+    if (!job.hidden) {
+      jobs.delete(job.id);
+      purgeJobCache(job);
+    }
     persistNow();
     return true;
   }
@@ -882,21 +902,22 @@ function createServer({ hub, port = DEFAULT_PORT, host = '127.0.0.1', onShutdown
         const client = await packjob.getSharedClient(() => {});
         try {
           const data = await cdn.testRanking(client, { onLog: () => {} });
-          return json(res, 200, { ok: true, testedAt: data.testedAt, geo: data.geo, servers: data.servers });
+          return json(res, 200, { ok: true, testedAt: data.testedAt, network: data.network, geo: data.geo, servers: data.servers });
         } finally {
           cdn.releaseIdleSockets();
         }
       }
       if (pn === '/api/hub/outputs') {
         ensureDirs();
-        const files = fs.readdirSync(config.OUTPUT_DIR)
-          .filter((f) => f.toLowerCase().endsWith('.mpkg'))
-          .map((f) => {
-            const fp = path.join(config.OUTPUT_DIR, f);
-            const st = fs.statSync(fp);
-            return { name: f, size: st.size, mtime: st.mtimeMs };
-          })
-          .sort((a, b) => b.mtime - a.mtime);
+        const files = [];
+        for (const f of await fs.promises.readdir(config.OUTPUT_DIR, { withFileTypes: true })) {
+          if (!f.isFile() || !f.name.toLowerCase().endsWith('.mpkg')) continue;
+          try {
+            const st = await fs.promises.stat(path.join(config.OUTPUT_DIR, f.name));
+            files.push({ name: f.name, size: st.size, mtime: st.mtimeMs });
+          } catch { /* 读取瞬间被删，跳过 */ }
+        }
+        files.sort((a, b) => b.mtime - a.mtime);
         return json(res, 200, { dir: config.OUTPUT_DIR, files });
       }
       if (pn === '/api/hub/shutdown' && req.method === 'POST') {

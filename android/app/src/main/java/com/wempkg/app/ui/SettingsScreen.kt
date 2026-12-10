@@ -64,14 +64,15 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
 
-/** 待装的更新包：版本、APK 直链、发布页、官方 sha256（空串不会进入待装状态，服务端会标成 unverified） */
-private data class Upd(
-    val ver: String,
-    val url: String,
-    val page: String,
-    val sha256: String,
-    /** 加速地址优先、GitHub 直链兜底；旧服务端没有该字段时只留 url */
-    val urls: List<String> = emptyList(),
+/** 测速结果的一行：直连和代理分开显示；代理列只作为资源下载的失败兜底 */
+private data class CdnNodeRow(
+    val host: String,
+    val direct: String,
+    val directOk: Boolean,
+    val proxy: String,
+    val proxyOk: Boolean,
+    val proxyConfigured: Boolean,
+    val anyOk: Boolean,
 )
 
 /** 设置：5 张分组卡；纯选项用行内下拉，只有复杂表单才进 Material3 底部面板 */
@@ -134,8 +135,7 @@ fun SettingsScreen(
     var updateMsg by remember { mutableStateOf<String?>(null) }
     // 更新通道：稳定 / Beta（存本机偏好，默认稳定）
     var channel by remember { mutableStateOf(UiPrefs.channel(context)) }
-    // 检查到的新版本包：{version, apkUrl, pageUrl}，拿到就显示「下载更新」
-    var pending by remember { mutableStateOf<Upd?>(null) }
+    // 检查到的新版本包放在 UpdateDownloader.pending 单例里：切到别的页签再回来，更新卡与下载进度不丢
     // 已下载/可复用的更新包。SHA-256 是几十 MB 的整文件读，不能在 Composable 里同步算，
     // 统一放到 LaunchedEffect + Dispatchers.IO，避免设置页组合时 ANR。
     var pendingDone by remember { mutableStateOf<File?>(null) }
@@ -145,8 +145,8 @@ fun SettingsScreen(
     val dlBusy = dl.running
     // 更新包的复用检查（可能要对几十 MB 的 APK 做 SHA-256）放到 IO 线程，
     // 组合阶段只读 pendingDone，别在 UI 线程扫整份文件。
-    LaunchedEffect(pending, dl.version, dl.file) {
-        val p = pending
+    LaunchedEffect(UpdateDownloader.pending, dl.version, dl.file) {
+        val p = UpdateDownloader.pending
         if (p == null) {
             pendingDone = null
             return@LaunchedEffect
@@ -168,7 +168,7 @@ fun SettingsScreen(
     var mirrorText by remember { mutableStateOf<String?>(null) }
     var mirrorMsg by remember { mutableStateOf<String?>(null) }
     var cdnMsg by remember { mutableStateOf<String?>(null) }
-    var cdnServers by remember { mutableStateOf<List<Triple<String, String, Int>>>(emptyList()) }
+    var cdnServers by remember { mutableStateOf<List<CdnNodeRow>>(emptyList()) }
     var cdnTesting by remember { mutableStateOf(false) }
     var cdnExpanded by remember { mutableStateOf(false) }
     // 文件访问权限要在回到设置页时重查：去系统设置里授完权，返回后立刻要看到「已授权」
@@ -191,23 +191,42 @@ fun SettingsScreen(
         }
     }
 
+    suspend fun loadCdnNodes(from: JSONObject? = null): JSONObject? {
+        val r = from ?: runCatching { Api.get("/api/cdn/nodes") }.getOrNull() ?: return null
+        val arr = r.arrOf("servers")
+        cdnServers = if (arr == null) emptyList() else (0 until arr.length()).mapNotNull { i ->
+            val o = arr.optJSONObject(i) ?: return@mapNotNull null
+            val directObj = o.optJSONObject("direct")
+            val proxyObj = o.optJSONObject("proxy")
+            val directOk = directObj?.optBoolean("ok", false) ?: o.optBoolean("ok", false)
+            val proxyConfigured = proxyObj?.optBoolean("configured", true) ?: false
+            val proxyOk = proxyObj?.optBoolean("ok", false) == true
+            val directMs = directObj?.optInt("latencyMs", 0) ?: o.optInt("latencyMs", 0)
+            val proxyMs = proxyObj?.optInt("latencyMs", 0) ?: 0
+            CdnNodeRow(
+                o.str("host"),
+                if (directOk) "$directMs ms" else "✘",
+                directOk,
+                when {
+                    !proxyConfigured -> t("未配置","Not set")
+                    proxyOk -> "$proxyMs ms"
+                    else -> "✘"
+                },
+                proxyOk,
+                proxyConfigured,
+                directOk || proxyOk,
+            )
+        }
+        return r
+    }
+
     suspend fun refresh() {
         settings = Api.get("/api/settings")
         // 已登录时把账号回填到输入框（网页版也是这么做的），退出后重新登录不用再手打
         if (account.isBlank()) account = settings?.str("accountName").orEmpty()
         login = Api.get("/api/login/status")
         loadError = null
-        runCatching {
-            val arr = Api.get("/api/cdn/nodes").arrOf("servers")
-            cdnServers = if (arr == null) emptyList() else (0 until arr.length()).mapNotNull { i ->
-                val o = arr.optJSONObject(i) ?: return@mapNotNull null
-                Triple(
-                    o.str("host"),
-                    if (o.optBoolean("ok", false)) "${o.optInt("latencyMs", 0)} ms" else "✘",
-                    if (o.optBoolean("ok", false)) 1 else 0,
-                )
-            }
-        }
+        runCatching { loadCdnNodes() }
     }
 
     LaunchedEffect(Unit) {
@@ -286,7 +305,7 @@ fun SettingsScreen(
     } else {
         String.format("%.1f MB · %d 个视频", cacheBytes / 1048576.0, cacheCount)
     }
-    val cdnOk = cdnServers.count { it.third == 1 }
+    val cdnOk = cdnServers.count { it.anyOk }
     val cdnSummary = if (cdnServers.isEmpty()) t("未测速","Not tested") else t("$cdnOk 个可用","$cdnOk available")
     val themeSummary = when (themeMode) {
         "light" -> t("浅色","Light")
@@ -412,14 +431,14 @@ fun SettingsScreen(
                         channel = it
                         UiPrefs.setChannel(context, it)
                         updateMsg = null
-                        pending = null
+                        UpdateDownloader.pending = null
                     },
                 )
                 Spacer(Modifier.height(8.dp))
                 GlassButton(
                     t("检查更新","Check update"),
                     modifier = Modifier.fillMaxWidth(),
-                    primary = pending == null,
+                    primary = UpdateDownloader.pending == null,
                     enabled = !busy,
                 ) {
                     runBusy {
@@ -455,7 +474,7 @@ fun SettingsScreen(
                         }.orEmpty()
                         // 附件直链没探通或没有可信 sha256 时不把用户往可能 404/不可信的链接上引，改走「下载页」
                         val unverified = r?.optBoolean("apkUnverified", false) == true
-                        pending = if (r != null && r.optBoolean("hasUpdate", false) && apk != null && !unverified) {
+                        UpdateDownloader.pending = if (r != null && r.optBoolean("hasUpdate", false) && apk != null && !unverified) {
                             // sha256 由服务端从 Release 附件透传（API 的 digest，或猜直链时的 .apk.sha256）
                             Upd(r.str("latest"), apk.str("url"), r.objOf("release")?.str("url") ?: "", apk.str("sha256"), apkUrls)
                         } else null
@@ -497,14 +516,14 @@ fun SettingsScreen(
                     Spacer(Modifier.height(8.dp))
                     Text(it, color = Glass.InkDim, fontSize = 11.sp)
                 }
-                pending?.let { (ver, apkUrl, _, apkSha, apkUrls) ->
+                UpdateDownloader.pending?.let { (ver, apkUrl, _, apkSha, apkUrls) ->
                     Spacer(Modifier.height(10.dp))
                     // 附件名带 ABI（Release 里就是 arm64/armv7 两份），本地落盘也照这个命名，
                     // 免得下载目录里分不清下的是哪一份
                     val abi = if (android.os.Build.SUPPORTED_ABIS.any { it.contains("arm64") }) "arm64" else "armv7"
                     val name = "we-mpkg-rs-android-$abi-$ver.apk"
                     // pendingDone 已由 IO 线程算好；这里不再同步对 APK 做 SHA-256
-                    val done = if (pending?.ver == ver) pendingDone else null
+                    val done = if (UpdateDownloader.pending?.ver == ver) pendingDone else null
                     GlassButton(
                         when {
                             dlBusy && dl.version == ver ->
@@ -931,7 +950,7 @@ fun SettingsScreen(
                     "cdn" -> {
                         SheetTitle(t("下载节点","Download nodes"))
                         Text(
-                            t("下载按这里的延迟顺序走，节点失败自动换下一台。","Downloads follow this latency order and fail over to the next node."),
+                            t("两列是直连和当前代理的测速延迟；资源下载默认直连，直连失败才用代理兜底，元信息请求优先走代理。","The columns show direct and current-proxy latency. Asset downloads prefer direct and fall back to the proxy; metadata requests prefer the proxy."),
                             color = Glass.InkFaint,
                             fontSize = 11.sp,
                         )
@@ -940,14 +959,38 @@ fun SettingsScreen(
                             Text(t("还没有测速结果，点「测速」开始。","No results yet — tap Speed test."), color = Glass.InkFaint, fontSize = 11.sp)
                         } else {
                             val shown = if (cdnExpanded) cdnServers else cdnServers.take(4)
-                            shown.forEach { (host, ms, ok) ->
+                            Row(
+                                Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(t("节点","Node"), color = Glass.InkFaint, fontSize = 10.sp, modifier = Modifier.weight(1f))
+                                Text(t("直连","Direct"), color = Glass.InkFaint, fontSize = 10.sp, textAlign = TextAlign.End, modifier = Modifier.width(62.dp))
+                                Text(t("代理兜底","Proxy fallback"), color = Glass.InkFaint, fontSize = 10.sp, textAlign = TextAlign.End, modifier = Modifier.width(70.dp))
+                            }
+                            shown.forEach { row ->
                                 Row(
                                     Modifier.fillMaxWidth().padding(vertical = 4.dp),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
-                                    Text(host, color = Glass.InkDim, fontSize = 12.sp, maxLines = 1, modifier = Modifier.weight(1f))
-                                    Text(ms, color = if (ok == 1) Glass.Ok else Glass.Danger, fontSize = 12.sp, modifier = Modifier.padding(start = 12.dp))
+                                    Text(row.host, color = Glass.InkDim, fontSize = 12.sp, maxLines = 1, modifier = Modifier.weight(1f))
+                                    Text(
+                                        row.direct,
+                                        color = if (row.directOk) Glass.Ok else Glass.Danger,
+                                        fontSize = 12.sp,
+                                        textAlign = TextAlign.End,
+                                        modifier = Modifier.width(62.dp).padding(start = 6.dp),
+                                    )
+                                    Text(
+                                        row.proxy,
+                                        color = when {
+                                            row.proxyOk -> Glass.Ok
+                                            row.proxyConfigured -> Glass.Danger
+                                            else -> Glass.InkFaint
+                                        },
+                                        fontSize = 12.sp,
+                                        textAlign = TextAlign.End,
+                                        modifier = Modifier.width(70.dp),
+                                    )
                                 }
                             }
                             if (cdnServers.size > 4) {
@@ -970,12 +1013,38 @@ fun SettingsScreen(
                             scope.launch {
                                 try {
                                     val r = runCatching { Api.post("/api/cdn/test", JSONObject()) }.getOrNull()
-                                    cdnMsg = when {
-                                        r == null -> t("✘ 测速失败","✘ Speed test failed")
-                                        r.optBoolean("ok", false) -> t("✔ 测速完成","✔ Speed test done")
-                                        else -> "✘ " + r.str("error").ifEmpty { t("测速失败","Speed test failed") }
+                                    if (r == null) {
+                                        cdnMsg = t("✘ 测速失败","✘ Speed test failed")
+                                    } else if (r.optBoolean("running", false)) {
+                                        // 启动预热或上一次手动测速还在跑时，接口会立刻返回 running。
+                                        // 以前这里直接当成“完成”，于是消息显示完成、列表却还是空的。
+                                        cdnMsg = t("测速已在进行中，完成后会自动刷新…","Speed test already running; refreshing when done…")
+                                        var settled = false
+                                        for (i in 0 until 90) {
+                                            delay(1000)
+                                            val st = loadCdnNodes() ?: continue
+                                            val state = st.str("state")
+                                            if (state == "done" || state == "error") {
+                                                settled = true
+                                                cdnMsg = when {
+                                                    state == "error" -> "✘ " + st.str("error").ifEmpty { t("测速失败","Speed test failed") }
+                                                    cdnServers.isEmpty() -> t("测速完成，但当前网络没有可用节点","Done, but no usable node on this network")
+                                                    else -> t("✔ 测速完成","✔ Speed test done")
+                                                }
+                                                break
+                                            }
+                                        }
+                                        if (!settled) cdnMsg = t("测速仍在进行，请稍后再打开","Still testing; reopen this panel later")
+                                    } else if (r.optBoolean("ok", false)) {
+                                        loadCdnNodes(r)
+                                        cdnMsg = if (cdnServers.isEmpty()) {
+                                            t("测速完成，但当前网络没有可用节点","Done, but no usable node on this network")
+                                        } else {
+                                            t("✔ 测速完成","✔ Speed test done")
+                                        }
+                                    } else {
+                                        cdnMsg = "✘ " + r.str("error").ifEmpty { t("测速失败","Speed test failed") }
                                     }
-                                    runCatching { refresh() }
                                 } finally {
                                     cdnTesting = false
                                 }

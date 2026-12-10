@@ -148,7 +148,7 @@ function guardRequest(req, res, u, pn) {
 }
 
 /** CDN 测速状态（页面轮询用） */
-let cdnTestState = { state: 'idle', startedAt: 0, finishedAt: 0, error: null, progress: null };
+let cdnTestState = { state: 'idle', startedAt: 0, finishedAt: 0, error: null, progress: null, network: null };
 
 /**
  * 启动时预热社区站登录的任务。
@@ -190,7 +190,7 @@ async function runCdnTest() {
   const steamjs = require('./steamjs');
   const token = steamjs.readToken();
   if (!token || !token.refreshToken) throw new Error('还没有登录 Steam，无法测速');
-  cdnTestState = { state: 'running', startedAt: Date.now(), finishedAt: 0, error: null, progress: null };
+  cdnTestState = { state: 'running', startedAt: Date.now(), finishedAt: 0, error: null, progress: null, network: cdn.networkInfo() };
   try {
     let data = null;
     const alive = await dlhub.pingHub(HUB_PORT, 800);
@@ -221,6 +221,7 @@ async function runCdnTest() {
       progress: null,
       testedAt: data.testedAt,
       geo: data.geo,
+      network: data.network || cdn.networkInfo(),
       servers: data.servers,
     };
     return cdnTestState;
@@ -230,13 +231,21 @@ async function runCdnTest() {
   }
 }
 
-/** 当前的节点排序：优先内存测速结果，其次磁盘缓存 */
+/** 当前的节点排序：优先当前网络的内存测速结果，其次当前网络的磁盘缓存 */
 function currentRanking() {
-  if (cdnTestState.servers) {
-    return { testedAt: cdnTestState.testedAt, geo: cdnTestState.geo, servers: cdnTestState.servers };
+  const nowNet = cdn.networkInfo();
+  if (cdnTestState.servers && cdnTestState.network && cdnTestState.network.key === nowNet.key) {
+    return {
+      testedAt: cdnTestState.testedAt,
+      geo: cdnTestState.geo,
+      network: cdnTestState.network,
+      servers: cdnTestState.servers,
+    };
   }
   const cached = cdn.loadCached();
-  return cached ? { testedAt: cached.testedAt, geo: cached.geo, servers: cached.servers } : { testedAt: 0, geo: null, servers: [] };
+  return cached
+    ? { testedAt: cached.testedAt, geo: cached.geo, network: cached.network || nowNet, servers: cached.servers }
+    : { testedAt: 0, geo: null, network: nowNet, servers: [] };
 }
 
 /** 手机端登录会话状态（/api/login/*） */
@@ -596,8 +605,10 @@ const server = http.createServer(async (req, res) => {
     }
     if (pn === '/api/cdn/nodes') {
       const rank = currentRanking();
+      const hosts = (rank.servers || []).map((s) => s.host).filter(Boolean);
       return json(res, 200, {
         ...rank,
+        health: cdn.healthSnapshot(hosts),
         state: cdnTestState.state,
         error: cdnTestState.error,
         progress: cdnTestState.progress,
@@ -893,10 +904,15 @@ const server = http.createServer(async (req, res) => {
     }
     if (pn === '/api/outputs') {
       ensureDirs();
-      const files = fs.readdirSync(config.OUTPUT_DIR)
-        .filter((f) => f.toLowerCase().endsWith('.mpkg'))
-        .map((f) => ({ name: f, size: fs.statSync(path.join(config.OUTPUT_DIR, f)).size, mtime: fs.statSync(path.join(config.OUTPUT_DIR, f)).mtimeMs }))
-        .sort((a, b) => b.mtime - a.mtime);
+      const files = [];
+      for (const f of await fs.promises.readdir(config.OUTPUT_DIR, { withFileTypes: true })) {
+        if (!f.isFile() || !f.name.toLowerCase().endsWith('.mpkg')) continue;
+        try {
+          const st = await fs.promises.stat(path.join(config.OUTPUT_DIR, f.name));
+          files.push({ name: f.name, size: st.size, mtime: st.mtimeMs });
+        } catch { /* 读取瞬间被删，跳过 */ }
+      }
+      files.sort((a, b) => b.mtime - a.mtime);
       return json(res, 200, { files });
     }
     // 成品库删除：只允许删输出目录里、以 .mpkg 结尾的文件；支持批量
@@ -913,11 +929,10 @@ const server = http.createServer(async (req, res) => {
         if (!name.toLowerCase().endsWith('.mpkg')) { failed.push({ name: String(raw), error: '只能删除 mpkg 成品' }); continue; }
         if (path.dirname(path.resolve(full)) !== path.resolve(config.OUTPUT_DIR)) { failed.push({ name, error: '路径不合法' }); continue; }
         try {
-          if (!fs.existsSync(full)) { failed.push({ name, error: '文件不存在' }); continue; }
-          fs.unlinkSync(full);
+          await fs.promises.unlink(full);
           deleted.push(name);
         } catch (e) {
-          failed.push({ name, error: e.message });
+          failed.push({ name, error: e && e.code === 'ENOENT' ? '文件不存在' : (e && e.message) });
         }
       }
       return json(res, failed.length ? 207 : 200, { ok: failed.length === 0, deleted, failed });
@@ -1005,30 +1020,39 @@ function start(port = config.PORT, opts = {}) {
       return !!(st && st.running > 0);
     } catch { return false; }
   });
-  // 启动时先预热社区站登录态，再跑 CDN 测速。
-  // 两者都会用同一个 refresh token 建 CM 会话；并发 logOn 会触发 Steam 互踢
-  // （LogonSessionReplaced），Android 上曾在会话被替换/清理时触发 Node native SIGSEGV。
-  const webLogin = prewarmWebLogin();
-  // 每次启动（打开客户端）测一遍 CDN 节点延迟，结果落 .cache/cdn-ranking.json 给下载层用
-  (async () => {
-    await webLogin;
-    try {
-      const steamjs = require('./steamjs');
-      const token = steamjs.readToken();
-      if (!token || !token.refreshToken) return;
-      const cached = cdn.loadCached();
-      // 两小时内测过就不重复测（避免反复重启也一直占带宽）
-      if (cached && Date.now() - cached.testedAt < 2 * 3600 * 1000) {
-        console.log(`  CDN 节点: 使用 ${Math.round((Date.now() - cached.testedAt) / 60000)} 分钟前的测速结果`);
-        return;
-      }
-      console.log('  CDN 节点: 开始启动测速…');
-      const st = await runCdnTest();
-      console.log(`  CDN 节点: 测速完成（${(st.servers || []).filter((s) => s.ok).length}/${(st.servers || []).length} 可用）`);
-    } catch (e) {
-      console.log(`  CDN 节点: 测速失败 ${e.message}`);
-    }
-  })();
+  // 端口先 listen，再预热社区站登录态和 CDN 测速。
+  // 这两项都要走网络，放在 listen 前会和首个 /api/settings 抢启动窗口；
+  // 但顺序必须保持：先社区站登录，再测速，避免同一 refresh token 建两条 CM 会话互踢。
+  let warmupStarted = false;
+  const startWarmup = () => {
+    if (warmupStarted) return;
+    warmupStarted = true;
+    const webLogin = prewarmWebLogin();
+    // 每次启动（打开客户端）测一遍 CDN 节点延迟，结果落 .cache/cdn-ranking.json 给下载层用。
+    // 再等 1.5s，让界面先完成首帧和 /api/settings；测速本身不阻塞浏览。
+    const timer = setTimeout(() => {
+      (async () => {
+        await webLogin;
+        try {
+          const steamjs = require('./steamjs');
+          const token = steamjs.readToken();
+          if (!token || !token.refreshToken) return;
+          const cached = cdn.loadCached();
+          // 两小时内测过、且就是当前网络（UU/直连各自有槽）就复用，不重复测。
+          if (cached && Date.now() - cached.testedAt < 2 * 3600 * 1000) {
+            console.log(`  CDN 节点: 使用 ${Math.round((Date.now() - cached.testedAt) / 60000)} 分钟前的测速结果（${cdn.networkInfo().label}）`);
+            return;
+          }
+          console.log(`  CDN 节点: 当前网络（${cdn.networkInfo().label}）没有测速缓存，开始测速…`);
+          const st = await runCdnTest();
+          console.log(`  CDN 节点: 测速完成（${(st.servers || []).filter((s) => s.ok).length}/${(st.servers || []).length} 可用）`);
+        } catch (e) {
+          console.log(`  CDN 节点: 测速失败 ${e.message}`);
+        }
+      })();
+    }, 1500);
+    if (timer.unref) timer.unref();
+  };
 
   return new Promise((resolve, reject) => {
     server.once('error', reject);
@@ -1044,6 +1068,8 @@ function start(port = config.PORT, opts = {}) {
       console.log(`\n  we-mpkg 已启动: http://localhost:${port}`);
       console.log(`  node 冷启动: ${Math.round(process.uptime() * 1000)}ms（含 require 链与解包检查）`);
       deferredMaintenance();
+      // 端口已就绪后再同步设置 webLoginTask；这样手动测速也不会和预热并发建 CM 会话。
+      startWarmup();
       if (!guard.isLoopbackHost(host)) {
         console.log(`  网络监听地址: ${host}（已启用访问令牌，请用带 ?token= 的地址打开）`);
       }

@@ -193,6 +193,11 @@ object GlassBridge {
             detailId = null
             return true
         }
+        // 工坊长按多选时，返回先退出多选而不是退出应用
+        if (BrowseStore.pickedItems.isNotEmpty()) {
+            BrowseStore.pickedItems.clear()
+            return true
+        }
         // API 33+ 的返回键走 MainActivity 自己注册的 OnBackInvokedCallback，不会经过 Compose BackHandler
         if (BrowseStore.historyOpen) {
             BrowseStore.historyOpen = false
