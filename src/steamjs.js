@@ -28,6 +28,21 @@ const TOKEN_FILE = path.join(config.CACHE_DIR, 'steam-token.json');
 const MANIFEST_CACHE_DIR = path.join(config.CACHE_DIR, 'manifests');
 const MANIFEST_CACHE_TTL = 30 * 24 * 3600 * 1000;
 
+/** 合并节点列表：新网络排序在前，旧网络的节点留作兜底，避免新缓存全是坏节点时直接失败 */
+function mergeServerLists(primary, fallback) {
+  const out = [];
+  const seen = new Set();
+  for (const list of [primary || [], fallback || []]) {
+    for (const s of list) {
+      const host = String((s && (s.Host || s.host)) || '');
+      if (!host || seen.has(host)) continue;
+      seen.add(host);
+      out.push(s);
+    }
+  }
+  return out;
+}
+
 // CDN 分块下载：先直连，直连不上再走代理（配置了代理时才会接管全局 Agent）
 netagent.installDirectFirstAgents();
 
@@ -437,8 +452,8 @@ async function downloadFileResumable(client, fileManifest, target, opts = {}) {
           try {
             const next = opts.onNetworkSwitch ? await opts.onNetworkSwitch(nextKey) : null;
             if (next && next.length) {
-              picker.reorder(next);
-              onLog('网络已切换：按新网络缓存重排 CDN 节点（不重新测速）');
+              picker.reorder(mergeServerLists(next, picker.servers));
+              onLog('网络已切换：按新网络缓存重排 CDN 节点（不重新测速，旧节点保留兜底）');
             } else {
               onLog('网络已切换：当前网络暂无缓存排序，沿用现有节点顺序');
             }
@@ -837,7 +852,7 @@ async function downloadItem({ id, outDir, refreshToken, client: extClient, onLog
       if (key === lastNetworkKey) return [];
       const next = await cdn.getCachedOrderedServers(client);
       lastNetworkKey = key;
-      if (next && next.length) currentServers = next;
+      if (next && next.length) currentServers = mergeServerLists(next, currentServers);
       return next || [];
     };
     const progressTo = (rel) => (p) => {

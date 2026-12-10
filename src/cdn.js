@@ -23,8 +23,9 @@ const { writeJsonAtomic } = require('./atomic-file');
 const APP_ID = config.APP_ID || '431960';
 const RANK_FILE = path.join(config.CACHE_DIR, 'cdn-ranking.json');
 const HEALTH_FILE = path.join(config.CACHE_DIR, 'cdn-health.json');
-const DISK_TTL = 24 * 3600 * 1000; // 排序结果 24 小时内可直接用（网络变化会提前失效）
+const DISK_TTL = 24 * 3600 * 1000; // 排序结果 24 小时内可直接用（网络变化走各自槽）
 const MEM_TTL = 10 * 60 * 1000;    // 进程内 10 分钟内不重复测
+const RANK_PROBE_VERSION = 2;      // 探测规则升级（只认 2xx）后，旧缓存必须重测
 const FAIL_COOLDOWN = 5 * 60 * 1000; // 运行时判死的节点 5 分钟内排在最后
 const HEALTH_FAIL_COOLDOWN = 15 * 60 * 1000; // 连续失败的节点跨进程降权 15 分钟
 const HEALTH_KEEP_MS = 7 * 24 * 3600 * 1000; // 健康记录最多保留 7 天
@@ -180,6 +181,13 @@ function probeServer(server, { timeoutMs = 5000, sampleTimeoutMs = 1500, sampleB
       resolve(v);
     };
     const finishOk = (status) => {
+      // 只有 2xx 才算可用：Steam 中国 CDN 常对 Wallpaper Engine 返回 403，
+      // 部分节点返回 302 重定向而 steam-user 的 downloadChunk 不会跟随；
+      // 以前“收到响应头就算 ok”会把这些节点排到前面，下载时才连续 403/302。
+      if (!(status >= 200 && status < 300)) {
+        done({ ok: false, error: `HTTP ${status}`, status });
+        return;
+      }
       const now = process.hrtime.bigint();
       const first = firstByteAt || now;
       const sampleMs = Number(now - first) / 1e6;
@@ -321,7 +329,24 @@ function normalizeServer(srv) {
     vhost: srv.vhost,
     https_support: srv.https_support,
     usetokenauth: srv.usetokenauth,
+    allowed_app_ids: srv.allowed_app_ids,
   };
+}
+
+/** 与 steam-user 的 getContentServers 保持同一套过滤：类型 + 允许的 appid + Steam 中国 CDN */
+function serverAllowedForApp(srv) {
+  if (!srv || !srv.Host) return false;
+  const host = String(srv.Host).toLowerCase();
+  // 这些是蒸汽平台（Steam 中国）的 CDN：根路径可能回 200，但 Wallpaper Engine 的
+  // depot 分块会回 403/302。它们的 allowed_app_ids 不一定在接口里返回，所以按域名兜底排除。
+  if (/(^|\.)(clngaa\.com|eccdnx\.com|pphimalayanrt\.com)$/.test(host)) return false;
+  const type = String(srv.type || '');
+  if (type && type !== 'CDN' && type !== 'SteamCache') return false;
+  const ids = srv.allowed_app_ids;
+  if (Array.isArray(ids) && ids.length) {
+    return ids.map((v) => String(v)).includes(String(APP_ID));
+  }
+  return true;
 }
 
 async function fetchServers(client, { cellId } = {}) {
@@ -331,11 +356,11 @@ async function fetchServers(client, { cellId } = {}) {
     const res = await client._apiRequest('GET', 'IContentServerDirectoryService', 'GetServersForSteamPipe', 1, { cell_id: cell });
     const raw = (((res || {}).response || {}).servers) || [];
     const arr = Array.isArray(raw) ? raw : Object.keys(raw).map((k) => raw[k]);
-    list = arr.map(normalizeServer).filter((s) => s.Host);
+    list = arr.map(normalizeServer).filter(serverAllowedForApp);
     if (list.length) return list;
   } catch { /* 退回公开方法 */ }
   const r = await client.getContentServers(APP_ID);
-  return ((r && r.servers) || []).slice();
+  return ((r && r.servers) || []).filter(serverAllowedForApp).slice();
 }
 
 /** 直接（不走代理）请求一个 JSON 接口，用来判断客户端出口 IP 的国家 */
@@ -592,7 +617,7 @@ function readRankingStore() {
 /** loadCached 给启动/API 用：只返回当前网络的排序 */
 function readRankingFile() {
   const entry = readRankingStore().networks[networkInfo().key];
-  return entry && Array.isArray(entry.servers) && entry.testedAt ? entry : null;
+  return entry && Number(entry.probeVersion) >= RANK_PROBE_VERSION && Array.isArray(entry.servers) && entry.testedAt ? entry : null;
 }
 
 function pruneRankingStore(store) {
@@ -716,7 +741,7 @@ async function testRanking(client, { onLog = () => {}, onProgress = null, countr
   const okCount = ranked.filter((s) => s.ok).length;
   const network = networkInfo();
   onLog(`节点测速完成：${okCount}/${ranked.length} 可用，网络 ${network.label}，最快 ${ranked.find((s) => s.ok) ? `${ranked.find((s) => s.ok).host} ${ranked.find((s) => s.ok).latencyMs}ms` : '无'}`);
-  const data = { testedAt: Date.now(), geo, network, servers: ranked };
+  const data = { testedAt: Date.now(), probeVersion: RANK_PROBE_VERSION, geo, network, servers: ranked };
   writeRankingFile(data);
   memory = { at: Date.now(), geo: data.geo, servers: data.servers, testedAt: data.testedAt, network };
   return data;
@@ -734,7 +759,7 @@ async function getRanking(client, { force = false, onLog = () => {} } = {}) {
     return memory;
   }
   const disk = readRankingStore().networks[current.key];
-  if (disk && isFresh(disk, DISK_TTL)) {
+  if (disk && Number(disk.probeVersion) >= RANK_PROBE_VERSION && Array.isArray(disk.servers) && isFresh(disk, DISK_TTL)) {
     memory = { at: Date.now(), geo: disk.geo || {}, servers: disk.servers, testedAt: disk.testedAt, network: disk.network || current };
     return memory;
   }
@@ -776,7 +801,7 @@ async function getOrderedServers(client, { onLog = () => {} } = {}) {
  */
 async function getCachedOrderedServers(client) {
   const entry = readRankingStore().networks[networkInfo().key];
-  if (!entry || !isFresh(entry, DISK_TTL)) return [];
+  if (!entry || Number(entry.probeVersion) < RANK_PROBE_VERSION || !isFresh(entry, DISK_TTL)) return [];
   const servers = await fetchServers(client);
   return orderServers(servers, entry);
 }

@@ -1774,8 +1774,21 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
     try {
       const net = cdn.networkInfo();
       fs.mkdirSync(path.dirname(rankFile), { recursive: true });
+      fs.writeFileSync(rankFile, JSON.stringify({
+        version: 2,
+        networks: {
+          [net.key]: {
+            testedAt: Date.now(),
+            geo: { countryCode: 'CN' },
+            network: net,
+            servers: [{ host: 'old.example.com' }],
+          },
+        },
+      }));
+      assert.strictEqual(cdn.loadCached(), null, '旧探测规则生成的排序缓存必须失效，否则 403 节点会被当成可用');
       const entry = {
         testedAt: Date.now(),
+        probeVersion: 2,
         geo: { countryCode: 'CN' },
         network: net,
         servers: [{ host: 'b.example.com' }, { host: 'a.example.com' }],
@@ -1794,7 +1807,12 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
       }));
       const client = {
         cellID: 0,
-        _apiRequest: async () => ({ response: { servers: [{ Host: 'a.example.com' }, { Host: 'b.example.com' }] } }),
+        _apiRequest: async () => ({ response: { servers: [
+          { Host: 'blocked.example.com', type: 'CDN', allowed_app_ids: [730] },
+          { Host: 'xz.pphimalayanrt.com', type: 'CDN' },
+          { Host: 'a.example.com', type: 'CDN' },
+          { Host: 'b.example.com', type: 'CDN' },
+        ] } }),
       };
       const ordered = await cdn.getCachedOrderedServers(client);
       assert.deepStrictEqual(ordered.map((s) => s.Host), ['b.example.com', 'a.example.com'], '应按当前网络槽排序，不能拿 other 槽的顺序');

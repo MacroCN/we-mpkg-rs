@@ -191,23 +191,27 @@ fun SettingsScreen(
         }
     }
 
+    suspend fun loadCdnNodes(from: JSONObject? = null): JSONObject? {
+        val r = from ?: runCatching { Api.get("/api/cdn/nodes") }.getOrNull() ?: return null
+        val arr = r.arrOf("servers")
+        cdnServers = if (arr == null) emptyList() else (0 until arr.length()).mapNotNull { i ->
+            val o = arr.optJSONObject(i) ?: return@mapNotNull null
+            Triple(
+                o.str("host"),
+                if (o.optBoolean("ok", false)) "${o.optInt("latencyMs", 0)} ms" else "✘",
+                if (o.optBoolean("ok", false)) 1 else 0,
+            )
+        }
+        return r
+    }
+
     suspend fun refresh() {
         settings = Api.get("/api/settings")
         // 已登录时把账号回填到输入框（网页版也是这么做的），退出后重新登录不用再手打
         if (account.isBlank()) account = settings?.str("accountName").orEmpty()
         login = Api.get("/api/login/status")
         loadError = null
-        runCatching {
-            val arr = Api.get("/api/cdn/nodes").arrOf("servers")
-            cdnServers = if (arr == null) emptyList() else (0 until arr.length()).mapNotNull { i ->
-                val o = arr.optJSONObject(i) ?: return@mapNotNull null
-                Triple(
-                    o.str("host"),
-                    if (o.optBoolean("ok", false)) "${o.optInt("latencyMs", 0)} ms" else "✘",
-                    if (o.optBoolean("ok", false)) 1 else 0,
-                )
-            }
-        }
+        runCatching { loadCdnNodes() }
     }
 
     LaunchedEffect(Unit) {
@@ -970,12 +974,38 @@ fun SettingsScreen(
                             scope.launch {
                                 try {
                                     val r = runCatching { Api.post("/api/cdn/test", JSONObject()) }.getOrNull()
-                                    cdnMsg = when {
-                                        r == null -> t("✘ 测速失败","✘ Speed test failed")
-                                        r.optBoolean("ok", false) -> t("✔ 测速完成","✔ Speed test done")
-                                        else -> "✘ " + r.str("error").ifEmpty { t("测速失败","Speed test failed") }
+                                    if (r == null) {
+                                        cdnMsg = t("✘ 测速失败","✘ Speed test failed")
+                                    } else if (r.optBoolean("running", false)) {
+                                        // 启动预热或上一次手动测速还在跑时，接口会立刻返回 running。
+                                        // 以前这里直接当成“完成”，于是消息显示完成、列表却还是空的。
+                                        cdnMsg = t("测速已在进行中，完成后会自动刷新…","Speed test already running; refreshing when done…")
+                                        var settled = false
+                                        for (i in 0 until 90) {
+                                            delay(1000)
+                                            val st = loadCdnNodes() ?: continue
+                                            val state = st.str("state")
+                                            if (state == "done" || state == "error") {
+                                                settled = true
+                                                cdnMsg = when {
+                                                    state == "error" -> "✘ " + st.str("error").ifEmpty { t("测速失败","Speed test failed") }
+                                                    cdnServers.isEmpty() -> t("测速完成，但当前网络没有可用节点","Done, but no usable node on this network")
+                                                    else -> t("✔ 测速完成","✔ Speed test done")
+                                                }
+                                                break
+                                            }
+                                        }
+                                        if (!settled) cdnMsg = t("测速仍在进行，请稍后再打开","Still testing; reopen this panel later")
+                                    } else if (r.optBoolean("ok", false)) {
+                                        loadCdnNodes(r)
+                                        cdnMsg = if (cdnServers.isEmpty()) {
+                                            t("测速完成，但当前网络没有可用节点","Done, but no usable node on this network")
+                                        } else {
+                                            t("✔ 测速完成","✔ Speed test done")
+                                        }
+                                    } else {
+                                        cdnMsg = "✘ " + r.str("error").ifEmpty { t("测速失败","Speed test failed") }
                                     }
-                                    runCatching { refresh() }
                                 } finally {
                                     cdnTesting = false
                                 }

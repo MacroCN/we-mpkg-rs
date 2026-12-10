@@ -882,7 +882,7 @@ function createServer({ hub, port = DEFAULT_PORT, host = '127.0.0.1', onShutdown
         const client = await packjob.getSharedClient(() => {});
         try {
           const data = await cdn.testRanking(client, { onLog: () => {} });
-          return json(res, 200, { ok: true, testedAt: data.testedAt, geo: data.geo, servers: data.servers });
+          return json(res, 200, { ok: true, testedAt: data.testedAt, network: data.network, geo: data.geo, servers: data.servers });
         } finally {
           cdn.releaseIdleSockets();
         }
