@@ -1774,24 +1774,21 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
     const none = dual.find((s) => s.host === 'none.example.com');
     assert.strictEqual(direct.direct.latencyMs, 120);
     assert.strictEqual(direct.proxy.ok, false);
-    assert.strictEqual(direct.route, 'direct', '直连更快时应选直连');
     assert.strictEqual(proxy.direct.ok, false);
     assert.strictEqual(proxy.proxy.latencyMs, 240);
-    assert.strictEqual(proxy.route, 'proxy', '代理更快时应选代理');
     assert.strictEqual(proxy.ok, true, '代理可用时节点应算可用');
     assert.strictEqual(none.proxy.configured, false, '未配置代理要能明确区分');
     assert.strictEqual(none.ok, false);
   });
 
-  test('下载路由计划：proxy 节点进入代理分流，direct 节点保持直连优先', () => {
+  test('分流策略：Steam 元信息优先代理，资源 CDN 直连优先，本机强制直连', () => {
     const na = require('../src/netagent');
-    na.setRoutePlan([
-      { Host: 'cdn.example.com', __route: 'proxy' },
-      { Host: 'direct.example.com', __route: 'direct' },
-    ]);
-    assert.strictEqual(na.routeFor('CDN.EXAMPLE.COM'), 'proxy');
-    assert.strictEqual(na.routeFor('direct.example.com'), 'auto');
-    na.clearRoutePlan();
+    assert.strictEqual(na.routeFor('api.steampowered.com'), 'proxy');
+    assert.strictEqual(na.routeFor('steamcommunity.com'), 'proxy');
+    assert.strictEqual(na.routeFor('api.github.com'), 'proxy');
+    assert.strictEqual(na.routeFor('cache12-tyo3.steamcontent.com'), 'auto');
+    assert.strictEqual(na.routeFor('127.0.0.1'), 'direct');
+    assert.strictEqual(na.routeFor('localhost'), 'direct');
   });
 
   test('网络指纹：相同网络匹配，排序文件不保存代理原文', () => {

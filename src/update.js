@@ -32,7 +32,7 @@ function mirrorUrl(base, target) {
 
 /**
  * 下载候选地址：先走用户/内置加速地址，最后保留 GitHub 直链兜底。
- * 只处理 github.com 的公开链接；api.github.com 的检查请求不套代理（代理不一定支持 API）。
+ * 只处理 github.com 的公开链接；api.github.com 属于元信息，由 netagent 代理优先、失败直连，github.com 大文件仍直连优先。
  */
 function githubCandidates(url) {
   const target = String(url || '').trim();

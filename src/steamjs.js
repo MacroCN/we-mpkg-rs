@@ -43,7 +43,7 @@ function mergeServerLists(primary, fallback) {
   return out;
 }
 
-// CDN 分块下载：默认直连优先、失败回退代理；排序里标记为 proxy 的节点由 netagent 强制走代理
+// CDN 分块下载：资源直连优先、失败回退代理；Steam 元信息请求由 netagent 优先走代理
 netagent.installDirectFirstAgents();
 
 function readToken() {
@@ -438,8 +438,6 @@ async function downloadFileResumable(client, fileManifest, target, opts = {}) {
       ? opts.servers
       : await cdn.getOrderedServers(client, { onLog });
     if (!allServers.length) throw new Error('拿不到 Steam 内容服务器列表');
-    // 把测速排序里的“直连/代理”选择应用到当前进程的全局 Agent；后面的 chunk 请求按节点自动分流
-    netagent.setRoutePlan(allServers);
     const picker = new cdn.ServerPicker(allServers);
     // 下载途中如果 UU/代理被关掉，网络指纹会变化：这时不重新测速，只把当前网络的
     // 缓存排序读出来重排（直连槽通常就是启动时/之前测好的那份）。
@@ -455,7 +453,6 @@ async function downloadFileResumable(client, fileManifest, target, opts = {}) {
             const next = opts.onNetworkSwitch ? await opts.onNetworkSwitch(nextKey) : null;
             if (next && next.length) {
               picker.reorder(mergeServerLists(next, picker.servers));
-              netagent.setRoutePlan(picker.servers);
               onLog('网络已切换：按新网络缓存重排 CDN 节点（不重新测速，旧节点保留兜底）');
             } else {
               onLog('网络已切换：当前网络暂无缓存排序，沿用现有节点顺序');
@@ -791,9 +788,7 @@ async function downloadItem({ id, outDir, refreshToken, client: extClient, onLog
     // 按测速排序拿节点；manifest / 分块都走同一份顺序
     const orderedServers = await cdn.getOrderedServers(client, { onLog });
     if (!orderedServers.length) throw new Error('拿不到 Steam 内容服务器列表');
-    netagent.setRoutePlan(orderedServers);
-    const proxyRouteCount = orderedServers.filter((s) => s.__route === 'proxy').length;
-    onLog(`下载分流：直连 ${orderedServers.length - proxyRouteCount} 台，代理 ${proxyRouteCount} 台`);
+    onLog('下载分流：资源直连优先，直连失败才走代理；元信息请求优先代理');
 
     // manifest 不可变，优先命中本地缓存：重复下载同一条目时连 CM/manifest 都不需要再走
     let manifest = readManifestCache(manifestId);
@@ -841,13 +836,13 @@ async function downloadItem({ id, outDir, refreshToken, client: extClient, onLog
     // 整个条目的进度：manifest 里所有文件大小的总和，按已完成文件 + 当前文件字节累计
     const grandTotal = files.reduce((s, f) => s + (Number(f.size) || 0), 0);
     // 启动握手到此结束：先预热传输阶段需要的密钥和 token，再开始分块。
-    // 这样用户可以在这时关掉加速器；后面的分块按已选路线走，代理失效会转直连。
+    // 这样用户可以在这时关掉加速器；后面的分块资源仍直连，代理只做失败兜底。
     await prewarmTransferAuth(client, orderedServers, onLog);
     onLog('启动握手完成：可以关闭加速器，后续分块按测速结果选择直连/代理');
     onProgress({
       bytesDownloaded: 0,
       totalSizeBytes: grandTotal,
-      detail: '启动握手完成，可关闭加速器，后续下载按节点分流',
+      detail: '启动握手完成，可关闭加速器，后续下载直连优先',
     });
     let doneBytes = 0;
     // 网络切换可能发生在两个文件之间；把最新排序带到下一条文件，避免下一条又用回启动时的 UU 顺序。
@@ -860,7 +855,6 @@ async function downloadItem({ id, outDir, refreshToken, client: extClient, onLog
       lastNetworkKey = key;
       if (next && next.length) {
         currentServers = mergeServerLists(next, currentServers);
-        netagent.setRoutePlan(currentServers);
       }
       return next || [];
     };
