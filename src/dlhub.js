@@ -889,14 +889,15 @@ function createServer({ hub, port = DEFAULT_PORT, host = '127.0.0.1', onShutdown
       }
       if (pn === '/api/hub/outputs') {
         ensureDirs();
-        const files = fs.readdirSync(config.OUTPUT_DIR)
-          .filter((f) => f.toLowerCase().endsWith('.mpkg'))
-          .map((f) => {
-            const fp = path.join(config.OUTPUT_DIR, f);
-            const st = fs.statSync(fp);
-            return { name: f, size: st.size, mtime: st.mtimeMs };
-          })
-          .sort((a, b) => b.mtime - a.mtime);
+        const files = [];
+        for (const f of await fs.promises.readdir(config.OUTPUT_DIR, { withFileTypes: true })) {
+          if (!f.isFile() || !f.name.toLowerCase().endsWith('.mpkg')) continue;
+          try {
+            const st = await fs.promises.stat(path.join(config.OUTPUT_DIR, f.name));
+            files.push({ name: f.name, size: st.size, mtime: st.mtimeMs });
+          } catch { /* 读取瞬间被删，跳过 */ }
+        }
+        files.sort((a, b) => b.mtime - a.mtime);
         return json(res, 200, { dir: config.OUTPUT_DIR, files });
       }
       if (pn === '/api/hub/shutdown' && req.method === 'POST') {

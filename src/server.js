@@ -904,10 +904,15 @@ const server = http.createServer(async (req, res) => {
     }
     if (pn === '/api/outputs') {
       ensureDirs();
-      const files = fs.readdirSync(config.OUTPUT_DIR)
-        .filter((f) => f.toLowerCase().endsWith('.mpkg'))
-        .map((f) => ({ name: f, size: fs.statSync(path.join(config.OUTPUT_DIR, f)).size, mtime: fs.statSync(path.join(config.OUTPUT_DIR, f)).mtimeMs }))
-        .sort((a, b) => b.mtime - a.mtime);
+      const files = [];
+      for (const f of await fs.promises.readdir(config.OUTPUT_DIR, { withFileTypes: true })) {
+        if (!f.isFile() || !f.name.toLowerCase().endsWith('.mpkg')) continue;
+        try {
+          const st = await fs.promises.stat(path.join(config.OUTPUT_DIR, f.name));
+          files.push({ name: f.name, size: st.size, mtime: st.mtimeMs });
+        } catch { /* 读取瞬间被删，跳过 */ }
+      }
+      files.sort((a, b) => b.mtime - a.mtime);
       return json(res, 200, { files });
     }
     // 成品库删除：只允许删输出目录里、以 .mpkg 结尾的文件；支持批量
@@ -924,11 +929,10 @@ const server = http.createServer(async (req, res) => {
         if (!name.toLowerCase().endsWith('.mpkg')) { failed.push({ name: String(raw), error: '只能删除 mpkg 成品' }); continue; }
         if (path.dirname(path.resolve(full)) !== path.resolve(config.OUTPUT_DIR)) { failed.push({ name, error: '路径不合法' }); continue; }
         try {
-          if (!fs.existsSync(full)) { failed.push({ name, error: '文件不存在' }); continue; }
-          fs.unlinkSync(full);
+          await fs.promises.unlink(full);
           deleted.push(name);
         } catch (e) {
-          failed.push({ name, error: e.message });
+          failed.push({ name, error: e && e.code === 'ENOENT' ? '文件不存在' : (e && e.message) });
         }
       }
       return json(res, failed.length ? 207 : 200, { ok: failed.length === 0, deleted, failed });
