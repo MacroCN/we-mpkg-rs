@@ -284,8 +284,13 @@ function pkgExtract(file, outDir) {
 }
 
 /**
- * pkgExtract 的异步版：只给主线程里的 raw 导出用。
- * pack.js 里那两处同步调用跑在 worker 线程里，同步反而是对的，所以同步版保持不动。
+ * pkgExtract 的异步版：只给 main 服务主线程里的 raw 导出用。
+ * 同步版保持不动，因为它剩下的两个调用点都不在 main 的事件循环上：
+ *   - pack.js:105 prepareProjectDir：由 packInWorker → packworker.js 调进来，在 worker 线程里；
+ *   - pack.js:1090 packFromPath：只被 bin/wempkg.js 的 CLI 分支使用，是独立进程，
+ *     阻塞的只是这个 CLI 自己的事件循环，不影响 /api/settings、/api/outputs。
+ * 若将来把 packFromPath 接到 HTTP 接口（比如网页上传 .pkg 直接打包），
+ * 1090 行就会变成新的主线程阻塞点，届时需要一并放进 worker。
  * 计数与同步版一致：pkg-list 与 pkg-extract 各 +1。
  */
 async function pkgExtractAsync(file, outDir) {

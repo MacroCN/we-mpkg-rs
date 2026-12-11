@@ -928,6 +928,7 @@ module.exports = {
   getPublishedFileDetails, downloadItem, downloadFileResumable,
   getManifestFrom,
   printQr,
-  // 只给测试用：续传校验的边界（块不连续、sha 不符、跳过已校验块）
-  _verifyChunks: verifyChunks,
+  // 完整性校验对测试开放：逐块 sha / 块连续性 / verifiedOffsets 跳过这些边界
+  // 都在 verifyDownloaded 里，不需要为测试单独开 verifyChunks 的口子
+  verifyDownloaded,
 };

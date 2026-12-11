@@ -1268,50 +1268,64 @@ await testAsync('并发上限 3：第 4 条任务排队，前一条结束后自�
 });
 
   await testAsync('续传校验走异步读盘：块连续 / sha 不符 / 跳过已校验块 都有结论', async () => {
-    const steam = require('../src/steamjs');
-    const crypto = require('crypto');
-    const dir = tmp('verify-chunks');
-    const file = path.join(dir, 'blob.bin');
-    const a = Buffer.from('a'.repeat(1024));
-    const b = Buffer.from('b'.repeat(1024));
-    fs.writeFileSync(file, Buffer.concat([a, b]));
-    const sha = (buf) => crypto.createHash('sha1').update(buf).digest('hex');
-    const chunks = [
-      { offset: 0, size: a.length, sha: sha(a) },
-      { offset: a.length, size: b.length, sha: sha(b) },
-    ];
-    assert.strictEqual(await steam._verifyChunks(file, chunks, 2048), true, '连续且 sha 一致应通过');
-    // 缺了第一块：offset 必须从 0 起，不能凭空补
-    assert.strictEqual(await steam._verifyChunks(file, [chunks[1]], 2048), false, '块不连续要拒');
-    // sha 不符
-    assert.strictEqual(
-      await steam._verifyChunks(file, [{ ...chunks[0], sha: 'f'.repeat(40) }, chunks[1]], 2048),
-      false, 'sha 不符要拒');
-    // 本次已逐块校验过的 offset 不再读盘，连续性检查仍然要做
-    const skip = new Set(['0', String(a.length)]);
-    assert.strictEqual(
-      await steam._verifyChunks(file,
-        [{ ...chunks[0], sha: 'f'.repeat(40) }, { ...chunks[1], sha: 'f'.repeat(40) }], 2048, skip),
-      true, '已校验块应跳过读盘（sha 故意写错也不该读）');
-    // 总长对不上
-    assert.strictEqual(await steam._verifyChunks(file, chunks, 4096), false, '总长不符要拒');
-    // 文件不存在直接判 false，不能抛
-    assert.strictEqual(await steam._verifyChunks(path.join(dir, 'nope.bin'), chunks, 2048), false);
-    fs.rmSync(dir, { recursive: true, force: true });
-  });
+  // 直接从 verifyDownloaded 进：它与下载完成前的调用是同一条路径，
+  // 顺带覆盖 normalizeChunks 对 cb_original / sha 的归一化
+  const steam = require('../src/steamjs');
+  const dir = tmp('verify-chunks');
+  const file = path.join(dir, 'blob.bin');
+  const a = Buffer.from('a'.repeat(1024));
+  const b = Buffer.from('b'.repeat(1024));
+  fs.writeFileSync(file, Buffer.concat([a, b]));
+  const sha = (buf) => crypto.createHash('sha1').update(buf).digest('hex');
+  const manifest = {
+    size: 2048,
+    chunks: [
+      { offset: 0, cb_original: a.length, sha: sha(a) },
+      { offset: a.length, cb_original: b.length, sha: sha(b) },
+    ],
+  };
+  assert.strictEqual(await steam.verifyDownloaded(file, manifest), true, '连续且 sha 一致应通过');
+  // 缺了第一块：offset 必须从 0 起，不能凭空补
+  assert.strictEqual(
+    await steam.verifyDownloaded(file, { size: 2048, chunks: [manifest.chunks[1]] }),
+    false, '块不连续要拒');
+  // sha 不符
+  assert.strictEqual(
+    await steam.verifyDownloaded(file, {
+      size: 2048,
+      chunks: [{ offset: 0, cb_original: a.length, sha: 'f'.repeat(40) }, manifest.chunks[1]],
+    }),
+    false, 'sha 不符要拒');
+  // 本次已逐块校验过的 offset 不再读盘，连续性检查仍然要做（sha 故意写错也不该读）
+  const skip = new Set(['0', String(a.length)]);
+  assert.strictEqual(
+    await steam.verifyDownloaded(file, {
+      size: 2048,
+      chunks: [{ offset: 0, cb_original: a.length, sha: 'f'.repeat(40) },
+        { offset: a.length, cb_original: b.length, sha: 'f'.repeat(40) }],
+    }, { verifiedOffsets: skip }),
+    true, '已校验块应跳过读盘');
+  // 总长对不上
+  assert.strictEqual(await steam.verifyDownloaded(file, { ...manifest, size: 4096 }), false, '总长不符要拒');
+  // 文件不存在直接判 false，不能抛
+  assert.strictEqual(
+    await steam.verifyDownloaded(path.join(dir, 'nope.bin'), manifest), false, '读不到文件要返回 false');
+  fs.rmSync(dir, { recursive: true, force: true });
+});
 
-  test('raw 导出解包不得占住主线程（静态守卫）', () => {
-    const root = path.join(__dirname, '..');
-    const raw = fs.readFileSync(path.join(root, 'src', 'rawexport.js'), 'utf8');
-    assert.match(raw, /await require\('\.\/rusttex'\)\.pkgExtractAsync\(/, 'raw 导出要用异步解包');
-    assert.ok(!/require\('\.\/rusttex'\)\.pkgExtract\(/.test(raw), 'raw 导出不能再调同步版');
-    const rt = fs.readFileSync(path.join(root, 'src', 'rusttex.js'), 'utf8');
-    assert.match(rt, /function runAsync\(bin, args, timeout/, '异步执行封装要存在');
-    assert.match(rt, /pkgExtractAsync,\s*\n\s*pkgConvert,/, '要导出 pkgExtractAsync');
-    // pack.js 跑在 worker 线程里，同步版反而是对的，别被顺手改掉
-    const pack = fs.readFileSync(path.join(root, 'src', 'pack.js'), 'utf8');
-    assert.match(pack, /rusttex\.pkgExtract\(/, 'worker 路径继续用同步解包');
-  });
+test('raw 导出解包不得占住主线程（静态守卫）', () => {
+  const root = path.join(__dirname, '..');
+  const raw = fs.readFileSync(path.join(root, 'src', 'rawexport.js'), 'utf8');
+  assert.match(raw, /await require\('\.\/rusttex'\)\.pkgExtractAsync\(/, 'raw 导出要用异步解包');
+  assert.ok(!/require\('\.\/rusttex'\)\.pkgExtract\(/.test(raw), 'raw 导出不能再调同步版');
+  const rt = fs.readFileSync(path.join(root, 'src', 'rusttex.js'), 'utf8');
+  assert.match(rt, /function runAsync\(bin, args, timeout/, '异步执行封装要存在');
+  assert.match(rt, /pkgExtractAsync,\s*\n\s*pkgConvert,/, '要导出 pkgExtractAsync');
+  // pack.js:105 在 worker 线程（packInWorker → packworker），1090 只在 bin/wempkg.js 的
+  // CLI 进程里，两处同步都不会挡住 main 的事件循环，别被顺手改掉
+  const pack = fs.readFileSync(path.join(root, 'src', 'pack.js'), 'utf8');
+  assert.match(pack, /rusttex\.pkgExtract\(/, 'worker / CLI 路径继续用同步解包');
+});
 
 await testAsync('zip 打包透传原始字节总和，raw 导出不再重复扫盘', async () => {
   const zip = require('../src/zip');
