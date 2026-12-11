@@ -13,14 +13,18 @@ import java.util.Locale
 /**
  * 轻量性能采样：帧率/掉帧、Java 堆、系统可用内存、Node 是否在跑。
  *
- * 只采样「启动后的前 10 秒」：卡顿、首屏慢、Node 起来了没有，全在这段里；
+ * 默认只采样「启动后的前 10 秒」：卡顿、首屏慢、Node 起来了没有，全在这段里；
  * 之后立刻停掉 Choreographer 回调，长时间挂机不再有任何采样开销。
+ * 播放页例外：开播时按需再起一段 30 秒（sample），否则抖帧、发热这些
+ * 「用了几十秒才出来」的问题永远落在窗口外，诊断包里看不到。
  * 每 5 秒输出一行，一个窗口两行，够看出趋势又不制造日志噪音。
  * 只在诊断模式启用，正式版永不开启。
  */
 object PerfSampler {
-    /** 一个采样窗口 10 秒，每 5 秒出一行 */
+    /** 启动窗口 10 秒，每 5 秒出一行 */
     private const val SAMPLE_MS = 10_000L
+    /** 播放页按需起的窗口：抖帧、发热通常在开播之后才出来，10 秒抓不到 */
+    const val PLAY_SAMPLE_MS = 30_000L
     private const val BUCKET_MS = 5_000L
     private const val KEEP_DAYS = 7
 
@@ -46,6 +50,8 @@ object PerfSampler {
     private val dayFmt = SimpleDateFormat("yyyyMMdd", Locale.US)
     private var handler: Handler? = null
     private var appCtx: Context? = null
+    /** 本次窗口时长，start 时按调用方给的来 */
+    private var windowMs = SAMPLE_MS
 
     private val frameCb = object : Choreographer.FrameCallback {
         override fun doFrame(frameTimeNanos: Long) {
@@ -69,10 +75,11 @@ object PerfSampler {
         }
     }
 
-    fun start(ctx: Context) {
+    fun start(ctx: Context, window: Long = SAMPLE_MS) {
         val app = ctx.applicationContext
         appCtx = app
         if (running) return
+        windowMs = if (window > 0L) window else SAMPLE_MS
         running = true
         val h = handler ?: Handler(Looper.getMainLooper()).also { handler = it }
         h.post {
@@ -85,7 +92,15 @@ object PerfSampler {
             Choreographer.getInstance().postFrameCallback(frameCb)
             h.postDelayed(flush, BUCKET_MS)
         }
-        Logx.i("perf", "性能采样已开启（10s 窗口）")
+        Logx.i("perf", "性能采样已开启（${windowMs / 1000}s 窗口）")
+    }
+
+    /**
+     * 按需补一段采样：启动窗口结束后就彻底停了，播放页要看的抖帧全落在窗口外，
+     * 所以开播时再起一段（仅诊断模式调用；已经在跑就直接返回，不叠加回调）。
+     */
+    fun sample(ctx: Context, window: Long = PLAY_SAMPLE_MS) {
+        start(ctx, window)
     }
 
     fun stop() {
@@ -107,7 +122,7 @@ object PerfSampler {
             jank = 0L
             maxGapMs = 0L
             lastNs = 0L
-            if (buckets * BUCKET_MS < SAMPLE_MS) {
+            if (buckets * BUCKET_MS < windowMs) {
                 handler?.postDelayed(this, BUCKET_MS)
             } else {
                 stop()   // 窗口结束就收手，绝不留常驻定时器

@@ -487,9 +487,18 @@ async function detectGeo({ timeoutMs = 6000 } = {}) {
       parse: (j) => ({ countryCode: j.country, country: j.country, city: j.city, region: j.region, isp: j.org, ip: j.ip }),
     },
     {
-      url: 'http://ip-api.com/json/?fields=status,countryCode,country,regionName,city,isp,query&lang=zh-CN',
-      parse: (j) => (j && j.status === 'success'
-        ? { countryCode: j.countryCode, country: j.country, city: j.city, region: j.regionName, isp: j.isp, ip: j.query }
+      // 原来这里用 ip-api.com：免费版只给明文 HTTP，查一次就把出口 IP、ISP 裸奔过中间节点。
+      // 换 ipwho.is（https、免密钥），字段语义与 ipinfo 基本一致。
+      url: 'https://ipwho.is/',
+      parse: (j) => (j && j.success !== false && j.country_code
+        ? {
+          countryCode: j.country_code,
+          country: j.country,
+          city: j.city,
+          region: j.region,
+          isp: (j.connection && j.connection.isp) || '',
+          ip: j.ip,
+        }
         : null),
     },
   ];

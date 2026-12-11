@@ -2478,10 +2478,39 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
       assert.strictEqual(bt.latest, null);
       assert.strictEqual(bt.betaLatest, null);
       assert.ok(bt.error, 'beta 回落也失败时不能只回一句「已最新」');
+
+      // beta 通道查不到预发布、回落到正式版：betaLatest 不能跟着被填成正式版号，
+      // 否则 latest 与 betaLatest 是同一个号，「另一通道最新」的提示自相矛盾
+      const OK = JSON.stringify({
+        tag_name: 'v3.2.26', name: 'v3.2.26', html_url: '', published_at: '2025-12-10T00:00:00Z', prerelease: false,
+      });
+      net.getText = async (url) => {
+        const u3 = String(url);
+        if (u3.includes('releases.atom')) throw new Error('atom 不可达');
+        if (u3.includes('api.github.com') && u3.includes('/releases/latest')) return OK;
+        if (u3.includes('api.github.com')) return '[]';
+        if (u3.includes('/releases/latest')) return '<meta property="og:url" content="https://github.com/MacroCN/we-mpkg-rs/releases/tag/v3.2.26">';
+        return '';
+      };
+      u.clearCache();
+      const bt2 = await u.check({ channel: 'beta', force: true, current: '3.2.25' });
+      assert.strictEqual(bt2.latest, '3.2.26', 'beta 通道要能回落看到正式版');
+      assert.strictEqual(bt2.hasUpdate, true);
+      assert.strictEqual(bt2.betaLatest, null, '没有预发布时 betaLatest 必须留空');
+      // beta 通道本来就不填 stableLatest（那是稳定通道自己的「另一个通道」提示位）
+      assert.strictEqual(bt2.stableLatest, null);
     } finally {
       net.getText = orig;
       u.clearCache();
     }
+  });
+
+  test('地域探测只走 https，不再把出口 IP 明文发给第三方', () => {
+    const cdn = fs.readFileSync(path.join(__dirname, '..', 'src', 'cdn.js'), 'utf8');
+    assert.ok(!/http:\/\/ip-api\.com/.test(cdn), 'ip-api.com 免费版只有明文 HTTP，不能再用');
+    assert.ok(!/['"]http:\/\//.test(cdn.split('function detectGeo')[1].split('const fallback')[0]),
+      'detectGeo 里的探测地址必须全是 https');
+    assert.match(cdn, /https:\/\/ipwho\.is\//, '备用探测要换成 https 的 ipwho.is');
   });
 
   test('GitHub 加速地址：默认模板、自定义与候选顺序', () => {

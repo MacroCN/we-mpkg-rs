@@ -656,10 +656,13 @@ async function check({ force = false, channel = 'stable', current: clientVersion
   } else if (ch === 'stable') {
     stableLatest = release ? release.version : null;
   } else {
-    betaLatest = release ? release.version : null;
+    // 同样只认预发布：beta 通道拿到的可能是「预发布清空后回落的正式版」
+    betaLatest = release && release.prerelease ? release.version : null;
   }
   if (ch === 'stable' && !stableLatest && release) stableLatest = release.version;
-  if (ch === 'beta' && !betaLatest && release) betaLatest = release.version;
+  // 只在 release 确实是预发布时填 betaLatest：beta 通道查不到预发布、回落到正式版时，
+  // 把正式版号写进 betaLatest 会让「另一通道最新」的提示自相矛盾（latest 与 betaLatest 同一个号）
+  if (ch === 'beta' && !betaLatest && release && release.prerelease) betaLatest = release.version;
 
   // atom 分支的附件名是按规则猜的，探一次确认真实存在、体积像 APK 的那个，
   // 避免把另一个 ABI 的包（或 404 链接）推给用户

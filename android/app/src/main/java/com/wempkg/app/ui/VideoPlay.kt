@@ -83,6 +83,7 @@ import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
 import com.wempkg.app.Logx
+import com.wempkg.app.PerfSampler
 import com.wempkg.app.R
 import kotlin.math.cos
 import kotlin.math.sin
@@ -211,7 +212,17 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
     var rawRetries by remember { mutableStateOf(0) }
 
 
-    /** 彻底停播（退到后台 / 关掉小窗时用）：停 ExoPlayer，音频兜底也停 */
+    /**
+     * 通知后端别再给这个条目补块。后端是「页面开着才值得下」，关页面 / 退后台 / 关小窗
+     * 都不该继续把整个视频下完；这条原来是 onDispose 里单独发的，现在两处共用。
+     */
+    fun notifyPlayClose() {
+        CoroutineScope(Dispatchers.IO + SupervisorJob()).launch {
+            runCatching { Api.post("/api/play/close", org.json.JSONObject().put("id", item.id)) }
+        }
+    }
+
+    /** 彻底停播（退到后台 / 关掉小窗时用）：停 ExoPlayer，音频兜底也停，并让后端停补块 */
     fun stopAllPlayback() {
         faststartJob?.cancel()
         faststartJob = null
@@ -223,6 +234,8 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
         runCatching { audioPlayer?.stop() }
         playing = false
         buffering = false
+        // 播放器已经停了，再通知后端收手：否则 700ms 判定之后它还在后台按 chunk 补完整个文件
+        notifyPlayClose()
     }
 
     fun bump(text: String) {
@@ -749,14 +762,14 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
             audioPlayer?.release()
             audioPlayer = null
             // 关掉播放页就通知后端停掉后台补块，不然会一直下完整个文件白耗流量
-            CoroutineScope(Dispatchers.IO + SupervisorJob()).launch {
-                runCatching { Api.post("/api/play/close", org.json.JSONObject().put("id", item.id)) }
-            }
+            notifyPlayClose()
         }
     }
 
     // 初始音量/倍速（记住上次用的，和网页端存 localStorage 一个意思）
     LaunchedEffect(Unit) {
+        // 诊断模式下补一段 30 秒采样：启动那 10 秒里播放器还没起，抖帧全在窗口外
+        if (Logx.verbose) PerfSampler.sample(context, PerfSampler.PLAY_SAMPLE_MS)
         video.volume = volume
         video.setPlaybackParameters(PlaybackParameters(speed))
     }
