@@ -5062,6 +5062,28 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     assert.strictEqual(r.js, 0);
   });
 
+  await testAsync('解码线程：能起、能解，结果与同步解逐字节一致', async () => {
+    let pool;
+    try { pool = require('../src/decodepool'); } catch { return; }
+    if (!pool.available()) {
+      assert.ok(pool.snapshot().spawnError, '线程池不可用时应当记录原因，而不是静默');
+      return; // nodejs-mobile 某些构建没有 worker_threads：这条用例按跳过处理
+    }
+    const lzma = require('lzma');
+    const raw = Buffer.concat([Buffer.from(Array.from({ length: 150000 }, (_, i) => (i * 91) % 253)),
+      Buffer.alloc(50000, 5)]);
+    const alone = await new Promise((res, rej) => lzma.compress(raw, 5, (o, e) => (e ? rej(e) : res(Buffer.from(o)))));
+    const head = Buffer.alloc(7); head.write('VZa', 0, 'latin1');
+    const tail = Buffer.alloc(10);
+    tail.writeUInt32LE(alone.readUInt32LE(5), 4); tail.write('zv', 8, 'latin1');
+    const frame = Buffer.concat([head, alone.subarray(0, 5), alone.subarray(13), tail]);
+
+    const before = pool.snapshot().ok;
+    const out = await require('../src/vzip').unzipVzipAsync(frame);
+    assert.strictEqual(Buffer.compare(out, raw), 0, '线程池解出来的内容不一致');
+    assert.ok(pool.snapshot().ok > before, '这一块应当由线程池解（没有走线程池说明线程白起了）');
+  });
+
   await testAsync('解码限速：超预算的块会让出时间，0 表示不限速', async () => {
     const chunkfetch = require('../src/chunkfetch');
     const keep = chunkfetch.decodeStats().pace.budgetMs;
@@ -5099,6 +5121,9 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     }
   });
 
+
+  // 解码线程是 unref 的，但显式收掉更干净（也避免 CI 上留下 2 条线程的告警）
+  try { require('../src/decodepool').shutdown(); } catch { /* 没有就算了 */ }
 
   console.log(`\n结果: ${passed} 通过 / ${failed} 失败${skipped ? ` / ${skipped} 跳过` : ''}`);
   if (failed) {
