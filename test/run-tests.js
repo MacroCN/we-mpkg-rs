@@ -2521,7 +2521,7 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
     assert.ok(!/region:\s*j\.region/.test(cdn), 'region 没有消费方');
     // geo 只剩 countryCode + source；ISP / IP 仍在，但只给日志用
     assert.match(cdn, /const geo = \{ countryCode: [^}]+, source:/, 'geo 只带 countryCode 与 source');
-    assert.match(cdn, /detected\.isp, detected\.ip/, 'ISP / 出口 IP 要留在日志里');
+    assert.match(cdn, /detected\.isp, maskIp\(detected\.ip\)/, 'ISP / 出口 IP 要留在日志里（IP 末段打码）');
   });
 
   test('GitHub 加速地址：默认模板、自定义与候选顺序', () => {
@@ -4517,6 +4517,14 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     const vpSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'videoplay.js'), 'utf8');
     assert.match(vpSrc, /if \(!s\.pend \|\| s\.pumping \|\| s\.paused \|\| s\.aborted\) return;/, 'pump 必须先拦掉作废会话');
     assert.strictEqual(s.pend.size, 1);
+  });
+
+  test('测速日志里的出口 IP 只保留前三段（诊断包会外发）', () => {
+    const cdn = require('../src/cdn');
+    assert.strictEqual(cdn.maskIp('115.190.128.53'), '115.190.128.x');
+    assert.strictEqual(cdn.maskIp('2001:db8:85a3:8d3:1319:8a2e:370:7348'), '2001:db8::x');
+    assert.strictEqual(cdn.maskIp(''), '');
+    assert.strictEqual(cdn.maskIp('不是IP'), 'x', '解析不了一律打码，别原样落盘');
   });
 
   test('远程 manifest 的块大小要夹住：越界块丢弃、超限块夹到 8MB', () => {

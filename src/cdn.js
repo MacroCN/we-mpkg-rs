@@ -820,6 +820,18 @@ installCdnGuard();
  * 测速并排序。返回 { testedAt, geo, servers }。
  * @param {object} client 已登录的 steam-user 实例
  */
+/** 日志里只留出口 IP 的前缀：诊断包会被用户发出去，末段没有排查价值却够定位到个人 */
+function maskIp(ip) {
+  const v = String(ip || '').trim();
+  if (!v) return '';
+  if (v.includes(':')) {
+    const parts = v.split(':').filter(Boolean);
+    return parts.length > 2 ? `${parts.slice(0, 2).join(':')}::x` : 'x';
+  }
+  const p = v.split('.');
+  return p.length === 4 ? `${p[0]}.${p[1]}.${p[2]}.x` : 'x';
+}
+
 async function testRanking(client, { onLog = () => {}, onProgress = null, countryCode = null } = {}) {
   const detected = await detectGeo().catch(() => ({}));
   const resolved = countryCode ? String(countryCode).toUpperCase() : '';
@@ -828,7 +840,7 @@ async function testRanking(client, { onLog = () => {}, onProgress = null, countr
   const geo = { countryCode: resolved || detected.countryCode || '', source: countryCode ? 'manual' : (detected.source || 'unknown') };
   const servers = await fetchServers(client);
   if (!servers.length) throw new Error('拿不到 Steam 内容服务器列表');
-  const where = [geo.countryCode || '未知', detected.isp, detected.ip].filter(Boolean).join(' / ');
+  const where = [geo.countryCode || '未知', detected.isp, maskIp(detected.ip)].filter(Boolean).join(' / ');
   onLog(`节点测速：${servers.length} 台，客户端地区 ${where}`);
   const probes = await probeAll(servers, { onProgress, withProxy: true });
   const ranked = rankResults(probes, geo.countryCode);
@@ -956,7 +968,7 @@ module.exports = {
   classifyHost, tierOf, rankResults, testRanking, getOrderedServers,
   getCachedOrderedServers,
   loadCached: readRankingFile, releaseIdleSockets,
-  networkInfo, matchesCurrentNetwork, healthSnapshot,
+  networkInfo, matchesCurrentNetwork, healthSnapshot, maskIp,
   recordSuccess,
   ServerPicker,
 };
