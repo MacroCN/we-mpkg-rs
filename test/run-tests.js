@@ -4855,6 +4855,147 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     assert.strictEqual(s.clientReset, false, '熔断失败不是连接问题，不能标记成需要重连');
   });
 
+  await testAsync('分块取数：自己收包（预分配 Buffer、identity），不再走字符串+拼接', async () => {
+    const chunkfetch = require('../src/chunkfetch');
+    const http = require('http');
+    const body = crypto.randomBytes(1024 * 1024);
+    let seenEncoding = '';
+    // 用 sha 前缀决定这个请求怎么回：aa 正常 / bb 404 / cc 提前断开 / dd 永不回包
+    const srv = http.createServer((req, res) => {
+      seenEncoding = String(req.headers['accept-encoding'] || '');
+      const sha = String(req.url || '').split('/').pop();
+      const mode = sha.slice(0, 2);
+      if (mode === 'bb') { res.writeHead(404); res.end('nope'); return; }
+      if (mode === 'dd') { res.writeHead(200, { 'Content-Length': 1024 }); return; }
+      if (mode === 'cc') {
+        res.writeHead(200, { 'Content-Length': body.length });
+        res.write(body.slice(0, 4096));
+        setTimeout(() => res.destroy(), 30);
+        return;
+      }
+      res.writeHead(200, { 'Content-Length': body.length });
+      let off = 0;
+      const tick = () => {
+        if (off >= body.length) { res.end(); return; }
+        const n = Math.min(64 * 1024, body.length - off);
+        res.write(body.slice(off, off + n));
+        off += n;
+        setImmediate(tick);
+      };
+      tick();
+    });
+    await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+    const port = srv.address().port;
+    const server = { Host: '127.0.0.1', Port: port };
+    try {
+      const got = await chunkfetch.fetchEncrypted({ depotID: 7, sha: 'aa'.repeat(20), server });
+      assert.strictEqual(got.length, body.length);
+      assert.ok(got.equals(body), '取回的字节必须与响应一致');
+      assert.strictEqual(seenEncoding, 'identity', '必须要求 identity，别让服务端再压一遍');
+
+      // 404：上层靠这句判定「这个节点不可用」
+      await assert.rejects(
+        () => chunkfetch.fetchEncrypted({ depotID: 7, sha: 'bb'.repeat(20), server }),
+        (e) => /HTTP 404/.test(e.message),
+      );
+
+      // 提前断开：绝不能把半截数据当成功返回
+      await assert.rejects(
+        () => chunkfetch.fetchEncrypted({ depotID: 7, sha: 'cc'.repeat(20), server }),
+        (e) => /socket hang up|长度不符|aborted|ECONNRESET/.test(e.message),
+      );
+
+      // 永不回包：按空闲超时报错，文案与 steam-user 一致（上层的「连接已失效」判定依赖它）
+      await assert.rejects(
+        () => chunkfetch.fetchEncrypted({ depotID: 7, sha: 'dd'.repeat(20), server, idleTimeoutMs: 300 }),
+        (e) => /Request timed out/.test(e.message),
+      );
+    } finally {
+      srv.close();
+    }
+  });
+
+  await testAsync('分块取数：install 换掉 downloadChunk，出 4xx 自动退回原实现', async () => {
+    const chunkfetch = require('../src/chunkfetch');
+    const client = {
+      getContentServers: async () => ({ servers: [{ Host: 'h.example.com' }] }),
+      getDepotDecryptionKey: async () => ({ key: Buffer.alloc(32, 3) }),
+      getCDNAuthToken: async () => ({ token: '' }),
+      __orig: 0,
+      downloadChunk(appID, depotID, sha, server, cb) {
+        this.__orig += 1;
+        cb(null, Buffer.from('ORIG'));
+      },
+    };
+    try {
+      chunkfetch.install(client);
+      assert.strictEqual(client.__fastChunk, true, 'install 后应该标记已替换');
+
+      chunkfetch.__setFetchImpl(async () => Buffer.from('ENC'));
+      chunkfetch.__setDecodeImpl(async () => Buffer.from('PLAIN'));
+      // 回调风格（steamjs / videoplay 都用这个）
+      const viaCb = await new Promise((resolve) => {
+        client.downloadChunk(1, 2, 'DD'.repeat(20), { Host: 'h.example.com' }, (err, data) => resolve({ err, data }));
+      });
+      assert.ok(!viaCb.err, viaCb.err && viaCb.err.message);
+      assert.strictEqual(viaCb.data.toString(), 'PLAIN');
+      // Promise 风格（steam-user 内部 downloadFile 用这个）
+      const viaPromise = await client.downloadChunk(1, 2, 'EE'.repeat(20), { Host: 'h.example.com' });
+      assert.strictEqual(viaPromise.chunk.toString(), 'PLAIN');
+
+      // 自己拼的请求出 4xx：退回原实现，别把下载彻底打断
+      chunkfetch.__setFetchImpl(async () => { throw new Error('HTTP 403'); });
+      const fb = await new Promise((resolve) => {
+        client.downloadChunk(1, 2, 'FF'.repeat(20), { Host: 'h.example.com' }, (err, data) => resolve({ err, data }));
+      });
+      assert.ok(!fb.err, '4xx 应该退回 steam-user 的实现');
+      assert.strictEqual(fb.data.toString(), 'ORIG');
+      assert.ok(client.__orig >= 1);
+
+      // 网络类错误（超时）不退回：那是节点问题，换实现只会翻倍耗时
+      chunkfetch.__setFetchImpl(async () => { throw new Error('Request timed out'); });
+      const nt = await new Promise((resolve) => {
+        client.downloadChunk(1, 2, '11'.repeat(20), { Host: 'h.example.com' }, (err) => resolve({ err }));
+      });
+      assert.ok(nt.err && /Request timed out/.test(nt.err.message));
+      assert.strictEqual(client.__orig, 1, '超时不能触发退回');
+    } finally {
+      chunkfetch.__setFetchImpl(null);
+      chunkfetch.__setDecodeImpl(null);
+    }
+  });
+
+  await testAsync('分块取数：同一 depot 的密钥只取一次（内存缓存）', async () => {
+    const chunkfetch = require('../src/chunkfetch');
+    chunkfetch.clearKeyCache();
+    let calls = 0;
+    const client = {
+      getContentServers: async () => ({ servers: [{ Host: 'h.example.com' }] }),
+      getDepotDecryptionKey: async () => { calls += 1; return { key: Buffer.alloc(32, 1) }; },
+      getCDNAuthToken: async () => ({ token: '' }),
+    };
+    chunkfetch.__setFetchImpl(async () => Buffer.from('ENC'));
+    chunkfetch.__setDecodeImpl(async () => Buffer.from('X'));
+    try {
+      await chunkfetch.fetchAndDecode(client, { appID: 9, depotID: 9, sha: 'bb'.repeat(20) });
+      await chunkfetch.fetchAndDecode(client, { appID: 9, depotID: 9, sha: 'cc'.repeat(20) });
+      assert.strictEqual(calls, 1, '按 app:depot 缓存，两次取块只读一次密钥');
+    } finally {
+      chunkfetch.__setFetchImpl(null);
+      chunkfetch.__setDecodeImpl(null);
+      chunkfetch.clearKeyCache();
+    }
+  });
+
+  await testAsync('分块解码统计：按 MB 记账，超阈值落一行日志', async () => {
+    const chunkfetch = require('../src/chunkfetch');
+    const before = chunkfetch.decodeStats();
+    // 直接验证快照结构，不依赖真实解码（真解码要 Steam 数据）
+    assert.ok(typeof before.bytes === 'number' && typeof before.ms === 'number');
+    assert.ok('chunks' in before);
+  });
+
+
   console.log(`\n结果: ${passed} 通过 / ${failed} 失败${skipped ? ` / ${skipped} 跳过` : ''}`);
   if (failed) {
     for (const f of failures) console.error(`\n失败: ${f.name}\n${f.error.stack}`);

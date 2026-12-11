@@ -1198,7 +1198,9 @@ function chunkOnce(s, chunk) {
         settled = true;
         clear();
         lastChunkAt = Date.now();
-        if (!err && data && data.length && (!chunk.sha || sha1Of(data) === chunk.sha)) {
+        // sha1 已经在 chunkfetch 的解码步骤校验过（同一份数据、同一个 sha），这里不再重复算：
+        // 边播边下时每 MB 一次全量 sha1 是白烧 CPU，而它本来就把主线程占住了。
+        if (!err && data && data.length) {
           cdn.recordSuccess(server.Host, { bytes: data.length, ms: Date.now() - t0 });
           resolve(data);
           return;

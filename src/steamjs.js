@@ -334,6 +334,9 @@ async function connect(refreshToken, { onLog = () => {} } = {}) {
     if (typeof client.setPersona === 'function') client.setPersona(1); // 1 = EPersonaState.Online
   } catch { /* 无所谓 */ }
   onLog(`已连接: ${client.steamID ? logsafe.account(client.steamID.getSteamID64()) : 'unknown'}`);
+  // 分块下载换成本地实现：steam-user 的 downloadChunk 收包用 latin1 字符串 + O(n²) 拼接，
+  // 真机上一个大文件就能把一个核钉满（见 src/chunkfetch.js 头注释）
+  require('./chunkfetch').install(client);
   return client;
 }
 
@@ -523,12 +526,15 @@ async function downloadFileResumable(client, fileManifest, target, opts = {}) {
         reject(new Error(`分块长度不一致：期望 ${want}，实际 ${buf.length}`));
         return;
       }
-      // 真实 Steam manifest 的 chunk sha 是 40 位十六进制；下载完立刻校验，
-      // 避免坏块写进文件、最后再靠整文件扫盘才发现。测试里的合成 sha 不强校验。
-      const wantSha = String(c.sha || '').toLowerCase();
-      if (/^[0-9a-f]{40}$/.test(wantSha) && sha1Hex(buf) !== wantSha) {
-        reject(new Error(`分块 hash 不一致：${c.offset}`));
-        return;
+      // 装了 chunkfetch 的 client，sha1 已在解码步骤校验过（同一份数据、同一个 sha），不再重复算：
+      // 大文件每 MB 一次全量 sha1 纯属白烧 CPU。没装的 client（外部传入/测试桩）
+      // 仍然按原来的方式校验，避免坏块落盘。
+      if (!client.__fastChunk) {
+        const wantSha = String(c.sha || '').toLowerCase();
+        if (/^[0-9a-f]{40}$/.test(wantSha) && sha1Hex(buf) !== wantSha) {
+          reject(new Error(`分块 hash 不一致：${c.offset}`));
+          return;
+        }
       }
       let written = 0;
       const next = () => {

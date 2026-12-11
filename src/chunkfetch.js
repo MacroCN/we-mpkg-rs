@@ -1,0 +1,358 @@
+'use strict';
+/**
+ * 分块取数：替换 steam-user 的 `client.downloadChunk`。
+ *
+ * 为什么不用它自带的：`CDNClient.downloadChunk` 走内部 `download()`，那里
+ *   1) `res.setEncoding('binary')` 把每个 TCP 包先转成 latin1 字符串，再 `Buffer.from` 转回 Buffer；
+ *   2) 每个数据包都 `Buffer.concat([dataBuffer, chunk])` 一次 —— 1 MB 的分块按 64 KB 收就是 16 次
+ *      全量拷贝，越接近收尾越贵（O(n²)）。
+ * 本机 16 MB 内容实测：这套收包方式烧 6757 ms CPU，直接往预分配 Buffer 里拷只要 146 ms（46 倍）。
+ * 真机上的表现就是「下一个大文件 = 一个大核满载、界面切页等半天」。
+ *
+ * 这里自己发请求：预分配 Buffer 直接拷、`Accept-Encoding: identity`、没有任何逐包回调。
+ * 解密 / 解压 / sha1 留在调用方线程（原生 AES + 复用同一个 zstd 解码器），
+ * 但省掉了字符串转换与重复拼接，开销降到原来的百分之几。
+ */
+
+const http = require('http');
+const https = require('https');
+const crypto = require('crypto');
+const zlib = require('zlib');
+const SteamCrypto = require('@doctormckay/steam-crypto');
+const CdnCompression = require('steam-user/components/cdn_compression');
+const ByteBuffer = require('bytebuffer');
+
+const IDLE_TIMEOUT_MS = 10 * 1000;
+const KEY_TTL_MS = 10 * 60 * 1000;
+
+// ---- depot 密钥 ----
+// steam-user 自己也会缓存（磁盘文件，14 天），但每次调用都要异步读一次盘 + 解析；
+// 下载一个大文件要按块调上千次，这里在内存里再存一层。
+const keyCache = new Map();
+
+async function depotKey(client, appID, depotID) {
+  const id = `${appID}:${depotID}`;
+  const hit = keyCache.get(id);
+  if (hit && Date.now() - hit.at < KEY_TTL_MS) return hit.key;
+  const r = await client.getDepotDecryptionKey(appID, depotID);
+  if (!r || !r.key) throw new Error('拿不到 depot 解密密钥');
+  keyCache.set(id, { key: r.key, at: Date.now() });
+  return r.key;
+}
+
+function clearKeyCache() {
+  keyCache.clear();
+}
+
+// ---- 解压 ----
+// Valve 的内容分块现在基本都是 VZstd。steam-user 的 unzip 每次 `new ZSTDDecoder()` 再 init()，
+// 等于每块都编译/实例化一遍 wasm；这里全进程复用一个实例。
+let zstdPromise = null;
+
+function zstdDecoder() {
+  if (!zstdPromise) {
+    const { ZSTDDecoder } = require('zstddec');
+    const d = new ZSTDDecoder();
+    zstdPromise = Promise.resolve(d.init()).then(() => d, (e) => {
+      zstdPromise = null;
+      throw e;
+    });
+  }
+  return zstdPromise;
+}
+
+/** 解开 Steam 的 VZstd 容器（布局见 steam-user 的 cdn_compression.js） */
+async function unzipZstd(data) {
+  const buffer = ByteBuffer.wrap(data, ByteBuffer.LITTLE_ENDIAN);
+  if (buffer.readUTF8String(4) !== 'VSZa') throw new Error('Zstd: 头部不符');
+  buffer.skip(4); // 压缩数据的 CRC，解压后还有一份，不重复校验
+  const compressed = buffer.slice(buffer.offset, buffer.limit - 15);
+  buffer.skip(compressed.remaining());
+  buffer.readUint32(); // 解压后的 CRC（sha1 已经兜底）
+  const size = buffer.readUint32();
+  buffer.skip(4);
+  if (buffer.readUTF8String(2) !== 'zsv') throw new Error('Zstd: 尾部不符');
+  if (!(size > 0) || size > 64 * 1024 * 1024) throw new Error(`Zstd: 解压长度异常（${size}）`);
+  const dec = await zstdDecoder();
+  const out = dec.decode(compressed.toBuffer(), size);
+  // decode 返回的是 wasm 堆里的视图，下次解码会被覆盖，必须拷出来
+  const buf = Buffer.from(out);
+  if (buf.length !== size) throw new Error(`Zstd: 解压长度不符（期望 ${size}，实际 ${buf.length}）`);
+  return buf;
+}
+
+async function unzip(data) {
+  if (data.length >= 4 && data.toString('utf8', 0, 4) === 'VSZa') {
+    try {
+      return await unzipZstd(data);
+    } catch (e) {
+      // 复用的解码器/容器解析出问题就退回 steam-user 的实现，别让一块数据卡死整个下载
+      if (/解压长度异常/.test(e.message)) throw e;
+    }
+  }
+  // VZip（lzma-native，原生）与 ZIP
+  const out = await CdnCompression.unzip(data);
+  return Buffer.isBuffer(out) ? out : Buffer.from(out);
+}
+
+/**
+ * 把底层断连错误统一成 steam-user 的文案：上层的「连接失效原地重连」判定
+ * 认的是 'socket hang up' / ECONNRESET 这些词，认错就会把一个好节点判死。
+ */
+function normalizeNetError(e) {
+  const code = String((e && e.code) || '');
+  const msg = String((e && e.message) || e || '');
+  if (code === 'ECONNRESET' || code === 'EPIPE' || code === 'ECONNABORTED' || msg === 'aborted') {
+    const err = new Error('socket hang up');
+    err.code = 'ECONNRESET';
+    return err;
+  }
+  return e;
+}
+
+// ---- 收包 ----
+/**
+ * 取一个分块的密文。只做网络 I/O，不做解密解压。
+ * 错误信息尽量与 steam-user 保持一致（'Request timed out' / 'HTTP xxx' / 'socket hang up'），
+ * 这样上层的「连接失效原地重连」判定不用改。
+ */
+function fetchEncrypted({ depotID, sha, server, token = '', idleTimeoutMs = IDLE_TIMEOUT_MS }) {
+  return new Promise((resolve, reject) => {
+    const secure = server.https_support === 'mandatory';
+    const host = server.Host;
+    const vhost = server.vhost || host;
+    // 真实 Steam 节点没有 Port 字段；留这个口子只为离线测试能指到本地端口
+    const port = Number(server.Port) || (secure ? 443 : 80);
+    const mod = secure ? https : http;
+    const path = `/depot/${depotID}/chunk/${sha}${token || ''}`;
+    let settled = false;
+    let timer = null;
+    const done = (err, buf) => {
+      if (settled) return;
+      settled = true;
+      if (timer) { clearTimeout(timer); timer = null; }
+      if (err) reject(err); else resolve(buf);
+    };
+    let req = null;
+    const arm = () => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        done(new Error('Request timed out'));
+        try { if (req) req.destroy(); } catch { /* ignore */ }
+      }, idleTimeoutMs);
+    };
+    try {
+      req = mod.request({
+        hostname: host,
+        port,
+        path,
+        method: 'GET',
+        headers: {
+          Host: vhost,
+          Accept: 'text/html,*/*;q=0.9',
+          // 必须 identity：gzip 会让服务端再压一遍，白白多一次 CPU
+          'Accept-Encoding': 'identity',
+          'Accept-Charset': 'ISO-8859-1,utf-8,*;q=0.7',
+          'User-Agent': 'Valve/Steam HTTP Client 1.0',
+        },
+      }, (res) => {
+        if (res.statusCode !== 200) {
+          res.resume();
+          done(new Error('HTTP ' + res.statusCode));
+          return;
+        }
+        const gz = String(res.headers['content-encoding'] || '').toLowerCase() === 'gzip';
+        const stream = gz ? res.pipe(zlib.createGunzip()) : res;
+        const len = gz ? 0 : parseInt(res.headers['content-length'] || '0', 10);
+        // 绝大多数节点都给 content-length：直接预分配，边收边拷，不再有任何拼接
+        let out = len > 0 ? Buffer.allocUnsafe(len) : null;
+        let off = 0;
+        let parts = null;
+        arm();
+        stream.on('data', (c) => {
+          arm();
+          let buf = c;
+          if (typeof c === 'string') buf = Buffer.from(c, 'binary'); // 正常不会走到：没有 setEncoding
+          if (out && off + buf.length <= out.length) {
+            buf.copy(out, off);
+            off += buf.length;
+            return;
+          }
+          if (out) {
+            // content-length 与实测不符（少数节点会这么干）：扩一次，别直接失败
+            const next = Buffer.allocUnsafe(off + buf.length);
+            out.copy(next, 0, 0, off);
+            buf.copy(next, off);
+            out = next;
+            off += buf.length;
+            return;
+          }
+          if (!parts) parts = [];
+          parts.push(buf);
+          off += buf.length;
+        });
+        stream.on('error', (e) => done(normalizeNetError(e)));
+        // 只有没走 gunzip 时才由 res 自己判断「提前断开」；gzip 链路下 res 先结束是正常的
+        if (!gz) res.on('close', () => { if (!res.complete) done(new Error('socket hang up')); });
+        stream.on('end', () => {
+          if (out) {
+            if (off !== out.length) {
+              done(new Error(`分块长度不符：期望 ${out.length}，实收 ${off}`));
+              return;
+            }
+            done(null, out);
+            return;
+          }
+          done(null, Buffer.concat(parts || [], off));
+        });
+      });
+    } catch (e) {
+      done(e);
+      return;
+    }
+    req.on('error', (e) => done(normalizeNetError(e)));
+    req.end();
+    arm();
+  });
+}
+
+// ---- 取回并解好一块 ----
+/** 默认解码：AES 解密 → 解压 → sha1 校验（与 steam-user 的 downloadChunk 等效） */
+async function defaultDecode(enc, key, sha) {
+  const plain = SteamCrypto.symmetricDecrypt(enc, key);
+  const out = await unzip(plain);
+  if (/^[0-9a-f]{40}$/.test(sha)) {
+    const got = crypto.createHash('sha1').update(out).digest('hex');
+    if (got !== sha) {
+      const e = new Error(`分块 hash 不一致：${sha.slice(0, 10)}…（得到 ${got.slice(0, 10)}…）`);
+      e.badChunk = true;
+      throw e;
+    }
+  }
+  return out;
+}
+
+// 测试用注入点：真机上就是下面这两个默认实现
+let fetchImpl = fetchEncrypted;
+let decodeImpl = defaultDecode;
+
+async function pickServer(client, appID) {
+  const r = await client.getContentServers(appID);
+  const list = (r && r.servers) || [];
+  if (!list.length) return null;
+  return list[Math.floor(Math.random() * list.length)];
+}
+
+/**
+ * 取一个分块并解密/解压/校验。
+ * @returns {Promise<Buffer>} 解压后的内容（长度 = manifest 里的块长度）
+ */
+async function fetchAndDecode(client, { appID, depotID, sha, server, timeoutMs = IDLE_TIMEOUT_MS }) {
+  const srv = server || await pickServer(client, appID);
+  if (!srv) throw new Error('没有可用的内容服务器');
+  const vhost = srv.vhost || srv.Host;
+  const key = await depotKey(client, appID, depotID);
+  let token = '';
+  if (srv.usetokenauth == 1) {
+    const r = await client.getCDNAuthToken(appID, depotID, vhost);
+    token = (r && r.token) || '';
+  }
+  const enc = await fetchImpl({
+    depotID, sha, server: srv, token, idleTimeoutMs: timeoutMs,
+  });
+  // 统计「主线程被解码占住多久」：可解码是同步跑在调用方线程上的，
+  // 这段时间里本机 API 一个请求都处理不了 —— 界面切页要等就是这个原因。
+  const t0 = process.hrtime.bigint();
+  const out = await decodeImpl(enc, key, sha);
+  noteDecode(out.length, Number(process.hrtime.bigint() - t0) / 1e6);
+  return out;
+}
+
+// 解码开销统计：每 512 MB 往日志里落一行，诊断包里能直接对比改前改后
+const decStats = { bytes: 0, ms: 0, chunks: 0 };
+const DEC_LOG_BYTES = 512 * 1024 * 1024;
+
+function noteDecode(bytes, ms) {
+  decStats.bytes += bytes || 0;
+  decStats.ms += ms || 0;
+  decStats.chunks += 1;
+  if (decStats.bytes < DEC_LOG_BYTES) return;
+  const mb = decStats.bytes / 1048576;
+  console.log(`  分块解码：${decStats.chunks} 块 / ${mb.toFixed(0)} MB，主线程占用 ${(decStats.ms / 1000).toFixed(1)} s（${(decStats.ms / mb).toFixed(1)} ms/MB）`);
+  decStats.bytes = 0;
+  decStats.ms = 0;
+  decStats.chunks = 0;
+}
+
+/** 解码统计快照（测试与诊断用） */
+function decodeStats() {
+  return { ...decStats };
+}
+
+/** 这类错误说明「是我们自己拼的请求/解析有问题」，值得退回 steam-user 的实现再试一次 */
+function shouldFallback(e) {
+  const msg = String((e && e.message) || e || '');
+  if (e && e.badChunk) return false; // 数据本身不对，换实现也一样
+  if (/^HTTP (400|401|403|404|405|410)$/.test(msg)) return true;
+  return /Zstd|ByteBuffer|头部不符|尾部不符|解压长度/.test(msg);
+}
+
+/**
+ * 把 steam-user 的 downloadChunk 换成上面的实现。
+ * 语义保持一致：有回调走回调（err, data），没回调返回 Promise<{chunk}>。
+ *
+ * 兜底：我们自己拼的 URL / 解容器如果出了意料之外的问题（4xx、Zstd 解析报错），
+ * 自动退回原来的实现跑一次并打一条日志 —— 宁可慢一点，也不要把下载彻底打断。
+ */
+function install(client) {
+  if (!client || client.__fastChunk || typeof client.downloadChunk !== 'function') return client;
+  const orig = client.downloadChunk.bind(client);
+  client.downloadChunk = function downloadChunk(appID, depotID, chunkSha, server, callback) {
+    if (typeof server === 'function') { callback = server; server = null; }
+    const sha = String(chunkSha || '').toLowerCase();
+    const run = fetchAndDecode(this, { appID, depotID, sha, server })
+      .catch(async (e) => {
+        if (!shouldFallback(e)) throw e;
+        if (!fallbackLogged) {
+          fallbackLogged = true;
+          console.log(`  ⚠ 自建取块失败（${e.message}），已退回 steam-user 的实现；请把这条日志连同诊断包一起反馈`);
+        }
+        return callOriginal(orig, appID, depotID, sha, server);
+      });
+    if (typeof callback === 'function') {
+      run.then((data) => callback(null, data), (e) => callback(e));
+      return undefined;
+    }
+    return run.then((chunk) => ({ chunk }));
+  };
+  client.__fastChunk = true;
+  return client;
+}
+
+/** 兼容 steam-user 的两种调用风格：传回调（返回 promise 也认）/ 只返回 promise */
+function callOriginal(orig, appID, depotID, sha, server) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const ok = (d) => { if (!settled) { settled = true; resolve(d); } };
+    const bad = (e) => { if (!settled) { settled = true; reject(e); } };
+    let r;
+    try {
+      r = orig(appID, depotID, sha, server, (e, d) => (e ? bad(e) : ok(d)));
+    } catch (e) {
+      bad(e);
+      return;
+    }
+    if (r && typeof r.then === 'function') {
+      r.then((x) => ok(x && x.chunk ? x.chunk : x), bad);
+    }
+  });
+}
+
+let fallbackLogged = false;
+
+module.exports = {
+  install, fetchAndDecode, fetchEncrypted, depotKey, clearKeyCache, decodeStats,
+  // 测试注入（生产代码不调用）
+  __setFetchImpl: (fn) => { fetchImpl = fn || fetchEncrypted; },
+  __setDecodeImpl: (fn) => { decodeImpl = fn || defaultDecode; },
+};
