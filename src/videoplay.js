@@ -42,6 +42,9 @@ const MIME = {
   '.webm': 'video/webm', '.mkv': 'video/x-matroska', '.avi': 'video/x-msvideo', '.wmv': 'video/x-ms-wmv',
 };
 
+// 单个分块的字节上限（manifest 是不完全可信的远程数据：块大小写错/写大时
+// 后面 readAt 会照它 allocUnsafe，必须在这里夹住，否则一个畸形 manifest 就能让进程 OOM）
+const MAX_CHUNK_BYTES = 8 * 1024 * 1024;
 const CHUNK_CONCURRENCY = 8;   // 同时下载的分块上限。单块要等一个完整 RTT，弱网下串行等于 RTT×块数
 const FG_LANES = 6;            // 「播放现在就要」的块最多同时开几路，剩下的才给后台缓存
 const BG_LANES = 3;            // 后台全量缓存自己的上限，前台一有请求立刻让位
@@ -198,7 +201,14 @@ function normalizeChunks(file) {
       list[i].size = Math.max(0, next - list[i].offset);
     }
   }
-  return list.filter((c) => c.size > 0 && c.sha);
+  return list
+    .map((c) => {
+      // 夹到「文件内剩余字节」与单块上限之间：块大小来自远程 manifest，
+      // 不夹的话 readAt / Buffer.alloc 会按攻击者给的值要内存
+      const limit = total > c.offset ? total - c.offset : 0;
+      return { ...c, size: Math.min(c.size, limit, MAX_CHUNK_BYTES) };
+    })
+    .filter((c) => c.size > 0 && c.sha);
 }
 
 /** manifest 里挑一个视频文件；多个时取体积最大的（WE 偶尔会带预览短片） */
@@ -1268,8 +1278,14 @@ async function streamRange(s, res, start, end, isClosed, onFirstByte) {
     if (pos < c.offset) {
       const gap = Math.min(end + 1, c.offset) - pos;
       if (gap > 0) {
-        const pad = Buffer.alloc(gap);
-        if (!res.write(pad)) await drain(res);
+        // 空隙可能很大（分块表断档），按 1MB 一片补零，别一次 alloc 整段
+        const pad = Buffer.alloc(Math.min(gap, 1024 * 1024));
+        let left = gap;
+        while (left > 0) {
+          const n = Math.min(left, pad.length);
+          if (!res.write(n === pad.length ? pad : pad.subarray(0, n))) await drain(res);
+          left -= n;
+        }
         if (first) { first = false; if (onFirstByte) onFirstByte(); }
         written += gap;
         pos = c.offset;

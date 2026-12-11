@@ -4519,6 +4519,30 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     assert.strictEqual(s.pend.size, 1);
   });
 
+  test('远程 manifest 的块大小要夹住：越界块丢弃、超限块夹到 8MB', () => {
+    const shaOf = (ch) => ch.repeat(40);
+    const list = vp.normalizeChunks({
+      size: 100 * 1024 * 1024,
+      chunks: [
+        { offset: 0, cb_original: 4 * 1024 * 1024 * 1024, sha: shaOf('a') }, // 说 4GB
+        { offset: 8 * 1024 * 1024, cb_original: 20 * 1024 * 1024, sha: shaOf('b') }, // 说 20MB
+      ],
+    });
+    assert.strictEqual(list.length, 2);
+    assert.strictEqual(list[0].size, 8 * 1024 * 1024, '超过单块上限必须夹到 8MB');
+    assert.strictEqual(list[1].size, 8 * 1024 * 1024, '同样要夹住，不能照 manifest 要 20MB 内存');
+
+    const tail = vp.normalizeChunks({
+      size: 100,
+      chunks: [
+        { offset: 90, cb_original: 999, sha: shaOf('c') },
+        { offset: 100, cb_original: 10, sha: shaOf('d') }, // 起点已在文件末尾外
+      ],
+    });
+    assert.strictEqual(tail.length, 1, '起点越界的块直接丢掉');
+    assert.strictEqual(tail[0].size, 10, '尾部块夹到文件剩余字节');
+  });
+
   await testAsync('熔断期内取块直接快速失败，且不触发整条 Steam 重连', async () => {
     const s = {
       id: 'cool-1',
