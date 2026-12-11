@@ -1255,11 +1255,15 @@ await testAsync('并发上限 3：第 4 条任务排队，前一条结束后自�
   const d = deferredRunner();
   const hub = dlhub.createHub({ runner: d.runner, file: path.join(tmp('hub1'), 'state.json'), maxConcurrent: 3 });
   const ids = [1, 2, 3, 4, 5].map((i) => hub.add({ id: String(i), title: `t${i}` }).id);
-  await waitUntil(() => hub.stats().running === 3 && hub.stats().queued === 2);
+  // 显式 tick 一次：add() 用的是 setImmediate，而这一节紧跟在大量同步打包用例之后，
+  // 2 核机器上事件循环常被上一个用例甩下的活儿占住好几秒（实测首轮 immediate 延迟 2.7~4.7s），
+  // 只等 immediate 会把「排队逻辑对不对」变成「机器快不快」。tick 是导出件，正好用来定住这一步。
+  hub.tick();
+  await waitUntil(() => hub.stats().running === 3 && hub.stats().queued === 2, 15000);
   assert.strictEqual(hub.stats().running, 3, '只应有 3 条在跑');
   assert.strictEqual(hub.stats().queued, 2);
   d.calls[0].resolve({ result: { outFile: '/tmp/a.mpkg', size: 1, type: 'scene' } });
-  await waitUntil(() => d.calls.length >= 4 && hub.stats().running === 3);
+  await waitUntil(() => d.calls.length >= 4 && hub.stats().running === 3, 15000);
   assert.strictEqual(hub.stats().running, 3, '空出一个位置应立刻补上第 4 条');
   assert.strictEqual(hub.get(ids[0]).state, 'done');
   for (const c of d.calls) c.resolve({ result: {} });
