@@ -320,7 +320,16 @@ async function request(urlStr, opts = {}) {
     while (cur.status >= 300 && cur.status < 400 && cur.headers && cur.headers.location && redirects < 5) {
       const loc = cur.headers.location;
       const fromUrl = cur.url || urlStr;
-      const next = new URL(loc, fromUrl).toString();
+      // 不跟随「降级重定向」：https 被 302 到 http（或被换成 file:/data: 之类），
+      // 后面整包内容就进明文了 —— 更新包、manifest、节点测速结果都走这条 net 层。
+      const nextUrl = new URL(loc, fromUrl);
+      const fromProto = new URL(fromUrl).protocol;
+      if (nextUrl.protocol !== 'https:' && (fromProto === 'https:' || nextUrl.protocol !== 'http:')) {
+        // 直接抛：这类拒绝不该被「重试一次」掩盖成 HTTP 3xx 的普通错误
+        traceReq(diag, urlStr, t0, cur.status, attempt, proxy, null, opts.method);
+        throw new Error(`拒绝不安全的重定向：${fromProto} → ${nextUrl.protocol}（${urlStr}）`);
+      }
+      const next = nextUrl.toString();
       const method = cur.status === 303 ? 'GET' : (opts.method || 'GET');
       const headers = Object.assign({}, opts.headers || {});
       // 跨域重定向时不能把 Steam 登录态/授权头带到第三方站点

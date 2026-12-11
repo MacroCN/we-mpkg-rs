@@ -65,6 +65,10 @@ const RETRY_MAX_MS = 5 * 1000;
 const NET_FAIL_WINDOW_MS = 20 * 1000; // 这个窗口内连续失败…
 const NET_FAIL_LIMIT = 6;             // …攒够这么多次就认定网络断了
 const NET_COOL_MS = 10 * 1000;        // 熔断冷却：这段时间取块直接快速失败，别原地重连烧 CPU
+// 同时存在的播放会话上限：每个会话自带一条分块队列（最多 8 路并发）与一份分块表，
+// 同机进程拿到口令后反复开新条目就能把带宽和文件句柄吃掉。到顶时只回收「没在播」的旧会话。
+const MAX_PLAY_SESSIONS = 6;
+const EVICT_IDLE_MS = 15 * 1000;      // 至少安静这么久才算可回收，别动刚打开正要播的
 const IDLE_CLOSE_MS = 20 * 60 * 1000; // 会话闲置这么久就关文件句柄（磁盘状态留着；没下完的不算闲置）
 const STALL_ROUNDS = 3;         // 连续几轮 sweep 一块都没补上就判定「永久补不完」，约 15 分钟
 const SWEEP_MS = 5 * 60 * 1000;
@@ -779,6 +783,30 @@ async function prewarmKey(client, s) {
 }
 
 /** 打开（或复用）某个条目的播放会话 */
+/**
+ * 会话满了就腾一个位：优先回收已关页面（paused）、其次最久没出流量的会话。
+ * 正在出流量的（streams > 0）一律不碰 —— 宁可超限，也不能打断用户正在看的那条。
+ * 返回被回收的会话 id，没得回收返回 null。
+ */
+async function evictForCapacity() {
+  if (sessions.size < MAX_PLAY_SESSIONS) return null;
+  const now = Date.now();
+  let victim = null;
+  let best = -1;
+  for (const s of sessions.values()) {
+    if (s.state === 'opening' || (s.streams || 0) > 0) continue;
+    const quiet = now - Math.max(s.lastStreamAt || 0, s.lastTouch || 0);
+    if (quiet < EVICT_IDLE_MS) continue;
+    const score = (s.paused ? 1e12 : 0) + quiet;
+    if (score > best) { best = score; victim = s; }
+  }
+  if (!victim) return null;
+  const key = String(victim.id);
+  sessions.delete(key);
+  await closeSession(victim);
+  return victim.id;
+}
+
 async function openSession(id) {
   const key = String(id);
   const cur = sessions.get(key);
@@ -789,6 +817,8 @@ async function openSession(id) {
     return cur;
   }
   if (cur && cur.opening) return cur.opening;
+  // 满了先腾位（只回收没在播的会话）；真腾不出来就放行，限额不是硬拒绝
+  if (!cur && sessions.size >= MAX_PLAY_SESSIONS) await evictForCapacity();
 
   const s = cur || {
     id: key, state: 'opening', title: '', preview: '', size: 0,
@@ -2159,6 +2189,7 @@ module.exports = {
   prepareFaststart, manifestCheckDue,
   // 播放取流的策略件（测试用）：后台补齐闸门、令牌桶、退避、熔断
   enqueueFullCache, bgBudget, retryDelay, noteChunkFail, noteChunkOk, downloadChunk,
+  evictForCapacity, MAX_PLAY_SESSIONS,
   // 测试专用：把假会话挂进 sessions，才能验证「会话还活着才排块」这条闸
   _registerTestSession(s) {
     sessions.set(String(s.id), s);

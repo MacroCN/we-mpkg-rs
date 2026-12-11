@@ -2543,6 +2543,10 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
       );
       assert.throws(() => cfg.normalizeGithubMirrors('ftp://p.example'), /http/);
       assert.throws(() => cfg.normalizeGithubMirrors('https://p.example/?a=1'), /查询参数/);
+      assert.throws(() => cfg.normalizeGithubMirrors('http://p.example'), /https/, '明文加速器必须拒绝');
+      cfg.config.GITHUB_MIRRORS = ['http://old.example', 'https://ok.example'];
+      assert.deepStrictEqual(cfg.effectiveGithubMirrors(), ['https://ok.example'], '老配置里的 http 条目要被过滤');
+      cfg.config.GITHUB_MIRRORS = [];
       assert.deepStrictEqual(u.githubCandidates(target), [
         'https://ghfast.top/' + target,
         'https://gh-proxy.com/' + target,
@@ -4525,6 +4529,54 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     assert.strictEqual(cdn.maskIp('2001:db8:85a3:8d3:1319:8a2e:370:7348'), '2001:db8::x');
     assert.strictEqual(cdn.maskIp(''), '');
     assert.strictEqual(cdn.maskIp('不是IP'), 'x', '解析不了一律打码，别原样落盘');
+  });
+
+  await testAsync('播放会话到上限：只回收没在播的，正在播的一条都不动', async () => {
+    const dels = [];
+    const mk = (id, opts) => {
+      const s = {
+        id, paused: false, complete: false, state: 'ready',
+        client: {}, servers: [{}], streams: 0,
+        pend: new Map(), inflight: new Map(), done: new Set(), chunks: [],
+        lastTouch: Date.now() - 60 * 1000,
+        lastStreamAt: Date.now() - 60 * 1000,
+        logLines: [], diag: [],
+        ...opts,
+      };
+      dels.push(vp._registerTestSession(s));
+      return s;
+    };
+    try {
+      // 6 个都闲着，其中 playing 那条在出流量
+      const ids = ['s1', 's2', 's3', 's4', 's5'];
+      ids.forEach((id) => mk(id, {}));
+      mk('playing', { streams: 1, lastTouch: Date.now() });
+      const victim = await vp.evictForCapacity();
+      assert.ok(victim, '到上限时应回收一条');
+      assert.notStrictEqual(victim, 'playing', '正在出流量的会话不能被回收');
+      assert.strictEqual(vp.getSession(victim), null, '回收后应从会话表移除');
+
+      // 全都在播：宁可超限也不动
+      const dels2 = [];
+      for (let i = 0; i < vp.MAX_PLAY_SESSIONS + 1; i++) {
+        const s = { id: 'busy' + i, state: 'ready', streams: 1, paused: false, pend: new Map(),
+          lastTouch: Date.now(), lastStreamAt: Date.now() };
+        dels2.push(vp._registerTestSession(s));
+      }
+      // 先清掉上一轮可能残留的会话，保证「全忙」这一场景成立
+      for (const id of ids.concat(['playing'])) {
+        const s = vp.getSession(id);
+        if (s) { s.streams = 1; s.state = 'ready'; }
+      }
+      assert.strictEqual(await vp.evictForCapacity(), null, '都在播时不回收，也不报错');
+      dels2.forEach((fn) => fn());
+    } finally {
+      dels.forEach((fn) => fn());
+      for (const id of ['s1', 's2', 's3', 's4', 's5', 'playing']) {
+        const s = vp.getSession(id);
+        if (s) s.streams = 1;
+      }
+    }
   });
 
   test('远程 manifest 的块大小要夹住：越界块丢弃、超限块夹到 8MB', () => {

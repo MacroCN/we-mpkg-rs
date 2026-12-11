@@ -255,7 +255,8 @@ function setProxy(raw) {
  * - 空值 = 使用内置默认列表；
  * - 支持多个地址（数组，或逗号/分号/换行分隔的字符串）；
  * - 支持前缀式（https://ghfast.top）和带 {url} 占位符的自定义代理；
- * - 只接受 http/https，避免把 file:// 等地址带进下载链路。
+ * - 只接受 https：加速器是「把更新包递到手上」的环节，明文 http 等于把安装包交给中间人；
+ *   （旧配置里存下来的 http 条目会在读取时过滤掉）
  */
 function normalizeGithubMirrors(raw) {
   const items = Array.isArray(raw)
@@ -276,7 +277,7 @@ function normalizeGithubMirrors(raw) {
     } catch {
       throw new Error(`GitHub 加速地址格式不对：${s}`);
     }
-    if (!/^https?:$/.test(u.protocol)) throw new Error('GitHub 加速地址只支持 http:// 或 https://');
+    if (u.protocol !== 'https:') throw new Error('GitHub 加速地址只支持 https://');
     if (!u.hostname) throw new Error(`GitHub 加速地址格式不对：${s}`);
     if (!hasPlaceholder && (u.search || u.hash)) {
       throw new Error('GitHub 加速地址不要带查询参数或 #；需要占位符请用 {url} 或 {urlenc}');
@@ -291,7 +292,10 @@ function normalizeGithubMirrors(raw) {
 
 /** 当前生效的加速地址：用户填了就用用户的，否则用内置模板 */
 function effectiveGithubMirrors() {
-  const saved = Array.isArray(config.GITHUB_MIRRORS) ? config.GITHUB_MIRRORS.filter(Boolean) : [];
+  // 老配置里可能有 http:// 条目：静默丢掉，别让它参与「下载安装包」这条链路
+  const saved = Array.isArray(config.GITHUB_MIRRORS)
+    ? config.GITHUB_MIRRORS.filter((v) => /^https:\/\//i.test(String(v || '').trim()))
+    : [];
   return saved.length ? saved.slice() : DEFAULT_GITHUB_MIRRORS.slice();
 }
 
