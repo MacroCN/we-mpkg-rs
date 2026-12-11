@@ -1664,6 +1664,136 @@ await testAsync('HTTP 接口：创建 / 列表 / 取消 / 文件', async () => {
   hub.stop();
 });
 
+await testAsync('HTTP 文件下载：支持 Range 断点续传，越界回 416，If-Range 不符回整份', async () => {
+  const http = require('http');
+  const d = deferredRunner();
+  const hub = dlhub.createHub({ runner: d.runner, file: path.join(tmp('hubrange'), 'state.json'), maxConcurrent: 2 });
+  const server = dlhub.createServer({ hub, port: 0 });
+  await new Promise((r) => server.once('listening', r));
+  const port = server.address().port;
+
+  const fdir = tmp('hubrange-file');
+  fs.mkdirSync(fdir, { recursive: true });
+  const outFile = path.join(fdir, 'big.mpkg');
+  const body = Buffer.from('abcdefghijklmnopqrstuvwxyz'); // 26 字节，方便数偏移
+  fs.writeFileSync(outFile, body);
+  const j = hub.add({ id: '302' });
+  j.state = 'done';
+  j.result = { outFile, size: body.length, type: 'scene' };
+
+  // 二进制下载：不能按 utf8 拼字符串，否则长度断言失真
+  const raw = (method, p, headers = {}) => new Promise((resolve, reject) => {
+    const r = http.request({ host: '127.0.0.1', port, path: p, method, headers }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, buf: Buffer.concat(chunks) }));
+    });
+    r.on('error', reject);
+    r.end();
+  });
+
+  const p = `/api/hub/file/${j.id}`;
+
+  const full = await raw('GET', p);
+  assert.strictEqual(full.status, 200);
+  assert.strictEqual(full.buf.toString(), body.toString(), '整份下载内容要一致');
+  assert.strictEqual(full.headers['accept-ranges'], 'bytes', '要声明支持 Range，否则浏览器不会续传');
+  assert.ok(full.headers.etag, 'If-Range 需要 ETag');
+  const etag = full.headers.etag;
+
+  const mid = await raw('GET', p, { Range: 'bytes=5-9' });
+  assert.strictEqual(mid.status, 206);
+  assert.strictEqual(mid.buf.toString(), 'fghij');
+  assert.strictEqual(mid.headers['content-range'], 'bytes 5-9/26');
+  assert.strictEqual(mid.headers['content-length'], '5');
+
+  const tail = await raw('GET', p, { Range: 'bytes=20-' });
+  assert.strictEqual(tail.status, 206);
+  assert.strictEqual(tail.buf.toString(), 'uvwxyz', '开区间要一直发到文件尾');
+
+  const suffix = await raw('GET', p, { Range: 'bytes=-4' });
+  assert.strictEqual(suffix.status, 206);
+  assert.strictEqual(suffix.buf.toString(), 'wxyz', 'bytes=-N 是最后 N 字节');
+
+  // 起点越界（等于文件大小）按 RFC 回 416，客户端会改成从头下
+  const beyond = await raw('GET', p, { Range: 'bytes=26-30' });
+  assert.strictEqual(beyond.status, 416);
+  assert.strictEqual(beyond.headers['content-range'], 'bytes */26');
+
+  // 反向区间也是不可满足
+  const reversed = await raw('GET', p, { Range: 'bytes=10-5' });
+  assert.strictEqual(reversed.status, 416);
+
+  // 多区间不拼 multipart，直接整份发（断点续传用不到，拼错比不拼更糟）
+  const multi = await raw('GET', p, { Range: 'bytes=0-1,3-4' });
+  assert.strictEqual(multi.status, 200);
+  assert.strictEqual(multi.buf.length, body.length);
+
+  // 语法垃圾同样忽略 Range
+  const junk = await raw('GET', p, { Range: 'items=0-1' });
+  assert.strictEqual(junk.status, 200);
+
+  // If-Range 与当前文件一致 → 续传；不一致（文件被重打过）→ 整份重发
+  const same = await raw('GET', p, { Range: 'bytes=0-3', 'If-Range': etag });
+  assert.strictEqual(same.status, 206);
+  assert.strictEqual(same.buf.toString(), 'abcd');
+  const stale = await raw('GET', p, { Range: 'bytes=0-3', 'If-Range': '"deadbeef"' });
+  assert.strictEqual(stale.status, 200, 'ETag 对不上时必须整份重发，不能拼两代字节');
+  assert.strictEqual(stale.buf.length, body.length);
+
+  // HEAD 只回头，不读盘也不带 body
+  const head = await raw('HEAD', p);
+  assert.strictEqual(head.status, 200);
+  assert.strictEqual(head.headers['content-length'], '26');
+  assert.strictEqual(head.buf.length, 0);
+
+  // 文件被外部删掉：404，不是挂住连接
+  fs.unlinkSync(outFile);
+  const gone = await raw('GET', p);
+  assert.strictEqual(gone.status, 404);
+
+  server.close();
+  hub.stop();
+});
+
+await testAsync('工坊详情：基础数据与详情页并行取，慢的一路不再叠加等待', async () => {
+  const netMod = require('../src/net');
+  const webcookie = require('../src/webcookie');
+  const origPost = netMod.postForm;
+  const origGet = netMod.getText;
+  const origLogin = webcookie.getLoginCookie;
+  let inflight = 0;
+  let maxInflight = 0;
+  const slow = async (payload) => {
+    inflight++;
+    if (inflight > maxInflight) maxInflight = inflight;
+    await sleepMs(150);
+    inflight--;
+    return payload;
+  };
+  netMod.postForm = () => slow(JSON.stringify({
+    response: { publishedfiledetails: [{ result: 1, publishedfileid: '700', title: '并行标题', short_description: 'API 描述' }] },
+  }));
+  netMod.getText = () => slow('<div class="workshopItemTitle">并行标题</div>');
+  webcookie.getLoginCookie = async () => null;
+  try {
+    workshop.resetWebLogin();
+    const t0 = Date.now();
+    const d = await workshop.getItemDetail('700');
+    const ms = Date.now() - t0;
+    assert.strictEqual(d.title, '并行标题');
+    assert.strictEqual(d.description, 'API 描述', '基础数据字段不能被并行改动吃掉');
+    assert.strictEqual(maxInflight, 2, '两个请求应该同时在飞');
+    // 串行最差是两次 150ms（≥300ms），并行应在 150ms 量级；给足余量避免慢机器误报
+    assert.ok(ms < 260, `详情应并行取，实测 ${ms}ms（串行会 ≥300ms）`);
+  } finally {
+    netMod.postForm = origPost;
+    netMod.getText = origGet;
+    webcookie.getLoginCookie = origLogin;
+    workshop.resetWebLogin();
+  }
+});
+
 await testAsync('HTTP 鉴权：hub 默认拒绝无口令请求，ping 放行，内部 hubJson 自动带头', async () => {
   const http = require('http');
   const d = deferredRunner();

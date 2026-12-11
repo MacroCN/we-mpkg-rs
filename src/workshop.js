@@ -291,27 +291,33 @@ async function getItemDetail(id, opts = {}) {
   // id 会被拼进社区页 URL，只接受纯数字
   id = require('./guard').assertItemId(id);
   await ensureWebLogin();
-  let base = null;
-  let baseFailed = false;
-  try {
-    const list = await getFileDetails([id]);
-    base = list[0] || null;
-  } catch (e) {
-    baseFailed = true;
-    warnOnce('workshop.detail.base', '工坊详情基础数据获取失败', e);
-  }
-
-  let html = '';
-  try {
-    html = await net.getText(`https://steamcommunity.com/sharedfiles/filedetails/?id=${id}`, {
+  // 基础数据（Web API）和详情页 HTML 互不依赖，串行跑等于白等一次跨境请求：
+  // HTML 那路在国内 5–10 秒是常态。两路各自兜底，失败语义与串行版本一致。
+  const [baseRes, htmlRes] = await Promise.all([
+    getFileDetails([id]).then((list) => ({ ok: true, list }), (e) => ({ ok: false, e })),
+    net.getText(`https://steamcommunity.com/sharedfiles/filedetails/?id=${id}`, {
       timeout: 12000,
       totalTimeout: 20_000,
       retries: 0,
       headers: { Cookie: net.steamCookie(), 'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8' },
-    });
-  } catch (e) {
+    }).then((text) => ({ ok: true, text }), (e) => ({ ok: false, e })),
+  ]);
+
+  let base = null;
+  let baseFailed = false;
+  if (baseRes.ok) {
+    base = baseRes.list[0] || null;
+  } else {
+    baseFailed = true;
+    warnOnce('workshop.detail.base', '工坊详情基础数据获取失败', baseRes.e);
+  }
+
+  let html = '';
+  if (htmlRes.ok) {
+    html = htmlRes.text;
+  } else {
     // 国内网络常失败；基础数据还在时只是少了描述/作者，留一行便于区分「没抓到」和「条目不存在」
-    warnOnce('workshop.detail.html', '工坊详情页 HTML 拉取失败，改用基础信息', e);
+    warnOnce('workshop.detail.html', '工坊详情页 HTML 拉取失败，改用基础信息', htmlRes.e);
   }
 
   const fromHtml = {};
