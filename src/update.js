@@ -630,9 +630,20 @@ async function check({ force = false, channel = 'stable', current: clientVersion
         try {
           release = await fetchStable();
           error = null;
-        } catch { /* 回落也失败：保留原 error，至少界面能说清为什么 */ }
+        } catch (e3) {
+          // 回落也失败：前面 atom 空、API 没预发布时 error 还是 null，
+          // 这里不留一句原因，界面就只剩「已是最新」，看不出是取数链路全挂了
+          if (!error) error = require('./errors').humanizeMessage(e3);
+        }
       }
     }
+  }
+
+  // 兜底：atom 已在解析时过滤，html / API 两条 latest 路径各自也挡了一道，
+  // 这里再统一收口一次，避免以后新增取数路径时漏掉预编译库那种 tag
+  if (release && !isAppTag(release.tag)) {
+    error = error || `最新 Release（${release.tag}）不是应用版本`;
+    release = null;
   }
 
   let stableLatest = null;
@@ -649,13 +660,6 @@ async function check({ force = false, channel = 'stable', current: clientVersion
   }
   if (ch === 'stable' && !stableLatest && release) stableLatest = release.version;
   if (ch === 'beta' && !betaLatest && release) betaLatest = release.version;
-
-  // 兜底：atom 已在解析时过滤，html / API 两条 latest 路径各自也挡了一道，
-  // 这里再统一收口一次，避免以后新增取数路径时漏掉预编译库那种 tag
-  if (release && !isAppTag(release.tag)) {
-    error = error || `最新 Release（${release.tag}）不是应用版本`;
-    release = null;
-  }
 
   // atom 分支的附件名是按规则猜的，探一次确认真实存在、体积像 APK 的那个，
   // 避免把另一个 ABI 的包（或 404 链接）推给用户

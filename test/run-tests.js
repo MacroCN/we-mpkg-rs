@@ -2448,6 +2448,42 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
     assert.throws(() => u.parseStableHtml('<html></html>'), /没解析到版本号/);
   });
 
+  await testAsync('更新检查：latest 指向预编译库时不能推出假版本，两条通道都要给出原因', async () => {
+    const net = require('../src/net');
+    const u = require('../src/update');
+    const orig = net.getText;
+    const HTML = '<meta property="og:url" content="https://github.com/MacroCN/we-mpkg-rs/releases/tag/android-node-prebuilt-v2">';
+    const API = JSON.stringify({
+      tag_name: 'android-node-prebuilt-v2', name: 'android-node-prebuilt-v2',
+      html_url: '', published_at: '2025-12-01T00:00:00Z', prerelease: false, assets: [],
+    });
+    // 模拟最坏情况：atom 挂了、beta 列表空、releases/latest 两条路径都指向预编译库的 tag
+    net.getText = async (url) => {
+      const u2 = String(url);
+      if (u2.includes('releases.atom')) throw new Error('atom 不可达');
+      if (u2.includes('api.github.com') && u2.includes('/releases/latest')) return API;
+      if (u2.includes('api.github.com')) return '[]';
+      if (u2.includes('/releases/latest')) return HTML;
+      return '';
+    };
+    try {
+      u.clearCache();
+      const st = await u.check({ channel: 'stable', force: true });
+      assert.strictEqual(st.latest, null, '野 tag 不能变成 latest');
+      assert.strictEqual(st.stableLatest, null, 'stableLatest 也不能先被写成野版本');
+      assert.match(String(st.error || ''), /不是应用版本/, '要说明为什么没查出更新');
+
+      u.clearCache();
+      const bt = await u.check({ channel: 'beta', force: true });
+      assert.strictEqual(bt.latest, null);
+      assert.strictEqual(bt.betaLatest, null);
+      assert.ok(bt.error, 'beta 回落也失败时不能只回一句「已最新」');
+    } finally {
+      net.getText = orig;
+      u.clearCache();
+    }
+  });
+
   test('GitHub 加速地址：默认模板、自定义与候选顺序', () => {
     const cfg = require('../src/config');
     const u = require('../src/update');

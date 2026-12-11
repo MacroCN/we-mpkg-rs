@@ -209,13 +209,6 @@ function run(bin, args, timeout = 60000, maxBuffer = 16 * 1024 * 1024) {
 }
 
 /**
- * run 的异步版：给主线程里的调用方用（raw 导出解包几百 MB 的 scene.pkg 时，
- * execFileSync 会把事件循环整段占住，/api/settings、/api/outputs 全部排队超时）。
- * 错误解析与 run 保持一致：优先取 stdout/stderr 最后一行的 JSON error；
- * 被 timeout / maxBuffer 打断时子进程不会输出 JSON，这里补一句看得懂的中文原因
- * （execFile 只会给 "Command failed: ..." 或 "spawn ... ETIMEDOUT"）。
- */
-/**
  * 失败原因。优先用子进程自己吐的 JSON error（rust-tex 失败时会打到 stdout），
  * 没有 JSON 才按中断类型给中文原因。
  * 注意顺序：maxBuffer 超限时 Node 也会 kill 子进程（err.killed=true、signal=SIGTERM），
@@ -238,6 +231,11 @@ function runFailureReason(err, stdout, stderr, timeout, maxBuffer) {
   return (err && (err.message || String(err))) || 'rust-tex 执行失败';
 }
 
+/**
+ * run 的异步版：给主线程里的调用方用（raw 导出解包几百 MB 的 scene.pkg 时，
+ * execFileSync 会把事件循环整段占住，/api/settings、/api/outputs 全部排队超时）。
+ * 失败原因统一走 runFailureReason，与 run 的 JSON 优先顺序一致。
+ */
 function runAsync(bin, args, timeout = 60000, maxBuffer = 16 * 1024 * 1024) {
   return new Promise((resolve, reject) => {
     execFile(bin, args, {
@@ -256,8 +254,9 @@ function runAsync(bin, args, timeout = 60000, maxBuffer = 16 * 1024 * 1024) {
         const info = JSON.parse(line);
         if (!info.ok) reject(new Error(info.error || 'rust-tex 失败'));
         else resolve(info);
-      } catch (e) {
-        reject(e);
+      } catch {
+        // 子进程吐了非 JSON（日志、半截输出），别把 "Unexpected token" 丢给用户
+        reject(new Error(`rust-tex 输出无法解析：${line || '(空输出)'}`.slice(0, 200)));
       }
     });
   });
