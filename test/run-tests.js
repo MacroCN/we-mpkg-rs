@@ -5028,6 +5028,40 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     assert.strictEqual(Buffer.compare(viaJs, raw), 0, 'JS 回退路径解出来的内容不一致');
   });
 
+  await testAsync('VZip：无 ICU 的 Node（nodejs-mobile）上 wasm 仍能加载', async () => {
+    // 设备实测过：libnode 无 ICU，new TextDecoder(x,{fatal:true}) 直接抛 ERR_NO_ICU，
+    // 而 lzma-wasm 在模块初始化时就要建这个 decoder —— 所以必须在子进程里模拟一遍。
+    const { execFileSync } = require('child_process');
+    const path = require('path');
+    const script = `
+      const NativeTD = globalThis.TextDecoder;
+      globalThis.TextDecoder = class extends NativeTD {
+        constructor(enc, opts) {
+          if (opts && opts.fatal) throw new Error('ERR_NO_ICU: "fatal" option is not supported on Node.js compiled without ICU');
+          super(enc, opts);
+        }
+      };
+      const cf = require(${JSON.stringify(path.join(__dirname, '..', 'src', 'chunkfetch.js'))});
+      const lzma = require('lzma');
+      const raw = Buffer.alloc(60000, 3);
+      lzma.compress(raw, 5, (alone) => {
+        alone = Buffer.from(alone);
+        const head = Buffer.alloc(7); head.write('VZa', 0, 'latin1');
+        const tail = Buffer.alloc(10);
+        tail.writeUInt32LE(alone.readUInt32LE(5), 4); tail.write('zv', 8, 'latin1');
+        const frame = Buffer.concat([head, alone.subarray(0, 5), alone.subarray(13), tail]);
+        const out = cf.unzipVzip(frame);
+        const st = cf.decodeStats().lzma;
+        console.log(JSON.stringify({ ok: Buffer.compare(out, raw) === 0, wasm: st.wasmChunks, js: st.jsChunks }));
+      });
+    `;
+    const out = execFileSync(process.execPath, ['-e', script], { encoding: 'utf8', timeout: 120000 });
+    const r = JSON.parse(out.trim().split('\n').pop());
+    assert.strictEqual(r.ok, true, '补丁后解出来的内容不一致');
+    assert.strictEqual(r.wasm, 1, '补丁后仍然没走 wasm（说明 TextDecoder 兜底没生效）');
+    assert.strictEqual(r.js, 0);
+  });
+
   await testAsync('线程 CPU 采样：能读到本进程的线程与名字', async () => {
     const threadstat = require('../src/threadstat');
     threadstat.stop();

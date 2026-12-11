@@ -1,0 +1,45 @@
+we-mpkg-rs 3.2.27-beta.8
+
+基线为 3.2.27-beta.7。beta.7 把 LZMA 解码方式换掉了，效果有了，但**没吃到 wasm 那份大头**：
+
+    分块解码：64 块 / 64 MB（VZstd 0 / VZip 64 / 其它 0），主线程占用 10.3 s（161.1 ms/MB：解密 3.6 / 解压 156.2 / sha1 1.3）
+    ⚠ lzma-wasm 不可用，LZMA 解压改用内置 JS 解码器（ERR_NO_ICU: "fatal" option is not supported on Node.js compiled without ICU）
+
+也就是说：解压从 746 掉到 156 ms/MB（约 5 倍），但那条 wasm 路径一次都没跑起来。
+
+## 原因
+
+手机里的 libnode 是「无 ICU」编译，`new TextDecoder('utf-8', { fatal: true })` 会直接抛
+ERR_NO_ICU；而 lzma-wasm 的胶水代码在模块初始化时就要建这个 decoder，于是整个包加载失败。
+（旁证：同一台机器上 VZstd 走的是 wasm 的 zstddec，一直正常，说明 WebAssembly 本身没问题，
+坏的只有这一个 TextDecoder 选项。）
+
+## 这一版改了什么
+
+1. 在 require lzma-wasm 之前探测 `fatal` 是否可用；抛 ERR_NO_ICU 时换上一个忽略该选项的
+   TextDecoder 再加载 —— 只影响「非法 UTF-8 是抛错还是替换」，解压走的是字节，不受影响。
+2. 加载成功也落一条日志，不再只能靠 ms/MB 反推：
+
+       LZMA 解码：lzma-wasm（wasm）就绪（本机 Node 无 ICU，已为 TextDecoder 打忽略 fatal 的补丁）
+
+3. 统计行加一行「这批 VZip 到底是谁解的」，防止再出现「以为走了 wasm 其实没有」：
+
+       VZip 解码：wasm 64 块 / 内置 JS 0 块
+
+4. 顺手修掉一处会静默退化的写法：原来读依赖版本号用的 `require('lzma-wasm/package.json')`
+   会被 exports 拦下（ERR_PACKAGE_PATH_NOT_EXPORTED），在没有 ICU 的机器上会连带把 wasm
+   探测整条打掉。现在是先补 TextDecoder 再加载，且不再依赖读 package.json。
+
+## 预期
+
+设备上解压应从 156 ms/MB 掉到 40 上下（同一台机器，wasm 对内置 JS 约 3.5~4 倍），
+3 MB/s 下载时 node-main 大约是个位数到 10% 出头，一个大核不再被钉满，发热随之下去。
+
+如果下完一个条目后统计行显示 `wasm 0 块 / 内置 JS N 块`，说明设备上还有别的坑，
+那就直接上下一步：把「解密+解压+sha1」整体搬到 worker 线程，主线程只做收发。
+
+## 说明
+
+- 只改解码链的加载方式，取数、重试、健康度、落盘、校验与 beta.7 一致。
+- 测试 258 通过 / 0 失败 / 1 跳过（新增一条「无 ICU 环境下 wasm 仍能加载并生效」的用例，
+  在子进程里模拟设备抛 ERR_NO_ICU 的行为）。

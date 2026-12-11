@@ -118,13 +118,49 @@ function unzipVzip(data) {
 let lzmaWasmState = 0; // 0=未探测 1=可用 -1=不可用
 let lzmaWasmMod = null;
 
+/**
+
+ * nodejs-mobile 的 libnode 是「无 ICU」编译：`new TextDecoder(x, { fatal: true })`
+ * 会直接抛 ERR_NO_ICU。而 lzma-wasm 的 wasm-bindgen 胶水在模块初始化时就要建一个
+ * `fatal: true` 的 decoder，于是一整个包加载失败、退回纯 JS（设备上实测 156 ms/MB）。
+ *
+ * 这里在 require 之前把 TextDecoder 换成忽略 fatal 的同款（只在探测到不支持时才换，
+ * 且一直保留 —— 包内部每 2 GB 会重建一次 decoder，换回去就又会炸）。
+ */
+let textDecoderPatched = false;
+function patchTextDecoderForNoIcu() {
+  const Native = globalThis.TextDecoder;
+  if (typeof Native !== 'function') return 'no-textdecoder';
+  try {
+    new Native('utf-8', { fatal: true });
+    return 'ok';
+  } catch (e) {
+    if (!/ICU/.test(String((e && e.message) || e))) return 'ok'; // 别的原因就不管了
+  }
+  if (textDecoderPatched) return 'patched';
+  class TextDecoderNoFatal {
+    constructor(enc, opts) {
+      this._d = new Native(enc, opts && opts.ignoreBOM ? { ignoreBOM: true } : undefined);
+    }
+    decode(buf) { return this._d.decode(buf); }
+  }
+  globalThis.TextDecoder = TextDecoderNoFatal;
+  textDecoderPatched = true;
+  return 'patched';
+}
+
 function lzmaWasm() {
   if (lzmaWasmState !== 0) return lzmaWasmState === 1 ? lzmaWasmMod : null;
   try {
+    if (typeof WebAssembly !== 'object') throw new Error('本机 Node 未编 WebAssembly');
+    const shim = patchTextDecoderForNoIcu();
     const mod = require('lzma-wasm');
     if (typeof mod.initWasmSync === 'function') mod.initWasmSync();
     lzmaWasmMod = mod;
     lzmaWasmState = 1;
+    // 成功也要留一条：上一版就是因为只有失败有日志，才要靠「解压 170 ms/MB」反推走了哪条路
+    console.log('  LZMA 解码：lzma-wasm（wasm）就绪'
+      + (shim === 'patched' ? '（本机 Node 无 ICU，已为 TextDecoder 打忽略 fatal 的补丁）' : ''));
   } catch (e) {
     lzmaWasmState = -1;
     warnOnce('lzma.wasm', 'lzma-wasm 不可用，LZMA 解压改用内置 JS 解码器', e);
@@ -138,12 +174,16 @@ function decodeLzma(alone, size) {
   if (mod) {
     try {
       const out = mod.decompress(alone, { expectedSize: size, memLimit: 512 * 1024 * 1024 });
+      lzmaStats.wasmChunks += 1;
       return Buffer.from(out.buffer ? out.buffer : out, out.byteOffset || 0, out.length);
     } catch (e) {
       // 单块失败就退回 JS 实现再试一次，别让一块数据把整条下载打断
       warnOnce('lzma.wasm.decode', 'lzma-wasm 解压失败，本块改用内置 JS 解码器', e);
+      lzmaStats.jsChunks += 1;
+      return require('./lzma').decodeAlone(alone);
     }
   }
+  lzmaStats.jsChunks += 1;
   return require('./lzma').decodeAlone(alone);
 }
 
@@ -364,6 +404,8 @@ async function fetchAndDecode(client, { appID, depotID, sha, server, timeoutMs =
 const decStats = { bytes: 0, ms: 0, chunks: 0, aesMs: 0, zstdMs: 0, shaMs: 0 };
 // 分块压缩格式分布：VZstd（wasm zstd）与 VZip（LZMA）的耗时差一个数量级，必须分开记
 const fmtStats = { vzstd: 0, vzip: 0, other: 0 };
+// VZip 里到底是 wasm 在解还是退回了 JS —— 光看「解压 ms/MB」只能猜，这里直接记账
+const lzmaStats = { wasmChunks: 0, jsChunks: 0 };
 const DEC_LOG_BYTES = 64 * 1024 * 1024;
 
 function noteDecode(bytes, ms, stages = {}) {
@@ -379,7 +421,8 @@ function noteDecode(bytes, ms, stages = {}) {
   console.log(`  分块解码：${decStats.chunks} 块 / ${mb.toFixed(0)} MB`
     + `（VZstd ${fmtStats.vzstd} / VZip ${fmtStats.vzip} / 其它 ${fmtStats.other}），`
     + `主线程占用 ${(decStats.ms / 1000).toFixed(1)} s（${(decStats.ms / mb).toFixed(1)} ms/MB：`
-    + `解密 ${per(decStats.aesMs)} / 解压 ${per(decStats.zstdMs)} / sha1 ${per(decStats.shaMs)}）`);
+    + `解密 ${per(decStats.aesMs)} / 解压 ${per(decStats.zstdMs)} / sha1 ${per(decStats.shaMs)}）`
+    + (fmtStats.vzip ? `\n  VZip 解码：wasm ${lzmaStats.wasmChunks} 块 / 内置 JS ${lzmaStats.jsChunks} 块` : ''));
   decStats.bytes = 0;
   decStats.ms = 0;
   decStats.chunks = 0;
@@ -389,11 +432,13 @@ function noteDecode(bytes, ms, stages = {}) {
   fmtStats.vzstd = 0;
   fmtStats.vzip = 0;
   fmtStats.other = 0;
+  lzmaStats.wasmChunks = 0;
+  lzmaStats.jsChunks = 0;
 }
 
 /** 解码统计快照（测试与诊断用） */
 function decodeStats() {
-  return { ...decStats, fmt: { ...fmtStats } };
+  return { ...decStats, fmt: { ...fmtStats }, lzma: { ...lzmaStats } };
 }
 
 /** 这类错误说明「是我们自己拼的请求/解析有问题」，值得退回 steam-user 的实现再试一次 */
