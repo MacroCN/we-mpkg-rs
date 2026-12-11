@@ -185,6 +185,9 @@ function run(bin, args, timeout = 60000, maxBuffer = 16 * 1024 * 1024) {
     out = execFileSync(bin, args, {
       encoding: 'utf8',
       timeout,
+      // Windows 桌面端从 GUI 进程 spawn 控制台程序会闪一下黑窗，
+      // 与 videoplay 里 ffmpeg 的处理保持一致
+      windowsHide: true,
       maxBuffer,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
@@ -208,13 +211,16 @@ function run(bin, args, timeout = 60000, maxBuffer = 16 * 1024 * 1024) {
 /**
  * run 的异步版：给主线程里的调用方用（raw 导出解包几百 MB 的 scene.pkg 时，
  * execFileSync 会把事件循环整段占住，/api/settings、/api/outputs 全部排队超时）。
- * 错误解析与 run 保持一致：优先取 stdout/stderr 最后一行的 JSON error。
+ * 错误解析与 run 保持一致：优先取 stdout/stderr 最后一行的 JSON error；
+ * 被 timeout / maxBuffer 打断时子进程不会输出 JSON，这里补一句看得懂的中文原因
+ * （execFile 只会给 "Command failed: ..." 或 "spawn ... ETIMEDOUT"）。
  */
 function runAsync(bin, args, timeout = 60000, maxBuffer = 16 * 1024 * 1024) {
   return new Promise((resolve, reject) => {
     execFile(bin, args, {
       encoding: 'utf8',
       timeout,
+      windowsHide: true,
       maxBuffer,
       stdio: ['ignore', 'pipe', 'pipe'],
     }, (err, stdout, stderr) => {
@@ -225,7 +231,14 @@ function runAsync(bin, args, timeout = 60000, maxBuffer = 16 * 1024 * 1024) {
         try {
           const info = JSON.parse(line);
           if (info && info.error) reason = info.error;
-        } catch { /* 不是 JSON 就用原始错误 */ }
+        } catch {
+          // 没有 JSON 就按中断类型给中文原因，别把 spawnSync 风格的英文原文抛给用户
+          if (err.killed || err.code === 'ETIMEDOUT' || err.signal) {
+            reason = `rust-tex 执行超时（超过 ${Math.round(timeout / 1000)} 秒）`;
+          } else if (err.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') {
+            reason = 'rust-tex 输出超过上限（容器条目过多）';
+          }
+        }
         reject(new Error(reason));
         return;
       }

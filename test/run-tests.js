@@ -1313,6 +1313,32 @@ await testAsync('并发上限 3：第 4 条任务排队，前一条结束后自�
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
+await testAsync('异步解包期间事件循环仍然可用（raw 导出不再卡接口）', async () => {
+  const rt = require('../src/rusttex');
+  if (!rt.available()) return; // 没有 rust-tex 的环境没法验，CI 上跑
+  const dir = tmp('async-extract');
+  const src = path.join(dir, 'src');
+  fs.mkdirSync(path.join(src, 'm'), { recursive: true });
+  fs.writeFileSync(path.join(src, 'scene.json'), '{"objects":[]}');
+  // 32 MB 的 store 载荷：够让解包跨过若干个事件循环 tick，又不至于拖慢测试
+  fs.writeFileSync(path.join(src, 'm', 'big.bin'), Buffer.alloc(32 * 1024 * 1024, 7));
+  const pkg = path.join(dir, 'scene.pkg');
+  rt.pkgPack(src, pkg, { magic: 'PKGM0020' });
+  let ticks = 0;
+  const iv = setInterval(() => { ticks++; }, 1);
+  const t0 = Date.now();
+  const res = await rt.pkgExtractAsync(pkg, path.join(dir, 'out'));
+  const ms = Date.now() - t0;
+  clearInterval(iv);
+  assert.strictEqual(res.entryCount, 2, '两个条目都要解出来');
+  assert.strictEqual(res.files.length, 2);
+  assert.strictEqual(fs.statSync(path.join(dir, 'out', 'm', 'big.bin')).size, 32 * 1024 * 1024,
+    '解包内容大小要一致');
+  // 太快的机器上解包可能不到一个 tick 的量级，这时只校验结果，不硬要求 tick
+  if (ms >= 5) assert.ok(ticks > 0, `解包耗时 ${ms}ms 期间事件循环一次都没跑，说明又变回同步了`);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
 test('raw 导出解包不得占住主线程（静态守卫）', () => {
   const root = path.join(__dirname, '..');
   const raw = fs.readFileSync(path.join(root, 'src', 'rawexport.js'), 'utf8');
