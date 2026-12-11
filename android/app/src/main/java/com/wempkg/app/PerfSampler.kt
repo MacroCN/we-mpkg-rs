@@ -15,7 +15,7 @@ import java.util.Locale
  *
  * 默认只采样「启动后的前 10 秒」：卡顿、首屏慢、Node 起来了没有，全在这段里；
  * 之后立刻停掉 Choreographer 回调，长时间挂机不再有任何采样开销。
- * 播放页例外：开播时按需再起一段 30 秒（sample），否则抖帧、发热这些
+ * 播放页例外：开播时按需再起一段 30 秒（start(ctx, PLAY_SAMPLE_MS)），否则抖帧、发热这些
  * 「用了几十秒才出来」的问题永远落在窗口外，诊断包里看不到。
  * 每 5 秒输出一行，一个窗口两行，够看出趋势又不制造日志噪音。
  * 只在诊断模式启用，正式版永不开启。
@@ -93,14 +93,6 @@ object PerfSampler {
             h.postDelayed(flush, BUCKET_MS)
         }
         Logx.i("perf", "性能采样已开启（${windowMs / 1000}s 窗口）")
-    }
-
-    /**
-     * 按需补一段采样：启动窗口结束后就彻底停了，播放页要看的抖帧全落在窗口外，
-     * 所以开播时再起一段（仅诊断模式调用；已经在跑就直接返回，不叠加回调）。
-     */
-    fun sample(ctx: Context, window: Long = PLAY_SAMPLE_MS) {
-        start(ctx, window)
     }
 
     fun stop() {

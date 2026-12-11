@@ -192,15 +192,8 @@ function run(bin, args, timeout = 60000, maxBuffer = 16 * 1024 * 1024) {
       stdio: ['ignore', 'pipe', 'pipe'],
     });
   } catch (e) {
-    // rust-tex 失败时会把 {"ok":false,"error":"..."} 打到 stdout，优先用里面的原因
-    const text = String((e && e.stdout) || '').trim() || String((e && e.stderr) || '').trim();
-    const line = text.split('\n').filter(Boolean).pop() || '';
-    let reason = (e && e.message) || String(e);
-    try {
-      const info = JSON.parse(line);
-      if (info && info.error) reason = info.error;
-    } catch { /* 不是 JSON 就用原始错误 */ }
-    throw new Error(reason);
+    // 失败原因与 runAsync 共用一套归类：JSON error 优先，其次超时 / maxBuffer / 信号
+    throw new Error(runFailureReason(e, (e && e.stdout) || '', (e && e.stderr) || '', timeout, maxBuffer));
   }
   const line = out.trim().split('\n').pop();
   const info = JSON.parse(line);

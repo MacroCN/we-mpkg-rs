@@ -210,6 +210,8 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
     var faststartJob by remember { mutableStateOf<Job?>(null) }
     // 原始流已经重试过一次没有：首次播放失败先重试原始流，仍失败才考虑重排。
     var rawRetries by remember { mutableStateOf(0) }
+    // 已经通知过后端停补块：同一会话不重复发，重新开播时复位
+    var playClosed by remember { mutableStateOf(false) }
 
 
     /**
@@ -217,6 +219,9 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
      * 都不该继续把整个视频下完；这条原来是 onDispose 里单独发的，现在两处共用。
      */
     fun notifyPlayClose() {
+        // 退后台与关页面会连着各发一次，同一会话只发一次就够（后端是幂等的，但没必要重复）
+        if (playClosed) return
+        playClosed = true
         CoroutineScope(Dispatchers.IO + SupervisorJob()).launch {
             runCatching { Api.post("/api/play/close", org.json.JSONObject().put("id", item.id)) }
         }
@@ -693,6 +698,8 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
 
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 playing = isPlaying
+                // 又开始放了，说明会话重新打开：下次退后台要再通知一次
+                if (isPlaying) playClosed = false
             }
 
             override fun onPlayerError(e: PlaybackException) {
@@ -769,7 +776,7 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
     // 初始音量/倍速（记住上次用的，和网页端存 localStorage 一个意思）
     LaunchedEffect(Unit) {
         // 诊断模式下补一段 30 秒采样：启动那 10 秒里播放器还没起，抖帧全在窗口外
-        if (Logx.verbose) PerfSampler.sample(context, PerfSampler.PLAY_SAMPLE_MS)
+        if (Logx.verbose) PerfSampler.start(context, PerfSampler.PLAY_SAMPLE_MS)
         video.volume = volume
         video.setPlaybackParameters(PlaybackParameters(speed))
     }

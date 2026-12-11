@@ -646,23 +646,15 @@ async function check({ force = false, channel = 'stable', current: clientVersion
     release = null;
   }
 
-  let stableLatest = null;
-  let betaLatest = null;
-  if (feedCache) {
-    const st = newest(feedCache.filter((r) => !r.prerelease));
-    const bt = newest(feedCache.filter((r) => r.prerelease));
-    stableLatest = st ? st.version : null;
-    betaLatest = bt ? bt.version : null;
-  } else if (ch === 'stable') {
-    stableLatest = release ? release.version : null;
-  } else {
-    // 同样只认预发布：beta 通道拿到的可能是「预发布清空后回落的正式版」
-    betaLatest = release && release.prerelease ? release.version : null;
-  }
-  if (ch === 'stable' && !stableLatest && release) stableLatest = release.version;
-  // 只在 release 确实是预发布时填 betaLatest：beta 通道查不到预发布、回落到正式版时，
-  // 把正式版号写进 betaLatest 会让「另一通道最新」的提示自相矛盾（latest 与 betaLatest 同一个号）
-  if (ch === 'beta' && !betaLatest && release && release.prerelease) betaLatest = release.version;
+  // 「另一通道最新」：atom 里有就按 feed 取（atom 只给最近 10 条，取不到才用本次 release 补）。
+  // betaLatest 只在 release 确实是预发布时填——预发布清空后 beta 通道会回落看到正式版，
+  // 把正式版号写进去会让 latest 与 betaLatest 变成同一个号，提示自相矛盾。
+  const feedStable = feedCache ? newest(feedCache.filter((r) => !r.prerelease)) : null;
+  const feedBeta = feedCache ? newest(feedCache.filter((r) => r.prerelease)) : null;
+  const stableLatest = feedStable ? feedStable.version
+    : (ch === 'stable' && release ? release.version : null);
+  const betaLatest = feedBeta ? feedBeta.version
+    : (ch === 'beta' && release && release.prerelease ? release.version : null);
 
   // atom 分支的附件名是按规则猜的，探一次确认真实存在、体积像 APK 的那个，
   // 避免把另一个 ABI 的包（或 404 链接）推给用户
