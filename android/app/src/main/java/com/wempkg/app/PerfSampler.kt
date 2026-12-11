@@ -75,6 +75,8 @@ object PerfSampler {
         }
     }
 
+    // Java 侧（MainActivity 开诊断模式）只传一个实参，默认参数在 Java 里不生效，要 @JvmOverloads
+    @JvmOverloads
     fun start(ctx: Context, window: Long = SAMPLE_MS) {
         val app = ctx.applicationContext
         appCtx = app
