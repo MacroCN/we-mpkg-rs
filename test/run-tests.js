@@ -5193,6 +5193,8 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     const frame = Buffer.concat([head, alone.subarray(0, 5), alone.subarray(13), tail]);
 
     const before = pool.snapshot().ok;
+    const decoded = await pool.decodeChunk(frame, null, '');
+    assert.strictEqual(decoded.kind, 'vzip', '线程必须回传容器类型，主线程靠它统计 VZstd/VZip 分布');
     const out = await require('../src/vzip').unzipVzipAsync(frame);
     assert.strictEqual(Buffer.compare(out, raw), 0, '线程池解出来的内容不一致');
     assert.ok(pool.snapshot().ok > before, '这一块应当由线程池解（没有走线程池说明线程白起了）');
@@ -5239,6 +5241,17 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     if (s.rows.length) {
       assert.ok(typeof s.rows[0].name === 'string' && s.rows[0].name.length > 0);
       assert.ok(typeof s.rows[0].pct === 'number');
+      // 窗口里烧 CPU 的就是主线程：必须叫 node-main 并带 isMain，worker 另起名字，
+      // 否则日志会出现好几行「node-main 58% / 34% / 27%」，分不清哪个是真主线程
+      // 主线程的 comm 在桌面是 node、安卓是 node-main，只要求能被 isMain 标出来，
+      // 并且非主线程不能继续顶着同名（否则日志里几行 node-main 分不清谁是谁）
+      const main = s.rows.find((r) => r.isMain);
+      assert.ok(main, '主线程要能被识别出来（isMain）');
+      for (const r of s.rows) {
+        if (!r.isMain && /^node(-main)?$/.test(r.name)) {
+          assert.fail(`非主线程不应继续叫 ${r.name}（tid=${r.tid}）`);
+        }
+      }
     }
   });
 

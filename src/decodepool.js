@@ -186,6 +186,9 @@ function onMessage(slot, m) {
     job.resolve({
       out,
       plain,
+      // 容器类型要一起回传：主线程靠它统计「VZstd / VZip / 其它」分布，
+      // 少了这个字段，日志会一直显示三个 0，看着像线程解压没生效。
+      kind: m.kind || (m.isVzip ? 'vzip' : ''),
       isVzip: !!m.isVzip,
       sha1: m.sha1 || '',
       ms: m.ms || {},

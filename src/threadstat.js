@@ -69,7 +69,14 @@ function readThreads() {
       const rest = st.slice(close + 2).split(' ');
       // 第 14/15 个字段是 utime/stime；切掉 pid+comm 后下标从 state 起算
       const ticks = (Number(rest[11]) || 0) + (Number(rest[12]) || 0);
-      out.set(String(tid), { name, ticks });
+      // 主线程的 tid 就是进程 pid；worker 线程沿用主线程的 comm（都叫 node-main），
+      // 直接打名字会出现 4 行一模一样的「node-main 58% · 34% · 27%」，
+      // 看不出哪一行才是真主线程（用户和我们都容易被误导）。
+      const isMain = String(tid) === String(process.pid);
+      // 非主线程里，node 的线程 comm 在桌面是 node、安卓是 node-main，
+      // 统一叫 worker，别让它冒充主线程。
+      const label = isMain ? name : (/^node(-main)?$/.test(name) ? 'worker' : name);
+      out.set(String(tid), { name: label, isMain, ticks });
     } catch { /* 线程刚好退出 */ }
   }
   return out;
@@ -90,7 +97,7 @@ function sample() {
     if (!p) continue;
     const delta = t.ticks - p.ticks;
     if (delta <= 0) continue;
-    rows.push({ tid, name: t.name, pct: Math.round((delta / USER_HZ) / dt * 100) });
+    rows.push({ tid, name: t.name, isMain: !!t.isMain, pct: Math.round((delta / USER_HZ) / dt * 100) });
   }
   prev = cur;
   lastAt = now;
