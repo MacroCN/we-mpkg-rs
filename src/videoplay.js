@@ -683,6 +683,28 @@ async function revalidateCompleteCache(s) {
   return true;
 }
 
+/** manifest 快照：二次打开播放页时省掉「取节点 + 取 manifest」这两个大延迟 */
+const MANIFEST_MEMO_TTL_MS = 10 * 60 * 1000;
+const MANIFEST_MEMO_MAX = 8;
+const manifestMemo = new Map(); // id -> { manifestId, file, servers, at }
+
+function memoGet(id, manifestId) {
+  const m = manifestMemo.get(String(id));
+  if (!m) return null;
+  if (Date.now() - m.at > MANIFEST_MEMO_TTL_MS || String(m.manifestId) !== String(manifestId)) {
+    manifestMemo.delete(String(id));
+    return null;
+  }
+  return m;
+}
+
+function memoPut(id, manifestId, file, servers) {
+  const key = String(id);
+  manifestMemo.delete(key);
+  manifestMemo.set(key, { manifestId: String(manifestId), file, servers, at: Date.now() });
+  while (manifestMemo.size > MANIFEST_MEMO_MAX) manifestMemo.delete(manifestMemo.keys().next().value);
+}
+
 async function prepare(s) {
   const dir = playDir(s.id);
   adoptLegacy(s, dir);
@@ -740,13 +762,28 @@ async function prepare(s) {
     return;
   }
 
-  const servers = await cdn.getOrderedServers(client, { onLog: log });
+  // 二次打开（关掉播放页、播放器自己崩了重开）没必要再走一遍
+  // 「取服务器 → 取 manifest」：真机上这两步在网络不好时要 7~20 秒，
+  // 播放器等不到首字节就会直接判「播放失败」——重启能好，但体验很差。
+  // 这里留一份 10 分钟内的 manifest 快照（同一 manifestId 才用），只省请求，不改任何校验。
+  const memo = memoGet(s.id, manifestId);
+  let servers;
+  let file;
+  if (memo) {
+    servers = memo.servers;
+    file = memo.file;
+    if (s.log) s.log('prepare：复用 10 分钟内的 manifest 快照（跳过 manifest 请求与节点排序）');
+  } else {
+    servers = await cdn.getOrderedServers(client, { onLog: log });
+    if (!servers.length) throw new Error('拿不到 Steam 内容服务器列表');
+    const manifest = await fetchManifest(client, manifestId, servers, s);
+    file = pickVideoFile(manifest && manifest.files);
+    if (!file) throw new Error('这个条目里没有视频文件，不是视频壁纸');
+  }
   if (!servers.length) throw new Error('拿不到 Steam 内容服务器列表');
   await prewarmKey(client, s);
-  const manifest = await fetchManifest(client, manifestId, servers, s);
-  const file = pickVideoFile(manifest && manifest.files);
-  if (!file) throw new Error('这个条目里没有视频文件，不是视频壁纸');
   await setupFromFile(s, file, manifestId, servers, client);
+  memoPut(s.id, manifestId, file, servers);
 }
 
 /**
@@ -2206,4 +2243,8 @@ module.exports = {
     return () => { if (sessions.get(String(s.id)) === s) sessions.delete(String(s.id)); };
   },
   CHUNK_RETRY, RETRY_BASE_MS, RETRY_MAX_MS, BG_IDLE_MS, BG_RATE_BPS, NET_COOL_MS,
+  // 测试用：manifest 快照（二次打开省掉「取节点 + 取 manifest」那两个大延迟）
+  _memoGet: memoGet, _memoPut: memoPut,
+  _clearMemo() { manifestMemo.clear(); },
+  MANIFEST_MEMO_TTL_MS, MANIFEST_MEMO_MAX,
 };

@@ -27,6 +27,7 @@ let lastAt = 0;
 let lagTimer = null;
 let lagExpect = 0;
 let lagLogged = 0;
+let lagCpu0 = null;   // 上一窗口的进程 CPU，用来区分「自己卡住」和「被系统冻结」
 
 /**
  * 同包的其它进程（装更新后旧进程没退干净时会出现两份 node 同时下载）。
@@ -117,16 +118,45 @@ function tick() {
   if (top) console.log(`  CPU 线程：${top}（合计 ${s.total}%${extra}）`);
 }
 
-/** 事件循环卡顿：能直接量出「/api 这段时间没法响应」 */
+/**
+ * 事件循环卡顿：能直接量出「/api 这段时间没法响应」。
+ *
+ * 关键点：光看墙钟会被「进程被系统冻结」骗到。安卓把后台应用挂起（App Freezer /
+ * 省电策略 / 息屏）时定时器同样不跑，醒来时这里会报一个几十万毫秒的「卡顿」，
+ * 而进程这一窗口其实一毫秒 CPU 都没用 —— 那不是主线程被同步活儿占住，
+ * 是这个进程根本没在跑（播放器那头当然会断流）。所以这里同时算进程 CPU 增量：
+ *   CPU ≈ 墙钟  → 真卡：主线程被同步活儿占住
+ *   CPU ≈ 0    → 被冻结：日志要明确写出来，别让人再去查代码
+ */
 function lagTick() {
   const now = Date.now();
   const lag = now - lagExpect;
   lagExpect = now + LAG_TICK_MS;
+  let cpuMs = 0;
+  try {
+    if (lagCpu0) { const d = process.cpuUsage(lagCpu0); cpuMs = (d.user + d.system) / 1000; }
+  } catch { /* 拿不到就算了 */ }
+  try { lagCpu0 = process.cpuUsage(); } catch { lagCpu0 = null; }
   if (lag <= LAG_WARN_MS) return;
   if (lagLogged >= LAG_LOG_LIMIT) return;
   lagLogged++;
-  console.log(`  ⚠ 事件循环卡顿 ${lag} ms（本机 API 在这段时间里无法响应）`
-    + (lagLogged === LAG_LOG_LIMIT ? '（后续同类不再记录）' : ''));
+  const tail = lagLogged === LAG_LOG_LIMIT ? '（后续同类不再记录）' : '';
+  console.log(formatLag(lag, cpuMs) + tail);
+}
+
+/**
+ * 卡顿归因文案（纯函数，便于测试）：
+ *   CPU ≈ 墙钟  → 真卡：主线程被同步活儿占住
+ *   CPU ≈ 0    → 被冻结：进程根本没在跑（安卓后台上挂起）
+ * 20% 是宽松线：真卡时主线程基本满，冻结时接近 0，中间地带很少见。
+ */
+function formatLag(lag, cpuMs) {
+  if (cpuMs >= lag * 0.2) {
+    return `  ⚠ 事件循环卡顿 ${lag} ms（本机 API 在这段时间里无法响应；`
+      + `窗口内进程 CPU ${Math.round(cpuMs)} ms，是主线程同步活儿占住的）`;
+  }
+  return `  ⚠ 进程被系统冻结 ${lag} ms（窗口内进程 CPU 只有 ${Math.round(cpuMs)} ms：`
+    + '应用在后台被挂起/息屏省电，不是主线程卡死；播放与下载在这段时间里本该是停的）';
 }
 
 /** 启动采样（重复调用无副作用）；只在 serve 里调 */
@@ -146,6 +176,7 @@ function start() {
   }
   if (!lagTimer) {
     lagExpect = Date.now() + LAG_TICK_MS;
+    try { lagCpu0 = process.cpuUsage(); } catch { lagCpu0 = null; }
     lagTimer = setInterval(lagTick, LAG_TICK_MS);
     if (lagTimer.unref) lagTimer.unref();
   }
@@ -165,4 +196,5 @@ function snapshot() {
   return { total: s.total, rows: s.rows.slice(0, 10), threads: s.rows.length };
 }
 
-module.exports = { start, stop, sample, snapshot, siblings };
+module.exports = {
+  formatLag, start, stop, sample, snapshot, siblings };

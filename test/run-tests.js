@@ -5293,6 +5293,41 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     assert.ok(/TLS 握手/.test(errors.humanizeMessage(new Error('ECONNRESET: ' + e.message))));
   });
 
+  test('卡顿归因：墙钟很长但没烧 CPU 的，必须报「进程被系统冻结」而不是主线程卡死', () => {
+    const threadstat = require('../src/threadstat');
+    const frozen = threadstat.formatLag(157106, 800);
+    assert.ok(/被系统冻结/.test(frozen), `157s 墙钟只烧 0.8s CPU 应判冻结，实际：${frozen}`);
+    assert.ok(!/主线程同步活儿/.test(frozen));
+    const blocked = threadstat.formatLag(8000, 7600);
+    assert.ok(/主线程同步活儿/.test(blocked), `8s 墙钟烧 7.6s CPU 应判真卡，实际：${blocked}`);
+    assert.ok(!/冻结/.test(blocked));
+    // 边界：不超过 20% 一律按冻结算（宁可说是环境，也别让人去查不存在的死循环）
+    assert.ok(/冻结/.test(threadstat.formatLag(10000, 1900)));
+    assert.ok(/主线程同步活儿/.test(threadstat.formatLag(10000, 2000)));
+  });
+
+  test('播放 manifest 快照：同 manifestId 10 分钟内复用，换 id / 过期 / 超量都要失效', () => {
+    const vp = require('../src/videoplay');
+    vp._clearMemo();
+    const file = { filename: 'scene.pkg', size: 1024 };
+    const servers = [{ Host: 'cache1-hkg1.steamcontent.com' }];
+    vp._memoPut('111', '777', file, servers);
+    const hit = vp._memoGet('111', '777');
+    assert.ok(hit && hit.file === file && hit.servers === servers, '同一 manifestId 要命中快照');
+    assert.strictEqual(vp._memoGet('111', '778'), null, '作者换了内容（manifestId 变了）必须重新取');
+    assert.strictEqual(vp._memoGet('111', '777'), null, '失效后再查也不该命中（已删）');
+    // 过期
+    vp._memoPut('222', '888', file, servers);
+    const rec = vp._memoGet('222', '888');
+    rec.at -= vp.MANIFEST_MEMO_TTL_MS + 1;
+    assert.strictEqual(vp._memoGet('222', '888'), null, '超过 10 分钟要重取');
+    // 上限：塞满后最旧的被挤掉
+    for (let i = 0; i < vp.MANIFEST_MEMO_MAX + 3; i++) vp._memoPut('m' + i, '9', file, servers);
+    assert.strictEqual(vp._memoGet('m0', '9'), null, '超出上限应淘汰最旧的');
+    assert.ok(vp._memoGet('m' + (vp.MANIFEST_MEMO_MAX + 2), '9'), '最新的必须还在');
+    vp._clearMemo();
+  });
+
   // 解码线程是 unref 的，但显式收掉更干净（也避免 CI 上留下 2 条线程的告警）
   try { require('../src/decodepool').shutdown(); } catch { /* 没有就算了 */ }
 
