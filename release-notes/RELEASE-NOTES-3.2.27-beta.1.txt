@@ -1,0 +1,42 @@
+we-mpkg-rs 3.2.27-beta.1
+
+基线为 3.2.26。本版是 beta 通道的验证包，主体是「主线程不再被长任务按住」与更新检查的健壮性，另带两处隐私/耗流修正。
+
+## 性能与阻塞
+
+- raw 导出解包 scene.pkg 改走异步（新增 pkgExtractAsync）：几百 MB 的包解包期间，/api/settings、/api/outputs 不再排队超时。
+  同步版保留给 worker 线程与独立 CLI（bin/wempkg 的打包路径），这两处本来就不在服务主线程上。
+- 续传校验 verifyChunks 改为 fs.promises 逐块读：几 GB 文件的续传校验不再按住事件循环。
+- zip 打包时已 stat 出的原始字节总和直接透传给 raw / web 导出，省掉导出末尾一次同步递归扫描 + 逐文件 statSync。
+
+## 下载与更新检查
+
+- releases/latest 的两条路径（页面 og:url 与 API）都加了 tag 形态校验：预编译原生库那种 tag 若被误标成正式 Release，不会再被当成「最新版本」推给用户；check() 末尾再统一收口一次。
+- latest 指向野 tag 时，stableLatest / betaLatest 不再残留那个野版本号（此前 latest 已置空、另一个字段还写着它）。
+- beta 通道查不到预发布、回落到正式版时，betaLatest 保持为空，避免 latest 与 betaLatest 变成同一个号。
+- beta 通道三条取数路径全挂时，界面会给出具体原因，而不是只剩一句「已是最新」。
+- rust-tex 调用的失败原因统一归类：JSON error 优先 → 输出超过上限（带 MB）→ 执行超时（带秒）→ 被信号终止。
+  此前 maxBuffer 超限会被误报成「执行超时」；非 JSON 输出也不再抛 "Unexpected token"。
+- Windows 桌面端调用 rust-tex 时隐藏控制台窗口（与 ffmpeg 处理一致），不影响 Android。
+
+## 隐私与流量
+
+- 地域探测的备用接口从 ip-api.com（免费版只有明文 HTTP）换成 https 的 ipwho.is；给客户端返回的 geo 只保留 countryCode 与 source，ISP / 出口 IP 只写进测速日志。
+- 播放页退到后台 / 关小窗 / 关页面都会通知后端停止补块：此前按 Home 或息屏后，后端仍会把整个视频下完。
+
+## 诊断
+
+- 性能采样窗口可配：启动仍是 10 秒，播放页在诊断模式下按需再采 30 秒，抖帧与发热不再落在窗口外。
+  正式版不开启。
+
+## 兼容性
+
+- 下载缓存、任务、成品库数据格式未变，可直接覆盖 3.2.26 安装。
+- versionCode 30227；beta tag 原样进 versionName（3.2.27-beta.1），Beta 通道可收到本版。
+- 本包同时是这两处 Kotlin 改动（播放页停播通知、采样窗口）的首次 CI 编译验证。
+
+## 验证
+
+- 全量离线自检：235 通过 / 0 失败 / 1 跳过（跳过项为「筛选分组解析：缺少本地抓包夹具」）。
+- 真实网络复核：稳定通道与 beta 通道均解析到 3.2.26，betaLatest 为空、无错误。
+- assets 重打包，buildId 029a27323c7cbf44355d2e8a24df3176f4717b44。
