@@ -2301,6 +2301,14 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
     assert.strictEqual(u.isNewer('3.2.14', '3.2.14', 'stable'), false);
     assert.strictEqual(u.isNewer(null, '3.2.14-beta.8', 'beta'), false);
     assert.match(u.currentVersion(), /^\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?$/);
+    // Release 里还挂着预编译原生库（android-node-prebuilt-v2 等）的 tag，
+    // 它们是 prerelease，不挡掉就会被 beta 通道当成最新版本推一个没有 APK 的假更新
+    for (const bad of ['android-node-prebuilt-v2', 'android-armv7-prebuilt-v1', '', null, 'nightly']) {
+      assert.strictEqual(u.isAppTag(bad), false, `不该当版本号：${bad}`);
+    }
+    for (const good of ['v3.2.26', '3.2.26', 'v3.2.26-beta.3', 'v3.2.26-rc.1']) {
+      assert.strictEqual(u.isAppTag(good), true, `应识别为版本号：${good}`);
+    }
   });
   test('GitHub 加速地址：默认模板、自定义与候选顺序', () => {
     const cfg = require('../src/config');
