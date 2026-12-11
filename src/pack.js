@@ -983,6 +983,21 @@ async function packFromItemDir(itemDir, opts = {}) {
   const outDir = opts.outDir || config.OUTPUT_DIR;
   const outFile = path.join(outDir, `${safeFileName(title)}_${id}.mpkg`);
   const magic = pickMagic(prepared.type, opts.videoMagic);
+  // 写容器前先量一遍真实体积：头部 offset 是 i32，数据区与单条目都封顶 2 GiB。
+  // 在这里拦住能省掉「写到 2 GiB 才失败」的那几分钟，而且能直接点名是哪个文件太大。
+  // 纹理已经按档位压过，所以这里量到的是最终体积，不会误报。
+  {
+    let total = 0;
+    let biggest = null;
+    for (const f of listFiles(mobileDir)) {
+      let sz = 0;
+      try { sz = fs.statSync(f).size; } catch { continue; }
+      total += sz;
+      if (!biggest || sz > biggest.size) biggest = { file: relPath(mobileDir, f), size: sz };
+    }
+    const tooLarge = pkgformat.pkgSizeError(total, biggest);
+    if (tooLarge) throw tooLarge;
+  }
   onProgress({ phase: 'write', detail: '写入 mpkg' });
   const built = writeMpkg(mobileDir, outFile, { magic });
   onLog(`✔ 输出: ${outFile} (${(built.size / 1024 / 1024).toFixed(2)} MB, ${built.entries.length} 个文件, ${magic})`);

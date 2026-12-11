@@ -206,10 +206,13 @@ test('JS 侧不再有容器实现（只剩常量与路径工具）', () => {
   for (const banned of ['buildPkg', 'parsePkg', 'openPkg', 'extractPkg', 'packDirToBuffer', 'readSizedString']) {
     assert.ok(!src.includes(`function ${banned}`), `pkgformat.js 不应再有 ${banned}（容器实现已进 Rust）`);
   }
-  assert.ok(src.length < 3000, `pkgformat.js 应只剩常量与路径工具，现在是 ${src.length} 字节`);
+  // 允许体积上限常量与它的报错文案（不是读写实现，只是「多大算超」这一条规则，
+  // 放在这里是为了让 pack.js 与 video.js 共用一个出处）
+  assert.ok(src.length < 5000, `pkgformat.js 应只剩常量、路径工具与体积上限，现在是 ${src.length} 字节`);
   const pkgformat = require('../src/pkgformat');
   assert.deepStrictEqual(Object.keys(pkgformat).sort(), [
-    'MAGIC_MOBILE', 'MAGIC_MOBILE_VIDEO', 'MAGIC_PC', 'normalizeEntryPath', 'safeJoin',
+    'MAGIC_MOBILE', 'MAGIC_MOBILE_VIDEO', 'MAGIC_PC', 'PKG_DATA_LIMIT',
+    'normalizeEntryPath', 'pkgSizeError', 'safeJoin',
   ]);
 });
 
@@ -5375,6 +5378,36 @@ test('ffmpeg 候选：只认自备新版与随 APK 的原生库', () => {
     assert.ok(!s.includes('npm-ff'), 'npm-ff（4.1.0 tarball）不应再被引用');
     assert.ok(!s.includes('.cache') && !s.includes('tools'), '桌面路径不该再出现在候选里');
   }
+});
+
+test('mpkg 体积上限：超 2 GiB 要在写容器前就拦住，并说清是哪条太大', () => {
+  const pkgformat = require('../src/pkgformat');
+  const video = require('../src/video');
+  assert.strictEqual(pkgformat.PKG_DATA_LIMIT, video.PKG_DATA_LIMIT, '上限常量只能有一个出处');
+  assert.strictEqual(pkgformat.pkgSizeError(1024 * 1024, { file: 'a.tex', size: 1024 }), null, '没超限不该报错');
+
+  const big = 2945564940; // 设备上那条 2.9 GB 的视频
+  const err = pkgformat.pkgSizeError(big + 1000, { file: 'video.mp4', size: big });
+  assert.ok(err && err.code === 'PKG_TOO_LARGE', '超限必须抛 PKG_TOO_LARGE');
+  assert.ok(/2 GiB/.test(err.message) && /video\.mp4/.test(err.message), '要写清上限与最大文件');
+  assert.ok(/视频太长/.test(err.message), '视频超限时要给「换更短的视频」这个可执行建议');
+
+  const texErr = pkgformat.pkgSizeError(big + 1000, { file: 'scene.tex', size: big });
+  assert.ok(/画质档位/.test(texErr.message) && !/视频太长/.test(texErr.message), '非视频超限要引导调档位');
+});
+
+test('视频体积预算：按时长反算码率，保底不糊成一片', () => {
+  const video = require('../src/video');
+  // 3 分钟、目标 1.8 GB ≈ 1800*8/180 ≈ 80 Mbps，但会被分辨率档位压住，这里只验算法
+  assert.strictEqual(video.parseVideoDurationSec('  Duration: 00:03:30.50, start: 0.000000, bitrate: 12000 kb/s'), 210.5, '时长要按时分秒解析');
+  assert.strictEqual(video.parseVideoDurationSec('没有时长'), 0);
+
+  const kbps = video.bitrateForSizeBudget(600, 1024 * 1024 * 1024); // 10 分钟 1 GiB
+  assert.ok(kbps > 14000 && kbps < 14400, `10 分钟 1 GiB 约 14.3 Mbps，实际 ${kbps}`);
+  assert.strictEqual(video.bitrateForSizeBudget(0, 1024 * 1024 * 1024), 0, '没有时长就不给预算码率');
+  // 一条 3 小时的视频塞进 2 GiB 只有 1.5 Mbps 出头：低于保底就按保底给，
+  // 宁可让打包报错也不要产出糊成一片的壁纸
+  assert.strictEqual(video.bitrateForSizeBudget(3 * 3600, 1.5 * 1024 * 1024 * 1024), 1500);
 });
 
 test('ffmpeg 探测：源码里不再有 which 兜底', () => {

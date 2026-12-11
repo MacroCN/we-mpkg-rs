@@ -221,7 +221,11 @@ async function defaultDecode(enc, key, sha, timing) {
       // 主线程上确实做过的事：结构化克隆的收发拷贝（几百微秒级）
       t.ipc = (t.ipc || 0) + (Number(r.mainMs) || 0);
       if (r.out) {
-        // VZip / VZstd：线程里已解到最终明文并算过 sha1，这里只比对
+        // VZip / VZstd：线程里已解到最终明文并算过 sha1，这里只比对。
+        // 格式计数必须在主线程这里加：线程里解完的块不会再走 unzip()，
+        // 那边加不到，日志就会显示「VZstd 0 / VZip 0 / 其它 0」，看着像全没生效。
+        if (r.kind === 'vzstd') fmtStats.vzstd++;
+        else if (r.kind === 'vzip') fmtStats.vzip++;
         if (wantSha && r.sha1 !== wantSha) {
           const e = new Error(`分块 hash 不一致：${wantSha.slice(0, 10)}…（得到 ${String(r.sha1).slice(0, 10)}…）`);
           e.badChunk = true;
