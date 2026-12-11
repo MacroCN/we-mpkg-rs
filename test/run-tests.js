@@ -1346,7 +1346,7 @@ test('raw 导出解包不得占住主线程（静态守卫）', () => {
   assert.ok(!/require\('\.\/rusttex'\)\.pkgExtract\(/.test(raw), 'raw 导出不能再调同步版');
   const rt = fs.readFileSync(path.join(root, 'src', 'rusttex.js'), 'utf8');
   assert.match(rt, /function runAsync\(bin, args, timeout/, '异步执行封装要存在');
-  assert.match(rt, /pkgExtractAsync,\s*\n\s*pkgConvert,/, '要导出 pkgExtractAsync');
+  assert.match(rt, /pkgExtractAsync,/, '要导出 pkgExtractAsync');
   // pack.js:105 在 worker 线程（packInWorker → packworker），1090 只在 bin/wempkg.js 的
   // CLI 进程里，两处同步都不会挡住 main 的事件循环，别被顺手改掉
   const pack = fs.readFileSync(path.join(root, 'src', 'pack.js'), 'utf8');
@@ -2417,6 +2417,23 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
       assert.strictEqual(u.isAppTag(good), true, `应识别为版本号：${good}`);
     }
   });
+  test('rust-tex 异步调用的失败原因：maxBuffer 不能误报成超时', () => {
+    const rt = require('../src/rusttex');
+    const reason = (err, out, errText) => rt.runFailureReason(err, out || '', errText || '', 300000, 16 * 1024 * 1024);
+    // maxBuffer 超限时 Node 也会 kill 子进程，err.killed 同样为 true
+    assert.match(reason({ code: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER', killed: true, signal: 'SIGTERM', message: 'x' }),
+      /输出超过上限（16 MB）/, 'maxBuffer 要先按 code 判，不能被 killed 抢走');
+    assert.match(reason({ killed: true, signal: 'SIGTERM', message: 'Command failed: rust-tex pkg-extract' }),
+      /执行超时（300 秒）/, '超时要给中文且带秒数');
+    assert.match(reason({ signal: 'SIGKILL' }), /被信号 SIGKILL 终止/, '其他信号要如实说明');
+    assert.strictEqual(reason({ code: 'ENOENT', message: 'spawn rust-tex ENOENT' }), 'spawn rust-tex ENOENT',
+      '非中断类错误保留原文');
+    // 子进程自己吐了 JSON error 时，永远以它为准
+    assert.strictEqual(
+      reason({ killed: true, signal: 'SIGTERM' }, '{"ok":false,"error":"容器目录表损坏"}\n'),
+      '容器目录表损坏');
+  });
+
   test('releases/latest 页面解析：非版本 tag 要挡住', () => {
     const u = require('../src/update');
     const page = (tag) => `<html><head><meta property="og:url" content="https://github.com/MacroCN/we-mpkg-rs/releases/tag/${tag}"></head></html>`;

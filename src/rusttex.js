@@ -215,6 +215,29 @@ function run(bin, args, timeout = 60000, maxBuffer = 16 * 1024 * 1024) {
  * 被 timeout / maxBuffer 打断时子进程不会输出 JSON，这里补一句看得懂的中文原因
  * （execFile 只会给 "Command failed: ..." 或 "spawn ... ETIMEDOUT"）。
  */
+/**
+ * 失败原因。优先用子进程自己吐的 JSON error（rust-tex 失败时会打到 stdout），
+ * 没有 JSON 才按中断类型给中文原因。
+ * 注意顺序：maxBuffer 超限时 Node 也会 kill 子进程（err.killed=true、signal=SIGTERM），
+ * 所以必须先看 code，再判超时，否则「输出太长」会被误报成「执行超时」。
+ */
+function runFailureReason(err, stdout, stderr, timeout, maxBuffer) {
+  const text = String(stdout || '').trim() || String(stderr || '').trim();
+  const line = text.split('\n').filter(Boolean).pop() || '';
+  try {
+    const info = JSON.parse(line);
+    if (info && info.error) return info.error;
+  } catch { /* 不是 JSON，往下按中断类型判 */ }
+  if (err && err.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') {
+    return `rust-tex 输出超过上限（${Math.round(maxBuffer / (1024 * 1024))} MB）`;
+  }
+  if (err && err.killed && err.signal === 'SIGTERM') {
+    return `rust-tex 执行超时（${Math.round(timeout / 1000)} 秒）`;
+  }
+  if (err && err.signal) return `rust-tex 被信号 ${err.signal} 终止`;
+  return (err && (err.message || String(err))) || 'rust-tex 执行失败';
+}
+
 function runAsync(bin, args, timeout = 60000, maxBuffer = 16 * 1024 * 1024) {
   return new Promise((resolve, reject) => {
     execFile(bin, args, {
@@ -225,21 +248,7 @@ function runAsync(bin, args, timeout = 60000, maxBuffer = 16 * 1024 * 1024) {
       stdio: ['ignore', 'pipe', 'pipe'],
     }, (err, stdout, stderr) => {
       if (err) {
-        const text = String(stdout || '').trim() || String(stderr || '').trim();
-        const line = text.split('\n').filter(Boolean).pop() || '';
-        let reason = err.message || String(err);
-        try {
-          const info = JSON.parse(line);
-          if (info && info.error) reason = info.error;
-        } catch {
-          // 没有 JSON 就按中断类型给中文原因，别把 spawnSync 风格的英文原文抛给用户
-          if (err.killed || err.code === 'ETIMEDOUT' || err.signal) {
-            reason = `rust-tex 执行超时（超过 ${Math.round(timeout / 1000)} 秒）`;
-          } else if (err.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') {
-            reason = 'rust-tex 输出超过上限（容器条目过多）';
-          }
-        }
-        reject(new Error(reason));
+        reject(new Error(runFailureReason(err, stdout, stderr, timeout, maxBuffer)));
         return;
       }
       const line = String(stdout || '').trim().split('\n').pop();
@@ -572,6 +581,8 @@ module.exports = {
   pkgPack,
   pkgExtract,
   pkgExtractAsync,
+  // 只给测试：runAsync 的失败原因归类（超时 / maxBuffer / 被信号 / JSON error）
+  runFailureReason,
   pkgConvert,
   pkgRead,
   texConvertBatch,
