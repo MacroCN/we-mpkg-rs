@@ -41,10 +41,10 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -e
-          gh release view "$PREBUILT_TAG" >/dev/null 2>&1 || \
-            gh release create "$PREBUILT_TAG" \
+          gh -R "$GITHUB_REPOSITORY" release view "$PREBUILT_TAG" >/dev/null 2>&1 || \
+            gh -R "$GITHUB_REPOSITORY" release create "$PREBUILT_TAG" \
               --prerelease \
               --target "$GITHUB_SHA" \
               --title "Android armv7 预编译原生库 v1" \
               --notes "libnode / libc++_shared / libffmpeg（armeabi-v7a）+ node 头文件，供 armv7 流水线解压到 jniLibs。"
-          gh release upload "$PREBUILT_TAG" ".cache/armv7-prebuilt/${PREBUILT_FILE}" --clobber
+          gh -R "$GITHUB_REPOSITORY" release upload "$PREBUILT_TAG" ".cache/armv7-prebuilt/${PREBUILT_FILE}" --clobber
