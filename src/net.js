@@ -29,7 +29,7 @@ function parseProxy(raw) {
       auth: u.username
         ? 'Basic ' + Buffer.from(`${decodeURIComponent(u.username)}:${decodeURIComponent(u.password || '')}`).toString('base64')
         : '',
-      raw: v,
+      // 不再回带完整 URL：里面可能含密码，且没有任何调用方需要它（要日志就走 redactProxy）
     };
   } catch {
     return null;

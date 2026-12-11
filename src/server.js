@@ -38,7 +38,7 @@ const BROWSE_DEADLINE_MS = 25_000;
 const dlhub = require('./dlhub');
 const cdn = require('./cdn');
 const guard = require('./guard');
-const { json, readBody, withDeadline } = require('./http-util');
+const { json, readBody, withDeadline, intParam } = require('./http-util');
 const safeEqual = guard.safeEqual;
 
 function redactProxy(raw) {
@@ -640,11 +640,11 @@ const server = http.createServer(async (req, res) => {
           sort: u.searchParams.get('sort') || 'trend',
           tags,
           groups,
-          page: parseInt(u.searchParams.get('page') || '1', 10),
-          perPage: Math.min(100, parseInt(u.searchParams.get('perPage') || '24', 10)),
+          page: intParam(u, 'page', 1, 1, 1000),
+          perPage: intParam(u, 'perPage', 24, 1, 100),
           // pages：一次连续抓多少页（网页模式一页 30 条，客户端是无限滚动，服务端替它把后面的页抓回来）
-          pages: Math.max(1, Math.min(workshop.MAX_DEEP_PAGES, parseInt(u.searchParams.get('pages') || '1', 10))),
-          days: Math.max(0, parseInt(u.searchParams.get('days') || '0', 10)),
+          pages: intParam(u, 'pages', 1, 1, workshop.MAX_DEEP_PAGES),
+          days: intParam(u, 'days', 0, 0, 3650),
           // 诊断用：anon=1 强制按匿名范围抓（对比「匿名 vs 账号」差多少）
           anon: u.searchParams.get('anon') === '1',
         }), BROWSE_DEADLINE_MS, `创意工坊检索超过 ${BROWSE_DEADLINE_MS / 1000} 秒`, 'BROWSE_TIMEOUT');
@@ -991,7 +991,9 @@ function start(port = config.PORT, opts = {}) {
   // 只有安卓壳显式带 --ui-auth 才开本机鉴权；桌面/测试不传，保持旧行为。
   UI_TOKEN = opts.uiAuth ? String(opts.uiToken || configMod.uiToken() || '') : '';
   if (opts.uiAuth && !UI_TOKEN) {
-    console.log('  ⚠ 未读到 ui-token，本次不启用本机鉴权（不影响功能，但同机其它 App 可访问）');
+    // 显式要了鉴权却读不到口令：宁可起不来，也不要静默降级成「同机任意 App 都能调」。
+    // 安卓壳只在 token 文件可读时才传 --ui-auth，正常路径不会走到这里；桌面 CLI 带这个参数说明确实要鉴权。
+    throw new Error('未读到本机访问口令（.cache/ui-token），拒绝在 --ui-auth 下无鉴权启动');
   }
   dlhub.setUiToken(UI_TOKEN);
   ensureDirs();

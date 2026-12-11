@@ -1698,6 +1698,75 @@ await testAsync('fsutil：relPath 统一 POSIX，walkFiles 严格/吞错按需�
   }
 });
 
+await testAsync('工坊文本清洗：先解实体再删标签，SSR/API 出口都清洗', async () => {
+  const w = require('../src/workshop');
+  assert.strictEqual(w.cleanText('<b>hi</b> &amp; bye'), 'hi & bye');
+  assert.strictEqual(w.cleanText('a<br>b'), 'a\nb');
+  assert.strictEqual(w.cleanText('1 &lt; 2'), '1 < 2', '正文里的 < 不能当标签删掉');
+  assert.strictEqual(w.cleanText('&lt;img src=x onerror=alert(1)&gt;'), '', '转义过的标签不能还原成真标签');
+  assert.strictEqual(w.cleanText('&amp;lt;b&amp;gt;x'), 'x', '两层转义也要清掉');
+  assert.strictEqual(w.cleanText('<script>alert(1)</script>ok'), 'ok', '脚本块连内容一起丢');
+  assert.strictEqual(w.cleanText('&#39;q&#39; &#x4e2d;'), "'q' 中");
+  assert.strictEqual(w.cleanText(''), '');
+  assert.strictEqual(w.cleanText(null), '');
+
+  // SSR 路径：工坊作者写的 HTML 不能原样下发
+  const html = '<script id="valve-ssr-data">' + JSON.stringify({
+    results: [{
+      publishedfileid: '123',
+      title: '&lt;img src=x&gt;标题',
+      short_description: '<b>描述</b>',
+      creator: '<i>作者</i>',
+      tags: ['<u>tag</u>'],
+    }],
+    total_count: 1,
+  }) + '</script>';
+  const parsed = w.parseBrowseHtml(html);
+  assert.strictEqual(parsed.items.length, 1);
+  const it = parsed.items[0];
+  assert.strictEqual(it.title, '标题');
+  assert.strictEqual(it.description, '描述');
+  assert.strictEqual(it.creator, '作者');
+  assert.deepStrictEqual(it.tags, ['tag']);
+});
+
+await testAsync('securestore：读到旧明文顺手迁移成密文；代理解析不再带原始 URL', async () => {
+  const securestore = require('../src/securestore');
+  const f = path.join(os.tmpdir(), `we-mpkg-legacy-${Date.now()}.json`);
+  fs.writeFileSync(f, JSON.stringify({ refreshToken: 'LEGACY-PLAIN-TOKEN', accountName: '旧账号' }));
+  assert.deepStrictEqual(securestore.readJson(f), { refreshToken: 'LEGACY-PLAIN-TOKEN', accountName: '旧账号' });
+  const raw = fs.readFileSync(f, 'utf8');
+  assert.ok(raw.includes('__we_mpkg_enc'), '读到明文就该迁移成加密信封');
+  assert.ok(!raw.includes('LEGACY-PLAIN-TOKEN'), '迁移后文件里不能还有明文');
+  fs.unlinkSync(f);
+
+  const net = require('../src/net');
+  const p = net.parseProxy('http://user:secret@127.0.0.1:8080');
+  assert.deepStrictEqual(Object.keys(p).sort(), ['auth', 'hostname', 'port'], '代理对象不该再带 raw');
+  assert.ok(!JSON.stringify(p).includes('secret'), '序列化后不能出现密码');
+});
+
+await testAsync('query 整数参数兜底；--ui-auth 读不到口令拒绝启动', async () => {
+  const { intParam } = require('../src/http-util');
+  const u = (q) => new URL('http://x/?' + q);
+  assert.strictEqual(intParam(u('perPage=abc'), 'perPage', 24, 1, 100), 24, '非法值回落默认');
+  assert.strictEqual(intParam(u('perPage=999'), 'perPage', 24, 1, 100), 100, '超上限夹住');
+  assert.strictEqual(intParam(u('page=0'), 'page', 1, 1, 1000), 1, '下限夹住');
+  assert.strictEqual(intParam(u('days=-5'), 'days', 0, 0, 3650), 0);
+  assert.strictEqual(intParam(u(''), 'pages', 1, 1, 8), 1, '缺失回落默认');
+
+  // fail-closed：显式要了鉴权却读不到 token，必须抛错而不是静默降级
+  const cfg = require('../src/config');
+  const serverMod = require('../src/server');
+  const orig = cfg.uiToken;
+  cfg.uiToken = () => '';
+  try {
+    assert.throws(() => serverMod.start(0, { uiAuth: true }), /口令/, '--ui-auth 无 token 不能启动');
+  } finally {
+    cfg.uiToken = orig;
+  }
+});
+
 await testAsync('HTTP 文件下载：支持 Range 断点续传，越界回 416，If-Range 不符回整份', async () => {
   const http = require('http');
   const d = deferredRunner();

@@ -82,4 +82,15 @@ function readBody(req, { max = MAX_BODY, hard = HARD_BODY } = {}) {
   });
 }
 
-module.exports = { json, readBody, withDeadline, MAX_BODY, HARD_BODY };
+/**
+ * 从 query 里取整数参数：缺失/非法一律回落默认值，再夹到 [min, max]。
+ * `?perPage=abc` 的 parseInt 是 NaN，直接传进上游会拼出 `numperpage=NaN`。
+ */
+function intParam(u, name, dflt, min, max) {
+  const raw = u.searchParams.get(name);
+  const n = Number.parseInt(raw == null ? '' : raw, 10);
+  if (!Number.isFinite(n)) return dflt;
+  return Math.min(max, Math.max(min, n));
+}
+
+module.exports = { json, readBody, withDeadline, intParam, MAX_BODY, HARD_BODY };
