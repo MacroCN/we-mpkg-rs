@@ -4664,10 +4664,10 @@ test('目录批量转换（Rust 一个进程跑完整包）', () => {
 
 test('日志脱敏：账号与 SteamID 只留可辨认前缀', () => {
   const logsafe = require('../src/logsafe');
-  const a = logsafe.account('vim5853002');
-  assert.ok(a.startsWith('vim'), `应保留前缀便于区分账号：${a}`);
+  const a = logsafe.account('example_user');
+  assert.ok(a.startsWith('exa'), `应保留前缀便于区分账号：${a}`);
   assert.ok(a.includes('***'), `中段应打码：${a}`);
-  assert.ok(!a.includes('5853002'), `账号中段不该出现：${a}`);
+  assert.ok(!a.includes('mple_use'), `账号中段不该出现：${a}`);
   const id = logsafe.account('76561198000000000');
   assert.ok(!id.includes('61198000000000'), `SteamID 不该明文：${id}`);
   assert.strictEqual(logsafe.account(''), '（未登录）');
@@ -4683,6 +4683,105 @@ test('日志脱敏：Node 侧打印 accountName 必须走 logsafe.account', () =
       assert.ok(/logsafe\.account\(/.test(line), `${f}:${i + 1} 直接打印了 accountName：${line.trim()}`);
     });
   }
+});
+
+/**
+ * 隐私守卫：仓库是公开的，而且 src/ 会被打进 APK 的 assets，所以「源码里出现个人信息」
+ * 等于「全网可见 + 每个安装包里都能解出来」。这里扫仓库文本与 assets 包，命中即失败。
+ *
+ * 只看能明确判定的模式（宁可漏报，不要误报把测试搞成噪音）：
+ *   - 常见凭据：PAT / AWS Key / 私钥头 / 三段式 JWT
+ *   - 手机号、SteamID64（测试里 7656119800000000x 的假号放行）
+ *   - 邮箱（只认常见 TLD，且 GitHub noreply 与 example.* 放行）
+ *   - 历史泄露值（黑名单，拼接构造，避免本文件自己命中扫描）
+ */
+test('隐私：仓库与 assets 包内不得出现个人信息或凭据', () => {
+  const root = path.join(__dirname, '..');
+  const TEXT_EXT = /\.(js|json|md|txt|kt|java|rs|yml|yaml|bat|xml|gradle|properties|toml)$/i;
+  const SKIP_DIRS = new Set(['node_modules', '.git', 'build', '.gradle', 'jniLibs', 'output', 'logs', 'downloads', 'licenses']);
+  const SKIP_FILES = new Set(['package-lock.json']);
+  const TLDS = new Set(('com cn net org io dev me info tech xyz top edu gov uk jp de ru app local tw hk sg us')
+    .split(' '));
+  const MAX_BYTES = 2 << 20;
+  // 已知泄露值不入库：只存 (盐 + 值) 的 sha256 前 16 位。
+  // 背景：曾经把真实 Steam 账号名当作脱敏示例写进代码，随公开仓库和每个 APK 一起发布出去了。
+  // 这里用摘要比对守住「不许再写回来」，同时避免测试文件本身成为新的泄露源。
+  // 自检值同样拼接构造、摘要运行时现算，用来确认整条哈希比对链路没坏。
+  const DENY_SALT = 'wempkg-privacy';
+  const sha16 = (v) => crypto.createHash('sha256').update(DENY_SALT + v).digest('hex').slice(0, 16);
+  const PROBE_VALUE = 'probe_' + 'pii_value';
+  const DENY_SHA = new Set(['a7bb91c271073b30', sha16(PROBE_VALUE)]);
+
+  const hits = [];
+  const scanInto = (out, name, text) => {
+    const push = (kind, value) => out.push(`${kind} ${name}: ${value}`);
+    const RULES = [
+      [/\bghp_[A-Za-z0-9]{30,}\b/g, 'PAT'],
+      [/\bgithub_pat_[A-Za-z0-9_]{30,}\b/g, 'PAT'],
+      [/AKIA[0-9A-Z]{16}/g, 'AWS Key'],
+      [/-----BEGIN [A-Z ]*PRIVATE KEY-----/g, '私钥'],
+      [/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,}/g, 'JWT'],
+      [/(?<![\d.])1[3-9]\d{9}(?![\d.])/g, '手机号'],
+      [/\b7656119\d{10}\b/g, 'SteamID64'],
+    ];
+    for (const [re, kind] of RULES) {
+      for (const m of text.match(re) || []) {
+        if (kind === 'SteamID64' && /^7656119800000000\d$/.test(m)) continue; // 测试里的假号
+        push(kind, m);
+      }
+    }
+    for (const m of text.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g) || []) {
+      const tld = m.slice(m.lastIndexOf('.') + 1).toLowerCase();
+      if (!TLDS.has(tld)) continue;                       // Kotlin 的 this@foo.bar 之类的误报
+      if (/@(?:users\.)?noreply\.github\.com$/.test(m)) continue;
+      if (/@example\.(com|org|net)$/.test(m)) continue;
+      push('邮箱', m);
+    }
+    for (const m of text.match(/[A-Za-z0-9_.-]{4,64}/g) || []) {
+      if (DENY_SHA.has(sha16(m))) push('已知泄露值', m);
+    }
+  };
+  const scan = (name, text) => scanInto(hits, name, text);
+
+  const walk = (rel) => {
+    const abs = path.join(root, rel);
+    const st = fs.statSync(abs);
+    if (st.isDirectory()) {
+      if (SKIP_DIRS.has(path.basename(abs))) return;
+      for (const ent of fs.readdirSync(abs)) walk(rel ? `${rel}/${ent}` : ent);
+      return;
+    }
+    if (!TEXT_EXT.test(abs) || SKIP_FILES.has(path.basename(abs)) || st.size > MAX_BYTES) return;
+    scan(rel, fs.readFileSync(abs, 'utf8'));
+  };
+  for (const dir of ['src', 'bin', 'test', 'tools', 'android', 'rust', 'release-notes', '.github']) walk(dir);
+  for (const f of ['README.md', 'REPAIR-PLAN.md', 'RELEASING.md', 'package.json', 'THIRD-PARTY-NOTICES.md']) walk(f);
+
+  // assets 包会被原样装进 APK：单独再扫一遍包里属于本项目的条目，防止「源码改了但 zip 没重打」。
+  // 只扫 src/、bin/ 与根 package.json —— 包内 node_modules 里的作者邮箱是第三方元数据，不归我们管。
+  const zipPath = path.join(root, 'android', 'app', 'src', 'main', 'assets', 'nodejs-project.zip');
+  if (fs.existsSync(zipPath)) {
+    for (const [name, data] of readZipEntries(fs.readFileSync(zipPath))) {
+      const ours = name === 'package.json' || /^(?:src|bin)\/.+\.(?:js|json)$/i.test(name);
+      if (!ours) continue;
+      scan(`assets/${name}`, data.toString('utf8'));
+    }
+  }
+
+  assert.deepStrictEqual(hits.slice(0, 10), [],
+    `发现疑似个人信息/凭据（共 ${hits.length} 处，前 10 条）：\n      ${hits.slice(0, 10).join('\n      ')}`);
+
+  // 规则自检：样本必须被认出来，避免正则失效后测试静默变成空转。
+  // 样本拼接构造，否则这个测试文件自己就会被上面的扫描命中。
+  const probe = [];
+  scanInto(probe, '自检样本', [
+    '138' + '0013' + '8000',
+    'ghp_' + 'a'.repeat(36),
+    '7656119' + '8012345678',
+    'someone' + '@' + 'mail.com',
+    PROBE_VALUE,
+  ].join(' '));
+  assert.strictEqual(probe.length, 5, `隐私扫描规则失效，只命中 ${probe.length}/5 类样本`);
 });
 
 async function testAsync(name, fn) {
