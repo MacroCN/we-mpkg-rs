@@ -359,7 +359,10 @@ async function zipDirToFileStreaming(dir, outFile, filter, opts = {}) {
     eocd.writeUInt16LE(0, 20);
     await writeAll(fd, eocd, offset + centralSize);
     report('zip 写入完成', true);
-    return { outFile, size: offset + centralSize + eocd.length, entries: files.length };
+    // totalBytes 是打包前 stat 出来的原始字节总和（= 解压后大小）：
+    // raw 导出要报「原始资源多大」，原来自己再 listFiles + statSync 扫一遍，
+    // 这里直接透传，省掉一次同步递归扫描 + 逐文件 stat。
+    return { outFile, size: offset + centralSize + eocd.length, entries: files.length, totalBytes: total };
   } finally {
     await fd.close();
   }
@@ -371,7 +374,7 @@ async function zipDirToFile(dir, outFile, opts = {}) {
   try {
     const result = await zipDirToFileStreaming(dir, tmp, opts.filter, opts);
     await replaceFile(tmp, outFile);
-    return { outFile, size: result.size, entries: result.entries };
+    return { outFile, size: result.size, entries: result.entries, totalBytes: result.totalBytes };
   } catch (e) {
     try { await fsp.rm(tmp, { force: true }); } catch { /* ignore */ }
     throw e;

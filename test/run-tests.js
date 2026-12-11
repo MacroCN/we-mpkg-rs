@@ -1267,6 +1267,73 @@ await testAsync('并发上限 3：第 4 条任务排队，前一条结束后自�
   hub.stop();
 });
 
+  await testAsync('续传校验走异步读盘：块连续 / sha 不符 / 跳过已校验块 都有结论', async () => {
+    const steam = require('../src/steamjs');
+    const crypto = require('crypto');
+    const dir = tmp('verify-chunks');
+    const file = path.join(dir, 'blob.bin');
+    const a = Buffer.from('a'.repeat(1024));
+    const b = Buffer.from('b'.repeat(1024));
+    fs.writeFileSync(file, Buffer.concat([a, b]));
+    const sha = (buf) => crypto.createHash('sha1').update(buf).digest('hex');
+    const chunks = [
+      { offset: 0, size: a.length, sha: sha(a) },
+      { offset: a.length, size: b.length, sha: sha(b) },
+    ];
+    assert.strictEqual(await steam._verifyChunks(file, chunks, 2048), true, '连续且 sha 一致应通过');
+    // 缺了第一块：offset 必须从 0 起，不能凭空补
+    assert.strictEqual(await steam._verifyChunks(file, [chunks[1]], 2048), false, '块不连续要拒');
+    // sha 不符
+    assert.strictEqual(
+      await steam._verifyChunks(file, [{ ...chunks[0], sha: 'f'.repeat(40) }, chunks[1]], 2048),
+      false, 'sha 不符要拒');
+    // 本次已逐块校验过的 offset 不再读盘，连续性检查仍然要做
+    const skip = new Set(['0', String(a.length)]);
+    assert.strictEqual(
+      await steam._verifyChunks(file,
+        [{ ...chunks[0], sha: 'f'.repeat(40) }, { ...chunks[1], sha: 'f'.repeat(40) }], 2048, skip),
+      true, '已校验块应跳过读盘（sha 故意写错也不该读）');
+    // 总长对不上
+    assert.strictEqual(await steam._verifyChunks(file, chunks, 4096), false, '总长不符要拒');
+    // 文件不存在直接判 false，不能抛
+    assert.strictEqual(await steam._verifyChunks(path.join(dir, 'nope.bin'), chunks, 2048), false);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  test('raw 导出解包不得占住主线程（静态守卫）', () => {
+    const root = path.join(__dirname, '..');
+    const raw = fs.readFileSync(path.join(root, 'src', 'rawexport.js'), 'utf8');
+    assert.match(raw, /await require\('\.\/rusttex'\)\.pkgExtractAsync\(/, 'raw 导出要用异步解包');
+    assert.ok(!/require\('\.\/rusttex'\)\.pkgExtract\(/.test(raw), 'raw 导出不能再调同步版');
+    const rt = fs.readFileSync(path.join(root, 'src', 'rusttex.js'), 'utf8');
+    assert.match(rt, /function runAsync\(bin, args, timeout/, '异步执行封装要存在');
+    assert.match(rt, /pkgExtractAsync,\s*\n\s*pkgConvert,/, '要导出 pkgExtractAsync');
+    // pack.js 跑在 worker 线程里，同步版反而是对的，别被顺手改掉
+    const pack = fs.readFileSync(path.join(root, 'src', 'pack.js'), 'utf8');
+    assert.match(pack, /rusttex\.pkgExtract\(/, 'worker 路径继续用同步解包');
+  });
+
+await testAsync('zip 打包透传原始字节总和，raw 导出不再重复扫盘', async () => {
+  const zip = require('../src/zip');
+  const dir = tmp('zip-total');
+  fs.mkdirSync(path.join(dir, 'sub'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'a.bin'), Buffer.alloc(1234, 1));
+  fs.writeFileSync(path.join(dir, 'sub', 'b.txt'), 'hello world');
+  const out = path.join(dir, 'x.zip');
+  const r = await zip.zipDirToFile(dir, out);
+  assert.strictEqual(r.entries, 2, '两个文件都要进包');
+  assert.strictEqual(r.totalBytes, 1234 + 11, 'totalBytes 应是原始字节总和（解压后大小）');
+  // raw 导出必须直接取这个值，不能再自己扫目录 + 逐文件 statSync
+  const raw = fs.readFileSync(path.join(__dirname, '..', 'src', 'rawexport.js'), 'utf8');
+  assert.match(raw, /const rawBytes = zipped\.totalBytes;/, 'raw 导出要直接取 zip 的 totalBytes');
+  assert.ok(!/listFiles\(zipFrom\)[\s\S]{0,160}statSync/.test(raw), '不能再对同一目录做第二次同步扫描');
+  // web 导出原来是同一个写法，一并改成取 totalBytes
+  const web = fs.readFileSync(path.join(__dirname, '..', 'src', 'webexport.js'), 'utf8');
+  assert.match(web, /const totalBytes = zipped\.totalBytes;/, 'web 导出也要直接取 totalBytes');
+  assert.ok(!/const totalBytes = zip\.listFiles\(pkgDir\)/.test(web), 'web 导出不该二次扫盘');
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
 await testAsync('进度：下载阶段按字节算百分比，速度/ETA 随之更新', async () => {
   const d = deferredRunner();
   const hub = dlhub.createHub({ runner: d.runner, file: path.join(tmp('hub2'), 'state.json'), maxConcurrent: 3 });

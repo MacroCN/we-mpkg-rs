@@ -131,36 +131,37 @@ function normalizeChunks(fileManifest) {
  * 没有整文件 sha 时的兜底：按 offset 校验分块覆盖连续、无重叠，并逐块校验 sha。
  * 有整文件 sha 时不需要再逐块读一遍。
  */
-function verifyChunks(target, chunks, size, verifiedOffsets) {
+async function verifyChunks(target, chunks, size, verifiedOffsets) {
+  let fd = null;
   try {
-    const fd = fs.openSync(target, 'r');
+    // 续传遗留的块要在这里读一遍，几 GB 时同步读盘会把事件循环按住，
+    // 表现为状态接口/日志短暂无响应，这里统一走 fs.promises
+    fd = await fs.promises.open(target, 'r');
     const skip = verifiedOffsets instanceof Set ? verifiedOffsets : null;
-    try {
-      let expected = 0;
-      const sorted = (chunks || []).slice().sort((a, b) => Number(a.offset) - Number(b.offset));
-      for (const c of sorted) {
-        const offset = Number(c.offset);
-        const len = Number(c.size);
-        if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(len) || offset !== expected || len <= 0) return false;
-        // 本次下载已经逐块校验过的 offset 不再重复读盘；续传遗留的块仍会在这里读一遍。
-        if (!skip || !skip.has(String(offset))) {
-          const buf = Buffer.alloc(len);
-          let read = 0;
-          while (read < len) {
-            const n = fs.readSync(fd, buf, read, len - read, offset + read);
-            if (!n) return false;
-            read += n;
-          }
-          if (c.sha && sha1Hex(buf) !== String(c.sha).toLowerCase()) return false;
+    let expected = 0;
+    const sorted = (chunks || []).slice().sort((a, b) => Number(a.offset) - Number(b.offset));
+    for (const c of sorted) {
+      const offset = Number(c.offset);
+      const len = Number(c.size);
+      if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(len) || offset !== expected || len <= 0) return false;
+      // 本次下载已经逐块校验过的 offset 不再重复读盘；续传遗留的块仍会在这里读一遍。
+      if (!skip || !skip.has(String(offset))) {
+        const buf = Buffer.alloc(len);
+        let read = 0;
+        while (read < len) {
+          const { bytesRead } = await fd.read(buf, read, len - read, offset + read);
+          if (!bytesRead) return false;
+          read += bytesRead;
         }
-        expected += len;
+        if (c.sha && sha1Hex(buf) !== String(c.sha).toLowerCase()) return false;
       }
-      return expected === Number(size);
-    } finally {
-      fs.closeSync(fd);
+      expected += len;
     }
+    return expected === Number(size);
   } catch {
     return false;
+  } finally {
+    if (fd) await fd.close().catch(() => {});
   }
 }
 
@@ -174,12 +175,12 @@ async function verifyDownloaded(target, fileManifest, opts = {}) {
   // Steam manifest 的每个 chunk 都带 sha；逐块校验 + offset 连续性足以确认文件内容，
   // 不需要再把几 GB 文件完整读一遍。只有缺少逐块 sha 时才退回整文件 sha。
   if (chunks.length && chunks.every((c) => /^[0-9a-f]{40}$/i.test(String(c.sha)))) {
-    return verifyChunks(target, chunks, size, opts.verifiedOffsets);
+    return await verifyChunks(target, chunks, size, opts.verifiedOffsets);
   }
   if (fileSha) {
     return (await sha1File(target)) === fileSha;
   }
-  return verifyChunks(target, chunks, size, opts.verifiedOffsets);
+  return await verifyChunks(target, chunks, size, opts.verifiedOffsets);
 }
 
 /** 代理选项：Node 不读系统代理，必须显式传 */
@@ -927,4 +928,6 @@ module.exports = {
   getPublishedFileDetails, downloadItem, downloadFileResumable,
   getManifestFrom,
   printQr,
+  // 只给测试用：续传校验的边界（块不连续、sha 不符、跳过已校验块）
+  _verifyChunks: verifyChunks,
 };

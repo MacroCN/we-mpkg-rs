@@ -21,7 +21,7 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { execFileSync } = require('child_process');
+const { execFileSync, execFile } = require('child_process');
 
 const EXE = process.platform === 'win32' ? 'rust-tex.exe' : 'rust-tex';
 const MIN_VERSION = 3;
@@ -205,6 +205,42 @@ function run(bin, args, timeout = 60000, maxBuffer = 16 * 1024 * 1024) {
   return info;
 }
 
+/**
+ * run 的异步版：给主线程里的调用方用（raw 导出解包几百 MB 的 scene.pkg 时，
+ * execFileSync 会把事件循环整段占住，/api/settings、/api/outputs 全部排队超时）。
+ * 错误解析与 run 保持一致：优先取 stdout/stderr 最后一行的 JSON error。
+ */
+function runAsync(bin, args, timeout = 60000, maxBuffer = 16 * 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    execFile(bin, args, {
+      encoding: 'utf8',
+      timeout,
+      maxBuffer,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }, (err, stdout, stderr) => {
+      if (err) {
+        const text = String(stdout || '').trim() || String(stderr || '').trim();
+        const line = text.split('\n').filter(Boolean).pop() || '';
+        let reason = err.message || String(err);
+        try {
+          const info = JSON.parse(line);
+          if (info && info.error) reason = info.error;
+        } catch { /* 不是 JSON 就用原始错误 */ }
+        reject(new Error(reason));
+        return;
+      }
+      const line = String(stdout || '').trim().split('\n').pop();
+      try {
+        const info = JSON.parse(line);
+        if (!info.ok) reject(new Error(info.error || 'rust-tex 失败'));
+        else resolve(info);
+      } catch (e) {
+        reject(e);
+      }
+    });
+  });
+}
+
 function scratch(name) {
   const root = tmpDir();
   if (!root) return null;
@@ -244,6 +280,25 @@ function pkgExtract(file, outDir) {
     entryCount: list.entryCount,
     outDir,
     files: list.entries.map((e) => ({ path: e.path, dest: path.join(outDir, e.path), size: e.length })),
+  };
+}
+
+/**
+ * pkgExtract 的异步版：只给主线程里的 raw 导出用。
+ * pack.js 里那两处同步调用跑在 worker 线程里，同步反而是对的，所以同步版保持不动。
+ * 计数与同步版一致：pkg-list 与 pkg-extract 各 +1。
+ */
+async function pkgExtractAsync(file, outDir) {
+  const bin = requireEngine();
+  const list = await runAsync(bin, ['pkg-list', file], 120000, 128 * 1024 * 1024);
+  stats.pkg++;
+  const info = await runAsync(bin, ['pkg-extract', file, outDir], 300000, 16 * 1024 * 1024);
+  stats.pkg++;
+  return {
+    magic: info.magic,
+    entryCount: list.entryCount,
+    outDir,
+    files: (list.entries || []).map((e) => ({ path: e.path, dest: path.join(outDir, e.path), size: e.length })),
   };
 }
 
@@ -498,6 +553,7 @@ module.exports = {
   pkgList,
   pkgPack,
   pkgExtract,
+  pkgExtractAsync,
   pkgConvert,
   pkgRead,
   texConvertBatch,

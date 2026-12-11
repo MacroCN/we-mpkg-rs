@@ -112,7 +112,9 @@ async function exportRaw(itemDir, opts = {}) {
     onProgress({ phase: 'rawexport', percent: null, detail: '解包 scene.pkg' });
     try {
       const out = path.join(workRoot, 'scene');
-      const res = require('./rusttex').pkgExtract(pkgPath, out);
+      // 解包几百 MB 的 scene.pkg 是主线程上最长的一段阻塞（原同步版会卡住
+      // /api/settings、/api/outputs），这里走异步版把事件循环让出来
+      const res = await require('./rusttex').pkgExtractAsync(pkgPath, out);
       zipFrom = out;
       extra = res.entryCount;
       onLog(`  已解包 ${res.entryCount} 个文件`);
@@ -133,7 +135,9 @@ async function exportRaw(itemDir, opts = {}) {
     onProgress: (p) => onProgress({ phase: 'rawexport', percent: p.percent, detail: p.detail }),
     isCancelled: opts.isCancelled,
   });
-  const rawBytes = zip.listFiles(zipFrom).reduce((n, f) => n + fs.statSync(f.abs).size, 0);
+  // 原始字节总和由 zip 打包时 stat 出来的 totalBytes 直接给出，
+  // 不再 listFiles 递归扫一遍目录、再逐文件 statSync 一遍
+  const rawBytes = zipped.totalBytes;
 
   onLog(`✔ 原始资源包: ${outFile} (${(zipped.size / 1048576).toFixed(2)} MB, ${zipped.entries} 个文件)`);
   return {

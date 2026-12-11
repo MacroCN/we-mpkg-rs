@@ -449,7 +449,9 @@ async function exportWebProject(srcDir, opts = {}) {
     onProgress: (p) => onProgress({ phase: 'webexport', percent: p.percent, detail: p.detail }),
     isCancelled: opts.isCancelled,
   });
-  const totalBytes = zip.listFiles(pkgDir).reduce((n, f) => n + fs.statSync(f.abs).size, 0);
+  // 与 raw 导出同一处理：原始字节总和取 zip 打包时已经 stat 出来的 totalBytes，
+  // 不再对同一个目录做第二次同步递归扫描 + 逐文件 stat
+  const totalBytes = zipped.totalBytes;
 
   // 工作目录用完就删；keepDir 留给测试/调试，返回的 dir 仍指向它。
   if (keepDir) onLog(`  调试：保留解包目录 ${pkgDir}`);
