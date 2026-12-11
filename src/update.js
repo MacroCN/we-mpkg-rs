@@ -18,6 +18,13 @@ const FEED = `https://github.com/${OWNER}/${REPO}/releases.atom`;
 // 直链只用于“优先信任”的探测：国内直连经常不可达，不能每次都白等 5 秒
 const DIRECT_TEXT_TIMEOUT_MS = 3000;
 
+// Release 里除了应用版本，还挂着构建用的预编译原生库（android-node-prebuilt-v2 /
+// android-armv7-prebuilt-v1 这类 tag）。它们是 prerelease，又不在 feed 前 10 条之外，
+// 不挡掉就会被当成「最新的 beta 版本」，beta 通道直接推一个没有 APK 的假更新。
+// 应用版本一律是 vX.Y.Z 或 vX.Y.Z-beta.N。
+const APP_TAG_RE = /^v?\d+\.\d+\.\d+(?=$|[-+])/i;
+const isAppTag = (tag) => APP_TAG_RE.test(String(tag || '').trim());
+
 /**
  * 把一个 GitHub 地址套到加速前缀上。
  * 默认模板是「前缀 + 原始 URL」；高级用户也可以用 {url}（原样）或 {urlenc}（URL 编码）占位符。
@@ -453,6 +460,8 @@ async function fetchFeed() {
     const idm = /<id>tag:github\.com,2008:Repository\/\d+\/([^<]+)<\/id>/.exec(e);
     if (!idm) continue;
     const tag = idm[1].trim();
+    // 预编译原生库这类非版本 tag 不参与更新比较
+    if (!isAppTag(tag)) continue;
     const version = tag.replace(/^v/i, '');
     const link = /<link[^>]*href="([^"]+)"/.exec(e);
     const notes = /<content[^>]*>([\s\S]*?)<\/content>/.exec(e);
@@ -516,7 +525,7 @@ async function fetchBeta() {
   const body = await net.getText(API_LIST, { timeout: 12000, cookie: false });
   const list = JSON.parse(body);
   if (!Array.isArray(list)) throw new Error('releases list unavailable');
-  const betas = list.filter((r) => r.prerelease || /-beta\./i.test(r.tag_name || ''));
+  const betas = list.filter((r) => isAppTag(r.tag_name) && (r.prerelease || /-beta\./i.test(r.tag_name || '')));
   let best = null;
   betas.forEach((r) => {
     const v = String(r.tag_name || '').replace(/^v/i, '');
@@ -673,4 +682,4 @@ async function check({ force = false, channel = 'stable', current: clientVersion
   return data;
 }
 
-module.exports = { check, currentVersion, compare, isNewer, pickAssets, normSha, githubCandidates, githubCheckCandidates, mirrorUrl, clearCache, probeApk };
+module.exports = { check, currentVersion, compare, isNewer, isAppTag, pickAssets, normSha, githubCandidates, githubCheckCandidates, mirrorUrl, clearCache, probeApk };
