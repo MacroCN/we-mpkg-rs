@@ -1,0 +1,50 @@
+name: Publish armv7 prebuilt
+
+# 用途：android-armv7-prebuilt-v1 这个「预编译原生库」Release 只作为 armv7 流水线
+# 在 Actions 缓存未命中的兜底下载源（见 android-armv7.yml 的 Fetch armv7 prebuilt 步骤）。
+# 缓存被清理 / 过期、或 Release 附件丢失时，手动触发本工作流：从 Actions 缓存还原
+# tar.gz，校验 sha256 后重新挂到该 Release 上，让 CI 里的下载地址始终可用。
+#
+# 触发方式：Actions 页面点 Run workflow，或
+#   gh workflow run "Publish armv7 prebuilt"
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  PREBUILT_TAG: android-armv7-prebuilt-v1
+  PREBUILT_FILE: android-armv7-prebuilt-v1.tar.gz
+  PREBUILT_SHA256: 6c858f8accb5a05baf037a125e0d8d8fb7b34fcb26945bf27341640221c6579d
+
+jobs:
+  publish:
+    name: Restore & publish
+    runs-on: ubuntu-latest
+    steps:
+      - name: Restore armv7 prebuilt cache
+        uses: actions/cache/restore@v5
+        with:
+          path: .cache/armv7-prebuilt
+          key: armv7-prebuilt-v1-Linux
+          fail-on-cache-miss: true
+
+      - name: Verify checksum
+        run: |
+          set -e
+          ls -l ".cache/armv7-prebuilt/${PREBUILT_FILE}"
+          echo "${PREBUILT_SHA256}  .cache/armv7-prebuilt/${PREBUILT_FILE}" | sha256sum -c -
+
+      - name: Publish to release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          gh release view "$PREBUILT_TAG" >/dev/null 2>&1 || \
+            gh release create "$PREBUILT_TAG" \
+              --prerelease \
+              --target "$GITHUB_SHA" \
+              --title "Android armv7 预编译原生库 v1" \
+              --notes "libnode / libc++_shared / libffmpeg（armeabi-v7a）+ node 头文件，供 armv7 流水线解压到 jniLibs。"
+          gh release upload "$PREBUILT_TAG" ".cache/armv7-prebuilt/${PREBUILT_FILE}" --clobber
