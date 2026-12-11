@@ -395,7 +395,9 @@ async function fetchAndDecode(client, { appID, depotID, sha, server, timeoutMs =
   const t0 = hr();
   const timing = {};
   const out = await decodeImpl(enc, key, sha, timing);
-  noteDecode(out.length, hr() - t0, timing);
+  const cost = hr() - t0;
+  noteDecode(out.length, cost, timing);
+  await paceDecode(cost);
   return out;
 }
 
@@ -407,6 +409,53 @@ const fmtStats = { vzstd: 0, vzip: 0, other: 0 };
 // VZip 里到底是 wasm 在解还是退回了 JS —— 光看「解压 ms/MB」只能猜，这里直接记账
 const lzmaStats = { wasmChunks: 0, jsChunks: 0 };
 const DEC_LOG_BYTES = 64 * 1024 * 1024;
+
+/*
+ * 解码预算（每秒最多花多少毫秒 CPU 在解密+解压+校验上）。
+ *
+ * LZMA 解压是纯 CPU 硬成本：wasm 版在设备上 69 ms/MB ≈ 每核 14 MB/s，
+ * 已经贴着 C 实现的水平了（x86 上用 liblzma 实测 49 ms/MB，比 wasm 还慢），
+ * 再换解码器也榨不出几倍。所以「网络很快时手机发烫」这件事，只能靠别把
+ * 解码预算打满来解 —— 让下载等一等，而不是让一个大核一直 100%。
+ *
+ * 0 = 不限速（要最快速度就设 0）。默认 300 ms/s ≈ 4 MB/s 的解压吞吐，
+ * 下载期 node-main 大约三成，手机不会烫手。
+ */
+let decodeBudgetMs = 300;
+let paceOn = false; // 只有真正接管下载时才开始限速，测试与打包路径不受影响
+const paceStats = { winStart: 0, used: 0, waitedMs: 0, waits: 0 };
+
+/** 设解码预算（毫秒 CPU / 秒，0 = 不限速） */
+function setDecodeBudget(ms) {
+  const n = Number(ms);
+  decodeBudgetMs = Number.isFinite(n) && n >= 0 ? n : decodeBudgetMs;
+  paceStats.winStart = 0;
+  paceStats.used = 0;
+  return decodeBudgetMs;
+}
+
+function paceSleep(ms) {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+/** 按预算让出时间片：超过本秒预算就睡到下一窗口，把 CPU 让给界面与其它进程 */
+async function paceDecode(costMs) {
+  if (!paceOn || decodeBudgetMs <= 0) return;
+  const now = Date.now();
+  if (!paceStats.winStart || now - paceStats.winStart >= 1000) {
+    paceStats.winStart = now;
+    paceStats.used = 0;
+  }
+  paceStats.used += costMs || 0;
+  const over = paceStats.used - decodeBudgetMs;
+  if (over <= 0) return;
+  const wait = Math.min(over, 1000);
+  paceStats.waitedMs += wait;
+  paceStats.waits += 1;
+  paceStats.used = 0;
+  paceStats.winStart = Date.now() + wait;
+  await paceSleep(wait);
+}
 
 function noteDecode(bytes, ms, stages = {}) {
   decStats.bytes += bytes || 0;
@@ -422,7 +471,10 @@ function noteDecode(bytes, ms, stages = {}) {
     + `（VZstd ${fmtStats.vzstd} / VZip ${fmtStats.vzip} / 其它 ${fmtStats.other}），`
     + `主线程占用 ${(decStats.ms / 1000).toFixed(1)} s（${(decStats.ms / mb).toFixed(1)} ms/MB：`
     + `解密 ${per(decStats.aesMs)} / 解压 ${per(decStats.zstdMs)} / sha1 ${per(decStats.shaMs)}）`
-    + (fmtStats.vzip ? `\n  VZip 解码：wasm ${lzmaStats.wasmChunks} 块 / 内置 JS ${lzmaStats.jsChunks} 块` : ''));
+    + (fmtStats.vzip ? `\n  VZip 解码：wasm ${lzmaStats.wasmChunks} 块 / 内置 JS ${lzmaStats.jsChunks} 块` : '')
+    + (paceOn && decodeBudgetMs > 0
+      ? `\n  解码限速：预算 ${decodeBudgetMs} ms/s，本次让出 ${(paceStats.waitedMs / 1000).toFixed(1)} s（${paceStats.waits} 次）`
+      : ''));
   decStats.bytes = 0;
   decStats.ms = 0;
   decStats.chunks = 0;
@@ -434,11 +486,18 @@ function noteDecode(bytes, ms, stages = {}) {
   fmtStats.other = 0;
   lzmaStats.wasmChunks = 0;
   lzmaStats.jsChunks = 0;
+  paceStats.waitedMs = 0;
+  paceStats.waits = 0;
 }
 
 /** 解码统计快照（测试与诊断用） */
 function decodeStats() {
-  return { ...decStats, fmt: { ...fmtStats }, lzma: { ...lzmaStats } };
+  return {
+    ...decStats,
+    fmt: { ...fmtStats },
+    lzma: { ...lzmaStats },
+    pace: { budgetMs: decodeBudgetMs, on: paceOn, ...paceStats },
+  };
 }
 
 /** 这类错误说明「是我们自己拼的请求/解析有问题」，值得退回 steam-user 的实现再试一次 */
@@ -456,6 +515,20 @@ function shouldFallback(e) {
  * 兜底：我们自己拼的 URL / 解容器如果出了意料之外的问题（4xx、Zstd 解析报错），
  * 自动退回原来的实现跑一次并打一条日志 —— 宁可慢一点，也不要把下载彻底打断。
  */
+/** settings.json 里的 decodeBudgetMs（毫秒 CPU/秒；0 = 不限速；null = 没配） */
+function readBudgetFromSettings() {
+  try {
+    const { config } = require('./config');
+    const fs = require('fs');
+    const path = require('path');
+    const file = path.join(config.CACHE_DIR, 'settings.json');
+    const j = JSON.parse(fs.readFileSync(file, 'utf8')) || {};
+    if (j.decodeBudgetMs === undefined || j.decodeBudgetMs === null) return null;
+    const n = Number(j.decodeBudgetMs);
+    return Number.isFinite(n) && n >= 0 ? n : null;
+  } catch { return null; }
+}
+
 function install(client) {
   if (!client || client.__fastChunk) return client;
   if (typeof client.downloadChunk !== 'function') {
@@ -482,7 +555,17 @@ function install(client) {
     return run.then((chunk) => ({ chunk }));
   };
   client.__fastChunk = true;
-  console.log('  分块取数：已接管（自建收包，预分配 Buffer + 复用 zstd 解码器）');
+  // 限速只在真机接管下载时打开：预算来自 settings.json（解码器转成毫秒 CPU/秒），
+  // 环境变量 WE_MPKG_DECODE_BUDGET 可覆盖，0 = 不限速。
+  const fromSettings = readBudgetFromSettings();
+  if (fromSettings !== null) decodeBudgetMs = fromSettings;
+  const fromEnv = process.env.WE_MPKG_DECODE_BUDGET;
+  if (fromEnv !== undefined && fromEnv !== '') setDecodeBudget(fromEnv);
+  paceOn = true;
+  console.log('  分块取数：已接管（自建收包，预分配 Buffer + 复用 zstd 解码器）'
+    + (decodeBudgetMs > 0
+      ? `；解码限速 ${decodeBudgetMs} ms/s（约 ${(decodeBudgetMs / 70).toFixed(1)} MB/s，settings.json 里 decodeBudgetMs: 0 可关掉）`
+      : '；解码不限速'));
   return client;
 }
 
@@ -511,8 +594,11 @@ module.exports = {
   install, fetchAndDecode, fetchEncrypted, depotKey, clearKeyCache, decodeStats,
   // 解容器（VZstd / VZip）单独导出，测试可以直接喂真实容器字节
   unzip, unzipVzip, unzipZstd,
+  setDecodeBudget,
   // 测试注入（生产代码不调用）
   __setFetchImpl: (fn) => { fetchImpl = fn || fetchEncrypted; },
   __setDecodeImpl: (fn) => { decodeImpl = fn || defaultDecode; },
   __setLzmaWasm: (on) => { lzmaWasmState = on ? 0 : -1; lzmaWasmMod = null; },
+  __setPaceOn: (on) => { paceOn = !!on; },
+  __paceDecode: paceDecode,
 };

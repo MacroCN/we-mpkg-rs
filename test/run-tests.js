@@ -5062,6 +5062,27 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     assert.strictEqual(r.js, 0);
   });
 
+  await testAsync('解码限速：超预算的块会让出时间，0 表示不限速', async () => {
+    const chunkfetch = require('../src/chunkfetch');
+    const keep = chunkfetch.decodeStats().pace.budgetMs;
+    chunkfetch.__setPaceOn(true);
+    chunkfetch.setDecodeBudget(50);
+    const t0 = Date.now();
+    for (const cost of [40, 40, 40]) await chunkfetch.__paceDecode(cost); // eslint-disable-line no-await-in-loop
+    const spent = Date.now() - t0;
+    const st = chunkfetch.decodeStats().pace;
+    assert.ok(st.waits >= 1, '超预算后应当让出一次');
+    assert.ok(st.waitedMs >= 20, `让出时间太短：${st.waitedMs} ms`);
+    assert.ok(spent >= 20, `总耗时太短：${spent} ms`);
+
+    chunkfetch.setDecodeBudget(0);
+    const t1 = Date.now();
+    for (const cost of [40, 40, 40]) await chunkfetch.__paceDecode(cost); // eslint-disable-line no-await-in-loop
+    assert.ok(Date.now() - t1 < 20, '不限速时不该等待');
+    chunkfetch.__setPaceOn(false);
+    chunkfetch.setDecodeBudget(keep);
+  });
+
   await testAsync('线程 CPU 采样：能读到本进程的线程与名字', async () => {
     const threadstat = require('../src/threadstat');
     threadstat.stop();

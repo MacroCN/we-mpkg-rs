@@ -385,4 +385,5 @@ function tempDir(prefix = 'run') {
 
 module.exports = { config, ensureDirs, tempDir, env, os, setOutputDir, setProxy, normalizeProxy, DEFAULT_OUTPUT_DIR, systemProxyFromNet, systemNetInfo, effectiveProxy, uiToken, assertOutputDirAllowed,
   DEFAULT_GITHUB_MIRRORS, normalizeGithubMirrors, effectiveGithubMirrors, setGithubMirrors,
+  readSettings, writeSettings,
 };

@@ -387,6 +387,16 @@ const server = http.createServer(async (req, res) => {
             // 已连接的 Steam 客户端还带着旧代理，下次下载前重建
             try { getPackJob().resetSharedClient(); } catch { /* ignore */ }
           }
+          if (body.decodeBudgetMs !== undefined) {
+            // 解码预算：每秒最多花多少毫秒 CPU 在解密/解压/sha1 上，0 = 不限速。
+            // 这是「网络很快但手机发烫」唯一的有效旋钮（LZMA 解压 69 ms/MB 是硬成本）。
+            const n = Number(body.decodeBudgetMs);
+            if (!Number.isFinite(n) || n < 0 || n > 2000) {
+              return json(res, 400, { ok: false, error: '解码预算要在 0~2000 之间（毫秒/秒）' });
+            }
+            out.decodeBudgetMs = configMod.writeSettings({ decodeBudgetMs: Math.round(n) }).decodeBudgetMs;
+            try { require('./chunkfetch').setDecodeBudget(out.decodeBudgetMs); } catch { /* ignore */ }
+          }
           if (body.githubMirrors !== undefined) {
             out.githubMirrors = configMod.setGithubMirrors(body.githubMirrors);
             // 下一次检查必须重新解析附件候选，不能沿用旧加速地址的缓存
@@ -412,6 +422,13 @@ const server = http.createServer(async (req, res) => {
         effectiveGithubMirrors: configMod.effectiveGithubMirrors(),
         accountName: token ? token.accountName || null : null,
         hasToken: !!token,
+        // 解码限速：0 = 不限速；不写就是默认值（见 chunkfetch 的 decodeBudgetMs）
+        decodeBudgetMs: (() => {
+          try {
+            const { decodeStats } = require('./chunkfetch');
+            return decodeStats().pace.budgetMs;
+          } catch { return null; }
+        })(),
         platform: `${process.platform}/${process.arch}`,
         engine: ENGINE_NAME || 'none',
       });
