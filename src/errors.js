@@ -49,6 +49,9 @@ const TEXT_HINTS = [
   [/RateLimit|rate limit|too many|请求太频繁|429/i, ERESULT_TEXT[84]],
   [/\b(?:ban|banned)\b|封禁/i, ERESULT_TEXT[50]],
   [/ENOENT|no such file/i, '文件不存在，可能是内容已下架或缓存被清理'],
+  // 这句是 Node 的 TLS 建链阶段报错，九成是本地网络（加速器/VPN/MTU）而不是 Steam 挂了
+  [/secure TLS connection was established|EPROTO|SSL routines/i,
+    'TLS 握手被中断：加速器/VPN 没接管这个域名，或链路 MTU 过大。换个加速节点、重连一次加速器再试（本应用已优先走 IPv4）'],
 ];
 
 function rawText(e) {

@@ -5256,6 +5256,43 @@ test('saveToken replace：换账号不继承旧账号名', () => {
   });
 
 
+  test('出网地址族：默认只走 IPv4，WE_MPKG_IPV6=1 才放开双栈（VPN 的 IPv6 黑洞）', () => {
+    const netpref = require('../src/netpref');
+    const old = process.env.WE_MPKG_IPV6;
+    try {
+      delete process.env.WE_MPKG_IPV6;
+      assert.strictEqual(netpref.family(), 4, '默认必须是 IPv4：安卓加速器常把 IPv6 黑洞化');
+      process.env.WE_MPKG_IPV6 = '1';
+      assert.strictEqual(netpref.family(), 0, 'WE_MPKG_IPV6=1 要恢复双栈');
+      process.env.WE_MPKG_IPV6 = '0';
+      assert.strictEqual(netpref.family(), 4);
+    } finally {
+      if (old === undefined) delete process.env.WE_MPKG_IPV6; else process.env.WE_MPKG_IPV6 = old;
+    }
+    // IP 字面量不能被改写：用户/配置里写死 IPv6 就要按 IPv6 走
+    const v6 = netpref.withFamily({ hostname: '2606:4700::1', port: 443 });
+    assert.strictEqual(v6.family, undefined);
+    // 已有 family 的选项不覆盖
+    assert.strictEqual(netpref.withFamily({ hostname: 'x.example', family: 6 }).family, 6);
+    // 主机名补默认族，且不改原对象
+    const src = { hostname: 'cache1-tyo3.steamcontent.com', port: 443 };
+    assert.strictEqual(netpref.withFamily(src).family, 4);
+    assert.strictEqual(src.family, undefined);
+  });
+
+  test('TLS 握手被断开：必须翻成「本地网络」的提示，而不是像 Steam 挂了', () => {
+    const netpref = require('../src/netpref');
+    const errors = require('../src/errors');
+    const e = new Error('Client network socket disconnected before secure TLS connection was established');
+    assert.ok(netpref.isTlsHandshakeDrop(e), '要能识别 TLS 握手阶段的断开');
+    assert.ok(!netpref.isTlsHandshakeDrop(new Error('HTTP 404')), '普通 HTTP 错不算');
+    const msg = errors.humanizeMessage(e);
+    assert.ok(/TLS 握手/.test(msg), `文案要指明 TLS 握手，实际：${msg}`);
+    assert.ok(/加速|MTU/.test(msg), `文案要给出可操作方向，实际：${msg}`);
+    // ECONNRESET 包着同一句话（chunkfetch 归一前的原始形态）也要命中
+    assert.ok(/TLS 握手/.test(errors.humanizeMessage(new Error('ECONNRESET: ' + e.message))));
+  });
+
   // 解码线程是 unref 的，但显式收掉更干净（也避免 CI 上留下 2 条线程的告警）
   try { require('../src/decodepool').shutdown(); } catch { /* 没有就算了 */ }
 

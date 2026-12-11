@@ -35,6 +35,8 @@ const path = require('path');
 const { config } = require('./config');
 const { warnOnce } = require('./warn');
 const mp4check = require('./mp4check');
+const netpref = require('./netpref');
+const errors = require('./errors');
 
 const VIDEO_EXT = new Set(['.mp4', '.webm', '.mkv', '.mov', '.m4v', '.avi', '.wmv']);
 const MIME = {
@@ -1215,14 +1217,20 @@ function chunkOnce(s, chunk) {
           return attempt(RETRY_BASE_MS * sameNode);
         }
         lastErr = err || new Error('内容分块校验失败（CDN 返回的数据不完整）');
-        if (s.log) s.log(`分块重试：${server.Host || '?'} 失败（${lastErr.message}），换下一台节点`);
+        // TLS 握手阶段被断开（加速器/VPN 没接管该域名、MTU 过大）看着像节点坏，
+        // 其实是本地链路问题：照样换节点重试，但别把话说成「CDN 挂了」。
+        const tlsDrop = netpref.isTlsHandshakeDrop(err);
+        if (s.log) s.log(`分块重试：${server.Host || '?'} 失败（${lastErr.message}）${tlsDrop ? '，TLS 握手被中断' : ''}，换下一台节点`);
         // 数据对不上 sha 也算这台节点这一轮不行
         if (s.picker) s.picker.fail(server, lastErr.message);
         tries += 1;
         if (tries < CHUNK_RETRY) return attempt(retryDelay(tries));
         if (s.log) s.log(`分块彻底失败：${lastErr && lastErr.message}${lastErr && lastErr.eresult !== undefined ? ' EResult=' + lastErr.eresult : ''}`);
         diagnose(s).catch(() => {});
-        reject(lastErr);
+        // 直接给玩家看人话：原始报错是给日志的
+        const shown = new Error(errors.humanizeMessage(lastErr));
+        shown.code = lastErr.code || (tlsDrop ? 'TLS_DROP' : undefined);
+        reject(shown);
       });
     };
     attempt(0);

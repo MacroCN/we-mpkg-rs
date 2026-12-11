@@ -12,6 +12,7 @@ const fs = require('fs');
 const path = require('path');
 const { config, effectiveProxy } = require('./config');
 const guard = require('./guard');
+const { withFamily } = require('./netpref');
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
 
@@ -224,40 +225,41 @@ function requestOnce(urlStr, opts, proxy) {
 
     if (!proxy) {
       const mod = isHttps ? https : http;
-      send(mod.request({
+      // family：安卓 VPN/加速器的 IPv6 常被黑洞，握手阶段就被 RST（见 netpref.js）
+      send(mod.request(withFamily({
         protocol: u.protocol,
         hostname: u.hostname,
         port: u.port || (isHttps ? 443 : 80),
         path: u.pathname + u.search,
         method: opts.method || 'GET',
         headers,
-      }, onResponse));
+      }), onResponse));
       return;
     }
 
     if (!isHttps) {
       const h = Object.assign({}, headers);
       if (proxy.auth) h['Proxy-Authorization'] = proxy.auth;
-      send(http.request({
+      send(http.request(withFamily({
         hostname: proxy.hostname,
         port: proxy.port,
         method: opts.method || 'GET',
         path: `${u.protocol}//${u.hostname}${u.port ? ':' + u.port : ''}${u.pathname}${u.search}`,
         headers: h,
-      }, onResponse));
+      }), onResponse));
       return;
     }
 
     // https over HTTP proxy: CONNECT 隧道
     const connectHeaders = { Host: `${u.hostname}:${u.port || 443}` };
     if (proxy.auth) connectHeaders['Proxy-Authorization'] = proxy.auth;
-    const connectReq = http.request({
+    const connectReq = http.request(withFamily({
       hostname: proxy.hostname,
       port: proxy.port,
       method: 'CONNECT',
       path: `${u.hostname}:${u.port || 443}`,
       headers: connectHeaders,
-    });
+    }));
     active = connectReq;
     connectReq.setTimeout(timeout, () => connectReq.destroy(new Error('Proxy CONNECT timeout')));
     connectReq.on('error', fail);

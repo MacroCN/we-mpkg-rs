@@ -23,6 +23,7 @@ const CdnCompression = require('steam-user/components/cdn_compression');
 const { warnOnce } = require('./warn');
 const vzip = require('./vzip');
 const vzstd = require('./vzstd');
+const { withFamily } = require('./netpref');
 
 const IDLE_TIMEOUT_MS = 10 * 1000;
 const KEY_TTL_MS = 10 * 60 * 1000;
@@ -124,7 +125,9 @@ function fetchEncrypted({ depotID, sha, server, token = '', idleTimeoutMs = IDLE
       }, idleTimeoutMs);
     };
     try {
-      req = mod.request({
+      // family 见 netpref.js：安卓 VPN/加速器里 IPv6 常被黑洞，
+      // 表现为 TLS 握手阶段被断开（不是 CDN 的问题）。
+      req = mod.request(withFamily({
         hostname: host,
         port,
         path,
@@ -137,7 +140,7 @@ function fetchEncrypted({ depotID, sha, server, token = '', idleTimeoutMs = IDLE
           'Accept-Charset': 'ISO-8859-1,utf-8,*;q=0.7',
           'User-Agent': 'Valve/Steam HTTP Client 1.0',
         },
-      }, (res) => {
+      }), (res) => {
         if (res.statusCode !== 200) {
           res.resume();
           done(new Error('HTTP ' + res.statusCode));
