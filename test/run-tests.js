@@ -2417,6 +2417,20 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
       assert.strictEqual(u.isAppTag(good), true, `应识别为版本号：${good}`);
     }
   });
+  test('releases/latest 页面解析：非版本 tag 要挡住', () => {
+    const u = require('../src/update');
+    const page = (tag) => `<html><head><meta property="og:url" content="https://github.com/MacroCN/we-mpkg-rs/releases/tag/${tag}"></head></html>`;
+    const ok = u.parseStableHtml(page('v3.2.26'));
+    assert.strictEqual(ok.tag, 'v3.2.26');
+    assert.strictEqual(ok.version, '3.2.26');
+    assert.strictEqual(ok.prerelease, false);
+    // 预编译库被误标成正式 Release 时，releases/latest 会 302 到它的 tag 页
+    assert.throws(() => u.parseStableHtml(page('android-node-prebuilt-v2')), /不是应用版本/);
+    assert.throws(() => u.parseStableHtml(page('android-armv7-prebuilt-v1')), /不是应用版本/);
+    // 页面结构变了（没有 og:url）也要明确报错，而不是拿空 tag 往下走
+    assert.throws(() => u.parseStableHtml('<html></html>'), /没解析到版本号/);
+  });
+
   test('GitHub 加速地址：默认模板、自定义与候选顺序', () => {
     const cfg = require('../src/config');
     const u = require('../src/update');

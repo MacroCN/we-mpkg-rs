@@ -493,16 +493,14 @@ function newest(list) {
  * 之所以不能用 atom：release feed 只给最近 10 条，beta 发多了正式版会被挤出去，
  * 然后稳定通道就查不到任何正式版（表现为「未检测到更新」）。
  */
-async function fetchStableHtml() {
-  const html = await getGithubTextPreferDirect(
-    `https://github.com/${OWNER}/${REPO}/releases/latest`,
-    { timeout: 15000, cookie: false },
-    (text) => /<meta property="og:url" content="[^"]*\/releases\/tag\//.test(text),
-    githubCheckCandidates,
-  );
-  const m = /<meta property="og:url" content="[^"]*\/releases\/tag\/([^"\/]+)"/.exec(html);
+function parseStableHtml(html) {
+  const m = /<meta property="og:url" content="[^"]*\/releases\/tag\/([^"\/]+)"/.exec(String(html || ''));
   if (!m) throw new Error('releases/latest 页面里没解析到版本号');
   const tag = m[1];
+  // releases/latest 只会 302 到正式版，预编译原生库那类 tag 现在是 prerelease 进不来；
+  // 但万一以后谁把它们标成正式 Release，这条路径就会把 android-node-prebuilt-v2
+  // 当成「最新版本」推进稳定通道。这里按 tag 形态再挡一道。
+  if (!isAppTag(tag)) throw new Error(`releases/latest 指向的不是应用版本 tag（${tag}）`);
   const version = tag.replace(/^v/i, '');
   return {
     tag,
@@ -516,9 +514,21 @@ async function fetchStableHtml() {
   };
 }
 
+async function fetchStableHtml() {
+  const html = await getGithubTextPreferDirect(
+    `https://github.com/${OWNER}/${REPO}/releases/latest`,
+    { timeout: 15000, cookie: false },
+    (text) => /<meta property="og:url" content="[^"]*\/releases\/tag\//.test(text),
+    githubCheckCandidates,
+  );
+  return parseStableHtml(html);
+}
+
 async function fetchStable() {
   const body = await net.getText(API_LATEST, { timeout: 12000, cookie: false });
-  return toRelease(JSON.parse(body));
+  const rel = toRelease(JSON.parse(body));
+  if (!isAppTag(rel.tag)) throw new Error(`releases/latest 不是应用版本（${rel.tag}）`);
+  return rel;
 }
 
 async function fetchBeta() {
@@ -640,6 +650,13 @@ async function check({ force = false, channel = 'stable', current: clientVersion
   if (ch === 'stable' && !stableLatest && release) stableLatest = release.version;
   if (ch === 'beta' && !betaLatest && release) betaLatest = release.version;
 
+  // 兜底：atom 已在解析时过滤，html / API 两条 latest 路径各自也挡了一道，
+  // 这里再统一收口一次，避免以后新增取数路径时漏掉预编译库那种 tag
+  if (release && !isAppTag(release.tag)) {
+    error = error || `最新 Release（${release.tag}）不是应用版本`;
+    release = null;
+  }
+
   // atom 分支的附件名是按规则猜的，探一次确认真实存在、体积像 APK 的那个，
   // 避免把另一个 ABI 的包（或 404 链接）推给用户
   if (release && release.assets) {
@@ -682,4 +699,4 @@ async function check({ force = false, channel = 'stable', current: clientVersion
   return data;
 }
 
-module.exports = { check, currentVersion, compare, isNewer, isAppTag, pickAssets, normSha, githubCandidates, githubCheckCandidates, mirrorUrl, clearCache, probeApk };
+module.exports = { check, currentVersion, compare, isNewer, isAppTag, parseStableHtml, pickAssets, normSha, githubCandidates, githubCheckCandidates, mirrorUrl, clearCache, probeApk };
