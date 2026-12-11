@@ -139,7 +139,7 @@ async function unzipVzipAsync(data) {
   if (pool.available()) {
     try {
       const r = await pool.decodeVzip(data);
-      lastCostMs = r.ms;
+      lastCostMs = Number((r.ms && r.ms.total) || 0);
       return r.out;
     } catch (e) {
       if (e && e.badChunk) throw e;      // 数据本身不对，换线程也一样

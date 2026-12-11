@@ -252,14 +252,31 @@ async function defaultDecode(enc, key, sha, timing) {
       // 这些 CPU 不在主线程，但发热照样算在账上（限速按 offMain 扣）
       const ms = r.ms || {};
       t.offMain = (t.offMain || 0) + (Number(ms.total) || 0);
-      if (wantSha && r.sha1 !== wantSha) {
-        const e = new Error(`分块 hash 不一致：${wantSha.slice(0, 10)}…（得到 ${String(r.sha1).slice(0, 10)}…）`);
-        e.badChunk = true;
-        throw e;
+      // 主线程上确实做过的事：结构化克隆的收发拷贝（几百微秒级）
+      t.ipc = (t.ipc || 0) + (Number(r.mainMs) || 0);
+      if (r.out) {
+        // VZip：线程里已解好并算过 sha1，这里只比对
+        if (wantSha && r.sha1 !== wantSha) {
+          const e = new Error(`分块 hash 不一致：${wantSha.slice(0, 10)}…（得到 ${String(r.sha1).slice(0, 10)}…）`);
+          e.badChunk = true;
+          throw e;
+        }
+        return r.out;
       }
-      if (r.out) return r.out;                 // VZip：线程里已经解好
-      // 其它容器（VZstd / ZIP）：解密已完成，主线程只需解容器（本来只要 1~3 ms/MB）
-      return await unzip(r.plain, { noPool: true });
+      // 其它容器（VZstd / ZIP）：解密在线程里做完了，主线程只需解容器（本来只要 1~3 ms/MB），
+      // 解完再按 plaintext 算 sha1 —— 线程里拿到的是压缩数据，那边算的校验和没法用。
+      const t2 = hr();
+      const out2 = await unzip(r.plain, { noPool: true });
+      t.zstd = (t.zstd || 0) + (hr() - t2);
+      if (wantSha) {
+        const got = crypto.createHash('sha1').update(out2).digest('hex');
+        if (got !== wantSha) {
+          const e = new Error(`分块 hash 不一致：${wantSha.slice(0, 10)}…（得到 ${got.slice(0, 10)}…）`);
+          e.badChunk = true;
+          throw e;
+        }
+      }
+      return out2;
     } catch (e) {
       if (e && e.badChunk) throw e;            // 数据本身不对，换回主线程也一样
       warnOnce('decode.pool', '解码线程处理失败，本块改在主线程解', e);
@@ -269,7 +286,8 @@ async function defaultDecode(enc, key, sha, timing) {
   const t0 = hr();
   const plain = SteamCrypto.symmetricDecrypt(enc, key);
   const t1 = hr();
-  const out = await unzip(plain, { noPool: !pool.available() });
+  // 走到这里说明线程没接（或刚失败）：别再把块丢回线程池绕一圈
+  const out = await unzip(plain, { noPool: true });
   const t2 = hr();
   if (wantSha) {
     const got = crypto.createHash('sha1').update(out).digest('hex');
@@ -319,8 +337,14 @@ async function fetchAndDecode(client, { appID, depotID, sha, server, timeoutMs =
   const timing = {};
   const out = await decodeImpl(enc, key, sha, timing);
   const cost = hr() - t0;
-  noteDecode(out.length, cost, timing);
-  await paceDecode(cost + (timing.offMain || 0));
+  // 「主线程占用」只该算主线程真正被占住的时间：线程池解的那几十毫秒是等待，不是占用。
+  const segMs = (timing.aes || 0) + (timing.zstd || 0) + (timing.sha || 0) + (timing.ipc || 0);
+  const mainMs = (timing.offMain || 0) > 0 ? segMs : cost;
+  noteDecode(out.length, mainMs, timing);
+  // 限速按「真正烧掉的 CPU」扣：线程里花的（offMain）+ 主线程上花的（解密/解压/sha1）。
+  // 不能把主线程的「等线程」墙钟也加上，那样会把吞吐砍半。
+  const cpu = (timing.aes || 0) + (timing.zstd || 0) + (timing.sha || 0) + (timing.offMain || 0);
+  await paceDecode(cpu || cost);
   return out;
 }
 

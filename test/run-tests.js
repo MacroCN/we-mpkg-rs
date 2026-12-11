@@ -5093,6 +5093,34 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     assert.ok(bad && bad.badChunk === true, 'sha1 不符必须作为坏块抛出');
   });
 
+  await testAsync('解码线程：非 VZip 分块（ZIP）不能被误判成坏块，sha1 按解压后的明文算', async () => {
+    let pool;
+    try { pool = require('../src/decodepool'); } catch { return; }
+    const SteamCrypto = require('@doctormckay/steam-crypto');
+    const crypto = require('crypto');
+    const AdmZip = require('adm-zip');
+    const chunkfetch = require('../src/chunkfetch');
+
+    const key = crypto.randomBytes(32);
+    const raw = Buffer.from(Array.from({ length: 40000 }, (_, i) => (i * 17) % 251));
+    const sha = crypto.createHash('sha1').update(raw).digest('hex');
+    const zip = new AdmZip();
+    zip.addFile('chunk', raw);
+    const frame = zip.toBuffer();
+    const enc = SteamCrypto.symmetricEncrypt(frame, key);
+
+    const timing = {};
+    const out = await chunkfetch.__decodeForTest(enc, key, sha, timing);
+    assert.strictEqual(Buffer.compare(out, raw), 0, 'ZIP 分块解出来的内容不一致');
+    assert.ok(timing.zstd > 0, 'ZIP 容器应当由主线程解、并记在 zstd 段上');
+    assert.ok(timing.aes === undefined, 'AES 在线程里做，主线程不该再记 aes');
+
+    // 坏块仍必须被拦住（此时 sha1 是主线程解完容器后算的）
+    let bad = null;
+    try { await chunkfetch.__decodeForTest(enc, key, 'cd'.repeat(20), {}); } catch (e) { bad = e; }
+    assert.ok(bad && bad.badChunk === true, 'ZIP 分块的坏块也要被 sha1 拦住');
+  });
+
   await testAsync('解码线程：能起、能解，结果与同步解逐字节一致', async () => {
     let pool;
     try { pool = require('../src/decodepool'); } catch { return; }

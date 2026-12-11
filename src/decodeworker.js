@@ -49,8 +49,10 @@ parentPort.on('message', (msg) => {
     }
     const t2 = hr();
 
-    const final = out || plain;
-    const sha1 = crypto.createHash('sha1').update(final).digest('hex');
+    // 只有 VZip 才有「最终明文」可校验；其它容器这里拿到的还是压缩过的字节，
+    // 算出来的 sha1 和 manifest 里的 sha 根本不是一个东西 —— 那种情况留空，
+    // 由主线程解完容器再算（否则每一块 VZstd 都会被误判成坏块）。
+    const sha1 = out && msg.sha ? crypto.createHash('sha1').update(out).digest('hex') : '';
     const t3 = hr();
 
     parentPort.postMessage({
