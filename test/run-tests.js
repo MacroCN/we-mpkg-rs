@@ -1,0 +1,4799 @@
+'use strict';
+/**
+ * 离线自检：不依赖 Steam 网络，用合成数据验证
+ *   - PKG/MPKG 容器读写
+ *   - 解包 / 打包 / 参考文件替换
+ *   - 创意工坊页面 HTML 解析
+ *   - 完整流水线（模拟的工坊目录 -> mpkg）
+ */
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const assert = require('assert');
+const zlib = require('zlib');
+const crypto = require('crypto');
+
+const pkgformat = require('../src/pkgformat');
+const packer = require('../src/pack');
+const workshop = require('../src/workshop');
+const tex = require('../src/tex');
+const videoUtil = require('../src/video');
+const { redactProxy } = require('../src/server');
+
+let passed = 0;
+let failed = 0;
+let skipped = 0;
+const failures = [];
+
+/** 测试用：NUL 结尾字符串 */
+function sstr(s) {
+  const b = Buffer.from(s, 'latin1');
+  return Buffer.concat([b, Buffer.from([0])]);
+}
+/** 测试用：int32 小端 */
+function i32Buf(n) {
+  const b = Buffer.alloc(4);
+  b.writeInt32LE(Math.trunc(n), 0);
+  return b;
+}
+
+function test(name, fn) {
+  if (fn && fn.constructor && fn.constructor.name === 'AsyncFunction') {
+    failed++;
+    const error = new Error('async 用例必须用 await testAsync(...)，否则失败不会被统计');
+    failures.push({ name, error });
+    console.log(`  ✘ ${name}\n      ${error.message}`);
+    return;
+  }
+  try {
+    fn();
+    passed++;
+    console.log(`  ✔ ${name}`);
+  } catch (e) {
+    failed++;
+    failures.push({ name, error: e });
+    console.log(`  ✘ ${name}\n      ${e.message}`);
+  }
+}
+
+function tmp(name) {
+  const dir = path.join(os.tmpdir(), `wempkg-test-${name}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`);
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+/**
+ * 造一个容器文件（JS 容器实现 3.0.5 已删，这里统一走引擎 pkg-pack）。
+ * 返回写好的文件路径；entries 里的路径必须是安全的相对路径。
+ */
+function buildPkgFile(entries, magic = pkgformat.MAGIC_MOBILE) {
+  const src = tmp('pkgbuild');
+  for (const e of entries) {
+    const f = path.join(src, e.path);
+    fs.mkdirSync(path.dirname(f), { recursive: true });
+    fs.writeFileSync(f, e.data);
+  }
+  const out = path.join(tmp('pkgout'), 'out.mpkg');
+  require('../src/rusttex').pkgPack(src, out, { magic });
+  return out;
+}
+
+function makeScenePkg() {
+  return fs.readFileSync(buildPkgFile([
+    { path: 'scene.json', data: Buffer.from('{"camera":{"fov":50},"objects":[]}') },
+    { path: 'materials/particle.json', data: Buffer.from('{"passes":[]}') },
+    { path: 'textures/背景.tex', data: Buffer.from('\u0000TEXV0005TEXI0001fake-tex-bytes') },
+    { path: 'shaders/common.frag', data: Buffer.from('// pc shader') },
+    { path: 'models/plane.json', data: Buffer.from('{"sprites":[]}') },
+  ], pkgformat.MAGIC_PC));
+}
+
+function makeItemDir() {
+  const dir = tmp('item');
+  fs.writeFileSync(path.join(dir, 'project.json'), JSON.stringify({
+    type: 'scene',
+    file: 'scene.pkg',
+    title: 'Test Scene Wallpaper',
+    workshopid: '123456789',
+    general: { properties: {} },
+  }, null, 2));
+  fs.writeFileSync(path.join(dir, 'scene.pkg'), makeScenePkg());
+  fs.writeFileSync(path.join(dir, 'preview.jpg'), Buffer.from([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3]));
+  return dir;
+}
+
+console.log('\n[1] 容器读写');
+
+test('公开代理地址时移除用户名和密码', () => {
+  const display = redactProxy('http://user:secret@127.0.0.1:8080;https=user2:secret2@proxy.example:8443');
+  assert.strictEqual(display, '127.0.0.1:8080;https=proxy.example:8443');
+  assert.ok(!display.includes('secret'));
+});
+
+test('打包 -> 目录表 -> 解包 往返一致（含中文路径）', () => {
+  const rt = require('../src/rusttex');
+  const entries = [
+    { path: 'project.json', data: Buffer.from('{"type":"video"}') },
+    { path: 'materials/材质.json', data: Buffer.alloc(1024, 7) },
+    { path: 'textures/a.tex', data: Buffer.alloc(333, 9) },
+  ];
+  const file = buildPkgFile(entries);
+  const parsed = rt.pkgList(file);
+  assert.strictEqual(parsed.magic, pkgformat.MAGIC_MOBILE);
+  assert.strictEqual(parsed.entryCount, 3);
+  assert.deepStrictEqual(parsed.entries.map((e) => e.path), entries.map((e) => e.path));
+  for (let i = 0; i < entries.length; i++) {
+    assert.strictEqual(parsed.entries[i].length, entries[i].data.length);
+    assert.deepStrictEqual(rt.pkgRead(file, i), entries[i].data);
+  }
+});
+
+test('offset/length 指向正确数据', () => {
+  const rt = require('../src/rusttex');
+  const file = buildPkgFile([
+    { path: 'a', data: Buffer.from('AAA') },
+    { path: 'b', data: Buffer.from('BB') },
+  ], pkgformat.MAGIC_PC);
+  const parsed = rt.pkgList(file);
+  assert.strictEqual(parsed.entries[0].offset, 0);
+  assert.strictEqual(parsed.entries[1].offset, 3);
+  assert.strictEqual(rt.pkgRead(file, 'a').toString(), 'AAA');
+});
+
+test('非法 magic 会被拒绝', () => {
+  const rt = require('../src/rusttex');
+  const head = Buffer.alloc(4);
+  head.writeInt32LE(5, 0);
+  const bad = path.join(tmp('badpkg'), 'bad.pkg');
+  fs.writeFileSync(bad, Buffer.concat([head, Buffer.from('HELLO')]));
+  assert.throws(() => rt.pkgList(bad), /magic/);
+});
+
+test('Rust pkg-pack 与冻结的容器基准逐字节一致', () => {
+  const rt = require('../src/rusttex');
+  assert.ok(rt.available(), '容器测试需要 rust-tex 引擎');
+  // 基准由 3.0.4 的 JS 实现生成后冻结（见 test/golden/container/），
+  // 不允许拿 Rust 自己的输出重生成，否则就变成自证循环
+  const dir = path.join(__dirname, 'golden', 'container', 'pack-src');
+  const out = path.join(tmp('fixturepack'), 'out.mpkg');
+  const res = rt.pkgPack(dir, out, { magic: pkgformat.MAGIC_MOBILE });
+  const expected = fs.readFileSync(path.join(__dirname, 'golden', 'container', 'pack-expected.mpkg'));
+  assert.ok(Buffer.compare(fs.readFileSync(out), expected) === 0, 'Rust 容器输出与冻结基准不一致');
+  assert.strictEqual(res.entries[0].path, 'project.json');
+});
+
+test('Rust pkg-list 与冻结的目录表一致', () => {
+  const rt = require('../src/rusttex');
+  const base = path.join(__dirname, 'golden', 'container');
+  const expected = JSON.parse(fs.readFileSync(path.join(base, 'list-expected.json'), 'utf8'));
+  const rust = rt.pkgList(path.join(base, 'pack-expected.mpkg'));
+  assert.strictEqual(rust.magic, expected.magic);
+  assert.strictEqual(rust.dataStart, expected.dataStart);
+  assert.deepStrictEqual(
+    rust.entries.map((e) => [e.path, e.offset, e.length]),
+    expected.entries.map((e) => [e.path, e.offset, e.length]),
+  );
+});
+
+test('Rust pkg-convert 逐条与 JS convertTexBuffer 一致，magic 换成手机版', () => {
+  const rt = require('../src/rusttex');
+  const texlib = require('../src/tex');
+  const g = path.join(__dirname, 'golden', 'format');
+  const srcTex = fs.readFileSync(path.join(g, 'tex-convert-dxt1-4x4', 'in.bin'));
+  const pngTex = fs.readFileSync(path.join(g, 'tex-convert-png-passthrough-16x16', 'in.bin'));
+  const dir = tmp('rustconvert');
+  const outPath = path.join(dir, 'out.mpkg');
+  const inPath = buildPkgFile([
+    { path: 'materials/方块.tex', data: srcTex },
+    { path: 'materials/直通.tex', data: pngTex },
+    { path: 'project.json', data: Buffer.from('{"type":"scene"}') },
+  ], pkgformat.MAGIC_PC);
+  const info = rt.pkgConvert(inPath, outPath, { magic: pkgformat.MAGIC_MOBILE });
+  assert.strictEqual(info.texConverted, 2);
+  const before = rt.pkgList(inPath);
+  const after = rt.pkgList(outPath);
+  assert.strictEqual(after.magic, pkgformat.MAGIC_MOBILE);
+  assert.deepStrictEqual(after.entries.map((e) => e.path), before.entries.map((e) => e.path));
+  const expectDxt = texlib.convertTexBuffer(srcTex, { relPath: 'materials/方块.tex' }).bytes;
+  const expectPng = texlib.convertTexBuffer(pngTex, { relPath: 'materials/直通.tex' }).bytes;
+  assert.ok(Buffer.compare(rt.pkgRead(outPath, 'materials/方块.tex'), expectDxt) === 0, 'DXT 条目与 JS 产物不一致');
+  assert.ok(Buffer.compare(rt.pkgRead(outPath, 'materials/直通.tex'), expectPng) === 0, '直通图条目与 JS 产物不一致');
+  assert.strictEqual(rt.pkgRead(outPath, 'project.json').toString(), '{"type":"scene"}');
+});
+
+test('JS 侧不再有容器实现（只剩常量与路径工具）', () => {
+  const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'pkgformat.js'), 'utf8');
+  for (const banned of ['buildPkg', 'parsePkg', 'openPkg', 'extractPkg', 'packDirToBuffer', 'readSizedString']) {
+    assert.ok(!src.includes(`function ${banned}`), `pkgformat.js 不应再有 ${banned}（容器实现已进 Rust）`);
+  }
+  assert.ok(src.length < 3000, `pkgformat.js 应只剩常量与路径工具，现在是 ${src.length} 字节`);
+  const pkgformat = require('../src/pkgformat');
+  assert.deepStrictEqual(Object.keys(pkgformat).sort(), [
+    'MAGIC_MOBILE', 'MAGIC_MOBILE_VIDEO', 'MAGIC_PC', 'normalizeEntryPath', 'safeJoin',
+  ]);
+});
+
+test('Rust pkg-extract 拒绝路径穿越', () => {
+  const rt = require('../src/rusttex');
+  // evil.mpkg 是冻结样本（JS 实现时代生成），条目是 ../outside.txt 与 ..\outside.txt
+  const pkgPath = path.join(__dirname, 'golden', 'container', 'evil.mpkg');
+  const out = tmp('rustsafe');
+  assert.throws(() => rt.pkgExtract(pkgPath, out), /不安全|逃逸/);
+  assert.ok(!fs.existsSync(path.join(path.dirname(out), 'outside.txt')), '不应写到目录外');
+});
+
+test('容器 magic 只有一个出处（pkgformat），config 不再重复', () => {
+  const cfg = fs.readFileSync(path.join(__dirname, '..', 'src', 'config.js'), 'utf8');
+  assert.ok(!/PKGV0024|PKGM0020/.test(cfg), 'config.js 不应再自带容器魔数字面量');
+  const pf = fs.readFileSync(path.join(__dirname, '..', 'src', 'pkgformat.js'), 'utf8');
+  assert.strictEqual((pf.match(/'PKGV0024'/g) || []).length, 1, 'MAGIC_PC 应只定义一次');
+  assert.strictEqual((pf.match(/'PKGM0020'/g) || []).length, 1, 'MAGIC_MOBILE 应只定义一次');
+  // pickMagic 只用输出侧两个 magic，桌面 magic 不参与
+  const pk = fs.readFileSync(path.join(__dirname, '..', 'src', 'pack.js'), 'utf8');
+  const pick = pk.slice(pk.indexOf('function pickMagic'), pk.indexOf('function pickMagic') + 300);
+  assert.ok(/MAGIC_MOBILE_VIDEO/.test(pick) && /MAGIC_MOBILE/.test(pick));
+  assert.ok(!/MAGIC_PC/.test(pick), 'pickMagic 不该用到 MAGIC_PC');
+});
+
+console.log('\n[2] 解包与路径安全');
+
+test('extractPkg 写出全部条目', () => {
+  const dir = tmp('extract');
+  const pkgPath = path.join(dir, 'scene.pkg');
+  fs.writeFileSync(pkgPath, makeScenePkg());
+  const out = path.join(dir, 'out');
+  const res = require('../src/rusttex').pkgExtract(pkgPath, out);
+  assert.strictEqual(res.files.length, 5);
+  assert.ok(fs.existsSync(path.join(out, 'scene.json')));
+  assert.ok(fs.existsSync(path.join(out, 'textures', '背景.tex')));
+});
+
+test('路径穿越被拒绝', () => {
+  const pkg = { entries: [{ path: '../evil.txt', data: Buffer.from('x') }] };
+  const dir = tmp('safe');
+  assert.throws(() => pkgformat.safeJoin(dir, '../evil.txt'), /不安全|逃逸/);
+  assert.throws(() => pkgformat.safeJoin(dir, 'a/../../evil.txt'), /不安全|逃逸/);
+  void pkg;
+});
+
+console.log('\n[3] 打包');
+
+test('packDirToBuffer 把 project.json 放在最前', () => {
+  const dir = tmp('pdir');
+  fs.writeFileSync(path.join(dir, 'z.json'), '{}');
+  fs.writeFileSync(path.join(dir, 'project.json'), '{}');
+  fs.mkdirSync(path.join(dir, 'sub'));
+  fs.writeFileSync(path.join(dir, 'sub', 'a.txt'), 'a');
+  const res = require('../src/rusttex').pkgPack(dir, path.join(tmp('order'), 'o.mpkg'), { magic: pkgformat.MAGIC_MOBILE });
+  assert.strictEqual(res.entries[0].path, 'project.json');
+  assert.strictEqual(res.entries.length, 3);
+});
+
+console.log('\n[4] 参考 mpkg 替换');
+
+test('参考 mpkg 的 tex/着色器被替换，preview.gif 被补入', () => {
+  const itemDir = makeItemDir();
+  const workDir = tmp('work');
+  const prepared = packer.prepareProjectDir(itemDir, { workDir, onLog: () => {} });
+  const refPath = buildPkgFile([
+    { path: 'project.json', data: Buffer.from('{"type":"scene","title":"mobile"}') },
+    { path: 'preview.gif', data: Buffer.from('GIF89a-fake-preview') },
+    { path: 'textures/背景.tex', data: Buffer.from('\u0000TEXV0005TEXI0001mobile-etc2-tex-with-different-length') },
+    { path: 'shaders/common.frag', data: Buffer.from('// mobile shader v2') },
+  ]);
+  const stats = packer.applyReference(prepared.projectDir, refPath, () => {});
+  assert.strictEqual(stats.stats.tex, 1);
+  assert.strictEqual(stats.stats.frag, 1);
+  assert.ok(fs.existsSync(path.join(prepared.projectDir, 'preview.gif')));
+  const tex = fs.readFileSync(path.join(prepared.projectDir, 'textures', '背景.tex')).toString();
+  assert.ok(tex.includes('mobile-etc2'), 'tex 未被替换');
+});
+
+test('参考 mpkg 的路径穿越条目被跳过，不写到目录外', () => {
+  const itemDir = makeItemDir();
+  const workDir = tmp('work-escape');
+  const prepared = packer.prepareProjectDir(itemDir, { workDir, onLog: () => {} });
+  const outside = path.join(workDir, 'outside.txt');
+  fs.writeFileSync(outside, 'ORIGINAL');
+  // 恶意包用冻结样本（pkg-pack 不允许写出 .. 路径，造不出来）
+  const refPath = path.join(__dirname, 'golden', 'container', 'evil.mpkg');
+  const stats = packer.applyReference(prepared.projectDir, refPath, () => {});
+  assert.strictEqual(fs.readFileSync(outside, 'utf8'), 'ORIGINAL');
+  assert.ok(stats.warnings.some((w) => /不安全/.test(w)), '应给出跳过告警');
+});
+
+console.log('\n[5] 创意工坊页面解析');
+
+const FIXTURE = `
+<div class="workshopBrowsePagingInfo">Showing 1-2 of 12,345 entries</div>
+<div class="workshopItem" data-publishedfileid="111111111">
+  <a class="workshopItemAuthorName"><a href="https://steamcommunity.com/profiles/7656119">作者甲</a></a>
+  <img class="workshopItemPreviewImage" src="https://images.steamusercontent.com/a.jpg">
+  <div class="workshopItemTitle">星空夜景</div>
+</div>
+<div class="workshopItem" data-publishedfileid="222222222">
+  <img class="workshopItemPreviewImage" src="https://images.steamusercontent.com/b.jpg">
+  <div class="workshopItemTitle">Cyber City</div>
+</div>`;
+
+test('parseBrowseHtml 提取 id/标题/预览/总数', () => {
+  const res = workshop.parseBrowseHtml(FIXTURE);
+  assert.strictEqual(res.items.length, 2);
+  assert.strictEqual(res.items[0].id, '111111111');
+  assert.strictEqual(res.items[0].title, '星空夜景');
+  assert.strictEqual(res.items[1].title, 'Cyber City');
+  assert.ok(res.items[1].preview.includes('b.jpg'));
+  assert.strictEqual(res.total, 12345);
+});
+
+test('buildBrowseUrl 参数正确（标签过多时放弃过滤）', () => {
+  const url = workshop.buildBrowseUrl({ search: 'city night', sort: 'recent', tags: ['Scene', 'Video'], page: 2 });
+  assert.ok(url.startsWith('https://steamcommunity.com/workshop/browse/?appid=431960'));
+  assert.ok(url.includes('browsesort=mostrecent'));
+  assert.ok(url.includes('p=2'));
+  assert.ok(url.includes('searchtext=city%20night'));
+  assert.ok(url.includes('requiredtags%5B%5D=Scene'));
+  const many = workshop.buildBrowseUrl({ tags: Array.from({ length: 9 }, (_, i) => 't' + i) });
+  assert.ok(!many.includes('requiredtags'), '超过 8 个标签应放弃过滤');
+});
+
+console.log('\n[6] 新版 SSR 页面');
+
+test('SSR 页面（loaderData 嵌套 JSON 字符串）解析', () => {
+  const data = {
+    eresult: 1,
+    current_page: 1,
+    total_count: 12345,
+    results: [{
+      publishedfileid: '3841811070',
+      title: 'SSR 壁纸',
+      preview_url: 'https://images.steamusercontent.com/a.jpg',
+      file_size: '1980000',
+      time_created: 1794700000,
+      time_updated: 1794800000,
+      tags: [{ tag: 'Video', display_name: 'Video' }, { tag: 'Anime', display_name: 'Anime' }],
+    }],
+  };
+  const state = { queryCache: [{ state: { data } }] };
+  const ssr = { route: '/workshop/browse', loaderData: [JSON.stringify(state)] };
+  const page = `<!DOCTYPE html><html><head><script type="application/json" id="valve-ssr-data">${JSON.stringify(ssr)}</script></head><body></body></html>`;
+  const res = workshop.parseBrowseHtml(page);
+  assert.strictEqual(res.legacy, false);
+  assert.strictEqual(res.total, 12345);
+  assert.strictEqual(res.items.length, 1);
+  assert.strictEqual(res.items[0].title, 'SSR 壁纸');
+  assert.strictEqual(res.items[0].fileSize, 1980000);
+  assert.deepStrictEqual(res.items[0].tags, ['Video', 'Anime']);
+});
+
+console.log('\n[7] 1.3 检索与筛选');
+
+test('官方已下线的「应用」类型被剔掉', () => {
+  assert.ok(!workshop.POPULAR_TAGS.includes('Application'), 'POPULAR_TAGS 不应再有 Application');
+  assert.ok(!workshop.buildBrowseUrl({ tags: ['Application', 'Scene'] }).includes('Application'), '构造 URL 时不应带 Application');
+  assert.ok(workshop.isRemovedTag('application') && workshop.isRemovedTag('应用'));
+});
+
+const filterFixture = path.join(__dirname, '..', 'logs', 'debug', 'ws.html');
+if (!fs.existsSync(filterFixture)) {
+  skipped++;
+  console.log('  - 跳过「筛选分组解析」：缺少本地抓包夹具 logs/debug/ws.html（不进仓库）');
+} else {
+  test('筛选分组解析：Application 从类型组消失', () => {
+    const html = fs.readFileSync(filterFixture, 'utf8');
+    const groups = workshop.extractFilterGroups(html);
+    assert.ok(groups && groups.length, '应能解析出分组');
+    for (const g of groups) {
+      assert.ok(!g.tags.some((t) => workshop.isRemovedTag(t.name)), `${g.name} 组里仍有已下线标签`);
+    }
+    const type = groups.find((g) => g.name === 'Type');
+    assert.ok(type && type.tags.length >= 3, 'Type 组应保留 Scene/Video/Web');
+  });
+}
+
+test('筛选分组磁盘缓存：启动读盘，不依赖网络', () => {
+  const file = path.join(__dirname, '..', '.cache', 'filters.json');
+  const bak = fs.existsSync(file) ? fs.readFileSync(file) : null;
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify({
+      v: 1,
+      at: Date.now(),
+      labels: { groups: {}, tags: {} },
+      groups: [{ name: 'Type', element: 'checkbox', tags: [{ name: 'Scene', id: '1' }] }],
+    }));
+    assert.strictEqual(workshop.readFiltersDisk(), true, '应能从磁盘读回分组');
+    const c = workshop.getFiltersCached();
+    assert.ok(c && c.groups.length === 1 && c.groups[0].tags[0].name === 'Scene');
+  } finally {
+    // 还原现场：别把测试数据留给真实运行目录
+    if (bak) {
+      fs.writeFileSync(file, bak);
+      workshop.readFiltersDisk();
+    } else {
+      try { fs.unlinkSync(file); } catch { /* ignore */ }
+    }
+  }
+});
+
+test('内置筛选快照：无盘缓存也能出分组', () => {
+  const g = workshop.loadBuiltinFilters();
+  assert.ok(g.length >= 4, '快照至少要有 4 个分组');
+  const type = g.find((x) => x.name === 'Type');
+  assert.ok(type && type.tags.some((t) => t.name === 'Scene'), 'Type 组应含 Scene');
+  const age = g.find((x) => x.name === 'Age Rating');
+  assert.ok(age && age.tags.some((t) => t.name === 'Everyone'), 'Age Rating 组应含 Everyone');
+  const all = g.flatMap((x) => x.tags.map((t) => t.name));
+  assert.ok(!all.some((n) => workshop.isRemovedTag(n)), '快照里不应有已下线的 Application');
+  // 前端提交筛选只传 tag 名，分组归属错了也不影响请求正确性；这里只防重名/空名
+  assert.strictEqual(new Set(all).size, all.length, 'tag 不应重复');
+});
+
+test('days：trend 必须带时间窗，「全部」按 365 发', () => {
+  const url = workshop.buildBrowseUrl({ sort: 'trend', days: 90 });
+  assert.ok(url.includes('days=90'));
+  const dflt = workshop.buildBrowseUrl({ sort: 'trend' });
+  assert.ok(dflt.includes('days=365'), 'trend 不给 days（「全部」）时要补 365，不能把参数丢掉');
+  assert.ok(workshop.buildBrowseUrl({ sort: 'trend', days: 0 }).includes('days=365'));
+  assert.ok(workshop.buildBrowseUrl({ sort: 'trend', days: 1000 }).includes('days=365'), '超过 365 要夹到上限');
+  assert.strictEqual(workshop.trendDays(-3), 365);
+  assert.strictEqual(workshop.trendDays(7), 7);
+  const other = workshop.buildBrowseUrl({ sort: 'recent', days: 90 });
+  assert.ok(!other.includes('days='), '非 trend 排序不该带 days');
+});
+
+console.log('\n[8] 创意工坊登录态（账号范围）');
+
+test('从 cookie 里解析 steamID64', () => {
+  const wc = require('../src/webcookie');
+  assert.strictEqual(wc.steamIdFromCookie('steamLoginSecure=76561198000000001%7C%7CeyJhbGci; sessionid=abc'), '76561198000000001');
+  assert.strictEqual(wc.steamIdFromCookie('sessionid=abc'), '');
+  assert.strictEqual(wc.steamIdFromCookie(null), '');
+});
+
+test('登录 cookie 排在 steamCookie 最前，可置空退回匿名', () => {
+  const net = require('../src/net');
+  const before = net.steamCookie();
+  net.setLoginCookie('steamLoginSecure=76561198000000001%7C%7CDUMMY');
+  const withLogin = net.steamCookie();
+  assert.ok(withLogin.startsWith('steamLoginSecure=76561198000000001'), '登录态必须放最前');
+  assert.ok(withLogin.includes('mature_content=1'), '年龄确认等偏好 cookie 仍要保留');
+  net.setLoginCookie('');
+  assert.strictEqual(net.steamCookie(), before.replace(/^;\s*/, ''), '置空后应完全回到匿名 cookie');
+});
+
+test('缓存状态与账号一致性', () => {
+  const wc = require('../src/webcookie');
+  const s = wc.cachedStatus();
+  assert.strictEqual(typeof s.loggedIn, 'boolean');
+  assert.strictEqual(typeof s.fresh, 'boolean');
+  if (s.loggedIn) {
+    assert.ok(/^\d{17}$/.test(s.steamId), 'steamID64 应为 17 位数字');
+    assert.ok(s.at > 0);
+  }
+});
+
+// ---- 官方筛选语义：组内「或」、组间「与」、空组不过滤 ----
+test('筛选分组：空组 = 不过滤', () => {
+  const r = workshop.expandTagGroups([]);
+  assert.deepStrictEqual(r.combos, [[]]);
+  assert.strictEqual(r.truncated, false);
+});
+
+test('筛选分组：组内多选展开成「或」', () => {
+  const r = workshop.expandTagGroups([{ name: 'Genre', tags: ['Anime', 'Fantasy'] }]);
+  assert.strictEqual(r.combos.length, 2);
+  assert.deepStrictEqual(r.combos, [['Anime'], ['Fantasy']]);
+});
+
+test('筛选分组：组间是「与」（笛卡尔积）', () => {
+  const r = workshop.expandTagGroups([
+    { name: 'Genre', tags: ['Anime', 'Fantasy'] },
+    { name: 'Type', tags: ['Video', 'Scene'] },
+  ]);
+  assert.strictEqual(r.combos.length, 4);
+  assert.deepStrictEqual(r.combos, [
+    ['Anime', 'Video'], ['Anime', 'Scene'], ['Fantasy', 'Video'], ['Fantasy', 'Scene'],
+  ]);
+});
+
+test('筛选分组：去重 / 去空格 / 剔除已下线标签', () => {
+  const r = workshop.expandTagGroups([{ name: 'Genre', tags: ['Anime', 'Anime', ' Fantasy '] }]);
+  assert.deepStrictEqual(r.combos.map((c) => c[0]), ['Anime', 'Fantasy']);
+  const r2 = workshop.expandTagGroups([{ name: 'Type', tags: ['Application', 'Video'] }]);
+  assert.deepStrictEqual(r2.combos, [['Video']]);
+});
+
+test('筛选分组：组合过多退化为每组取第一个并标记 truncated', () => {
+  const r = workshop.expandTagGroups([
+    { name: 'A', tags: ['1', '2', '3'] },
+    { name: 'B', tags: ['4', '5', '6'] },
+  ]);
+  assert.strictEqual(r.truncated, true);
+  assert.deepStrictEqual(r.combos, [['1'], ['4']]);
+});
+
+console.log('\n[9] LZ4 块编解码');
+
+test('LZ4 往返：随机数据 + 可压缩数据 + 空串', () => {
+  const lz4 = require('../src/lz4');
+  const random = Buffer.alloc(4096);
+  for (let i = 0; i < random.length; i++) random[i] = (i * 7919 + (i >> 3)) & 0xff;
+  const plain = Buffer.alloc(8192, 0x20); // 大片重复，保证能压
+  for (const src of [Buffer.alloc(0), Buffer.from('a'), plain, random]) {
+    const c = lz4.compress(src);
+    if (src.length === 0) { assert.strictEqual(c.length, 0); continue; }
+    const d = lz4.decompress(c, src.length);
+    assert.deepStrictEqual(d, src);
+  }
+  assert.ok(lz4.compress(plain).length < plain.length / 4, '重复数据应显著压缩');
+  assert.ok(lz4.compress(Buffer.alloc(1024, 1)).length < 64, '单色块应压得很小');
+});
+
+test('LZ4 解压会拒绝损坏的 offset', () => {
+  const lz4 = require('../src/lz4');
+  // token=0x00：0 字面量 + 匹配长度 4；随后 offset=0（非法）
+  const bad = Buffer.from([0x00, 0x00, 0x00, 0x41]);
+  assert.throws(() => lz4.decompress(bad, 8), /offset/);
+});
+
+console.log('\n[10] DXT 解码');
+
+test('DXT1 纯色块 -> RGBA 精确还原', () => {
+  const dxt = require('../src/dxt');
+  // c0 = c1 = 0xF800 (纯红)，索引全 0 -> 调色板第 0 项
+  const block = Buffer.alloc(8);
+  block.writeUInt16LE(0xf800, 0);
+  block.writeUInt16LE(0xf800, 2);
+  block.writeUInt32LE(0, 4);
+  const rgba = dxt.decode(block, 7, 4, 4);
+  for (let i = 0; i < 16; i++) {
+    assert.deepStrictEqual([rgba[i * 4], rgba[i * 4 + 1], rgba[i * 4 + 2], rgba[i * 4 + 3]], [255, 0, 0, 255]);
+  }
+  assert.strictEqual(dxt.payloadSize(7, 4, 4), 8);
+  assert.strictEqual(dxt.payloadSize(7, 5, 3), 16); // 边缘块按 4x4 补齐
+});
+
+test('DXT3 alpha 按标准 S3TC 排布（nibble 4y+x，不是每行 1 字节）', () => {
+  const dxt = require('../src/dxt');
+  // 颜色全白，alpha 依次 0..15（行优先）：标准布局下 8 字节里是 16 个连续 nibble
+  const block = Buffer.alloc(16);
+  [0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe].forEach((b, i) => { block[i] = b; });
+  block.writeUInt16LE(0xffff, 8);
+  block.writeUInt16LE(0xffff, 10);
+  block.writeUInt32LE(0, 12);
+  const rgba = dxt.decode(block, 6, 4, 4); // 6 号格式 = DXT3
+  for (let y = 0; y < 4; y++) {
+    for (let x = 0; x < 4; x++) {
+      const expect = (y * 4 + x) * 17;
+      assert.strictEqual(rgba[(y * 4 + x) * 4 + 3], expect, `像素(${x},${y}) alpha 应为 ${expect}`);
+    }
+  }
+});
+
+test('DXT5 显式 alpha 端点与 3bit 索引', () => {
+  const dxt = require('../src/dxt');
+  const block = Buffer.alloc(16);
+  block[0] = 255; block[1] = 0;     // a0 > a1 -> 8 档插值
+  block[2] = 0; block[3] = 0; block[4] = 0; block[5] = 0; block[6] = 0; block[7] = 0;
+  block.writeUInt16LE(0x07e0, 8);   // 纯绿
+  block.writeUInt16LE(0x07e0, 10);
+  block.writeUInt32LE(0, 12);
+  const rgba = dxt.decode(block, 4, 4, 4); // 4 号格式 = DXT5
+  for (let i = 0; i < 16; i++) {
+    assert.strictEqual(rgba[i * 4 + 1], 255, '绿色通道应为 255');
+    assert.strictEqual(rgba[i * 4 + 3], 255, '索引 0 的 alpha 应为 a0');
+  }
+});
+
+console.log('\n[11] 纹理路由与转换（2.0）');
+
+const texlib = require('../src/tex');
+
+/** 组装一个 TEX（默认移动端容器形态） */
+function buildTex(opts) {
+  const {
+    format = texlib.TEX_FORMAT.DXT1, flags = 0,
+    texW = 4, texH = 4, imgW = texW, imgH = texH,
+    imageFormat = -1, videoMp4 = 0, container = 'TEXB0004',
+    images = [],
+  } = opts;
+  const parts = [Buffer.from('TEXV0005\0'), Buffer.from('TEXI0001\0')];
+  const head = Buffer.alloc(28);
+  head.writeInt32LE(format, 0);
+  head.writeInt32LE(flags, 4);
+  head.writeInt32LE(texW, 8);
+  head.writeInt32LE(texH, 12);
+  head.writeInt32LE(imgW, 16);
+  head.writeInt32LE(imgH, 20);
+  head.writeUInt32LE(0, 24);
+  parts.push(head, Buffer.from(container + '\0'));
+  const ic = Buffer.alloc(4);
+  ic.writeInt32LE(images.length, 0);
+  parts.push(ic);
+  if (container === 'TEXB0003' || container === 'TEXB0004') {
+    const ifmt = Buffer.alloc(container === 'TEXB0004' ? 8 : 4);
+    ifmt.writeInt32LE(imageFormat, 0);
+    if (container === 'TEXB0004') ifmt.writeInt32LE(videoMp4, 4);
+    parts.push(ifmt);
+  }
+  for (const img of images) {
+    const mc = Buffer.alloc(4);
+    mc.writeInt32LE(img.mips.length, 0);
+    parts.push(mc);
+    for (const m of img.mips) {
+      const recLen = container === 'TEXB0001' ? 8 : 16;
+      const rec = Buffer.alloc(recLen);
+      rec.writeInt32LE(m.w, 0);
+      rec.writeInt32LE(m.h, 4);
+      if (recLen === 16) {
+        rec.writeInt32LE(m.lz4 ? 1 : 0, 8);
+        rec.writeInt32LE(m.decompressed || m.bytes.length, 12);
+      }
+      const len = Buffer.alloc(4);
+      len.writeInt32LE(m.bytes.length, 0);
+      parts.push(rec, len, m.bytes);
+    }
+  }
+  return Buffer.concat(parts);
+}
+
+/** CRC32（PNG 分块用） */
+function crc32(buf) {
+  let c = 0xffffffff;
+  for (const byte of buf) {
+    c ^= byte;
+    for (let k = 0; k < 8; k++) c = (c >>> 1) ^ (0xedb88320 & -(c & 1));
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function pngChunk(type, data) {
+  const typeBuf = Buffer.from(type, 'latin1');
+  const body = Buffer.concat([typeBuf, data]);
+  const len = Buffer.alloc(4);
+  len.writeUInt32BE(data.length, 0);
+  const crc = Buffer.alloc(4);
+  crc.writeUInt32BE(crc32(body), 0);
+  return Buffer.concat([len, body, crc]);
+}
+
+/** 生成一张纯色 RGBA PNG，用来模拟直通图纹理 */
+function tinyPng(w, h, rgba = [0x30, 0x60, 0x90, 0xff]) {
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(w, 0);
+  ihdr.writeUInt32BE(h, 4);
+  ihdr[8] = 8; ihdr[9] = 6; ihdr[10] = 0; ihdr[11] = 0; ihdr[12] = 0;
+  const rows = [];
+  for (let y = 0; y < h; y++) {
+    const row = Buffer.alloc(1 + w * 4);
+    for (let x = 0; x < w; x++) Buffer.from(rgba).copy(row, 1 + x * 4);
+    rows.push(row);
+  }
+  return Buffer.concat([
+    Buffer.from('89504e470d0a1a0a', 'hex'),
+    pngChunk('IHDR', ihdr),
+    pngChunk('IDAT', zlib.deflateSync(Buffer.concat(rows))),
+    pngChunk('IEND', Buffer.alloc(0)),
+  ]);
+}
+
+test('DXT1 纹理会被转成移动端形态（RGBA8 + 单 mip）', () => {
+  const block = Buffer.alloc(8);
+  block.writeUInt16LE(0xf800, 0);
+  block.writeUInt16LE(0xf800, 2);
+  const src = buildTex({ images: [{ mips: [{ w: 4, h: 4, bytes: block }] }] });
+  const r = texlib.convertTexBuffer(src, { relPath: 'materials/背景.tex' });
+  assert.strictEqual(r.changed, true);
+  assert.strictEqual(r.route, 'convert-dxt');
+  const out = texlib.parseTex(r.bytes);
+  assert.strictEqual(out.header.format, texlib.TEX_FORMAT.RGBA8888);
+  assert.strictEqual(out.container.imageFormat, texlib.FREE_IMAGE.UNKNOWN);
+  assert.strictEqual(out.images[0].mips.length, 1);
+  const mip = out.images[0].mips[0];
+  const rgba = mip.lz4 ? require('../src/lz4').decompress(mip.bytes, mip.decompressedBytes) : mip.bytes;
+  assert.strictEqual(rgba.length, 4 * 4 * 4);
+  assert.strictEqual(rgba[0], 255);
+  assert.strictEqual(rgba[1], 0);
+  assert.ok(texlib.isMobileCompatible(out), '转换结果应通过移动端形态校验');
+});
+
+test('已是移动端形态的纹理原样保留（不重复压缩）', () => {
+  const pixels = Buffer.alloc(4 * 4 * 4, 0x40);
+  const src = buildTex({
+    format: texlib.TEX_FORMAT.RGBA8888,
+    images: [{ mips: [{ w: 4, h: 4, bytes: pixels, lz4: 0, decompressed: pixels.length }] }],
+  });
+  const r = texlib.convertTexBuffer(src, { relPath: 'a.tex' });
+  assert.strictEqual(r.changed, false);
+  assert.strictEqual(r.route, 'keep-mobile');
+});
+
+test('超预算纹理保留原文件并给出理由', () => {
+  const src = buildTex({ texW: 20000, texH: 20000, imgW: 20000, imgH: 20000, images: [{ mips: [{ w: 20000, h: 20000, bytes: Buffer.alloc(64) }] }] });
+  const info = texlib.inspectTex(src, { maxRgbaBytes: 64 * 1024 * 1024 });
+  assert.strictEqual(info.route, 'keep-budget');
+  assert.ok(/预算/.test(info.reason));
+  const r = texlib.convertTexBuffer(src, { maxRgbaBytes: 64 * 1024 * 1024 });
+  assert.strictEqual(r.changed, false);
+});
+
+test('画质档位只对彩色图降采样，数据图保持原尺寸', () => {
+  const preset = texlib.presetOf('balanced');
+  const rawTex = () => buildTex({
+    format: texlib.TEX_FORMAT.RGBA8888,
+    container: 'TEXB0001',
+    texW: 8, texH: 8, imgW: 8, imgH: 8,
+    images: [{ mips: [{ w: 8, h: 8, bytes: Buffer.alloc(8 * 8 * 4, 0x20) }] }],
+  });
+  const color = texlib.convertTexBuffer(rawTex(), {
+    relPath: 'materials/background_color.tex', preset, semantic: 'color',
+  });
+  // 8x8 缩小一半 -> 4x4
+  assert.strictEqual(color.width, 4);
+  assert.strictEqual(color.downsampled, true);
+  const data = texlib.convertTexBuffer(rawTex(), {
+    relPath: 'materials/normal_map.tex', preset, semantic: 'data',
+  });
+  assert.strictEqual(data.width, 8);
+  assert.strictEqual(data.downsampled, false);
+});
+
+test('直通图逻辑尺寸大于载荷时按载荷缩放，不再报“裁剪尺寸大于原图”', () => {
+  const src = buildTex({
+    format: texlib.TEX_FORMAT.RGBA8888,
+    texW: 8, texH: 8, imgW: 8, imgH: 8,
+    imageFormat: texlib.FREE_IMAGE.PNG,
+    images: [{ mips: [{ w: 4, h: 4, bytes: tinyPng(4, 4) }] }],
+  });
+  const r = texlib.convertTexBuffer(src, {
+    relPath: 'materials/2k_earth_daymap.tex', preset: texlib.presetOf('balanced'), semantic: 'color', scale: 0.5,
+  });
+  assert.ok(r.changed, '应正常转换，而不是保留原文件');
+  assert.strictEqual(r.width, 2, '4x4 载荷按 0.5 缩到 2x2');
+  assert.strictEqual(r.height, 2);
+});
+
+test('同一目录里的纹理按整包统一倍率缩放（不会各缩各的）', () => {
+  const dir = tmp('texscale');
+  fs.mkdirSync(path.join(dir, 'materials'), { recursive: true });
+  const raw = (w, h) => buildTex({
+    format: texlib.TEX_FORMAT.RGBA8888,
+    container: 'TEXB0001',
+    texW: w, texH: h, imgW: w, imgH: h,
+    images: [{ mips: [{ w, h, bytes: Buffer.alloc(w * h * 4, 0x40) }] }],
+  });
+  fs.writeFileSync(path.join(dir, 'materials', 'background.tex'), raw(16, 16));
+  fs.writeFileSync(path.join(dir, 'materials', '1.tex'), raw(8, 8));
+  fs.writeFileSync(path.join(dir, 'materials', 'normal_map.tex'), raw(8, 8));
+  const res = texlib.convertTexDir(dir, { preset: 'balanced' });
+  const parsed = (name) => texlib.parseTex(fs.readFileSync(path.join(dir, 'materials', name)));
+  assert.strictEqual(parsed('background.tex').header.imageWidth, 8, '16->8，倍率 0.5');
+  assert.strictEqual(parsed('1.tex').header.imageWidth, 4, '无名贴图也必须跟主图一起缩到 0.5');
+  assert.strictEqual(parsed('normal_map.tex').header.imageWidth, 8, '数据图不做有损缩放');
+  assert.strictEqual(parsed('background.tex').header.textureWidth, 8, '头里的实际纹理尺寸必须和载荷一致');
+});
+
+test('无名/非英文文件名的大图也按画质档位降采样（unknown 不再锁死原尺寸）', () => {
+  const { PNG } = require('pngjs');
+  const dir = tmp('texscale-unknown');
+  fs.mkdirSync(path.join(dir, 'materials'), { recursive: true });
+  const png = new PNG({ width: 2048, height: 2048 });
+  for (let i = 0; i < png.data.length; i += 4) {
+    png.data[i] = 90; png.data[i + 1] = 40; png.data[i + 2] = 160; png.data[i + 3] = 255;
+  }
+  const payload = PNG.sync.write(png);
+  const big = buildTex({
+    format: texlib.TEX_FORMAT.RGBA8888,
+    texW: 2048, texH: 2048, imageFormat: 13,
+    images: [{ mips: [{ w: 2048, h: 2048, bytes: payload }] }],
+  });
+  fs.writeFileSync(path.join(dir, 'materials', 'Снимок экрана 2026-11-18 160124.tex'), big);
+  const mask = buildTex({
+    format: texlib.TEX_FORMAT.RGBA8888,
+    texW: 1920, texH: 1080, imageFormat: 13,
+    images: [{ mips: [{ w: 1920, h: 1080, bytes: Buffer.concat([Buffer.from('fake'), Buffer.alloc(8)]) }] }],
+  });
+  fs.writeFileSync(path.join(dir, 'materials', 'shake_mask_a.tex'), mask);
+  texlib.convertTexDir(dir, { preset: 'balanced' });
+  const bigOut = texlib.parseTex(fs.readFileSync(path.join(dir, 'materials', 'Снимок экрана 2026-11-18 160124.tex')));
+  assert.strictEqual(bigOut.header.imageWidth, 1024, '2048 的 unknown 彩图按 0.5 缩到 1024');
+});
+
+test('semanticOf 识别数据图 / 彩色图 / 未知', () => {
+  assert.strictEqual(texlib.semanticOf('materials/normal_map.tex'), 'data');
+  assert.strictEqual(texlib.semanticOf('materials/roughness.tex'), 'data');
+  assert.strictEqual(texlib.semanticOf('materials/background_albedo.tex'), 'color');
+  assert.strictEqual(texlib.semanticOf('materials/1.tex'), 'unknown');
+});
+
+test('纹理目录转换：统计与告警自洽', () => {
+  const dir = tmp('texdir');
+  fs.mkdirSync(path.join(dir, 'materials'), { recursive: true });
+  const block = Buffer.alloc(8);
+  block.writeUInt16LE(0xf800, 0);
+  block.writeUInt16LE(0xf800, 2);
+  fs.writeFileSync(path.join(dir, 'materials', 'a.tex'), buildTex({ images: [{ mips: [{ w: 4, h: 4, bytes: block }] }] }));
+  fs.writeFileSync(path.join(dir, 'materials', 'broken.tex'), Buffer.from('not a tex'));
+  const res = texlib.convertTexDir(dir, { onLog: () => {} });
+  assert.strictEqual(res.stats.total, 2);
+  assert.strictEqual(res.stats.converted, 1);
+  assert.strictEqual(res.stats.failed, 1);
+  assert.strictEqual(res.warnings.length, 1);
+});
+
+console.log('\n[12] 转换计划与断点');
+
+test('buildPlan 记录资源清单，Checkpoint 能判重与落盘', () => {
+  const cp = require('../src/convertplan');
+  const dir = tmp('plan');
+  fs.mkdirSync(path.join(dir, 'materials'), { recursive: true });
+  fs.mkdirSync(path.join(dir, 'sound'), { recursive: true });
+  fs.mkdirSync(path.join(dir, 'shaders'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'materials', 'a.tex'), buildTex({ images: [{ mips: [{ w: 4, h: 4, bytes: Buffer.alloc(8) }] }] }));
+  fs.writeFileSync(path.join(dir, 'sound', 'bgm.mp3'), Buffer.alloc(10));
+  fs.writeFileSync(path.join(dir, 'shaders', 'a.frag'), 'void main(){}');
+  const plan = cp.buildPlan({ dir, preset: texlib.presetOf('high') });
+  assert.strictEqual(plan.version, cp.PLAN_VERSION);
+  assert.strictEqual(plan.resourceCount, 3);
+  const kinds = plan.resources.map((r) => r.kind).sort();
+  assert.deepStrictEqual(kinds, ['audio', 'shader', 'texture']);
+  assert.ok(plan.resources.filter((r) => r.kind !== 'audio').every((r) => /^[0-9a-f]{64}$/.test(r.sha256)));
+
+  const file = path.join(dir, 'cp.json');
+  const checkpoint = new cp.Checkpoint(file);
+  checkpoint.bind('high|v2');
+  assert.strictEqual(checkpoint.isResolved('materials/a.tex', 'deadbeef'), false);
+  checkpoint.record('materials/a.tex', 'in', 'out', 'convert-dxt');
+  assert.strictEqual(checkpoint.isResolved('materials/a.tex', 'out'), true);
+  assert.strictEqual(checkpoint.flush(), true);
+  const reloaded = new cp.Checkpoint(file);
+  assert.strictEqual(reloaded.loadedFromDisk, true);
+  assert.strictEqual(reloaded.isResolved('materials/a.tex', 'out'), true);
+  // 换档位后旧断点作废
+  reloaded.bind('balanced|v2');
+  assert.strictEqual(reloaded.isResolved('materials/a.tex', 'out'), false);
+});
+
+test('损坏的 checkpoint 按"无断点"处理而不是抛错', () => {
+  const cp = require('../src/convertplan');
+  const file = path.join(tmp('cp-bad'), 'cp.json');
+  fs.writeFileSync(file, '{ this is not json');
+  const c = new cp.Checkpoint(file);
+  assert.strictEqual(c.loadedFromDisk, false);
+  assert.strictEqual(c.isResolved('a', 'b'), false);
+});
+
+console.log('\n[13] 流式容器读取');
+
+test('容器目录表与按条目读取（流式路径）', () => {
+  const rt = require('../src/rusttex');
+  const entries = [
+    { path: 'project.json', data: Buffer.from('{"type":"scene"}') },
+    { path: 'materials/材质.json', data: Buffer.alloc(500, 3) },
+  ];
+  const file = buildPkgFile(entries);
+  const reader = rt.pkgList(file);
+  assert.strictEqual(reader.magic, pkgformat.MAGIC_MOBILE);
+  assert.strictEqual(reader.entryCount, 2);
+  assert.strictEqual(reader.entries[0].path, 'project.json');
+  assert.deepStrictEqual(rt.pkgRead(file, 0), entries[0].data);
+  assert.deepStrictEqual(rt.pkgRead(file, 'materials/材质.json'), entries[1].data);
+});
+
+console.log('\n[14] 着色器结构性补丁');
+
+const shader = require('../src/shadercompat');
+
+test('sample 变量只在代码区改名，注释里不动', () => {
+  const src = '// sample stays in comment\nvec4 sample = texture2D(t, uv);\nfloat x = 1;\n';
+  const r = shader.rewriteAll(src, { relPath: 'materials/a.frag' });
+  assert.ok(r.text.includes('vec4 _sample ='), '代码区的 sample 应改名');
+  assert.ok(r.text.includes('// sample stays in comment'), '注释里的 sample 不应改');
+  assert.ok(/float x = 1\.0;/i.test(r.text), '字面量补点仍然生效');
+});
+
+test('音频频谱打包下标被展开成一维索引', () => {
+  const src = 'float a = g_AudioSpectrum64Left[i / 4][i % 4];';
+  const r = shader.rewritePackedAudioSpectrum(src);
+  assert.strictEqual(r.count, 1);
+  assert.ok(r.text.includes('g_AudioSpectrum64Left[int(i)]'), r.text);
+});
+
+test('vec3 颜色累加器只在结构吻合时改写', () => {
+  const ok = 'vec3 drawSence(float sence){\nvec4 col = vec4(0.,0.,0.,0.);\nreturn col;\n}';
+  const r = shader.rewriteVec3ColorAccumulator(ok);
+  assert.strictEqual(r.count, 1);
+  assert.ok(r.text.includes('vec3 col = vec3(0.,0.,0.);'));
+  const other = 'vec4 col = vec4(0.,0.,0.,0.);\n';
+  assert.strictEqual(shader.rewriteVec3ColorAccumulator(other).count, 0);
+});
+
+test('xray 不再注入 g_PointerState（引擎自带，重复声明会编译失败）', () => {
+  const src = 'varying vec2 v_PointerUV;\nvarying float v_PointerScale;\nvoid main(){ unprojectedUVs += 0.5; }';
+  const r = shader.rewriteXray(src);
+  assert.strictEqual(r.count, 0);
+  assert.strictEqual(r.text, src);
+});
+
+test('预处理条件里的多余分号被去掉', () => {
+  const src = '#if AUDIOSAMPLES == 16\nfloat a = 1;\n#elif AUDIOSAMPLES == 32;\nfloat a = 2;\n#endif\n';
+  const r = shader.rewritePreprocessorCondition(src);
+  assert.strictEqual(r.count, 1);
+  assert.ok(r.text.includes('#elif AUDIOSAMPLES == 32\n'), r.text);
+});
+
+test('频谱 uniform 整数组拷贝展开成逐元素循环', () => {
+  const src = '\tfloat left[AUDIOSAMPLES] = g_AudioSpectrum32Left;\n\tfloat l = left[i];\n';
+  const r = shader.rewriteAudioSpectrumArray(src);
+  assert.strictEqual(r.count, 1);
+  assert.ok(!r.text.includes('float left[AUDIOSAMPLES] = g_AudioSpectrum32Left'), r.text);
+  assert.ok(r.text.includes('float left[AUDIOSAMPLES];'), r.text);
+  assert.ok(r.text.includes('float l = left[i];'), '使用处保持不动');
+  const small = shader.rewriteAudioSpectrumArray('\tfloat s[8] = g_AudioSpectrum32Left;\n');
+  assert.ok(small.text.includes('_s') && small.text.includes('< 8;'), '循环上界应跟实际数组长度一致：' + small.text);
+});
+
+test('频谱动态下标改写成循环取值（移动端 GLSL ES 只接受常量下标）', () => {
+  const src = [
+    '\tfloat left[AUDIOSAMPLES];',
+    '\tfloat right[AUDIOSAMPLES];',
+    '\tfloat i = floor(v_TexCoord.x * len);',
+    '\tfloat l = saturate(mix(left[i], right[i], 0.5));',
+  ].join('\n') + '\n';
+  const r = shader.rewriteDynamicArrayIndex(src);
+  assert.strictEqual(r.count, 2, r.text);
+  assert.ok(!/left\[i\]|right\[i\]/.test(r.text), r.text);
+  assert.ok(r.text.includes('for (int _i'), r.text);
+  assert.ok(r.text.includes('l = saturate(mix(left[_i'), r.text);
+  assert.ok(shader.hasResidualDynamicArrayIndex(src), '原写法应被判为不可移植');
+  assert.ok(!shader.hasResidualDynamicArrayIndex(r.text), '改写后不应再有动态下标');
+});
+
+test('常量下标 / 循环变量下标不动', () => {
+  const src = '\tfloat arr[4];\n\tvec4 a = arr[3];\n\tfor (int k = 0; k < 4; k++) s += arr[k];\n';
+  const r = shader.rewriteDynamicArrayIndex(src);
+  assert.strictEqual(r.count, 0);
+  assert.strictEqual(r.text, src);
+});
+
+test('赋值语句里的动态下标也能改写（不是声明就不能丢初值）', () => {
+  const src = '\tfloat arr[4];\n\tvec4 albedo;\n\tfloat i = floor(u);\n\talbedo.rgb = mix(arr[i], vec3(0.), 0.5);\n';
+  const r = shader.rewriteDynamicArrayIndex(src);
+  assert.strictEqual(r.count, 1, r.text);
+  assert.ok(r.text.includes('albedo.rgb = mix(arr[_i'), r.text);
+});
+
+test('引擎注入的指针/视差 uniform 重复声明被去掉（互动效果的编译杀手）', () => {
+  const src = 'uniform vec4 g_PointerState;\nuniform vec4 g_ParallaxPosition;\nvoid main(){ vec2 p = g_PointerState.xy; }\n';
+  const r = shader.rewriteEngineUniformDecl(src);
+  assert.strictEqual(r.count, 2, r.text);
+  assert.ok(!r.text.includes('uniform vec4 g_PointerState'), r.text);
+  assert.ok(r.text.includes('g_PointerState.xy'), '用法必须保留');
+});
+
+test('CRLF 文件里的 `* 2.0 - 1` 也补成 1.0（行尾 \\r 曾让改写静默失效）', () => {
+  const src = '\tvec3 n1 = texSample2D(g_Texture2, rippleCoords.xy).xyz * 2.0 - 1;\r\n\tvec3 n2 = 2.0 - 1;\r\n';
+  const r = shader.rewriteAll(src, { relPath: 'shaders/effects/a.frag' });
+  assert.strictEqual(r.literalsChanged, 2, r.text);
+  assert.ok(r.text.includes('* 2.0 - 1.0;'), r.text);
+  assert.ok(/\r\n/.test(r.text), '换行风格保持 CRLF');
+});
+
+test('整数表达式塞进 float 变量时包一层 float()', () => {
+  const src = 'const int sampleCount = 50;\nconst float sampleDrop = sampleCount - 1;\n';
+  const r = shader.rewriteIntFloatMix(src);
+  assert.strictEqual(r.count, 1, r.text);
+  assert.ok(r.text.includes('const float sampleDrop = float(sampleCount - 1);'), r.text);
+});
+
+test('int / float 混型运算给 int 那侧套 float()', () => {
+  const src = 'for (int i = 0; i < n; ++i) { x += (i / drop); }\n';
+  const r = shader.rewriteIntFloatMix(src);
+  assert.strictEqual(r.count, 1, r.text);
+  assert.ok(r.text.includes('(float(i) / drop)'), r.text);
+});
+
+test('重复改写是幂等的（否则复检会把 float() 套两层变成 floatfloat）', () => {
+  const src = '\tfloat gap = u_gap / (100 * AUDIOSAMPLES);\r\n\tfloat left[AUDIOSAMPLES] = g_AudioSpectrum32Left;\r\n';
+  const once = shader.rewriteAll(src, { relPath: 'x.frag' }).text;
+  const twice = shader.rewriteAll(once, { relPath: 'x.frag' }).text;
+  assert.strictEqual(twice, once);
+  assert.ok(!/floatfloat/.test(twice), twice);
+});
+
+console.log('\n[15] 图层兼容（音频频谱 / 叠加层 / 互动）与音频剥离');
+
+/** 造一个最小工程：带音频频谱层 + 子层 + 重叠属性 */
+function makeLayerProject(name, shaderBody) {
+  const dir = tmp(name);
+  fs.mkdirSync(path.join(dir, 'effects', 'bar'), { recursive: true });
+  fs.mkdirSync(path.join(dir, 'effects', 'plain'), { recursive: true });
+  fs.mkdirSync(path.join(dir, 'shaders', 'effects'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'shaders', 'effects', 'bar.frag'), shaderBody);
+  fs.writeFileSync(path.join(dir, 'shaders', 'effects', 'plain.frag'), 'void main(){}\n');
+  fs.writeFileSync(path.join(dir, 'effects', 'bar', 'effect.json'), JSON.stringify({ dependencies: ['shaders/effects/bar.frag'] }));
+  fs.writeFileSync(path.join(dir, 'effects', 'plain', 'effect.json'), JSON.stringify({ dependencies: ['shaders/effects/plain.frag'] }));
+  fs.mkdirSync(path.join(dir, 'sound'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'sound', 'bgm.mp3'), Buffer.alloc(64));
+  return dir;
+}
+
+test('音频频谱层：shader 可移植时保留（不再直接删掉）', () => {
+  const dir = makeLayerProject('keepAudioLayer', 'uniform float g_AudioSpectrum32Left[32];\nvoid main(){}\n');
+  fs.writeFileSync(path.join(dir, 'scene.json'), JSON.stringify({
+    objects: [
+      { id: 386, name: '纯色', image: 'models/util/solidlayer.json', effects: [{ file: 'effects/bar/effect.json' }] },
+      { id: 2, name: '普通纯色', image: 'models/util/solidlayer.json', effects: [{ file: 'effects/plain/effect.json' }] },
+    ],
+  }));
+  const r = packer.repairSceneCompat(dir, {});
+  assert.strictEqual(r.removed.length, 0);
+  assert.strictEqual(r.kept.length, 1);
+  assert.strictEqual(r.warnings.length, 0);
+  const scene = JSON.parse(fs.readFileSync(path.join(dir, 'scene.json'), 'utf8'));
+  assert.deepStrictEqual(scene.objects.map((o) => o.id), [386, 2]);
+});
+
+test('音频频谱层：shader 改写后仍不可移植时才移除，并把子层重挂到祖父层', () => {
+  const dir = makeLayerProject('dropAudioLayer', 'uniform float g_AudioSpectrum32Left[32];\n\tfloat arr[AUDIOSAMPLES];\n\tfloat i = floor(u);\n\tfloat l = arr[i];\n');
+  fs.writeFileSync(path.join(dir, 'scene.json'), JSON.stringify({
+    objects: [
+      { id: 113, name: '容器', solid: true },
+      { id: 386, name: '纯色', parent: 113, image: 'models/util/solidlayer.json', effects: [{ file: 'effects/bar/effect.json' }] },
+      { id: 114, name: 'Year 年', parent: 386 },
+    ],
+  }));
+  const r = packer.repairSceneCompat(dir, {});
+  assert.strictEqual(r.removed.length, 1);
+  assert.ok(r.warnings[0].includes('纯色'), r.warnings[0]);
+  const scene = JSON.parse(fs.readFileSync(path.join(dir, 'scene.json'), 'utf8'));
+  assert.deepStrictEqual(scene.objects.map((o) => o.id), [113, 114]);
+  assert.strictEqual(scene.objects.find((o) => o.id === 114).parent, 113, '子层要重挂到祖父层，不能变孤儿');
+});
+
+test('双主题图层：由用户属性控制的 visible 保留原样，交给 WE 运行时切换', () => {
+  const dir = tmp('themes');
+  fs.writeFileSync(path.join(dir, 'project.json'), JSON.stringify({
+    general: { properties: { theme: { value: 1 }, glow: { value: true } } },
+  }));
+  const writeScene = () => fs.writeFileSync(path.join(dir, 'scene.json'), JSON.stringify({
+    objects: [
+      { id: 1, name: '主题2', visible: { user: { name: 'theme', condition: '== 1' }, value: true } },
+      { id: 2, name: '主题2-简写', visible: { user: 'theme', value: true } },
+      { id: 3, name: '未知属性', visible: { user: { name: 'nope' }, value: true } },
+      { id: 4, name: '纯值', visible: { value: false } },
+    ],
+  }));
+  writeScene();
+  const logs = [];
+  const changed = packer.flattenSceneVisibility(dir, { onLog: (m) => logs.push(m) });
+  const scene = JSON.parse(fs.readFileSync(path.join(dir, 'scene.json'), 'utf8'));
+  assert.strictEqual(typeof scene.objects[0].visible, 'object', '属性控制的主题层必须保留对象形式');
+  assert.deepStrictEqual(scene.objects[0].visible, { user: { name: 'theme', condition: '== 1' }, value: true });
+  assert.strictEqual(typeof scene.objects[1].visible, 'object', 'user 写成字符串的也要保留');
+  assert.strictEqual(scene.objects[2].visible, true, '属性不存在的照样固化成布尔');
+  assert.strictEqual(scene.objects[3].visible, false);
+  assert.strictEqual(changed, 2, '只剩两条没有属性控制的图层被固化');
+  assert.ok(logs.some((m) => m.includes('保留 2 个属性控制的图层')), logs.join('|'));
+
+  // 旧行为仍可用：全部固化
+  writeScene();
+  packer.flattenSceneVisibility(dir, { onLog: () => {}, preservePropertyLayers: false });
+  const frozen = JSON.parse(fs.readFileSync(path.join(dir, 'scene.json'), 'utf8'));
+  assert.strictEqual(frozen.objects[0].visible, true, 'theme=1 时主题2 应可见');
+  assert.strictEqual(frozen.objects[1].visible, true);
+});
+
+test('叠加层：alpha 字符串归一为数字，孤儿父级断开', () => {
+  const dir = tmp('overlay');
+  fs.writeFileSync(path.join(dir, 'scene.json'), JSON.stringify({
+    objects: [
+      { id: 1, name: '底图' },
+      { id: 2, name: '叠加', alpha: '0.35', parent: 99, multiply: '1 1 1' },
+    ],
+  }));
+  const r = packer.repairSceneCompat(dir, {});
+  const scene = JSON.parse(fs.readFileSync(path.join(dir, 'scene.json'), 'utf8'));
+  assert.strictEqual(scene.objects[1].alpha, 0.35);
+  assert.strictEqual(scene.objects[1].parent, undefined);
+  assert.strictEqual(scene.objects[1].multiply, '1 1 1', '叠加属性必须原样保留');
+  assert.deepStrictEqual(r.repaired.map((x) => x.action).sort(), ['alpha-numeric', 'orphan-parent-dropped']);
+});
+
+test('双主题图层：由用户属性控制的 visible 保留原样，交给 WE 运行时切换', () => {
+  const dir = tmp('themes');
+  fs.writeFileSync(path.join(dir, 'project.json'), JSON.stringify({
+    general: { properties: { theme: { value: 1 }, glow: { value: true } } },
+  }));
+  const writeScene = () => fs.writeFileSync(path.join(dir, 'scene.json'), JSON.stringify({
+    objects: [
+      { id: 1, name: '主题2', visible: { user: { name: 'theme', condition: '== 1' }, value: true } },
+      { id: 2, name: '主题2-简写', visible: { user: 'theme', value: true } },
+      { id: 3, name: '未知属性', visible: { user: { name: 'nope' }, value: true } },
+      { id: 4, name: '纯值', visible: { value: false } },
+    ],
+  }));
+  writeScene();
+  const logs = [];
+  const changed = packer.flattenSceneVisibility(dir, { onLog: (m) => logs.push(m) });
+  const scene = JSON.parse(fs.readFileSync(path.join(dir, 'scene.json'), 'utf8'));
+  assert.strictEqual(typeof scene.objects[0].visible, 'object', '属性控制的主题层必须保留对象形式');
+  assert.deepStrictEqual(scene.objects[0].visible, { user: { name: 'theme', condition: '== 1' }, value: true });
+  assert.strictEqual(typeof scene.objects[1].visible, 'object', 'user 写成字符串的也要保留');
+  assert.strictEqual(scene.objects[2].visible, true, '属性不存在的照样固化成布尔');
+  assert.strictEqual(scene.objects[3].visible, false);
+  assert.strictEqual(changed, 2, '只剩两条没有属性控制的图层被固化');
+  assert.ok(logs.some((m) => m.includes('保留 2 个属性控制的图层')), logs.join('|'));
+
+  // 旧行为仍可用：全部固化
+  writeScene();
+  packer.flattenSceneVisibility(dir, { onLog: () => {}, preservePropertyLayers: false });
+  const frozen = JSON.parse(fs.readFileSync(path.join(dir, 'scene.json'), 'utf8'));
+  assert.strictEqual(frozen.objects[0].visible, true, 'theme=1 时主题2 应可见');
+  assert.strictEqual(frozen.objects[1].visible, true);
+});
+
+test('--drop-audio-layers 可强制移除音频频谱层', () => {
+  const dir = makeLayerProject('forceDrop', 'uniform float g_AudioSpectrum32Left[32];\nvoid main(){}\n');
+  fs.writeFileSync(path.join(dir, 'scene.json'), JSON.stringify({
+    objects: [{ id: 386, name: '纯色', image: 'models/util/solidlayer.json', effects: [{ file: 'effects/bar/effect.json' }] }],
+  }));
+  const r = packer.repairSceneCompat(dir, { dropAudioLayers: true });
+  assert.strictEqual(r.removed.length, 1);
+  assert.ok(r.removed[0].reason.includes('手动'));
+});
+
+test('有音频交互时保留音频，否则剥离', () => {
+  const dir = makeLayerProject('audioKeep', 'uniform float g_AudioSpectrum32Left[32];\nvoid main(){}\n');
+  fs.writeFileSync(path.join(dir, 'scene.json'), JSON.stringify({
+    objects: [{ id: 1, image: 'models/util/solidlayer.json', effects: [{ file: 'effects/bar/effect.json' }] }],
+  }));
+  assert.ok(packer.sceneUsesAudioSpectrum(dir));
+  assert.ok(packer.sceneHasAudioReactive(dir));
+  const keptAudio = packer.stripAudio(dir, {});
+  assert.strictEqual(keptAudio.removed, 0);
+  assert.strictEqual(keptAudio.keptForAudioReactive, true);
+  assert.ok(fs.existsSync(path.join(dir, 'sound', 'bgm.mp3')));
+
+  const dir2 = makeLayerProject('audioStrip', 'void main(){}\n');
+  fs.writeFileSync(path.join(dir2, 'scene.json'), JSON.stringify({
+    objects: [{ id: 1, effects: [{ file: 'effects/plain/effect.json' }] }],
+  }));
+  const removed = packer.stripAudio(dir2, {});
+  assert.strictEqual(removed.removed, 1);
+});
+
+test('音频交互写在 JSON 属性里也算（同样保留音频）', () => {
+  const dir = makeLayerProject('audioJson', 'void main(){}\n');
+  fs.writeFileSync(path.join(dir, 'scene.json'), JSON.stringify({
+    objects: [{ id: 1, image: 'models/util/solidlayer.json', effects: [{ file: 'effects/plain/effect.json' }] }],
+    audioSpectrum: true,
+  }));
+  assert.ok(!packer.sceneUsesAudioSpectrum(dir));
+  assert.ok(packer.sceneHasAudioReactive(dir));
+  const r = packer.stripAudio(dir, {});
+  assert.strictEqual(r.removed, 0);
+  assert.strictEqual(r.keptForAudioReactive, true);
+  assert.ok(fs.existsSync(path.join(dir, 'sound', 'bgm.mp3')));
+});
+
+test('音频交互只写在未被引用的着色器里也算（保留音频）；--drop-audio 例外', () => {
+  const dir = makeLayerProject('audioOrphan', 'void main(){}\n');
+  fs.writeFileSync(path.join(dir, 'scene.json'), JSON.stringify({
+    objects: [{ id: 1, image: 'models/util/solidlayer.json', effects: [{ file: 'effects/plain/effect.json' }] }],
+  }));
+  // 没挂到任何对象上的着色器（material / 子层间接引用，sceneUsesAudioSpectrum 解析不到）
+  fs.writeFileSync(path.join(dir, 'effects', 'orphan.frag'), 'uniform float g_AudioSpectrum32Left[32];\nvoid main(){}\n');
+  assert.ok(!packer.sceneUsesAudioSpectrum(dir), '场景对象依赖里确实没有频谱');
+  assert.ok(packer.sceneHasAudioReactive(dir), '兜底扫描要能发现');
+  assert.strictEqual(packer.stripAudio(dir, {}).keptForAudioReactive, true);
+  assert.ok(fs.existsSync(path.join(dir, 'sound', 'bgm.mp3')));
+
+  // 强制剥离：autoKeepAudioReactive=false（CLI --drop-audio）
+  const r = packer.stripAudio(dir, { autoKeepAudioReactive: false });
+  assert.strictEqual(r.keptForAudioReactive, false);
+  assert.strictEqual(r.removed, 1);
+  assert.ok(!fs.existsSync(path.join(dir, 'sound', 'bgm.mp3')));
+});
+
+test('默认剥离音频，preserveAudio 时保留', () => {
+  const dir = tmp('audio');
+  fs.mkdirSync(path.join(dir, 'sound'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'sound', 'bgm.mp3'), Buffer.alloc(64));
+  fs.writeFileSync(path.join(dir, 'scene.json'), '{}');
+  const removed = packer.stripAudio(dir, {});
+  assert.strictEqual(removed.removed, 1);
+  assert.strictEqual(removed.bytes, 64);
+  assert.ok(!fs.existsSync(path.join(dir, 'sound', 'bgm.mp3')));
+
+  const dir2 = tmp('audio2');
+  fs.mkdirSync(path.join(dir2, 'sound'), { recursive: true });
+  fs.writeFileSync(path.join(dir2, 'sound', 'bgm.mp3'), Buffer.alloc(64));
+  const kept = packer.stripAudio(dir2, { preserveAudio: true });
+  assert.strictEqual(kept.removed, 0);
+  assert.ok(fs.existsSync(path.join(dir2, 'sound', 'bgm.mp3')));
+});
+
+(async () => {
+  console.log('\n[16] 下载中心：队列 / 并发 / 断点');
+
+const dlhub = require('../src/dlhub');
+
+/** 造一个可手动控制完成时机的假 runner */
+function deferredRunner() {
+  const calls = [];
+  let started = 0;
+  const runner = (job, hooks) => {
+    started++;
+    let resolve;
+    let reject;
+    const p = new Promise((res, rej) => { resolve = res; reject = rej; });
+    calls.push({ job, hooks, resolve, reject, started });
+    return p;
+  };
+  return { runner, calls, get started() { return started; } };
+}
+
+const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * 等到条件成立（最多 timeout 毫秒）。
+ * 调度靠事件循环推进：Windows 上跑全量测试时固定的 10ms 等待会被杀毒/文件写入拖过去，
+ * 从而出现「running 还是 0」的假失败。改成轮询后慢机器也不会误报。
+ */
+async function waitUntil(fn, timeout = 2000, step = 10) {
+  const t0 = Date.now();
+  while (Date.now() - t0 < timeout) {
+    if (fn()) return true;
+    await sleepMs(step);
+  }
+  return !!fn();
+}
+
+await testAsync('并发上限 3：第 4 条任务排队，前一条结束后自动补位', async () => {
+  const d = deferredRunner();
+  const hub = dlhub.createHub({ runner: d.runner, file: path.join(tmp('hub1'), 'state.json'), maxConcurrent: 3 });
+  const ids = [1, 2, 3, 4, 5].map((i) => hub.add({ id: String(i), title: `t${i}` }).id);
+  await waitUntil(() => hub.stats().running === 3 && hub.stats().queued === 2);
+  assert.strictEqual(hub.stats().running, 3, '只应有 3 条在跑');
+  assert.strictEqual(hub.stats().queued, 2);
+  d.calls[0].resolve({ result: { outFile: '/tmp/a.mpkg', size: 1, type: 'scene' } });
+  await waitUntil(() => d.calls.length >= 4 && hub.stats().running === 3);
+  assert.strictEqual(hub.stats().running, 3, '空出一个位置应立刻补上第 4 条');
+  assert.strictEqual(hub.get(ids[0]).state, 'done');
+  for (const c of d.calls) c.resolve({ result: {} });
+  await sleepMs(30);
+  hub.stop();
+});
+
+await testAsync('进度：下载阶段按字节算百分比，速度/ETA 随之更新', async () => {
+  const d = deferredRunner();
+  const hub = dlhub.createHub({ runner: d.runner, file: path.join(tmp('hub2'), 'state.json'), maxConcurrent: 3 });
+  const job = hub.add({ id: '77' });
+  await sleepMs(10);
+  d.calls[0].hooks.onProgress({ phase: 'download', percent: 25, bytes: 25, total: 100, detail: '下载 a.png' });
+  assert.strictEqual(job.progress.percent, 25);
+  assert.strictEqual(job.progress.dlPercent, 25);
+  assert.strictEqual(job.progress.bytes, 25);
+  assert.strictEqual(job.progress.total, 100);
+  assert.strictEqual(job.progress.detail, '下载 a.png');
+  d.calls[0].hooks.onProgress({ phase: 'convert', done: 2, total: 4 });
+  // 下载层进入打包后锁 100，纹理转换进度记在打包层（深色覆盖条），不再和下载混成一个百分比
+  assert.strictEqual(job.state, 'packing', '进入打包阶段任务状态必须切到 packing，否则界面一直显示下载中');
+  assert.strictEqual(job.progress.dlPercent, 100, '开始打包后下载层应为 100%');
+  assert.strictEqual(job.progress.packDone, 2);
+  assert.strictEqual(job.progress.packTotal, 4);
+  assert.ok(job.progress.packPercent > 8 && job.progress.packPercent < 66, '纹理转换在打包层区间内推进');
+  assert.strictEqual(job.progress.percent, job.progress.packPercent);
+  assert.strictEqual(job.progress.speed, 0, '打包阶段不再挂下载速率');
+  d.calls[0].resolve({ result: {} });
+  await sleepMs(20);
+  assert.strictEqual(hub.get(job.id).state, 'done');
+  assert.strictEqual(hub.get(job.id).progress.percent, 100);
+  assert.strictEqual(hub.get(job.id).progress.packPercent, 100);
+  hub.stop();
+});
+
+await testAsync('速率：按采样窗口算，字节回退时作废', async () => {
+  const d = deferredRunner();
+  const hub = dlhub.createHub({ runner: d.runner, file: path.join(tmp('hub2b'), 'state.json'), maxConcurrent: 1 });
+  const job = hub.add({ id: '78' });
+  await sleepMs(10);
+  const onProgress = d.calls[0].hooks.onProgress;
+  onProgress({ phase: 'download', bytes: 0, total: 4096 });
+  await sleepMs(700);
+  onProgress({ phase: 'download', bytes: 1400, total: 4096 });
+  // 700ms 传了 1400B → 约 2KB/s
+  assert.ok(job.progress.speed > 1400 && job.progress.speed < 2600, `速率应在 ~2KB/s，实际 ${job.progress.speed}`);
+  assert.ok(job.progress.eta > 0, 'ETA 应算出来');
+  // 换了文件 / 重试导致字节回退：旧速率必须作废
+  onProgress({ phase: 'download', bytes: 100, total: 4096 });
+  assert.strictEqual(job.progress.speed, 0, '字节回退后速率重置为 0');
+  assert.strictEqual(job.progress.eta, null);
+  d.calls[0].resolve({ result: {} });
+  await sleepMs(20);
+  hub.stop();
+});
+
+await testAsync('取消：排队的立即取消，运行中的在阶段边界停', async () => {
+  const d = deferredRunner();
+  const hub = dlhub.createHub({ runner: d.runner, file: path.join(tmp('hub3'), 'state.json'), maxConcurrent: 1 });
+  const j1 = hub.add({ id: '1' });
+  const j2 = hub.add({ id: '2' });
+  await sleepMs(10);
+  assert.strictEqual(hub.cancel(j2.id), true);
+  assert.strictEqual(j2.state, 'cancelled');
+  assert.strictEqual(hub.cancel(j1.id), true);
+  assert.strictEqual(d.calls[0].hooks.isCancelled(), true, '运行中的任务应看到取消标记');
+  d.calls[0].reject(new (require('../src/packjob').CancelledError)());
+  await sleepMs(20);
+  assert.strictEqual(j1.state, 'cancelled');
+  hub.stop();
+});
+
+await testAsync('失败后重试会重新排队', async () => {
+  const d = deferredRunner();
+  const hub = dlhub.createHub({ runner: d.runner, file: path.join(tmp('hub4'), 'state.json'), maxConcurrent: 3 });
+  const job = hub.add({ id: '9' });
+  await sleepMs(10);
+  d.calls[0].reject(new Error('网络断了'));
+  await sleepMs(20);
+  assert.strictEqual(job.state, 'failed');
+  assert.match(job.error, /网络断了/);
+  const again = hub.retry(job.id);
+  assert.strictEqual(again.state, 'queued');
+  await sleepMs(20);
+  assert.strictEqual(d.calls.length, 2, '重试应产生第二次执行');
+  d.calls[1].resolve({ result: {} });
+  await sleepMs(20);
+  assert.strictEqual(job.state, 'done');
+  hub.stop();
+});
+
+await testAsync('队列落盘：重启后未完成任务重新排队、完成记录保留', async () => {
+  const dir = tmp('hub5');
+  const file = path.join(dir, 'state.json');
+  const d = deferredRunner();
+  const hub = dlhub.createHub({ runner: d.runner, file, maxConcurrent: 3 });
+  const a = hub.add({ id: '11', title: '完成过的' });
+  await sleepMs(10);
+  d.calls[0].resolve({ result: { outFile: '/tmp/x.mpkg', size: 12, type: 'scene' } });
+  await sleepMs(20);
+  const b = hub.add({ id: '12', title: '跑到一半' });
+  await sleepMs(10);
+  hub.persistNow();
+  hub.stop();
+
+  const d2 = deferredRunner();
+  const hub2 = dlhub.createHub({ runner: d2.runner, file, maxConcurrent: 3 });
+  assert.strictEqual(hub2.get(a.id).state, 'done', '完成的记录应保留');
+  assert.strictEqual(hub2.get(b.id).state, 'queued', '中断的任务应重新排队');
+  await sleepMs(20);
+  assert.strictEqual(d2.calls.length, 1, '重启后自动续跑');
+  d2.calls[0].resolve({ result: {} });
+  await sleepMs(10);
+  hub2.stop();
+});
+
+await testAsync('历史超过 20 条会裁剪，运行中也能 forget（先取消再删记录）', async () => {
+  let n = 0;
+  const fastRunner = () => Promise.resolve({ result: { outFile: `/tmp/x${++n}.mpkg`, size: 1, type: 'scene' } });
+  const hub = dlhub.createHub({ runner: fastRunner, file: path.join(tmp('hub6'), 'state.json'), maxConcurrent: 3 });
+  for (let i = 0; i < 27; i++) hub.add({ id: String(100 + i) });
+  await sleepMs(200);
+  assert.ok(hub.list().length <= 23, `历史应被裁剪到 20 条左右，实际 ${hub.list().length}`);
+  const doneId = hub.list().find((j) => j.state === 'done').id;
+  assert.strictEqual(hub.forget(doneId), true, '已完成任务可移除');
+  const queued = hub.add({ id: '999' });
+  assert.strictEqual(hub.forget(queued.id), true, '排队中的也应能移除');
+  assert.strictEqual(hub.get(queued.id), null, '移除后记录立刻消失');
+  assert.strictEqual(queued.cancelRequested, true, '移除排队任务要同时发取消信号');
+  hub.stop();
+});
+
+await testAsync('暂停 / 继续：只在下载中生效，暂停可被取消打断', async () => {
+  const d = deferredRunner();
+  const hub = dlhub.createHub({ runner: d.runner, file: path.join(tmp('hub6b'), 'state.json'), maxConcurrent: 3 });
+  const job = hub.add({ id: '7001' });
+  await sleepMs(10);
+  assert.strictEqual(job.state, 'downloading');
+  assert.strictEqual(hub.pause(job.id), true);
+  assert.strictEqual(job.paused, true);
+  assert.strictEqual(hub.view(job).paused, true, '接口返回要带 paused');
+  assert.strictEqual(d.calls[0].hooks.isPaused(), true, 'runner 应能看到暂停标记');
+  assert.strictEqual(hub.resume(job.id), true);
+  assert.strictEqual(job.paused, false);
+  assert.strictEqual(d.calls[0].hooks.isPaused(), false);
+  assert.strictEqual(hub.pause(job.id), true, '再次暂停');
+  assert.strictEqual(hub.cancel(job.id), true);
+  assert.strictEqual(job.paused, false, '取消要清掉暂停，否则分块循环卡在等待里');
+  d.calls[0].reject(new (require('../src/packjob').CancelledError)());
+  await sleepMs(20);
+  assert.strictEqual(job.state, 'cancelled');
+  // 已结束的不能再暂停
+  assert.strictEqual(hub.pause(job.id), false);
+  hub.stop();
+});
+
+await testAsync('暂停成功后结束：不能把「已暂停」留在 done 卡片上', async () => {
+  const d = deferredRunner();
+  const hub = dlhub.createHub({ runner: d.runner, file: path.join(tmp('hub6c'), 'state.json'), maxConcurrent: 3 });
+  const job = hub.add({ id: '7002' });
+  await sleepMs(10);
+  hub.pause(job.id);
+  assert.strictEqual(job.paused, true);
+  // 暂停在最后几个分块时，任务仍可能跑完
+  d.calls[0].resolve({ result: { outFile: '/tmp/p2.mpkg', size: 1, type: 'scene' } });
+  await sleepMs(20);
+  assert.strictEqual(job.state, 'done');
+  assert.strictEqual(job.paused, false, '完成的任务必须清掉暂停标记');
+  assert.strictEqual(hub.view(job).paused, false);
+  hub.stop();
+});
+
+await testAsync('暂停中失败 → 重试不应继承暂停（否则一进下载就卡住）', async () => {
+  const d = deferredRunner();
+  const hub = dlhub.createHub({ runner: d.runner, file: path.join(tmp('hub6d'), 'state.json'), maxConcurrent: 3 });
+  const job = hub.add({ id: '7003' });
+  await sleepMs(10);
+  hub.pause(job.id);
+  d.calls[0].reject(new Error('网络断了'));
+  await sleepMs(20);
+  assert.strictEqual(job.state, 'failed');
+  assert.strictEqual(job.paused, false, '失败时也要清掉暂停标记');
+  const again = hub.retry(job.id);
+  assert.strictEqual(again.paused, false, '重试必须从非暂停状态开始');
+  await sleepMs(20);
+  assert.strictEqual(d.calls.length, 2);
+  d.calls[1].resolve({ result: {} });
+  await sleepMs(20);
+  assert.strictEqual(job.state, 'done');
+  hub.stop();
+});
+
+await testAsync('移除运行中任务：立刻从列表消失，但记录等停下来才删；同条目重下会被拒', async () => {
+  const d = deferredRunner();
+  const hub = dlhub.createHub({ runner: d.runner, file: path.join(tmp('hub6e'), 'state.json'), maxConcurrent: 3 });
+  const job = hub.add({ id: '8001' });
+  await sleepMs(10);
+  assert.strictEqual(job.state, 'downloading');
+  assert.strictEqual(hub.forget(job.id), true);
+  assert.strictEqual(hub.list().some((j) => j.id === job.id), false, '列表里应立刻看不到');
+  assert.ok(hub.get(job.id), '记录要留到 runner 真正退出');
+  assert.strictEqual(job.cancelRequested, true);
+  assert.throws(() => hub.add({ id: '8001' }), /已有任务在跑/, '同条目不能并发写同一个下载目录');
+  d.calls[0].reject(new (require('../src/packjob').CancelledError)());
+  await sleepMs(30);
+  assert.strictEqual(hub.get(job.id), null, '停止后记录应自动删掉');
+  // 现在可以重新下了
+  const again = hub.add({ id: '8001' });
+  assert.ok(again.id);
+  hub.stop();
+});
+
+await testAsync('HTTP 接口：创建 / 列表 / 取消 / 文件', async () => {
+  const http = require('http');
+  const d = deferredRunner();
+  const hub = dlhub.createHub({ runner: d.runner, file: path.join(tmp('hub7'), 'state.json'), maxConcurrent: 3 });
+  const server = dlhub.createServer({ hub, port: 0, mainPort: 3092 });
+  await new Promise((r) => server.once('listening', r));
+  const port = server.address().port;
+
+  const req = (method, p, body) => new Promise((resolve, reject) => {
+    const payload = body ? Buffer.from(JSON.stringify(body)) : null;
+    const r = http.request({ host: '127.0.0.1', port, path: p, method, headers: payload ? { 'Content-Type': 'application/json', 'Content-Length': payload.length } : {} }, (res) => {
+      let text = '';
+      res.on('data', (c) => { text += c; });
+      res.on('end', () => {
+        let json = null;
+        try { json = JSON.parse(text); } catch { /* ignore */ }
+        resolve({ status: res.statusCode, json, text });
+      });
+    });
+    r.on('error', reject);
+    if (payload) r.write(payload);
+    r.end();
+  });
+
+  const info = await req('GET', '/api/hub/info');
+  assert.strictEqual(info.status, 200, '/api/hub/info 要能拿到端口信息');
+  assert.strictEqual(info.json.mainPort, 3092, '下载中心页面靠它拼主界面地址，不能写死 3090');
+  assert.strictEqual(info.json.hubPort, port);
+
+  const ping = await req('GET', '/api/hub/ping');
+  assert.strictEqual(ping.status, 200);
+  assert.strictEqual(ping.json.maxConcurrent, 3);
+
+  const created = await req('POST', '/api/hub/jobs', { id: '300', title: '接口测试' });
+  assert.strictEqual(created.status, 200);
+  const jobId = created.json.jobId;
+
+  const list = await req('GET', '/api/hub/jobs');
+  assert.strictEqual(list.json.jobs.length, 1);
+  assert.strictEqual(list.json.jobs[0].title, '接口测试');
+
+  const one = await req('GET', `/api/hub/jobs/${jobId}`);
+  assert.strictEqual(one.status, 200);
+  assert.strictEqual(one.json.itemId, '300');
+
+  const pause = await req('POST', `/api/hub/jobs/${jobId}/pause`);
+  assert.strictEqual(pause.status, 200, '运行中的任务应能暂停');
+  const resumed = await req('POST', `/api/hub/jobs/${jobId}/resume`);
+  assert.strictEqual(resumed.status, 200, '暂停中的任务应能继续');
+
+  const cancel = await req('POST', `/api/hub/jobs/${jobId}/cancel`);
+  assert.strictEqual(cancel.status, 200);
+
+  const missing = await req('GET', '/api/hub/jobs/d999');
+  assert.strictEqual(missing.status, 404);
+
+  // 文件接口：伪造一个已完成任务
+  const fdir = tmp('hubfile');
+  fs.mkdirSync(fdir, { recursive: true });
+  const outFile = path.join(fdir, 'x.mpkg');
+  fs.writeFileSync(outFile, Buffer.from('mpkg-bytes'));
+  const j = hub.add({ id: '301' });
+  j.state = 'done';
+  j.result = { outFile, size: 10, type: 'scene' };
+  const file = await req('GET', `/api/hub/file/${j.id}`);
+  assert.strictEqual(file.status, 200);
+  assert.strictEqual(file.text, 'mpkg-bytes');
+
+  // 安卓端「导入壁纸引擎」要靠绝对路径：列表接口必须带 outPath
+  const jobsList = await req('GET', '/api/hub/jobs');
+  const listed = (JSON.parse(jobsList.text).jobs || []).find((x) => x.id === j.id);
+  assert.ok(listed, '列表里应能看到该任务');
+  assert.strictEqual(listed.outPath, outFile, '列表必须返回成品绝对路径 outPath');
+  assert.strictEqual(listed.outFile, 'x.mpkg', 'outFile 仍只给文件名');
+  // 详情抽屉读的是 result.outPath（不是顶层），两个地方都要给
+  assert.strictEqual(listed.result && listed.result.outPath, outFile, 'result 里也要带绝对路径');
+
+  server.close();
+  hub.stop();
+});
+
+await testAsync('HTTP 鉴权：hub 默认拒绝无口令请求，ping 放行，内部 hubJson 自动带头', async () => {
+  const http = require('http');
+  const d = deferredRunner();
+  const hub = dlhub.createHub({ runner: d.runner, file: path.join(tmp('hubauth'), 'state.json'), maxConcurrent: 2 });
+  const token = 'a'.repeat(32);
+  dlhub.setUiToken(token);
+  const server = dlhub.createServer({ hub, port: 0 });
+  await new Promise((r) => server.once('listening', r));
+  const port = server.address().port;
+
+  const req = (p, headers = {}) => new Promise((resolve, reject) => {
+    const r = http.get({ host: '127.0.0.1', port, path: p, headers }, (res) => {
+      let text = '';
+      res.on('data', (c) => { text += c; });
+      res.on('end', () => resolve({ status: res.statusCode, text }));
+    });
+    r.on('error', reject);
+  });
+
+  try {
+    const denied = await req('/api/hub/jobs');
+    assert.strictEqual(denied.status, 401, '没带口令必须 401');
+    assert.ok(!denied.text.includes('jobs'), '401 不能泄露任务列表');
+
+    const ping = await req('/api/hub/ping');
+    assert.strictEqual(ping.status, 200, 'ping 只回健康状态，用于防止重复拉起');
+
+    const byHeader = await req('/api/hub/jobs', { 'X-Wempkg-Ui': token });
+    assert.strictEqual(byHeader.status, 200, '带头应放行');
+
+    const byQuery = await req(`/api/hub/jobs?token=${token}`);
+    assert.strictEqual(byQuery.status, 200, 'query 口令也应放行（SSE/播放器不能带头）');
+
+    const internal = await dlhub.hubJson(port, 'GET', '/api/hub/jobs');
+    assert.strictEqual(internal.status, 200, '主服务内部调用要自动带口令');
+  } finally {
+    dlhub.setUiToken('');
+    server.close();
+    hub.stop();
+  }
+});
+
+await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程）', async () => {
+  const d = deferredRunner();
+  const hub = dlhub.createHub({ runner: d.runner, file: path.join(tmp('hub8'), 'state.json'), maxConcurrent: 3 });
+  const server = dlhub.createServer({ hub, port: 0 });
+  await new Promise((r) => server.once('listening', r));
+  const port = server.address().port;
+  const info = await dlhub.pingHub(port, 2000);
+  assert.ok(info && info.ok, 'ping 应返回 ok');
+  assert.strictEqual(info.embedded, undefined);
+  server.close();
+  hub.stop();
+});
+
+  await testAsync('整条流水线：工坊目录 -> mpkg（async）', async () => {    const itemDir = makeItemDir();
+    const outDir = tmp('out2');
+    const res = await packer.packFromItemDir(itemDir, { id: '999', title: 'Async', outDir, onLog: () => {} });
+    assert.ok(fs.existsSync(res.outFile));
+  });
+
+  await testAsync('打包 worker：outDir 穿过 worker 并产出成品', async () => {
+    const packjob = require('../src/packjob');
+    const itemDir = makeItemDir();
+    const outDir = tmp('out-worker');
+    const logs = [];
+    const res = await packjob.packInWorker(itemDir, {
+      id: 'worker', title: 'Worker', outDir, onLog: (m) => logs.push(m),
+    }, { onLog: (m) => logs.push(m) });
+    assert.ok(fs.existsSync(res.outFile), 'worker 打包应产出 mpkg');
+    assert.ok(logs.some((l) => l.includes('=== 打包')), 'worker 的日志应回传到主线程');
+  });
+
+  await testAsync('打包失败不能留下半截成品，也不能截断同名旧成品', async () => {
+    const itemDir = makeItemDir();
+    const outDir = tmp('out-atomic');
+    const old = path.join(outDir, 'Atomic_atomic.mpkg');
+    fs.mkdirSync(outDir, { recursive: true });
+    fs.writeFileSync(old, 'OLD-GOOD');
+    const rt = require('../src/rusttex');
+    const orig = rt.pkgPack;
+    let tmpPath = null;
+    rt.pkgPack = (dir, out) => {
+      tmpPath = out;
+      fs.writeFileSync(out, 'partial');
+      throw new Error('simulated rust-tex crash');
+    };
+    try {
+      await assert.rejects(
+        () => packer.packFromItemDir(itemDir, { id: 'atomic', title: 'Atomic', outDir, onLog: () => {} }),
+        /simulated rust-tex crash/,
+      );
+      assert.strictEqual(fs.readFileSync(old, 'utf8'), 'OLD-GOOD', '旧成品必须保持原样');
+      assert.ok(tmpPath, '应先把 Rust 输出写到临时路径');
+      assert.strictEqual(fs.existsSync(tmpPath), false, '失败后临时文件必须删除');
+    } finally {
+      rt.pkgPack = orig;
+    }
+  });
+  await testAsync('打包接入档位 / 计划 / 音频 / 视频 magic（2.0）', async () => {
+    const itemDir = makeItemDir();
+    const outDir = tmp('out2v');
+    const logs = [];
+    const res = await packer.packFromItemDir(itemDir, {
+      id: '1000',
+      title: 'V2',
+      outDir,
+      preset: 'smooth',
+      videoMagic: '0014',
+      onLog: (l) => logs.push(l),
+    });
+    assert.ok(fs.existsSync(res.outFile));
+    assert.strictEqual(res.preset.id, 'smooth');
+    assert.strictEqual(res.magic, pkgformat.MAGIC_MOBILE); // 类型不是 video，仍用 0020
+    assert.ok(res.tex && typeof res.tex.converted === 'number');
+    assert.ok(res.shader && typeof res.shader.total === 'number');
+    assert.ok(res.audio && typeof res.audio.removed === 'number');
+    assert.ok(res.plan && res.plan.resourceCount > 0, '应返回转换计划摘要');
+    assert.strictEqual(res.plan.preset.id, 'smooth');
+    assert.strictEqual(res.planFile, null, '不续转时不保留工作目录，planFile 应为 null');
+    const appVersion = require('../package.json').version;
+    assert.ok(logs.some((l) => l.includes(`we-mpkg ${appVersion}`)), '打包日志首行要带版本号: ' + logs.slice(0, 3).join('|'));
+    assert.ok(logs.some((l) => l.includes('保留 ') && l.includes('属性控制的图层')), '属性控制图层统计要无条件打印: ' + logs.join('|'));
+    // 续转时保留工作目录并把计划/断点落盘
+    const keep = await packer.packFromItemDir(makeItemDir(), {
+      id: '1001', title: 'V2Resume', outDir: tmp('out2r'), resume: true, onLog: () => {},
+    });
+    assert.ok(fs.existsSync(keep.planFile), '续转时应写出转换计划');
+    assert.ok(fs.existsSync(keep.checkpointFile), '续转时应写出断点文件');
+    const planDisk = JSON.parse(fs.readFileSync(keep.planFile, 'utf8'));
+    assert.strictEqual(planDisk.version, 2);
+    assert.ok(planDisk.resources.length > 0);
+    // 视频类型 + 显式指定时用 0014
+    assert.strictEqual(packer.pickMagic('video', '0014'), pkgformat.MAGIC_MOBILE_VIDEO);
+    assert.strictEqual(packer.pickMagic('video'), pkgformat.MAGIC_MOBILE);
+    assert.strictEqual(packer.pickMagic('scene', '0014'), pkgformat.MAGIC_MOBILE);
+  });
+
+  await testAsync('打包各阶段会推进度事件（prepare → inspect → convert → shader → write → done）', async () => {
+    const itemDir = makeItemDir();
+    const phases = [];
+    const convertInfo = [];
+    const res = await packer.packFromItemDir(itemDir, {
+      id: '1002', title: 'Progress', outDir: tmp('out2p'),
+      onLog: () => {},
+      onProgress: (p) => {
+        if (!phases.includes(p.phase)) phases.push(p.phase);
+        if (p.phase === 'convert' && p.total) convertInfo.push([p.done, p.total]);
+      },
+    });
+    assert.ok(fs.existsSync(res.outFile));
+    assert.deepStrictEqual(phases, ['prepare', 'inspect', 'convert', 'shader', 'write', 'done']);
+    assert.ok(convertInfo.length >= 2, '转换阶段应收到达标/总数');
+    assert.strictEqual(convertInfo[0][0], 0, '转换从 0 开始');
+  });
+
+  await testAsync('未知容器输入会报错', async () => {    const f = path.join(tmp('bad'), 'x.pkg');
+    fs.writeFileSync(f, Buffer.from('not a pkg at all'));
+    await assert.rejects(() => packer.packFromPath(f, { onLog: () => {} }), /magic|长度/);
+  });
+
+  console.log('\n[17] CDN 节点分类 / 排序 / 失败换点');
+  const cdn = require('../src/cdn');
+
+  test('主机名分类：阿里、Edgenext、Akamai、Fastly、就近集群', () => {
+    const ali = cdn.classifyHost('alibaba.cdn.steampipe.steamcontent.com');
+    assert.strictEqual(ali.provider, 'alibaba');
+    assert.strictEqual(ali.domestic, true, '阿里 CDN 应视为国内节点');
+    const edge = cdn.classifyHost('edgenext.cdn.steampipe.steamcontent.com');
+    assert.strictEqual(edge.domestic, true);
+    const hkg = cdn.classifyHost('cache10-hkg1.steamcontent.com');
+    assert.strictEqual(hkg.cluster, 'hkg');
+    assert.strictEqual(hkg.region, 'hk');
+    assert.strictEqual(hkg.domestic, false);
+    const tpe = cdn.classifyHost('cache3-tpe-hnet.steamcontent.com');
+    assert.strictEqual(tpe.cluster, 'tpe');
+    const fastly = cdn.classifyHost('fastly.cdn.steampipe.steamcontent.com');
+    assert.strictEqual(fastly.provider, 'fastly');
+    const akamai = cdn.classifyHost('steampipe.akamaized.net');
+    assert.strictEqual(akamai.provider, 'akamai');
+  });
+
+  test('国内客户端的地域优先级：国内 > 港台 > 日新韩 > 远端', () => {
+    const mk = (host) => ({ Host: host });
+    assert.strictEqual(cdn.tierOf(mk('alibaba.cdn.steampipe.steamcontent.com'), 'CN'), 0);
+    assert.strictEqual(cdn.tierOf(mk('cache10-hkg1.steamcontent.com'), 'CN'), 1);
+    assert.strictEqual(cdn.tierOf(mk('cache3-tpe-hnet.steamcontent.com'), 'CN'), 1);
+    assert.strictEqual(cdn.tierOf(mk('cache8-tyo3.steamcontent.com'), 'CN'), 2);
+    assert.strictEqual(cdn.tierOf(mk('fastly.cdn.steampipe.steamcontent.com'), 'CN'), 3);
+    // 海外客户端：本国集群优先，国内节点不再加分
+    assert.strictEqual(cdn.tierOf(mk('cache5-lax1.steamcontent.com'), 'US'), 0);
+    assert.ok(cdn.tierOf(mk('alibaba.cdn.steampipe.steamcontent.com'), 'US') > 0);
+  });
+
+  test('排序：同 tier 比延迟，慢太多会被更近的节点压过，失败垫底', () => {
+    const results = [
+      { server: { Host: 'alibaba.cdn.steampipe.steamcontent.com' }, ok: true, latencyMs: 9000 },
+      { server: { Host: 'cache10-hkg1.steamcontent.com' }, ok: true, latencyMs: 600 },
+      { server: { Host: 'fastly.cdn.steampipe.steamcontent.com' }, ok: false, error: 'timeout' },
+    ];
+    const ranked = cdn.rankResults(results, 'CN');
+    assert.strictEqual(ranked[ranked.length - 1].host, 'fastly.cdn.steampipe.steamcontent.com', '失败节点排最后');
+    assert.strictEqual(ranked[0].host, 'cache10-hkg1.steamcontent.com', '9 秒的国内节点不该压过 0.6 秒的香港节点');
+    // 国内节点足够快时优先
+    const ranked2 = cdn.rankResults([
+      { server: { Host: 'alibaba.cdn.steampipe.steamcontent.com' }, ok: true, latencyMs: 300 },
+      { server: { Host: 'cache10-hkg1.steamcontent.com' }, ok: true, latencyMs: 600 },
+    ], 'CN');
+    assert.strictEqual(ranked2[0].host, 'alibaba.cdn.steampipe.steamcontent.com');
+    // 吞吐样本足够时，低延迟但几乎不动的节点要被压后
+    const ranked3 = cdn.rankResults([
+      { server: { Host: 'alibaba.cdn.steampipe.steamcontent.com' }, ok: true, latencyMs: 300, speedBps: 13107, sampleBytes: 65536 },
+      { server: { Host: 'cache10-hkg1.steamcontent.com' }, ok: true, latencyMs: 600, speedBps: 1310720, sampleBytes: 65536 },
+    ], 'CN');
+    assert.strictEqual(ranked3[0].host, 'cache10-hkg1.steamcontent.com', '0.1Mbps 的阿里节点不该压过 10Mbps 的香港节点');
+
+    // 直连和代理各自保留结果；代理未配置时不能伪造一条可用记录
+    const dual = cdn.rankResults([
+      { server: { Host: 'direct.example.com' }, ok: true, latencyMs: 120,
+        direct: { ok: true, latencyMs: 120, speedBps: 1000000, sampleBytes: 65536 },
+        proxy: { ok: false, configured: true, error: 'timeout' } },
+      { server: { Host: 'proxy.example.com' }, ok: true, latencyMs: 240,
+        direct: { ok: false, error: 'timeout' },
+        proxy: { ok: true, configured: true, latencyMs: 240 } },
+      { server: { Host: 'none.example.com' }, ok: false, error: 'timeout',
+        direct: { ok: false, error: 'timeout' },
+        proxy: { ok: false, configured: false, error: '未配置代理' } },
+    ], 'CN');
+    const direct = dual.find((s) => s.host === 'direct.example.com');
+    const proxy = dual.find((s) => s.host === 'proxy.example.com');
+    const none = dual.find((s) => s.host === 'none.example.com');
+    assert.strictEqual(direct.direct.latencyMs, 120);
+    assert.strictEqual(direct.proxy.ok, false);
+    assert.strictEqual(proxy.direct.ok, false);
+    assert.strictEqual(proxy.proxy.latencyMs, 240);
+    assert.strictEqual(proxy.ok, true, '代理可用时节点应算可用');
+    assert.strictEqual(none.proxy.configured, false, '未配置代理要能明确区分');
+    assert.strictEqual(none.ok, false);
+  });
+
+  test('分流策略：Steam 元信息优先代理，资源 CDN 直连优先，本机强制直连', () => {
+    const na = require('../src/netagent');
+    assert.strictEqual(na.routeFor('api.steampowered.com'), 'proxy');
+    assert.strictEqual(na.routeFor('steamcommunity.com'), 'proxy');
+    assert.strictEqual(na.routeFor('api.github.com'), 'proxy');
+    assert.strictEqual(na.routeFor('cache12-tyo3.steamcontent.com'), 'auto');
+    assert.strictEqual(na.routeFor('127.0.0.1'), 'direct');
+    assert.strictEqual(na.routeFor('localhost'), 'direct');
+  });
+
+  test('网络指纹：相同网络匹配，排序文件不保存代理原文', () => {
+    const n = cdn.networkInfo();
+    assert.ok(n.key && n.key.length >= 16);
+    assert.strictEqual(cdn.matchesCurrentNetwork({ network: n }), true);
+    assert.strictEqual(cdn.matchesCurrentNetwork({ network: { key: 'different' } }), false);
+    assert.ok(!JSON.stringify(n).includes('http://'), '网络指纹里不应出现代理 URL');
+    assert.ok(!JSON.stringify(n).includes('https://'), '网络指纹里不应出现代理 URL');
+  });
+
+  await testAsync('排序缓存按网络分槽：切换网络时只读当前网络槽，不误用别的网络', async () => {
+    const rankFile = path.join(require('../src/config').config.CACHE_DIR, 'cdn-ranking.json');
+    let backup = null;
+    try { backup = fs.readFileSync(rankFile); } catch { /* 没有旧缓存 */ }
+    try {
+      const net = cdn.networkInfo();
+      fs.mkdirSync(path.dirname(rankFile), { recursive: true });
+      fs.writeFileSync(rankFile, JSON.stringify({
+        version: 2,
+        networks: {
+          [net.key]: {
+            testedAt: Date.now(),
+            geo: { countryCode: 'CN' },
+            network: net,
+            servers: [{ host: 'old.example.com' }],
+          },
+        },
+      }));
+      assert.strictEqual(cdn.loadCached(), null, '旧探测规则生成的排序缓存必须失效，否则 403 节点会被当成可用');
+      const entry = {
+        testedAt: Date.now(),
+        probeVersion: 4,
+        geo: { countryCode: 'CN' },
+        network: net,
+        servers: [{ host: 'b.example.com' }, { host: 'a.example.com' }],
+      };
+      fs.writeFileSync(rankFile, JSON.stringify({
+        version: 2,
+        networks: {
+          [net.key]: entry,
+          other: {
+            testedAt: Date.now(),
+            geo: { countryCode: 'US' },
+            network: { key: 'other', label: 'other' },
+            servers: [{ host: 'a.example.com' }, { host: 'b.example.com' }],
+          },
+        },
+      }));
+      const client = {
+        cellID: 0,
+        _apiRequest: async () => ({ response: { servers: [
+          { Host: 'blocked.example.com', type: 'CDN', allowed_app_ids: [730] },
+          { Host: 'xz.pphimalayanrt.com', type: 'CDN' },
+          { Host: 'a.example.com', type: 'CDN' },
+          { Host: 'b.example.com', type: 'CDN' },
+        ] } }),
+      };
+      const ordered = await cdn.getCachedOrderedServers(client);
+      assert.deepStrictEqual(ordered.map((s) => s.Host), ['b.example.com', 'a.example.com'], '应按当前网络槽排序，不能拿 other 槽的顺序');
+    } finally {
+      try {
+        if (backup) fs.writeFileSync(rankFile, backup);
+        else fs.rmSync(rankFile, { force: true });
+      } catch { /* ignore */ }
+    }
+  });
+
+  test('失败换点：按排序依次换，全部失败后自动重置再来一轮', () => {
+    const a = { Host: 'a' };
+    const b = { Host: 'b' };
+    const picker = new cdn.ServerPicker([a, b]);
+    assert.strictEqual(picker.next(), a);
+    picker.fail(a);
+    assert.strictEqual(picker.next(), b, 'a 失败后应换 b');
+    picker.fail(b);
+    assert.strictEqual(picker.alive().length, 0);
+    const again = picker.next();
+    assert.ok(again === a || again === b, '全部判死后要能重置再试');
+    assert.strictEqual(picker.rounds, 1);
+  });
+
+  test('切换网络后 picker 可按新排序重排，并给之前失败的节点一次机会', () => {
+    const a = { Host: 'a' };
+    const b = { Host: 'b' };
+    const picker = new cdn.ServerPicker([a, b]);
+    picker.fail(a);
+    picker.reorder([b, a]);
+    assert.strictEqual(picker.next(), b);
+    picker.fail(b);
+    assert.strictEqual(picker.next(), a, '重排后失败记录应清空，旧节点可再次尝试');
+  });
+
+  await testAsync('CDN 守卫不会在 keep-alive 的 socket 上累积 data 监听器', async () => {
+    const http = require('http');
+    const server = http.createServer((req, res) => {
+      res.writeHead(200, {
+        'Content-Type': 'application/octet-stream',
+        'Content-Length': '2',
+        Connection: 'keep-alive',
+      });
+      res.end('ok');
+    });
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    const port = server.address().port;
+    const agent = new http.Agent({ keepAlive: true, maxSockets: 1 });
+    let firstSocket = null;
+    const one = () => new Promise((resolve, reject) => {
+      const req = http.request({
+        hostname: 'steamcontent.test',
+        port,
+        path: '/depot/probe',
+        agent,
+        lookup: (host, opts, cb) => cb(null, [{ address: '127.0.0.1', family: 4 }]),
+      }, (res) => {
+        if (!firstSocket) firstSocket = req.socket;
+        res.resume();
+        res.on('end', () => resolve(req.socket));
+      });
+      req.on('error', reject);
+      req.end();
+    });
+    try {
+      let lastSocket = null;
+      for (let i = 0; i < 16; i++) lastSocket = await one();
+      await sleepMs(30);
+      assert.strictEqual(lastSocket, firstSocket, '下载请求应复用同一个 keep-alive socket');
+      assert.ok(
+        firstSocket.listenerCount('data') <= 4,
+        `socket 上的 data 监听器不应累积（实际 ${firstSocket.listenerCount('data')} 个）`,
+      );
+    } finally {
+      agent.destroy();
+      await new Promise((r) => server.close(r));
+    }
+  });
+
+  console.log('\n[17b] 下载引擎：只剩纯 JS（SteamCMD 已移除）');
+  test('activeEngine 固定 steamjs，旧的 WE_MPKG_ENGINE=steamcmd 不再生效', () => {
+    const packjob = require('../src/packjob');
+    const had = Object.prototype.hasOwnProperty.call(process.env, 'WE_MPKG_ENGINE');
+    const old = process.env.WE_MPKG_ENGINE;
+    process.env.WE_MPKG_ENGINE = 'steamcmd';
+    try {
+      assert.strictEqual(packjob.activeEngine(), 'steamjs');
+    } finally {
+      if (had) process.env.WE_MPKG_ENGINE = old;
+      else delete process.env.WE_MPKG_ENGINE;
+    }
+  });
+
+  console.log('\n[18] 视频纹理识别 / 重封装');
+
+  // 造一个桌面版视频纹理：TEXB0004 + imageFormat=-1 + videoMp4=0 + flags=34，mip 载荷是 MP4
+  const mp4Stub = Buffer.from('000000186674797069736F6D0000020069736F6D6D703431', 'hex');
+  const makeVideoTex = (w, h) => tex.buildVideoTex({ format: 0, flags: 34, unk: 0, width: w, height: h, mp4: mp4Stub });
+
+  test('视频纹理不交给 rust 批处理（否则整段码流会被当裸像素）', () => {
+    // 目录转换里 rustPacketJob 先于 convertTexBuffer 判定；视频必须让路给 video 分支
+    assert.strictEqual(tex.rustPacketJob(makeVideoTex(1920, 1080), { relPath: 'materials/rain.tex' }), null);
+    // 坏头：flags 只有 ClampUVs(2)，没有 IsVideoTexture，载荷却是 MP4
+    const broken = tex.buildVideoTex({ format: 0, flags: 2, unk: 0, width: 1920, height: 1080, mp4: mp4Stub });
+    assert.strictEqual(tex.rustPacketJob(broken, { relPath: 'materials/rain-broken.tex' }), null);
+    // 只补头就能修的（完好 H.264、flags 34）也让路：由 video 分支决定只补头还是转码
+    assert.strictEqual(tex.inspectTex(makeVideoTex(1920, 1080)).route, 'video-texture');
+  });
+
+  test('4K 视频纹理：1080p 档需要转码，2160p 档原样保留（不是 raw 像素）', () => {
+    const shrink = tex.inspectTex(makeVideoTex(3840, 2160), { preset: 'smooth' });
+    assert.strictEqual(shrink.route, 'video-texture-shrink');
+    assert.strictEqual(shrink.width, 3840);
+    assert.ok(!/原始像素/.test(shrink.reason));
+    // 2160p 档正好匹配 4K 屏，不该再动码流
+    const keep = tex.inspectTex(makeVideoTex(3840, 2160), { preset: 'high' });
+    assert.strictEqual(keep.route, 'video-texture');
+  });
+
+  test('视频目标尺寸按档位（1080p/1440p/2160p）定上限，不再被固定 1920 压死', () => {
+    const high = { id: 'high', reduction: 1, maxDimension: 4096 };
+    const balanced = { id: 'balanced', reduction: 2, maxDimension: 2048 };
+    const smooth = { id: 'smooth', reduction: 4, maxDimension: 1024 };
+    // 4K 源：2160p 档不缩，1440p 档 2560，1080p 档 1920
+    assert.strictEqual(videoUtil.targetLongEdge(3840, 2160, high), 0);
+    assert.strictEqual(videoUtil.targetLongEdge(3840, 2160, balanced), 2560);
+    assert.strictEqual(videoUtil.targetLongEdge(3840, 2160, smooth), 1920);
+    // 正好等于档位上限就不再缩
+    assert.strictEqual(videoUtil.targetLongEdge(1080, 1920, smooth), 0);
+    assert.strictEqual(videoUtil.targetLongEdge(1920, 1080, high), 0);
+    // 超过 2160p 的源按 3840 收
+    assert.strictEqual(videoUtil.targetLongEdge(7680, 4320, high), 3840);
+    assert.strictEqual(videoUtil.targetLongEdge(3840, 2160, { id: 'original', reduction: 1, maxDimension: 0 }), 0);
+  });
+
+  test('码率跟随输出分辨率：1080p→8M、1440p→14M、2160p→24M', () => {
+    assert.strictEqual(videoUtil.bitrateForLongEdge(1920), 8000);
+    assert.strictEqual(videoUtil.bitrateForLongEdge(1080), 8000);
+    assert.strictEqual(videoUtil.bitrateForLongEdge(2560), 14000);
+    assert.strictEqual(videoUtil.bitrateForLongEdge(3840), 24000);
+    assert.strictEqual(videoUtil.bitrateForLongEdge(0), 8000);
+  });
+
+  test('视频档位优先级：显式指定 > 屏幕推荐 > high', () => {
+    assert.strictEqual(videoUtil.resolveVideoPreset('smooth', 3840), 'smooth');
+    assert.strictEqual(videoUtil.resolveVideoPreset('high', 1920), 'high');
+    assert.strictEqual(videoUtil.resolveVideoPreset({ id: 'Balanced' }, 1080), 'balanced');
+    assert.strictEqual(videoUtil.resolveVideoPreset(null, 1920), 'smooth');
+    assert.strictEqual(videoUtil.resolveVideoPreset(undefined, 3840), 'high');
+    // 非法值不生效，回到屏幕推荐
+    assert.strictEqual(videoUtil.resolveVideoPreset('bogus', 2560), 'balanced');
+  });
+
+  test('按屏幕最长边推荐档位', () => {
+    assert.strictEqual(videoUtil.recommendPresetForScreen(1920), 'smooth');   // 1080p 屏
+    assert.strictEqual(videoUtil.recommendPresetForScreen(2340), 'balanced'); // 常见 2K 屏
+    assert.strictEqual(videoUtil.recommendPresetForScreen(2560), 'balanced');
+    assert.strictEqual(videoUtil.recommendPresetForScreen(3200), 'high');     // 2K 以上
+    assert.strictEqual(videoUtil.recommendPresetForScreen(0), 'high');        // 拿不到屏幕
+  });
+
+  // 安卓上 os.tmpdir() 会退回只读的 /tmp：临时根目录必须自己验证可写
+  test('临时根目录：候选不可写时回退到工程内可写目录', () => {
+    const blocked = path.join(os.tmpdir(), `wempkg-blocked-${Date.now()}`);
+    fs.writeFileSync(blocked, 'x'); // 已存在的普通文件，往里 mkdir 必然失败
+    const savedWem = process.env.WEM_TMPDIR;
+    const savedTmp = process.env.TMPDIR;
+    process.env.WEM_TMPDIR = blocked;
+    delete process.env.TMPDIR;
+    try {
+      const root = videoUtil.tempRoot();
+      assert.notStrictEqual(root, blocked, '不可写的候选不能被选为临时根目录');
+      fs.accessSync(root, fs.constants.W_OK);
+      assert.ok(fs.statSync(root).isDirectory(), '临时根目录必须是可写目录');
+    } finally {
+      if (savedWem === undefined) delete process.env.WEM_TMPDIR;
+      else process.env.WEM_TMPDIR = savedWem;
+      if (savedTmp === undefined) delete process.env.TMPDIR;
+      else process.env.TMPDIR = savedTmp;
+      try { fs.rmSync(blocked, { force: true }); } catch { /* ignore */ }
+    }
+  });
+
+  test('均衡/流畅档位会缩视频纹理，原始档位保持字节不变', () => {
+    const buf = makeVideoTex(3840, 2160);
+    const smoothInfo = tex.inspectTex(buf, { preset: 'smooth' });
+    assert.strictEqual(smoothInfo.route, 'video-texture-shrink');
+    assert.ok(/1920/.test(smoothInfo.reason));
+    const original = tex.convertTexBuffer(buf, { preset: 'original' });
+    assert.strictEqual(original.changed, false);
+  });
+
+  test('1080p 视频纹理原样保留，不改写任何字节', () => {
+    const buf = makeVideoTex(1920, 1080);
+    const info = tex.inspectTex(buf);
+    assert.strictEqual(info.route, 'video-texture');
+    const r = tex.convertTexBuffer(buf, { preset: 'high' });
+    assert.strictEqual(r.changed, false);
+    assert.strictEqual(r.route, 'video-texture');
+  });
+
+  /** 造一个结构完整的最小 MP4：ftyp + moov(stsd/fourcc) + mdat，够 videoHealth 走完 box 表 */
+  const makeMp4 = (fourcc = 'avc1', mdatBytes = 64) => {
+    // MP4 的 box 长度是大端，i32Buf 是小端，这里必须自己写
+    const be32 = (n) => { const b = Buffer.alloc(4); b.writeUInt32BE(n, 0); return b; };
+    const box = (type, body) => Buffer.concat([be32(body.length + 8), Buffer.from(type, 'latin1'), body]);
+    const ftyp = box('ftyp', Buffer.from('isommp41', 'latin1'));
+    const stsd = Buffer.concat([
+      Buffer.from('stsd', 'latin1'), i32Buf(0), i32Buf(1), i32Buf(20), Buffer.from(fourcc, 'latin1'),
+    ]);
+    const moov = box('moov', stsd);
+    const mdat = box('mdat', Buffer.alloc(mdatBytes, 7));
+    return Buffer.concat([ftyp, moov, mdat]);
+  };
+
+  test('视频载荷体检：认出 H.264 / AV1 / 被截断', () => {
+    const ok = tex.videoHealth(makeMp4());
+    assert.strictEqual(ok.codec, 'avc1');
+    assert.strictEqual(ok.truncated, false);
+    const av1 = tex.videoHealth(makeMp4('av01'));
+    assert.strictEqual(av1.codec, 'av01');
+    const full = makeMp4();
+    const cut = tex.videoHealth(full.subarray(0, full.length - 40));
+    assert.strictEqual(cut.truncated, true, 'mdat 声明长度超过实际字节要判为截断');
+  });
+
+  test('MP4 载荷被写成裸 RGBA（flags 缺 IsVideoTexture）时只补头，码流一个字节不动', () => {
+    const mp4 = makeMp4();
+    // 源包里的真实写法：flags=2，mip 当 1920×1080 裸像素
+    const src = tex.buildVideoTex({ format: 0, flags: 2, unk: 0, width: 1920, height: 1080, mp4 });
+    assert.strictEqual(tex.inspectTex(src).route, 'video-texture-shrink', '缺标志要判为重做，不能原样保留');
+    const r = tex.convertTexBuffer(src, { preset: 'high' }); // 这条路径不需要 ffmpeg
+    assert.strictEqual(r.route, 'video-texture-header');
+    assert.ok(r.changed);
+    const t = tex.parseTex(r.bytes);
+    assert.strictEqual(t.header.flags & tex.TEX_FLAGS.IsVideoTexture, 32, '必须补上 IsVideoTexture');
+    assert.strictEqual(t.images[0].mips[0].decompressedBytes, 0, '视频 mip 不能声明解压后字节数');
+    assert.ok(tex.videoPayload(t).data.equals(mp4), '码流必须原样保留');
+  });
+
+  test('AV1 与被截断的视频纹理不再原样保留', () => {
+    const av1 = tex.buildVideoTex({ format: 0, flags: 34, unk: 0, width: 1920, height: 1080, mp4: makeMp4('av01') });
+    assert.strictEqual(tex.inspectTex(av1).route, 'video-texture-shrink');
+    const full = makeMp4();
+    const cut = tex.buildVideoTex({
+      format: 0, flags: 34, unk: 0, width: 1920, height: 1080, mp4: full.subarray(0, full.length - 30),
+    });
+    assert.strictEqual(tex.inspectTex(cut).route, 'video-texture-shrink');
+  });
+
+  test('视频纹理重封装后能被解析回同一个 MP4 载荷', () => {
+    const buf = makeVideoTex(1920, 1080);
+    const t = tex.parseTex(buf);
+    const v = tex.videoPayload(t);
+    assert.ok(v, '应识别出视频载荷');
+    assert.strictEqual(v.data.length, mp4Stub.length);
+    assert.ok(v.data.equals(mp4Stub));
+    assert.strictEqual(t.header.flags & tex.TEX_FLAGS.IsVideoTexture, 32, 'IsVideoTexture 位要保留');
+  });
+
+  test('普通像素纹理转换后必须清掉 IsVideoTexture 位（否则手机端按视频纹理找流，整块黑）', () => {
+    const w = 4, h = 4;
+    const mips = [
+      { width: w, height: h, lz4: 0, decompressedBytes: 0, bytes: Buffer.alloc(w * h * 4, 0x80) },
+      { width: 2, height: 2, lz4: 0, decompressedBytes: 0, bytes: Buffer.alloc(2 * 2 * 4, 0x80) },
+    ];
+    const parts = [
+      sstr('TEXV0005'), sstr('TEXI0001'),
+      i32Buf(tex.TEX_FORMAT.RGBA8888), i32Buf(34), i32Buf(w), i32Buf(h), i32Buf(w), i32Buf(h), i32Buf(0),
+      sstr('TEXB0004'), i32Buf(1), i32Buf(tex.FREE_IMAGE.UNKNOWN), i32Buf(0), i32Buf(mips.length),
+    ];
+    for (const m of mips) {
+      parts.push(i32Buf(m.width), i32Buf(m.height), i32Buf(0), i32Buf(0), i32Buf(m.bytes.length), m.bytes);
+    }
+    const src = Buffer.concat(parts);
+    const r = tex.convertTexBuffer(src, { relPath: 'materials/bg.tex', preset: 'high' });
+    assert.ok(r.changed, '多 mip 的原始像素纹理应被转换');
+    const out = tex.parseTex(r.bytes);
+    assert.strictEqual(out.header.flags & tex.TEX_FLAGS.IsVideoTexture, 0, '输出不应保留 IsVideoTexture');
+    assert.strictEqual(out.header.flags & tex.TEX_FLAGS.ClampUVs, 2, 'ClampUVs 等无关标志要保留');
+  });
+
+  console.log('\n[19] 桌面下载中心：保存 .mpkg 的链接');
+
+  console.log('\n[20] 代理设置 / 错误人话');
+  test('代理字符串规范化：补 scheme、拒绝 socks', () => {
+    const config = require('../src/config');
+    assert.strictEqual(config.normalizeProxy('127.0.0.1:7890'), 'http://127.0.0.1:7890');
+    assert.strictEqual(config.normalizeProxy('HTTP://127.0.0.1:7890'), 'HTTP://127.0.0.1:7890');
+    assert.strictEqual(config.normalizeProxy(''), '');
+    assert.throws(() => config.normalizeProxy('socks5://127.0.0.1:1080'), /只支持 http/);
+    assert.throws(() => config.setOutputDir(''), /不能为空/);
+  });
+  test('net.js 导出 testProxy，且不再导出写死的 PROXY', () => {
+    const net = require('../src/net');
+    assert.strictEqual(typeof net.testProxy, 'function');
+    assert.strictEqual(typeof net.currentProxy, 'function');
+    assert.strictEqual(net.PROXY, undefined);
+  });
+  test('EResult 15/85/88 映射成人话', () => {
+    const errors = require('../src/errors');
+    assert.match(errors.humanizeMessage('EResult 15'), /没有访问权限/);
+    assert.match(errors.humanizeMessage('EResult 85'), /账号或密码错误/);
+    assert.match(errors.humanizeMessage('EResult 88'), /Steam Guard 验证码错误/);
+    assert.match(errors.humanizeMessage('ECONNREFUSED 127.0.0.1:7890'), /测试连通性/);
+    assert.doesNotMatch(errors.humanizeMessage('exceeded bandwidth limit'), /封禁/);
+    assert.match(errors.humanizeMessage('account banned'), /封禁/);
+    assert.strictEqual(errors.eresultOf('eresult: 84'), 84);
+  });
+  test('安卓系统代理：net.json 解析只认 http，PAC/空值退回直连', () => {
+    const config = require('../src/config');
+    assert.strictEqual(config.systemProxyFromNet(null), '');
+    assert.strictEqual(config.systemProxyFromNet({}), '');
+    assert.strictEqual(config.systemProxyFromNet({ proxy: '' }), '');
+    assert.strictEqual(config.systemProxyFromNet({ proxy: '127.0.0.1:7891' }), 'http://127.0.0.1:7891');
+    assert.strictEqual(config.systemProxyFromNet({ proxy: 'http://192.168.1.5:8080' }), 'http://192.168.1.5:8080');
+    // 只支持 HTTP 代理：SOCKS 交给代理软件的 TUN 去接管，不让 Node 误当 HTTP 用
+    assert.strictEqual(config.systemProxyFromNet({ proxy: 'socks5://127.0.0.1:1080' }), '');
+    // 空代理 + VPN 标记 = 直连（系统路由进 VPN）
+    const info = config.systemNetInfo();
+    assert.strictEqual(typeof info.vpn, 'boolean');
+    assert.strictEqual(typeof info.proxy, 'string');
+  });
+
+  test('代理读取走 config 导出的函数，不再调用 config.config.effectiveProxy', () => {
+    const cfg = require('../src/config');
+    assert.strictEqual(typeof cfg.effectiveProxy, 'function');
+    const oldProxy = cfg.config.PROXY;
+    cfg.config.PROXY = '';
+    try {
+      // netagent.currentProxy 以前写成 config.effectiveProxy()，直连失败回退时会抛
+      // TypeError 把 Node 进程带走；当前环境有代理也不应抛。
+      const netagent = require('../src/netagent');
+      const p = netagent.currentProxy();
+      assert.ok(p === null || (p && p.hostname), '有代理时应返回解析结果，空代理返回 null');
+    } finally {
+      cfg.config.PROXY = oldProxy;
+    }
+    for (const f of ['netagent.js', 'steamjs.js', 'webcookie.js']) {
+      const src = fs.readFileSync(path.join(__dirname, '..', 'src', f), 'utf8');
+      assert.ok(!/config\.effectiveProxy\s*\(/.test(src), `${f} 不能调用不存在的 config.effectiveProxy`);
+      assert.ok(/effectiveProxy\s*\(/.test(src), `${f} 应使用导出的 effectiveProxy()`);
+    }
+  });
+
+
+  test('Android 原生库必须解压到 nativeLibraryDir（rust-tex 是可执行文件）', () => {
+    const gradle = fs.readFileSync(path.join(__dirname, '..', 'android', 'app', 'build.gradle'), 'utf8');
+    assert.match(gradle, /useLegacyPackaging\s*=\s*true/,
+      'librusttex.so 必须解压到 nativeLibraryDir；否则 Node 侧无法 exec，下载/打包会失败');
+  });
+
+  test('安卓外壳把系统代理/VPN 状态写给 Node', () => {
+    const dir = path.join(__dirname, '..', 'android', 'app', 'src', 'main', 'java', 'com', 'wempkg', 'app');
+    const sp = fs.readFileSync(path.join(dir, 'SystemProxy.java'), 'utf8');
+    assert.ok(sp.includes('registerDefaultNetworkCallback'), '要监听默认网络变化（VPN 连上/断开）');
+    assert.ok(sp.includes('getHttpProxy'), '系统代理要从 LinkProperties 读，不能写死端口');
+    assert.ok(sp.includes('TRANSPORT_VPN'), '要识别 VPN 传输');
+    assert.ok(sp.includes('net.json'), '结果写进 .cache/net.json 给 Node');
+    assert.ok(sp.includes('onLinkPropertiesChanged'), '代理改端口后要重新采样');
+    const ma = fs.readFileSync(path.join(dir, 'MainActivity.java'), 'utf8');
+    assert.ok(ma.includes('SystemProxy.watch'), '启动时要开始监听');
+    const nr = fs.readFileSync(path.join(dir, 'NodeRunner.java'), 'utf8');
+    assert.ok(nr.includes('SystemProxy.writeNow'), '起 Node 前要再采样一次');
+    assert.ok(nr.includes('AtomicFile'), 'settings.json 启动写入也要原子化');
+    const manifest = fs.readFileSync(path.join(__dirname, '..', 'android', 'app', 'src', 'main', 'AndroidManifest.xml'), 'utf8');
+    assert.ok(manifest.includes('ACCESS_NETWORK_STATE'), '读网络状态需要权限');
+  });
+
+
+  console.log('\n[21] 凭据加密');
+  test('securestore 写入后文件不含明文，读回来一致', () => {
+    const securestore = require('../src/securestore');
+    const f = path.join(os.tmpdir(), `we-mpkg-secret-${Date.now()}.json`);
+    securestore.writeJson(f, { refreshToken: 'SECRET-TOKEN-XYZ', accountName: '测试账号' });
+    const raw = fs.readFileSync(f, 'utf8');
+    assert.ok(raw.includes('__we_mpkg_enc'), '应该是加密信封');
+    assert.ok(!raw.includes('SECRET-TOKEN-XYZ'), '不能以明文出现');
+    assert.deepStrictEqual(securestore.readJson(f), { refreshToken: 'SECRET-TOKEN-XYZ', accountName: '测试账号' });
+    fs.unlinkSync(f);
+  });
+
+  console.log('\n[22] P1：批量下载 / 兼容性报告 / 设备推荐 / 自动更新 / CI');
+  test('兼容性报告：application 判 bad，空 scene 判 warn', () => {
+    const compat = require('../src/compat');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'we-compat-'));
+    fs.writeFileSync(path.join(dir, 'project.json'), JSON.stringify({ type: 'application', title: 'x' }));
+    const a = compat.inspect(dir, { type: 'application' });
+    assert.strictEqual(a.level, 'bad');
+    assert.ok(a.warnings.some((w) => /application/.test(w)));
+    const b = compat.inspect(dir, { type: 'scene' });
+    assert.strictEqual(b.level, 'warn');
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  test('兼容性报告：自称 scene 但 file 是 .exe 的条目按 application 判 bad', () => {
+    const compat = require('../src/compat');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'we-compat-exe-'));
+    fs.writeFileSync(path.join(dir, 'project.json'), JSON.stringify({ type: 'scene', file: 'app_wallpaper.exe' }));
+    fs.writeFileSync(path.join(dir, 'app_wallpaper.exe'), Buffer.from('MZ'));
+    fs.writeFileSync(path.join(dir, 'scene.mp4'), Buffer.alloc(16));
+    const r = compat.inspect(dir);
+    assert.strictEqual(r.type, 'application');
+    assert.strictEqual(r.level, 'bad');
+    assert.ok(r.warnings.some((w) => /app_wallpaper\.exe/.test(w)), '警告里要指出是哪个可执行文件');
+    assert.ok(r.notes.some((n) => /预览片段/.test(n)), '预览 mp4 不能被说成按视频播放');
+    assert.strictEqual(compat.desktopPayloadOf({ file: 'scene.pkg' }), '');
+    assert.strictEqual(compat.desktopPayloadOf({ file: 'app_wallpaper.EXE' }), 'app_wallpaper.EXE');
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  test('兼容性报告：video 类型没有 .tex 属正常，不该报「没找到纹理」', () => {
+    const compat = require('../src/compat');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'we-compat-video-'));
+    fs.writeFileSync(path.join(dir, 'project.json'), JSON.stringify({ type: 'video', file: 'a.mp4' }));
+    fs.writeFileSync(path.join(dir, 'a.mp4'), Buffer.alloc(32));
+    const v = compat.inspect(dir);
+    assert.strictEqual(v.type, 'video');
+    assert.ok(!v.warnings.some((w) => /\.tex 纹理/.test(w)), 'video 的正文就是 mp4，不该按 scene 的要求报警');
+    assert.strictEqual(v.level, 'ok');
+    // 真不完整（既没视频也没纹理）才提示
+    const empty = fs.mkdtempSync(path.join(os.tmpdir(), 'we-compat-video-empty-'));
+    fs.writeFileSync(path.join(empty, 'project.json'), JSON.stringify({ type: 'video', file: 'a.mp4' }));
+    const e = compat.inspect(empty);
+    assert.ok(e.warnings.some((w) => /\.tex 纹理/.test(w)), '空壳 video 条目仍要提示下载不完整');
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(empty, { recursive: true, force: true });
+  });
+  test('版本比较与更新检查（离线只验比较逻辑）', () => {
+    const u = require('../src/update');
+    assert.strictEqual(u.compare('2.2.0', '2.1.2'), 1);
+    assert.strictEqual(u.compare('v2.1.2', '2.1.2'), 0);
+    assert.strictEqual(u.compare('2.0.9', '2.1.0'), -1);
+    // beta 版本：同核心号时正式版更高
+    assert.strictEqual(u.compare('2.4.0-beta.1', '2.4.0'), -1);
+    assert.strictEqual(u.compare('2.4.0-beta.2', '2.4.0-beta.1'), 1);
+    assert.strictEqual(u.compare('2.4.0-beta.1', '2.3.3'), 1);
+    // beta 包在预发布清空后必须能升到正式版：channel 会被强制成 beta，
+    // 旧实现只在 beta 里找，找不到就回「已最新」，人就被困在 beta 上（3.2.14-beta.8 实测）
+    assert.strictEqual(u.isNewer('3.2.14', '3.2.14-beta.8', 'beta'), true);
+    assert.strictEqual(u.isNewer('3.2.15', '3.2.14', 'stable'), true);
+    assert.strictEqual(u.isNewer('3.2.14', '3.2.14', 'stable'), false);
+    assert.strictEqual(u.isNewer(null, '3.2.14-beta.8', 'beta'), false);
+    assert.match(u.currentVersion(), /^\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?$/);
+  });
+  test('GitHub 加速地址：默认模板、自定义与候选顺序', () => {
+    const cfg = require('../src/config');
+    const u = require('../src/update');
+    const old = cfg.config.GITHUB_MIRRORS;
+    const target = 'https://github.com/a/b/releases/download/v1/x.apk';
+    try {
+      cfg.config.GITHUB_MIRRORS = [];
+      assert.deepStrictEqual(cfg.effectiveGithubMirrors(), cfg.DEFAULT_GITHUB_MIRRORS.slice());
+      assert.deepStrictEqual(
+        cfg.normalizeGithubMirrors('https://ghfast.top/, gh-proxy.com; https://ghfast.top'),
+        ['https://ghfast.top', 'https://gh-proxy.com'],
+      );
+      assert.deepStrictEqual(
+        cfg.normalizeGithubMirrors('https://p.example/?u={urlenc}'),
+        ['https://p.example/?u={urlenc}'],
+        '带 {urlenc} 的占位符模板不能被查询参数校验误杀',
+      );
+      assert.throws(() => cfg.normalizeGithubMirrors('ftp://p.example'), /http/);
+      assert.throws(() => cfg.normalizeGithubMirrors('https://p.example/?a=1'), /查询参数/);
+      assert.deepStrictEqual(u.githubCandidates(target), [
+        'https://ghfast.top/' + target,
+        'https://gh-proxy.com/' + target,
+        'https://ghproxy.net/' + target,
+        target,
+      ]);
+      // 更新检查页不能走纯文件代理：ghfast/ghproxy.net 对 atom/latest 返回 403
+      assert.deepStrictEqual(u.githubCheckCandidates(target), [
+        'https://gh-proxy.com/' + target,
+        target,
+      ]);
+      cfg.config.GITHUB_MIRRORS = ['https://ghfast.top'];
+      assert.deepStrictEqual(u.githubCheckCandidates(target), [target], '只剩文件代理时检查走直链');
+      cfg.config.GITHUB_MIRRORS = ['https://m1.example', 'https://ghproxy.net'];
+      assert.deepStrictEqual(u.githubCheckCandidates(target), [
+        'https://m1.example/' + target,
+        target,
+      ], '未知自定义节点保留尝试，已知文件代理跳过');
+      cfg.config.GITHUB_MIRRORS = ['https://m1.example', 'https://m2.example/?u={urlenc}'];
+      assert.deepStrictEqual(u.githubCandidates(target), [
+        'https://m1.example/' + target,
+        'https://m2.example/?u=' + encodeURIComponent(target),
+        target,
+      ]);
+    } finally {
+      cfg.config.GITHUB_MIRRORS = old;
+    }
+  });
+  await testAsync('net.getText 默认不带 Cookie，跨域重定向会剥离 Cookie', async () => {
+    const http = require('http');
+    const net = require('../src/net');
+    const config = require('../src/config').config;
+    const oldProxy = config.PROXY;
+    config.PROXY = '';
+    net.setLoginCookie('session=STEAM-SECRET');
+    const seen = [];
+    const serverB = http.createServer((req, res) => {
+      seen.push(req.headers.cookie || '');
+      res.end('b');
+    });
+    await new Promise((r) => serverB.listen(0, '127.0.0.1', r));
+    const portB = serverB.address().port;
+    const serverA = http.createServer((req, res) => {
+      if (req.url === '/go') {
+        res.writeHead(302, { Location: `http://127.0.0.1:${portB}/catch` });
+        return res.end();
+      }
+      seen.push(req.headers.cookie || '');
+      res.end('a');
+    });
+    await new Promise((r) => serverA.listen(0, '127.0.0.1', r));
+    const portA = serverA.address().port;
+    try {
+      seen.length = 0;
+      await net.getText(`http://127.0.0.1:${portA}/`);
+      assert.ok(!seen[0].includes('STEAM-SECRET'), '默认请求不应带 Steam Cookie');
+
+      seen.length = 0;
+      await net.getText(`http://127.0.0.1:${portA}/`, { headers: { Cookie: 'session=STEAM-SECRET' } });
+      assert.ok(seen[0].includes('STEAM-SECRET'), '显式 Cookie 应保留');
+
+      seen.length = 0;
+      await net.getText(`http://127.0.0.1:${portA}/go`, { headers: { Cookie: 'session=STEAM-SECRET' } });
+      const bCookie = seen.find((c) => c === '') !== undefined ? '' : seen[seen.length - 1];
+      assert.ok(!bCookie.includes('STEAM-SECRET'), '跨 origin 重定向不能带 Cookie');
+    } finally {
+      net.setLoginCookie('');
+      config.PROXY = oldProxy;
+      await new Promise((r) => serverA.close(r));
+      await new Promise((r) => serverB.close(r));
+    }
+  });
+
+  await testAsync('net.request 的 maxBytes 会在探测时截断响应体', async () => {
+    const http = require('http');
+    const net = require('../src/net');
+    const config = require('../src/config').config;
+    const oldProxy = config.PROXY;
+    config.PROXY = '';
+    const big = Buffer.alloc(64 * 1024, 0x61);
+    const server = http.createServer((req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': String(big.length) });
+      res.end(big);
+    });
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    const port = server.address().port;
+    try {
+      const res = await net.request(`http://127.0.0.1:${port}/apk`, { timeout: 3000, retries: 0, maxBytes: 1 });
+      assert.strictEqual(res.status, 200);
+      assert.strictEqual(res.body.length, 1, '只保留探测需要的 1 字节');
+      assert.strictEqual(res.truncated, true);
+    } finally {
+      config.PROXY = oldProxy;
+      await new Promise((r) => server.close(r));
+    }
+  });
+
+  await testAsync('update.probeApk：HEAD 被拒时会回退到 1 字节 Range 探测', async () => {
+    const http = require('http');
+    const update = require('../src/update');
+    const total = 40656504;
+    const server = http.createServer((req, res) => {
+      if (req.method === 'HEAD') {
+        res.writeHead(405, { 'Content-Type': 'text/html' });
+        res.end('HEAD not allowed');
+        return;
+      }
+      assert.strictEqual(req.headers.range, 'bytes=0-0');
+      res.writeHead(206, {
+        'Content-Type': 'application/vnd.android.package-archive',
+        'Content-Length': '1',
+        'Content-Range': `bytes 0-0/${total}`,
+      });
+      res.end(Buffer.from([0]));
+    });
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    const port = server.address().port;
+    try {
+      const hit = await update.probeApk(`http://127.0.0.1:${port}/a.apk`);
+      assert.strictEqual(hit.reachable, true, 'HEAD 405 不该把链接判死');
+      assert.strictEqual(hit.size, total, '应从 Content-Range 取到真实体积');
+    } finally {
+      await new Promise((r) => server.close(r));
+    }
+  });
+
+  await testAsync('并发的 getManifestFrom 不会污染共享 client 的节点选择', async () => {
+    const steamjs = require('../src/steamjs');
+    const client = {
+      getContentServers: async () => ({ servers: [{ host: 'original' }] }),
+      getManifest(appId, depotId, manifestId, branch, cb) {
+        Promise.resolve(this.getContentServers()).then((data) => {
+          setTimeout(() => cb(null, `${manifestId}:${data.servers[0].host}`), 40);
+        });
+      },
+    };
+    const [a, b] = await Promise.all([
+      steamjs.getManifestFrom(client, '111', { host: 'server-a' }),
+      steamjs.getManifestFrom(client, '222', { host: 'server-b' }),
+    ]);
+    assert.match(a, /server-a/);
+    assert.match(b, /server-b/);
+    const restored = await client.getContentServers();
+    assert.strictEqual(restored.servers[0].host, 'original', '并发结束后必须恢复原始方法');
+  });
+
+  await testAsync('分块断点按 offset 标识：相同 sha 的多块不会被误跳过', async () => {
+    const steamjs = require('../src/steamjs');
+    const crypto = require('crypto');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'we-mpkg-dup-chunk-'));
+    const target = path.join(dir, 'dup.bin');
+    const chunk = Buffer.from('AB');
+    const chunks = [
+      { offset: 0, sha: 'same-sha', size: 2 },
+      { offset: 2, sha: 'same-sha', size: 2 },
+    ];
+    const fileSha = crypto.createHash('sha1').update('ABAB').digest('hex');
+    let calls = 0;
+    const client = {
+      downloadChunk(appId, depotId, sha, server, cb) {
+        calls++;
+        setImmediate(() => cb(null, chunk));
+      },
+    };
+    try {
+      await steamjs.downloadFileResumable(client, { size: 4, sha: fileSha, chunks }, target, {
+        servers: [{ Host: 'fake' }],
+        onLog: () => {},
+      });
+      assert.strictEqual(calls, 2, 'offset 不同的两个块都必须下载');
+      assert.strictEqual(fs.readFileSync(target).toString(), 'ABAB');
+      assert.ok(!fs.existsSync(target + '.part.json'), '完成后应删除断点文件');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  await testAsync('Steam manifest 使用 cb_original/sha_content 字段时也能下载校验', async () => {
+    const steamjs = require('../src/steamjs');
+    const crypto = require('crypto');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'we-mpkg-cborig-'));
+    const target = path.join(dir, 'preview.jpg');
+    const data = Buffer.from('JPEG-DATA');
+    const fileSha = crypto.createHash('sha1').update(data).digest('hex');
+    let calls = 0;
+    const client = {
+      downloadChunk(appId, depotId, sha, server, cb) {
+        calls++;
+        setImmediate(() => cb(null, data));
+      },
+    };
+    try {
+      await steamjs.downloadFileResumable(client, {
+        size: data.length,
+        sha_content: fileSha,
+        chunks: [{ offset: 0, sha: 'same-sha', cb_original: data.length }],
+      }, target, { servers: [{ Host: 'fake' }], onLog: () => {} });
+      assert.strictEqual(calls, 1);
+      assert.deepStrictEqual(fs.readFileSync(target), data);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  await testAsync('manifest 缺少逐块 cb_original 时按相邻 offset 推算最后一块', async () => {
+    const steamjs = require('../src/steamjs');
+    const crypto = require('crypto');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'we-mpkg-cbderive-'));
+    const target = path.join(dir, 'derive.bin');
+    const data = Buffer.from('ABCDEF');
+    const fileSha = crypto.createHash('sha1').update(data).digest('hex');
+    const client = {
+      downloadChunk(appId, depotId, sha, server, cb) {
+        setImmediate(() => cb(null, sha === 'a' ? data.subarray(0, 3) : data.subarray(3)));
+      },
+    };
+    try {
+      await steamjs.downloadFileResumable(client, {
+        size: data.length,
+        sha_content: fileSha,
+        chunks: [
+          { offset: 0, sha: 'a' },
+          { offset: 3, sha: 'b' },
+        ],
+      }, target, { servers: [{ Host: 'fake' }], onLog: () => {} });
+      assert.deepStrictEqual(fs.readFileSync(target), data);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  await testAsync('旧的 sha 断点记录会被丢弃并按 offset 重下', async () => {
+    const steamjs = require('../src/steamjs');
+    const crypto = require('crypto');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'we-mpkg-old-chunk-'));
+    const target = path.join(dir, 'old.bin');
+    const partFile = target + '.part.json';
+    const chunk = Buffer.from('AB');
+    const chunks = [
+      { offset: 0, sha: 'same-sha', size: 2 },
+      { offset: 2, sha: 'same-sha', size: 2 },
+    ];
+    const fileSha = crypto.createHash('sha1').update('ABAB').digest('hex');
+    fs.writeFileSync(target, Buffer.from('AB\0\0'));
+    fs.writeFileSync(partFile, JSON.stringify({ size: 4, done: ['same-sha'] }));
+    let calls = 0;
+    const client = {
+      downloadChunk(appId, depotId, sha, server, cb) {
+        calls++;
+        setImmediate(() => cb(null, chunk));
+      },
+    };
+    try {
+      await steamjs.downloadFileResumable(client, { size: 4, sha: fileSha, chunks }, target, {
+        servers: [{ Host: 'fake' }],
+        onLog: () => {},
+      });
+      assert.strictEqual(calls, 2, '不可信的旧断点不能跳过任何块');
+      assert.strictEqual(fs.readFileSync(target).toString(), 'ABAB');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  await testAsync('真实 40 位分块 sha 会在写入前校验，坏块不落盘', async () => {
+    const steamjs = require('../src/steamjs');
+    const crypto = require('crypto');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'we-mpkg-chunk-sha-'));
+    const target = path.join(dir, 'bad.bin');
+    const badSha = crypto.createHash('sha1').update('CD').digest('hex');
+    let err = null;
+    try {
+      await steamjs.downloadFileResumable({
+        downloadChunk(appId, depotId, sha, server, cb) { setImmediate(() => cb(null, Buffer.from('AB'))); },
+      }, { size: 2, chunks: [{ offset: 0, sha: badSha, size: 2 }] }, target, {
+        servers: [{ Host: 'fake' }], onLog: () => {},
+      });
+    } catch (e) { err = e; }
+    try {
+      assert.ok(err, '分块 hash 不符必须失败');
+      assert.match(err.message, /分块 hash 不一致/);
+      assert.ok(!fs.existsSync(target) || fs.statSync(target).size === 2, '坏块不应被当成完整文件');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  await testAsync('伪造“全部 done”的断点不能绕过最终 SHA 校验', async () => {
+    const steamjs = require('../src/steamjs');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'we-mpkg-fake-part-'));
+    const target = path.join(dir, 'fake.bin');
+    const partFile = target + '.part.json';
+    fs.writeFileSync(target, Buffer.alloc(4, 0x41));
+    fs.writeFileSync(partFile, JSON.stringify({ size: 4, doneOffsets: [0, 2] }));
+    let err = null;
+    try {
+      await steamjs.downloadFileResumable({}, {
+        size: 4,
+        sha: '0'.repeat(40),
+        chunks: [
+          { offset: 0, sha: 'a', size: 2 },
+          { offset: 2, sha: 'b', size: 2 },
+        ],
+      }, target, {});
+    } catch (e) {
+      err = e;
+    } finally {
+      const gone = !fs.existsSync(target) && !fs.existsSync(partFile);
+      fs.rmSync(dir, { recursive: true, force: true });
+      assert.ok(err, '伪造断点必须报错');
+      assert.match(err.message, /校验失败|断点记录/);
+      assert.strictEqual(gone, true, '校验失败后应删除坏文件和断点');
+    }
+  });
+
+  test('GitHub Actions 打 tag 自动构建 APK 并发布', () => {
+    const wf = fs.readFileSync(path.join(__dirname, '..', '.github', 'workflows', 'release.yml'), 'utf8');
+    assert.match(wf, /tags:\s*\n\s*- 'v\*'/);
+    assert.ok(!wf.includes('build-portable.ps1'), '移动端分支不再构建 Windows 绿色版');
+    assert.ok(!wf.includes('we-mpkg-portable'), '发布附件里不该再出现绿色版');
+    assert.ok(wf.includes('assembleRelease'));
+    assert.ok(wf.includes('softprops/action-gh-release'));
+    assert.ok(!wf.includes('pwpwsh'), 'shell 拼写错误会让任务直接失败');
+  });
+
+  test('离线网页包：zip 写入器结构正确（可被系统解压）', () => {
+    const zipmod = require('../src/zip');
+    const dir = tmp('zip');
+    fs.writeFileSync(path.join(dir, 'a.txt'), 'hello');
+    fs.mkdirSync(path.join(dir, 'sub'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'sub', 'b.json'), '{"x":1}');
+    const r = zipmod.zipDirToBuffer(dir);
+    assert.strictEqual(r.entries, 2, '应写入 2 个文件');
+    assert.strictEqual(r.buffer.slice(0, 2).toString('latin1'), 'PK', '缺少本地文件头签名');
+    const eocd = r.buffer.length - 22;
+    assert.strictEqual(r.buffer.readUInt32LE(eocd), 0x06054b50, '缺少 EOCD');
+    assert.strictEqual(r.buffer.readUInt16LE(eocd + 8), 2, 'EOCD 记录数不对');
+    assert.ok(r.buffer.readUInt32LE(eocd + 12) > 0, '中央目录大小应大于 0');
+    assert.throws(() => zipmod.zipDirToBuffer(dir, { maxBufferBytes: 1 }), /超过内存打包上限/,
+      'zipDirToBuffer 没有流式退路，超限必须明确拒绝而不是 OOM');
+  });
+
+  await testAsync('大目录走流式 store zip，且原子替换旧成品', async () => {
+    const zipmod = require('../src/zip');
+    const dir = tmp('zip-stream');
+    fs.writeFileSync(path.join(dir, 'a.txt'), 'hello');
+    fs.mkdirSync(path.join(dir, 'sub'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'sub', 'b.bin'), Buffer.alloc(3, 7));
+    const outDir = tmp('zip-stream-out');
+    const out = path.join(outDir, 'o.zip');
+    fs.writeFileSync(out, 'OLD');
+    // maxBufferBytes 设成 1，强制走异步流式路径
+    const r = await zipmod.zipDirToFile(dir, out, { maxBufferBytes: 1 });
+    assert.strictEqual(r.entries, 2);
+    assert.ok(fs.statSync(out).size > 3);
+    const entries = readZipEntries(fs.readFileSync(out));
+    assert.strictEqual(entries.get('a.txt').toString(), 'hello');
+    assert.strictEqual(entries.get('sub/b.bin').length, 3);
+  });
+
+  await testAsync('离线网页包：注入 viewport / 触屏脚本 / manifest / sw，产出 zip', async () => {
+    const webe = require('../src/webexport');
+    const jpeg = require('jpeg-js');
+    const dir = tmp('webexp');
+    fs.mkdirSync(path.join(dir, 'assets'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'index.html'),
+      '<!DOCTYPE html><html><head><title>t</title></head><body><canvas id="c"></canvas></body></html>');
+    fs.writeFileSync(path.join(dir, 'assets', 'page.html'), '<html><head></head><body>frag</body></html>');
+    fs.writeFileSync(path.join(dir, 'assets', 'main.js'), 'window.x=1;');
+    // 4x4 的预览图，验证图标生成链路
+    const px = Buffer.alloc(4 * 4 * 4, 200);
+    fs.writeFileSync(path.join(dir, 'preview.jpg'), jpeg.encode({ data: px, width: 4, height: 4 }, 80).data);
+    const out = await webe.exportWebProject(dir, {
+      id: '3843961367', title: '测试 网页/壁纸', outDir: path.join(dir, 'out'), keepDir: true,
+    });
+    assert.ok(out.webExport, '应标记为离线网页包');
+    assert.ok(out.outFile.endsWith('_web.zip'), '输出应为 zip');
+    assert.ok(fs.existsSync(out.outFile));
+    assert.ok(out.size > 0);
+    const root = fs.readFileSync(path.join(out.dir, 'index.html'), 'utf8');
+    assert.ok(/name="viewport"/.test(root), '根 html 缺少 viewport');
+    assert.ok(root.includes('we-touch.js') && root.includes('we-pwa.js'), '缺少触屏/PWA 脚本引用');
+    assert.ok(root.includes('manifest.webmanifest'), '缺少 manifest 引用');
+    // 深层 html 的资源路径要加 ../
+    const nested = fs.readFileSync(path.join(out.dir, 'assets', 'page.html'), 'utf8');
+    assert.ok(nested.includes('../we-touch.js'), '子目录 html 的脚本路径应是相对上级');
+    const manifest = JSON.parse(fs.readFileSync(path.join(out.dir, 'manifest.webmanifest'), 'utf8'));
+    assert.strictEqual(manifest.display, 'fullscreen');
+    assert.strictEqual(manifest.icons.length, 2, '应有 192/512 两个图标');
+    assert.ok(fs.existsSync(path.join(out.dir, 'icon-192.png')));
+    const sw = fs.readFileSync(path.join(out.dir, 'sw.js'), 'utf8');
+    assert.ok(sw.includes("'./index.html'") && sw.includes("'./assets/main.js'"), 'sw 预缓存列表不完整');
+    assert.ok(fs.readFileSync(path.join(out.dir, 'we-touch.js'), 'utf8').includes("'touchstart'"), '触屏脚本应监听 touchstart');
+    // 打包时 WE 私有资源要被跳过
+    assert.strictEqual(webe.pickEntryHtml(dir), 'index.html');
+  });
+
+  await testAsync('离线网页包：非 web 条目直接报错，不产出 zip', async () => {
+    const webe = require('../src/webexport');
+    const dir = tmp('notweb');
+    fs.writeFileSync(path.join(dir, 'scene.pkg'), 'x');
+    let err = null;
+    try {
+      await webe.exportWebProject(dir, { id: '1', title: 'scene', outDir: path.join(dir, 'out') });
+    } catch (e) { err = e; }
+    assert.ok(err, '应抛错');
+    assert.strictEqual(err.code, 'NOT_WEB');
+  });
+
+  await testAsync('原始资源：video 类型原样打成 zip（mp4 与 project.json 都在）', async () => {
+    const re = require('../src/rawexport');
+    const dir = tmp('rawvideo');
+    fs.writeFileSync(path.join(dir, 'project.json'), JSON.stringify({ type: 'video', file: 'a.mp4', title: 'v' }));
+    fs.writeFileSync(path.join(dir, 'a.mp4'), Buffer.alloc(2048, 7));
+    const out = await re.exportRaw(dir, { id: '1001', title: '视频 测试', outDir: path.join(dir, 'out') });
+    assert.ok(out.rawExport, '应标记为原始资源包');
+    assert.strictEqual(out.type, 'video');
+    assert.ok(out.outFile.endsWith('_1001_raw.zip'), '命名应为 _raw.zip');
+    assert.ok(fs.existsSync(out.outFile));
+    assert.strictEqual(out.entries, 2, '应包含 mp4 与 project.json');
+  });
+
+  await testAsync('原始资源：scene 类型先解包 scene.pkg 再打包', async () => {
+    const re = require('../src/rawexport');
+    const pkgformat = require('../src/pkgformat');
+    const dir = tmp('rawscene');
+    const src = path.join(dir, 'inner');
+    fs.mkdirSync(path.join(src, 'materials'), { recursive: true });
+    fs.writeFileSync(path.join(src, 'materials', 'a.tex'), 'tex-bytes');
+    fs.writeFileSync(path.join(src, 'shader.vert'), 'void main(){}');
+    require('../src/rusttex').pkgPack(src, path.join(dir, 'scene.pkg'), { magic: pkgformat.MAGIC_PC });
+    fs.writeFileSync(path.join(dir, 'project.json'), JSON.stringify({ type: 'scene', file: 'scene.pkg', title: 's' }));
+    const out = await re.exportRaw(dir, { id: '1002', title: '场景测试', outDir: path.join(dir, 'out') });
+    assert.strictEqual(out.type, 'scene');
+    assert.strictEqual(out.unpacked, 2, '应解出 2 个文件');
+    assert.strictEqual(out.entries, 2, 'zip 里应只有解包出来的文件');
+    assert.ok(out.warnings.some((w) => /scene\.pkg/.test(w)));
+  });
+
+  await testAsync('原始资源：web 类型走离线网页包，并统一命名 _raw.zip', async () => {
+    const re = require('../src/rawexport');
+    const dir = tmp('rawweb');
+    fs.writeFileSync(path.join(dir, 'index.html'), '<html><head></head><body>hi</body></html>');
+    fs.writeFileSync(path.join(dir, 'project.json'), JSON.stringify({ type: 'web', file: 'index.html' }));
+    const out = await re.exportRaw(dir, { id: '1003', title: '网页测试', outDir: path.join(dir, 'out') });
+    assert.strictEqual(out.type, 'web');
+    assert.ok(out.rawExport && out.webExport, 'web 包同时应带 webExport 标记');
+    assert.ok(out.outFile.endsWith('_1003_raw.zip'));
+    assert.strictEqual(out.entry, 'index.html');
+  });
+
+  await testAsync('web 类型打包 mpkg 直接报错，不再转视频', async () => {
+    const dir = tmp('webpack');
+    fs.writeFileSync(path.join(dir, 'index.html'), '<html><body>x</body></html>');
+    fs.writeFileSync(path.join(dir, 'project.json'), JSON.stringify({ type: 'web', file: 'index.html', title: 'w' }));
+    let err = null;
+    try {
+      await packer.packFromItemDir(dir, { id: '9', title: 'w', onLog: () => {} });
+    } catch (e) { err = e; }
+    assert.ok(err, '应抛错');
+    assert.strictEqual(err.code, 'WEB_NO_MPKG');
+  });
+
+  await testAsync('自称 scene 但 file 是 exe 的条目打 mpkg 直接报错', async () => {
+    const dir = tmp('exepack');
+    fs.writeFileSync(path.join(dir, 'project.json'), JSON.stringify({ type: 'scene', file: 'app_wallpaper.exe', title: 'e' }));
+    fs.writeFileSync(path.join(dir, 'app_wallpaper.exe'), Buffer.from('MZ'));
+    fs.writeFileSync(path.join(dir, 'scene.mp4'), Buffer.alloc(16));
+    let err = null;
+    try {
+      await packer.packFromItemDir(dir, { id: '10', title: 'e', onLog: () => {} });
+    } catch (e) { err = e; }
+    assert.ok(err, '应抛错');
+    assert.strictEqual(err.code, 'APP_NO_MPKG');
+    assert.ok(/app_wallpaper\.exe/.test(err.message), '错误信息要带上具体文件');
+  });
+
+
+
+
+
+
+
+  console.log('\n[23] 安全：Host 白名单 / id 数字校验 / JSON Content-Type');
+
+test('Host 白名单：rebinding 域名一律拒，回环与 IP 字面量放行', () => {
+  const guard = require('../src/guard');
+  assert.strictEqual(guard.checkHost('127.0.0.1:3090').ok, true);
+  assert.strictEqual(guard.checkHost('localhost:3091').ok, true);
+  assert.strictEqual(guard.checkHost('[::1]:3090').ok, true);
+  assert.strictEqual(guard.checkHost('192.168.1.20:3091').ok, true, '局域网 IP 字面量（远程模式）要放行');
+  assert.strictEqual(guard.checkHost('r.evil.com:3091').ok, false, 'rebinding 的 Host 是域名，必须拒');
+  assert.strictEqual(guard.checkHost('evil.com').ok, false);
+  assert.strictEqual(guard.checkHost('').ok, false, '没有 Host 也要拒');
+  assert.strictEqual(guard.hostNameOf('[::1]:3090'), '::1');
+  assert.strictEqual(guard.hostNameOf('127.0.0.1:3090'), '127.0.0.1');
+  assert.strictEqual(guard.hostNameOf('[::1]evil'), '', '方括号后不能拼接别的字符');
+  assert.strictEqual(guard.hostNameOf('[::1]:abc'), '', '方括号后的端口必须是数字');
+  assert.strictEqual(guard.isLoopbackHost('[::1]evil'), false, '拼接主机不能被当成回环');
+  const old = process.env.WE_MPKG_ALLOW_HOST;
+  process.env.WE_MPKG_ALLOW_HOST = 'wempkg.example.com';
+  try {
+    assert.strictEqual(guard.checkHost('wempkg.example.com:3091').ok, true, 'WE_MPKG_ALLOW_HOST 是逃生口');
+  } finally {
+    if (old === undefined) delete process.env.WE_MPKG_ALLOW_HOST; else process.env.WE_MPKG_ALLOW_HOST = old;
+  }
+});
+
+test('多版本并存：本地端口不写死，RS 版与主线错开', () => {
+  const root = path.join(__dirname, '..');
+  const ports = fs.readFileSync(path.join(root, 'android/app/src/main/java/com/wempkg/app/AppPorts.java'), 'utf8');
+  const web = Number((ports.match(/WEB\s*=\s*(\d+)/) || [])[1]);
+  const hub = Number((ports.match(/HUB\s*=\s*(\d+)/) || [])[1]);
+  assert.ok(web && hub, 'AppPorts 必须给出 WEB/HUB 端口');
+  assert.notStrictEqual(web, 3090, '主界面端口不能和主线 JS 版（3090）撞');
+  assert.notStrictEqual(hub, 3091, '下载中心端口不能和主线（3091）撞');
+  assert.notStrictEqual(web, hub, '主界面和下载中心必须是两个端口');
+
+  const act = fs.readFileSync(path.join(root, 'android/app/src/main/java/com/wempkg/app/MainActivity.java'), 'utf8');
+  const keep = fs.readFileSync(path.join(root, 'android/app/src/main/java/com/wempkg/app/KeepAliveService.java'), 'utf8');
+  assert.ok(!act.includes('3090') && !keep.includes('3090'), 'Java 侧不许再写死 3090');
+  assert.ok(act.includes('AppPorts.WEB') && keep.includes('AppPorts.WEB'), 'Java 侧端口统一取 AppPorts');
+
+  // 端口不能靠改 JNI 签名传：libwempkg-node.so 是预编译的，CI 不重编，加参数会被静默丢掉
+  const runner = fs.readFileSync(path.join(root, 'android/app/src/main/java/com/wempkg/app/NodeRunner.java'), 'utf8');
+  assert.ok(runner.includes('"--port", String.valueOf(AppPorts.WEB)'), '主界面端口要走 CLI 参数');
+  assert.ok(runner.includes('"--hub-port", String.valueOf(AppPorts.HUB)'), '下载中心端口要走 CLI 参数');
+  const shim = fs.readFileSync(path.join(root, 'android/app/src/main/jni/shim.cpp'), 'utf8');
+  assert.ok(!/jint webPort/.test(shim), 'shim 不改签名（预编译产物跟不上）');
+
+  const cli = fs.readFileSync(path.join(root, 'bin/wempkg.js'), 'utf8');
+  assert.ok(cli.includes("args['hub-port']"), 'CLI 要认 --hub-port');
+  assert.ok(cli.includes('process.env.WE_MPKG_DLHUB_PORT'), 'CLI 要在 require server 前设好 hub 端口');
+
+  // 3.2 起 web 页面（public/）已移除，端口只走 /api/*、界面在 Compose 里
+
+  const dh = fs.readFileSync(path.join(root, 'src/dlhub.js'), 'utf8');
+  assert.ok(dh.includes("pn === '/api/hub/info'") && dh.includes('mainPort'), 'dlhub 要提供 /api/hub/info 并带上 mainPort');
+  const srv = fs.readFileSync(path.join(root, 'src/server.js'), 'utf8');
+  assert.ok(/ensureHub\(\{[^}]*mainPort/.test(srv), '主进程要把自己的端口告诉下载中心');
+  assert.ok(srv.includes('let mainPort = config.PORT') && srv.includes('mainPort = port;'), 'start(port) 要更新 mainPort，CLI --port 才不会错报 3090');
+});
+
+test('条目 id 只接受纯数字，目录穿越写法抛 400', () => {
+  const guard = require('../src/guard');
+  assert.strictEqual(guard.assertItemId(' 12345 '), '12345');
+  assert.strictEqual(guard.isValidItemId(12345), true);
+  for (const bad of ['../evil', '12/34', 'a1', '', '-1', '1e3', null, '1'.repeat(21), '../..', '12%2F34', '..\\evil']) {
+    assert.strictEqual(guard.isValidItemId(bad), false, `应拒绝 id=${bad}`);
+    assert.throws(() => guard.assertItemId(bad), (e) => e.statusCode === 400 && e.code === 'BAD_ITEM_ID');
+  }
+  assert.strictEqual(guard.isValidJobId('d123'), true);
+  assert.strictEqual(guard.isValidJobId('123'), false);
+  assert.throws(() => guard.assertJobId('../x'), (e) => e.code === 'BAD_JOB_ID');
+});
+
+test('写接口必须 application/json（text/plain 简单请求拦掉）', () => {
+  const guard = require('../src/guard');
+  const req = (method, headers) => ({ method, headers });
+  assert.strictEqual(guard.jsonBodyOk(req('GET', {})), true);
+  assert.strictEqual(guard.jsonBodyOk(req('POST', { 'content-type': 'application/json' })), true);
+  assert.strictEqual(guard.jsonBodyOk(req('POST', { 'content-type': 'application/json; charset=utf-8', 'content-length': '3' })), true);
+  assert.strictEqual(guard.jsonBodyOk(req('POST', { 'content-type': 'text/plain', 'content-length': '3' })), false);
+  assert.strictEqual(guard.jsonBodyOk(req('POST', { 'content-type': 'application/x-www-form-urlencoded', 'content-length': '3' })), false);
+  assert.strictEqual(guard.jsonBodyOk(req('POST', { 'content-type': 'text/plain', 'transfer-encoding': 'chunked' })), false);
+  assert.strictEqual(guard.jsonBodyOk(req('POST', {})), true, '空 body 的 POST（pause/resume）要放行');
+});
+
+test('回环判定：127/8、::1 的各种写法都认，局域网地址不认', () => {
+  const { isLoopbackAddress } = require('../src/guard');
+  for (const a of ['127.0.0.1', '127.9.9.9', '::1', '0:0:0:0:0:0:0:1', '::ffff:127.0.0.1', '::ffff:7f00:1', '::ffff:7f01:0203']) {
+    assert.strictEqual(isLoopbackAddress(a), true, `${a} 是回环`);
+  }
+  for (const a of ['192.168.1.9', '10.0.0.2', '::2', '::ffff:192.168.1.9', '::ffff:c0a8:0101', '', 'localhost']) {
+    assert.strictEqual(isLoopbackAddress(a), false, `${a} 不是回环`);
+  }
+});
+
+test('回环 host：只认完整 host，不能把 evil 域名当本机', () => {
+  const { isLoopbackHost, isUnspecifiedHost, safeEqual } = require('../src/guard');
+  for (const h of ['127.0.0.1', '127.9.9.9', '::1', '[::1]', '0:0:0:0:0:0:0:1', '::ffff:127.0.0.1', '::ffff:7f00:1', 'localhost', 'localhost:3092', '127.0.0.1:3092']) {
+    assert.strictEqual(isLoopbackHost(h), true, `${h} 是回环 host`);
+  }
+  for (const h of ['127.0.0.1.evil.com', 'localhost.evil.com', '0.0.0.0.evil.com', '192.168.1.9', '::2', '::ffff:c0a8:0101', '[::1]evil', '']) {
+    assert.strictEqual(isLoopbackHost(h), false, `${h} 不是回环 host`);
+  }
+  assert.strictEqual(isUnspecifiedHost('0.0.0.0'), true);
+  assert.strictEqual(isUnspecifiedHost('::'), true);
+  assert.strictEqual(isUnspecifiedHost('[::]'), true);
+  assert.strictEqual(isUnspecifiedHost('0.0.0.0.evil.com'), false);
+  assert.strictEqual(safeEqual('abc', 'abc'), true);
+  assert.strictEqual(safeEqual('abc', 'abd'), false);
+  assert.strictEqual(safeEqual('', ''), false);
+  assert.strictEqual(safeEqual(null, ''), false);
+});
+
+test('warnOnce：同一类失败只报一次，且带错误摘要', () => {
+  const { warnOnce, resetWarnOnce } = require('../src/warn');
+  resetWarnOnce();
+  const original = console.warn;
+  const lines = [];
+  console.warn = (...args) => lines.push(args.join(' '));
+  try {
+    warnOnce('test.key', '测试失败', new Error('boom'));
+    warnOnce('test.key', '测试失败', new Error('again'));
+  } finally {
+    console.warn = original;
+    resetWarnOnce();
+  }
+  assert.strictEqual(lines.length, 1);
+  assert.ok(lines[0].includes('测试失败'));
+  assert.ok(lines[0].includes('boom'));
+});
+
+await testAsync('http-util：正常请求体原样返回，超限回 413 且继续读完', async () => {
+  const { EventEmitter } = require('events');
+  const { readBody } = require('../src/http-util');
+  const ok = new EventEmitter();
+  ok.resume = () => {};
+  ok.destroy = () => { ok.destroyed = true; };
+  const okPromise = readBody(ok, { max: 4, hard: 8 });
+  ok.emit('data', Buffer.from('ab'));
+  ok.emit('end');
+  assert.strictEqual(await okPromise, 'ab');
+
+  const big = new EventEmitter();
+  let resumed = false;
+  big.resume = () => { resumed = true; };
+  big.destroy = () => { big.destroyed = true; };
+  const bigPromise = readBody(big, { max: 4, hard: 8 });
+  big.emit('data', Buffer.from('12345'));
+  await assert.rejects(bigPromise, (e) => e.statusCode === 413);
+  assert.strictEqual(resumed, true);
+});
+
+test('http-util.json：已经发过响应头时只收尾，不再写第二份 JSON', () => {
+  const { json } = require('../src/http-util');
+  const calls = [];
+  const res = {
+    headersSent: true,
+    writableEnded: false,
+    destroyed: false,
+    writeHead() { calls.push('writeHead'); },
+    end() { calls.push('end'); },
+  };
+  json(res, 200, { ok: true });
+  assert.deepStrictEqual(calls, ['end']);
+});
+
+test('所有入口都接了 guard（server / dlhub / packjob / workshop / CLI / 前端）', () => {
+  const guard = require('../src/guard');
+  const root = path.join(__dirname, '..');
+  const read = (p) => fs.readFileSync(path.join(root, p), 'utf8');
+  const srv = read('src/server.js');
+  assert.ok(srv.includes("require('./guard')"));
+  assert.ok(/guard\.checkHost|guard\.assertItemId|guard\.isValidJobId/.test(srv));
+  assert.ok(srv.includes('guard.jsonBodyOk'), '主服务的写请求也要在统一入口校验 Content-Type');
+  assert.ok(!srv.includes('download-local'), '按 outputDir 裸读文件的接口是沙箱绕过入口，不能复活');
+  const dl = read('src/dlhub.js');
+  assert.ok(dl.includes("require('./guard')"));
+  assert.ok(dl.includes('jsonBodyOk'));
+  const pj = read('src/packjob.js');
+  assert.ok(pj.includes('assertItemId'), '下载目录 js-<id> 前必须校验 id');
+  const ws = read('src/workshop.js');
+  assert.ok(ws.includes('assertItemId') && ws.includes('isValidItemId'));
+  const cli = read('bin/wempkg.js');
+  assert.ok(cli.includes("require('../src/guard')"));
+  const cli2 = read('bin/steamjs.js');
+  assert.ok(cli2.includes("require('../src/guard')") && cli2.includes('assertItemId'), 'bin/steamjs.js 的 downloads/<id> 也要校验');
+  assert.ok(guard.isValidJobAction('cancel') && guard.isValidJobAction('forget') && guard.isValidJobAction('pause') && guard.isValidJobAction('resume') && guard.isValidJobAction('retry'));
+  for (const bad of ['', '../x', 'exec', 'retry-node']) assert.strictEqual(guard.isValidJobAction(bad), false, `动作 ${bad} 不该放行`);
+  assert.ok(srv.includes('isValidJobAction'), '主服务要白名单任务动作');
+  assert.ok(dl.includes('isValidJobAction'), '下载中心要白名单任务动作');
+
+
+  const pack = read('src/pack.js');
+  assert.ok(pack.includes('sceneHasAudioReactive'), '有音频交互时要自动保留音频');
+});
+
+test('输出目录：拒绝缓存/系统目录，普通目录照常（SAF 自选不能被限制）', () => {
+  const { assertOutputDirAllowed } = require('../src/config');
+  const root = path.join(__dirname, '..');
+  const bad = [
+    root,
+    path.join(root, '.cache'),
+    path.join(root, '.cache', 'deeper'),
+    path.join(os.tmpdir(), 'a', '.cache', 'b'),
+    '/system/etc',
+    '/data/misc/wifi',
+  ];
+  for (const p of bad) {
+    assert.throws(() => assertOutputDirAllowed(p), undefined, `${p} 不该被接受`);
+  }
+  // 真实入口也要挡住：Windows 上 setOutputDir 会先 resolve 成 D:\system\etc，
+  // 只在测试里直接调 helper 会漏掉这个入口。
+  const config = require('../src/config');
+  assert.throws(() => config.setOutputDir('/system/etc'), undefined, 'setOutputDir 也不能接受 POSIX 系统路径');
+  const good = [path.join(root, 'output'), path.join(os.tmpdir(), 'wempkg-out-ok')];
+  for (const p of good) {
+    assert.doesNotThrow(() => assertOutputDirAllowed(p), `${p} 应该被接受`);
+  }
+  // 安卓端改了输出目录必须带 App 侧口令；桌面端无该文件时不受影响
+  const srv = fs.readFileSync(path.join(root, 'src', 'server.js'), 'utf8');
+  assert.ok(srv.includes('x-wempkg-ui'), '主服务要校验改输出目录的来源口令');
+  const java = fs.readFileSync(path.join(root, 'android', 'app', 'src', 'main', 'java', 'com', 'wempkg', 'app', 'NodeRunner.java'), 'utf8');
+  assert.ok(java.includes('ui-token'), '外壳要生成本机口令');
+  const kt = fs.readFileSync(path.join(root, 'android', 'app', 'src', 'main', 'java', 'com', 'wempkg', 'app', 'ui', 'Api.kt'), 'utf8');
+  assert.ok(kt.includes('X-Wempkg-Ui'), '客户端要带上口令');
+});
+
+test('工坊 504 超时要保留旧列表，客户端读超时不能先于服务端截止', () => {
+  const root = path.join(__dirname, '..');
+  const browse = fs.readFileSync(path.join(root, 'android', 'app', 'src', 'main', 'java', 'com', 'wempkg', 'app', 'ui', 'BrowseScreen.kt'), 'utf8');
+  assert.ok(browse.includes('browseTimedOut'), '列表刷新要识别 504 超时');
+  assert.ok(browse.includes('res.intOf("_code") == 504'), '非 2xx 是 JSON，不能只靠 catch');
+  const api = fs.readFileSync(path.join(root, 'android', 'app', 'src', 'main', 'java', 'com', 'wempkg', 'app', 'ui', 'Api.kt'), 'utf8');
+  assert.ok(api.includes('path.startsWith("/api/browse") -> 30000'), '客户端 /api/browse 读超时至少 30s');
+});
+
+test('atomic-file：成功覆盖，失败保留旧内容并清理 tmp', () => {
+  const { writeJsonAtomic } = require('../src/atomic-file');
+  const dir = tmp('atomic-file');
+  const file = path.join(dir, 'settings.json');
+
+  writeJsonAtomic(file, { version: 1 });
+  assert.deepStrictEqual(JSON.parse(fs.readFileSync(file, 'utf8')), { version: 1 });
+
+  // rename 失败时，旧文件必须原样保留，临时文件不能留在 .cache 里
+  fs.writeFileSync(file, '{"version":0}\n');
+  const realRename = fs.renameSync;
+  fs.renameSync = () => { throw new Error('injected rename failure'); };
+  try {
+    assert.throws(() => writeJsonAtomic(file, { version: 2 }), /injected rename failure/);
+  } finally {
+    fs.renameSync = realRename;
+  }
+  assert.deepStrictEqual(JSON.parse(fs.readFileSync(file, 'utf8')), { version: 0 });
+  assert.deepStrictEqual(fs.readdirSync(dir).filter((n) => n.endsWith('.tmp')), []);
+});
+
+test('设置写入失败：抛错，且不提前改内存配置', () => {
+  const config = require('../src/config');
+  const beforeProxy = config.PROXY;
+  const beforeOutput = config.OUTPUT_DIR;
+  const realRename = fs.renameSync;
+  fs.renameSync = () => { throw new Error('injected settings failure'); };
+  try {
+    assert.throws(() => config.setProxy('http://127.0.0.1:9'), /injected settings failure/);
+    assert.strictEqual(config.PROXY, beforeProxy, '代理写盘失败不能提前生效');
+
+    const out = tmp('settings-fail');
+    assert.throws(() => config.setOutputDir(out), /injected settings failure/);
+    assert.strictEqual(config.OUTPUT_DIR, beforeOutput, '输出目录写盘失败不能提前生效');
+  } finally {
+    fs.renameSync = realRename;
+  }
+});
+
+  console.log('\n[24] 健壮性收尾：SSE / 畸形 JSON / 绝对超时 / 缓存治理');
+
+await testAsync('SSE：下载中心主动推任务列表，不再靠轮询', async () => {
+  const http = require('http');
+  const d = deferredRunner();
+  const hub = dlhub.createHub({ runner: d.runner, file: path.join(tmp('sse'), 'state.json'), maxConcurrent: 2 });
+  const srv = dlhub.createServer({ hub, port: 0 });
+  await new Promise((r) => srv.once('listening', r));
+  const port = srv.address().port;
+
+  const frames = [];
+  const req = http.get({ host: '127.0.0.1', port, path: '/api/hub/events', headers: { Accept: 'text/event-stream' } }, (res) => {
+    assert.strictEqual(res.statusCode, 200);
+    assert.match(res.headers['content-type'], /text\/event-stream/);
+    res.setEncoding('utf8');
+    res.on('data', (c) => {
+      for (const part of c.split('\n\n')) {
+        const line = part.trim();
+        if (line.startsWith('data: ')) {
+          try { frames.push(JSON.parse(line.slice(6))); } catch { /* ping */ }
+        }
+      }
+    });
+  });
+  req.on('error', () => { /* 收尾时销毁会触发，忽略 */ });
+
+  // 首帧（订阅时推的当前快照）
+  await sleepMs(700);
+  assert.ok(frames.length >= 1, '订阅后应收到快照');
+  assert.ok(Array.isArray(frames[frames.length - 1].jobs));
+
+  // 新任务进来后应主动再推一帧，且能带出这条任务
+  const job = hub.add({ id: '555' });
+  await sleepMs(800);
+  const last = frames[frames.length - 1];
+  assert.ok(last.jobs.some((j) => j.id === job.id), '新任务应通过推流送达');
+
+  req.destroy();
+  await new Promise((r) => srv.close(r));
+  hub.stop();
+});
+
+await testAsync('畸形 JSON 请求体返回 400，不是 500', async () => {
+  const EventEmitter = require('events');
+  const { readJsonBody } = require('../src/server');
+  const mkReq = (chunks) => {
+    const req = new EventEmitter();
+    setImmediate(() => { for (const c of chunks) req.emit('data', Buffer.from(c)); req.emit('end'); });
+    return req;
+  };
+  const ok = await readJsonBody(mkReq(['{"a":1}']));
+  assert.strictEqual(ok.a, 1);
+  const empty = await readJsonBody(mkReq(['']));
+  assert.deepStrictEqual(empty, {});
+  await assert.rejects(() => readJsonBody(mkReq(['{"a":'])), (e) => e.statusCode === 400 && e.code === 'BAD_JSON');
+  // 静态检查：请求体不再有裸 JSON.parse
+  const srvSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'server.js'), 'utf8');
+  assert.ok(!/JSON\.parse\(\(await readBody\(req\)\)/.test(srvSrc), '请求体解析要统一走 readJsonBody');
+  const hubSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'dlhub.js'), 'utf8');
+  assert.ok(hubSrc.includes('请求体不是合法 JSON'), '下载中心的 POST 也要 400');
+});
+
+await testAsync('请求体超限回 413，响应只写一次、服务不被打死', async () => {
+  const http = require('http');
+  const EventEmitter = require('events');
+  const { readJsonBody } = require('../src/server');
+  // 单元层面：超限后带上 413，而不是笼统的 500
+  const mkReq = (chunks) => {
+    const req = new EventEmitter();
+    req.resume = () => {};
+    req.destroy = () => {};
+    setImmediate(() => { for (const c of chunks) req.emit('data', Buffer.from(c)); req.emit('end'); });
+    return req;
+  };
+  await assert.rejects(() => readJsonBody(mkReq(['x'.repeat(2 * 1024 * 1024 + 8)])),
+    (e) => e.statusCode === 413, '超限要以 413 抛出');
+
+  // 端到端：真实连接下必须能收到 413，且之后的请求照常
+  const d = deferredRunner();
+  const hub = dlhub.createHub({ runner: d.runner, file: path.join(tmp('bigbody'), 'state.json'), maxConcurrent: 2 });
+  const srv = dlhub.createServer({ hub, port: 0 });
+  await new Promise((r) => srv.once('listening', r));
+  const port = srv.address().port;
+  const post = (body) => new Promise((resolve, reject) => {
+    const req = http.request({
+      host: '127.0.0.1', port, path: '/api/hub/jobs', method: 'POST',
+      headers: { 'content-type': 'application/json', 'content-length': body.length },
+    }, (res) => { res.on('error', () => {}); res.resume(); resolve(res.statusCode); });
+    req.on('error', reject);
+    req.end(body);
+  });
+  try {
+    const big = Buffer.alloc(3 * 1024 * 1024, 0x20);
+    // 超限后必须把剩余字节读掉，否则这条 keep-alive 连接会被 RST
+    assert.strictEqual(await post(big), 413, '超大 body 要回 413');
+    const code = await post(Buffer.from('{}'));
+    assert.ok(code === 200 || code === 400, `超限之后服务应仍可用，实际 ${code}`);
+  } finally {
+    srv.close();
+  }
+});
+
+await testAsync('net：服务端慢速滴漏数据也会被总超时打断', async () => {
+  const http = require('http');
+  const net = require('../src/net');
+  const config = require('../src/config').config;
+  const oldFallback = config.USE_CURL_FALLBACK;
+  config.USE_CURL_FALLBACK = false; // 别让 curl 兜底把测试拖长
+  const srv = http.createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/plain' });
+    const t = setInterval(() => res.write('.'), 150); // 一直在滴，空闲超时永远不会触发
+    res.on('close', () => clearInterval(t));
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const port = srv.address().port;
+  const t0 = Date.now();
+  try {
+    await net.request(`http://127.0.0.1:${port}/`, { timeout: 3000, totalTimeout: 900, retries: 0 });
+    assert.fail('应该超时');
+  } catch (e) {
+    assert.strictEqual(e.code, 'ETIMEDOUT_TOTAL', `实际错误: ${e.code} ${e.message}`);
+    assert.ok(Date.now() - t0 < 2500, '总超时应按 totalTimeout 生效，而不是等 3s 空闲超时');
+  } finally {
+    config.USE_CURL_FALLBACK = oldFallback;
+    await new Promise((r) => srv.close(r));
+  }
+});
+
+await testAsync('cachegc：临时目录 / 着色器缓存 / 续转计划 / 日志都会按策略限额', async () => {
+  const cachegc = require('../src/cachegc');
+  const root = tmp('gc');
+  const cacheDir = path.join(root, '.cache');
+  const logDir = path.join(root, 'logs');
+  fs.mkdirSync(cacheDir, { recursive: true });
+  fs.mkdirSync(logDir, { recursive: true });
+  const DAY = 24 * 3600 * 1000;
+  const at = (ms) => new Date(Date.now() - ms);
+
+  // 临时目录：12 天前的要删，1 小时前的留着（正在用）
+  for (const name of ['pkg-old', 'pkg-new']) {
+    const p = path.join(cacheDir, name);
+    fs.mkdirSync(p, { recursive: true });
+    fs.writeFileSync(path.join(p, 'x.bin'), Buffer.alloc(1024));
+    const age = name === 'pkg-old' ? 12 * DAY : 3600 * 1000;
+    fs.utimesSync(p, at(age), at(age));
+  }
+  // 着色器 blob 缓存：5 天前的属于「宽限期」内，不该被当成临时目录删掉
+  const itemDir = path.join(cacheDir, 'item-123');
+  fs.mkdirSync(itemDir, { recursive: true });
+  fs.utimesSync(itemDir, at(5 * DAY), at(5 * DAY));
+
+  // 续转计划：8 份新的（名额内）+ 4 份「5 天没动且指纹也老」的（名额外的）
+  const planRoot = path.join(cacheDir, 'pack-plan');
+  fs.mkdirSync(planRoot, { recursive: true });
+  const mkPlan = (name, ageMs, stampAgeMs) => {
+    const p = path.join(planRoot, name);
+    fs.mkdirSync(p, { recursive: true });
+    fs.mkdirSync(path.join(p, 'project'), { recursive: true });
+    fs.writeFileSync(path.join(p, 'project', 'a.txt'), 'x');
+    if (stampAgeMs !== null) {
+      fs.writeFileSync(path.join(p, 'source-stamp.json'), JSON.stringify({ stamp: 'abc', at: Date.now() - stampAgeMs }));
+    }
+    fs.utimesSync(p, at(ageMs), at(ageMs));
+  };
+  for (let i = 0; i < 8; i++) mkPlan(`new${i}`, 3600 * 1000, 3600 * 1000);
+  for (let i = 0; i < 4; i++) mkPlan(`stale${i}`, 5 * DAY, null);
+  // 双条件用例：目录 40 天没动，但指纹是 2 天前更新的 → 说明源条目后来又续转过，不能删
+  mkPlan('keepByStamp', 40 * DAY, 2 * DAY);
+  // 名额外的计划：目录 5 天、指纹 4 天 —— 两个都超过 3 天线，应当清掉（旧的 30 天指纹门槛会漏删）
+  mkPlan('evictByShortStamp', 5 * DAY, 4 * DAY);
+
+  // 主打包临时目录 pack-<ts>-xxx 属于临时残骸；pack-plan 目录本身不能被误清
+  const packTmp = path.join(cacheDir, 'pack-1700000000-abcd');
+  fs.mkdirSync(packTmp, { recursive: true });
+  fs.writeFileSync(path.join(packTmp, 'scene.json'), '{}');
+  fs.utimesSync(packTmp, at(12 * DAY), at(12 * DAY));
+
+  // 日志：一个 12 分钟没动的大文件（可截尾）、一个刚写的大文件（正在写，跳过）
+  const quietLog = path.join(logDir, 'dlhub.log');
+  fs.writeFileSync(quietLog, `head\n${'x'.repeat(2 * 1024 * 1024)}`);
+  fs.utimesSync(quietLog, at(12 * 60 * 1000), at(12 * 60 * 1000));
+  const busyLog = path.join(logDir, 'node.log');
+  fs.writeFileSync(busyLog, `head\n${'x'.repeat(2 * 1024 * 1024)}`);
+
+  // manifest 缓存：40 天前的按天数额度清掉，最近的保留
+  const manifestDir = path.join(cacheDir, 'manifests');
+  fs.mkdirSync(manifestDir, { recursive: true });
+  const oldManifest = path.join(manifestDir, '111.json');
+  const newManifest = path.join(manifestDir, '222.json');
+  fs.writeFileSync(oldManifest, '{}');
+  fs.writeFileSync(newManifest, '{}');
+  fs.utimesSync(oldManifest, at(40 * DAY), at(40 * DAY));
+
+  const r = cachegc.run({
+    cacheDir, logDir, logger: () => {},
+    tempMaxAgeMs: 3 * DAY, tempKeepNewest: 1,
+    itemMaxAgeMs: 30 * DAY, itemKeepNewest: 20,
+    planKeepNewest: 8, planEvictMinAgeMs: 3 * DAY,
+    logMaxBytes: 1 * 1024 * 1024, logTailBytes: 64 * 1024, logQuietMs: 10 * 60 * 1000,
+  });
+
+  assert.ok(!fs.existsSync(path.join(cacheDir, 'pkg-old')), '12 天前的临时目录要删');
+  assert.ok(fs.existsSync(path.join(cacheDir, 'pkg-new')), '1 小时前的临时目录算在用，保留');
+  assert.ok(!fs.existsSync(packTmp), '12 天前的 pack- 临时目录（主打包残骸）也要清');
+  assert.ok(fs.existsSync(planRoot), 'pack-plan 目录不能被临时前缀规则误清');
+  assert.ok(fs.existsSync(itemDir), '着色器 blob 缓存 5 天不该按临时目录删');
+  for (let i = 0; i < 8; i++) assert.ok(fs.existsSync(path.join(planRoot, `new${i}`)), '名额内的新计划都要留');
+  for (let i = 0; i < 4; i++) assert.ok(!fs.existsSync(path.join(planRoot, `stale${i}`)), '名额外的陈旧计划要清');
+  assert.ok(fs.existsSync(path.join(planRoot, 'keepByStamp')), '指纹还新鲜的计划不能只看目录 mtime 就删');
+  assert.ok(!fs.existsSync(path.join(planRoot, 'evictByShortStamp')), '名额外的计划：指纹超 3 天就该清，不受 30 天线约束');
+  const left = fs.readdirSync(planRoot).length;
+  assert.strictEqual(left, 9, `pack-plan 应剩 9 份（8 新 + 1 靠指纹保住），实际 ${left}`);
+  assert.ok(!fs.existsSync(oldManifest), '超过 30 天的 manifest 缓存应清掉');
+  assert.ok(fs.existsSync(newManifest), '新 manifest 缓存要保留');
+  assert.ok(fs.statSync(quietLog).size < 1024 * 1024, '静默的大日志应被截尾');
+  assert.strictEqual(fs.statSync(busyLog).size, 2 * 1024 * 1024 + 5, '正在写的日志不能动');
+  assert.strictEqual(r.logs.skipped, 1, '正在写的日志应记为跳过');
+});
+
+await testAsync('安卓首启优化：node_modules 瘦身 + assets 单 zip + buildId 跳过解包', async () => {
+  const { execFileSync } = require('child_process');
+  const root = tmp('assets-slim');
+
+  // 1) 瘦身脚本：造一个带「文档/测试/protobufjs cli/lodash 多副本」的假 node_modules
+  const nm = path.join(root, 'node_modules');
+  const mk = (rel, content) => {
+    const p = path.join(nm, rel);
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    fs.writeFileSync(p, content);
+  };
+  mk('foo/index.js', 'module.exports=1;');
+  mk('foo/README.md', '# doc');
+  mk('foo/test/a.js', 'x');
+  mk('foo/docs/guide.md', 'x');
+  mk('foo/index.d.ts', 'x');
+  mk('foo/index.js.map', '{}');
+  mk('foo/.eslintrc.js', 'x');
+  mk('foo/LICENSE.md', 'license');
+  mk('foo/NOTICE.txt', 'notice');
+  mk('foo/COPYING', 'copying');
+  mk('protobufjs/index.js', 'module.exports=2;');
+  mk('protobufjs/cli/bin/pbjs', 'x');
+  mk('protobufjs/cli/node_modules/lodash/lodash.js', 'x');
+  mk('protobufjs/cli/node_modules/lodash/fp/map.js', 'x');
+  mk('lodash/lodash.js', 'x');
+  mk('lodash/fp/map.js', 'x');
+  mk('lodash/LICENSE', 'x');
+  mk('lodash/package.json', '{}');
+  execFileSync(process.execPath, [path.join(__dirname, '..', 'tools', 'prune-node-modules.js'), nm], { stdio: 'pipe' });
+
+  assert.ok(fs.existsSync(path.join(nm, 'foo', 'index.js')), '运行时 .js 要留');
+  assert.ok(!fs.existsSync(path.join(nm, 'foo', 'README.md')), '*.md 要删');
+  assert.ok(fs.existsSync(path.join(nm, 'foo', 'LICENSE.md')), 'LICENSE.md 不能当文档删掉');
+  assert.ok(fs.existsSync(path.join(nm, 'foo', 'NOTICE.txt')), 'NOTICE.txt 要保留');
+  assert.ok(fs.existsSync(path.join(nm, 'foo', 'COPYING')), 'COPYING 要保留');
+  assert.ok(!fs.existsSync(path.join(nm, 'foo', 'test')), 'test/ 要删');
+  assert.ok(!fs.existsSync(path.join(nm, 'foo', 'index.d.ts')), '*.d.ts 要删');
+  assert.ok(!fs.existsSync(path.join(nm, 'foo', 'index.js.map')), '*.map 要删');
+  assert.ok(!fs.existsSync(path.join(nm, 'protobufjs', 'cli')), 'protobufjs 的 cli 整套要删');
+  assert.ok(fs.existsSync(path.join(nm, 'protobufjs', 'index.js')), 'protobufjs 本体要留');
+  assert.ok(!fs.existsSync(path.join(nm, 'lodash', 'fp')), 'lodash 的 fp/ 副本要删');
+  assert.ok(fs.existsSync(path.join(nm, 'lodash', 'lodash.js')), 'lodash 运行时入口要留');
+
+  // 2) 打包脚本：同一份内容两次打包 buildId 必须一致（NodeRunner 靠它判断要不要重解）
+  const proj = path.join(root, 'assets', 'nodejs-project');
+  fs.mkdirSync(path.join(proj, 'bin'), { recursive: true });
+  fs.mkdirSync(path.join(proj, 'src'), { recursive: true });
+  fs.writeFileSync(path.join(proj, 'package.json'), '{"name":"x"}');
+  fs.writeFileSync(path.join(proj, 'bin', 'a.js'), 'console.log(1)\n');
+  fs.writeFileSync(path.join(proj, 'src', 'b.js'), 'console.log(2)\n');
+  const bundle = path.join(__dirname, '..', 'tools', 'make-assets-bundle.js');
+  execFileSync(process.execPath, [bundle, proj], { stdio: 'pipe' });
+  const manifestPath = path.join(root, 'assets', 'nodejs-build.json');
+  const m1 = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+  assert.ok(fs.existsSync(path.join(root, 'assets', 'nodejs-project.zip')), '应产出 nodejs-project.zip');
+  assert.ok(!fs.existsSync(proj), '打包后展开目录应删掉');
+  assert.strictEqual(m1.files, 3);
+  assert.ok(m1.buildId && m1.buildId.length === 40, 'buildId 应是 sha1');
+  execFileSync(process.execPath, [bundle, path.join(root, 'assets')], { stdio: 'pipe' });
+  const m2 = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+  if (fs.existsSync(path.join(root, 'assets', 'nodejs-project.zip'))) {
+    // 第二次跑时目录已删，zip 不动；buildId 不变即可
+    assert.strictEqual(m1.buildId, m2.buildId, '同样内容 buildId 必须稳定');
+  }
+
+  // 3) 安卓侧确实用了 stamp + zip（源码断言，和仓库其它前端用例同风格）
+  const java = fs.readFileSync(path.join(__dirname, '..', 'android', 'app', 'src', 'main', 'java', 'com', 'wempkg', 'app', 'NodeRunner.java'), 'utf8');
+  assert.ok(java.includes('nodejs-project.zip'), 'NodeRunner 要从 zip 解包');
+  assert.ok(java.includes('.nodejs-stamp'), 'NodeRunner 要有 buildId stamp');
+  assert.ok(java.includes('ensureProject'), 'NodeRunner 要有统一入口');
+  assert.ok(java.includes('prepareInBackground'), 'NodeRunner 要支持提前预热');
+  assert.ok(java.includes('cleanRuntimeDirs'), '升级重解时只清运行时目录');
+  const activity = fs.readFileSync(path.join(__dirname, '..', 'android', 'app', 'src', 'main', 'java', 'com', 'wempkg', 'app', 'MainActivity.java'), 'utf8');
+  assert.ok(activity.includes('NodeRunner.prepareInBackground'), '进页面就该开始预热解包');
+  // 仓库里带的 assets 必须是打包好的形态（否则 APK 缺依赖）
+  const assetsDir = path.join(__dirname, '..', 'android', 'app', 'src', 'main', 'assets');
+  assert.ok(fs.existsSync(path.join(assetsDir, 'nodejs-project.zip')), '仓库 assets 要带 nodejs-project.zip');
+
+  assert.ok(fs.existsSync(path.join(assetsDir, 'nodejs-build.json')), '仓库 assets 要带 buildId 清单');
+});
+
+test('依赖树：steam-appticket 的 protobufjs 被 override 到 7.x，不再嵌套 6.x', () => {
+  const root = path.join(__dirname, '..');
+  const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
+  assert.ok(pkg.overrides && pkg.overrides['steam-appticket'], 'package.json 要有 overrides.steam-appticket');
+  assert.ok(/^[^0-9]*7\./.test(pkg.overrides['steam-appticket'].protobufjs || ''), 'override 要指向 7.x');
+  const lock = JSON.parse(fs.readFileSync(path.join(root, 'package-lock.json'), 'utf8'));
+  const stray = [];
+  for (const [key, meta] of Object.entries(lock.packages || {})) {
+    if (!key.includes('node_modules/protobufjs')) continue;
+    const ver = String(meta.version || '');
+    // 6.x 的 cli 工具链有 ~19MB，手机端根本用不到
+    if (!ver.startsWith('7.')) stray.push(`${key} -> ${ver}`);
+  }
+  assert.deepStrictEqual(stray, [], `锁里不该再有 protobufjs 6.x: ${stray.join(', ')}`);
+});
+
+await testAsync('导出原始资源：project.json 的 file 写成 scene.json 时，仍按目录里的 scene.pkg 导出', async () => {
+  const rawexport = require('../src/rawexport');
+  const pkgformat = require('../src/pkgformat');
+  const os = require('os');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rawpkg-'));
+  try {
+    fs.mkdirSync(path.join(dir, 'scene.pkg.dir'));
+    // 造一个最小 scene.pkg（里面有一个 scene.json）
+    fs.copyFileSync(buildPkgFile([{ path: 'scene.json', data: Buffer.from('{"objects":[]}') }], 'PKGV0004'),
+      path.join(dir, 'scene.pkg'));
+    fs.writeFileSync(path.join(dir, 'project.json'), JSON.stringify({ type: 'Scene', file: 'scene.json', title: 't' }));
+    let threw = null;
+    try {
+      const r = await rawexport.exportRaw(dir, { id: '1', title: 't', outDir: dir });
+      assert.ok(fs.existsSync(r.outFile), '应产出 raw zip');
+    } catch (e) { threw = e; }
+    assert.ok(!threw, `不应报错，实际: ${threw && threw.message}`);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('纹理转换：像素行序保持原样，移动端形态不被二次编码', () => {
+  const t = require('../src/tex');
+  const W = 4, H = 4;
+  // 桌面端存储：前两行（底部）蓝，后两行（顶部）红
+  const rgba = Buffer.alloc(W * H * 4);
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      const o = (y * W + x) * 4;
+      const isRed = y >= 2;
+      rgba[o] = isRed ? 255 : 0;
+      rgba[o + 1] = 0;
+      rgba[o + 2] = isRed ? 0 : 255;
+      rgba[o + 3] = 255;
+    }
+  }
+  const src = buildTex({
+    format: t.TEX_FORMAT.RGBA8888, container: 'TEXB0003', imageFormat: -1,
+    texW: W, texH: H,
+    images: [{ mips: [{ w: W, h: H, bytes: rgba }] }],
+  });
+  const out = t.convertTexBuffer(src, { preset: 'original', force: true });
+  assert.ok(out.changed, '桌面端 RGBA 应该被转换');
+  const parsed = t.parseTex(out.bytes);
+  const mip = parsed.images[0].mips[0];
+  let px = Buffer.from(mip.bytes);
+  if (mip.lz4 === 1) px = require('../src/lz4').decompress(px, mip.decompressedBytes);
+  // 行序保持与源一致：第一行仍为蓝（源里行 0）
+  assert.strictEqual(px[2], 255, '第一行应为蓝');
+  const lastRow = (H - 1) * W * 4;
+  assert.strictEqual(px[lastRow], 255, '最后一行应为红');
+
+  // 已是移动端形态（单 mip RGBA8）不能被重新编码/翻转
+  const mobile = out.bytes; // 转换产物本身就是单 mip RGBA8 的移动端形态
+  const kept = t.convertTexBuffer(mobile, { preset: 'original' });
+  assert.strictEqual(kept.route, 'keep-mobile');
+  assert.ok(!kept.changed, '移动端形态应原样保留');
+});
+
+test('筛选中英对照：官方中文页按 tag id 对齐生成译名，请求值仍是英文', () => {
+  const en = [
+    { name: 'Age Rating', tags: [{ name: 'Everyone', id: '1' }, { name: 'Mature', id: '3' }] },
+    { name: 'Genre', tags: [{ name: 'Anime', id: '10' }, { name: 'Fantasy', id: '20' }] },
+  ];
+  // 中文页：顺序打乱 + 有一个 id 不同（模拟官方增删标签），只能靠 id 对上
+  const zh = [
+    { name: '年龄分级', tags: [{ name: '成人', id: '3' }, { name: '所有人', id: '1' }] },
+    { name: '类型', tags: [{ name: '奇幻', id: '20' }, { name: '动漫', id: '10' }, { name: '新增标签', id: '99' }] },
+  ];
+  const labels = workshop.buildFilterLabels(en, zh);
+  assert.ok(labels, '应生成对照表');
+  assert.strictEqual(labels.groups['Age Rating'], '年龄分级');
+  assert.strictEqual(labels.groups.Genre, '类型');
+  assert.strictEqual(labels.tags.Everyone, '所有人');
+  assert.strictEqual(labels.tags.Mature, '成人');
+  assert.strictEqual(labels.tags.Anime, '动漫');
+  assert.strictEqual(labels.tags.Fantasy, '奇幻');
+  assert.strictEqual(labels.tags['新增标签'], undefined, '中文页新增标签不应写进英文映射');
+  // 结构不对时返回 null，前端退回内置词表
+  assert.strictEqual(workshop.buildFilterLabels(en, null), null);
+  assert.strictEqual(workshop.buildFilterLabels([], []), null);
+
+  // 分组顺序/数量不一致时按 tag id 交集配对（不下标硬对齐），排在后面的分组也能对上
+  const en2 = [
+    { name: 'Type', tags: [{ name: 'Scene', id: '100' }, { name: 'Video', id: '101' }] },
+    { name: 'Asset Type', tags: [{ name: 'Scene', id: '200' }, { name: 'Web', id: '201' }] },
+    { name: 'Script Type', tags: [{ name: 'JS', id: '300' }, { name: 'Lua', id: '301' }] },
+  ];
+  const zh2 = [
+    { name: '脚本类型', tags: [{ name: 'JS 脚本', id: '300' }, { name: 'Lua 脚本', id: '301' }] },
+    { name: '类型', tags: [{ name: '场景', id: '100' }, { name: '视频', id: '101' }] },
+    { name: '素材类型', tags: [{ name: '场景', id: '200' }, { name: '网页', id: '201' }] },
+  ];
+  const shifted = workshop.buildFilterLabels(en2, zh2);
+  assert.strictEqual(shifted.groups['Asset Type'], '素材类型', '顺序打乱也要对上');
+  assert.strictEqual(shifted.tags['JS'], 'JS 脚本');
+  assert.strictEqual(shifted.tags['Web'], '网页');
+  // 同名标签在多个分组里出现时共用一条译名（取值都是「场景」）
+  assert.strictEqual(shifted.tags['Scene'], '场景');
+});
+
+/** 黄金样本集：按 manifest 重算一遍，逐字节对照冻结的输出 */
+function replayGolden() {
+  const rt = require('../src/rusttex');
+  const dxtlib = require('../src/dxt');
+  const lz4lib = require('../src/lz4');
+  const texlib = require('../src/tex');
+  const dir = path.join(__dirname, 'golden', 'format');
+  const manifest = JSON.parse(fs.readFileSync(path.join(dir, 'manifest.json'), 'utf8'));
+  const out = [];
+  for (const c of manifest.cases) {
+    const input = fs.readFileSync(path.join(dir, c.input));
+    let bytes;
+    if (c.kind === 'dxt-decode') {
+      const fmtId = { dxt1: dxtlib.TEX_FORMAT.DXT1, dxt3: dxtlib.TEX_FORMAT.DXT3, dxt5: dxtlib.TEX_FORMAT.DXT5 }[c.format];
+      bytes = dxtlib.decode(input, fmtId, c.width, c.height);
+    } else if (c.kind === 'lz4-compress') {
+      bytes = lz4lib.compress(input);
+    } else if (c.kind === 'lz4-decompress') {
+      bytes = lz4lib.decompress(input, c.expectedSize);
+    } else if (c.kind === 'png-decode') {
+      bytes = rt.pngDecode(input, c.width, c.height);
+    } else if (c.kind === 'jpeg-decode') {
+      bytes = rt.jpegDecode(input).data;
+    } else if (c.kind === 'tex-convert') {
+      const r = texlib.convertTexBuffer(input, {
+        relPath: 'materials/黄金样本.tex',
+        preset: c.preset === 'balanced' ? 'balanced' : 'default',
+        ...(typeof c.scale === 'number' ? { scale: c.scale } : {}),
+      });
+      bytes = r.bytes || input;
+    } else {
+      throw new Error(`未知用例类型: ${c.kind}`);
+    }
+    out.push({ name: c.name, bytes });
+  }
+  return { manifest, out };
+}
+
+test('黄金样本集（阶段 0）：格式输出逐字节锁定（全部经 Rust 引擎）', () => {
+  const rt = require('../src/rusttex');
+  const crypto = require('crypto');
+  assert.ok(rt.available(), 'Rust 引擎是必需组件：先 cargo build，或设置 WE_RUST_TEX');
+  const { manifest, out } = replayGolden();
+  for (const { name, bytes } of out) {
+    const c = manifest.cases.find((x) => x.name === name);
+    const sha = crypto.createHash('sha256').update(bytes).digest('hex');
+    assert.strictEqual(bytes.length, c.outputBytes, `${name}: 输出长度不符`);
+    assert.strictEqual(sha, c.outputSha256, `${name}: 输出与黄金样本不一致`);
+  }
+  assert.ok(manifest.cases.length >= 20, '黄金样本集至少要覆盖 20 个格式用例');
+});
+
+test('纹理加速引擎状态：info() 给出引擎路径与计数（只有 Rust 一条路）', () => {
+  const info = require('../src/rusttex').info();
+  assert.strictEqual(info.engine, 'Rust', '引擎是必需组件，info() 只应报告 Rust');
+  assert.strictEqual(info.enabled, true);
+  assert.ok(info.stats && typeof info.stats.tex === 'number');
+  assert.strictEqual(typeof info.stats.png, 'number', '统计里要有 png 解码计数');
+  const texSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'tex.js'), 'utf8');
+  assert.ok(texSrc.includes('rusttex.pngDecode'), '直通 PNG 解码要走 Rust');
+  if (info.enabled) assert.ok(info.path, '启用时要有可执行文件路径');
+  const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'pack.js'), 'utf8');
+  assert.ok(src.includes('纹理加速引擎: Rust'), '打包日志里要打出引擎状态');
+  const probeSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'rusttex.js'), 'utf8');
+  assert.ok(probeSrc.includes('WEM_NATIVE_LIB_DIR'), '安卓要用 JNI 传入的原生库目录探测 librusttex.so');
+  assert.ok(probeSrc.includes('/proc/self/maps'), '预编译 JNI 没设环境变量时要能从 maps 反查原生库目录');
+});
+
+test('Rust 纹理 CLI：探测候选含 .cache/toolchain，缺引擎时直接报错（没有 JS 回落）', () => {
+  const rt = require('../src/rusttex');
+  const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'rusttex.js'), 'utf8');
+  assert.ok(/['"]\.cache['"],\s*['"]toolchain['"],\s*['"]bin['"]/.test(src), '探测要覆盖 .cache/toolchain/bin');
+  assert.ok(src.includes('WE_RUST_TEX'), '要支持环境变量显式指定');
+  assert.ok(!src.includes('WE_TEX_RUST'), 'JS 对照开关已随参照实现一起删除');
+  assert.ok(/未找到可用的 rust-tex/.test(src), '缺引擎时必须给明确错误');
+  assert.ok(rt.available(), '当前环境应能探测到 rust-tex（先 cargo build 或设置 WE_RUST_TEX）');
+  // 语法层面确认三个模块都没有 JS 实现残留
+  for (const f of ['dxt.js', 'lz4.js']) {
+    const body = fs.readFileSync(path.join(__dirname, '..', 'src', f), 'utf8');
+    assert.ok(body.length < 3000, `${f} 应只剩薄封装（当前 ${body.length} 字节）`);
+  }
+});
+
+test('黄金样本集标注来源并禁止重生成（防自证循环）', () => {
+  const dir = path.join(__dirname, 'golden', 'format');
+  const manifest = JSON.parse(fs.readFileSync(path.join(dir, 'manifest.json'), 'utf8'));
+  // 3.0.4 删掉 JS 实现后，golden 是唯一的独立对照基准：必须冻结并标明来源
+  assert.strictEqual(manifest.frozen, true, 'manifest 必须标记 frozen');
+  assert.ok(/禁止重生成/.test(manifest.note || ''), 'manifest.note 必须写明禁止重生成');
+  assert.ok(manifest.origins && Object.keys(manifest.origins).length >= 2, 'manifest 必须带 origins 说明');
+  for (const c of manifest.cases) {
+    assert.ok(c.origin && manifest.origins[c.origin], `${c.name} 缺少合法的 origin 标注`);
+  }
+  // 生成器必须拦住「拿 Rust 输出重生成」这条路
+  const src = fs.readFileSync(path.join(__dirname, '..', 'tools', 'make-golden-format.js'), 'utf8');
+  assert.ok(src.includes('--accept-all'), '生成器必须要求显式 --accept-all');
+  assert.ok(src.includes('黄金样本是独立基准'), '生成器必须提示基准不能跟着 Rust 输出改');
+  assert.ok(src.includes('golden 保持原样'), '生成器在未接受改动时必须拒绝写盘');
+  assert.ok(src.indexOf('未写盘：golden 保持原样') < src.indexOf('fs.rmSync(outRoot'), '比对必须发生在删除旧 golden 之前');
+});
+
+test('手写解码器模糊自检：变异样本只报错，不 panic', () => {
+  const rt = require('../src/rusttex');
+  if (!rt.available()) return; // 没有 Rust 引擎时跳过（CI 一定会构建）
+  const dir = path.join(__dirname, 'golden', 'format');
+  const seeds = [
+    ['png-decode-rgba8-16x16', (b) => rt.pngDecode(b, 16, 16)],
+    ['png-decode-interlaced-13x9', (b) => rt.pngDecode(b, 13, 9)],
+    ['jpeg-decode-baseline-16x16', (b) => rt.jpegDecode(b)],
+    ['jpeg-decode-progressive-48x40', (b) => rt.jpegDecode(b)],
+    ['lz4-decompress-4k', (b) => require('../src/lz4').decompress(b, 4096)],
+  ];
+  let seed = 12345;
+  const rnd = (n) => {
+    seed = (Math.imul(seed, 1103515245) + 12345) >>> 0;
+    return (seed >>> 8) % n;
+  };
+  for (const [name, fn] of seeds) {
+    const src = fs.readFileSync(path.join(dir, name, 'in.bin'));
+    for (let i = 0; i < 12; i++) {
+      const b = Buffer.from(src);
+      for (let k = 0; k < 6; k++) b[rnd(b.length)] = rnd(256);
+      const cut = rnd(4) === 0 ? b.subarray(0, rnd(b.length)) : b;
+      try { fn(cut); } catch (e) {
+        assert.ok(!/panicked|RUST_BACKTRACE/.test(String(e.message)), `${name} 变异样本让解码器 panic: ${e.message}`);
+      }
+    }
+  }
+});
+
+test('导入凭据解码：Base64 兼容与结构校验', () => {
+  const { decodeTokenBlob } = require('../src/tokenimport');
+  const token = 'e'.repeat(180);
+  const b64 = Buffer.from(JSON.stringify({ refreshToken: token, accountName: 'tester' }), 'utf8').toString('base64');
+
+  // 标准 Base64
+  assert.strictEqual(decodeTokenBlob(b64).refreshToken, token);
+  // 复制粘贴常带换行/空格
+  assert.strictEqual(decodeTokenBlob(b64.replace(/(.{20})/g, '$1\n')).refreshToken, token);
+  // URL-safe 变体 + 缺 padding
+  const urlSafe = b64.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  assert.strictEqual(decodeTokenBlob(urlSafe).refreshToken, token);
+  // 账号名两端空白要吃掉
+  const named = Buffer.from(JSON.stringify({ refreshToken: token, accountName: '  tester  ' })).toString('base64');
+  assert.strictEqual(decodeTokenBlob(named).accountName, 'tester');
+
+  // 各类非法输入必须给出可读错误，而不是抛奇怪的底层异常
+  assert.throws(() => decodeTokenBlob(''), /凭据为空/);
+  assert.throws(() => decodeTokenBlob('not-base64-json'), /不是合法的 Base64\/JSON/);
+  assert.throws(() => decodeTokenBlob(Buffer.from('{}').toString('base64')), /没有 refreshToken/);
+  assert.throws(() => decodeTokenBlob(Buffer.from(JSON.stringify({ refreshToken: 'x' })).toString('base64')), /长度不对/);
+});
+
+test('saveToken replace：换账号不继承旧账号名', () => {
+  const steamjs = require('../src/steamjs');
+  const file = path.join(__dirname, '..', '.cache', 'steam-token.json');
+  const bak = fs.existsSync(file) ? fs.readFileSync(file) : null;
+  try {
+    // 先造一个旧账号名
+    steamjs.saveToken({ refreshToken: 'a'.repeat(120), accountName: 'old-name' });
+    // 导入另一个账号（blob 里没账号名）：不能把 old-name 带过来
+    steamjs.saveToken({ refreshToken: 'b'.repeat(120) }, { replace: true });
+    assert.ok(!steamjs.readToken().accountName, 'replace 不应继承旧账号名');
+    // 不传 replace 时保持旧行为：扫码/密码登录不回报名字时要继承
+    steamjs.saveToken({ refreshToken: 'c'.repeat(120), accountName: 'old-name' });
+    steamjs.saveToken({ refreshToken: 'd'.repeat(120) });
+    assert.strictEqual(steamjs.readToken().accountName, 'old-name', '默认仍应继承旧账号名');
+  } finally {
+    // 还原现场：别把测试 token 留给真实运行目录
+    if (bak) fs.writeFileSync(file, bak);
+    else { try { fs.unlinkSync(file); } catch { /* ignore */ } }
+  }
+});
+
+  console.log('\n[18] 容器自检：样本表必须与文件长度自洽');
+  const mp4check = require('../src/mp4check');
+
+  /** 造一个 box：size + type + payload */
+  function mp4Box(type, payload) {
+    const b = Buffer.alloc(8 + payload.length);
+    b.writeUInt32BE(8 + payload.length, 0);
+    b.write(type, 4, 'latin1');
+    payload.copy(b, 8);
+    return b;
+  }
+
+  /**
+   * 合成最小可解析 mp4：ftyp + (moov) + mdat + (moov)。
+   * 只有一条视频轨，样本都放在一个 chunk 里，够自检用。
+   */
+  function buildMp4(opts) {
+    const o = opts || {};
+    const sizes = o.sampleSizes || [10, 20, 30];
+    const samples = Buffer.concat(sizes.map((n, i) => Buffer.alloc(n, i + 1)));
+    const ftyp = mp4Box('ftyp', Buffer.concat([
+      Buffer.from('isom', 'latin1'), Buffer.from([0, 0, 2, 0]), Buffer.from('isomiso2', 'latin1'),
+    ]));
+    const hdlrPayload = Buffer.alloc(8 + 4 + 12 + 1);
+    hdlrPayload.write('vide', 8, 'latin1');
+    const hdlr = mp4Box('hdlr', hdlrPayload);
+    const sttsPayload = Buffer.alloc(16);
+    sttsPayload.writeUInt32BE(1, 4);
+    sttsPayload.writeUInt32BE(sizes.length, 8);
+    sttsPayload.writeUInt32BE(10, 12);
+    const stts = mp4Box('stts', sttsPayload);
+    const stscPayload = Buffer.alloc(20);
+    stscPayload.writeUInt32BE(1, 4);
+    stscPayload.writeUInt32BE(1, 8);
+    stscPayload.writeUInt32BE(sizes.length, 12);
+    stscPayload.writeUInt32BE(1, 16);
+    const stsc = mp4Box('stsc', stscPayload);
+    const stszPayload = Buffer.alloc(12 + sizes.length * 4);
+    stszPayload.writeUInt32BE(0, 4);            // sample_size=0：逐样本表
+    stszPayload.writeUInt32BE(sizes.length, 8);
+    sizes.forEach((n, i) => stszPayload.writeUInt32BE(n, 12 + i * 4));
+    const stsz = mp4Box('stsz', stszPayload);
+    const moovWith = (offset) => {
+      const stcoPayload = Buffer.alloc(12);
+      stcoPayload.writeUInt32BE(1, 4);
+      stcoPayload.writeUInt32BE(offset, 8);
+      const stbl = mp4Box('stbl', Buffer.concat([stts, stsc, stsz, mp4Box('stco', stcoPayload)]));
+      const minf = mp4Box('minf', stbl);
+      const mdia = mp4Box('mdia', Buffer.concat([hdlr, minf]));
+      return mp4Box('moov', mp4Box('trak', mdia));
+    };
+    const mdat = mp4Box('mdat', samples);
+    if (!o.moovFirst) {
+      const offset = ftyp.length + 8;
+      return Buffer.concat([ftyp, mdat, moovWith(offset)]);
+    }
+    // moov 在前：先拿长度（stco 里 4 字节定长，改动不影响总长）再回填真实偏移
+    const probe = moovWith(0);
+    const offset = ftyp.length + probe.length + 8;
+    return Buffer.concat([ftyp, moovWith(offset), mdat]);
+  }
+
+  await testAsync('正常 mp4（moov 在尾）：通过自检，并识别为非 faststart', async () => {
+    const r = await mp4check.inspectBuffer(buildMp4({ moovFirst: false }));
+    assert.strictEqual(r.ok, true, r.reason);
+    assert.strictEqual(r.faststart, false, 'moov 在 mdat 之后应判为非 faststart');
+    assert.strictEqual(r.tracks.length, 1);
+    assert.strictEqual(r.tracks[0].samples, 3);
+    assert.strictEqual(r.tracks[0].chunks, 1);
+  });
+
+  await testAsync('正常 mp4（moov 在头）：通过自检，faststart=true', async () => {
+    const r = await mp4check.inspectBuffer(buildMp4({ moovFirst: true }));
+    assert.strictEqual(r.ok, true, r.reason);
+    assert.strictEqual(r.faststart, true, 'moov 在 mdat 之前应判为 faststart');
+  });
+
+  /** 两个 mdat：第一个放 1 个样本，第二个放 2 个样本，chunk 偏移分别指向两个数据区 */
+  function buildMp4MultiMdat() {
+    const sizes = [10, 20, 30];
+    const ftyp = mp4Box('ftyp', Buffer.concat([
+      Buffer.from('isom', 'latin1'), Buffer.from([0, 0, 2, 0]), Buffer.from('isomiso2', 'latin1'),
+    ]));
+    const hdlrPayload = Buffer.alloc(8 + 4 + 12 + 1);
+    hdlrPayload.write('vide', 8, 'latin1');
+    const hdlr = mp4Box('hdlr', hdlrPayload);
+    const sttsPayload = Buffer.alloc(16);
+    sttsPayload.writeUInt32BE(1, 4);
+    sttsPayload.writeUInt32BE(sizes.length, 8);
+    sttsPayload.writeUInt32BE(10, 12);
+    const stts = mp4Box('stts', sttsPayload);
+    const stscPayload = Buffer.alloc(4 + 4 + 24);
+    stscPayload.writeUInt32BE(2, 4);
+    stscPayload.writeUInt32BE(1, 8);   // 第一条：chunk 1 起
+    stscPayload.writeUInt32BE(1, 12);  // 每 chunk 1 个样本
+    stscPayload.writeUInt32BE(2, 20);  // 第二条：chunk 2 起
+    stscPayload.writeUInt32BE(2, 24);  // 每 chunk 2 个样本
+    const stsc = mp4Box('stsc', stscPayload);
+    const stszPayload = Buffer.alloc(12 + sizes.length * 4);
+    stszPayload.writeUInt32BE(0, 4);
+    stszPayload.writeUInt32BE(sizes.length, 8);
+    sizes.forEach((n, i) => stszPayload.writeUInt32BE(n, 12 + i * 4));
+    const stsz = mp4Box('stsz', stszPayload);
+    const moovWith = (off1, off2) => {
+      const stcoPayload = Buffer.alloc(4 + 4 + 8);
+      stcoPayload.writeUInt32BE(2, 4);
+      stcoPayload.writeUInt32BE(off1, 8);
+      stcoPayload.writeUInt32BE(off2, 12);
+      const stbl = mp4Box('stbl', Buffer.concat([stts, stsc, stsz, mp4Box('stco', stcoPayload)]));
+      const minf = mp4Box('minf', stbl);
+      const mdia = mp4Box('mdia', Buffer.concat([hdlr, minf]));
+      return mp4Box('moov', mp4Box('trak', mdia));
+    };
+    const mdat1 = mp4Box('mdat', Buffer.alloc(sizes[0], 1));
+    const mdat2 = mp4Box('mdat', Buffer.concat([Buffer.alloc(sizes[1], 2), Buffer.alloc(sizes[2], 3)]));
+    const probe = moovWith(0, 0);
+    const off1 = ftyp.length + probe.length + 8;
+    const off2 = ftyp.length + probe.length + mdat1.length + 8;
+    return Buffer.concat([ftyp, moovWith(off1, off2), mdat1, mdat2]);
+  }
+
+  await testAsync('多个 mdat：chunk 分布在两个数据区也应通过自检', async () => {
+    const r = await mp4check.inspectBuffer(buildMp4MultiMdat());
+    assert.strictEqual(r.ok, true, r.reason);
+    assert.strictEqual(r.mdats.length, 2);
+    assert.strictEqual(r.tracks[0].chunks, 2);
+  });
+
+  await testAsync('分片 MP4（含 moof）：跳过自检，不判成容器损坏', async () => {
+    const r = await mp4check.inspectBuffer(Buffer.concat([
+      buildMp4(),
+      mp4Box('moof', Buffer.alloc(8)),
+    ]));
+    assert.strictEqual(r.ok, true, r.reason);
+    assert.strictEqual(r.skipped, true);
+    assert.strictEqual(r.fragmented, true);
+  });
+
+  await testAsync('stsc 第一条必须从 chunk 1 开始', async () => {
+    const buf = buildMp4();
+    const at = buf.indexOf('stsc', 0, 'latin1');
+    buf.writeUInt32BE(2, at + 12); // at 指向 type，box 起点是 at-4，firstChunk 在起点 +16
+    const r = await mp4check.inspectBuffer(buf);
+    assert.strictEqual(r.ok, false);
+    assert.match(r.reason, /第一条记录必须从 chunk 1 开始/);
+  });
+
+  await testAsync('伪造 stsz 样本数（0x10000003）：被自检拦住，且给出具体数字', async () => {
+    const buf = buildMp4();
+    const at = buf.indexOf('stsz', 0, 'latin1');
+    assert.ok(at > 0, '夹具里应有 stsz');
+    buf.writeUInt32BE(0x10000003, at + 12); // 样本数字段
+    const r = await mp4check.inspectBuffer(buf);
+    assert.strictEqual(r.ok, false, '与 box 长度不符的样本数必须判失败');
+    assert.match(r.reason, /stsz.*268435459.*超过上限|stsz 声明 268435459 个样本/);
+  });
+
+  /** 构造一个 fixed stsz、超大样本数但只需要粗校验的 mp4（mdat 很小，验证不会逐样本扫） */
+  function buildMp4LargeFixed(count) {
+    const ftyp = mp4Box('ftyp', Buffer.concat([
+      Buffer.from('isom', 'latin1'), Buffer.from([0, 0, 2, 0]), Buffer.from('isomiso2', 'latin1'),
+    ]));
+    const hdlrPayload = Buffer.alloc(8 + 4 + 12 + 1);
+    hdlrPayload.write('vide', 8, 'latin1');
+    const hdlr = mp4Box('hdlr', hdlrPayload);
+    const sttsPayload = Buffer.alloc(16);
+    sttsPayload.writeUInt32BE(1, 4);
+    sttsPayload.writeUInt32BE(count, 8);
+    sttsPayload.writeUInt32BE(10, 12);
+    const stts = mp4Box('stts', sttsPayload);
+    const stscPayload = Buffer.alloc(20);
+    stscPayload.writeUInt32BE(1, 4);
+    stscPayload.writeUInt32BE(1, 8);
+    stscPayload.writeUInt32BE(count, 12);
+    stscPayload.writeUInt32BE(1, 16);
+    const stsc = mp4Box('stsc', stscPayload);
+    const stszPayload = Buffer.alloc(12);
+    stszPayload.writeUInt32BE(1, 4);            // fixed sample_size=1，不存逐样本表
+    stszPayload.writeUInt32BE(count, 8);
+    const stsz = mp4Box('stsz', stszPayload);
+    const moovWith = (offset) => {
+      const stcoPayload = Buffer.alloc(12);
+      stcoPayload.writeUInt32BE(1, 4);
+      stcoPayload.writeUInt32BE(offset, 8);
+      const stbl = mp4Box('stbl', Buffer.concat([stts, stsc, stsz, mp4Box('stco', stcoPayload)]));
+      const minf = mp4Box('minf', stbl);
+      const mdia = mp4Box('mdia', Buffer.concat([hdlr, minf]));
+      return mp4Box('moov', mp4Box('trak', mdia));
+    };
+    const mdat = mp4Box('mdat', Buffer.alloc(count, 0));
+    const offset = ftyp.length + 8;
+    return Buffer.concat([ftyp, mdat, moovWith(offset)]);
+  }
+
+  await testAsync('fixed stsz 的 200 万级样本数：走 coarse 放行，不逐样本扫描', async () => {
+    const r = await mp4check.inspectBuffer(buildMp4LargeFixed(2000001));
+    assert.strictEqual(r.ok, true, r.reason);
+    assert.strictEqual(r.tracks[0].samples, 2000001);
+    assert.strictEqual(r.tracks[0].coarse, true, '超大样本表应标记 coarse');
+  });
+
+  await testAsync('fixed stsz 的样本数超过 coarse 硬上限：解析阶段拒绝', async () => {
+    const buf = buildMp4();
+    const at = buf.indexOf('stsz', 0, 'latin1');
+    assert.ok(at > 0, '夹具里应有 stsz');
+    buf.writeUInt32BE(1, at + 8);              // sample_size=1，固定大小
+    buf.writeUInt32BE(100000001, at + 12);     // count 超过 MAX_COARSE_SAMPLES
+    const r = await mp4check.inspectBuffer(buf);
+    assert.strictEqual(r.ok, false);
+    assert.match(r.reason, /超过上限/);
+  });
+
+  await testAsync('stsc 的超大 samplesPerChunk：解析阶段拒绝', async () => {
+    const buf = buildMp4();
+    const at = buf.indexOf('stsc', 0, 'latin1');
+    assert.ok(at > 0, '夹具里应有 stsc');
+    buf.writeUInt32BE(0xffffffff, at + 16);     // samplesPerChunk
+    const r = await mp4check.inspectBuffer(buf);
+    assert.strictEqual(r.ok, false);
+    assert.match(r.reason, /samplesPerChunk|超出上限/);
+  });
+
+  await testAsync('chunk 偏移越出 mdat：被自检拦住', async () => {
+    const buf = buildMp4();
+    const at = buf.indexOf('stco', 0, 'latin1');
+    buf.writeUInt32BE(buf.length + 4096, at + 12);
+    const r = await mp4check.inspectBuffer(buf);
+    assert.strictEqual(r.ok, false);
+    assert.match(r.reason, /不在 mdat 数据区内/);
+  });
+
+  await testAsync('缺 moov：判为不完整 mp4', async () => {
+    const buf = buildMp4();
+    const at = buf.indexOf('moov', 0, 'latin1');
+    buf.write('junk', at, 'latin1');
+    const r = await mp4check.inspectBuffer(buf);
+    assert.strictEqual(r.ok, false);
+    assert.match(r.reason, /没有 moov|顶层 box 损坏/);
+  });
+
+  await testAsync('box 长度越界：判为结构损坏，不抛异常', async () => {
+    const buf = buildMp4();
+    buf.writeUInt32BE(buf.length + 100, 0); // ftyp size 撑爆文件
+    const r = await mp4check.inspectBuffer(buf);
+    assert.strictEqual(r.ok, false);
+    assert.match(r.reason, /超出文件末尾/);
+  });
+
+  await testAsync('非 mp4（webm 头）：跳过自检，不判死', async () => {
+    const buf = Buffer.concat([
+      Buffer.from([0x1a, 0x45, 0xdf, 0xa3, 0x9f, 0x42, 0x86, 0x81]),
+      Buffer.alloc(200, 1),
+    ]);
+    const r = await mp4check.inspectBuffer(buf);
+    assert.strictEqual(r.ok, true, r.reason);
+    assert.strictEqual(r.skipped, true);
+    assert.strictEqual(r.notMp4, true);
+  });
+
+  console.log('\n[19] 视频播放：条目更新作废旧副本、重排失败要有终态');
+  const vp = require('../src/videoplay');
+  const cfg = require('../src/config');
+
+  await testAsync('条目更新重建会话时，旧的 faststart 副本与版本标记一起删掉', async () => {
+    const oldOut = cfg.OUTPUT_DIR;
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'we-faststart-'));
+    cfg.OUTPUT_DIR = dir;
+    try {
+      const id = 'upd-1001';
+      const pd = vp.playDir(id);
+      fs.mkdirSync(pd, { recursive: true });
+      const copy = vp.faststartPath(id);
+      fs.writeFileSync(copy, Buffer.alloc(32, 7));
+      fs.writeFileSync(copy + '.v2', '');
+      const audio = path.join(pd, 'audio.m4a');
+      fs.writeFileSync(audio, Buffer.alloc(16, 3));
+      const s = { id };
+      const file = {
+        filename: 'video.mp4', size: 16,
+        chunks: [{ offset: 0, size: 16, sha: 'a'.repeat(40) }],
+      };
+      await vp.setupFromFile(s, file, 'manifest-new', [], null);
+      assert.strictEqual(fs.existsSync(copy), false, '旧副本必须删掉，否则会继续播上一版视频');
+      assert.strictEqual(fs.existsSync(copy + '.v2'), false, '版本标记也要删，避免被 copyUsable 判成可用');
+      assert.strictEqual(fs.existsSync(audio), false, '旧音频兜底也要删，避免播上一版声音');
+      assert.strictEqual(fs.statSync(s.filePath).size, 16);
+      await s.fh.close();
+    } finally {
+      cfg.OUTPUT_DIR = oldOut;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  await testAsync('发现坏块后旧 faststart 副本和会话状态一起作废', async () => {
+    const oldOut = cfg.OUTPUT_DIR;
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'we-faststart-drop-'));
+    cfg.OUTPUT_DIR = dir;
+    try {
+      const id = 'drop-1001';
+      const pd = vp.playDir(id);
+      fs.mkdirSync(pd, { recursive: true });
+      const copy = vp.faststartPath(id);
+      fs.writeFileSync(copy, Buffer.alloc(32, 7));
+      fs.writeFileSync(copy + '.v2', '');
+      const s = {
+        id,
+        copyChecked: 'ok',
+        serveMode: 'faststart',
+        faststartChecked: true,
+        noFaststartNeeded: true,
+        faststartFail: { code: 'remux-failed' },
+      };
+      vp.dropFaststartState(s);
+      assert.strictEqual(fs.existsSync(copy), false, '旧副本必须删除');
+      assert.strictEqual(fs.existsSync(copy + '.v2'), false, '旧标记必须删除');
+      assert.strictEqual(s.copyChecked, 'bad');
+      assert.strictEqual(s.serveMode, 'raw');
+      assert.strictEqual(s.faststartChecked, false);
+      assert.strictEqual(s.noFaststartNeeded, false);
+      assert.strictEqual(s.faststartFail, null);
+    } finally {
+      cfg.OUTPUT_DIR = oldOut;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('Range 解析：多段取第一段、EOF 后一位夹到最后一个字节', () => {
+    assert.deepStrictEqual(vp.parseRange('bytes=48-100', 101), { start: 48, end: 100, partial: true });
+    assert.deepStrictEqual(vp.parseRange('bytes=101-101', 101), { start: 100, end: 100, partial: true });
+    assert.deepStrictEqual(vp.parseRange('bytes=0-100, 200-300', 101), { start: 0, end: 100, partial: true });
+    assert.strictEqual(vp.parseRange('bytes=102-', 101), 'bad');
+    assert.strictEqual(vp.parseRange('bytes=0-0', 0), 'bad');
+  });
+
+  test('播放请求强制原始流：客户端初始/重试都带 raw=1，服务端会转发', () => {
+    const kt = fs.readFileSync(path.join(__dirname, '..', 'android/app/src/main/java/com/wempkg/app/ui/VideoPlay.kt'), 'utf8');
+    const server = fs.readFileSync(path.join(__dirname, '..', 'src/server.js'), 'utf8');
+    assert.match(kt, /playUrl\("video", forceRaw = true\)/, '首次播放应强制原始流');
+    assert.match(kt, /rawretry=/, '原始流失败后应能再重试一次');
+    assert.match(server, /u\.searchParams\.get\('raw'\) === '1'/, '代理必须把 raw=1 转发给下载中心');
+    assert.strictEqual(vp.isForceRaw('/api/hub/play/video?id=1&raw=1'), true);
+    assert.strictEqual(vp.isForceRaw('/api/hub/play/video?id=1&raw=1&token=x'), true);
+    assert.strictEqual(vp.isForceRaw('/api/hub/play/video?id=1'), false);
+  });
+
+  await testAsync('prepare 被取消后 setupFromFile 不能再打开/泄漏 fd', async () => {
+    const oldOut = cfg.OUTPUT_DIR;
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'we-abort-'));
+    cfg.OUTPUT_DIR = dir;
+    try {
+      const s = { id: 'aborted-1', aborted: true };
+      await assert.rejects(
+        () => vp.setupFromFile(s, {
+          filename: 'video.mp4', size: 4,
+          chunks: [{ offset: 0, size: 4, sha: 'a'.repeat(40) }],
+        }, 'm', [], null),
+        /播放会话已取消/,
+      );
+      assert.strictEqual(s.fh, undefined, '被取消的会话不应留下文件句柄');
+    } finally {
+      cfg.OUTPUT_DIR = oldOut;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  await testAsync('重排失败返回 failed 终态，客户端不必再等到超时', async () => {
+    const s = { id: 'fail-1', size: 50 * 1024 * 1024, complete: true };
+    assert.strictEqual(vp.faststartStatus(s, false).preparing, true, '正常情况应继续 preparing');
+    // ffmpeg 缺失：非 force 失败
+    vp.markFaststartFail(s, 'ffmpeg-missing', false);
+    const st = vp.faststartStatus(s, false);
+    assert.strictEqual(st.failed, true);
+    assert.strictEqual(st.preparing, false);
+    assert.match(st.reason, /ffmpeg/);
+    // 客户端 force 允许再试一次，但 force 也失败后不再重跑
+    assert.strictEqual(vp.canRetryFaststart(s, false), false);
+    assert.strictEqual(vp.canRetryFaststart(s, true), true);
+    vp.markFaststartFail(s, 'remux-failed', true);
+    assert.strictEqual(vp.canRetryFaststart(s, true), false, 'force 失败后不能被 2 秒轮询反复重跑');
+    // 文件过大同样要有终态文案
+    const big = { id: 'fail-2', size: 200 * 1024 * 1024, complete: true };
+    vp.markFaststartFail(big, 'too-large', false);
+    const bst = vp.faststartStatus(big, false);
+    assert.strictEqual(bst.failed, true);
+    assert.match(bst.reason, /160MB/);
+  });
+
+  await testAsync('完整缓存的 manifest 核对按 TTL 触发', async () => {
+    const now = Date.now();
+    assert.strictEqual(vp.manifestCheckDue({}), true, '旧 meta 没有核对时间，应核对一次');
+    assert.strictEqual(vp.manifestCheckDue({ manifestCheckedAt: now }), false, '刚核对过不应再联网');
+    assert.strictEqual(
+      vp.manifestCheckDue({ manifestCheckedAt: now - 11 * 60 * 1000 }),
+      true,
+      '超过 10 分钟应重新核对',
+    );
+  });
+
+  await testAsync('大文件未缓存完也立即判定为无法重排', async () => {
+    const oldOut = cfg.OUTPUT_DIR;
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'we-faststart-big-'));
+    cfg.OUTPUT_DIR = dir;
+    try {
+      const s = { id: 'big-incomplete', size: 200 * 1024 * 1024, complete: false };
+      const r = await vp.prepareFaststart(s, false);
+      assert.strictEqual(r, false);
+      assert.ok(s.faststartFail, '应写入终态，不能只返回 preparing');
+      assert.strictEqual(s.faststartFail.code, 'too-large');
+    } finally {
+      cfg.OUTPUT_DIR = oldOut;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  await testAsync('工坊列表单页请求带总超时，慢速滴漏不会拖到一分多钟', async () => {
+    const net = require('../src/net');
+    const oldGetText = net.getText;
+    const data = {
+      eresult: 1, current_page: 1, total_count: 1,
+      results: [{ publishedfileid: '3841811070', title: '超时测试', preview_url: '', file_size: '1', time_created: 1, time_updated: 1, tags: [] }],
+    };
+    const state = { queryCache: [{ state: { data } }] };
+    const page = `<!DOCTYPE html><html><head><script type="application/json" id="valve-ssr-data">${JSON.stringify({ route: '/workshop/browse', loaderData: [JSON.stringify(state)] })}</script></head><body></body></html>`;
+    let seen = null;
+    net.getText = async (url, opts) => { seen = opts; return page; };
+    try {
+      const out = await workshop.browseHtml({ page: 1, perPage: 30 });
+      assert.strictEqual(out.items.length, 1);
+      assert.ok(seen, '应该真的走到 net.getText');
+      assert.strictEqual(seen.totalTimeout, 22_000, '单页 HTML 请求要带 22s 总超时');
+    } finally {
+      net.getText = oldGetText;
+    }
+  });
+
+  await testAsync('withDeadline：到点先回超时，底层晚失败也不会变成未处理异常', async () => {
+    const { withDeadline } = require('../src/http-util');
+    let rejectLate;
+    const late = new Promise((_, reject) => { rejectLate = reject; });
+    await assert.rejects(
+      () => withDeadline(late, 30, '工坊检索超时', 'BROWSE_TIMEOUT'),
+      (e) => e.code === 'BROWSE_TIMEOUT' && e.timeout === true,
+      '应带 BROWSE_TIMEOUT 和 timeout 标记',
+    );
+    rejectLate(new Error('底层请求最后还是失败了'));
+    await sleepMs(20); // 有 then/catch 兜底，这里不应触发 unhandledRejection
+    assert.strictEqual(await withDeadline(Promise.resolve('ok'), 100), 'ok');
+  });
+
+  await testAsync('下载缓存：完整标记 + 复用 + 清理', async () => {
+    const packjob = require('../src/packjob');
+    const configMod = require('../src/config');
+    const oldDown = configMod.config.DOWNLOAD_DIR;
+    const oldCache = configMod.config.CACHE_DIR;
+    const base = tmp('dlcache');
+    try {
+      configMod.config.DOWNLOAD_DIR = path.join(base, 'downloads');
+      configMod.config.CACHE_DIR = path.join(base, 'cache');
+      fs.mkdirSync(configMod.config.DOWNLOAD_DIR, { recursive: true });
+      fs.mkdirSync(configMod.config.CACHE_DIR, { recursive: true });
+      const dir = packjob.downloadCacheDir('12345');
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'project.json'), '{}');
+      assert.strictEqual(packjob.reusableDownloadDir('12345'), null, '没有完整标记不能复用');
+      packjob.markDownloadComplete('12345', dir);
+      assert.strictEqual(packjob.reusableDownloadDir('12345'), dir, '有标记 + project.json 才能复用');
+      await packjob.clearDownloadCache('12345');
+      assert.strictEqual(fs.existsSync(dir), false, '清理后缓存目录应删除');
+      assert.strictEqual(packjob.reusableDownloadDir('12345'), null, '清理后不能再复用');
+    } finally {
+      configMod.config.DOWNLOAD_DIR = oldDown;
+      configMod.config.CACHE_DIR = oldCache;
+    }
+  });
+
+  await testAsync('移除任务卡片时清理下载缓存', async () => {
+    const packjob = require('../src/packjob');
+    const configMod = require('../src/config');
+    const oldDown = configMod.config.DOWNLOAD_DIR;
+    const oldCache = configMod.config.CACHE_DIR;
+    const base = tmp('dlhub-cache');
+    const hub = dlhub.createHub({
+      runner: () => Promise.resolve({ result: { outFile: '/tmp/x.mpkg', size: 1, type: 'scene' } }),
+      file: path.join(tmp('hub-cache'), 'state.json'),
+      maxConcurrent: 3,
+    });
+    try {
+      configMod.config.DOWNLOAD_DIR = path.join(base, 'downloads');
+      configMod.config.CACHE_DIR = path.join(base, 'cache');
+      const itemId = '424242';
+      const dir = packjob.downloadCacheDir(itemId);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'project.json'), '{}');
+      packjob.markDownloadComplete(itemId, dir);
+      const job = hub.add({ id: itemId });
+      await waitUntil(() => hub.get(job.id) && hub.get(job.id).state === 'done');
+      assert.strictEqual(hub.forget(job.id), true);
+      await waitUntil(() => !fs.existsSync(dir));
+      assert.strictEqual(fs.existsSync(dir), false, '移除卡片后下载缓存应删除');
+    } finally {
+      hub.stop();
+      configMod.config.DOWNLOAD_DIR = oldDown;
+      configMod.config.CACHE_DIR = oldCache;
+    }
+  });
+
+  console.log(`\n结果: ${passed} 通过 / ${failed} 失败${skipped ? ` / ${skipped} 跳过` : ''}`);
+  if (failed) {
+    for (const f of failures) console.error(`\n失败: ${f.name}\n${f.error.stack}`);
+    process.exitCode = 1;
+  }
+})();
+
+test('src / tools 下的 JS 不能带 UTF-8 BOM（只有 .ps1 需要 BOM）', () => {
+  const root = path.join(__dirname, '..');
+  const bad = [];
+  const walk = (d) => {
+    for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+      const p = path.join(d, e.name);
+      if (e.isDirectory()) { if (e.name !== 'node_modules') walk(p); continue; }
+      if (!/\.[cm]?js$/.test(e.name)) continue;
+      const head = fs.readFileSync(p).subarray(0, 3);
+      if (head[0] === 0xEF && head[1] === 0xBB && head[2] === 0xBF) bad.push(path.relative(root, p).split(path.sep).join('/'));
+    }
+  };
+  for (const d of ['src', 'tools']) walk(path.join(root, d));
+  assert.deepStrictEqual(bad, [], `这些 JS 文件带 BOM（Node 能容忍但没必要）：${bad.join(', ')}`);
+});
+
+test('cachegc 的临时目录保留份数容得下 3 并发', () => {
+  const cachegc = require('../src/cachegc');
+  // 下载中心并发 3，每条任务各留一个 pkg-<ts> 临时目录；保留份数必须 ≥ 4，
+  // 否则第 4 条任务刚建目录就可能被当成残骸回收，出现「边跑边删」。
+  assert.ok(cachegc.DEFAULT.tempKeepNewest >= 4, `tempKeepNewest=${cachegc.DEFAULT.tempKeepNewest}，至少要 4`);
+});
+
+
+
+/** 极简 zip 读取：只支持 deflate/store，够用来核对 assets 里的 JS 是不是最新的 */
+function readZipEntries(buf) {
+  let eocd = -1;
+  for (let i = buf.length - 22; i >= 0 && i > buf.length - 22 - 65536; i--) {
+    if (buf.readUInt32LE(i) === 0x06054b50) { eocd = i; break; }
+  }
+  if (eocd < 0) throw new Error('不是有效的 zip（找不到 EOCD）');
+  const count = buf.readUInt16LE(eocd + 10);
+  let ptr = buf.readUInt32LE(eocd + 16);
+  const out = new Map();
+  for (let n = 0; n < count; n++) {
+    if (buf.readUInt32LE(ptr) !== 0x02014b50) throw new Error('zip 中央目录损坏');
+    const method = buf.readUInt16LE(ptr + 10);
+    const compSize = buf.readUInt32LE(ptr + 20);
+    const nameLen = buf.readUInt16LE(ptr + 28);
+    const extraLen = buf.readUInt16LE(ptr + 30);
+    const commentLen = buf.readUInt16LE(ptr + 32);
+    const localOff = buf.readUInt32LE(ptr + 42);
+    const name = buf.toString('utf8', ptr + 46, ptr + 46 + nameLen);
+    const lNameLen = buf.readUInt16LE(localOff + 26);
+    const lExtraLen = buf.readUInt16LE(localOff + 28);
+    const dataStart = localOff + 30 + lNameLen + lExtraLen;
+    const raw = buf.subarray(dataStart, dataStart + compSize);
+    out.set(name, method === 0 ? raw : zlib.inflateRawSync(raw));
+    ptr += 46 + nameLen + extraLen + commentLen;
+  }
+  return out;
+}
+
+test('安卓 assets 里的 JS 必须与仓库源码一致（防止提交旧 zip）', () => {
+  const root = path.join(__dirname, '..');
+  const zipPath = path.join(root, 'android', 'app', 'src', 'main', 'assets', 'nodejs-project.zip');
+  assert.ok(fs.existsSync(zipPath), '缺少 nodejs-project.zip：安卓 assets 必须要有一份 JS');
+  const entries = readZipEntries(fs.readFileSync(zipPath));
+  const dirs = ['bin', 'src'];
+  // 根目录只允许 package.json：旧版曾把 src/*.js 平铺到根目录，还夹带 bin/rust-tex.exe；
+  // 这些副本不会被加载，却会随着 IDE 构建进入 APK。
+  const rootEntries = Array.from(entries.keys()).filter((name) => !name.includes('/')).sort();
+  assert.deepStrictEqual(rootEntries, ['package.json'],
+    `assets zip 根目录只允许 package.json，发现旧副本：${rootEntries.join(', ')}`);
+  const exeEntries = Array.from(entries.keys()).filter((name) => /\.exe$/i.test(name));
+  assert.deepStrictEqual(exeEntries, [],
+    `assets zip 不应包含 Windows 可执行文件：${exeEntries.join(', ')}`);
+  let checked = 0;
+  for (const [name, data] of entries) {
+    if (!dirs.some((d) => name.startsWith(d + '/'))) continue;
+    // 编译产物（rust-tex / rust-tex.exe）是二进制，不能按文本比对
+    if (/^bin\/rust-tex(\.exe)?$/.test(name)) continue;
+    const disk = path.join(root, name);
+    assert.ok(fs.existsSync(disk), `zip 里有仓库不存在的文件：${name}`);
+    // Windows 检出会把工作区换成 CRLF，zip 里是 LF：比较前统一换行符
+    const norm = (t) => t.replace(/\r\n/g, '\n');
+    assert.strictEqual(norm(data.toString('utf8')), norm(fs.readFileSync(disk, 'utf8')),
+      `assets 里的 ${name} 落后于仓库源码，请重打 zip`);
+    checked++;
+  }
+  assert.ok(checked > 20, 'zip 里 JS 文件数量异常');
+  // 反向检查：仓库新增了 bin/ src/ 文件但忘记重打 zip 时，上面的循环看不到它（zip 里没有）。
+  const zipNames = new Set(entries.keys());
+  const walkDisk = (rel) => {
+    const abs = path.join(root, rel);
+    for (const ent of fs.readdirSync(abs, { withFileTypes: true })) {
+      const childRel = rel + '/' + ent.name;
+      if (ent.isDirectory()) { walkDisk(childRel); continue; }
+      if (/^bin\/rust-tex(\.exe)?$/.test(childRel)) continue;
+      assert.ok(zipNames.has(childRel), `仓库新增文件 ${childRel} 没进 assets zip，请重打`);
+    }
+  };
+  for (const d of dirs) walkDisk(d);
+  // 清单里的文件数必须和 zip 实际条目一致，避免 nodejs-build.json 落后
+  const manifest = JSON.parse(fs.readFileSync(path.join(root, 'android', 'app', 'src', 'main', 'assets', 'nodejs-build.json'), 'utf8'));
+  assert.strictEqual(Number(manifest.files), entries.size, 'nodejs-build.json 的 files 与 zip 条目数不一致');
+  assert.strictEqual(Number(manifest.zipBytes), fs.statSync(zipPath).size, 'nodejs-build.json 的 zipBytes 与 zip 实际大小不一致');
+  // buildId/bytes 必须能从 zip 重算出来：只校验 files 数会漏掉“换了内容但清单没换”的旧包。
+  const ordered = Array.from(entries.entries()).sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  const buildHash = crypto.createHash('sha1');
+  let totalBytes = 0;
+  for (const [name, data] of ordered) {
+    totalBytes += data.length;
+    buildHash.update(name).update('\0').update(String(data.length)).update('\0')
+      .update(String(crc32(data))).update('\n');
+  }
+  assert.strictEqual(Number(manifest.bytes), totalBytes, 'nodejs-build.json 的 bytes 与 zip 解压后总字节数不一致');
+  assert.strictEqual(String(manifest.buildId), buildHash.digest('hex'), 'nodejs-build.json 的 buildId 无法从 zip 内容重算');
+  // 单独兜一道：临时目录修复必须在包里（这个 bug 就是靠它才没进 2.4.13 的 APK）
+  const video = entries.get('src/video.js').toString('utf8');
+  assert.ok(video.includes('function tempRoot'), 'assets 里的 video.js 缺少 tempRoot 修复');
+});
+
+
+test('ffmpeg 候选：只认自备新版与随 APK 的原生库', () => {
+  const video = require('../src/video');
+  const list = video.ffmpegCandidates({ ffmpeg: '/tmp/native/libffmpeg.so' }).filter(Boolean);
+  assert.ok(list.includes('/tmp/native/libffmpeg.so'), '显式传入的原生库要保留');
+  for (const p of list) {
+    const s = String(p);
+    assert.ok(!s.includes('ffmpeg-lite'), '2018 的 ffmpeg-lite 不能再出现在候选里');
+    assert.ok(!s.includes('npm-ff'), 'npm-ff（4.1.0 tarball）不应再被引用');
+    assert.ok(!s.includes('.cache') && !s.includes('tools'), '桌面路径不该再出现在候选里');
+  }
+});
+
+test('ffmpeg 探测：源码里不再有 which 兜底', () => {
+  const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'video.js'), 'utf8');
+  assert.ok(!src.includes("execFileSync('which'"), 'findFfmpeg 不能再调用 which');
+});
+
+if (process.platform === 'win32') {
+  skipped++;
+  console.log('  - 跳过「PATH 上的 ffmpeg 不会被选中」：Windows 没有稳定的 which 夹具');
+} else {
+  test('ffmpeg 探测：PATH 上的 ffmpeg 不会被选中', () => {
+    const dir = tmp('ffmpeg-path');
+    const fakeFfmpeg = path.join(dir, 'ffmpeg');
+    fs.writeFileSync(fakeFfmpeg, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    const fakeWhich = path.join(dir, 'which');
+    fs.writeFileSync(fakeWhich, `#!/bin/sh\necho ${fakeFfmpeg}\n`, { mode: 0o755 });
+
+    const oldPath = process.env.PATH;
+    const oldWem = process.env.WEM_FFMPEG;
+    const oldFfmpeg = process.env.FFMPEG;
+    const oldNative = process.env.WEM_NATIVE_LIB_DIR;
+    process.env.PATH = dir + path.delimiter + oldPath;
+    delete process.env.WEM_FFMPEG;
+    delete process.env.FFMPEG;
+    delete process.env.WEM_NATIVE_LIB_DIR;
+    try {
+      assert.strictEqual(videoUtil.findFfmpeg({ ffmpeg: null }), null,
+        'PATH 上的 ffmpeg 不能被选中，必须显式设 FFMPEG/WEM_FFMPEG');
+    } finally {
+      process.env.PATH = oldPath;
+      if (oldWem === undefined) delete process.env.WEM_FFMPEG; else process.env.WEM_FFMPEG = oldWem;
+      if (oldFfmpeg === undefined) delete process.env.FFMPEG; else process.env.FFMPEG = oldFfmpeg;
+      if (oldNative === undefined) delete process.env.WEM_NATIVE_LIB_DIR; else process.env.WEM_NATIVE_LIB_DIR = oldNative;
+    }
+  });
+}
+
+test('ffmpeg 缺失时指向内置库与重装，不静默降级', () => {
+  const help = require('../src/ffmpeg');
+  const text = help.missingHelp();
+  assert.ok(text.includes('libffmpeg.so'), '要说明 ffmpeg 由安装包内置');
+  assert.ok(/重新安装|重装/.test(text), '缺失时提示重装 APK');
+  assert.ok(text.includes('WEM_FFMPEG'), '要提环境变量这个备选');
+  assert.ok(text.replace(/WEM_FFMPEG/g, '').includes('FFMPEG'), '也要提标准的 FFMPEG 环境变量');
+  const short = help.missingHelpShort();
+  assert.ok(short.includes('libffmpeg.so') && short.length < 400, '单行版要短，能塞进任务警告');
+  assert.ok(short.replace(/WEM_FFMPEG/g, '').includes('FFMPEG'), '单行版也要给 FFMPEG');
+  // 打包流程里的警告必须带上安装指引，而不是只说「没找到」
+  const vsrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'video.js'), 'utf8');
+  assert.ok(vsrc.includes('missingHelpShort()'), '打包警告要给安装指引');
+  // CI 仍不能回到 lite 目录
+  const ci = fs.readFileSync(path.join(__dirname, '..', '.github', 'workflows', 'release.yml'), 'utf8');
+  assert.ok(!/path: \.cache\/toolchain\/ffmpeg-lite/.test(ci), 'CI 缓存目录要改成新版路径');
+});
+
+test('发版说明集中在 release-notes/，根目录不再散落', () => {
+  const root = path.join(__dirname, '..');
+  const loose = fs.readdirSync(root).filter((f) => /^RELEASE-NOTES-.*\.txt$/.test(f));
+  assert.deepStrictEqual(loose, [], '根目录不应再有 RELEASE-NOTES-*.txt，统一放到 release-notes/');
+  const dir = path.join(root, 'release-notes');
+  assert.ok(fs.existsSync(path.join(dir, 'README.md')), '目录里要有一份命名约定说明');
+  const files = fs.readdirSync(dir).filter((f) => /^RELEASE-NOTES-.*\.txt$/.test(f));
+  assert.ok(files.length > 0, '历史发版说明要留在 release-notes/');
+  for (const f of files) {
+    const body = fs.readFileSync(path.join(dir, f), 'utf8');
+    const version = f.replace(/^RELEASE-NOTES-/, '').replace(/\.txt$/, '');
+    // 老文件头部写法不统一（有的带 v 前缀），只要求第一行出现版本号
+    assert.ok(body.split(/\r?\n/)[0].includes(version), `${f} 第一行应该写出版本号 ${version}`);
+  }
+  const ci = fs.readFileSync(path.join(root, '.github', 'workflows', 'release.yml'), 'utf8');
+  assert.ok(ci.includes('release-notes/RELEASE-NOTES-${VERSION}.txt'), 'CI 要从新目录取正文');
+  assert.ok(!ci.includes('[ -f "RELEASE-NOTES-${VERSION}.txt" ]'), '不能再从根目录取');
+});
+
+test('APK 文件名只锁前缀与后缀：三处模板 + CI 通配符消费必须一致', () => {
+  const root = path.join(__dirname, '..');
+  const read = (p) => fs.readFileSync(path.join(root, p), 'utf8');
+
+  // 只锁这两段，中间变量段不绑定写法（${VERSION} / $ver / %s 各有各的语法）
+  const PREFIX = 'we-mpkg-rs-android-';
+  const SUFFIX = '.apk';
+  const NAME = /we-mpkg-rs-android-([^/\\"'`\s]+?)\.apk/g;
+  const PLACEHOLDER = /^(\$\{[^}]+\}|\$[A-Za-z_][A-Za-z0-9_]*|%s|\*|<[^>]+>)$/;
+  // 附件名带 ABI 段（arm64- / armv7-，源码里是 ${ABI}- / $abi-）：它是固定枚举，不属于「变量段」
+  const ABI_PREFIX = /^(arm64|armv7|\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Za-z_][A-Za-z0-9_]*)-/;
+
+  const sites = [
+    ['.github/workflows/release.yml', 'CI 产物命名与发版正文'],
+    ['src/update.js', '应用内更新拼直链'],
+    ['android/app/src/main/java/com/wempkg/app/ui/SettingsScreen.kt', '安卓侧更新器'],
+  ];
+
+  // 只看代码里的模板：注释里会提到「3.2.6 之前那种不带 ABI 的老名字」，那是历史说明，不算约定
+  const stripComments = (src, file) => (file.endsWith('.yml')
+    ? src.split(/\r?\n/).map((l) => (/^\s*#/.test(l) ? '' : l)).join('\n')
+    : src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, ''));
+
+  for (const [file, label] of sites) {
+    const src = stripComments(read(file), file);
+    const mids = [];
+    const mlines = [];
+    let m;
+    NAME.lastIndex = 0;
+    while ((m = NAME.exec(src))) {
+      mids.push(m[1]);
+      mlines.push(src.slice(0, m.index).split('\n').length);
+    }
+    assert.ok(mids.length > 0, `${label}（${file}）里要有 APK 文件名模板`);
+    const srcLines = src.split('\n');
+    for (let i = 0; i < mids.length; i++) {
+      const mid = mids[i];
+      // 变量段必须是占位符：写死成 3.2.3 这种以后一定会静默失配
+      assert.ok(
+        PLACEHOLDER.test(mid.replace(ABI_PREFIX, '')),
+        `${label}（${file}）里的变量段不是占位符：「${mid}」`,
+      );
+      // 三处都必须带 ABI 段：Release 里 arm64 / armv7 是两份不同的包，
+      // 少写 ABI 虽然能下（URL 来自接口），但本地文件名会和附件对不上，排查时误导人。
+      // 例外：纯通配符（ls / path / files 里的 dist/...-*.apk）不是命名模板；
+      //       adoptLegacy 那一行是给 3.2.6 之前的老文件名做兼容查找，本来就没有 ABI。
+      if (mid.includes('*')) continue;
+      if (/adoptLegacy/.test(srcLines[mlines[i] - 1] || '')) continue;
+      assert.ok(
+        ABI_PREFIX.test(mid),
+        `${label}（${file}）里的附件名缺 ABI 段：「${mid}」（应为 arm64-/armv7-/${'${ABI}'}- 开头）`,
+      );
+    }
+  }
+
+  // CI 自己消费产物的通配符也要跟上，否则前缀改了这里会漏传产物、发布页只剩正文
+  const ci = read('.github/workflows/release.yml');
+  const apkPaths = [...ci.matchAll(/dist\/[^\s"'`]+?\.apk/g)].map((mm) => mm[0]);
+  const wildcards = apkPaths.filter((g) => g.includes('*'));
+  assert.ok(wildcards.length >= 2, `CI 里应有上传产物 + 发布 files 两处通配符，实际：${apkPaths.join(', ')}`);
+  for (const g of wildcards) {
+    assert.strictEqual(g, `dist/${PREFIX}*${SUFFIX}`, `CI 通配符没跟上命名约定：${g}`);
+  }
+});
+
+
+
+test('更新包带 sha256：CI 产出旁路文件、服务端透传、客户端下载后比对', () => {
+  const root = path.join(__dirname, '..');
+  const read = (p) => fs.readFileSync(path.join(root, p), 'utf8');
+
+  // 1) 服务端：GitHub asset 的 digest 要落到 apk.sha256，且 .apk.sha256 不能被当成安装包
+  const u = require('../src/update');
+  const hex = 'a'.repeat(32) + 'b'.repeat(32);
+  assert.strictEqual(u.normSha(`sha256:${hex.toUpperCase()}`), hex, 'digest 要规范化成小写裸 hex');
+  assert.strictEqual(u.normSha('sha256:nothex'), '', '格式不对就当没有，别拿错值去比对');
+  const picked = u.pickAssets([
+    { name: 'we-mpkg-rs-android-arm64-3.2.7.apk', size: 1, browser_download_url: 'u1', digest: `sha256:${hex}` },
+    { name: 'we-mpkg-rs-android-arm64-3.2.7.apk.sha256', size: 65, browser_download_url: 'u2' },
+    { name: 'we-mpkg-rs-android-armv7-3.2.7.apk', size: 2, browser_download_url: 'u3' },
+  ], 'arm64');
+  assert.ok(picked.apk, '要挑到本机 ABI 的包');
+  assert.ok(picked.apk.name.endsWith('.apk'), `.apk.sha256 不能被当成安装包：${picked.apk.name}`);
+  assert.strictEqual(picked.apk.sha256, hex, 'apk 要带上 sha256');
+
+  // 2) CI：两条流水线都要在 APK 旁生成 .apk.sha256，并且挂到 Release 上
+  for (const wf of ['.github/workflows/release.yml', '.github/workflows/android-armv7.yml']) {
+    const y = read(wf);
+    assert.match(y, /sha256sum\s+"?we-mpkg-rs-android-/, `${wf} 要生成 APK 的 sha256`);
+    assert.ok(y.includes('.apk.sha256'), `${wf} 的旁路文件名要带 .apk.sha256 后缀`);
+  }
+  assert.match(read('.github/workflows/release.yml'), /dist\/we-mpkg-rs-android-\*\.apk\.sha256/,
+    'release.yml 的 files 要把 .sha256 一起上传');
+
+  // 3) 客户端：下载完、复用旧包前都要核摘要
+  const dl = read(path.join('android', 'app', 'src', 'main', 'java', 'com', 'wempkg', 'app', 'ui', 'UpdateDownloader.kt'));
+  assert.ok(dl.includes('MessageDigest.getInstance("SHA-256")'), '要用 SHA-256 计算摘要');
+  assert.ok(/校验失败/.test(dl), '摘要不符要明确报错');
+  const st = read(path.join('android', 'app', 'src', 'main', 'java', 'com', 'wempkg', 'app', 'ui', 'SettingsScreen.kt'));
+  assert.ok(/apk\.str\("sha256"\)/.test(st), '设置页要从 /api/update/check 读 sha256');
+  assert.match(st, /UpdateDownloader\.start\([^)]*apkSha\)/, '下载要带上 sha256');
+});
+
+test('本机 ping 的 nonce HMAC：没有正确 proof 不能当成 Node 已就绪', () => {
+  const pingAuth = require('../src/ping-auth');
+  const token = 'a'.repeat(32);
+  const nonce = '0123456789abcdef0123456789abcdef';
+  const p = pingAuth.proof(token, nonce);
+  assert.match(p, /^[0-9a-f]{64}$/);
+  assert.strictEqual(pingAuth.verify(token, nonce, p), true);
+  const bad = (p[0] === '0' ? '1' : '0') + p.slice(1);
+  assert.strictEqual(pingAuth.verify(token, nonce, bad), false);
+  assert.strictEqual(pingAuth.verify(token, nonce, ''), false);
+  assert.strictEqual(pingAuth.verify('', nonce, p), false, '没有 token 时不能把 HMAC 当成可信');
+});
+
+test('本机服务身份与下载登录锁：Android/Node 两侧都走 challenge-HMAC', () => {
+  const root = path.join(__dirname, '..');
+  const act = fs.readFileSync(path.join(root, 'android/app/src/main/java/com/wempkg/app/MainActivity.java'), 'utf8');
+  const server = fs.readFileSync(path.join(root, 'src/server.js'), 'utf8');
+  const pack = fs.readFileSync(path.join(root, 'src/packjob.js'), 'utf8');
+  const update = fs.readFileSync(path.join(root, 'src/update.js'), 'utf8');
+  assert.ok(act.includes('HmacSHA256') && act.includes('/api/ping?nonce='), 'Android ping 必须带 nonce 并校验 HMAC');
+  assert.ok(act.includes('PING_OCCUPIED'), '端口被其它进程占用要有显式分支');
+  assert.ok(server.includes("require('./ping-auth').proof"), 'Node /api/ping 必须返回 HMAC proof');
+  assert.ok(pack.includes('acquireLoginLock') && pack.includes('releaseLoginLock'), '下载中心建连必须复用 webcookie 登录锁');
+  assert.ok(update.includes('if (!sha256)') && /apk\.sha256/.test(update), '无可信 sha 时不能降级到只校验长度');
+});
+
+test('脚本里不留开发机绝对路径：node / 工具链 / 调试脚本都自动探测', () => {
+  const root = path.join(__dirname, '..');
+  const read = (p) => fs.readFileSync(path.join(root, p), 'utf8');
+  // 安卓打包脚本：工具链 / node 都有明确来源与报错
+  const apk = read(path.join('android', 'build-apk.ps1'));
+  assert.ok(!/\$Toolchain\s*=\s*'[A-Za-z]:/.test(apk), 'build-apk.ps1 的 Toolchain 不能再默认绝对路径');
+  assert.ok(apk.includes('WE_MPKG_TOOLCHAIN'), '要支持环境变量覆盖');
+  assert.ok(apk.includes('Get-Command node'), 'node 要能从 PATH 探测');
+  const bat = read(path.join('android', 'install-and-test.bat'));
+  const tcLines = bat.split(/\r?\n/).map((l) => l.trim()).filter((l) => l.startsWith('set "TC='));
+  assert.ok(tcLines.every((l) => !/^set "TC=[A-Za-z]:/.test(l)), 'install-and-test.bat 不能无条件把某个盘符路径当默认值');
+  assert.ok(bat.includes('if exist "D:\\SteamCMD\\toolchain"'), '常见位置只能出现在“存在才用”的判断里');
+  assert.ok(bat.includes('WE_MPKG_TOOLCHAIN'), '要支持环境变量覆盖');
+  // 图标脚本：相对脚本自身
+  const icons = read(path.join('android', 'make-icons.ps1'));
+  assert.ok(!/D:\\SteamCMD/.test(icons), 'make-icons.ps1 不能写死开发机路径');
+  assert.ok(icons.includes('$PSScriptRoot'), '路径要相对脚本自身');
+});
+
+test('PowerShell 脚本必须带 UTF-8 BOM（否则 Windows PowerShell 5.1 会把中文注释解成乱码并报语法错）', () => {
+  const root = path.join(__dirname, '..');
+  const files = [];
+  for (const dir of ['', 'android']) {
+    for (const f of fs.readdirSync(path.join(root, dir))) {
+      if (f.endsWith('.ps1')) files.push(path.join(dir, f));
+    }
+  }
+  assert.ok(files.length >= 2, '应该能找到几个 ps1 脚本');
+  for (const f of files) {
+    const head = fs.readFileSync(path.join(root, f)).subarray(0, 3);
+    assert.ok(head[0] === 0xEF && head[1] === 0xBB && head[2] === 0xBF, `${f} 缺少 UTF-8 BOM`);
+  }
+});
+
+test('纹理断点续转：二次运行只按文件形态判断，零转换', () => {
+  const texlib = require('../src/tex');
+  const cp = require('../src/convertplan');
+  const src = fs.readFileSync(path.join(__dirname, 'golden', 'format', 'tex-convert-dxt1-4x4', 'in.bin'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'we-resume-'));
+  const cpFile = path.join(dir, 'checkpoint.json');
+  const names = ['a.tex', 'b.tex'];
+  for (const n of names) fs.writeFileSync(path.join(dir, n), src);
+  try {
+    const c1 = new cp.Checkpoint(cpFile);
+    const r1 = texlib.convertTexDir(dir, { preset: 'default', checkpoint: c1, onLog: () => {} });
+    assert.strictEqual(r1.stats.converted, 2, '首轮应转换两张');
+    c1.flush();
+
+    // 重新加载断点，模拟第二遍打包
+    const c2 = new cp.Checkpoint(cpFile);
+    const r2 = texlib.convertTexDir(dir, { preset: 'default', checkpoint: c2, onLog: () => {} });
+    assert.strictEqual(r2.stats.resumed, 2, '第二轮应全部按断点跳过');
+    assert.strictEqual(r2.stats.converted, 0, '第二轮不应再转换');
+    assert.strictEqual(r2.stats.failed, 0);
+    names.forEach((n) => {
+      const bytes = fs.readFileSync(path.join(dir, n));
+      assert.ok(texlib.verifyMobileTex(bytes, {}) !== false, `${n}: 跳过后的文件仍应是移动端产物`);
+    });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Rust LZ4 压缩走 stdin/stdout，结果可原样还原', () => {
+  const rt = require('../src/rusttex');
+  assert.ok(rt.available(), 'Rust 引擎是必需组件');
+  const raw = require('crypto').randomBytes(1 << 20);
+  const fast = rt.lz4Compress(raw);
+  assert.ok(Buffer.isBuffer(fast) && fast.length > 0, '流式压缩要有输出');
+  assert.ok(rt.lz4Decompress(fast, raw.length).equals(raw), '压缩结果要能原样还原');
+});
+
+test('tex-batch 默认线程数按内存预算收窄（大图单线程）', () => {
+  const rt = require('../src/rusttex');
+  if (!rt.available()) return;
+  const bin = rt.info().path;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'we-batchmem-'));
+  try {
+    const huge = path.join(dir, 'huge.tex');
+    fs.writeFileSync(huge, Buffer.alloc(0));
+    fs.truncateSync(huge, 64 * 1024 * 1024); // 稀疏文件，只为让体积估算超过预算
+    const jobFile = path.join(dir, 'jobs');
+    const rec = (i) => [String(1), '0', huge, path.join(dir, `out${i}.tex`), ''].join('\0');
+    fs.writeFileSync(jobFile, rec(0) + rec(1)); // 两条任务，才能看出并行度
+    const r = require('child_process').spawnSync(bin, ['tex-batch', jobFile], { encoding: 'utf8', timeout: 600000 });
+    const evt = String(r.stderr || '').split('\n').map((l) => { try { return JSON.parse(l); } catch { return null; } }).find((x) => x && x.event === 'tex-batch');
+    assert.ok(evt, '要汇报实际线程数: ' + String(r.stderr || '').slice(0, 200));
+    assert.strictEqual(evt.threads, 1, '64MB 输入 + 4x 估算已超 256MB 预算，应退化成单线程');
+    // 显式 --threads 不受预算限制
+    const r2 = require('child_process').spawnSync(bin, ['tex-batch', jobFile, '--threads', '2'], { encoding: 'utf8', timeout: 600000 });
+    const evt2 = String(r2.stderr || '').split('\n').map((l) => { try { return JSON.parse(l); } catch { return null; } }).find((x) => x && x.event === 'tex-batch');
+    assert.strictEqual(evt2.threads, 2, '显式 --threads 应被尊重');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('tex-batch 并行与单线程产物一致', () => {
+  const rt = require('../src/rusttex');
+  if (!rt.available()) return;
+  const src = fs.readFileSync(path.join(__dirname, 'golden', 'format', 'tex-convert-dxt1-4x4', 'in.bin'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'we-batchpar-'));
+  const names = ['a.tex', 'b.tex', 'c.tex', 'd.tex', 'e.tex'];
+  const run = (outSub, threads) => {
+    fs.mkdirSync(path.join(dir, outSub), { recursive: true });
+    const jobs = names.map((n) => {
+      const inp = path.join(dir, 'in-' + n);
+      fs.writeFileSync(inp, src);
+      return { scale: 1, framesTail: false, inPath: inp, outPath: path.join(dir, outSub, n) };
+    });
+    return { jobs, res: rt.texConvertBatch(jobs, { threads }) };
+  };
+  try {
+    const one = run('one', 1);
+    const many = run('many', 3);
+    assert.ok(many.res.every((r) => r.ok), '并行批量应全部成功');
+    assert.ok(many.res.every((r) => r.verified === true), 'Rust 侧要标记已自校验（JS 不再回读重解析）');
+    assert.ok(many.res.every((r) => typeof r.outBytes === 'number' && r.outBytes > 0), '要回传产物字节数供统计');
+    names.forEach((n, i) => {
+      assert.ok(one.res[i].ok && many.res[i].ok, `${n}: 结果应成功`);
+      const a = fs.readFileSync(path.join(dir, 'one', n));
+      const b = fs.readFileSync(path.join(dir, 'many', n));
+      assert.ok(a.equals(b), `${n}: 并行产物与单线程不一致`);
+    });
+    assert.deepStrictEqual(one.res.map((r) => r.width), many.res.map((r) => r.width), '返回顺序应与输入一致');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('目录批量转换（Rust 一个进程跑完整包）', () => {
+  const rt = require('../src/rusttex');
+  const texlib = require('../src/tex');
+  assert.ok(rt.available(), 'Rust 引擎是必需组件');
+  const src = fs.readFileSync(path.join(__dirname, 'golden', 'format', 'tex-convert-dxt1-4x4', 'in.bin'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'we-batch-'));
+  try {
+    const names = ['a.tex', 'b.tex'];
+    for (const n of names) fs.writeFileSync(path.join(dir, n), src);
+    const fast = texlib.convertTexDir(dir, { preset: 'default', onLog: () => {} });
+    assert.strictEqual(fast.stats.converted, 2, '两张纹理都应被转换');
+    assert.strictEqual(fast.stats.routes['convert-image'], 2, '应走整包 Rust 路线');
+    for (const n of names) assert.ok(texlib.verifyMobileTex(fs.readFileSync(path.join(dir, n)), {}));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('日志脱敏：账号与 SteamID 只留可辨认前缀', () => {
+  const logsafe = require('../src/logsafe');
+  const a = logsafe.account('example_user');
+  assert.ok(a.startsWith('exa'), `应保留前缀便于区分账号：${a}`);
+  assert.ok(a.includes('***'), `中段应打码：${a}`);
+  assert.ok(!a.includes('mple_use'), `账号中段不该出现：${a}`);
+  const id = logsafe.account('76561198000000000');
+  assert.ok(!id.includes('61198000000000'), `SteamID 不该明文：${id}`);
+  assert.strictEqual(logsafe.account(''), '（未登录）');
+  assert.strictEqual(logsafe.account(null), '（未登录）');
+});
+
+test('日志脱敏：Node 侧打印 accountName 必须走 logsafe.account', () => {
+  for (const f of ['src/server.js', 'src/webcookie.js', 'src/steamjs.js']) {
+    const lines = fs.readFileSync(path.join(__dirname, '..', f), 'utf8').split(/\r?\n/);
+    lines.forEach((line, i) => {
+      if (!/console\.log|onLog\(/.test(line)) return;
+      if (!/accountName/.test(line)) return;
+      assert.ok(/logsafe\.account\(/.test(line), `${f}:${i + 1} 直接打印了 accountName：${line.trim()}`);
+    });
+  }
+});
+
+/**
+ * 隐私守卫：仓库是公开的，而且 src/ 会被打进 APK 的 assets，所以「源码里出现个人信息」
+ * 等于「全网可见 + 每个安装包里都能解出来」。这里扫仓库文本与 assets 包，命中即失败。
+ *
+ * 只看能明确判定的模式（宁可漏报，不要误报把测试搞成噪音）：
+ *   - 常见凭据：PAT / AWS Key / 私钥头 / 三段式 JWT
+ *   - 手机号、SteamID64（测试里 7656119800000000x 的假号放行）
+ *   - 邮箱（只认常见 TLD，且 GitHub noreply 与 example.* 放行）
+ *   - 历史泄露值（黑名单，拼接构造，避免本文件自己命中扫描）
+ */
+test('隐私：仓库与 assets 包内不得出现个人信息或凭据', () => {
+  const root = path.join(__dirname, '..');
+  const TEXT_EXT = /\.(js|json|md|txt|kt|java|rs|yml|yaml|bat|xml|gradle|properties|toml)$/i;
+  const SKIP_DIRS = new Set(['node_modules', '.git', 'build', '.gradle', 'jniLibs', 'output', 'logs', 'downloads', 'licenses']);
+  const SKIP_FILES = new Set(['package-lock.json']);
+  const TLDS = new Set(('com cn net org io dev me info tech xyz top edu gov uk jp de ru app local tw hk sg us')
+    .split(' '));
+  const MAX_BYTES = 2 << 20;
+  // 已知泄露值不入库：只存 (盐 + 值) 的 sha256 前 16 位。
+  // 背景：曾经把真实 Steam 账号名当作脱敏示例写进代码，随公开仓库和每个 APK 一起发布出去了。
+  // 这里用摘要比对守住「不许再写回来」，同时避免测试文件本身成为新的泄露源。
+  // 自检值同样拼接构造、摘要运行时现算，用来确认整条哈希比对链路没坏。
+  const DENY_SALT = 'wempkg-privacy';
+  const sha16 = (v) => crypto.createHash('sha256').update(DENY_SALT + v).digest('hex').slice(0, 16);
+  const PROBE_VALUE = 'probe_' + 'pii_value';
+  const DENY_SHA = new Set(['a7bb91c271073b30', sha16(PROBE_VALUE)]);
+
+  const hits = [];
+  const scanInto = (out, name, text) => {
+    const push = (kind, value) => out.push(`${kind} ${name}: ${value}`);
+    const RULES = [
+      [/\bghp_[A-Za-z0-9]{30,}\b/g, 'PAT'],
+      [/\bgithub_pat_[A-Za-z0-9_]{30,}\b/g, 'PAT'],
+      [/AKIA[0-9A-Z]{16}/g, 'AWS Key'],
+      [/-----BEGIN [A-Z ]*PRIVATE KEY-----/g, '私钥'],
+      [/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,}/g, 'JWT'],
+      [/(?<![\d.])1[3-9]\d{9}(?![\d.])/g, '手机号'],
+      [/\b7656119\d{10}\b/g, 'SteamID64'],
+    ];
+    for (const [re, kind] of RULES) {
+      for (const m of text.match(re) || []) {
+        if (kind === 'SteamID64' && /^7656119800000000\d$/.test(m)) continue; // 测试里的假号
+        push(kind, m);
+      }
+    }
+    for (const m of text.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g) || []) {
+      const tld = m.slice(m.lastIndexOf('.') + 1).toLowerCase();
+      if (!TLDS.has(tld)) continue;                       // Kotlin 的 this@foo.bar 之类的误报
+      if (/@(?:users\.)?noreply\.github\.com$/.test(m)) continue;
+      if (/@example\.(com|org|net)$/.test(m)) continue;
+      push('邮箱', m);
+    }
+    for (const m of text.match(/[A-Za-z0-9_.-]{4,64}/g) || []) {
+      if (DENY_SHA.has(sha16(m))) push('已知泄露值', m);
+    }
+  };
+  const scan = (name, text) => scanInto(hits, name, text);
+
+  const walk = (rel) => {
+    const abs = path.join(root, rel);
+    const st = fs.statSync(abs);
+    if (st.isDirectory()) {
+      if (SKIP_DIRS.has(path.basename(abs))) return;
+      for (const ent of fs.readdirSync(abs)) walk(rel ? `${rel}/${ent}` : ent);
+      return;
+    }
+    if (!TEXT_EXT.test(abs) || SKIP_FILES.has(path.basename(abs)) || st.size > MAX_BYTES) return;
+    scan(rel, fs.readFileSync(abs, 'utf8'));
+  };
+  for (const dir of ['src', 'bin', 'test', 'tools', 'android', 'rust', 'release-notes', '.github']) walk(dir);
+  for (const f of ['README.md', 'REPAIR-PLAN.md', 'RELEASING.md', 'package.json', 'THIRD-PARTY-NOTICES.md']) walk(f);
+
+  // assets 包会被原样装进 APK：单独再扫一遍包里属于本项目的条目，防止「源码改了但 zip 没重打」。
+  // 只扫 src/、bin/ 与根 package.json —— 包内 node_modules 里的作者邮箱是第三方元数据，不归我们管。
+  const zipPath = path.join(root, 'android', 'app', 'src', 'main', 'assets', 'nodejs-project.zip');
+  if (fs.existsSync(zipPath)) {
+    for (const [name, data] of readZipEntries(fs.readFileSync(zipPath))) {
+      const ours = name === 'package.json' || /^(?:src|bin)\/.+\.(?:js|json)$/i.test(name);
+      if (!ours) continue;
+      scan(`assets/${name}`, data.toString('utf8'));
+    }
+  }
+
+  assert.deepStrictEqual(hits.slice(0, 10), [],
+    `发现疑似个人信息/凭据（共 ${hits.length} 处，前 10 条）：\n      ${hits.slice(0, 10).join('\n      ')}`);
+
+  // 规则自检：样本必须被认出来，避免正则失效后测试静默变成空转。
+  // 样本拼接构造，否则这个测试文件自己就会被上面的扫描命中。
+  const probe = [];
+  scanInto(probe, '自检样本', [
+    '138' + '0013' + '8000',
+    'ghp_' + 'a'.repeat(36),
+    '7656119' + '8012345678',
+    'someone' + '@' + 'mail.com',
+    PROBE_VALUE,
+  ].join(' '));
+  assert.strictEqual(probe.length, 5, `隐私扫描规则失效，只命中 ${probe.length}/5 类样本`);
+});
+
+async function testAsync(name, fn) {
+  try {
+    await fn();
+    passed++;
+    console.log(`  ✔ ${name}`);
+  } catch (e) {
+    failed++;
+    failures.push({ name, error: e });
+    console.log(`  ✘ ${name}\n      ${e.message}`);
+  }
+}
+
+

@@ -1,0 +1,86 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- 播放页调亮度：改整机亮度是特殊权限，用户需在系统设置页手动允许 -->
+    <uses-permission android:name="android.permission.WRITE_SETTINGS" />
+    <!-- 后台下载/打包保活：前台服务 + 通知（Android 13+ 通知需运行时授权，拒绝也能跑，只是看不到通知） -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- 应用内更新：下载完直接拉起系统安装器（首次要用户在系统里允许「安装未知应用」） -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <!-- 自定义下载目录（写到 /storage/emulated/0/Download/... ）需要「所有文件访问」；
+         这是自己侧载的工具，不走 Play，所以直接用 MANAGE_EXTERNAL_STORAGE。 -->
+    <uses-permission
+        android:name="android.permission.MANAGE_EXTERNAL_STORAGE"
+        tools:ignore="ScopedStorage" />
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29" />
+    <!-- 远程模式要连电脑的 192.168.x.x，属于本地网络。Android 16 的本地网络保护当前是
+         opt-in、后续版本会强制，提前声明并做运行时申请，避免将来直接连不出去。
+         没有用 Wi-Fi 扫描定位，所以标 neverForLocation。 -->
+    <uses-permission
+        android:name="android.permission.NEARBY_WIFI_DEVICES"
+        android:usesPermissionFlags="neverForLocation"
+        tools:targetApi="33" />
+
+    <!-- Android 11+ 包可见性：要能查询/拉起壁纸引擎（安卓官方客户端） -->
+    <queries>
+        <package android:name="io.wallpaperengine.weclient" />
+    </queries>
+
+    <application
+        android:name=".WempkgApp"
+        android:allowBackup="false"
+        android:enableOnBackInvokedCallback="true"
+        android:dataExtractionRules="@xml/data_extraction_rules"
+        android:fullBackupContent="@xml/backup_rules"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:label="@string/app_name"
+        android:usesCleartextTraffic="true"
+        android:theme="@style/AppTheme">
+
+        <activity
+            android:name=".MainActivity"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|colorMode|density|fontScale|layoutDirection|locale"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:resizeableActivity="true"
+            android:supportsPictureInPicture="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- 后台保活：下载/打包期间挂一条前台通知，降低被系统回收的概率 -->
+        <service
+            android:name=".KeepAliveService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+
+        <!-- 把成品 mpkg 以 content:// 授权给壁纸引擎（不依赖 androidx FileProvider） -->
+        <!-- 更新包下载后交给安装器：content:// 授权，只放开 update 目录里的 .apk -->
+        <provider
+            android:name=".ApkProvider"
+            android:authorities="com.wempkg.rs.app.apk"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+
+        <provider
+            android:name=".DiagProvider"
+            android:authorities="com.wempkg.rs.app.diag"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+
+        <provider
+            android:name=".MpkgProvider"
+            android:authorities="com.wempkg.rs.app.mpkg"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+    </application>
+</manifest>

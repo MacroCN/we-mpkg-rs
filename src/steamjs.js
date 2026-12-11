@@ -1,0 +1,930 @@
+'use strict';
+
+/**
+ * 纯 JS 的 Steam 下载层：不依赖 SteamCMD，任何能跑 Node 的平台都能用（Windows / Linux / Android）。
+ *
+ * 流程（全部基于官方 Steam 客户端协议，无 x86 依赖）：
+ *   1) steam-session 二维码登录 → refresh token（存 .cache/steam-token.json）
+ *   2) steam-user 用 refresh token 连 Steam
+ *   3) IPublishedFileService 拿条目详情 → hcontent_file 即内容 manifest id
+ *   4) getManifest 取 depot manifest → downloadFile 逐文件下载（内部按 chunk 拉取 + AES 解密 + sha1 校验）
+ *
+ * 前置条件：账号必须拥有 Wallpaper Engine（431960），否则 getDepotDecryptionKey 会被 Steam 拒绝。
+ */
+
+const fs = require('fs');
+const path = require('path');
+const { config, ensureDirs, effectiveProxy } = require('./config');
+const netagent = require('./netagent');
+const securestore = require('./securestore');
+const cdn = require('./cdn');
+const logsafe = require('./logsafe');
+const { writeJsonAtomic } = require('./atomic-file');
+const { warnOnce } = require('./warn');
+
+const APP_ID = 431960;
+const DEPOT_ID = 431960;
+const TOKEN_FILE = path.join(config.CACHE_DIR, 'steam-token.json');
+const MANIFEST_CACHE_DIR = path.join(config.CACHE_DIR, 'manifests');
+const MANIFEST_CACHE_TTL = 30 * 24 * 3600 * 1000;
+
+/** 合并节点列表：新网络排序在前，旧网络的节点留作兜底，避免新缓存全是坏节点时直接失败 */
+function mergeServerLists(primary, fallback) {
+  const out = [];
+  const seen = new Set();
+  for (const list of [primary || [], fallback || []]) {
+    for (const s of list) {
+      const host = String((s && (s.Host || s.host)) || '');
+      if (!host || seen.has(host)) continue;
+      seen.add(host);
+      out.push(s);
+    }
+  }
+  return out;
+}
+
+// CDN 分块下载：资源直连优先、失败回退代理；Steam 元信息请求由 netagent 优先走代理
+netagent.installDirectFirstAgents();
+
+function readToken() {
+  const j = securestore.readJson(TOKEN_FILE);
+  return j && j.refreshToken ? j : null;
+}
+
+function saveToken(data, opts = {}) {
+  ensureDirs();
+  // replace=true 不做旧值继承（导入凭据换账号走这条），其余调用方行为不变
+  const prev = opts.replace ? {} : (readToken() || {});
+  // Steam 有些登录流程不回报账号名，别把已有的名字丢掉（否则界面会显示"未登录"）
+  const merged = Object.assign({}, data);
+  if (!merged.accountName && prev.accountName) merged.accountName = prev.accountName;
+  securestore.writeJson(TOKEN_FILE, Object.assign({ savedAt: new Date().toISOString() }, merged));
+  try { fs.chmodSync(TOKEN_FILE, 0o600); } catch { /* Windows 上忽略 */ }
+}
+
+function clearToken() {
+  try { fs.unlinkSync(TOKEN_FILE); } catch { /* ignore */ }
+}
+
+/** 计算一段数据的 SHA-1（Steam 分块和整文件都用这个格式） */
+function sha1Hex(buf) {
+  return require('crypto').createHash('sha1').update(buf).digest('hex');
+}
+
+/** Steam 的 bytes 字段可能是 Buffer、hex 或 base64；统一成小写 hex */
+function shaHex(v) {
+  if (Buffer.isBuffer(v)) return v.length === 20 ? v.toString('hex') : '';
+  const s = String(v == null ? '' : v);
+  if (/^[0-9a-f]{40}$/i.test(s)) return s.toLowerCase();
+  if (s.length >= 20 && /^[A-Za-z0-9+/=]+$/.test(s)) {
+    const b = Buffer.from(s, 'base64');
+    if (b.length === 20) return b.toString('hex');
+  }
+  // 保留测试/自定义 manifest 里的非标准 sha 字符串；真实 Steam manifest 都是 40 位 hex。
+  return s ? s.toLowerCase() : '';
+}
+
+function intOf(v, fallback = 0) {
+  const n = Number(v);
+  return Number.isSafeInteger(n) && n >= 0 ? n : fallback;
+}
+
+/**
+ * 把 Steam manifest 的 chunks 规整成 { offset, size, sha }。
+ *
+ * Steam 的 ContentManifestPayload.ChunkData 没有 `size` 字段：原始长度叫
+ * `cb_original`（protobufjs 可能转成 cbOriginal），压缩后叫 `cb_compressed`。
+ * 我们不能拿压缩长度当写入长度，否则 preview.jpg 这类单块文件会直接报
+ * 「期望 undefined」。有些 manifest 不写逐块长度，则用相邻 offset 推算，
+ * 最后一块补到文件总大小。
+ */
+function normalizeChunks(fileManifest) {
+  const list = (fileManifest && Array.isArray(fileManifest.chunks) ? fileManifest.chunks : [])
+    .map((c) => {
+      const rawSize = c.cb_original != null ? c.cb_original
+        : c.cbOriginal != null ? c.cbOriginal
+          : c.size != null ? c.size
+            : c.cb_compressed != null ? c.cb_compressed
+              : c.cbCompressed;
+      return {
+        offset: intOf(c.offset),
+        size: intOf(rawSize),
+        sha: shaHex(c.sha),
+      };
+    })
+    .filter((c) => c.sha)
+    .sort((a, b) => a.offset - b.offset);
+
+  const fileSize = intOf(fileManifest && fileManifest.size);
+  const total = fileSize
+    || (list.length ? list[list.length - 1].offset + list[list.length - 1].size : 0);
+  for (let i = 0; i < list.length; i++) {
+    if (!list[i].size) {
+      const next = i + 1 < list.length ? list[i + 1].offset : total;
+      list[i].size = Math.max(0, next - list[i].offset);
+    }
+  }
+  return list.filter((c) => c.size > 0);
+}
+
+/**
+ * 没有整文件 sha 时的兜底：按 offset 校验分块覆盖连续、无重叠，并逐块校验 sha。
+ * 有整文件 sha 时不需要再逐块读一遍。
+ */
+function verifyChunks(target, chunks, size, verifiedOffsets) {
+  try {
+    const fd = fs.openSync(target, 'r');
+    const skip = verifiedOffsets instanceof Set ? verifiedOffsets : null;
+    try {
+      let expected = 0;
+      const sorted = (chunks || []).slice().sort((a, b) => Number(a.offset) - Number(b.offset));
+      for (const c of sorted) {
+        const offset = Number(c.offset);
+        const len = Number(c.size);
+        if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(len) || offset !== expected || len <= 0) return false;
+        // 本次下载已经逐块校验过的 offset 不再重复读盘；续传遗留的块仍会在这里读一遍。
+        if (!skip || !skip.has(String(offset))) {
+          const buf = Buffer.alloc(len);
+          let read = 0;
+          while (read < len) {
+            const n = fs.readSync(fd, buf, read, len - read, offset + read);
+            if (!n) return false;
+            read += n;
+          }
+          if (c.sha && sha1Hex(buf) !== String(c.sha).toLowerCase()) return false;
+        }
+        expected += len;
+      }
+      return expected === Number(size);
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return false;
+  }
+}
+
+/** 成功返回前的最终完整性检查：优先逐块 sha；没有逐块 sha 时才整文件 sha。 */
+async function verifyDownloaded(target, fileManifest, opts = {}) {
+  const chunks = normalizeChunks(fileManifest);
+  const size = intOf(fileManifest && fileManifest.size)
+    || (chunks.length ? chunks[chunks.length - 1].offset + chunks[chunks.length - 1].size : 0);
+  const fileSha = shaHex(fileManifest && (fileManifest.sha_content != null ? fileManifest.sha_content
+    : fileManifest.shaContent != null ? fileManifest.shaContent : fileManifest.sha));
+  // Steam manifest 的每个 chunk 都带 sha；逐块校验 + offset 连续性足以确认文件内容，
+  // 不需要再把几 GB 文件完整读一遍。只有缺少逐块 sha 时才退回整文件 sha。
+  if (chunks.length && chunks.every((c) => /^[0-9a-f]{40}$/i.test(String(c.sha)))) {
+    return verifyChunks(target, chunks, size, opts.verifiedOffsets);
+  }
+  if (fileSha) {
+    return (await sha1File(target)) === fileSha;
+  }
+  return verifyChunks(target, chunks, size, opts.verifiedOffsets);
+}
+
+/** 代理选项：Node 不读系统代理，必须显式传 */
+function proxyOptions() {
+  // 安卓「跟随系统代理」写入的是 net.json，而不是 settings.json 的 PROXY；
+  // 这里必须走 effectiveProxy()，否则 Steam 登录/CDN 会绕过系统代理直连。
+  const proxy = effectiveProxy();
+  return proxy ? { httpProxy: proxy } : {};
+}
+
+/** 把回调风格方法包成 Promise */
+function invoke(obj, method, ...args) {
+  return new Promise((resolve, reject) => {
+    obj[method](...args, (err, ...res) => {
+      if (err) return reject(err);
+      return resolve(res.length <= 1 ? res[0] : res);
+    });
+  });
+}
+
+function once(emitter, event, { timeoutMs = 30000, label = event } = {}) {
+  return new Promise((resolve, reject) => {
+    const cleanup = () => {
+      clearTimeout(timer);
+      emitter.removeListener(event, onEvent);
+      emitter.removeListener('error', onError);
+    };
+    const timer = setTimeout(() => {
+      cleanup();
+      reject(new Error(`${label} 超时（${timeoutMs} ms）`));
+    }, timeoutMs);
+    const onEvent = (...a) => { cleanup(); resolve(a); };
+    const onError = (err) => { cleanup(); reject(err); };
+    emitter.once(event, onEvent);
+    emitter.once('error', onError);
+  });
+}
+
+/** 在终端渲染二维码 */
+function printQr(url) {
+  console.log('\n用手机 Steam App 扫码登录（Steam App → 右下「Steam 令牌」→「扫一扫」）：\n');
+  try {
+    const qr = require('qrcode-terminal');
+    qr.generate(url, { small: true }, (s) => console.log(s));
+  } catch {
+    console.log('（未安装 qrcode-terminal，直接复制下面的地址也可）');
+  }
+  console.log(`\n二维码内容: ${url}\n`);
+}
+
+/**
+ * 创建扫码登录会话（不等待）。返回 { session, url }。
+ * 手机端用它把 url 交给 Steam App 打开确认，就能在本机完成登录。
+ */
+async function createQrSession() {
+  const { LoginSession, EAuthTokenPlatformType } = require('steam-session');
+  const session = new LoginSession(EAuthTokenPlatformType.SteamClient, proxyOptions());
+  const started = await session.startWithQR();
+  if (!started || !started.qrChallengeUrl) throw new Error('Steam 没有返回二维码地址');
+  return { session, url: started.qrChallengeUrl };
+}
+
+/** 等待会话被确认，成功后保存凭据 */
+async function awaitQrSession(session, { timeoutMs = 180000 } = {}) {
+  await once(session, 'authenticated', { timeoutMs, label: '扫码登录' });
+  const refreshToken = session.refreshToken;
+  if (!refreshToken) throw new Error('认证通过但没有拿到 refresh token，请重试');
+  const accountName = session.accountName || null;
+  saveToken({ refreshToken, accountName });
+  return { refreshToken, accountName };
+}
+
+/**
+ * 账号密码登录（网页/手机端用）。返回 { session, codeType, needsCode }，
+ * 调用方按需 submitSteamGuardCode，然后 await once(session,'authenticated')。
+ * 有 Steam App 的账号会收到「确认登录」推送，直接在手机上点确认即可。
+ */
+async function createPasswordSession({ user, pass } = {}) {
+  if (!user || !pass) throw new Error('需要账号与密码');
+  const { LoginSession, EAuthTokenPlatformType } = require('steam-session');
+  const session = new LoginSession(EAuthTokenPlatformType.SteamClient, proxyOptions());
+  let deviceConfirm = false;
+  session.on('deviceConfirmation', () => { deviceConfirm = true; });
+  await session.startWithCredentials({ accountName: user, password: pass });
+  const codeType = session.steamGuardCodeType || null;
+  return { session, codeType, deviceConfirm, needsCode: !!codeType };
+}
+
+/** 登录成功后的收尾：校验 token 并落盘 */
+function finishSession(session, fallbackName) {
+  const refreshToken = session.refreshToken;
+  if (!refreshToken) throw new Error('认证通过但没有拿到 refresh token');
+  const accountName = session.accountName || fallbackName || null;
+  saveToken({ refreshToken, accountName });
+  return { refreshToken, accountName };
+}
+
+/**
+ * 二维码登录，成功后把 refresh token 落盘。
+ */
+async function qrLogin({ onLog = () => {}, onQr = printQr, timeoutMs = 180000 } = {}) {
+  const { session, url } = await createQrSession();
+  onQr(url);
+  onLog('等待手机确认…');
+  const res = await awaitQrSession(session, { timeoutMs });
+  onLog(`✔ 已登录: ${res.accountName ? logsafe.account(res.accountName) : '（未知账号）'}`);
+  return res;
+}
+
+/**
+ * 账号密码登录（可选路径）。getCode() 在需要 Steam Guard 验证码时被调用。
+ */
+async function passwordLogin({ user, pass, getCode, onLog = () => {}, onPrompt = () => {} } = {}) {
+  if (!user || !pass) throw new Error('需要账号与密码');
+  const { LoginSession, EAuthTokenPlatformType } = require('steam-session');
+  const session = new LoginSession(EAuthTokenPlatformType.SteamClient, proxyOptions());
+
+  session.on('steamGuard', () => { onPrompt('需要 Steam Guard 验证码'); });
+  session.on('deviceConfirmation', () => { onPrompt('请在手机 Steam App 上点“确认登录”'); });
+
+  await session.startWithCredentials({ accountName: user, password: pass });
+
+  // 需要验证码时，startWithCredentials 已完成但 authenticated 还没触发
+  if (session.steamGuardCodeType) {
+    const code = await getCode(session.steamGuardCodeType);
+    await session.submitSteamGuardCode(code);
+  }
+
+  await once(session, 'authenticated', { timeoutMs: 180000, label: '密码登录' });
+  const refreshToken = session.refreshToken;
+  if (!refreshToken) throw new Error('认证通过但没有拿到 refresh token');
+  saveToken({ refreshToken, accountName: session.accountName || user });
+  onLog(`✔ 已登录: ${logsafe.account(session.accountName || user)}`);
+  return { refreshToken, accountName: session.accountName || user };
+}
+
+/** 用 refresh token 连上 Steam */
+async function connect(refreshToken, { onLog = () => {} } = {}) {
+  if (!refreshToken) throw new Error('还没有登录凭据，先执行: node bin/wempkg.js steamjs login');
+  const SteamUser = require('steam-user');
+  const client = new SteamUser(Object.assign({ autoRelogin: false, renewRefreshTokens: true }, proxyOptions()));
+  // Steam 会在连接期间轮换 refresh token（renewRefreshTokens: true）：新 token 只存在内存里，
+  // 不落盘的话进程重启后还在用旧的，旧 token 被作废就表现为「隔一阵又要重新登录」
+  client.on('refreshToken', (t) => {
+    try { if (t) saveToken({ refreshToken: t }); } catch (e) { onLog(`⚠ 新 refresh token 落盘失败: ${e.message}`); }
+  });
+  const loggedOn = once(client, 'loggedOn', { timeoutMs: 30000, label: '连接 Steam' });
+  client.logOn({ refreshToken });
+  await loggedOn;
+  try {
+    if (typeof client.setPersona === 'function') client.setPersona(1); // 1 = EPersonaState.Online
+  } catch { /* 无所谓 */ }
+  onLog(`已连接: ${client.steamID ? logsafe.account(client.steamID.getSteamID64()) : 'unknown'}`);
+  return client;
+}
+
+/** 拉取创意工坊条目详情（steam-user 返回的是按 id 索引的对象，不是数组） */
+async function getPublishedFileDetails(client, ids) {
+  const raw = await invoke(client, 'getPublishedFileDetails', ids.map(String));
+  const bag = (raw && raw.files) || raw || {};
+  const arr = Array.isArray(bag) ? bag : Object.keys(bag).map((k) => bag[k]);
+  return arr.filter((d) => {
+    if (!d || !d.publishedfileid) return false;
+    // 有 result 字段时必须为 1（OK）
+    if (d.result !== undefined && String(d.result) !== '1') return false;
+    return true;
+  });
+}
+
+/**
+ * 断点续传：按 chunk 自己下载单个文件。
+ *
+ * steam-user 自带的 downloadFile 用 'w' 打开文件（会截断）且每次都把所有 chunk 重下一遍，
+ * 意外退出后只能从头再来。这里改成：
+ *   - 文件按 r+ 打开、ftruncate 到完整大小，chunk 按自己的 offset 直接写进去；
+ *   - 每下完一个 chunk 把它的 offset 记到 <文件>.part.json，下次启动只补缺的 chunk；
+ *   - 全部下完后按 manifest 的 sha1 校验整个文件，再删掉 .part.json。
+ */
+async function downloadFileResumable(client, fileManifest, target, opts = {}) {
+  const onLog = opts.onLog || (() => {});
+  const onProgress = opts.onProgress || (() => {});
+  const chunks = normalizeChunks(fileManifest);
+  const size = parseInt(fileManifest.size, 10)
+    || (chunks.length ? chunks[chunks.length - 1].offset + chunks[chunks.length - 1].size : 0);
+  const partFile = target + '.part.json';
+  // 本次进程里已经按 manifest 逐块校验过的 offset；最终校验不再重复读这些块。
+  const verifiedOffsets = new Set();
+
+  let have = -1;
+  try { have = fs.statSync(target).size; } catch { /* 没有 */ }
+  const partExists = fs.existsSync(partFile);
+
+  // 没有断点记录但大小已经对：可能是上一次完整下完的，也可能是老版本中断留下的
+  // 「整份长度但内容是空洞」的文件 —— 必须做一次完整性检查，确认过才跳过。
+  if (have === size && !partExists) {
+    const ok = await verifyDownloaded(target, fileManifest).catch(() => false);
+    if (ok) {
+      onLog(`跳过（已下载完成 ${have} B）`);
+      return { resumed: false, skipped: true, bytes: 0 };
+    }
+    onLog('已有文件校验不通过，重新下载');
+  }
+
+  let doneOffsets = new Set();
+  if (have > 0) {
+    try {
+      const st = JSON.parse(fs.readFileSync(partFile, 'utf8'));
+      // 2.2.4 及更早的断点记录用 sha 标识分块；同一文件可能出现内容相同、
+      // 但 offset 不同的块，继续沿用会误判为“已完成”。旧格式一律丢弃重下。
+      if (Number(st.size) === size && Array.isArray(st.doneOffsets)) {
+        doneOffsets = new Set(st.doneOffsets
+          .map((o) => String(parseInt(o, 10)))
+          .filter((o) => /^\d+$/.test(o)));
+      }
+    } catch { /* 没有断点记录：旧数据不可信，重下 */ }
+  }
+
+  const chunkOffset = (c) => String(parseInt(c.offset, 10));
+
+  const fd = fs.openSync(target, have > 0 ? 'r+' : 'w+');
+  try {
+    fs.ftruncateSync(fd, size);
+    // 没有可信断点记录就把已有内容当无效（避免把半截乱序数据当成已下载）
+    if (have > 0 && doneOffsets.size === 0) {
+      fs.ftruncateSync(fd, 0);
+      fs.ftruncateSync(fd, size);
+    }
+    // 先落一个断点标记：以后就算进程被杀，也能看出「这个文件是下到一半的」
+    try { fs.writeFileSync(partFile, JSON.stringify({ size, doneOffsets: Array.from(doneOffsets) })); } catch (e) {
+      warnOnce('steam.part.save', '下载断点写入失败，进程被杀后可能需要重下', e);
+    }
+  
+    const pending = chunks.filter((c) => !doneOffsets.has(chunkOffset(c)));
+    const totalDone = chunks
+      .filter((c) => doneOffsets.has(chunkOffset(c)))
+      .reduce((s, c) => s + (Number(c.size) || 0), 0);
+    let bytesDone = totalDone;
+    if (totalDone > 0) onLog(`断点续传: 已有 ${(totalDone / 1048576).toFixed(1)} MB，还需 ${pending.length} 个分块`);
+    onProgress({ bytesDownloaded: bytesDone, totalSizeBytes: size });
+  
+    if (!pending.length) {
+      // 兼容旧断点：.part.json 可能是伪造/写坏的，不能因为“所有 offset 都在”
+      // 就把文件当完成。成功返回前再做一次最终校验。
+      const ok = await verifyDownloaded(target, fileManifest).catch(() => false);
+      if (!ok) {
+        try { fs.rmSync(target, { force: true }); } catch { /* ignore */ }
+        try { fs.rmSync(partFile, { force: true }); } catch { /* ignore */ }
+        throw new Error('下载校验失败（断点记录与文件内容不一致），已删除重下');
+      }
+      try { fs.rmSync(partFile, { force: true }); } catch { /* ignore */ }
+      return { resumed: totalDone > 0, bytes: totalDone };
+    }
+  
+    // 按测速排序拿节点（开机那次测速的结果 + 运行时失败降级都在 src/cdn.js 里）
+    const allServers = opts.servers && opts.servers.length
+      ? opts.servers
+      : await cdn.getOrderedServers(client, { onLog });
+    if (!allServers.length) throw new Error('拿不到 Steam 内容服务器列表');
+    const picker = new cdn.ServerPicker(allServers);
+    // 下载途中如果 UU/代理被关掉，网络指纹会变化：这时不重新测速，只把当前网络的
+    // 缓存排序读出来重排（直连槽通常就是启动时/之前测好的那份）。
+    let pickerNetKey = cdn.networkInfo().key;
+    let switchTask = null;
+    const refreshServersForNetwork = async () => {
+      const key = cdn.networkInfo().key;
+      if (key === pickerNetKey) return;
+      if (!switchTask) {
+        switchTask = (async () => {
+          const nextKey = key;
+          try {
+            const next = opts.onNetworkSwitch ? await opts.onNetworkSwitch(nextKey) : null;
+            if (next && next.length) {
+              picker.reorder(mergeServerLists(next, picker.servers));
+              onLog('网络已切换：按新网络缓存重排 CDN 节点（不重新测速，旧节点保留兜底）');
+            } else {
+              onLog('网络已切换：当前网络暂无缓存排序，沿用现有节点顺序');
+            }
+          } catch (e) {
+            onLog(`网络已切换，但重排节点失败（${e.message}），沿用现有顺序`);
+          } finally {
+            pickerNetKey = nextKey;
+            switchTask = null;
+          }
+        })();
+      }
+      await switchTask;
+    };
+    // 上一轮遗留的 keep-alive 连接可能已经被对端静默丢弃，先清掉，免得首个请求撞死
+    cdn.releaseIdleSockets();
+  
+    let saveTimer = null;
+    let savePending = false;
+    const saveState = () => {
+      if (savePending) return;
+      savePending = true;
+      saveTimer = setTimeout(() => {
+        savePending = false;
+        try {
+          fs.writeFileSync(partFile, JSON.stringify({ size, doneOffsets: Array.from(doneOffsets) }));
+        } catch (e) {
+          warnOnce('steam.part.save', '下载断点写入失败，进程被杀后可能需要重下', e);
+        }
+      }, 400);
+    };
+  
+    let next = 0;
+    let failure = null;
+
+    // Valve CDN 的 keep-alive 连接空闲几秒后会被对端直接关掉，复用旧 socket 就会
+    // "socket hang up"。这类错误不代表节点坏了：清掉闲置连接、原地重试即可，
+    // 不能像真失败那样把节点判死（否则最快的节点一被误判，后面全走慢节点）。
+    const staleSocketError = (err) => {
+      const msg = String((err && err.message) || err || '');
+      return /socket hang up|ECONNRESET|EPIPE|ECONNABORTED/i.test(msg);
+    };
+    let lastChunkAt = Date.now();
+    let staleNotices = 0;
+    const dropIdleIfStale = () => {
+      if (Date.now() - lastChunkAt > 2500) cdn.releaseIdleSockets();
+    };
+  
+    // 取消 / 暂停探针：队列侧传同步函数，分块循环在每个分块开始前检查。
+    const cancelledProbe = () => !!(opts.isCancelled && opts.isCancelled());
+    const pausedProbe = () => !!(opts.isPaused && opts.isPaused());
+    const cancelledError = () => Object.assign(new Error('任务已取消'), { cancelled: true });
+    const gate = async () => {
+      let announced = false;
+      while (pausedProbe()) {
+        if (cancelledProbe()) throw cancelledError();
+        if (!announced) { announced = true; onLog('已暂停（已下的分块保留，继续后接着下）'); }
+        await new Promise((r) => setTimeout(r, 250));
+      }
+      if (cancelledProbe()) throw cancelledError();
+    };
+
+    const writeChunk = (c, data) => new Promise((resolve, reject) => {
+      const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
+      const want = Number(c.size);
+      if (!Number.isSafeInteger(want) || buf.length !== want) {
+        reject(new Error(`分块长度不一致：期望 ${want}，实际 ${buf.length}`));
+        return;
+      }
+      // 真实 Steam manifest 的 chunk sha 是 40 位十六进制；下载完立刻校验，
+      // 避免坏块写进文件、最后再靠整文件扫盘才发现。测试里的合成 sha 不强校验。
+      const wantSha = String(c.sha || '').toLowerCase();
+      if (/^[0-9a-f]{40}$/.test(wantSha) && sha1Hex(buf) !== wantSha) {
+        reject(new Error(`分块 hash 不一致：${c.offset}`));
+        return;
+      }
+      let written = 0;
+      const next = () => {
+        fs.write(fd, buf, written, buf.length - written, Number(c.offset) + written, (err, n) => {
+          if (err) return reject(err);
+          if (!n) return reject(new Error('分块写入 0 字节'));
+          written += n;
+          if (written < buf.length) return next();
+          resolve();
+        });
+      };
+      next();
+    });
+  
+    const oneChunk = async (c) => {
+      let lastErr = null;
+      for (let attempt = 0; attempt < 8; attempt++) {
+        // 每个重试回合前也响应暂停/取消：否则网络差时一个分块要重试 8 次，
+        // 点取消/暂停要等半分钟以上才生效
+        await gate();
+        await refreshServersForNetwork();
+        const server = picker.next();
+        if (!server) break;
+        dropIdleIfStale();
+        const t0 = Date.now();
+        const res = await new Promise((resolve) => {
+          client.downloadChunk(APP_ID, DEPOT_ID, c.sha, server, (err, data) => resolve({ err, data }));
+        });
+        const elapsedMs = Date.now() - t0;
+        lastChunkAt = Date.now();
+        if (!res.err && res.data) {
+          // CDN 返回短块/长块时绝不能写进文件：否则会留下空洞或错位，
+          // 最终 SHA 能兜底，但没有 sha 的分块只能靠这里拦住。
+          if (res.data.length !== Number(c.size)) {
+            lastErr = new Error(`分块长度不一致：期望 ${c.size}，实际 ${res.data.length}`);
+            onLog(`分块长度异常：${server.Host || '?'} 返回 ${res.data.length}/${c.size} B，换下一台节点`);
+            picker.fail(server, lastErr.message);
+            continue;
+          }
+          // 真实下载吞吐比测速首字节更能识别“延迟低但几乎不动”的节点，
+          // 成功一次也会清掉跨进程健康记录里的连续失败。
+          cdn.recordSuccess(server.Host, { bytes: res.data.length, ms: elapsedMs });
+          await writeChunk(c, res.data);
+          doneOffsets.add(chunkOffset(c));
+          verifiedOffsets.add(chunkOffset(c));
+          bytesDone += Number(c.size);
+          onProgress({ bytesDownloaded: bytesDone, totalSizeBytes: size });
+          saveState();
+          return;
+        }
+        lastErr = res.err;
+        if (staleSocketError(res.err)) {
+          // 连接被对端回收：节点本身没问题，清掉闲置连接后原地再试一次
+          cdn.releaseIdleSockets();
+          lastChunkAt = Date.now();
+          if (staleNotices++ < 3) {
+            onLog(`分块重连：${server.Host || '?'} 连接已失效（${res.err.message}），重建连接重试`);
+          }
+          continue;
+        }
+        // 任何失败（含 Request timed out）都算这台节点这一轮不行：换排序里的下一台，
+        // 而不是对着同一个节点重试到整份文件失败。
+        onLog(`分块重试：${server.Host || '?'} 失败（${(res.err && res.err.message) || '无数据'}），换下一台节点`);
+        picker.fail(server, (res.err && res.err.message) || '无数据');
+        if (!picker.alive().length) await new Promise((r) => setTimeout(r, 300));
+      }
+      throw new Error(`分块 ${c.sha} 下载失败: ${lastErr ? lastErr.message : '未知错误'}`);
+    };
+  
+    const worker = async () => {
+      while (!failure) {
+        try {
+          // 暂停 / 取消都在分块边界响应：暂停不丢已下的分块，取消抛错让队列记「已取消」
+          await gate();
+          const idx = next++;
+          if (idx >= pending.length) return;
+          await oneChunk(pending[idx]);
+        } catch (e) {
+          failure = e;
+          return;
+        }
+      }
+    };
+  
+    const workers = [];
+    const parallel = Math.min(4, pending.length);
+    for (let i = 0; i < parallel; i++) workers.push(worker());
+    await Promise.all(workers);
+  
+    if (saveTimer) clearTimeout(saveTimer);
+    try { fs.writeFileSync(partFile, JSON.stringify({ size, doneOffsets: Array.from(doneOffsets) })); } catch (e) {
+      warnOnce('steam.part.save', '下载断点写入失败，进程被杀后可能需要重下', e);
+    }
+  
+    if (failure) throw failure;
+  
+    // 整体校验：优先整文件 sha；没有 sha 时逐块校验覆盖和 hash。
+    // 这一步必须放在删除 .part.json 之前，否则坏文件会被下一次当成“已完成”。
+    const verified = await verifyDownloaded(target, fileManifest, { verifiedOffsets }).catch(() => false);
+    if (!verified) {
+      try { fs.rmSync(target, { force: true }); } catch { /* ignore */ }
+      try { fs.rmSync(partFile, { force: true }); } catch { /* ignore */ }
+      throw new Error('下载校验失败（文件 hash 或分块不一致），已删除重下');
+    }
+    try { fs.rmSync(partFile, { force: true }); } catch { /* ignore */ }
+    return { resumed: totalDone > 0, bytes: bytesDone };
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function sha1File(file) {
+  return new Promise((resolve, reject) => {
+    const h = require('crypto').createHash('sha1');
+    const rs = fs.createReadStream(file);
+    rs.on('data', (d) => h.update(d));
+    rs.on('error', reject);
+    rs.on('end', () => resolve(h.digest('hex')));
+  });
+}
+
+/**
+ * 从指定节点取 manifest（steam-user 的 getManifest 内部会随机挑节点，
+ * 这里临时把 getContentServers 固定成单台，就能强制它走我们选好的线路）。
+ *
+ * 共享 client 上的方法替换必须串行，否则并发调用会互相覆盖，最终把
+ * getContentServers 永久固定在某个节点，导致后续 failover 失效。
+ */
+const clientMethodLocks = new WeakMap();
+
+function withClientMethodLock(client, fn) {
+  const prev = clientMethodLocks.get(client) || Promise.resolve();
+  const run = prev.then(fn, fn);
+  clientMethodLocks.set(client, run.catch(() => {}));
+  return run;
+}
+
+async function getManifestFrom(client, manifestId, server) {
+  return withClientMethodLock(client, async () => {
+    const orig = client.getContentServers;
+    client.getContentServers = async () => ({ servers: [server] });
+    try {
+      return await invoke(client, 'getManifest', APP_ID, DEPOT_ID, String(manifestId), 'public');
+    } finally {
+      client.getContentServers = orig;
+    }
+  });
+}
+
+/**
+ * 取 manifest 时按测速顺序逐台重试：steam-user 默认只有一次机会、10 秒硬超时，
+ * 国内链路一次抖动就整条任务判死（就是「第一个下载完后面全报 Request timed out」的病根）。
+ */
+async function getManifestWithFailover(client, manifestId, orderedServers, { onLog = () => {} } = {}) {
+  const picker = new cdn.ServerPicker(orderedServers);
+  const attempts = Math.min(4, Math.max(2, orderedServers.length));
+  let lastErr = null;
+  for (let i = 0; i < attempts; i++) {
+    const server = picker.next();
+    if (!server) break;
+    const t0 = Date.now();
+    try {
+      const m = await getManifestFrom(client, manifestId, server);
+      const ms = Date.now() - t0;
+      // manifest 成功也清掉该节点的连续失败；不把 manifest 字节算进吞吐均值
+      cdn.recordSuccess(server.Host, { ms });
+      writeManifestCache(manifestId, m);
+      onLog(`manifest 已取回（${server.Host}，${ms}ms）`);
+      return m;
+    } catch (err) {
+      lastErr = err;
+      onLog(`manifest 节点 ${server.Host} 失败（${Date.now() - t0}ms）：${err.message}，按测速顺序换下一台`);
+      picker.fail(server, err.message);
+    }
+  }
+  throw lastErr || new Error('取 manifest 失败：没有可用节点');
+}
+
+/** manifest 是不可变内容，按 manifestId 缓存；重复下载同一条目可跳过启动握手 */
+function manifestCachePath(manifestId) {
+  const id = String(manifestId || '');
+  if (!/^\d+$/.test(id)) return null;
+  return path.join(MANIFEST_CACHE_DIR, `${id}.json`);
+}
+
+function readManifestCache(manifestId) {
+  const file = manifestCachePath(manifestId);
+  if (!file) return null;
+  try {
+    const st = fs.statSync(file);
+    if (Date.now() - st.mtimeMs > MANIFEST_CACHE_TTL) return null;
+    const m = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (!m || !Array.isArray(m.files)) return null;
+    return m;
+  } catch {
+    return null;
+  }
+}
+
+function writeManifestCache(manifestId, manifest) {
+  const file = manifestCachePath(manifestId);
+  if (!file || !manifest || !Array.isArray(manifest.files)) return;
+  try {
+    ensureDirs();
+    fs.mkdirSync(MANIFEST_CACHE_DIR, { recursive: true });
+    writeJsonAtomic(file, manifest);
+  } catch { /* 缓存失败不影响下载 */ }
+}
+
+/**
+ * 启动握手的最后一步：把分块下载真正需要的 depot key / CDN token 先拿到。
+ * 之后即使关闭加速器、CM 连接被切走，已缓存的密钥和 token 仍能支撑当前任务。
+ */
+async function prewarmTransferAuth(client, servers, onLog = () => {}) {
+  let keyOk = false;
+  try {
+    await client.getDepotDecryptionKey(APP_ID, DEPOT_ID);
+    keyOk = true;
+  } catch (e) {
+    onLog(`⚠ depot key 预热失败（${e.message}），首块可能仍会走一次 CM`);
+  }
+  const candidates = (servers || []).slice(0, 4);
+  const needToken = candidates.filter((s) => {
+    const v = s && s.usetokenauth;
+    return v === 1 || v === '1' || v === true;
+  });
+  let tokenOk = 0;
+  if (needToken.length && typeof client.getCDNAuthToken === 'function') {
+    await Promise.all(needToken.map(async (s) => {
+      try {
+        await client.getCDNAuthToken(APP_ID, DEPOT_ID, s.vhost || s.Host);
+        tokenOk += 1;
+      } catch { /* 某个节点 token 失败不影响整体，失败后由分块重试处理 */ }
+    }));
+  }
+  onLog(`传输准备：depot key ${keyOk ? '已就绪' : '未就绪'}，CDN token ${needToken.length ? `${tokenOk}/${needToken.length}` : '无需（节点未要求）'}`);
+}
+
+/**
+ * 下载一个创意工坊条目到目录。
+ */
+async function downloadItem({ id, outDir, refreshToken, client: extClient, onLog = () => {}, onProgress = () => {}, isCancelled, isPaused }) {
+  ensureDirs();
+  // 同一个进程里多条任务共用一条 CM 连接（同一 refresh token 同时两条会被 Steam 判 403），
+  // 分块请求本身是并发的，所以多任务共用一个 client 仍然能跑满带宽。
+  const client = extClient || await connect(refreshToken, { onLog });
+  const ownsClient = !extClient;
+  try {
+    const details = await getPublishedFileDetails(client, [id]);
+    if (!details.length) throw new Error(`条目 ${id} 不存在、不可见，或详情接口返回异常`);
+    const d = details[0];
+    onLog(`条目: ${d.title} | 体积 ${d.file_size} B`);
+
+    const manifestId = d.hcontent_file;
+    if (!manifestId) throw new Error('条目没有内容 manifest（可能不是标准工坊物品）');
+    onLog(`内容 manifest: ${manifestId}`);
+
+    // 按测速排序拿节点；manifest / 分块都走同一份顺序
+    const orderedServers = await cdn.getOrderedServers(client, { onLog });
+    if (!orderedServers.length) throw new Error('拿不到 Steam 内容服务器列表');
+    onLog('下载分流：资源直连优先，直连失败才走代理；元信息请求优先代理');
+
+    // manifest 不可变，优先命中本地缓存：重复下载同一条目时连 CM/manifest 都不需要再走
+    let manifest = readManifestCache(manifestId);
+    if (manifest) {
+      onLog(`manifest 缓存命中（${manifestId}），跳过启动阶段的 manifest 请求`);
+    } else {
+      try {
+        manifest = await getManifestWithFailover(client, manifestId, orderedServers, { onLog });
+      } catch (err) {
+        throw new Error(`取内容 manifest 失败（账号是否拥有 Wallpaper Engine 431960？）: ${err.message}`);
+      }
+    }
+    if (!manifest || !manifest.files) throw new Error('manifest 结构异常（没有 files 字段）');
+
+    const files = (manifest.files || []).filter((f) => !(parseInt(f.flags, 10) & 64)); // 64 = Directory
+    onLog(`manifest 内文件数: ${files.length}`);
+
+    const root = path.resolve(outDir);
+    fs.mkdirSync(root, { recursive: true });
+    // 作者更新条目后 manifest 里的文件列表可能变了；旧版本下载留下的文件如果不清掉，
+    // 打包时会把上一版的废弃资源/旧 project.json 一起带进去。只删 manifest 里没有的
+    // 普通文件（不跟随符号链接），保留目录本身和本次要下载的目标。
+    const keep = new Set(files.map((f) => String(f.filename || '').replace(/\\/g, '/')));
+    const stale = [];
+    const sweep = (dir, relBase) => {
+      let entries = [];
+      try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+      for (const ent of entries) {
+        const abs = path.join(dir, ent.name);
+        const rel = relBase ? `${relBase}/${ent.name}` : ent.name;
+        if (ent.isDirectory()) {
+          sweep(abs, rel);
+          try { if (!fs.readdirSync(abs).length) fs.rmdirSync(abs); } catch { /* ignore */ }
+          continue;
+        }
+        if (ent.isFile() && !keep.has(rel)) {
+          try { fs.rmSync(abs, { force: true }); stale.push(rel); } catch { /* ignore */ }
+        }
+      }
+    };
+    sweep(root, '');
+    if (stale.length) onLog(`清理旧版本残留 ${stale.length} 个文件`);
+    const written = [];
+    const skipped = [];
+    // 整个条目的进度：manifest 里所有文件大小的总和，按已完成文件 + 当前文件字节累计
+    const grandTotal = files.reduce((s, f) => s + (Number(f.size) || 0), 0);
+    // 启动握手到此结束：先预热传输阶段需要的密钥和 token，再开始分块。
+    // 这样用户可以在这时关掉加速器；后面的分块资源仍直连，代理只做失败兜底。
+    await prewarmTransferAuth(client, orderedServers, onLog);
+    onLog('启动握手完成：可以关闭加速器，后续分块按测速结果选择直连/代理');
+    onProgress({
+      bytesDownloaded: 0,
+      totalSizeBytes: grandTotal,
+      detail: '启动握手完成，可关闭加速器，后续下载直连优先',
+    });
+    let doneBytes = 0;
+    // 网络切换可能发生在两个文件之间；把最新排序带到下一条文件，避免下一条又用回启动时的 UU 顺序。
+    let currentServers = orderedServers;
+    let lastNetworkKey = cdn.networkInfo().key;
+    const refreshCurrentServers = async () => {
+      const key = cdn.networkInfo().key;
+      if (key === lastNetworkKey) return [];
+      const next = await cdn.getCachedOrderedServers(client);
+      lastNetworkKey = key;
+      if (next && next.length) {
+        currentServers = mergeServerLists(next, currentServers);
+      }
+      return next || [];
+    };
+    const progressTo = (rel) => (p) => {
+      const cur = Number(p.bytesDownloaded) || 0;
+      const total = Number(p.totalSizeBytes) || 0;
+      onProgress({
+        bytesDownloaded: Math.min(grandTotal, doneBytes + cur),
+        totalSizeBytes: grandTotal || total,
+        currentFile: rel,
+        fileBytes: cur,
+        fileTotal: total,
+      });
+    };
+    for (const f of files) {
+      if (isCancelled && isCancelled()) throw Object.assign(new Error('任务已取消'), { cancelled: true });
+      const rel = String(f.filename || '').replace(/\\/g, '/');
+      if (!rel) continue;
+      const target = path.resolve(root, rel);
+      if (target !== root && !target.startsWith(root + path.sep)) throw new Error(`manifest 含非法路径: ${rel}`);
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+
+      // 断点续传判断一律交给 downloadFileResumable：
+      // 只看文件大小是不够的（预分配会把文件撑到完整长度，内容其实是空洞），
+      // 它会在没有断点记录时用 sha1 校验，有断点记录时按 chunk 补齐。
+      onLog(`下载 ${rel} (${f.size} B)…`);
+      // 网络在文件之间切换时，先读当前网络缓存重排，再开始下一条文件。
+      await refreshCurrentServers().catch((e) => onLog(`网络切换后重排节点失败（${e.message}），沿用现有顺序`));
+      let r;
+      try {
+        r = await downloadFileResumable(client, f, target, {
+          onLog,
+          onProgress: progressTo(rel),
+          servers: currentServers,
+          onNetworkSwitch: refreshCurrentServers,
+          isCancelled,
+          isPaused,
+        });
+      } catch (e) {
+        if (e && e.cancelled) throw e;
+        throw new Error(`下载 ${rel} 失败: ${e.message}`);
+      }
+      doneBytes += Number(f.size) || 0;
+      onProgress({ bytesDownloaded: Math.min(grandTotal, doneBytes), totalSizeBytes: grandTotal, currentFile: rel });
+      if (r && r.skipped) skipped.push({ rel, size: Number(f.size) || 0 });
+      else written.push(rel);
+    }
+
+    if (skipped.length) {
+      onLog(`✔ 断点续传：跳过 ${skipped.length} 个已完成文件（${(skipped.reduce((s, x) => s + x.size, 0) / 1048576).toFixed(1)} MB）`);
+    }
+    onLog(`下载完成: ${written.length} 个文件（跳过 ${skipped.length} 个） → ${root}`);
+    return { dir: root, files: written, skipped, title: d.title, fileSize: Number(d.file_size) || 0 };
+  } finally {
+    // 别把 Valve CDN 的 keep-alive 连接留到下一次任务：对端静默丢掉的连接被复用就会挂 10 秒
+    cdn.releaseIdleSockets();
+    if (ownsClient) { try { client.logOff(); } catch { /* ignore */ } }
+  }
+}
+
+module.exports = {
+  // videoplay 取域名/分块时要用这两个常量：只导 APP_ID 会让 downloadChunk 收到
+  // depot_id=undefined → Steam 的 GetDepotDecryptionKey 直接回 Fail(EResult=2)，
+  // 表现就是「分块重试：xxx 失败（Fail）」/「depot 密钥预热失败」。
+  APP_ID, DEPOT_ID, TOKEN_FILE,
+  readToken, saveToken, clearToken,
+  qrLogin, passwordLogin, connect,
+  createQrSession, awaitQrSession,
+  createPasswordSession, finishSession,
+  getPublishedFileDetails, downloadItem, downloadFileResumable,
+  getManifestFrom,
+  printQr,
+};

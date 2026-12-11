@@ -1,0 +1,139 @@
+plugins {
+    id 'com.android.application'
+    id 'org.jetbrains.kotlin.android'
+    id 'org.jetbrains.kotlin.plugin.compose'
+}
+
+// 版本号只有一个来源：发布 tag。
+// CI 用 -PappVersionName=<tag 去掉 v> 注入（3.2.9-beta.2 这种也原样带进来），
+// 本地构建不传就读 package.json —— 两条流水线都会先用 tools/stamp-version.js
+// 把 tag 回写进 package.json，所以包里那份和 APK 的 versionName 永远一致。
+def pkgVersion = '0.0.0'
+try {
+    pkgVersion = new groovy.json.JsonSlurper()
+            .parse(rootProject.file('../package.json')).version ?: pkgVersion
+} catch (Exception ignored) {
+    // package.json 缺失或被裁剪时退回占位值，不让配置阶段直接炸
+}
+def buildVersionName = project.findProperty('appVersionName')?.toString() ?: pkgVersion
+
+// versionCode 由 versionName 推出来：major*10000 + minor*100 + patch（3.2.8 → 30208）。
+// 原来每次发版要手改 build.gradle 里的 versionCode（147、171、172…），还得单独提一个 commit。
+// 递增值远小于这个量级，升级关系天然单调；beta 与同版本正式版共用同一个 code，
+// 版本先后仍由 versionName 比较（应用内更新就是这么判的）。
+def versionCodeOf = { String name ->
+    def parts = (name ?: '').split(/-|\+/)[0].split('\\.')
+    def nums = [0, 0, 0]
+    for (int i = 0; i < 3 && i < parts.size(); i++) {
+        try {
+            nums[i] = parts[i] as Integer
+        } catch (Exception ignored) {
+            // 非数字段（理论上不会出现）按 0 处理
+        }
+    }
+    return nums[0] * 10000 + nums[1] * 100 + nums[2]
+}
+
+android {
+    namespace 'com.wempkg.app'
+    compileSdk 36
+    buildToolsVersion '35.0.0'
+
+    defaultConfig {
+        applicationId "com.wempkg.rs.app"
+        minSdk 24
+        targetSdk 36
+        // beta tag 必须原样进 versionName（带 -beta.N），否则应用内检查更新只看到 "3.2.8"，
+        // 会被判成「比同核心的 beta 更高」，永远查不到更新
+        versionName(buildVersionName)
+        versionCode(project.findProperty('appVersionCode')?.toString()?.toInt() ?: versionCodeOf(buildVersionName))
+        // ABI 可由命令行注入：-Pabis=armeabi-v7a（或 -Pabis=arm64-v8a,armeabi-v7a）。
+        // 不传时保持默认 arm64-v8a，CI 现有流程不受影响。
+        ndk {
+            abiFilters.addAll(
+                (project.findProperty('abis')?.toString() ?: 'arm64-v8a')
+                    .split(',')*.trim().findAll { it }
+            )
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+        }
+    }
+
+    // CI 每个 beta 都要等 lintVitalRelease 跑一遍（实测 14 秒），但这一版从来没在 CI 里
+    // 靠 lint 拦住过问题，需要时在本地手动跑 `gradle lint`。发布流水线不跑。
+    lint {
+        checkReleaseBuilds = false
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    buildFeatures {
+        compose true
+        buildConfig true
+    }
+
+    kotlinOptions {
+        jvmTarget = '17'
+    }
+
+    // 原生库必须解压到 nativeLibraryDir：
+    //   - librusttex.so 是 rust-tex 可执行文件，Node 侧要用 execFileSync 启动它；
+    //   - Android 10+ 禁止 exec 应用数据目录里的文件，nativeLibraryDir 是唯一合法位置；
+    //   - useLegacyPackaging=false 时 .so 只存在 APK 里，nativeLibraryDir 没有可执行文件，
+    //     下载/打包阶段会报「未找到可用的 rust-tex」。
+    // 16 KB 页兼容性仍由 ELF 的 PT_LOAD 对齐保证（release workflow 会跑 check-16k/align16k），
+    // 不依赖 APK 内 .so 的 zip 对齐。
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
+        }
+        resources {
+            excludes += ['META-INF/*.kotlin_module']
+        }
+    }
+
+    // assets 里的 .gz 会被 aapt 过滤掉，nodejs-project 里要保持原样
+    // zip 也不要二次压缩：nodejs-project.zip 本身已经是压缩包，解包时直接读省一次 inflate
+    androidResources {
+        noCompress += ['gz', 'mpkg', 'pkg', 'zip']
+    }
+}
+
+dependencies {
+    // 3.1.0 液态玻璃界面：Compose BOM 统一版本，避免各库互相顶版本
+    implementation platform('androidx.compose:compose-bom:2024.12.01')
+    implementation 'androidx.compose.ui:ui'
+    implementation 'androidx.compose.foundation:foundation'
+    implementation 'androidx.compose.material3:material3'
+    implementation 'androidx.compose.ui:ui-tooling-preview'
+    debugImplementation 'androidx.compose.ui:ui-tooling'
+    implementation 'androidx.activity:activity-compose:1.9.3'
+    // WindowCompat / WindowInsetsControllerCompat：沉浸式按 Android 15+ 的标准写法
+    implementation 'androidx.core:core-ktx:1.13.1'
+    // 工坊缩略图加载（Compose 版 Figure）
+    implementation 'io.coil-kt:coil-compose:2.7.0'
+    // 工坊预览大量是 GIF/动态 WebP：不加这个解码器 Coil 只会解出第一帧或直接黑屏
+    implementation 'io.coil-kt:coil-gif:2.7.0'
+    implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0'
+    // 扫码登录：把 Steam 的 qrChallengeUrl 画成二维码
+    implementation 'com.google.zxing:core:3.5.3'
+    // 真·背景模糊（液态玻璃）：把下层内容渲染成 RenderEffect 再画到玻璃层上
+    implementation 'dev.chrisbanes.haze:haze:1.2.2'
+    // 视频壁纸预览（边下边播）：/api/play/video 的 Range 流直接喂给 ExoPlayer
+    implementation 'androidx.media3:media3-exoplayer:1.11.1'
+    implementation 'androidx.media3:media3-ui:1.11.1'
+}
+
+
+
+
+
+

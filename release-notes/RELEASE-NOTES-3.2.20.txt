@@ -1,0 +1,17 @@
+we-mpkg-rs 3.2.20
+
+设置保存与 ffmpeg 收尾（正式版）。
+
+设置
+- settings.json 改为原子写：先写同目录临时文件再替换，进程中断不会留下半截 JSON。
+- 安卓启动写 settings.json 改用 AtomicFile；上次写盘中断时会从 .bak 恢复。
+- 保存失败不再静默当作成功：输出目录、代理、GitHub 加速地址写盘失败会直接报错，内存配置不会提前生效。
+
+视频与音频
+- 删除 ffmpeg 的 PATH 兜底：不再使用 PATH 上来源或版本不明的 ffmpeg 处理工坊媒体；只认 APK 内置的 libffmpeg.so，或显式设置的 WEM_FFMPEG/FFMPEG。
+- ffmpeg 缺失提示补充 FFMPEG 环境变量。
+- 音频抽取的 ffmpeg 增加 60 秒超时，异常文件不会让任务无限挂起。
+
+安装
+- 安卓 64 位（arm64-v8a）；覆盖安装会保留现有登录凭据。
+- 安卓 32 位兜底包由独立流水线构建，完成后会出现在本 Release 附件。

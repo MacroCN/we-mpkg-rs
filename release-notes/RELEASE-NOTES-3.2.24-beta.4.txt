@@ -1,0 +1,21 @@
+we-mpkg-rs 3.2.24-beta.4（测试版）
+
+基线为 3.2.24-beta.3。本版修 beta.3 启动失败的回归。
+
+启动崩溃修复
+
+- beta.3 的代理统一改动误把 `effectiveProxy` 写成了 `config.effectiveProxy()`；
+  它实际是 config 模块的顶层导出，不是 config 对象的方法。网络直连失败回退代理时
+  会抛 `TypeError: config.effectiveProxy is not a function`，Node 进程退出，应用表现为无法启动/闪退
+- netagent、Steam 登录、社区站登录三处统一改为调用导出的 `effectiveProxy()`
+- 重打 assets zip，确保 APK 内不再带旧代码；新增回归测试覆盖空代理和源码调用点
+
+验证
+
+- 本地 npm test：206 通过 / 0 失败 / 1 跳过
+- 解包 APK 内 JS 资产后启动 `wempkg.js serve`，`/api/ping` 返回 `{"ok":true}`，进程不再退出
+- 发布流水线继续执行 npm test、16KB 对齐检查和 Gradle assembleRelease
+
+注意
+
+- 本版为测试版，覆盖安装 beta.3 后重点验证：冷启动、本地服务、应用内更新、大视频断点续传和 faststart 重排

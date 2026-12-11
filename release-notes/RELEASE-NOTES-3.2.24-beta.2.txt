@@ -1,0 +1,43 @@
+we-mpkg-rs 3.2.24-beta.2（测试版）
+
+基线为 3.2.24-beta.1。本版集中修补全仓复核发现的完整性、并发和发布链路问题。
+
+数据完整性
+
+- 断点续传成功返回前统一校验最终 SHA-1；伪造 .part.json 不能再绕过校验
+- 分块响应校验长度，循环写满并检查 bytesWritten，短块/部分写不再标记完成
+- mp4 自检给 stsz/stsc/stco 等样本表加硬上限，异常容器不会进入大循环
+- 视频缓存发现坏块时同步作废旧 faststart 副本和相关会话状态
+- 下载新版本条目时按 manifest 清理旧版本残留文件
+
+打包与导出
+
+- .mpkg 先写临时文件再原子替换，失败不留下半截成品，也不截断同名旧包
+- 视频原地转码改为原子 rename，工程清单同步原子写
+- 原始资源/网页导出使用独立临时目录，并发任务不再互相删除
+- ZIP 大目录超过内存阈值时改用流式 store 写入；输出 zip 原子替换
+- 修复大工程 pkg-list/pkg-pack 的 stdout 缓冲上限
+
+播放与更新
+
+- prepare 超时后标记会话终止并关闭新 fd；faststart/音频任务校验会话代际
+- Steam 登录、CDN、社区站统一使用 effectiveProxy()，安卓跟随系统代理生效
+- 更新 APK 的 206 响应必须带匹配起点的 Content-Range；.sha256 只从 GitHub 直链读取
+- 下载器支持 reuse/断点续传，设置页 APK 哈希移出主线程
+
+发布与合规
+
+- Android native 库改为未压缩存储，release 构建后检查并补齐 16KB 对齐
+- release 流水线增加 npm test、cargo test 和 16KB 检查
+- npm 依赖瘦身保留 LICENSE/NOTICE/COPYING，补充 FFmpeg LGPL、Apache-2.0、LLVM 许可全文
+- 增加跨进程社区站登录锁，避免主服务与下载中心同时 logOn
+
+验证
+
+- 本地 npm test：205 通过 / 0 失败 / 1 跳过
+- assets：1270 个文件 / 3.34MB，buildId d739019f10e6aeeb0d96bdbd2ee4a65457b5ac48
+- 当前云主机未执行 Android assembleDebug 和真机链路验证，发布流水线会继续跑编译与 16KB 检查
+
+注意
+
+- 本版为测试版，请覆盖安装后重点验证：大视频断点续传、faststart 重排、原始资源导出、应用内更新和 16KB 设备启动。

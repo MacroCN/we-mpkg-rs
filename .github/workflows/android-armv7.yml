@@ -1,0 +1,282 @@
+name: Android armv7
+
+# 只在正式版发版打 tag 时触发：一次 v<版本> 发布里，arm64 由 release.yml 建 Release，
+# 本流水线并行构建 32 位包，构建完再把附件追加进同一个 Release（同一个 tag）。
+# beta 版本（v<版本>-beta.N）不出 armv7 —— 兜底包跟正式版走，beta 只做快速验证。
+#
+# 为什么单开一条流水线而不并进 release.yml：
+#   - armv7 是兜底包（老设备 / 32 位设备），不该让 release.yml 的正式版发布多等一轮 32 位构建；
+#     两条流水线并行跑，arm64 正式版不会被 armv7 拖慢。
+#   - 两个包的构建环境不同（NDK 26.3 vs 26.1、rust 目标不同），分开更好排错。
+#   - 同一条 Release 里靠附件名区分 ABI（-arm64- / -armv7-），应用内更新按本机 arch 挑包。
+#
+# 与 release.yml 的对齐点：keystore 用同一套 secrets，assets 同步与打包方式一致，
+# 只把 ABI 换成 armeabi-v7a、把 16 KB 页对齐去掉（32 位 ARM 设备是 4 KB 页）。
+#
+# 原生库来源：
+#   libnode.so / libc++_shared.so / libffmpeg.so（含 node 头文件）打成
+#   android-armv7-prebuilt-v1.tar.gz 挂在 release 的 android-armv7-prebuilt-v1 tag 下，
+#   与 arm64 的 android-node-prebuilt-v1 一个套路，下载后校验 sha256。
+#   libwempkg-node.so 每次用仓库里的 src/main/jni/shim.cpp 现场编译；
+#   librusttex.so 每次用 rust/tex-cli 现场编（armv7-linux-androideabi），保证跟主线一致。
+#
+# 重新生成预编译包：bash tools/pack-armv7-prebuilt.sh <三个 .so 所在目录> <node 头文件目录>
+on:
+  push:
+    # 只认正式版发版 tag（v1.2.3）。beta tag（v1.2.3-beta.1）不出 armv7：
+    # 32 位包是兜底用途，跟着正式版走就行，beta 要的是快速验证
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: 是否把产物传进对应版本的 Release
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+# 同一版本只跑一个；重复触发（手动 + tag）时后来者取消前者
+concurrency:
+  group: armv7-${{ github.ref_name }}
+  cancel-in-progress: true
+
+env:
+  ABI: armeabi-v7a
+  # 26.3 是 armv7 shim 与 libc++_shared 已经验证过的 NDK；arm64 流水线用的是 26.1，两条互不影响
+  ANDROID_NDK_VERSION: '26.3.11579264'
+  ANDROID_BUILD_TOOLS: '35.0.0'
+  PREBUILT_TAG: android-armv7-prebuilt-v1
+  PREBUILT_FILE: android-armv7-prebuilt-v1.tar.gz
+  PREBUILT_SHA256: 6c858f8accb5a05baf037a125e0d8d8fb7b34fcb26945bf27341640221c6579d
+
+jobs:
+  armv7:
+    name: armv7 APK
+    runs-on: ubuntu-latest
+    # beta 版本不出 armv7；-armv7 后缀的历史 tag 也挡掉（老的预发布不需要重建）
+    if: ${{ github.event_name != 'push' || (!contains(github.ref_name, '-beta.') && !endsWith(github.ref_name, '-armv7')) }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: npm
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Resolve version (tag 是唯一来源)
+        run: |
+          set -e
+          if [ "${{ github.event_name }}" = "push" ]; then
+            V="${GITHUB_REF_NAME#v}"
+          else
+            # 手动触发且没落在 tag 上时，只能信仓库里的 package.json
+            V=$(node -p "require('./package.json').version")
+          fi
+          # 以前这一步是「tag 必须等于 package.json，否则报错退出」，等于每发一版都得先手改
+          # package.json，忘了直接红（历史上那些 bump package.json 的 commit 都是为它）。
+          # 改成反着来：tag 说了算，写进 package.json 放到 Sync 之前做（见下面那一步）。
+          if [ "${{ github.event_name }}" = "push" ]; then
+            P=$(node -p "require('./package.json').version")
+            [ "$P" = "$V" ] || echo "::notice::tag 是 $V，仓库里的 package.json 是 $P，用 tag 覆盖"
+          fi
+          # versionName 与 arm64 保持一致（不带 -armv7）：两个包是同一个版本、同一个 Release，
+          # 32/64 位靠附件名区分，不靠 versionName
+          echo "VERSION=$V" >> "$GITHUB_ENV"
+          echo "APP_VERSION=${V}" >> "$GITHUB_ENV"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "PUBLISH=${{ inputs.publish }}" >> "$GITHUB_ENV"
+          else
+            echo "PUBLISH=true" >> "$GITHUB_ENV"
+          fi
+          echo "armv7: version=$V appVersion=${V}"
+
+      - name: Install NDK & build-tools
+        run: |
+          SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f | head -1)
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          "$SDKMANAGER" "ndk;${ANDROID_NDK_VERSION}" "build-tools;${ANDROID_BUILD_TOOLS}" "platforms;android-36"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Cache armv7 prebuilt
+        uses: actions/cache@v5
+        with:
+          path: .cache/armv7-prebuilt
+          key: armv7-prebuilt-v1-${{ runner.os }}
+
+      - name: Fetch armv7 prebuilt native libs
+        run: |
+          set -e
+          mkdir -p .cache/armv7-prebuilt
+          # abi 子目录要自己建：仓库里只提交了 arm64-v8a 的占位，armeabi-v7a 目录本地是脚本现场建的
+          mkdir -p "android/app/src/main/jniLibs/${ABI}"
+          if [ ! -s ".cache/armv7-prebuilt/${PREBUILT_FILE}" ]; then
+            curl -L --retry 3 -o ".cache/armv7-prebuilt/${PREBUILT_FILE}" \
+              "https://github.com/MacroCN/we-mpkg-rs/releases/download/${PREBUILT_TAG}/${PREBUILT_FILE}"
+          fi
+          # 校验和始终跑一遍：缓存里的文件被污染也能当场发现
+          echo "${PREBUILT_SHA256}  .cache/armv7-prebuilt/${PREBUILT_FILE}" | sha256sum -c -
+          rm -rf .cache/armv7-prebuilt/vendor
+          mkdir -p .cache/armv7-prebuilt/vendor
+          tar -xzf ".cache/armv7-prebuilt/${PREBUILT_FILE}" -C .cache/armv7-prebuilt/vendor
+          for lib in libnode.so libc++_shared.so libffmpeg.so; do
+            cp ".cache/armv7-prebuilt/vendor/${ABI}/${lib}" "android/app/src/main/jniLibs/${ABI}/${lib}"
+          done
+          ls -lh "android/app/src/main/jniLibs/${ABI}"
+
+      - name: Compile JNI shim (armv7a)
+        run: |
+          set -e
+          TOOLCHAIN="$ANDROID_HOME/ndk/${ANDROID_NDK_VERSION}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          JNI="android/app/src/main/jniLibs/${ABI}"
+          "$TOOLCHAIN/armv7a-linux-androideabi24-clang++" \
+            -shared -fPIC -O2 -std=c++17 \
+            -I .cache/armv7-prebuilt/vendor/include/node \
+            android/app/src/main/jni/shim.cpp \
+            -o "$JNI/libwempkg-node.so" \
+            -L "$JNI" -lnode -llog -landroid
+          # 32 位 ELF 自检：错架构的库打进 APK 只会在安装时炸，这里提前拦住
+          "$TOOLCHAIN/llvm-readelf" -h "$JNI/libwempkg-node.so" | grep -E 'Class:|Machine:'
+          ls -lh "$JNI/libwempkg-node.so"
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust/tex-cli
+          shared-key: tex-cli-android-armv7
+
+      - name: Build rust-tex (android armv7)
+        run: |
+          set -e
+          rustup target add armv7-linux-androideabi
+          TOOLCHAIN="$ANDROID_HOME/ndk/${ANDROID_NDK_VERSION}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER="$TOOLCHAIN/armv7a-linux-androideabi24-clang"
+          export CC_armv7_linux_androideabi="$TOOLCHAIN/armv7a-linux-androideabi24-clang"
+          export AR_armv7_linux_androideabi="$TOOLCHAIN/llvm-ar"
+          cargo build --release --target armv7-linux-androideabi --manifest-path rust/tex-cli/Cargo.toml
+          cp rust/tex-cli/target/armv7-linux-androideabi/release/rust-tex \
+            "android/app/src/main/jniLibs/${ABI}/librusttex.so"
+          file "android/app/src/main/jniLibs/${ABI}/librusttex.so"
+          ls -lh "android/app/src/main/jniLibs/${ABI}/librusttex.so"
+
+      # 打包前把 tag 版本写进 package.json：assets 里那份会被 pack.js / update.js 读到，
+      # 必须是本次发版的号；放在 npm ci 之后、Sync 之前，不干扰依赖安装。
+      - name: Stamp version into package.json
+        run: node tools/stamp-version.js "${VERSION}"
+
+      - name: Sync JS project into assets
+        run: |
+          set -e
+          ASSETS=android/app/src/main/assets/nodejs-project
+          rm -rf "$ASSETS"
+          mkdir -p "$ASSETS"
+          cp -R bin src package.json "$ASSETS"/
+          cp -R node_modules "$ASSETS"/node_modules
+          find "$ASSETS" -name '*.gz' -delete
+          node tools/prune-node-modules.js "$ASSETS/node_modules"
+          node tools/make-assets-bundle.js "$ASSETS"
+          du -sh android/app/src/main/assets
+
+      - name: Write local.properties
+        run: echo "sdk.dir=$ANDROID_HOME" > android/local.properties
+
+      - uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '8.14.8'
+
+      # 只出 armeabi-v7a：-Pabis 是 build.gradle 里的注入点，默认仍是 arm64-v8a
+      - name: Gradle assembleRelease (armv7)
+        run: |
+          gradle -p android assembleRelease --no-daemon --console=plain \
+            -Pabis=${ABI} -PappVersionName=${APP_VERSION}
+
+      - name: Sign with release key
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          set -e
+          mkdir -p output dist
+          APK=$(find android/app/build/outputs/apk/release -name '*.apk' | head -1)
+          echo "raw apk: $APK"
+          # 32 位 ARM 设备是 4 KB 页，不需要 zipalign -P 16；直接签名
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > output/release.keystore
+          APKSIGNER="$ANDROID_HOME/build-tools/${ANDROID_BUILD_TOOLS}/apksigner"
+          "$APKSIGNER" sign --ks output/release.keystore \
+            --ks-pass "pass:$ANDROID_KEYSTORE_PASSWORD" \
+            --key-pass "pass:$ANDROID_KEY_PASSWORD" \
+            --ks-key-alias "$ANDROID_KEY_ALIAS" \
+            --out "dist/we-mpkg-rs-android-armv7-${VERSION}.apk" "$APK"
+          # 装机前先把 ABI 和原生库点名一遍，少一个都在这报错
+          unzip -l "dist/we-mpkg-rs-android-armv7-${VERSION}.apk" | grep -E "lib/${ABI}/" 
+          for lib in libnode.so libc++_shared.so libffmpeg.so librusttex.so libwempkg-node.so; do
+            unzip -l "dist/we-mpkg-rs-android-armv7-${VERSION}.apk" | grep -q "lib/${ABI}/${lib}" \
+              || { echo "::error::APK 缺少 lib/${ABI}/${lib}"; exit 1; }
+          done
+          if unzip -l "dist/we-mpkg-rs-android-armv7-${VERSION}.apk" | grep -qE 'lib/(arm64-v8a|x86)'; then
+            echo "::error::APK 里混进了非 armv7 的 ABI"; exit 1
+          fi
+          ls -lh "dist/we-mpkg-rs-android-armv7-${VERSION}.apk"
+          # apksigner 顺手会在旁边留一个 .idsig（v4 签名，增量安装用），Release 上不需要它
+          rm -f "dist/we-mpkg-rs-android-armv7-${VERSION}.apk.idsig"
+          # 旁路 sha256：按命名规则猜直链的客户端拿不到 API 的 digest，只能捡这个文件比对
+          ( cd dist && sha256sum "we-mpkg-rs-android-armv7-${VERSION}.apk" > "we-mpkg-rs-android-armv7-${VERSION}.apk.sha256" )
+          cat "dist/we-mpkg-rs-android-armv7-${VERSION}.apk.sha256"
+
+      # Release 挂了也还能从 Actions 产物里把包捡回来
+      - uses: actions/upload-artifact@v7
+        with:
+          name: android-armv7
+          if-no-files-found: error
+          path: dist/we-mpkg-rs-android-armv7-*
+
+      # 附件挂在 arm64 那条 Release 上（同一个 tag），不另开预发布。
+      # 两条流水线并发，靠「等 Release 出现」避开同时创建同一个 tag 的 422：
+      # 每 15s 查一次，最多等 15 分钟；arm64 那条挂了就自己建一个极简 Release 兜底。
+      - name: Upload armv7 APK into versioned release
+        if: ${{ env.PUBLISH == 'true' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          TAG="v${VERSION}"
+          FOUND=""
+          for i in $(seq 1 60); do
+            if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+              FOUND=1
+              echo "release $TAG 已存在（第 ${i} 次探测）"
+              break
+            fi
+            sleep 15
+          done
+          if [ -n "$FOUND" ]; then
+            gh release upload "$TAG" dist/we-mpkg-rs-android-armv7-*.apk dist/we-mpkg-rs-android-armv7-*.apk.sha256 \
+              --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            echo "::warning::等不到 release $TAG，自己建一个兜底"
+            PRERELEASE=""
+            case "$VERSION" in *-*) PRERELEASE="--prerelease" ;; esac
+            gh release create "$TAG" dist/we-mpkg-rs-android-armv7-*.apk dist/we-mpkg-rs-android-armv7-*.apk.sha256 \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "we-mpkg-rs $VERSION" \
+              --notes "we-mpkg-rs $VERSION（armv7 兜底包，自动构建 @ ${GITHUB_SHA:0:8}）" \
+              $PRERELEASE
+          fi
+          # 复核：附件和它的 .sha256 都真的挂上，且名字就是 armv7 那个
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets \
+            -q '.assets[].name' | tee /dev/stderr | grep -q "we-mpkg-rs-android-armv7-${VERSION}.apk" \
+            || { echo "::error::Release $TAG 里没有 armv7 附件"; exit 1; }
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets \
+            -q '.assets[].name' | grep -q "we-mpkg-rs-android-armv7-${VERSION}.apk.sha256" \
+            || { echo "::error::Release $TAG 里没有 armv7 的 .sha256"; exit 1; }

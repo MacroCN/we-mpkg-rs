@@ -1,0 +1,1088 @@
+'use strict';
+/**
+ * Web 界面后端：浏览 / 详情 / 下载任务队列 / 成品下载
+ */
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const { URL } = require('url');
+const configMod = require('./config');
+const { config, ensureDirs } = configMod;
+const workshop = require('./workshop');
+const logsafe = require('./logsafe');
+
+/**
+ * packjob 会连带拉 pack / tex / video / shadercompat / convertplan（合计约 250KB JS），
+ * 而 serve 首屏（启动 → 列表）用不到它们。改成就用到时才 require，冷启动少解析一大坨模块。
+ */
+let packjobMod = null;
+function getPackJob() {
+  if (!packjobMod) packjobMod = require('./packjob');
+  return packjobMod;
+}
+/**
+ * 引擎名与 packjob.activeEngine() 保持一致（那边目前是常量 'steamjs'）。
+ * 这个字段只是回报给界面用的，没必要为了它把 packjob 整包拉进来。
+ */
+const ENGINE_NAME = 'steamjs';
+
+/**
+ * 工坊列表一次请求最多让界面等多久。
+ *
+ * workshop.browse 可能串行翻多页 / 跑多个标签组合，单次 20s 的 timeout 加起来
+ * 会拖到一分半以上；缓存列表已经先铺在屏幕上时，后台刷新不该把用户卡这么久。
+ * 到点回 504，客户端会保留旧列表并显示“刷新失败，显示的是上次结果”。
+ */
+const BROWSE_DEADLINE_MS = 25_000;
+
+const dlhub = require('./dlhub');
+const cdn = require('./cdn');
+const guard = require('./guard');
+const { json, readBody, withDeadline } = require('./http-util');
+const safeEqual = guard.safeEqual;
+
+function redactProxy(raw) {
+  if (!raw) return '';
+  return String(raw).split(';').map((entry) => {
+    const eq = entry.indexOf('=');
+    const prefix = eq > 0 && /^[a-z][a-z0-9+.-]*=$/i.test(entry.slice(0, eq + 1))
+      ? entry.slice(0, eq + 1)
+      : '';
+    const endpoint = entry.slice(prefix.length).trim();
+    try {
+      const url = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(endpoint) ? endpoint : `http://${endpoint}`);
+      return `${prefix}${url.host || '已配置'}`;
+    } catch {
+      return prefix ? `${prefix}已配置` : '已配置';
+    }
+  }).join(';');
+}
+
+// 回环判定统一走 guard，避免两处正则各写一份（原来 :51 带 $、:413 不带，::1 的扩展形式判断不一致）
+const isLoopbackAddress = guard.isLoopbackAddress;
+
+function requestToken(req, u) {
+  // 本机 ui-token 走这个头；远程模式也允许 query/cookie/Bearer
+  const ui = String(req.headers['x-wempkg-ui'] || '').trim();
+  if (ui) return ui;
+  const auth = String(req.headers.authorization || '');
+  const bearer = /^Bearer\s+(.+)$/i.exec(auth);
+  if (bearer) return bearer[1].trim();
+  const cookie = String(req.headers.cookie || '');
+  const hit = /(?:^|;\s*)we_mpkg_token=([^;]+)/.exec(cookie);
+  if (hit) {
+    try {
+      return decodeURIComponent(hit[1]);
+    } catch {
+      // 畸形转义（%ZZ）不该把 401 变成 500，按「没有令牌」处理
+      return '';
+    }
+  }
+  return u.searchParams.get('token') || '';
+}
+
+/**
+ * 本机请求直接放行；局域网/远程请求必须带令牌。
+ * 同时拒绝跨站写请求，防止任意网页通过表单/简单 POST 操控本地服务。
+ * @returns {boolean} true 表示已经响应并应结束
+ */
+function guardRequest(req, res, u, pn) {
+  // Host 白名单：DNS rebinding 下 Origin 可以和 Host 完全相同，只有 Host 本身能判断。
+  // 本机服务只认 localhost / IP 字面量（远程模式的局域网 IP 也是 IP 字面量，照样能进）。
+  const hc = guard.checkHost(req.headers.host);
+  if (!hc.ok) {
+    if (pn.startsWith('/api/')) json(res, 403, { error: `拒绝请求：${hc.reason}` });
+    else {
+      res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end(`拒绝请求：${hc.reason}`);
+    }
+    return true;
+  }
+  const remote = !isLoopbackAddress(req.socket && req.socket.remoteAddress);
+  if (remote) {
+    if (!config.REMOTE_TOKEN) {
+      json(res, 403, { error: '远程访问未启用：请先设置 WE_MPKG_TOKEN，再设置 WE_MPKG_HOST' });
+      return true;
+    }
+    if (!safeEqual(requestToken(req, u), config.REMOTE_TOKEN)) {
+      if (pn.startsWith('/api/')) json(res, 401, { error: '访问令牌无效' });
+      else { res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' }); res.end('访问令牌无效'); }
+      return true;
+    }
+    if (u.searchParams.get('token')) {
+      res.setHeader('Set-Cookie',
+        `we_mpkg_token=${encodeURIComponent(config.REMOTE_TOKEN)}; HttpOnly; SameSite=Strict; Path=/; Max-Age=31536000`);
+    }
+  } else if (UI_TOKEN && !(pn === '/api/ping' && req.method === 'GET')) {
+    // 本机请求也要口令：同机其它 App 能连上 127.0.0.1，但没有 App 私有目录里的 token。
+    // /api/ping 只回 ok，用于启动探测，不暴露任何数据。
+    if (!safeEqual(requestToken(req, u), UI_TOKEN)) {
+      if (pn.startsWith('/api/')) json(res, 401, { error: '本机访问口令无效' });
+      else { res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' }); res.end('本机访问口令无效'); }
+      return true;
+    }
+  }
+  if (req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'OPTIONS') {
+    const origin = req.headers.origin;
+    if (origin) {
+      let originHost = '';
+      try { originHost = new URL(origin).host; } catch { /* invalid */ }
+      if (!originHost || originHost !== req.headers.host) {
+        json(res, 403, { error: '拒绝跨站写入' });
+        return true;
+      }
+    }
+    const site = req.headers['sec-fetch-site'];
+    if (site && site !== 'same-origin' && site !== 'none') {
+      json(res, 403, { error: '拒绝跨站写入' });
+      return true;
+    }
+  }
+  // 写请求必须是 application/json：text/plain 属于「简单请求」，不触发预检，
+  // 只有服务端能拦（guard.jsonBodyOk 已对空 body 的 POST 放行，pause/shutdown 不受影响）
+  if (pn.startsWith('/api/') && !guard.jsonBodyOk(req)) {
+    json(res, 415, { error: '写请求必须使用 application/json' });
+    return true;
+  }
+  return false;
+}
+
+/** CDN 测速状态（页面轮询用） */
+let cdnTestState = { state: 'idle', startedAt: 0, finishedAt: 0, error: null, progress: null, network: null };
+
+/**
+ * 启动时预热社区站登录的任务。
+ *
+ * 社区站登录和 CDN 测速都会用同一个 Steam refresh token 各建一条 CM 会话；
+ * 以前两者在 start() 里并发执行，Steam 会互踢（LogonSessionReplaced），
+ * Android 上曾在会话被替换/清理时触发 Node native SIGSEGV。
+ * 测速前统一等这个任务结束，保证同一个 token 不会同时 logOn 两次。
+ */
+let webLoginTask = null;
+
+function prewarmWebLogin() {
+  if (!webLoginTask) {
+    webLoginTask = (async () => {
+      try {
+        const webcookie = require('./webcookie');
+        const c = await webcookie.getLoginCookie({ onLog: (m) => console.log(`  ${m}`) });
+        if (c && c.cookie) {
+          require('./net').setLoginCookie(c.cookie);
+          console.log(`  社区站登录态就绪：${logsafe.account(c.accountName || c.steamId)}（创意工坊按账号内容返回）`);
+        } else {
+          console.log('  社区站登录态：未启用（按匿名范围抓取，条目会比客户端少）');
+        }
+      } catch {
+        // 保持匿名态；这里必须吞掉异常，否则 webLoginTask 变成 rejected，所有测速都会被拖死
+      }
+    })();
+  }
+  return webLoginTask;
+}
+
+/** 下载中心在跑就直接问它要（复用它的 CM 连接），否则本进程临时连一次 */
+async function runCdnTest() {
+  if (cdnTestState.state === 'running') return cdnTestState;
+  // 手动测速也可能在启动预热期间被点击：先等社区站登录结束，避免两条 CM 会话互踢。
+  if (webLoginTask) await webLoginTask;
+  // 等待期间可能已经有另一个测速请求把状态置为 running，重新检查一次。
+  if (cdnTestState.state === 'running') return cdnTestState;
+  const steamjs = require('./steamjs');
+  const token = steamjs.readToken();
+  if (!token || !token.refreshToken) throw new Error('还没有登录 Steam，无法测速');
+  cdnTestState = { state: 'running', startedAt: Date.now(), finishedAt: 0, error: null, progress: null, network: cdn.networkInfo() };
+  try {
+    let data = null;
+    const alive = await dlhub.pingHub(HUB_PORT, 800);
+    if (alive) {
+      if ((alive.running || 0) > 0) throw new Error('有下载任务正在跑，等它结束再测速（同一个账号不能同时开两条 CM 会话）');
+      try {
+        const r = await dlhub.hubJson(HUB_PORT, 'POST', '/api/hub/cdn/test', {}, 120000);
+        if (r.status === 200 && r.body && r.body.ok !== false) data = r.body;
+        // 404 = 老版本下载中心还没有这个接口，下面退回本进程测
+      } catch { /* 退回本进程 */ }
+    }
+    if (!data) {
+      const client = await steamjs.connect(token.refreshToken, { onLog: () => {} });
+      try {
+        data = await cdn.testRanking(client, {
+          onProgress: (p) => { cdnTestState.progress = p; },
+        });
+      } finally {
+        try { client.logOff(); } catch { /* ignore */ }
+        cdn.releaseIdleSockets();
+      }
+    }
+    cdnTestState = {
+      state: 'done',
+      startedAt: cdnTestState.startedAt,
+      finishedAt: Date.now(),
+      error: null,
+      progress: null,
+      testedAt: data.testedAt,
+      geo: data.geo,
+      network: data.network || cdn.networkInfo(),
+      servers: data.servers,
+    };
+    return cdnTestState;
+  } catch (e) {
+    cdnTestState = { state: 'error', startedAt: cdnTestState.startedAt, finishedAt: Date.now(), error: e.message, progress: null };
+    throw e;
+  }
+}
+
+/** 当前的节点排序：优先当前网络的内存测速结果，其次当前网络的磁盘缓存 */
+function currentRanking() {
+  const nowNet = cdn.networkInfo();
+  if (cdnTestState.servers && cdnTestState.network && cdnTestState.network.key === nowNet.key) {
+    return {
+      testedAt: cdnTestState.testedAt,
+      geo: cdnTestState.geo,
+      network: cdnTestState.network,
+      servers: cdnTestState.servers,
+    };
+  }
+  const cached = cdn.loadCached();
+  return cached
+    ? { testedAt: cached.testedAt, geo: cached.geo, network: cached.network || nowNet, servers: cached.servers }
+    : { testedAt: 0, geo: null, network: nowNet, servers: [] };
+}
+
+/** 手机端登录会话状态（/api/login/*） */
+let pendingLogin = null;
+/** 账号密码登录时保留的 LoginSession（提交 Steam Guard 验证码要用） */
+let pendingSession = null;
+/** 下载中心端口（按需拉起，见 dlhub.ensureHub） */
+const HUB_PORT = dlhub.DEFAULT_PORT;
+/** 已解析出来的下载中心地址（懒加载） */
+let hubReady = null;
+/** 主界面实际监听端口：下载中心页面要靠它拼链接（不能写死 3090） */
+let mainPort = config.PORT;
+/**
+ * 本机接口的共享口令。只在安卓壳带 --ui-auth 启动时启用：
+ * 桌面 `npm start` 没有这个参数，行为保持不变。
+ * 启动时读入内存，运行中 token 文件被删也不降级。
+ */
+let UI_TOKEN = '';
+
+/** 确保下载中心进程在跑；安卓端退回进程内 */
+async function hub() {
+  if (hubReady) {
+    const alive = await dlhub.pingHub(hubReady.port, 1500);
+    if (alive) return hubReady;
+    hubReady = null;
+  }
+  hubReady = await dlhub.ensureHub({ port: HUB_PORT, mainPort, logger: (m) => console.log(`  ${m}`) });
+  return hubReady;
+}
+
+
+/**
+ * 读并解析 JSON 请求体。畸形 JSON 抛 400 级错误（外层统一回 400），不再落到兜底的 500。
+ * @param {import('http').IncomingMessage} req
+ * @param {object} fallback 空 body 时返回的默认值
+ */
+async function readJsonBody(req, fallback = {}) {
+  const raw = await readBody(req);
+  if (!raw || !String(raw).trim()) return fallback;
+  try {
+    return JSON.parse(raw);
+  } catch (e) {
+    const err = new Error(`请求体不是合法 JSON：${e.message}`);
+    err.statusCode = 400;
+    err.code = 'BAD_JSON';
+    throw err;
+  }
+}
+
+/**
+ * 3.2 起网页界面（public/）整体下线：这个端口只提供 /api/*，浏览器直接访问根路径给一句说明。
+ * 安卓端界面是 Compose，PC 端只走 CLI，不再有浏览器 UI。
+ */
+function noUi(res) {
+  return json(res, 404, {
+    error: 'web 界面已移除（3.2 起）',
+    hint: '这个端口只提供 /api/*；打包请用 node bin/wempkg.js 的命令行参数',
+  });
+}
+
+/** 登录 / 换账号后重新取一次社区站登录态（旧 cookie 属于旧账号，必须作废） */
+function refreshWebLogin() {
+  try {
+    require('./webcookie').clear();
+    workshop.resetWebLogin();
+    workshop.ensureWebLogin((m) => console.log(`  ${m}`));
+  } catch { /* ignore */ }
+}
+
+const server = http.createServer(async (req, res) => {
+  const u = new URL(req.url, 'http://localhost');
+  const pn = u.pathname;
+  try {
+    if (guardRequest(req, res, u, pn)) return;
+    // 启动探测：只证明端口通了，不带任何业务数据；不要求 token，否则 App 首次冷启动
+    // 在 ui-token 还没读出来时会一直探测失败。带 nonce 时额外回 HMAC proof，让 App
+    // 确认对端不是同机恶意 App 伪造的 /api/ping。
+    if (pn === '/api/ping' && req.method === 'GET') {
+      const nonce = String(u.searchParams.get('nonce') || '').trim().slice(0, 128);
+      if (nonce && UI_TOKEN) {
+        return json(res, 200, {
+          ok: true,
+          nonce,
+          proof: require('./ping-auth').proof(UI_TOKEN, nonce),
+        });
+      }
+      return json(res, 200, { ok: true });
+    }
+    if (pn === '/api/filters') {
+      try {
+        // 有磁盘/内存缓存就先给旧的（stale=1），后台自己刷新；前端稍后再拉一次即可拿新分组
+        const st = await workshop.getFiltersState({ force: u.searchParams.get('force') === '1' });
+        // labels 是官方中英对照（只用于显示），拿不到就返回 null，前端会退回内置词表
+        return json(res, 200, {
+          groups: st.groups,
+          labels: workshop.getFilterLabels(),
+          stale: !!st.stale,
+          updatedAt: st.at || null,
+        });
+      } catch (e) {
+        // 刷新失败但手里还有旧分组（手动重试、或首次并发失败）：宁可给旧的，也别让筛选器整块空掉
+        const old = workshop.getFiltersCached();
+        if (old) {
+          return json(res, 200, {
+            groups: old.groups,
+            labels: old.labels,
+            stale: true,
+            updatedAt: old.at || null,
+            warning: `筛选条件刷新失败：${e.message}`,
+          });
+        }
+        return json(res, 502, { error: `筛选条件拉取失败：${e.message}` });
+      }
+    }
+    if (pn === '/api/settings') {
+      if (req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const out = {};
+        try {
+          if (body.outputDir !== undefined) {
+            // 改输出目录会影响成品落点和清理范围，安卓端要求带 App 侧口令：
+            // 该口令只存在于应用私有目录，其它本机进程拿不到（桌面端没有文件即不校验）。
+            const need = configMod.uiToken();
+            if (need && !safeEqual(String(req.headers['x-wempkg-ui'] || '').trim(), need)) {
+              return json(res, 403, { ok: false, error: '修改输出目录需要 App 端确认' });
+            }
+            out.outputDir = configMod.setOutputDir(body.outputDir);
+          }
+          if (body.proxy !== undefined) {
+            out.proxy = redactProxy(configMod.setProxy(body.proxy));
+            // 已连接的 Steam 客户端还带着旧代理，下次下载前重建
+            try { getPackJob().resetSharedClient(); } catch { /* ignore */ }
+          }
+          if (body.githubMirrors !== undefined) {
+            out.githubMirrors = configMod.setGithubMirrors(body.githubMirrors);
+            // 下一次检查必须重新解析附件候选，不能沿用旧加速地址的缓存
+            try { require('./update').clearCache(); } catch { /* ignore */ }
+          }
+          return json(res, 200, Object.assign({ ok: true }, out));
+        } catch (e) {
+          return json(res, 400, { ok: false, error: e.message });
+        }
+      }
+      const steamjs = require('./steamjs');
+      const token = steamjs.readToken();
+      return json(res, 200, {
+        outputDir: config.OUTPUT_DIR,
+        defaultOutputDir: configMod.DEFAULT_OUTPUT_DIR,
+        proxy: redactProxy(config.PROXY),
+        // 留空 = 跟随系统：安卓读外壳写的 net.json（系统代理/VPN），其它平台是环境变量/注册表
+        defaultProxy: redactProxy(configMod.effectiveProxy()),
+        systemNet: configMod.systemNetInfo(),
+        // 更新包下载加速：空数组表示使用内置模板，effective 是本次真正会用的顺序
+        githubMirrors: Array.isArray(config.GITHUB_MIRRORS) ? config.GITHUB_MIRRORS : [],
+        defaultGithubMirrors: configMod.DEFAULT_GITHUB_MIRRORS,
+        effectiveGithubMirrors: configMod.effectiveGithubMirrors(),
+        accountName: token ? token.accountName || null : null,
+        hasToken: !!token,
+        platform: `${process.platform}/${process.arch}`,
+        engine: ENGINE_NAME || 'none',
+      });
+    }
+    // 只走指定代理做一次连通性测试（不等同于“下载时先直连再回退”）
+    if (pn === '/api/proxy/test' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      try {
+        const r = await require('./net').testProxy(body.proxy || configMod.effectiveProxy(), undefined, 10000);
+        return json(res, 200, { ok: true, status: r.status, ms: r.ms });
+      } catch (e) {
+        return json(res, 200, { ok: false, error: e.message });
+      }
+    }
+    // 手机端免扫码登录：把 Steam 扫码地址交给手机上的 Steam App 确认
+    if (pn === '/api/login/start' && req.method === 'POST') {
+      const steamjs = require('./steamjs');
+      try {
+        const { session, url } = await steamjs.createQrSession();
+        pendingLogin = { state: 'pending', url, error: null, accountName: null };
+        steamjs.awaitQrSession(session).then((r) => {
+          pendingLogin = { state: 'done', url, error: null, accountName: r.accountName };
+          refreshWebLogin();
+        }).catch((e) => {
+          pendingLogin = { state: 'failed', url, error: require('./errors').humanizeMessage(e), accountName: null };
+        });
+        return json(res, 200, { ok: true, url });
+      } catch (e) {
+        return json(res, 500, { ok: false, error: require('./errors').humanizeMessage(e) });
+      }
+    }
+    // 账号密码登录（手机上没有第二块屏幕可扫二维码时的备选）
+    if (pn === '/api/login/credentials' && req.method === 'POST') {
+      const steamjs = require('./steamjs');
+      let body;
+      body = await readJsonBody(req);
+      try {
+        const { session, needsCode, codeType } = await steamjs.createPasswordSession({
+          user: String(body.accountName || '').trim(),
+          pass: String(body.password || ''),
+        });
+        pendingSession = session;
+        pendingLogin = {
+          state: needsCode ? 'needCode' : 'pending',
+          error: null,
+          accountName: body.accountName || null,
+          codeType: codeType || null,
+        };
+        session.on('authenticated', () => {
+          try {
+            const r = steamjs.finishSession(session, body.accountName);
+            pendingLogin = { state: 'done', error: null, accountName: r.accountName, codeType: null };
+            refreshWebLogin();
+          } catch (e) {
+            pendingLogin = { state: 'failed', error: require('./errors').humanizeMessage(e), accountName: null, codeType: null };
+          }
+          pendingSession = null;
+        });
+        session.on('error', (e) => {
+          pendingLogin = { state: 'failed', error: require('./errors').humanizeMessage(e), accountName: null, codeType: null };
+          pendingSession = null;
+        });
+        session.on('timeout', () => {
+          pendingLogin = { state: 'failed', error: '登录超时，请重试', accountName: null, codeType: null };
+          pendingSession = null;
+        });
+        return json(res, 200, { ok: true, state: pendingLogin.state, codeType: codeType || null });
+      } catch (e) {
+        pendingLogin = { state: 'failed', error: require('./errors').humanizeMessage(e), accountName: null, codeType: null };
+        return json(res, 200, { ok: false, error: require('./errors').humanizeMessage(e) });
+      }
+    }
+    if (pn === '/api/login/code' && req.method === 'POST') {
+      let body;
+      body = await readJsonBody(req);
+      if (!pendingSession) return json(res, 400, { ok: false, error: '没有进行中的登录' });
+      try {
+        await pendingSession.submitSteamGuardCode(String(body.code || '').trim());
+        pendingLogin = { state: 'pending', error: null, accountName: pendingLogin && pendingLogin.accountName, codeType: null };
+        return json(res, 200, { ok: true });
+      } catch (e) {
+        return json(res, 200, { ok: false, error: require('./errors').humanizeMessage(e) });
+      }
+    }
+    /**
+     * 导入电脑端 `steamjs token` 输出的 Base64 凭据。
+     * 单一写入方：解析后交给 steamjs.saveToken → securestore.writeJson 加密落盘，
+     * 与扫码/密码登录走同一条加密通道，避免明文与密文两种格式并存。
+     */
+    if (pn === '/api/login/import-token' && req.method === 'POST') {
+      // 这个接口能换掉整台设备的登录态，和「改输出目录」同级：
+      // 本机要求 App 侧口令（.cache/ui-token），其它本机进程拿不到。
+      const need = configMod.uiToken();
+      if (need && !safeEqual(String(req.headers['x-wempkg-ui'] || '').trim(), need)) {
+        return json(res, 403, { ok: false, error: '导入凭据需要 App 端确认' });
+      }
+      let body;
+      try {
+        body = await readJsonBody(req);
+      } catch (e) {
+        return json(res, 400, { ok: false, error: `请求体不是合法 JSON：${e.message}` });
+      }
+      let parsed;
+      try {
+        parsed = require('./tokenimport').decodeTokenBlob(body.blob);
+      } catch (e) {
+        return json(res, 400, { ok: false, error: e.message });
+      }
+      try {
+        const steamjs = require('./steamjs');
+        // replace: true —— 换账号时不能继承旧账号名，否则界面会显示「旧名字 + 新 token」
+        steamjs.saveToken(
+          { refreshToken: parsed.refreshToken, accountName: parsed.accountName },
+          { replace: true },
+        );
+        // 与扫码/密码登录一致：换账号后旧社区站 cookie 作废（内部是异步，不阻塞响应）
+        refreshWebLogin();
+        return json(res, 200, { ok: true, accountName: parsed.accountName || null });
+      } catch (e) {
+        return json(res, 500, { ok: false, error: require('./errors').humanizeMessage(e) });
+      }
+    }
+    if (pn === '/api/login/status') {
+      const steamjs = require('./steamjs');
+      const token = steamjs.readToken();
+      const hasToken = !!(token && token.refreshToken);
+      // 没有进行中的登录时以磁盘上的凭据为准：页面刚打开、服务重启过、或登录很快就完成
+      // 而前端还没开始轮询，这几种情况下 pendingLogin 是 null，不能一律回 idle。
+      if (!pendingLogin) {
+        return json(res, 200, {
+          state: hasToken ? 'done' : 'idle',
+          url: null,
+          accountName: token ? token.accountName : null,
+          hasToken,
+        });
+      }
+      return json(res, 200, Object.assign({ hasToken }, pendingLogin));
+    }
+    if (pn === '/api/logout' && req.method === 'POST') {
+      require('./steamjs').clearToken();
+      require('./webcookie').clear();   // 登录态 cookie 也要一起作废
+      workshop.resetWebLogin();
+      pendingLogin = null;
+      pendingSession = null;
+      return json(res, 200, { ok: true });
+    }
+    // 退出程序：只接受本机（网页/安卓 WebView）发来的关闭请求，避免局域网别人关你的服务
+    if (pn === '/api/shutdown' && req.method === 'POST') {
+      const ra = (req.socket && req.socket.remoteAddress) || '';
+      if (!isLoopbackAddress(ra)) return json(res, 403, { ok: false, error: '只允许本机关闭服务' });
+      json(res, 200, { ok: true });
+      setTimeout(() => {
+        // 显式退出＝整套都停（下载中心也停，队列已落盘，下次启动接着排）
+        dlhub.hubJson(HUB_PORT, 'POST', '/api/hub/shutdown', {}, 2000).catch(() => {});
+        try { server.close(); } catch { /* ignore */ }
+        setTimeout(() => process.exit(0), 600);
+      }, 300);
+      return;
+    }
+    if (pn === '/api/config') {
+      const engine = ENGINE_NAME;
+      const hasToken = (() => {
+        try {
+          const t = require('./steamjs').readToken();
+          return !!(t && t.refreshToken);
+        } catch { return false; }
+      })();
+      return json(res, 200, {
+        appId: config.APP_ID,
+        outputDir: config.OUTPUT_DIR,
+        downloadDir: config.DOWNLOAD_DIR,
+        hasApiKey: !!config.API_KEY,
+        proxy: redactProxy(config.PROXY),
+        platform: `${process.platform}/${process.arch}`,
+        engine: engine || 'none',
+        loggedIn: hasToken,
+        // 社区站登录态：有它网页抓到的条目才是「你账号」的范围（跟客户端一致）
+        webLogin: (() => {
+          try { return require('./webcookie').cachedStatus(); } catch { return { loggedIn: false, fresh: false }; }
+        })(),
+        // 引擎恒定可用（纯 JS）；没登录时仍允许点下载按钮，由前端引导去登录
+        canDownload: true,
+        canDownloadReason: '',
+        version: require('./update').currentVersion(),
+      });
+    }
+    // 自动更新：查 GitHub 最新 Release（默认 6 小时缓存，?force=1 强制刷新）
+    if (pn === '/api/update/check') {
+      try {
+        const data = await require('./update').check({
+          force: u.searchParams.get('force') === '1',
+          channel: u.searchParams.get('channel') || 'stable',
+          current: u.searchParams.get('current') || null,
+        });
+        return json(res, 200, data);
+      } catch (e) {
+        return json(res, 500, { error: e.message });
+      }
+    }
+    if (pn === '/api/cdn/nodes') {
+      const rank = currentRanking();
+      const hosts = (rank.servers || []).map((s) => s.host).filter(Boolean);
+      return json(res, 200, {
+        ...rank,
+        health: cdn.healthSnapshot(hosts),
+        state: cdnTestState.state,
+        error: cdnTestState.error,
+        progress: cdnTestState.progress,
+      });
+    }
+    if (pn === '/api/cdn/test' && req.method === 'POST') {
+      if (cdnTestState.state === 'running') return json(res, 202, { ok: true, running: true });
+      try {
+        const st = await runCdnTest();
+        return json(res, 200, { ok: true, ...st });
+      } catch (e) {
+        return json(res, 500, { ok: false, error: e.message });
+      }
+    }
+    if (pn === '/api/browse') {
+      const tags = (u.searchParams.get('tags') || '').split(',').map((s) => s.trim()).filter(Boolean);
+      // groups：[{ name, tags }]，官方语义的载体（组内或 / 组间与 / 空组不过滤）
+      let groups = null;
+      const rawGroups = u.searchParams.get('groups');
+      if (rawGroups) {
+        try {
+          const parsed = JSON.parse(rawGroups);
+          if (Array.isArray(parsed)) groups = parsed;
+        } catch { groups = null; }
+      }
+      try {
+        const out = await withDeadline(workshop.browse({
+          search: u.searchParams.get('search') || '',
+          sort: u.searchParams.get('sort') || 'trend',
+          tags,
+          groups,
+          page: parseInt(u.searchParams.get('page') || '1', 10),
+          perPage: Math.min(100, parseInt(u.searchParams.get('perPage') || '24', 10)),
+          // pages：一次连续抓多少页（网页模式一页 30 条，客户端是无限滚动，服务端替它把后面的页抓回来）
+          pages: Math.max(1, Math.min(workshop.MAX_DEEP_PAGES, parseInt(u.searchParams.get('pages') || '1', 10))),
+          days: Math.max(0, parseInt(u.searchParams.get('days') || '0', 10)),
+          // 诊断用：anon=1 强制按匿名范围抓（对比「匿名 vs 账号」差多少）
+          anon: u.searchParams.get('anon') === '1',
+        }), BROWSE_DEADLINE_MS, `创意工坊检索超过 ${BROWSE_DEADLINE_MS / 1000} 秒`, 'BROWSE_TIMEOUT');
+        return json(res, 200, out);
+      } catch (e) {
+        // 单次请求的总超时（net 的 totalTimeout）也归到 504，别让前端显示成
+        // “创意工坊检索失败”并清空列表 —— 它手里通常还有上次的缓存。
+        if (e && (e.code === 'BROWSE_TIMEOUT' || e.code === 'ETIMEDOUT_TOTAL' || e.timeout)) {
+          return json(res, 504, {
+            error: `创意工坊检索超时（${BROWSE_DEADLINE_MS / 1000} 秒），已保留上次列表`,
+            hint: 'Steam 社区站当前响应慢或被网络拦截，可以稍后下拉刷新，或在设置页检查代理。',
+          });
+        }
+        return json(res, 502, {
+          error: `创意工坊检索失败：${e.message}`,
+          hint: 'steamcommunity.com 在国内常被阻断。开着 VPN/系统代理时应用会自动跟随（设置页可看检测结果），也可手动填代理地址；或配置 STEAM_API_KEY 走 api.steampowered.com。',
+        });
+      }
+    }
+    if (pn === '/api/item') {
+      let id;
+      try { id = guard.assertItemId(u.searchParams.get('id')); } catch (e) { return json(res, 400, { error: e.message }); }
+      const item = await workshop.getItemDetail(id, { strict: u.searchParams.get('strict') === '1' });
+      return json(res, 200, item);
+    }
+    // 视频壁纸预览：真正的取流在下载中心（共享那条 Steam 连接），这里只做转发。
+    if (pn === '/api/play/close' && req.method === 'POST') {
+      let body = {};
+      try { body = await readJsonBody(req); } catch (e) { return json(res, 400, { error: `请求体不是合法 JSON：${e.message}` }); }
+      let id;
+      try { id = guard.assertItemId(body.id); } catch (e) { return json(res, 400, { error: e.message }); }
+      try {
+        const h = await hub();
+        const r = await dlhub.hubJson(h.port, 'POST', '/api/hub/play/close', { id }, 15000);
+        return json(res, r.status, r.body);
+      } catch (e) {
+        return json(res, 502, { error: `下载中心不可用：${e.message}` });
+      }
+    }
+    if (pn === '/api/play/cache' && req.method === 'GET') {
+      try {
+        const h = await hub();
+        const r = await dlhub.hubJson(h.port, 'GET', '/api/hub/play/cache', undefined, 30000);
+        return json(res, r.status, r.body);
+      } catch (e) {
+        return json(res, 502, { error: `下载中心不可用：${e.message}` });
+      }
+    }
+    if (pn === '/api/play/cache' && req.method === 'POST') {
+      let body = {};
+      try { body = await readJsonBody(req); } catch (e) { return json(res, 400, { error: `请求体不是合法 JSON：${e.message}` }); }
+      try {
+        const h = await hub();
+        const r = await dlhub.hubJson(h.port, 'POST', '/api/hub/play/cache', body, 30000);
+        return json(res, r.status, r.body);
+      } catch (e) {
+        return json(res, 502, { error: `下载中心不可用：${e.message}` });
+      }
+    }
+    if (pn === '/api/play/faststart') {
+      let id;
+      try { id = guard.assertItemId(u.searchParams.get('id')); } catch (e) { return json(res, 400, { error: e.message }); }
+      try {
+        const h = await hub();
+        const force = u.searchParams.get('force') ? '&force=1' : '';
+        const r = await dlhub.hubJson(h.port, 'GET', `/api/hub/play/faststart?id=${encodeURIComponent(id)}${force}`, undefined, 110000);
+        return json(res, r.status, r.body);
+      } catch (e) {
+        return json(res, 502, { error: `下载中心不可用：${e.message}` });
+      }
+    }
+    if (pn === '/api/play/meta') {
+      let id;
+      try { id = guard.assertItemId(u.searchParams.get('id')); } catch (e) { return json(res, 400, { error: e.message }); }
+      try {
+        const h = await hub();
+        const r = await dlhub.hubJson(h.port, 'GET', `/api/hub/play/meta?id=${encodeURIComponent(id)}`, undefined, 110000);
+        return json(res, r.status, r.body);
+      } catch (e) {
+        return json(res, 502, { error: `下载中心不可用：${e.message}` });
+      }
+    }
+    if ((pn === '/api/play/video' || pn === '/api/play/audio') && (req.method === 'GET' || req.method === 'HEAD')) {
+      let id;
+      try { id = guard.assertItemId(u.searchParams.get('id')); } catch (e) { return json(res, 400, { error: e.message }); }
+      const tail = pn === '/api/play/video' ? 'video' : 'audio';
+      try {
+        const h = await hub();
+        const headers = {};
+        if (UI_TOKEN) headers['X-Wempkg-Ui'] = UI_TOKEN;
+        for (const k of ['range', 'if-range', 'accept', 'user-agent']) {
+          if (req.headers[k]) headers[k] = req.headers[k];
+        }
+        const raw = u.searchParams.get('raw') === '1' ? '&raw=1' : '';
+        const proxy = http.request({
+          host: '127.0.0.1', port: h.port,
+          path: `/api/hub/play/${tail}?id=${encodeURIComponent(id)}${raw}`,
+          method: req.method, headers,
+        }, (up) => {
+          const out = {};
+          for (const k of ['content-type', 'content-length', 'content-range', 'accept-ranges', 'cache-control']) {
+            if (up.headers[k]) out[k.replace(/(^|-)(\w)/g, (m) => m.toUpperCase())] = up.headers[k];
+          }
+          res.writeHead(up.statusCode || 502, out);
+          up.pipe(res);
+        });
+        proxy.on('error', (e) => {
+          if (!res.headersSent) {
+            res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8' });
+            res.end(`下载中心不可用：${e.message}`);
+          } else { try { res.destroy(); } catch { /* ignore */ } }
+        });
+        // GET 没有请求体，req 的 'close' 在消息读完时就触发了（Node 14+），
+        // 拿它当“客户端断开”会在响应还没发出去时就把 upstream 拆掉 —— 只能认 res/aborted
+        res.on('close', () => { try { proxy.destroy(); } catch { /* ignore */ } });
+        req.on('aborted', () => { try { proxy.destroy(); } catch { /* ignore */ } });
+        proxy.end();
+        return;
+      } catch (e) {
+        res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8' });
+        return res.end(`下载中心不可用：${e.message}`);
+      }
+    }
+    // 任务事件流：主服务按 SSE 转发下载中心的 /api/hub/events，页面用 EventSource 订阅，
+    // 不再每秒轮询 /api/jobs。hub 断开时流会结束，浏览器 EventSource 自动重连。
+    if (pn === '/api/events' && req.method === 'GET') {
+      let h;
+      try { h = await hub(); } catch (e) {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-store' });
+        res.write(`event: error\ndata: ${JSON.stringify({ error: `下载中心不可用：${e.message}` })}\n\n`);
+        return res.end();
+      }
+      req.socket.setTimeout(0);
+      if (req.socket.setNoDelay) req.socket.setNoDelay(true);
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-store, no-transform',
+        Connection: 'keep-alive',
+        'X-Accel-Buffering': 'no',
+      });
+      res.write('retry: 2000\n\n');
+      const upstream = http.get({
+        host: '127.0.0.1',
+        port: h.port,
+        path: '/api/hub/events',
+        headers: Object.assign(
+          { Accept: 'text/event-stream', Host: `127.0.0.1:${h.port}` },
+          UI_TOKEN ? { 'X-Wempkg-Ui': UI_TOKEN } : {}
+        ),
+      }, (up) => {
+        up.on('data', (c) => {
+          if (res.writableEnded) return;
+          try { res.write(c); } catch { /* 客户端已断 */ }
+        });
+        up.on('end', () => { try { res.end(); } catch { /* ignore */ } });
+        up.on('error', () => { try { res.end(); } catch { /* ignore */ } });
+      });
+      upstream.on('error', () => {
+        try {
+          if (!res.writableEnded) res.write(`event: error\ndata: ${JSON.stringify({ error: '下载中心不可用' })}\n\n`);
+          res.end();
+        } catch { /* ignore */ }
+      });
+      const close = () => { try { upstream.destroy(); } catch { /* ignore */ } };
+      req.on('close', close);
+      res.on('close', close);
+      return;
+    }
+    if (pn === '/api/jobs' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      if (!body.id) return json(res, 400, { error: '缺少 id' });
+      // id 会被拼进 downloads/js-<id>：必须纯数字，否则 "../evil" 能写到下载目录之外
+      try { body.id = guard.assertItemId(body.id); } catch (e) { return json(res, 400, { error: e.message }); }
+      try {
+        const h = await hub();
+        const r = await dlhub.hubJson(h.port, 'POST', '/api/hub/jobs', {
+          id: body.id,
+          title: body.title,
+          reference: body.reference,
+          raw: body.raw,
+          preset: body.preset,
+          videoPreset: body.videoPreset,
+          preserveAudio: body.preserveAudio,
+          videoMagic: body.videoMagic,
+          // 让「暂停」按钮能按引擎区分：历史记录里的 steamcmd 任务（旧版本）不支持暂停
+          engine: ENGINE_NAME,
+        });
+        if (r.status !== 200 || !r.body.jobId) {
+          return json(res, 502, { error: (r.body && r.body.error) || '下载中心拒绝了这条任务' });
+        }
+        return json(res, 200, { jobId: r.body.jobId, hub: h.url });
+      } catch (e) {
+        return json(res, 500, { error: `下载中心不可用：${e.message}` });
+      }
+    }
+    // 下载中心信息（前端拿它拼「在下载中心查看」按钮）
+    if (pn === '/api/hub') {
+      try {
+        const h = await hub();
+        const st = await dlhub.pingHub(h.port, 1500);
+        return json(res, 200, { ok: true, url: h.url, port: h.port, embedded: !!h.embedded, stats: st || null });
+      } catch (e) {
+        return json(res, 200, { ok: false, error: e.message });
+      }
+    }
+    if (pn === '/api/jobs' && req.method === 'GET') {
+      try {
+        const h = await hub();
+        const r = await dlhub.hubJson(h.port, 'GET', '/api/hub/jobs');
+        return json(res, r.status, r.body);
+      } catch (e) {
+        return json(res, 502, { error: `下载中心不可用：${e.message}` });
+      }
+    }
+    if (pn.startsWith('/api/jobs/')) {
+      const jobId = pn.split('/')[3];
+      const action = pn.split('/')[4];
+      if (!guard.isValidJobId(jobId)) return json(res, 400, { error: '任务 id 不合法' });
+      if (action && !guard.isValidJobAction(action)) return json(res, 400, { error: '不支持的任务动作' });
+      try {
+        const h = await hub();
+        const pathname = action ? `/api/hub/jobs/${encodeURIComponent(jobId)}/${action}` : `/api/hub/jobs/${encodeURIComponent(jobId)}`;
+        const r = await dlhub.hubJson(h.port, action ? 'POST' : 'GET', pathname);
+        return json(res, r.status, r.body);
+      } catch (e) {
+        return json(res, 502, { error: `下载中心不可用：${e.message}` });
+      }
+    }
+    // 成品下载：直接流式转发下载中心的文件接口（不在主服务里读整文件）
+    if (pn.startsWith('/api/file/')) {
+      const jobId = pn.split('/')[3];
+      if (!guard.isValidJobId(jobId)) { res.writeHead(400); return res.end('Bad job id'); }
+      try {
+        const h = await hub();
+        const target = new URL(`/api/hub/file/${encodeURIComponent(jobId)}`, h.url);
+        const proxy = http.get({ host: '127.0.0.1', port: h.port, path: target.pathname, timeout: 5000,
+          headers: UI_TOKEN ? { 'X-Wempkg-Ui': UI_TOKEN } : {} }, (up) => {
+          if (up.statusCode !== 200) {
+            up.resume();
+            res.writeHead(up.statusCode === 404 ? 404 : 502);
+            return res.end('Not Found');
+          }
+          res.writeHead(200, {
+            'Content-Type': up.headers['content-type'] || 'application/octet-stream',
+            'Content-Length': up.headers['content-length'] || '',
+            'Content-Disposition': up.headers['content-disposition'] || 'attachment',
+          });
+          up.pipe(res);
+        });
+        proxy.on('timeout', () => { proxy.destroy(); if (!res.headersSent) { res.writeHead(504); res.end('下载中心响应超时'); } });
+        proxy.on('error', (e) => { if (!res.headersSent) { res.writeHead(502); res.end(`下载中心不可用：${e.message}`); } });
+        return;
+      } catch (e) {
+        res.writeHead(502);
+        return res.end(`下载中心不可用：${e.message}`);
+      }
+    }
+    if (pn === '/api/outputs') {
+      ensureDirs();
+      const files = [];
+      for (const f of await fs.promises.readdir(config.OUTPUT_DIR, { withFileTypes: true })) {
+        if (!f.isFile() || !f.name.toLowerCase().endsWith('.mpkg')) continue;
+        try {
+          const st = await fs.promises.stat(path.join(config.OUTPUT_DIR, f.name));
+          files.push({ name: f.name, size: st.size, mtime: st.mtimeMs });
+        } catch { /* 读取瞬间被删，跳过 */ }
+      }
+      files.sort((a, b) => b.mtime - a.mtime);
+      return json(res, 200, { files });
+    }
+    // 成品库删除：只允许删输出目录里、以 .mpkg 结尾的文件；支持批量
+    if (pn === '/api/outputs/delete' && req.method === 'POST') {
+      ensureDirs();
+      const body = await readJsonBody(req);
+      const names = Array.isArray(body.names) ? body.names : (body.name ? [body.name] : []);
+      if (!names.length) return json(res, 400, { error: '缺少要删除的文件名' });
+      const deleted = [];
+      const failed = [];
+      for (const raw of names) {
+        const name = path.basename(String(raw));
+        const full = path.join(config.OUTPUT_DIR, name);
+        if (!name.toLowerCase().endsWith('.mpkg')) { failed.push({ name: String(raw), error: '只能删除 mpkg 成品' }); continue; }
+        if (path.dirname(path.resolve(full)) !== path.resolve(config.OUTPUT_DIR)) { failed.push({ name, error: '路径不合法' }); continue; }
+        try {
+          await fs.promises.unlink(full);
+          deleted.push(name);
+        } catch (e) {
+          failed.push({ name, error: e && e.code === 'ENOENT' ? '文件不存在' : (e && e.message) });
+        }
+      }
+      return json(res, failed.length ? 207 : 200, { ok: failed.length === 0, deleted, failed });
+    }
+    // 下载中心页面：单独端口、单独进程，主页面关掉也不影响下载
+    if (pn === '/downloads' || pn === '/downloads/') {
+      try {
+        const h = await hub();
+        res.writeHead(302, { Location: `${h.url}/` });
+        return res.end();
+      } catch (e) {
+        res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8' });
+        return res.end(`下载中心不可用：${e.message}`);
+      }
+    }
+    return noUi(res);
+  } catch (e) {
+    // readBody 超限时可能已经把响应头发出去或把连接断掉了，
+    // 再写一次会抛 ERR_STREAM_WRITE_AFTER_END / ERR_STREAM_DESTROYED，
+    // 而这个异常没人接，会直接把进程带走。
+    if (res.headersSent || res.writableEnded || res.destroyed) {
+      try { res.destroy(); } catch { /* ignore */ }
+      return;
+    }
+    // 请求本身有问题（畸形 JSON、id 不合法、body 过大）按自带状态码回，别一律报 500
+    if (e && e.statusCode) return json(res, e.statusCode, { error: e.message, code: e.code || null });
+    return json(res, 500, { error: e.message });
+  }
+});
+
+/**
+ * 启动时清掉 24 小时以前的下载缓存目录。
+ * 失败任务会保留缓存以便断点续传，但一直留着会占空间，过一天就自动回收。
+ */
+function pruneStaleDownloads(maxAgeMs = 24 * 3600 * 1000) {
+  if (config.KEEP_DOWNLOAD) return;
+  const base = config.DOWNLOAD_DIR;
+  let entries = [];
+  try { entries = fs.readdirSync(base); } catch { return; }
+  const now = Date.now();
+  for (const name of entries) {
+    if (!/^js-/.test(name)) continue;
+    const p = path.join(base, name);
+    try {
+      const st = fs.statSync(p);
+      if (now - st.mtimeMs > maxAgeMs) {
+        fs.rmSync(p, { recursive: true, force: true });
+        console.log(`  已回收过期下载缓存: ${p}`);
+      }
+    } catch { /* ignore */ }
+  }
+}
+
+function start(port = config.PORT, opts = {}) {
+  mainPort = port;
+  // 只有安卓壳显式带 --ui-auth 才开本机鉴权；桌面/测试不传，保持旧行为。
+  UI_TOKEN = opts.uiAuth ? String(opts.uiToken || configMod.uiToken() || '') : '';
+  if (opts.uiAuth && !UI_TOKEN) {
+    console.log('  ⚠ 未读到 ui-token，本次不启用本机鉴权（不影响功能，但同机其它 App 可访问）');
+  }
+  dlhub.setUiToken(UI_TOKEN);
+  ensureDirs();
+  // 关键：端口要尽早就绪。缓存回收/日志治理会遍历目录（首次冷启动能吃掉好几秒），
+  // 一律推到 listen 之后在空跑时段做，界面先连上再慢慢收尾。
+  const deferredMaintenance = () => {
+    setImmediate(() => {
+      try { pruneStaleDownloads(); } catch (e) { console.log(`  ⚠ 过期缓存回收跳过: ${e.message}`); }
+      try {
+        require('./cachegc').run({ cacheDir: config.CACHE_DIR, logDir: config.LOG_DIR, logger: (m) => console.log(m) });
+      } catch (e) {
+        console.log(`  ⚠ 缓存治理跳过: ${e.message}`);
+      }
+    });
+    // 预热筛选分组：首次抓取要连社区站，用户进页面才发就白等一次跨境请求。
+    // 失败不写缓存，下次用户进页面还会重试，所以这里吞掉异常即可。
+    setImmediate(() => {
+      workshop.getFilters().catch(() => {});
+    });
+  };
+  // 下载任务进行中不新建 CM 连接去换社区站 cookie（避免两条会话互相干扰）
+  // 任务现在跑在下载中心进程里，因此查它的状态（查不到就不拦，最多是多一次 cookie 刷新）
+  workshop.setLoginBusyCheck(async () => {
+    try {
+      const st = await dlhub.pingHub(HUB_PORT, 800);
+      return !!(st && st.running > 0);
+    } catch { return false; }
+  });
+  // 端口先 listen，再预热社区站登录态和 CDN 测速。
+  // 这两项都要走网络，放在 listen 前会和首个 /api/settings 抢启动窗口；
+  // 但顺序必须保持：先社区站登录，再测速，避免同一 refresh token 建两条 CM 会话互踢。
+  let warmupStarted = false;
+  const startWarmup = () => {
+    if (warmupStarted) return;
+    warmupStarted = true;
+    const webLogin = prewarmWebLogin();
+    // 每次启动（打开客户端）测一遍 CDN 节点延迟，结果落 .cache/cdn-ranking.json 给下载层用。
+    // 再等 1.5s，让界面先完成首帧和 /api/settings；测速本身不阻塞浏览。
+    const timer = setTimeout(() => {
+      (async () => {
+        await webLogin;
+        try {
+          const steamjs = require('./steamjs');
+          const token = steamjs.readToken();
+          if (!token || !token.refreshToken) return;
+          const cached = cdn.loadCached();
+          // 两小时内测过、且就是当前网络（UU/直连各自有槽）就复用，不重复测。
+          if (cached && Date.now() - cached.testedAt < 2 * 3600 * 1000) {
+            console.log(`  CDN 节点: 使用 ${Math.round((Date.now() - cached.testedAt) / 60000)} 分钟前的测速结果（${cdn.networkInfo().label}）`);
+            return;
+          }
+          console.log(`  CDN 节点: 当前网络（${cdn.networkInfo().label}）没有测速缓存，开始测速…`);
+          const st = await runCdnTest();
+          console.log(`  CDN 节点: 测速完成（${(st.servers || []).filter((s) => s.ok).length}/${(st.servers || []).length} 可用）`);
+        } catch (e) {
+          console.log(`  CDN 节点: 测速失败 ${e.message}`);
+        }
+      })();
+    }, 1500);
+    if (timer.unref) timer.unref();
+  };
+
+  return new Promise((resolve, reject) => {
+    server.once('error', reject);
+    let host = config.LISTEN_HOST;
+    const loopback = guard.isLoopbackHost(host);
+    if (!loopback && !config.REMOTE_TOKEN) {
+      console.log('  ⚠ WE_MPKG_HOST 指向局域网，但没有设置 WE_MPKG_TOKEN；为避免局域网裸奔，本次只监听 127.0.0.1');
+      host = '127.0.0.1';
+    }
+    server.listen(port, host, () => {
+      // 纯净的 Node 冷启动耗时（进程起 → 端口可用），不打跨进程对时：
+      // 和 Java 侧的 BootTrace 相减≈进程创建 + so 加载 + 线程调度
+      console.log(`\n  we-mpkg 已启动: http://localhost:${port}`);
+      console.log(`  node 冷启动: ${Math.round(process.uptime() * 1000)}ms（含 require 链与解包检查）`);
+      deferredMaintenance();
+      // 端口已就绪后再同步设置 webLoginTask；这样手动测速也不会和预热并发建 CM 会话。
+      startWarmup();
+      if (!guard.isLoopbackHost(host)) {
+        console.log(`  网络监听地址: ${host}（已启用访问令牌，请用带 ?token= 的地址打开）`);
+      }
+      console.log(`  输出目录: ${config.OUTPUT_DIR}`);
+      if (!config.PROXY) console.log('  （可用 WE_MPKG_PROXY / HTTPS_PROXY 指定代理）\n');
+      resolve(server);
+    });
+  });
+}
+
+module.exports = { start, server, redactProxy, readJsonBody };
+
+if (require.main === module) {
+  start().catch((e) => { console.error('启动失败:', e.message); process.exit(1); });
+}
+

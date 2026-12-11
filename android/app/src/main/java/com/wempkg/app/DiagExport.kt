@@ -1,0 +1,200 @@
+package com.wempkg.app
+
+import android.content.Context
+import android.os.Build
+import java.io.BufferedOutputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
+
+/**
+ * 诊断包：把「事后无法复现」的现场材料打成一个 zip，用户直接分享出来即可。
+ *
+ * 内容：设备/版本、脱敏后的设置、App 日志、崩溃与 ANR 现场、启动时间线、Node 日志。
+ * 不打包：凭据文件、缓存目录里的壁纸源文件、任何请求正文/响应正文。
+ *
+ * 所有文本在写入 zip 前统一过一遍 redact()，防止日志里偶然带出的 token/Cookie 泄露。
+ */
+object DiagExport {
+    private const val MAX_FILE_BYTES = 2 * 1024 * 1024
+    private const val MAX_TOTAL_BYTES = 12L * 1024 * 1024
+    private const val KEEP_ZIPS = 3
+
+    private val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US)
+
+    fun dir(ctx: Context): File = File(ctx.cacheDir, "diag").apply { mkdirs() }
+
+    fun build(ctx: Context): File {
+        val dir = dir(ctx)
+        // 旧包只留最近几个，避免 cache 越来越大
+        dir.listFiles { f -> f.name.startsWith("diag-") && f.name.endsWith(".zip") }
+            ?.sortedByDescending { it.lastModified() }
+            ?.drop(KEEP_ZIPS - 1)
+            ?.forEach { it.delete() }
+
+        val out = File(dir, "diag-" + stamp.format(Date()) + ".zip")
+        var written = 0L
+        ZipOutputStream(BufferedOutputStream(FileOutputStream(out))).use { zos ->
+            written += put(zos, "README.txt", readme(ctx))
+
+            written += put(zos, "device.json", deviceJson(ctx))
+
+            val settings = File(NodeRunner.projectDir(ctx), ".cache/settings.json")
+            if (settings.exists() && settings.length() < MAX_FILE_BYTES) {
+                written += put(zos, "settings.json", redact(settings.readText()))
+            }
+
+            // App 侧日志（含崩溃/ANR/性能/启动时间线）
+            Logx.dir()?.listFiles()?.sortedBy { it.name }?.forEach { f ->
+                if (written > MAX_TOTAL_BYTES) return@forEach
+                if (f.isFile && (f.name.endsWith(".log") || f.name.endsWith(".txt"))) {
+                    written += put(zos, "logs/" + f.name, redact(tailText(f)))
+                }
+            }
+
+            // Node 侧日志。node.log 本身不能被「清空日志」删掉（Node 还握着 fd），
+            // 清空只记一个字节偏移，这里从偏移之后开始取。
+            val filesDir = ctx.filesDir
+            val since = nodeLogSince(ctx)
+            filesDir.listFiles { f -> f.isFile && f.name.startsWith("node.log") && !f.name.endsWith(".since") }
+                ?.sortedBy { it.name }?.forEach { f ->
+                    if (written > MAX_TOTAL_BYTES) return@forEach
+                    val skip = if (f.name == "node.log") since else 0L
+                    written += put(zos, "node/" + f.name, redact(tailText(f, skip)))
+                }
+        }
+        Logx.w("diag", "诊断包已生成 " + out.name + " (" + out.length() / 1024 + "KB)")
+        return out
+    }
+
+    fun clearLogs(ctx: Context) {
+        Logx.dir()?.listFiles()?.forEach { runCatching { it.delete() } }
+        val filesDir = ctx.filesDir
+        // node.log 是 Node 进程 stdout/stderr 的落点，fd 一直被它持有：
+        // 删掉只是 unlink，之后每一行都写进已经消失的 inode，直到进程重启才重新建文件。
+        // 所以运行中的 node.log 一律不动，只把当前长度记成「清空点」，导出时从这之后截取。
+        val live = File(filesDir, "node.log")
+        val mark = File(filesDir, "node.log.since")
+        runCatching {
+            if (live.exists()) mark.writeText(live.length().toString()) else mark.delete()
+        }
+        // 轮转出来的历史文件没人持 fd，可以直接删
+        filesDir.listFiles { f -> NODE_ROTATED.matches(f.name) }?.forEach { runCatching { it.delete() } }
+        Logx.w("diag", "日志已清空")
+    }
+
+    private val NODE_ROTATED = Regex("node\\.log\\.\\d+")
+
+    /** 最近一次清空时 node.log 的字节数；文件比它短说明 Node 已经重启过，偏移作废 */
+    private fun nodeLogSince(ctx: Context): Long = runCatching {
+        File(ctx.filesDir, "node.log.since").readText().trim().toLong()
+    }.getOrDefault(0L)
+
+    private fun put(zos: ZipOutputStream, name: String, text: String): Long {
+        val bytes = text.toByteArray(Charsets.UTF_8)
+        zos.putNextEntry(ZipEntry(name))
+        zos.write(bytes)
+        zos.closeEntry()
+        return bytes.size.toLong()
+    }
+
+    private fun readme(ctx: Context): String = """
+        we-mpkg-rs 诊断包
+        生成时间：${Date()}
+        版本：${runCatching { BuildConfig.VERSION_NAME }.getOrDefault("?")} (${runCatching { BuildConfig.VERSION_CODE }.getOrDefault(0)})
+
+        内容说明
+        - device.json    机型、系统版本、ABI、版本号
+        - settings.json  应用设置（代理账号密码等已脱敏）
+        - logs/          App 日志：app.log 常规日志、crash-* 崩溃现场、anr-* 主线程卡死现场、
+                         perf-* 性能采样（仅诊断模式）、boot-* 启动时间线
+        - node/          Node 服务日志 node.log（含轮转的 .1/.2/.3）
+        - README.txt     本文件
+
+        不包含：账号凭据、Cookie、请求/响应正文、下载的壁纸文件。
+
+        排查顺序建议
+        1. 崩溃/卡死：先看 logs/crash-*.txt、logs/anr-*.txt，里面带设备信息 + 最近 200 行日志
+        2. 启动慢：logs/boot-*.log，每行有「距上一跳 / 距进程启动」毫秒数
+        3. 卡顿：logs/perf-*.log，一分钟一行，看 fps 与 jank 趋势
+        4. 网络/下载失败：node/node.log 里搜「超时」「HTTP」「proxy」
+    """.trimIndent()
+
+    private fun deviceJson(ctx: Context): String {
+        val sb = StringBuilder(512)
+        sb.append("{\n")
+        sb.append("  \"app\": \"").append(esc(runCatching { BuildConfig.VERSION_NAME }.getOrDefault("?"))).append("\",\n")
+        sb.append("  \"versionCode\": ").append(runCatching { BuildConfig.VERSION_CODE }.getOrDefault(0)).append(",\n")
+        sb.append("  \"debug\": ").append(runCatching { BuildConfig.DEBUG }.getOrDefault(false)).append(",\n")
+        sb.append("  \"manufacturer\": \"").append(esc(Build.MANUFACTURER)).append("\",\n")
+        sb.append("  \"model\": \"").append(esc(Build.MODEL)).append("\",\n")
+        sb.append("  \"android\": \"").append(esc(Build.VERSION.RELEASE)).append("\",\n")
+        sb.append("  \"sdk\": ").append(Build.VERSION.SDK_INT).append(",\n")
+        sb.append("  \"abis\": \"").append(esc(Build.SUPPORTED_ABIS.joinToString(","))).append("\",\n")
+        sb.append("  \"verbose\": ").append(Logx.verbose).append(",\n")
+        sb.append("  \"nodeStarted\": ").append(NodeRunner.isStarted()).append("\n")
+        sb.append("}\n")
+        return sb.toString()
+    }
+
+    private fun esc(s: String): String = s.replace("\\", "\\\\").replace("\"", "\\\"")
+
+    private fun tailText(f: File, from: Long = 0L): String = runCatching {
+        val len = f.length()
+        // 清空日志时记下的就是当前长度：之后没有新日志时 len == from。
+        // 这时必须导出空内容，不能回退到 0 把清空前的日志又带进诊断包。
+        if (from > 0 && from == len) return@runCatching ""
+        var start = if (from in 1 until len) from else 0L
+        if (len - start > MAX_FILE_BYTES) start = len - MAX_FILE_BYTES
+        java.io.RandomAccessFile(f, "r").use { raf ->
+            raf.seek(start)
+            val buf = ByteArray((len - start).toInt())
+            raf.readFully(buf)
+            var text = String(buf, Charsets.UTF_8)
+            // 从中间起读会切到半行，丢掉开头那半行
+            if (start > 0) {
+                val nl = text.indexOf('\n')
+                if (nl >= 0) text = text.substring(nl + 1)
+            }
+            text
+        }
+    }.getOrDefault("")
+
+    private val RULES = listOf(
+        // JWT / 很长的 base64 串（Steam token 也长这样）
+        Regex("eyJ[A-Za-z0-9_\\-]{10,}\\.[A-Za-z0-9_\\-]{10,}\\.[A-Za-z0-9_\\-]{5,}"),
+        Regex("[A-Za-z0-9_\\-+/=]{90,}"),
+        // key=value / "key": "value" 形式的敏感字段
+        Regex("(?i)(\"?(?:refresh_?token|access_?token|token|password|passwd|pwd|secret|steamLoginSecure|sessionid|authorization|cookie)\"?\\s*[:=]\\s*\"?)([^\"\\s,;&}]{6,})"),
+        // 代理 URL 里的账号密码
+        Regex("(https?://)[^:/@\\s]+:[^@/\\s]+@"),
+        // SteamID64
+        Regex("\\b7656119\\d{10}\\b"),
+    )
+
+    // 账号类信息：Node 侧新日志已经打码，这里再兜一层，历史日志也能被盖掉
+    private val ACCOUNT_RULES = listOf(
+        Regex("(社区站登录态就绪：)[^（\\r\\n]+") to "\$1<account>",
+        Regex("(已启用社区站登录态（)[^）\\r\\n]+") to "\$1<account>",
+        Regex("(已登录[:：]\\s*)[^\\r\\n]+") to "\$1<account>",
+        Regex("(已保存凭据[:：]\\s*)[^\\s]+") to "\$1<account>",
+        Regex("(账号密码登录[:：]\\s*)[^\\r\\n]+") to "\$1<account>",
+        Regex("(账号[:：]\\s*)[^\\s\\r\\n]+") to "\$1<account>",
+        Regex("\\[U:1:\\d+]") to "<steamid3>",
+    )
+
+    fun redact(text: String): String {
+        var s = text
+        s = RULES[0].replace(s, "<jwt>")
+        s = RULES[1].replace(s, "<blob>")
+        s = RULES[2].replace(s) { m -> m.groupValues[1] + "<redacted>" }
+        s = RULES[3].replace(s, "$1<redacted>@")
+        s = RULES[4].replace(s, "<steamid>")
+        for ((re, to) in ACCOUNT_RULES) s = re.replace(s, to)
+        return s
+    }
+}

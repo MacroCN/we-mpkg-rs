@@ -1,0 +1,20 @@
+we-mpkg-rs 3.2.11-beta.1
+
+这版只修「热门」的取数参数：给 trend 补上必须的时间窗，别再让服务端自己挑窗口。
+
+问题
+- Steam 的趋势榜不是「全站最热」，而是「最近 N 天里涨得最快」。这个 N 在 UGC 接口里
+  （SetRankedByTrendDays）是必填的，有效值只有 1–365，不传就没有明确的趋势窗口。
+- 我们的 URL 只在 days>0 时才拼 days：选「全部」时 days=0，参数整个被丢掉，
+  请求退化成「browsesort=trend 但没有窗口」，回来的内容自然对不上「热门」。
+- QueryFiles 那条路同样把 days 一律往外发，非 trend 排序也会带上去，语义也不对。
+
+改了什么
+- 新增 trendDays()：trend 时窗口一律夹到 1–365，「全部」按上限 365 发，不再省略参数。
+- HTML 抓取和 QueryFiles 两条路都只对 trend 拼 days，其余排序不带。
+- 测试补上：trend 不给 days / 给 0 → 必须出现 days=365；给 1000 → 夹到 365；非 trend 不带 days。
+
+说明
+- 「热门」= Steam 趋势榜（近期上升），和 Wallpaper Engine 客户端里按总订阅排的「热门」不是一个口径；
+  要看全时间轴的热度，用「订阅最多」。
+- 全量 160 通过 / 1 失败（`/system/etc` 那条 POSIX 路径断言在 Windows 下不成立，Linux CI 正常）。

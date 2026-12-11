@@ -1,0 +1,846 @@
+package com.wempkg.app;
+
+import android.content.ActivityNotFoundException;
+import androidx.activity.ComponentActivity;
+import android.content.Intent;
+import android.net.Uri;
+import android.os.Bundle;
+import android.os.Environment;
+import android.provider.DocumentsContract;
+import android.provider.Settings;
+import android.view.View;
+import android.widget.TextView;
+
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.net.InetSocketAddress;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.SecureRandom;
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
+import org.json.JSONObject;
+
+public class MainActivity extends ComponentActivity {
+
+    private static final int PORT = AppPorts.WEB;
+    private static final int PING_DOWN = 0;
+    private static final int PING_OK = 1;
+    private static final int PING_OCCUPIED = 2;
+    private static final int REQ_PICK_TREE = 7001;
+    private static final String TAG = "wempkg";
+
+    /** Compose 界面容器（GlassHost 创建后挂到 R.id.root 上） */
+    private View glass;
+    private String glassUrl;
+    /** 当前界面是「远程模式」还是「本地模式」：不能靠地址猜，远程模式也可以填 127.0.0.1 */
+    private boolean glassRemote;
+    /** Compose 界面的宿主容器，布局里就是根节点 */
+    private android.view.ViewGroup rootView;
+
+    /** 只有用户明确点「退出」才关掉本地 Node；返回/退到后台都保留 */
+    private boolean quitRequested = false;
+
+    /** 原生启动动画遮罩：冷启动盖住整屏，服务就绪后淡出 */
+    private View splashView;
+    private long splashShownAt = 0;
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        BootTrace.init(this);
+        BootTrace.mark("onCreate 开始");
+        // 图片加载器先装好：工坊预览是 GIF/动态 WebP，默认解码器会黑屏
+        com.wempkg.app.ui.ImageLoaderSetup.install(this);
+        BootTrace.mark("Coil 安装完成");
+        // 尽早把 Node 拉起来：UI 还在 inflate 的时候后台已经在解包资源、起服务，
+        // 比等 onCreate 末尾再拉能早 1~2 秒连上。
+        // loadLibrary 已经挪进 node-main 线程，这里只剩一次方法调用 + 起线程。
+        try {
+            if (!"remote".equals(getPreferences(MODE_PRIVATE).getString("mode", ""))) {
+                NodeRunner.start(getApplicationContext());
+                BootTrace.mark("已请求启动 Node（loadLibrary 在 node 线程里做）");
+            }
+        } catch (Throwable ignored) { /* 后面还会再拉一次 */ }
+        // 启动窗口底色沿用上次网页实际用的主题：主题固定成 Light，靠资源没法自动跟系统，
+        // 用 SharedPreferences 记住网页报上来的明暗，冷启动就不会闪一下反色。
+        String uiMode = getSharedPreferences("ui_prefs", MODE_PRIVATE).getString("theme", "auto");
+        boolean sysNight = (getResources().getConfiguration().uiMode
+                & android.content.res.Configuration.UI_MODE_NIGHT_MASK)
+                == android.content.res.Configuration.UI_MODE_NIGHT_YES;
+        boolean lastDark = "dark".equals(uiMode) || ("light".equals(uiMode) ? false : sysNight);
+        int winBg = lastDark ? 0xFF0B0B0D : 0xFFF4F5F7;
+        getWindow().setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(winBg));
+        setContentView(R.layout.activity_main);
+        BootTrace.mark("setContentView 完成");
+
+        // 沉浸式状态栏：透明底 + 浅色图标。ROM 默认主题经常给状态栏刷白色，
+        // 这里显式清掉浅色图标标记，让状态栏跟着深色页面走
+        android.view.Window win = getWindow();
+        win.setStatusBarColor(android.graphics.Color.TRANSPARENT);
+        win.setNavigationBarColor(android.graphics.Color.TRANSPARENT);
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            win.setDecorFitsSystemWindows(false);
+            android.view.WindowInsetsController c = win.getInsetsController();
+            if (c != null) {
+                c.setSystemBarsAppearance(0,
+                        android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                                | android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS);
+            }
+        } else {
+            win.getDecorView().setSystemUiVisibility(0);
+        }
+        requestNotifPermission();
+        // 进页面就开始准备 JS 工程（首次/升级要解包 zip），等用户点「本地模式」时通常已经就绪
+        NodeRunner.prepareInBackground(getApplicationContext());
+        // 系统代理/VPN 状态同步给 Node（不写死端口：VPN 走系统路由，系统代理读 LinkProperties）
+        SystemProxy.watch(getApplicationContext());
+
+        showNativeSplash(lastDark);
+
+        rootView = findViewById(R.id.root);
+        // 3.2：界面全部由 Compose 绘制，启动页 / 首启向导 / 网页兜底都已移除，
+        // 模式、凭据、输出目录、文件授权都在 Compose 设置页里完成。
+
+        // 3.2：没有 WebView 了，网页兜底链路整体移除；下面只剩返回键注册与 Compose 挂载。
+        // targetSdk 36 默认启用预测性返回，onBackPressed 不再被调用，必须注册 OnBackInvokedCallback，
+        // 否则返回键会直接交给系统 finish 掉 Activity（页面内返回失效）
+        if (android.os.Build.VERSION.SDK_INT >= 33) {
+            getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                    android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+                    new android.window.OnBackInvokedCallback() {
+                        @Override public void onBackInvoked() { handleBack(); }
+                    });
+        }
+
+
+        // Compose 界面通过 NativeHost 调原生能力（导入壁纸引擎/打开成品/选目录/回启动页）
+        com.wempkg.app.ui.Native.install(new com.wempkg.app.ui.NativeHost() {
+            @Override public String openMpkg(String path) {
+                if (path == null || path.trim().isEmpty()) return "✘ 没有拿到 mpkg 路径";
+                File f = new File(path.trim());
+                if (!MpkgProvider.isAllowedFile(MainActivity.this, f)) return "✘ 只允许导入产出目录里的 .mpkg";
+                return sendToWallpaperEngine(f.getAbsolutePath());
+            }
+
+            @Override public String openFile(String path) {
+                if (path == null || path.trim().isEmpty()) return "✘ 没有拿到文件路径";
+                File f = new File(path.trim());
+                if (!MpkgProvider.isAllowedExportFile(MainActivity.this, f)) return "✘ 只允许打开产出目录里的文件";
+                try {
+                    Uri uri = MpkgProvider.uriFor(f);
+                    Intent it = new Intent(Intent.ACTION_VIEW);
+                    it.setDataAndType(uri, MpkgProvider.mimeOf(f.getName()));
+                    it.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+                    startActivity(it);
+                    return "已请求系统打开：" + f.getName();
+                } catch (ActivityNotFoundException e) {
+                    // 没有能直接打开的应用：退回分享面板让用户自己选
+                    try {
+                        Uri uri = MpkgProvider.uriFor(f);
+                        Intent send = new Intent(Intent.ACTION_SEND);
+                        send.setType(MpkgProvider.mimeOf(f.getName()));
+                        send.putExtra(Intent.EXTRA_STREAM, uri);
+                        send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                        Intent chooser = Intent.createChooser(send, getString(R.string.app_name) + " · " + f.getName());
+                        chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                        startActivity(chooser);
+                        return "已打开分享面板（" + f.getName() + "）";
+                    } catch (Exception e2) {
+                        return "✘ 打开失败: " + e2.getMessage();
+                    }
+                } catch (Exception e) {
+                    return "✘ 打开失败: " + e.getMessage();
+                }
+            }
+
+            @Override public void pickFolder() {
+                runOnUiThread(new Runnable() {
+                    @Override public void run() { openTreePicker(); }
+                });
+            }
+
+            @Override public void quitApp() {
+                runOnUiThread(new Runnable() {
+                    @Override public void run() { MainActivity.this.quitApp(); }
+                });
+            }
+
+            @Override public String initialUrl() {
+                return MainActivity.this.initialUrl();
+            }
+
+            @Override public void startLocal() {
+                runOnUiThread(new Runnable() {
+                    @Override public void run() { MainActivity.this.startLocal(); }
+                });
+            }
+
+            @Override public void startRemote(String url, String token) {
+                runOnUiThread(new Runnable() {
+                    @Override public void run() {
+                        MainActivity.this.startRemote(url == null ? "" : url, token == null ? "" : token);
+                    }
+                });
+            }
+
+            @Override public boolean allFilesAccess() {
+                return android.os.Build.VERSION.SDK_INT < 30 || Environment.isExternalStorageManager();
+            }
+
+            @Override public void requestAllFiles() {
+                runOnUiThread(new Runnable() {
+                    @Override public void run() { requestStorage(); }
+                });
+            }
+
+            @Override public boolean diagMode() {
+                return new File(getFilesDir(), ".diag").exists();
+            }
+
+            @Override public String setDiagMode(boolean on) {
+                try {
+                    File flag = new File(getFilesDir(), ".diag");
+                    // Node 侧网络 trace 靠这个文件判断，路径要和 config.CACHE_DIR 对上
+                    File nodeFlag = new File(NodeRunner.projectDir(MainActivity.this), ".cache/diag-on");
+                    if (on) {
+                        if (!flag.exists()) flag.createNewFile();
+                        // 刷新时间戳：诊断模式按「最后一次开启」起算 24 小时
+                        flag.setLastModified(System.currentTimeMillis());
+                        File parent = nodeFlag.getParentFile();
+                        if (parent != null && !parent.exists()) parent.mkdirs();
+                        if (!nodeFlag.exists()) nodeFlag.createNewFile();
+                        Logx.INSTANCE.setVerbose(true);
+                        PerfSampler.INSTANCE.start(MainActivity.this);
+                        Logx.INSTANCE.i("diag", "诊断模式开启");
+                        return "✔ 诊断模式已开启（网络与性能记录立即生效）";
+                    }
+                    flag.delete();
+                    nodeFlag.delete();
+                    Logx.INSTANCE.i("diag", "诊断模式关闭");
+                    PerfSampler.INSTANCE.stop();
+                    Logx.INSTANCE.setVerbose(false);
+                    return "✔ 诊断模式已关闭";
+                } catch (Throwable t) {
+                    Logx.INSTANCE.e("diag", "切换诊断模式失败", t);
+                    return "✘ 切换失败：" + t.getMessage();
+                }
+            }
+
+            @Override public String exportDiagnostics() {
+                new Thread(new Runnable() {
+                    @Override public void run() {
+                        try {
+                            final File zip = DiagExport.INSTANCE.build(MainActivity.this);
+                            runOnUiThread(new Runnable() {
+                                @Override public void run() { shareDiag(zip); }
+                            });
+                        } catch (final Throwable t) {
+                            Logx.INSTANCE.e("diag", "打包诊断包失败", t);
+                            runOnUiThread(new Runnable() {
+                                @Override public void run() {
+                                    android.widget.Toast.makeText(MainActivity.this,
+                                            "导出失败：" + t.getMessage(), android.widget.Toast.LENGTH_LONG).show();
+                                }
+                            });
+                        }
+                    }
+                }, "diag-export").start();
+                return "正在打包日志…";
+            }
+
+            @Override public String logStats() {
+                try {
+                    long total = 0;
+                    File[] logs = new File(getFilesDir(), "logs").listFiles();
+                    if (logs != null) for (File f : logs) total += f.length();
+                    File[] root = getFilesDir().listFiles();
+                    if (root != null) for (File f : root) if (f.getName().startsWith("node.log")) total += f.length();
+                    return String.format(java.util.Locale.US, "%.1f MB", total / 1048576.0);
+                } catch (Throwable t) {
+                    return "—";
+                }
+            }
+
+            @Override public String clearLogs() {
+                try {
+                    DiagExport.INSTANCE.clearLogs(MainActivity.this);
+                    return "✔ 日志已清空";
+                } catch (Throwable t) {
+                    return "✘ 清空失败：" + t.getMessage();
+                }
+            }
+        });
+
+        // 冷启动只决定「连本地还是连远程」；其余状态（模式/凭据/目录）都在 Compose 设置页里改。
+        String mode = getPreferences(MODE_PRIVATE).getString("mode", "");
+        String remoteSaved = getPreferences(MODE_PRIVATE).getString("remote", "");
+        if ("remote".equals(mode) && remoteSaved != null && !remoteSaved.isEmpty()) {
+            startRemote(remoteSaved, getPreferences(MODE_PRIVATE).getString("remoteToken", ""));
+        } else {
+            showGlass(initialUrl(), false);
+            startLocal();
+        }
+    }
+
+    /** 诊断包分享：必须带 ClipData，否则部分接收方拿不到临时读权限 */
+    private void shareDiag(File zip) {
+        try {
+            Uri uri = DiagProvider.uriFor(zip);
+            Intent send = new Intent(Intent.ACTION_SEND);
+            send.setType("application/zip");
+            send.putExtra(Intent.EXTRA_STREAM, uri);
+            send.putExtra(Intent.EXTRA_SUBJECT, "we-mpkg-rs 诊断包");
+            send.setClipData(android.content.ClipData.newRawUri("diag", uri));
+            send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            Intent chooser = Intent.createChooser(send, "导出诊断包");
+            chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            startActivity(chooser);
+        } catch (Throwable t) {
+            Logx.INSTANCE.e("diag", "拉起分享失败", t);
+            android.widget.Toast.makeText(this, "分享失败：" + t.getMessage(),
+                    android.widget.Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private String initialUrl() {
+        String mode = getPreferences(MODE_PRIVATE).getString("mode", "");
+        String remote = getPreferences(MODE_PRIVATE).getString("remote", "");
+        if ("remote".equals(mode) && remote != null && !remote.isEmpty()) return remote;
+        return "http://127.0.0.1:" + PORT + "/";
+    }
+
+
+    private void startLocal() {
+        BootTrace.mark("startLocal 开始（本地模式）");
+        // 服务已经在跑就不要再起一次：libnode 只能 Start 一遍，重复调用会让进程直接退出
+        int existing = pingLocal(1000);
+        if (existing == PING_OK) {
+            getPreferences(MODE_PRIVATE).edit().putString("mode", "local").apply();
+            showGlass("http://127.0.0.1:" + PORT + "/", false);
+            return;
+        }
+        if (existing == PING_OCCUPIED) {
+            status("本地端口 " + PORT + " 已被其它程序占用（/api/ping 身份校验失败）。"
+                    + "可能是旧版服务或同机其它 App，请重启手机后再试。");
+            return;
+        }
+        status("正在启动本地 Node…（首次安装要解压资源，之后秒开）");
+        KeepAliveService.start(getApplicationContext());
+        BootTrace.mark("KeepAliveService 已请求（前台服务 + 通知）");
+        NodeRunner.start(getApplicationContext());
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                // 100ms 探一次：Node 的 listen 一般落在两次探测之间，500ms 一次等于平均白等 250ms。
+                // 窗口还是 45 秒（450 × 100ms），超时行为不变；连续身份校验失败则提前报端口占用。
+                int occupied = 0;
+                for (int i = 0; i < 450; i++) {
+                    int r = pingLocal(300);
+                    if (r == PING_OK) {
+                        BootTrace.mark("Node 端口可连（第 " + i + " 次探测）");
+                        getPreferences(MODE_PRIVATE).edit().putString("mode", "local").apply();
+                        showGlass("http://127.0.0.1:" + PORT + "/", false);
+                        return;
+                    }
+                    if (r == PING_OCCUPIED) {
+                        occupied++;
+                        if (occupied >= 10) {
+                            status("本地端口 " + PORT + " 已被其它程序占用（/api/ping 身份校验失败）。"
+                                    + "请重启手机，或检查是否有旧版服务仍在运行。\n最近日志:\n" + tailLog());
+                            return;
+                        }
+                    } else {
+                        occupied = 0;
+                    }
+                    try { Thread.sleep(100); } catch (InterruptedException ignored) { }
+                }
+                status("本地服务没起来（" + PORT + " 一直没监听）。最近日志:\n" + tailLog());
+            }
+        }, "port-probe").start();
+    }
+
+    /** 申请「所有文件访问」，让下载目录能设到 /storage/emulated/0/Download 这类位置 */
+    private void requestStorage() {
+        if (android.os.Build.VERSION.SDK_INT < 30) { // R
+            status("当前系统版本无需单独授权，直接改下载目录即可");
+            return;
+        }
+        if (Environment.isExternalStorageManager()) {
+            status("✔ 已拥有全部文件访问权限，可在设置里改下载目录");
+            return;
+        }
+        // HyperOS / MIUI 上带 package 的 MANAGE_ALL_FILES_ACCESS_PERMISSION 往往没有 Activity，
+        // 逐个降级：应用级授权页 → 通用「所有文件访问」页 → 本应用详情页
+        String[] actions = {
+            Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+            Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION,
+        };
+        for (String action : actions) {
+            try {
+                Intent it = new Intent(action);
+                if (Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION.equals(action)) {
+                    it.setData(Uri.parse("package:" + getPackageName()));
+                }
+                if (it.resolveActivity(getPackageManager()) == null) continue;
+                startActivity(it);
+                status("已打开授权页：允许「所有文件访问」后返回，再在设置里改下载目录");
+                return;
+            } catch (Exception ignored) { /* 试下一个 */ }
+        }
+        // 兜底：直接进本应用的应用详情页
+        try {
+            Intent it = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
+            it.setData(Uri.parse("package:" + getPackageName()));
+            startActivity(it);
+            status("本机没有「所有文件访问」授权页，已打开应用详情：请在「权限」里手动开启存储权限");
+        } catch (ActivityNotFoundException e) {
+            status("✘ 打开授权页失败: " + e.getMessage());
+        }
+    }
+
+    /** 系统目录选择器（SAF）：选完把 tree URI 还原成真实路径回填网页 */
+    private void openTreePicker() {
+        try {
+            Intent it = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+            it.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                    | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+            startActivityForResult(it, REQ_PICK_TREE);
+        } catch (Exception e) {
+            status("✘ 打开目录选择器失败: " + e.getMessage());
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int req, int result, Intent data) {
+        super.onActivityResult(req, result, data);
+        if (req != REQ_PICK_TREE) return;
+        if (result != RESULT_OK || data == null || data.getData() == null) return;
+        Uri tree = data.getData();
+        String path = treeToPath(tree);
+        if (path == null) {
+            status("✘ 这个位置拿不到真实路径，请换「内部存储」下的目录");
+            return;
+        }
+        try {
+            // 持久化授权，免得重启后访问不了
+            getContentResolver().takePersistableUriPermission(
+                    tree, Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+        } catch (Exception ignored) { }
+        File f = new File(path);
+        if (!f.exists()) f.mkdirs();
+        // 目录选择只有一个入口（Compose 设置页），选完直接交给界面写回服务
+        com.wempkg.app.ui.Native.notifyOutputDir(path);
+    }
+
+    /** content://...documents/tree/primary%3ADownload%2Fmpkg → /storage/emulated/0/Download/mpkg */
+    private String treeToPath(Uri tree) {
+        try {
+            String docId = DocumentsContract.getTreeDocumentId(tree);
+            String[] parts = docId.split(":");
+            if (parts.length < 2) return null;
+            String volume = parts[0];
+            String rel = parts[1];
+            String root;
+            if ("primary".equalsIgnoreCase(volume)) {
+                root = Environment.getExternalStorageDirectory().getAbsolutePath();
+            } else if ("home".equalsIgnoreCase(volume)) {
+                root = Environment.getExternalStorageDirectory().getAbsolutePath() + "/Documents";
+            } else {
+                // SD 卡/U 盘：volume 是卷 UUID，真实挂载路径由 StorageManager 给（不要拼 /storage/<uuid>）
+                root = storageVolumePath(volume);
+                if (root == null) return null;
+            }
+            return rel.isEmpty() ? root : root + "/" + rel;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /** 用 StorageManager 把卷 UUID 换成真实挂载目录（可移动存储的路径不是固定的） */
+    private String storageVolumePath(String volumeId) {
+        try {
+            android.os.storage.StorageManager sm =
+                    (android.os.storage.StorageManager) getSystemService(STORAGE_SERVICE);
+            if (sm == null) return null;
+            for (android.os.storage.StorageVolume vol : sm.getStorageVolumes()) {
+                if (volumeId.equalsIgnoreCase(vol.getUuid())) {
+                    java.io.File d = vol.getDirectory();
+                    if (d != null) return d.getAbsolutePath();
+                }
+            }
+        } catch (Throwable ignored) { }
+        return null;
+    }
+
+    /**
+     * 直接拉起壁纸引擎导入刚生成的 mpkg。
+     * 壁纸引擎（io.wallpaperengine.weclient）注册了 application/vnd.mpkg 的 VIEW 过滤器，
+     * 但它没有存储权限，所以必须用我们自己的 content:// + 临时读权限，
+     * 并且显式限定包名，否则系统会弹出「用哪个应用打开」的选择框。
+     */
+    private String sendToWallpaperEngine(final String path) {
+        if (path == null || path.trim().isEmpty()) return "✘ 没有拿到 mpkg 路径";
+        final File f = new File(path.trim());
+        if (!f.isFile()) return "✘ 文件不存在：" + path;
+
+        final android.content.pm.PackageManager pm = getPackageManager();
+        final String pkg = "io.wallpaperengine.weclient";
+        final boolean installed = isPackageInstalled(pm, pkg);
+
+        runOnUiThread(new Runnable() {
+            @Override public void run() {
+                Uri uri = MpkgProvider.uriFor(f);
+                Intent it = new Intent(Intent.ACTION_VIEW);
+                it.setDataAndType(uri, "application/vnd.mpkg");
+                it.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                        | Intent.FLAG_ACTIVITY_NEW_TASK);
+                if (installed) {
+                    // 显式组件最稳：壁纸引擎的入口固定是 .BrowseActivity，
+                    // 走 setPackage/隐式解析在 Android 11+ 上可能被过滤成系统选择框
+                    it.setComponent(new android.content.ComponentName(
+                            "io.wallpaperengine.weclient", "io.wallpaperengine.weclient.BrowseActivity"));
+                    try {
+                        startActivity(it);
+                        status("已把 " + f.getName() + " 交给壁纸引擎");
+                        return;
+                    } catch (Exception e) {
+                        android.util.Log.w("wempkg", "WE 显式打开失败: " + e.getMessage());
+                    }
+                    // 再退一步：只限定包名，由系统在该包内解析
+                    Intent byPkg = new Intent(Intent.ACTION_VIEW);
+                    byPkg.setDataAndType(uri, "application/vnd.mpkg");
+                    byPkg.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+                    byPkg.setPackage("io.wallpaperengine.weclient");
+                    try {
+                        startActivity(byPkg);
+                        status("已把 " + f.getName() + " 交给壁纸引擎");
+                        return;
+                    } catch (Exception e) {
+                        android.util.Log.w("wempkg", "WE 包名解析失败: " + e.getMessage());
+                    }
+                    // 直连失败（例如 MIUI 拦截/组件被禁用）→ 去掉包名让系统弹选择框
+                    Intent relaxed = new Intent(Intent.ACTION_VIEW);
+                    relaxed.setDataAndType(uri, "application/vnd.mpkg");
+                    relaxed.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+                    try {
+                        startActivity(relaxed);
+                        status("已打开「选择打开方式」，请选壁纸引擎");
+                        return;
+                    } catch (Exception ignored) { }
+                }
+                // 壁纸引擎没装（或打不开）：退回到系统选择器，让用户手动导入
+                try {
+                    Intent view = new Intent(Intent.ACTION_VIEW);
+                    view.setDataAndType(uri, "application/vnd.mpkg");
+                    view.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+                    startActivity(view);
+                    status("没找到可打开 mpkg 的应用，已在系统选择器里列出候选");
+                } catch (Exception e) {
+                    status("✘ 打不开 mpkg：" + e.getMessage());
+                }
+            }
+        });
+        if (!installed) return "没安装壁纸引擎，已交给系统选择打开方式";
+        return "正在打开壁纸引擎导入…";
+    }
+
+    private boolean isPackageInstalled(android.content.pm.PackageManager pm, String pkg) {
+        try {
+            pm.getPackageInfo(pkg, 0);
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /**
+     * 本机启动探测。只连 TCP 不够：端口被旧版服务/其它 App 占用时也会“可连”。
+     * 有 ui-token 时要求 Node 对一次性 nonce 回 HMAC proof。Android 正常启动会在起 Node 前
+     * 写 token；读不到 token 时不能接受旧版 {"ok":true}，否则首次安装遇到占端口的假服务会被骗。
+     * @return PING_OK / PING_OCCUPIED / PING_DOWN
+     */
+    private int pingLocal(int timeoutMs) {
+        Socket so = new Socket();
+        boolean connected = false;
+        try {
+            so.connect(new InetSocketAddress("127.0.0.1", PORT), timeoutMs);
+            connected = true;
+            so.setSoTimeout(timeoutMs);
+            String nonce = randomNonce();
+            java.io.OutputStream out = so.getOutputStream();
+            out.write(("GET /api/ping?nonce=" + nonce + " HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+                .getBytes(StandardCharsets.US_ASCII));
+            out.flush();
+            java.io.InputStream in = so.getInputStream();
+            ByteArrayOutputStream body = new ByteArrayOutputStream();
+            byte[] buf = new byte[1024];
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                body.write(buf, 0, n);
+                if (body.size() >= 8192) break;
+            }
+            String resp = new String(body.toByteArray(), StandardCharsets.UTF_8);
+            int sep = resp.indexOf("\r\n\r\n");
+            String head = sep >= 0 ? resp.substring(0, sep) : resp;
+            String payload = sep >= 0 ? resp.substring(sep + 4) : "";
+            int lineEnd = head.indexOf('\r');
+            String statusLine = lineEnd > 0 ? head.substring(0, lineEnd) : head;
+            boolean httpOk = statusLine.startsWith("HTTP/1.1 200") || statusLine.startsWith("HTTP/1.0 200");
+            if (!httpOk) return PING_OCCUPIED;
+            String token = NodeRunner.uiToken(this);
+            if (token.isEmpty()) {
+                // 没有 token 时宁可报占用（让用户重启），也不把任意 {"ok":true} 当成自己的 Node。
+                return PING_OCCUPIED;
+            }
+            JSONObject j = new JSONObject(payload);
+            if (!j.optBoolean("ok", false) || !nonce.equals(j.optString("nonce", ""))) {
+                return PING_OCCUPIED;
+            }
+            String want = hmacHex(token, nonce);
+            String got = j.optString("proof", "");
+            return MessageDigest.isEqual(
+                want.getBytes(StandardCharsets.US_ASCII),
+                got.toLowerCase().getBytes(StandardCharsets.US_ASCII)) ? PING_OK : PING_OCCUPIED;
+        } catch (Exception e) {
+            return connected ? PING_OCCUPIED : PING_DOWN;
+        } finally {
+            try { so.close(); } catch (Exception ignored) { }
+        }
+    }
+
+    private static String randomNonce() {
+        byte[] b = new byte[16];
+        new SecureRandom().nextBytes(b);
+        StringBuilder sb = new StringBuilder(32);
+        for (byte x : b) sb.append(String.format("%02x", x));
+        return sb.toString();
+    }
+
+    private static String hmacHex(String token, String nonce) throws Exception {
+        Mac mac = Mac.getInstance("HmacSHA256");
+        mac.init(new SecretKeySpec(token.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
+        byte[] out = mac.doFinal(nonce.getBytes(StandardCharsets.UTF_8));
+        StringBuilder sb = new StringBuilder(out.length * 2);
+        for (byte x : out) sb.append(String.format("%02x", x));
+        return sb.toString();
+    }
+
+    /** 连远程：界面同样走 Compose，url/token 只决定服务地址与请求凭据 */
+    private void startRemote(String rawText, String tokenText) {
+        String raw = rawText == null ? "" : rawText.trim();
+        if (raw.isEmpty()) {
+            status("先填电脑地址，例如 192.168.1.10:" + AppPorts.REMOTE);
+            com.wempkg.app.ui.GlassBridge.gotoSettings();
+            return;
+        }
+        // Android 16 起「本地网络保护」逐步收紧，连 192.168.x.x 属于本地网络访问；
+        // 先按需申请附近设备权限，拒绝也不拦着（当前版本未强制，连不上时再提示）
+        requestNearbyIfNeeded();
+        // 补协议/补端口/path/query 全部交给 NetUrl（与设置页提示、Api.apiBaseOf 同一份实现）：
+        // 没写端口按电脑端默认端口（AppPorts.REMOTE）补，但 https 不补（443 才是对的）。
+        // 这里直接拿规范化后的完整 URL 解析，query 原样保留，不再有「解码后再当 encoded 塞回去」
+        // 的问题——token 含 % + = 时访问码会被编坏。
+        String normalized = NetUrl.normalizeForWeb(raw, AppPorts.REMOTE);
+        if (normalized == null) {
+            status("✘ 只支持 http/https 的电脑地址，例如 192.168.1.10:" + AppPorts.REMOTE);
+            return;
+        }
+        Uri base = Uri.parse(normalized);
+        Uri.Builder builder = base.buildUpon();
+        String token = tokenText == null ? "" : tokenText.trim();
+        if (!token.isEmpty() && base.getQueryParameter("token") == null) {
+            builder.appendQueryParameter("token", token);
+        }
+        Uri target = builder.build();
+        getPreferences(MODE_PRIVATE).edit()
+                .putString("remote", raw)
+                .putString("remoteToken", token)
+                .putString("mode", "remote")
+                .apply();
+        // 地址没变也要重建：用户在失败页点「去设置改地址」后原样再连一次，
+        // 不重建的话界面还是旧的失败状态，看着像按钮没反应
+        glassUrl = null;
+        showGlass(target.toString(), true);
+    }
+    private String tailLog() {
+        java.io.File f = NodeRunner.logFile(getApplicationContext());
+        if (!f.exists()) return "（没有 node.log，说明 Node 根本没跑到写日志这一步）";
+        StringBuilder sb = new StringBuilder();
+        try (java.io.BufferedReader r = new java.io.BufferedReader(
+                new java.io.InputStreamReader(new java.io.FileInputStream(f), "UTF-8"))) {
+            String line;
+            while ((line = r.readLine()) != null) {
+                sb.append(line).append('\n');
+                if (sb.length() > 2500) sb.delete(0, sb.length() - 2000);
+            }
+        } catch (Exception e) {
+            return "读日志失败: " + e;
+        }
+        return sb.toString().trim();
+    }
+
+    /** 原生启动动画：盖住整屏，加载过程在它背后完成 */
+    private void showNativeSplash(boolean dark) {
+        try {
+            android.view.ViewGroup root = findViewById(android.R.id.content);
+            splashView = getLayoutInflater().inflate(R.layout.view_splash, root, false);
+            root.addView(splashView, new android.view.ViewGroup.LayoutParams(
+                    android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                    android.view.ViewGroup.LayoutParams.MATCH_PARENT));
+            splashShownAt = android.os.SystemClock.elapsedRealtime();
+            splashView.setBackgroundColor(dark ? 0xFF0B0B0D : 0xFFF4F5F7);
+            ((TextView) splashView.findViewById(R.id.splashName)).setTextColor(dark ? 0xFFF7F7FA : 0xFF16171A);
+            ((TextView) splashView.findViewById(R.id.splashHint)).setTextColor(dark ? 0xFF82858F : 0xFF868B94);
+
+            final View logo = splashView.findViewById(R.id.splashLogo);
+            final View name = splashView.findViewById(R.id.splashName);
+            final View hint = splashView.findViewById(R.id.splashHint);
+            logo.setScaleX(0.82f);
+            logo.setScaleY(0.82f);
+            logo.setAlpha(0f);
+            name.setAlpha(0f);
+            hint.setAlpha(0f);
+            logo.animate().scaleX(1f).scaleY(1f).alpha(1f).setDuration(460)
+                    .setInterpolator(new android.view.animation.DecelerateInterpolator()).start();
+            name.animate().alpha(1f).setStartDelay(140).setDuration(340).start();
+            hint.animate().alpha(1f).setStartDelay(240).setDuration(340).start();
+
+            android.animation.ObjectAnimator pulse = android.animation.ObjectAnimator
+                    .ofFloat(hint, "alpha", 0.4f, 1f);
+            pulse.setDuration(900);
+            pulse.setStartDelay(620);
+            pulse.setRepeatCount(android.animation.ValueAnimator.INFINITE);
+            pulse.setRepeatMode(android.animation.ValueAnimator.REVERSE);
+            pulse.start();
+
+            // 兜底：跑得慢也别让用户干等，3 秒后点一下可跳过
+            splashView.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    if (android.os.SystemClock.elapsedRealtime() - splashShownAt > 3000) hideNativeSplash();
+                }
+            });
+            new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(new Runnable() {
+                @Override
+                public void run() {
+                    if (splashView != null) {
+                        TextView t = splashView.findViewById(R.id.splashHint);
+                        if (t != null) t.setText("首次启动要解包运行时，稍等片刻…");
+                    }
+                }
+            }, 6000);
+        } catch (Throwable ignored) {
+            splashView = null;
+        }
+    }
+
+    private void hideNativeSplash() {
+        if (splashView == null) return;
+        final View v = splashView;
+        splashView = null;
+        BootTrace.mark("原生 splash 开始淡出");
+        v.animate().alpha(0f).setDuration(280).withEndAction(new Runnable() {
+            @Override
+            public void run() {
+                View parent = (View) v.getParent();
+                if (parent instanceof android.view.ViewGroup) {
+                    ((android.view.ViewGroup) parent).removeView(v);
+                }
+            }
+        }).start();
+    }
+
+    /**
+     * 挂上 Compose 主界面。url 只决定 Node 服务地址，界面本身固定是 GlassApp；
+     * 地址变了就重建一次（本地 127.0.0.1 ↔ 远程主机）。
+     */
+    private void showGlass(final String url, final boolean remote) {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    if (glass == null || !url.equals(glassUrl) || remote != glassRemote) {
+                        if (glass != null) rootView.removeView(glass);
+                        BootTrace.mark("开始建 Compose 宿主");
+                        glass = com.wempkg.app.ui.GlassHost.create(MainActivity.this, url, remote);
+                        rootView.addView(glass);
+                        BootTrace.mark("Compose 宿主已挂上布局树（尚未首帧）");
+                        glassUrl = url;
+                        glassRemote = remote;
+                    }
+                    glass.setVisibility(View.VISIBLE);
+                } catch (Throwable t) {
+                    // 3.2 起没有网页兜底：界面起不来就记日志，界面端口自己会显示失败
+                    status("界面启动失败：" + t);
+                    return;
+                }
+                hideNativeSplash();
+                status("已连接: " + url);
+            }
+        });
+    }
+
+    private void status(final String msg) {
+        // 网页状态条已移除：状态统一进 logcat
+        android.util.Log.i(TAG, msg);
+    }
+
+    /**
+     * 返回键：Compose 先消费（浮层/抽屉）→ 否则退到后台。
+     * 不「隐藏界面回到启动页」、也不顺手杀进程。
+     */
+    @Override
+    public void onBackPressed() {
+        // API 33+ 已注册 OnBackInvokedCallback，系统不会再调用这里；保留是给旧版本兜底
+        handleBack();
+    }
+
+    private void handleBack() {
+        if (com.wempkg.app.ui.GlassBridge.onBack()) return;
+        moveTaskToBack(true);
+    }
+    /**
+     * 远程模式要访问 192.168.x.x 这类地址，属于「本地网络」。Android 16 的本地网络保护
+     * 目前是 opt-in（后续版本会强制），届时需要附近设备权限；这里先按需申请，拒绝不阻塞。
+     */
+    private void requestNearbyIfNeeded() {
+        if (android.os.Build.VERSION.SDK_INT < 33) return;
+        try {
+            String perm = "android.permission.NEARBY_WIFI_DEVICES";
+            if (checkSelfPermission(perm) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(new String[]{perm}, 1002);
+            }
+        } catch (Throwable ignored) { }
+    }
+
+    /** Android 13+ 前台服务通知需要运行时授权；拒绝也不影响下载，只是通知不显示 */
+    private void requestNotifPermission() {
+        if (android.os.Build.VERSION.SDK_INT < 33) return;
+        try {
+            if (checkSelfPermission("android.permission.POST_NOTIFICATIONS")
+                    != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 1001);
+            }
+        } catch (Throwable ignored) { }
+    }
+
+    /** 退出应用：关掉本地 Node 服务并结束进程，避免后台残留占内存/占端口 */
+    private void quitApp() {
+        quitRequested = true;
+        status("正在退出，关闭本地服务…");
+        NodeRunner.shutdownAndExit(getApplicationContext(), PORT);
+    }
+
+    @Override
+    protected void onDestroy() {
+        // 只有用户明确点「退出」才把 Node 带走；
+        // 返回键/退到后台/系统回收都保留进程，下载与打包继续跑
+        com.wempkg.app.ui.Native.install(null);
+        if (quitRequested && isFinishing()) {
+            NodeRunner.shutdownAndExit(getApplicationContext(), PORT);
+        }
+        super.onDestroy();
+    }
+}

@@ -1,0 +1,36 @@
+{
+  "name": "we-mpkg-rs",
+  "version": "3.2.8",
+  "private": true,
+  "description": "Rust 重构版安卓客户端：浏览 Wallpaper Engine 创意工坊 → 下载 → 打包手机版 .mpkg（纹理/编解码走 Rust 引擎）",
+  "bin": {
+    "wempkg": "bin/wempkg.js"
+  },
+  "scripts": {
+    "start": "node bin/wempkg.js serve",
+    "test": "node test/run-tests.js",
+    "build:rust": "cargo build --release --manifest-path rust/tex-cli/Cargo.toml"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "qrcode": "^1.5.4",
+    "qrcode-terminal": "^0.12.0",
+    "steam-session": "^1.9.4",
+    "steam-user": "^5.3.0"
+  },
+  "devDependencies": {
+    "jpeg-js": "^0.4.4"
+  },
+  "overrides": {
+    "steam-appticket": {
+      "protobufjs": "^7.6.6"
+    }
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/MacroCN/we-mpkg-rs.git"
+  }
+}

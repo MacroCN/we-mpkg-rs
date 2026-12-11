@@ -1,0 +1,358 @@
+name: Release
+
+# 打一个 v 开头的 tag（例如 v3.0.0）就自动构建安卓 APK 并按需要发布。
+# 本分支只做移动端：不再产出 Windows 绿色版与源码包。
+# 也可以手动触发，填写一个已存在的 tag。
+#
+# 构建与发布放在同一个 job 里：原来拆成 android + release 两个 job，要二次 checkout、
+# 走一圈 upload/download artifact、发布 job 还要再排一次队，实测 17 秒纯开销。
+# 同 job 里直接发 Release，APK 一条链路到底，也少了跨 job 传包这个易错环节。
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '要发布的 tag（必须已存在，如 v3.0.0）'
+        required: true
+      publish_beta:
+        description: 'beta tag 是否发布为预发布 Release（手动触发时用；打 tag 触发的一律自动发预发布）'
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+# 同一个 ref 的发布串行跑，避免重复构建；正在跑的不要被打断（tag 发布必须完整出包）
+concurrency:
+  group: release-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  ANDROID_NDK_VERSION: '26.1.10909125'
+  ANDROID_BUILD_TOOLS: '35.0.0'
+
+jobs:
+  android:
+    name: Android APK & Release
+    runs-on: ubuntu-latest
+    # armv7 流水线自己产出的 v<版本>-armv7 tag 也是 v 开头，这里挡掉，
+    # 免得 32 位包的 tag 又触发一条 arm64 构建
+    if: ${{ !endsWith(github.ref_name, '-armv7') }}
+    steps:
+      # 手动触发时按输入的 tag 取源码，tag 触发时就是该 tag 本身
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          fetch-depth: 1
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: npm
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Resolve version
+        run: |
+          tag="${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
+          echo "VERSION=${tag#v}" >> "$GITHUB_ENV"
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+          case "$tag" in *beta*) echo "IS_BETA=1" >> "$GITHUB_ENV" ;; *) echo "IS_BETA=0" >> "$GITHUB_ENV" ;; esac
+          # beta 一律发成预发布 Release：应用内「Beta 通道」靠 /releases 列表 + asset 直链做升级，
+          # 没有 Release 就没有可下载的包。手动触发仍可用 publish_beta 关掉。
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            if [ "${{ inputs.publish_beta }}" = "true" ]; then echo "PUBLISH_BETA=true" >> "$GITHUB_ENV"; else echo "PUBLISH_BETA=false" >> "$GITHUB_ENV"; fi
+          else
+            echo "PUBLISH_BETA=true" >> "$GITHUB_ENV"
+          fi
+
+      # 曾经为 NDK/build-tools 做过 actions/cache，并为了能恢复先 sudo chown 整个 SDK 目录。
+      # 实测这套组合一次都没命中过（日志里始终是 "Cache not found for input keys: android-sdk-...v3"，
+      # 保存阶段又因属主问题失败），却每轮白付 17~53 秒 chown + 27~41 秒保存尝试。
+      # 直接让 sdkmanager 装缺的组件更划算：组件已在 runner 缓存过，装一遍只要 22 秒左右。
+      - name: Install NDK & build-tools
+        run: |
+          SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f | head -1)
+          echo "sdkmanager: $SDKMANAGER"
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          "$SDKMANAGER" "ndk;${ANDROID_NDK_VERSION}" "build-tools;${ANDROID_BUILD_TOOLS}" "platforms;android-36"
+
+      - name: Install dependencies
+        run: npm ci
+
+      # 预编译原生库（libnode 等）来自 release 附件，按附件版本做 key。
+      # v2 起包里带 include/node：JNI 桥改为在本流水线现场编译（见下一步），
+      # 不再直接用包里那份快照——否则 shim 一加参数（logPath / nativeLibDir / publicDownloads）
+      # 旧 .so 就静默按老签名取值，node.log 写不出来都没有报错。
+      - name: Cache prebuilt native libraries
+        uses: actions/cache@v5
+        with:
+          path: .cache/native-prebuilt
+          key: native-prebuilt-v2-${{ runner.os }}
+
+      - name: Fetch prebuilt native libraries
+        run: |
+          set -e
+          mkdir -p .cache/native-prebuilt android/app/src/main/jniLibs/arm64-v8a
+          FILE="android-node-prebuilt-v2.tar.gz"
+          if [ ! -s ".cache/native-prebuilt/$FILE" ]; then
+            curl -L --retry 3 -o ".cache/native-prebuilt/$FILE" \
+              "https://github.com/MacroCN/we-mpkg-rs/releases/download/android-node-prebuilt-v2/$FILE"
+          fi
+          # 校验和始终跑：缓存里的文件被污染也能当场发现
+          echo "F139A3BE1CE7D0D530902A270EB6B84480F2B203760BF128BABFB21363A04527  .cache/native-prebuilt/$FILE" | sha256sum -c -
+          rm -rf .cache/native-prebuilt/vendor
+          mkdir -p .cache/native-prebuilt/vendor
+          tar -xzf ".cache/native-prebuilt/$FILE" -C .cache/native-prebuilt/vendor
+          cp .cache/native-prebuilt/vendor/arm64-v8a/*.so android/app/src/main/jniLibs/arm64-v8a/
+          ls -lh android/app/src/main/jniLibs/arm64-v8a
+
+      # 只 strip libc++_shared.so。
+      # libnode.so 的调试段是压缩存储（SHF_COMPRESSED），llvm-strip 会先解压再重写，
+      # 实测 62.5MB -> 75.8MB（APK 反而涨 7MB），所以不能直接 strip；要瘦它只能重编译。
+      - name: Strip prebuilt native libraries
+        run: |
+          TOOLCHAIN="$ANDROID_HOME/ndk/${ANDROID_NDK_VERSION}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          for lib in libc++_shared.so; do
+            f="android/app/src/main/jniLibs/arm64-v8a/$lib"
+            [ -f "$f" ] || continue
+            before=$(stat -c%s "$f")
+            "$TOOLCHAIN/llvm-strip" --strip-unneeded "$f"
+            after=$(stat -c%s "$f")
+            echo "$lib: $before -> $after bytes"
+          done
+
+      # JNI 桥必须用仓库里的 shim.cpp 现编，理由见上面 Cache 那段的注释。
+      # 头文件来自预编译包的 include/node，与本机 build-apk.ps1 第 [2/5] 步是同一套参数。
+      - name: Compile JNI shim (arm64)
+        run: |
+          set -e
+          TOOLCHAIN="$ANDROID_HOME/ndk/${ANDROID_NDK_VERSION}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          JNI=android/app/src/main/jniLibs/arm64-v8a
+          "$TOOLCHAIN/clang++" --target=aarch64-linux-android24 \
+            -shared -fPIC -O2 -std=c++17 \
+            -I .cache/native-prebuilt/vendor/include/node \
+            -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384 \
+            android/app/src/main/jni/shim.cpp \
+            -o "$JNI/libwempkg-node.so" \
+            -L "$JNI" -lnode -llog -landroid
+          # 架构自检：错架构的库打进 APK 只会在安装/启动时炸，这里提前拦住
+          "$TOOLCHAIN/llvm-readelf" -h "$JNI/libwempkg-node.so" | grep -E 'Class:|Machine:'
+          ls -lh "$JNI/libwempkg-node.so"
+
+      - name: Cache Android ffmpeg
+        uses: actions/cache@v5
+        with:
+          path: .cache/toolchain/ffmpeg-android
+          key: ffmpeg-android-9.0-${{ runner.os }}-9085507b
+
+      - name: Fetch Android ffmpeg (LGPL + MediaCodec)
+        run: |
+          mkdir -p .cache/toolchain/ffmpeg-android android/app/src/main/jniLibs/arm64-v8a
+          if [ ! -s .cache/toolchain/ffmpeg-android/ffmpeg ]; then
+            curl -L --retry 3 -o .cache/toolchain/ffmpeg-android/ffmpeg \
+              https://raw.githubusercontent.com/hzw1199/Android-FFmpeg-Prebuilt/main/ffmpeg-9.0/bin/ffmpeg
+          fi
+          # 校验和始终跑：缓存里的文件被污染也能发现
+          echo "9085507B0DC32643B4D6D084A7E7D3469EF17907A7BA15C22D3997ED09C932AA  .cache/toolchain/ffmpeg-android/ffmpeg" | sha256sum -c -
+          chmod +x .cache/toolchain/ffmpeg-android/ffmpeg
+          cp .cache/toolchain/ffmpeg-android/ffmpeg android/app/src/main/jniLibs/arm64-v8a/libffmpeg.so
+          ls -lh android/app/src/main/jniLibs/arm64-v8a/libffmpeg.so
+
+      # rust-tex 只在 rust/ 改动时才需要重编，实测每轮 13~20 秒基本都花在从头编译依赖。
+      # 仓库里绝大多数提交只动 Kotlin/JS，缓存命中后 cargo 只剩 ~3 秒。
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust/tex-cli
+          shared-key: tex-cli-android-arm64
+
+      - name: Build rust-tex (android arm64)
+        run: |
+          rustup target add aarch64-linux-android
+          TOOLCHAIN="$ANDROID_HOME/ndk/${ANDROID_NDK_VERSION}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TOOLCHAIN/aarch64-linux-android24-clang"
+          export CC_aarch64_linux_android="$TOOLCHAIN/aarch64-linux-android24-clang"
+          export AR_aarch64_linux_android="$TOOLCHAIN/llvm-ar"
+          # Android 16 的 16 KB 页要求：ELF 的 PT_LOAD 必须按 16 KB 对齐。
+          # 不传这两个 linker 参数，librusttex.so 会在安装/加载时被系统拒绝。
+          export RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-z,common-page-size=16384"
+          cargo build --release --target aarch64-linux-android --manifest-path rust/tex-cli/Cargo.toml
+          cp rust/tex-cli/target/aarch64-linux-android/release/rust-tex bin/rust-tex
+          # 安卓禁止 exec 应用数据目录里的文件：可执行文件必须以 .so 形态进 nativeLibraryDir
+          mkdir -p android/app/src/main/jniLibs/arm64-v8a
+          cp rust/tex-cli/target/aarch64-linux-android/release/rust-tex android/app/src/main/jniLibs/arm64-v8a/librusttex.so
+          file bin/rust-tex
+          ls -lh bin/rust-tex
+
+      - name: Rust unit tests
+        run: cargo test --manifest-path rust/tex-cli/Cargo.toml
+
+      # 上面的 bin/rust-tex 是 Android arm64 产物，不能在 ubuntu runner 上执行；
+      # 而 npm test 的纹理/容器用例需要宿主编译的同一版引擎。这里补编宿主编译，
+      # 并显式指定 WE_RUST_TEX，避免测试误用 bin/ 下的 Android ELF。
+      - name: Build host rust-tex for self checks
+        run: |
+          cargo build --release --manifest-path rust/tex-cli/Cargo.toml
+          test -x rust/tex-cli/target/release/rust-tex
+          echo "WE_RUST_TEX=$GITHUB_WORKSPACE/rust/tex-cli/target/release/rust-tex" >> "$GITHUB_ENV"
+          rust/tex-cli/target/release/rust-tex version
+
+      # 打进 APK assets 的 package.json 会被 pack.js（.mpkg 元数据）和 update.js（版本兜底）读到，
+      # 仓库里那份只是本地开发占位。用 tag 回写，免得包里带着上一个版本的号；
+      # 放在 npm ci 之后、Sync 之前，不干扰依赖安装。
+      - name: Stamp version into package.json
+        run: node tools/stamp-version.js "${VERSION}"
+
+      - name: Sync JS project into assets
+        run: |
+          ASSETS=android/app/src/main/assets/nodejs-project
+          rm -rf "$ASSETS"
+          mkdir -p "$ASSETS"
+          # 3.2 起 web 界面（public/）已整体删除，这里不再拷 public
+          cp -R bin src package.json "$ASSETS"/
+          # 纯 JS 下载引擎的依赖必须一起进 APK，否则手机上起不了 Steam 客户端
+          cp -R node_modules "$ASSETS"/node_modules
+          # Android asset merger 会把 foo.js.gz 当成 foo.js 的重复资源
+          find "$ASSETS" -name '*.gz' -delete
+          # Java 侧兜底逻辑要能 fallback，但正常路径只走 zip：先同步、再瘦身、最后打包
+          node tools/prune-node-modules.js "$ASSETS/node_modules"
+          node tools/make-assets-bundle.js "$ASSETS"
+          ls -lh android/app/src/main/assets
+          du -sh android/app/src/main/assets
+
+      - name: Run self checks before packaging
+        run: npm test
+
+      - name: Write local.properties
+        run: echo "sdk.dir=$ANDROID_HOME" > android/local.properties
+
+      - name: Ensure native libraries are 16 KB aligned
+        run: |
+          set -e
+          JNI=android/app/src/main/jniLibs/arm64-v8a
+          for lib in "$JNI"/*.so; do
+            echo "checking $(basename "$lib")"
+            if ! node tools/check-16k.js "$lib"; then
+              echo "::warning::$(basename "$lib") 未按 16 KB 对齐，尝试重排 ELF 段"
+              node tools/align16k.js "$lib" "$lib"
+              node tools/check-16k.js "$lib"
+            fi
+          done
+
+      # Gradle 8.14.8 与 AGP 8.13 匹配；CI 会提示版本过旧（Gradle 9 尚未与 AGP 8.13 兼容），升级 AGP 时再一起动
+      - uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '8.14.8'
+
+      - name: Gradle assembleRelease
+        # 把 tag 里的完整版本号（含 -beta.N）写进 versionName，应用内比较才不会把 beta 包当成正式版。
+        # 先试配置缓存（省掉每次约 10 秒的配置阶段）；万一插件不兼容就退回普通构建，
+        # 不让一个纯优化项把发布打挂。
+        #
+        # --profile 是为了查 processReleaseManifestForPackage 那 27~30 秒：
+        # 一个清单合并任务比编译 Kotlin 还久，明显有别的活算在它头上。
+        # 报告见下方 artifact，定位完这条就可以删。
+        run: |
+          BUILD="gradle -p android assembleRelease --no-daemon --console=plain --profile -PappVersionName=${VERSION}"
+          if $BUILD --configuration-cache; then
+            echo "配置缓存可用"
+          else
+            echo "::warning::配置缓存不兼容，退回普通构建重试"
+            $BUILD
+          fi
+
+      - name: Upload Gradle profile
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: gradle-profile
+          if-no-files-found: warn
+          retention-days: 7
+          path: android/build/reports/profile/
+
+      - name: Align 16 KB & sign with release key
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          mkdir -p output dist
+          APK=$(find android/app/build/outputs/apk/release -name '*.apk' | head -1)
+          echo "raw apk: $APK"
+          node tools/zipalign16.js "$APK" output/_aligned.apk
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > output/release.keystore
+          APKSIGNER="$ANDROID_HOME/build-tools/${ANDROID_BUILD_TOOLS}/apksigner"
+          "$APKSIGNER" sign --ks output/release.keystore \
+            --ks-pass "pass:$ANDROID_KEYSTORE_PASSWORD" \
+            --key-pass "pass:$ANDROID_KEY_PASSWORD" \
+            --ks-key-alias "$ANDROID_KEY_ALIAS" \
+            --out output/_signed.apk output/_aligned.apk
+          cp output/_signed.apk "dist/we-mpkg-rs-android-arm64-${VERSION}.apk"
+          node tools/zipalign16.js "dist/we-mpkg-rs-android-arm64-${VERSION}.apk" --check
+          # 旁路 sha256：GitHub 的 asset 自带 digest，但按命名规则猜出来的直链拿不到 digest，
+          # 客户端就靠这个文件比对（原子写入的包被 CDN/代理改坏能当场发现）
+          ( cd dist && sha256sum "we-mpkg-rs-android-arm64-${VERSION}.apk" > "we-mpkg-rs-android-arm64-${VERSION}.apk.sha256" )
+          cat "dist/we-mpkg-rs-android-arm64-${VERSION}.apk.sha256"
+          # 只发带 ABI 后缀的那一份。以前这里还留过一个不带后缀的同名副本给 3.2.6 之前的老客户端，
+          # 结果 Release 上挂着两个字节完全相同的包，既占位又让人分不清该装哪个，已经去掉。
+          ls -lh dist/we-mpkg-rs-android-*
+
+      # Release 挂了也还能从 Actions 产物里把包捡回来
+      - uses: actions/upload-artifact@v7
+        with:
+          name: android
+          if-no-files-found: error
+          path: dist/we-mpkg-rs-android-*
+
+      - name: Prepare release body
+        run: |
+          set -e
+          mkdir -p dist
+          # 正文优先用仓库里的 release-notes/RELEASE-NOTES-<版本>.txt（人工写好发版说明），没有就用 CI 生成的简短模板
+          if [ -f "release-notes/RELEASE-NOTES-${VERSION}.txt" ]; then
+            cp "release-notes/RELEASE-NOTES-${VERSION}.txt" "dist/RELEASE-NOTES-${VERSION}.txt"
+          fi
+          rm -f dist/发布说明-*.txt
+          if [ -s "dist/RELEASE-NOTES-${VERSION}.txt" ]; then
+            cat "dist/RELEASE-NOTES-${VERSION}.txt" > dist/release-body.md
+          else
+            printf 'we-mpkg-rs %s\n\nGitHub Actions 自动构建（tag %s）。\n' "$VERSION" "$TAG" > dist/release-body.md
+          fi
+          {
+            printf '\n## 下载\n\n'
+            if [ "$IS_BETA" = "1" ]; then
+              printf -- '- 安卓 64 位（arm64-v8a，测试版）：安装 `we-mpkg-rs-android-arm64-%s.apk`（覆盖安装保留登录凭据）\n\n' "$VERSION"
+            else
+              printf -- '- 安卓 64 位（arm64-v8a）：安装 `we-mpkg-rs-android-arm64-%s.apk`（覆盖安装保留登录凭据）\n' "$VERSION"
+              # armv7 由另一条流水线并行构建，稍后追加到这个 Release；beta 不出 32 位包
+              printf -- '- 安卓 32 位兜底（armeabi-v7a）：`we-mpkg-rs-android-armv7-%s.apk`（自动构建完成后出现在本页附件，稍等几分钟刷新）\n\n' "$VERSION"
+            fi
+            printf '构建提交：%s\n' "$GITHUB_SHA"
+          } >> dist/release-body.md
+          echo "正文前几行："; head -n 5 dist/release-body.md
+
+      # 正式版和 beta 只差 prerelease / make_latest 两个字段，用一个步骤表达即可。
+      # 以前拆成两个 action-gh-release，等于把 fail_on_unmatched_files 的坑复制了两遍
+      # （v3.0.5 / v3.0.6 都栽在这）。
+      - uses: softprops/action-gh-release@v3
+        if: ${{ env.IS_BETA == '0' || env.PUBLISH_BETA == 'true' }}
+        with:
+          tag_name: ${{ env.TAG }}
+          name: we-mpkg-rs ${{ env.VERSION }}
+          # 带 - 的 tag（如 v2.4.0-beta.1）发布为预发布，避免 /releases/latest 把 beta 推给正式版用户
+          prerelease: ${{ env.IS_BETA == '1' }}
+          make_latest: ${{ env.IS_BETA == '1' && 'false' || 'true' }}
+          # 正文由上一步从 RELEASE-NOTES-<版本>.txt 拼出来，再附上下载说明
+          body_path: dist/release-body.md
+          # 只挂 APK 与它的 .sha256：发版说明已经写在 body 里，再挂一份 txt 附件没有意义
+          files: |
+            dist/we-mpkg-rs-android-*.apk
+            dist/we-mpkg-rs-android-*.apk.sha256
+          fail_on_unmatched_files: true

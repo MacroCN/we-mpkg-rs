@@ -1,0 +1,414 @@
+'use strict';
+/**
+ * 视频转码工具：画质档位按「最长边」缩放到目标尺寸。
+ *
+ * 之前视频纹理只有固定 1920 上限，均衡/流畅会把图片缩小，却不会动视频；
+ * video 类型里的原始 mp4 更是完全没经过转码。这里把两边统一到同一套
+ * 目标尺寸规则，并优先使用 ffmpeg 的 MediaCodec 硬件 H.264 编码器。
+ */
+const fs = require('fs');
+const ffmpegHelp = require('./ffmpeg');
+const os = require('os');
+const path = require('path');
+const { execFileSync } = require('child_process');
+
+const VIDEO_EXT = new Set(['.mp4', '.webm', '.avi', '.wmv', '.mkv', '.mov', '.m4v']);
+
+/**
+ * 硬上限的缺省值：0 表示不额外限制，由画质档位自己决定。
+ *
+ * 原来固定 1920 是早期「手机只认 Full HD」的保守假设，副作用是 1440p/2K 屏
+ * 也被一起压到 1080p，而且 high 档声明的 4096 永远被它盖掉。现在交给档位，
+ * 这里只保留显式兜底（--video-max-width / WE_MPKG_VIDEO_MAX_WIDTH）。
+ */
+const DEFAULT_VIDEO_MAX_WIDTH = 0;
+
+/**
+ * 调 ffmpeg 时统一的输入侧参数（放在 -i 之前）。
+ *
+ * -nostdin：父进程从不给 ffmpeg 喂交互命令，别让它去碰 stdin。
+ * -protocol_whitelist：只允许本地文件类协议。壁纸里的媒体是解出来的本地文件，
+ * 没有理由让 ffmpeg 把输入当成 http/hls/concat/rtmp 再去拉一次网络；
+ * crypto 与 data 是部分容器内部引用的协议，保留以免影响正常解码。
+ */
+const INPUT_GUARD = ['-nostdin', '-protocol_whitelist', 'file,crypto,data'];
+/**
+ * 视频档位：按「目标最长边」定上限，码率跟着分辨率走。
+ *
+ * 和图片档位（tex.js 的 reduction 比例）解耦：图片按 1/2、1/4 缩是官方语义，
+ * 视频更关心「最终播放在什么屏幕上」，所以直接给目标长边和对应码率。
+ * 1080p 是 Android 兼容性定义里所有设备都保证能解码的底线，1440p/2160p
+ * 只有部分机型能稳，默认档位由 recommendPresetForScreen() 按屏幕决定。
+ */
+const VIDEO_TARGETS = {
+  high: { id: 'high', label: '2160p', maxLongEdge: 3840, kbps: 24000 },
+  balanced: { id: 'balanced', label: '1440p', maxLongEdge: 2560, kbps: 14000 },
+  smooth: { id: 'smooth', label: '1080p', maxLongEdge: 1920, kbps: 8000 },
+  original: { id: 'original', label: '原尺寸', maxLongEdge: 0, kbps: 0 },
+};
+
+/** 档位可能是字符串（CLI/请求）或 tex.js 的 preset 对象，统一取 id。 */
+function videoPresetId(preset) {
+  if (typeof preset === 'string') return preset.toLowerCase();
+  if (preset && typeof preset === 'object' && preset.id) return String(preset.id).toLowerCase();
+  return 'high';
+}
+
+function videoTarget(preset) {
+  return VIDEO_TARGETS[videoPresetId(preset)] || VIDEO_TARGETS.high;
+}
+
+/** 码率（kbps）按输出最长边取档：1080p→8M、1440p→14M、2160p→24M。 */
+function bitrateForLongEdge(edge) {
+  const n = Number(edge) || 0;
+  if (n <= 1920) return VIDEO_TARGETS.smooth.kbps;
+  if (n <= 2560) return VIDEO_TARGETS.balanced.kbps;
+  return VIDEO_TARGETS.high.kbps;
+}
+
+/**
+ * 按设备屏幕最长边推荐档位：1080p 屏→1080p、2K 屏→1440p、2K 以上→2160p。
+ * 目标是不超过屏幕、也不低于屏幕，避免「4K 素材在 1080p 屏上白占体积」。
+ * 拿不到屏幕信息（桌面端/旧外壳）时回落到 high，保持原行为。
+ */
+function recommendPresetForScreen(longEdge) {
+  const long = Number(longEdge) || 0;
+  if (long <= 0) return 'high';
+  if (long <= 1920) return 'smooth';
+  if (long <= 2560) return 'balanced';
+  return 'high';
+}
+
+/**
+ * 视频档位优先级：显式指定 > 按设备屏幕推荐 > high。
+ * 和图片档位分开，避免「按屏幕推荐」把 1080p 手机的静态纹理也压到 1/4。
+ */
+function resolveVideoPreset(explicit, screenLongEdge) {
+  if (typeof explicit === 'string') {
+    const id = explicit.toLowerCase();
+    if (VIDEO_TARGETS[id]) return id;
+  }
+  if (explicit && typeof explicit === 'object' && explicit.id) {
+    const id = String(explicit.id).toLowerCase();
+    if (VIDEO_TARGETS[id]) return id;
+  }
+  return recommendPresetForScreen(screenLongEdge);
+}
+
+function videoMaxWidth(opts = {}) {
+  const raw = opts.videoMaxWidth !== undefined
+    ? opts.videoMaxWidth
+    : process.env.WE_MPKG_VIDEO_MAX_WIDTH;
+  if (raw === undefined || raw === null || raw === '') return DEFAULT_VIDEO_MAX_WIDTH;
+  const n = parseInt(raw, 10);
+  return Number.isFinite(n) && n >= 0 ? n : DEFAULT_VIDEO_MAX_WIDTH;
+}
+
+/** 目标最长边：0 表示原样保留。上限由档位决定（1080p/1440p/2160p）。 */
+function targetLongEdge(width, height, preset, opts = {}) {
+  const w = Number(width) || 0;
+  const h = Number(height) || 0;
+  const long = Math.max(w, h);
+  const t = videoTarget(preset);
+  if (long <= 0 || t.maxLongEdge <= 0) return 0;
+  let target = Math.min(long, t.maxLongEdge);
+  const cap = videoMaxWidth(opts);
+  if (cap > 0) target = Math.min(target, cap);
+  target = Math.floor(target / 2) * 2;
+  return target > 0 && target < long ? target : 0;
+}
+
+function isAndroidRuntime(ffmpeg) {
+  return process.platform === 'android'
+    || process.env.WEM_ANDROID === '1'
+    || /libffmpeg\.so$/.test(String(ffmpeg || ''));
+}
+
+function nativeLibDirs() {
+  const dirs = [];
+  for (const d of [process.env.WEM_NATIVE_LIB_DIR, nativeLibDirFromMaps()]) {
+    if (d && !dirs.includes(d)) dirs.push(d);
+  }
+  // Android 的 nativeLibraryDir 有时给的是 .../lib 根目录，真实库在同级 arm64 子目录。
+  for (const d of [...dirs]) {
+    for (const sub of ['arm64', 'arm64-v8a', 'aarch64']) {
+      const p = path.join(d, sub);
+      if (!dirs.includes(p)) dirs.push(p);
+    }
+  }
+  return dirs;
+}
+
+function nativeLibDirFromMaps() {
+  try {
+    // Android 上 libnode.so / libwempkg-node.so 一定被映射进进程，
+    // 从 /proc/self/maps 反推 nativeLibraryDir，避免只依赖 JNI 传进来的环境变量。
+    const maps = fs.readFileSync('/proc/self/maps', 'utf8');
+    const m = maps.match(/(\/[^\s]+)\/lib(?:node|wempkg-node)\.so/);
+    return m ? path.dirname(m[1]) : null;
+  } catch {
+    return null;
+  }
+}
+
+function ffmpegCandidates(opts = {}) {
+  const nativeCandidates = nativeLibDirs().map((dir) => path.join(dir, 'libffmpeg.so'));
+  return [
+    opts.ffmpeg,
+    process.env.WEM_FFMPEG,
+    ...nativeCandidates,
+    process.env.FFMPEG,
+    // 只用新版（用户自带 / 官方 9.x 构建 / 安卓预编译 libffmpeg.so 的那份）。
+    // 工坊里的媒体文件不可信：旧版 ffmpeg 会把多年积累的已知容器/解码器漏洞
+    // 暴露给用户，所以这里不留任何旧版兜底——
+    // 找不到就报错并给出下载地址（见 src/ffmpeg.js）。
+  ];
+}
+
+function findFfmpeg(opts = {}) {
+  for (const p of ffmpegCandidates(opts)) {
+    if (!p) continue;
+    try { if (fs.existsSync(p) && fs.statSync(p).isFile()) return p; } catch { /* ignore */ }
+  }
+  // 不要补 which / where / PATH 兜底：PATH 上的 ffmpeg 版本不可控，
+  // 会绕过上面“只用新版”的策略。桌面开发请显式设 FFMPEG 或 WEM_FFMPEG。
+  return null;
+}
+
+/** 从 ffmpeg 的 stderr 里读「Stream #0:0 ... 1920x1080」 */
+function parseVideoDims(text) {
+  const m = /Video:.*?(\d{2,5})x(\d{2,5})/.exec(String(text || ''));
+  if (!m) return null;
+  return { width: parseInt(m[1], 10), height: parseInt(m[2], 10) };
+}
+
+function probeVideoDims(ffmpeg, file, opts = {}) {
+  try {
+    const out = execFileSync(ffmpeg, [...INPUT_GUARD, '-hide_banner', '-i', file], {
+      stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8', timeout: 30000,
+    });
+    return parseVideoDims(out);
+  } catch (e) {
+    // ffmpeg -i 不带输出文件时固定以 1 退出，尺寸信息在 stderr 里
+    const text = (e && (e.stderr || e.stdout)) || '';
+    const dims = parseVideoDims(text);
+    if (!dims && opts.onLog) {
+      const first = String(text || e.message || '').split('\n').find((l) => l.trim()) || '无法执行 ffmpeg';
+      opts.onLog(`  ffmpeg 探测视频失败: ${first.trim().slice(0, 240)}`);
+    }
+    return dims;
+  }
+}
+
+function scaleFilter(width, height, target) {
+  // 按最长边锁：横屏锁 width，竖屏锁 height，另一边自动偶数。
+  return height > width
+    ? `scale=-2:${target}:flags=lanczos`
+    : `scale=${target}:-2:flags=lanczos`;
+}
+
+function encoderArgs(ffmpeg, kbps) {
+  const k = Math.max(1000, Math.round(Number(kbps) || VIDEO_TARGETS.smooth.kbps));
+  if (isAndroidRuntime(ffmpeg)) {
+    // Android 预编译 ffmpeg 走 MediaCodec 硬件 H.264 编码，不依赖 libx264/GPL。
+    // 码率必须跟分辨率走：4K 喂 4Mbps 会比 1080p 糊得更厉害。
+    return ['-c:v', 'h264_mediacodec', '-b:v', `${k}k`, '-pix_fmt', 'yuv420p'];
+  }
+  // 桌面端用 CRF 控质量，maxrate 只是防高频画面（雨帘/粒子）码率暴涨的上限
+  return ['-c:v', 'libx264', '-profile:v', 'baseline', '-pix_fmt', 'yuv420p', '-preset', 'medium', '-crf', '23', '-maxrate', `${k}k`, '-bufsize', `${k * 4}k`];
+}
+
+function runTranscode(ffmpeg, src, dst, width, height, target, opts = {}) {
+  execFileSync(ffmpeg, [
+    ...INPUT_GUARD,
+    '-y', '-loglevel', 'error',
+    '-i', src,
+    '-an',
+    '-vf', scaleFilter(width, height, target),
+    ...encoderArgs(ffmpeg, bitrateForLongEdge(target)),
+    // frameOnly：码流被截断/解不开时的兜底，只取一帧编成 H.264（图层还在，但不再动）
+    ...(opts.frameOnly ? ['-frames:v', '1'] : []),
+    '-movflags', '+faststart',
+    dst,
+  ], { stdio: ['ignore', 'ignore', 'pipe'], timeout: 10 * 60 * 1000, maxBuffer: 8 * 1024 * 1024 });
+  if (!fs.existsSync(dst) || fs.statSync(dst).size < 24) throw new Error('转码产物为空');
+  const head = fs.readFileSync(dst).subarray(4, 8).toString('latin1');
+  if (head !== 'ftyp') throw new Error('转码产物不是有效的 MP4');
+  return probeVideoDims(ffmpeg, dst) || {
+    width: height > width ? Math.max(2, Math.round(width * target / height / 2) * 2) : target,
+    height: height > width ? target : Math.max(2, Math.round(height * target / width / 2) * 2),
+  };
+}
+
+/**
+ * 可写的临时根目录。
+ *
+ * 安卓上 os.tmpdir() 在 TMPDIR 没进 node 进程时会退回 /tmp，而 /tmp 在安卓是
+ * 只读根目录（应用域写它一律 EACCES），视频转码当场失败。所以这里不相信单个
+ * 来源：候选逐个 mkdir + 写权限验证，第一个能用就用。
+ *
+ * `.cache/pkg-tmp` 落在工程目录里（安卓是 filesDir，必然可写），且名字带 pkg-
+ * 前缀，会被 cachegc 当临时目录回收。
+ */
+function tempRoot() {
+  const candidates = [
+    process.env.WEM_TMPDIR,
+    process.env.TMPDIR,
+    path.join(__dirname, '..', '.cache', 'pkg-tmp'),
+    os.tmpdir(),
+  ];
+  for (const dir of candidates) {
+    if (!dir) continue;
+    try {
+      fs.mkdirSync(dir, { recursive: true });
+      fs.accessSync(dir, fs.constants.W_OK);
+      return dir;
+    } catch { /* 换下一个候选 */ }
+  }
+  return os.tmpdir();
+}
+
+/**
+ * 把内存里的视频载荷缩到目标最长边，输出独立 MP4。
+ * @returns {{mp4:Buffer,width:number,height:number}|null}
+ */
+function transcodeBuffer(buf, { width, height, target, ffmpeg, opts = {} }) {
+  if (!buf || !target || target <= 0 || !ffmpeg) return null;
+  const tmp = fs.mkdtempSync(path.join(tempRoot(), 'wempkg-video-'));
+  try {
+    const isWebm = buf.subarray(0, 4).equals(Buffer.from([0x1a, 0x45, 0xdf, 0xa3]));
+    const src = path.join(tmp, 'in' + (isWebm ? '.webm' : '.mp4'));
+    const dst = path.join(tmp, 'out.mp4');
+    fs.writeFileSync(src, buf);
+    // 部分机型的 MediaCodec 编码器不认 2K/4K 尺寸：先按目标编，失败再退 1080p。
+    // 比直接交给上层退化成单帧（画面静止）体验好得多。桌面 libx264 不需要这层。
+    const targets = isAndroidRuntime(ffmpeg) && target > 1920 ? [target, 1920] : [target];
+    let lastErr = null;
+    for (const t of targets) {
+      try {
+        const dims = runTranscode(ffmpeg, src, dst, width, height, t, opts);
+        return { mp4: fs.readFileSync(dst), width: dims.width, height: dims.height };
+      } catch (e) {
+        lastErr = e;
+      }
+    }
+    throw lastErr;
+  } finally {
+    try { fs.rmSync(tmp, { recursive: true, force: true }); } catch { /* ignore */ }
+  }
+}
+
+/**
+ * 原子替换：POSIX 的 rename 直接覆盖，Windows 目标存在时会 EEXIST/EPERM，
+ * 退化成先删目标再 rename。只在同一个输出目录里调用，避免跨盘失败。
+ */
+function replaceFileSync(from, to) {
+  try {
+    fs.renameSync(from, to);
+  } catch (e) {
+    if (e.code !== 'EEXIST' && e.code !== 'EPERM' && e.code !== 'EACCES') throw e;
+    fs.rmSync(to, { force: true });
+    fs.renameSync(from, to);
+  }
+}
+
+/**
+ * 转码 video 类型 mpkg 的 project.json 指向的原始视频。
+ * 输出沿用原文件名（非 mp4 容器改成同名 .mp4，并同步改 project.json）。
+ */
+function transcodeProjectVideo(projectDir, preset, opts = {}) {
+  const onLog = opts.onLog || (() => {});
+  const warnings = [];
+  let project;
+  try {
+    project = JSON.parse(fs.readFileSync(path.join(projectDir, 'project.json'), 'utf8').replace(/^\uFEFF/, ''));
+  } catch {
+    return { changed: false, warnings };
+  }
+  const rel = typeof project.file === 'string' ? project.file.replace(/\\/g, '/') : '';
+  if (!rel || !VIDEO_EXT.has(path.extname(rel).toLowerCase())) return { changed: false, warnings };
+  const src = path.resolve(projectDir, rel);
+  if (!src.startsWith(path.resolve(projectDir) + path.sep) || !fs.existsSync(src)) {
+    warnings.push(`video 类型项目引用的视频不存在: ${rel}`);
+    return { changed: false, warnings };
+  }
+
+  const ffmpeg = opts.ffmpeg || findFfmpeg(opts);
+  if (!ffmpeg) {
+    // 桌面端没有内置 ffmpeg：明确告诉用户去哪下、放哪里，不做静默降级
+    warnings.push(`video 类型视频需要降分辨率，但本机没找到 ffmpeg，原样保留: ${rel} —— ${ffmpegHelp.missingHelpShort()}`);
+    if (opts.onLog) opts.onLog(`  ${ffmpegHelp.missingHelp()}`);
+    return { changed: false, warnings };
+  }
+  const dims = probeVideoDims(ffmpeg, src, opts);
+  const target = targetLongEdge(dims && dims.width, dims && dims.height, opts.videoPreset || preset, opts);
+  if (!dims) {
+    warnings.push(`无法读取视频尺寸，跳过转码: ${rel}`);
+    return { changed: false, warnings };
+  }
+  if (!target) {
+    onLog(`  视频 ${rel} ${dims.width}x${dims.height}，当前画质档位无需降分辨率`);
+    return { changed: false, warnings };
+  }
+
+  const ext = path.extname(rel).toLowerCase();
+  const outRel = (ext === '.mp4' || ext === '.m4v') ? rel : rel.replace(/\.(webm|avi|wmv|mkv|mov)$/i, '.mp4');
+  const out = path.resolve(projectDir, outRel);
+  const tmp = out + '.tmp.mp4';
+  try {
+    // 与 transcodeBuffer 一致：安卓上高分辨率编码失败时退到 1080p 再试一次
+    const retryTargets = isAndroidRuntime(ffmpeg) && target > 1920 ? [target, 1920] : [target];
+    let res = null;
+    let lastErr = null;
+    for (const t of retryTargets) {
+      try {
+        res = runTranscode(ffmpeg, src, tmp, dims.width, dims.height, t, opts);
+        break;
+      } catch (e) {
+        lastErr = e;
+      }
+    }
+    if (!res) throw lastErr;
+    if (outRel === rel) {
+      // 不能用 copyFileSync(tmp, src) 直接覆盖源文件：拷贝中途失败/断电会把原视频
+      // 截成半截，原来的好文件也没了。rename 在同一目录内是原子的。
+      replaceFileSync(tmp, src);
+    } else {
+      // 先把新视频放到位，再原子替换 project.json，最后才删旧源文件。
+      // 这样任何一步失败，旧 project.json 仍指向仍然存在的旧视频，不会出现「引用已删文件」。
+      const projectFile = path.join(projectDir, 'project.json');
+      const tmpProject = projectFile + '.tmp-' + process.pid;
+      project.file = outRel;
+      fs.writeFileSync(tmpProject, JSON.stringify(project, null, 2));
+      replaceFileSync(tmp, out);
+      replaceFileSync(tmpProject, projectFile);
+      fs.rmSync(src, { force: true });
+    }
+    if (fs.existsSync(tmp)) fs.rmSync(tmp, { force: true });
+    onLog(`  视频 ${rel} ${dims.width}x${dims.height} -> ${res.width}x${res.height}（${isAndroidRuntime(ffmpeg) ? 'MediaCodec' : 'libx264'}）`);
+    return { changed: true, warnings, from: dims, to: res, file: outRel };
+  } catch (e) {
+    try { fs.rmSync(tmp, { force: true }); } catch { /* ignore */ }
+    const msg = String((e && e.message) || e).split('\n')[0];
+    warnings.push(`视频转码失败，原样保留: ${rel}（${msg}）`);
+    return { changed: false, warnings };
+  }
+}
+
+module.exports = {
+  VIDEO_EXT,
+  INPUT_GUARD,
+  VIDEO_TARGETS,
+  videoMaxWidth,
+  videoPresetId,
+  videoTarget,
+  bitrateForLongEdge,
+  recommendPresetForScreen,
+  resolveVideoPreset,
+  targetLongEdge,
+  findFfmpeg,
+  ffmpegCandidates,
+  tempRoot,
+  transcodeBuffer,
+  transcodeProjectVideo,
+};

@@ -1,0 +1,1468 @@
+package com.wempkg.app.ui
+
+import com.wempkg.app.Logx
+import android.graphics.Bitmap
+import android.widget.Toast
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.DpOffset
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.LifecycleOwner
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.qrcode.QRCodeWriter
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import java.io.File
+
+/** 测速结果的一行：直连和代理分开显示；代理列只作为资源下载的失败兜底 */
+private data class CdnNodeRow(
+    val host: String,
+    val direct: String,
+    val directOk: Boolean,
+    val proxy: String,
+    val proxyOk: Boolean,
+    val proxyConfigured: Boolean,
+    val anyOk: Boolean,
+)
+
+/** 设置：5 张分组卡；纯选项用行内下拉，只有复杂表单才进 Material3 底部面板 */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun SettingsScreen(
+    currentUrl: String,
+    onServerChange: (String) -> Unit,
+    onToken: (String) -> Unit = {},
+    themeMode: String = "auto",
+    onThemeMode: (String) -> Unit = {},
+    uiStyle: String = "glass",
+    onUiStyle: (String) -> Unit = {},
+    langEn: Boolean = false,
+    onLang: (Boolean) -> Unit = {},
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
+    var settings by remember { mutableStateOf<JSONObject?>(null) }
+    var login by remember { mutableStateOf<JSONObject?>(null) }
+    var loadError by remember { mutableStateOf<String?>(null) }
+    var busy by remember { mutableStateOf(false) }
+    /**
+     * 带 busy 开关的请求壳。
+     *
+     * 之前每个按钮都是 `busy = true; scope.launch { ...; busy = false }`——协程在请求途中被取消
+     * （切页面、配置变更、宿主重启）时末尾那行赋值就永远执行不到，按钮一路灰着，只能杀进程。
+     * 除非写进 finally，否则 busy 不保证复位。
+     */
+    fun runBusy(block: suspend () -> Unit) {
+        busy = true
+        scope.launch {
+            try {
+                block()
+            } finally {
+                busy = false
+            }
+        }
+    }
+    var mode by remember { mutableStateOf("qr") }
+    var qrUrl by remember { mutableStateOf<String?>(null) }
+    var account by remember { mutableStateOf("") }
+    var password by remember { mutableStateOf("") }
+    var guardCode by remember { mutableStateOf("") }
+    var tokenText by remember { mutableStateOf("") }
+    var hint by remember { mutableStateOf<String?>(null) }
+    // 诊断：开关状态从原生侧读（以 files/.diag 是否存在为准），不另存一份
+    var diagOn by remember { mutableStateOf(Native.get()?.diagMode() == true) }
+    var diagMsg by remember { mutableStateOf<String?>(null) }
+    var logMsg by remember { mutableStateOf<String?>(null) }
+    var logSize by remember { mutableStateOf("—") }
+    var saveHistory by remember { mutableStateOf(BrowseHistory.enabled(context)) }
+    var confirmDiagExport by remember { mutableStateOf(false) }
+    var confirmExit by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) { logSize = Native.get()?.logStats() ?: "—" }
+    // 各面板自己的提示：之前都塞进 hint，导致「输出目录已改」跑到 Steam 账号卡片里
+    var dirMsg by remember { mutableStateOf<String?>(null) }
+    var cacheMsg by remember { mutableStateOf<String?>(null) }
+    var updateMsg by remember { mutableStateOf<String?>(null) }
+    // 更新通道：稳定 / Beta（存本机偏好，默认稳定）
+    var channel by remember { mutableStateOf(UiPrefs.channel(context)) }
+    // 检查到的新版本包放在 UpdateDownloader.pending 单例里：切到别的页签再回来，更新卡与下载进度不丢
+    // 已下载/可复用的更新包。SHA-256 是几十 MB 的整文件读，不能在 Composable 里同步算，
+    // 统一放到 LaunchedEffect + Dispatchers.IO，避免设置页组合时 ANR。
+    var pendingDone by remember { mutableStateOf<File?>(null) }
+    // 应用内下载：自己下（不走系统下载器）。状态放在 UpdateDownloader 单例里，
+    // 页面只是观察者——切到别的页面再回来，进度接着走，不会归零重下
+    val dl = UpdateDownloader.state
+    val dlBusy = dl.running
+    // 更新包的复用检查（可能要对几十 MB 的 APK 做 SHA-256）放到 IO 线程，
+    // 组合阶段只读 pendingDone，别在 UI 线程扫整份文件。
+    LaunchedEffect(UpdateDownloader.pending, dl.version, dl.file) {
+        val p = UpdateDownloader.pending
+        if (p == null) {
+            pendingDone = null
+            return@LaunchedEffect
+        }
+        val abi = if (android.os.Build.SUPPORTED_ABIS.any { it.contains("arm64") }) "arm64" else "armv7"
+        val name = "we-mpkg-rs-android-$abi-${p.ver}.apk"
+        pendingDone = withContext(Dispatchers.IO) {
+            if (dl.version == p.ver) dl.file
+            else UpdateDownloader.existing(context, name, p.sha256)
+                ?: UpdateDownloader.adoptLegacy(context, "we-mpkg-rs-android-${p.ver}.apk", name, p.sha256)
+        }
+    }
+    val isLocal = !Api.remote
+    var showRemote by remember { mutableStateOf(!isLocal) }
+    var remoteUrl by remember { mutableStateOf(if (isLocal) "" else currentUrl) }
+    var remoteToken by remember { mutableStateOf("") }
+    var proxyText by remember { mutableStateOf<String?>(null) }
+    var proxyMsg by remember { mutableStateOf<String?>(null) }
+    var mirrorText by remember { mutableStateOf<String?>(null) }
+    var mirrorMsg by remember { mutableStateOf<String?>(null) }
+    var cdnMsg by remember { mutableStateOf<String?>(null) }
+    var cdnServers by remember { mutableStateOf<List<CdnNodeRow>>(emptyList()) }
+    var cdnTesting by remember { mutableStateOf(false) }
+    var cdnExpanded by remember { mutableStateOf(false) }
+    // 文件访问权限要在回到设置页时重查：去系统设置里授完权，返回后立刻要看到「已授权」
+    var allFiles by remember { mutableStateOf(Native.get()?.allFilesAccess() == true) }
+    var activeSheet by remember { mutableStateOf<String?>(null) }
+    // 播放缓存状态提升到页面顶层：面板打开/关闭不丢，主页面也能直接显示摘要
+    var cacheLoad by remember { mutableStateOf(true) }
+    var cacheBytes by remember { mutableStateOf(0L) }
+    var cacheCount by remember { mutableStateOf(0) }
+    var cacheBusy by remember { mutableStateOf(false) }
+
+    suspend fun loadCache() {
+        cacheLoad = true
+        try {
+            val r = runCatching { Api.get("/api/play/cache") }.getOrNull() ?: return
+            cacheBytes = r.optLong("total", 0L)
+            cacheCount = r.optJSONArray("items")?.length() ?: 0
+        } finally {
+            cacheLoad = false
+        }
+    }
+
+    suspend fun loadCdnNodes(from: JSONObject? = null): JSONObject? {
+        val r = from ?: runCatching { Api.get("/api/cdn/nodes") }.getOrNull() ?: return null
+        val arr = r.arrOf("servers")
+        cdnServers = if (arr == null) emptyList() else (0 until arr.length()).mapNotNull { i ->
+            val o = arr.optJSONObject(i) ?: return@mapNotNull null
+            val directObj = o.optJSONObject("direct")
+            val proxyObj = o.optJSONObject("proxy")
+            val directOk = directObj?.optBoolean("ok", false) ?: o.optBoolean("ok", false)
+            val proxyConfigured = proxyObj?.optBoolean("configured", true) ?: false
+            val proxyOk = proxyObj?.optBoolean("ok", false) == true
+            val directMs = directObj?.optInt("latencyMs", 0) ?: o.optInt("latencyMs", 0)
+            val proxyMs = proxyObj?.optInt("latencyMs", 0) ?: 0
+            CdnNodeRow(
+                o.str("host"),
+                if (directOk) "$directMs ms" else "✘",
+                directOk,
+                when {
+                    !proxyConfigured -> t("未配置","Not set")
+                    proxyOk -> "$proxyMs ms"
+                    else -> "✘"
+                },
+                proxyOk,
+                proxyConfigured,
+                directOk || proxyOk,
+            )
+        }
+        return r
+    }
+
+    suspend fun refresh() {
+        settings = Api.get("/api/settings")
+        // 已登录时把账号回填到输入框（网页版也是这么做的），退出后重新登录不用再手打
+        if (account.isBlank()) account = settings?.str("accountName").orEmpty()
+        login = Api.get("/api/login/status")
+        loadError = null
+        runCatching { loadCdnNodes() }
+    }
+
+    LaunchedEffect(Unit) {
+        allFiles = Native.get()?.allFilesAccess() == true
+        runCatching { refresh() }.onFailure { loadError = it.message }
+    }
+
+    // 从系统设置页（文件访问权限、亮度授权之类）切回来时刷新：权限状态和设置项都重新读一遍
+    DisposableEffect(Unit) {
+        val owner = context as? LifecycleOwner
+        val obs = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                allFiles = Native.get()?.allFilesAccess() == true
+                scope.launch { runCatching { refresh() } }
+            }
+        }
+        owner?.lifecycle?.addObserver(obs)
+        onDispose { owner?.lifecycle?.removeObserver(obs) }
+    }
+
+    // 登录进行中：轮询状态，完成后刷新设置
+    val state = login?.str("state").orEmpty()
+    LaunchedEffect(state) {
+        if (state != "pending" && state != "needCode") return@LaunchedEffect
+        while (true) {
+            delay(1500)
+            val r = runCatching { Api.get("/api/login/status") }.getOrNull() ?: continue
+            login = r
+            if (r.str("state") == "done") {
+                runCatching { settings = Api.get("/api/settings") }
+                hint = t("✔ 已登录：","✔ Signed in: ") + r.str("accountName").ifEmpty { t("未知账号","Unknown account") }
+                break
+            }
+            if (r.str("state") == "failed") {
+                hint = "✘ " + r.str("error").ifEmpty { t("登录失败","Sign-in failed") }
+                break
+            }
+        }
+    }
+
+    // 系统目录选择器回来：写回服务并刷新
+    DisposableEffect(Unit) {
+        Native.onOutputDir = { path ->
+            scope.launch {
+                runCatching { Api.post("/api/settings", JSONObject().put("outputDir", path)) }
+                    .onSuccess { dirMsg = t("✔ 输出目录已改为 $path","✔ Output folder set to $path"); refresh() }
+                    .onFailure { dirMsg = t("✘ 写入失败：","✘ Write failed: ") + it.message }
+            }
+        }
+        onDispose { Native.onOutputDir = null }
+    }
+
+    LaunchedEffect(settings?.str("outputDir")) {
+        if (settings != null) loadCache()
+    }
+
+    val d = settings
+    val loggedIn = d?.optBoolean("hasToken", false) == true || login?.optBoolean("hasToken", false) == true
+    val accountName = d?.str("accountName").orEmpty()
+        .ifEmpty { login?.str("accountName").orEmpty() }
+        .ifEmpty { t("未知账号","Unknown account") }
+    val savedMirrors = d?.arrOf("githubMirrors")?.let { a ->
+        (0 until a.length()).mapNotNull { i -> runCatching { a.getString(i) }.getOrNull() }
+    }.orEmpty()
+    val defaultMirrors = d?.arrOf("defaultGithubMirrors")?.let { a ->
+        (0 until a.length()).mapNotNull { i -> runCatching { a.getString(i) }.getOrNull() }
+    }.orEmpty()
+    val mirrorSummary = if (savedMirrors.isEmpty()) {
+        if (defaultMirrors.isEmpty()) t("内置默认","Built-in default")
+        else t("内置默认 · ${defaultMirrors.size} 个节点","Built-in · ${defaultMirrors.size} nodes")
+    } else {
+        t("自定义 · ${savedMirrors.size} 个节点","Custom · ${savedMirrors.size} nodes")
+    }
+    val cacheSummary = if (cacheLoad) {
+        t("读取中…","Loading…")
+    } else {
+        String.format("%.1f MB · %d 个视频", cacheBytes / 1048576.0, cacheCount)
+    }
+    val cdnOk = cdnServers.count { it.anyOk }
+    val cdnSummary = if (cdnServers.isEmpty()) t("未测速","Not tested") else t("$cdnOk 个可用","$cdnOk available")
+    val themeSummary = when (themeMode) {
+        "light" -> t("浅色","Light")
+        "dark" -> t("深色","Dark")
+        else -> t("跟随系统","System")
+    }
+    val styleSummary = if (uiStyle == "miuix") "Miuix" else t("玻璃","Glass")
+    val langSummary = if (langEn) "English" else "中文"
+    val channelSummary = if (channel == "beta") t("Beta 版","Beta") else t("稳定版","Stable")
+
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+
+    Column(Modifier.fillMaxSize()) {
+        GlassHeader(t("设置","Settings"), t("偏好设置","Preferences")) {}
+        if (d == null) {
+            GlassHint(loadError ?: t("读取中…","Loading…"), Modifier.padding(16.dp)) {
+                GlassButton(t("重试","Retry"), primary = true) {
+                    scope.launch { runCatching { refresh() }.onFailure { loadError = it.message } }
+                }
+            }
+            return@Column
+        }
+        Column(
+            Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                // 底栏是 overlay，会盖住最后一张卡：留够它的高度，别让最后一行被吞掉
+                .padding(
+                    start = 16.dp,
+                    end = 16.dp,
+                    top = 4.dp,
+                    bottom = if (GlassBridge.navVisible) 96.dp else 16.dp,
+                ),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            SettingsCard(t("账号与连接","Account & connection")) {
+                SettingRow(
+                    t("运行模式","Mode"),
+                    if (showRemote) t("远程","Remote") else t("本地","Local"),
+                ) { activeSheet = "mode" }
+                SettingsRowDivider()
+                SettingRow(
+                    t("Steam 账号","Steam account"),
+                    if (loggedIn) accountName else t("未登录","Signed out"),
+                ) { activeSheet = "account" }
+            }
+
+            SettingsCard(t("存储与网络","Storage & network")) {
+                SettingRow(
+                    t("输出目录","Output folder"),
+                    d.str("outputDir").ifEmpty { t("未设置","Not set") },
+                ) { activeSheet = "output" }
+                SettingsRowDivider()
+                SettingRow(t("播放缓存","Play cache"), cacheSummary) { activeSheet = "cache" }
+                SettingsRowDivider()
+                SettingRow(
+                    t("网络代理","Proxy"),
+                    d.str("proxy").ifEmpty { t("跟随系统","System") },
+                ) { activeSheet = "proxy" }
+                SettingsRowDivider()
+                SettingRow(t("下载节点","Download nodes"), cdnSummary) { activeSheet = "cdn" }
+            }
+
+            SettingsCard(t("外观","Appearance")) {
+                SettingSelectRow(
+                    label = t("主题","Theme"),
+                    value = themeSummary,
+                    selected = themeMode,
+                    options = listOf(
+                        "auto" to t("跟随系统","System"),
+                        "light" to t("浅色","Light"),
+                        "dark" to t("深色","Dark"),
+                    ),
+                    onSelect = onThemeMode,
+                )
+                SettingsRowDivider()
+                SettingSelectRow(
+                    label = t("界面风格","UI style"),
+                    value = styleSummary,
+                    selected = if (uiStyle == "miuix") "miuix" else "glass",
+                    options = listOf(
+                        "glass" to t("玻璃","Glass"),
+                        "miuix" to "Miuix",
+                    ),
+                    onSelect = onUiStyle,
+                )
+                SettingsRowDivider()
+                SettingSelectRow(
+                    label = t("语言","Language"),
+                    value = langSummary,
+                    selected = if (langEn) "en" else "zh",
+                    options = listOf(
+                        "zh" to "中文",
+                        "en" to "English",
+                    ),
+                    onSelect = { onLang(it == "en") },
+                )
+            }
+
+            SettingsCard(t("隐私","Privacy")) {
+                SettingRow(
+                    t("保存搜索与浏览历史","Save search & view history"),
+                    if (saveHistory) t("开启","On") else t("关闭","Off"),
+                ) { activeSheet = "history" }
+            }
+
+            SettingsCard(t("更新","Updates")) {
+                SettingRow(
+                    t("当前版本","Current version"),
+                    com.wempkg.app.BuildConfig.VERSION_NAME,
+                    chevron = false,
+                )
+                SettingsRowDivider()
+                SettingSelectRow(
+                    label = t("更新通道","Update channel"),
+                    value = channelSummary,
+                    selected = channel,
+                    options = listOf(
+                        "stable" to t("稳定版","Stable"),
+                        "beta" to t("Beta 版","Beta"),
+                    ),
+                    onSelect = {
+                        channel = it
+                        UiPrefs.setChannel(context, it)
+                        updateMsg = null
+                        UpdateDownloader.pending = null
+                    },
+                )
+                Spacer(Modifier.height(8.dp))
+                GlassButton(
+                    t("检查更新","Check update"),
+                    modifier = Modifier.fillMaxWidth(),
+                    primary = UpdateDownloader.pending == null,
+                    enabled = !busy,
+                ) {
+                    runBusy {
+                        val cur = com.wempkg.app.BuildConfig.VERSION_NAME
+                        // 不能用 runCatching：它会把「离开页面导致协程被取消」抛的 CancellationException 一起吞掉，
+                        // 于是用户切走页面被记成「本地服务不可达」（beta.8 诊断包 13:03 那条就是这么来的）
+                        val res = try {
+                            Result.success(Api.get("/api/update/check?force=1&channel=" + channel + "&current=" + cur))
+                        } catch (c: kotlinx.coroutines.CancellationException) {
+                            throw c
+                        } catch (e: Exception) {
+                            Result.failure(e)
+                        }
+                        val r = res.getOrNull()
+                        val ex = res.exceptionOrNull()
+                        // 服务端要现查 GitHub，弱网下会比客户端的读超时更慢：超时要单独说清，别混成「连不上」
+                        val timedOut = ex != null && (
+                            ex is java.net.SocketTimeoutException ||
+                                ex.cause is java.net.SocketTimeoutException ||
+                                ex.message?.contains("timed out", true) == true
+                            )
+                        if (r == null) {
+                            Logx.e(
+                                "update",
+                                if (timedOut) "检查更新超时（服务端在查 GitHub）" else "检查更新失败（本地服务不可达）",
+                                ex,
+                            )
+                        }
+                        val apk = r?.objOf("release")?.objOf("assets")?.objOf("apk")
+                        // 服务端会把「加速地址 → GitHub 直链」按顺序放进 urls；旧服务端只有 url
+                        val apkUrls = apk?.arrOf("urls")?.let { a ->
+                            (0 until a.length()).mapNotNull { i -> runCatching { a.getString(i) }.getOrNull() }
+                        }.orEmpty()
+                        // 附件直链没探通或没有可信 sha256 时不把用户往可能 404/不可信的链接上引，改走「下载页」
+                        val unverified = r?.optBoolean("apkUnverified", false) == true
+                        UpdateDownloader.pending = if (r != null && r.optBoolean("hasUpdate", false) && apk != null && !unverified) {
+                            // sha256 由服务端从 Release 附件透传（API 的 digest，或猜直链时的 .apk.sha256）
+                            Upd(r.str("latest"), apk.str("url"), r.objOf("release")?.str("url") ?: "", apk.str("sha256"), apkUrls)
+                        } else null
+                        val err = r?.str("error") ?: ""
+                        updateMsg = when {
+                            r == null -> if (timedOut)
+                                t("✘ 检查超时：本地服务正在查 GitHub，稍后再试","✘ Check timed out: the local service is querying GitHub, try again later")
+                            else
+                                t("✘ 检查失败：连不上本地服务","✘ Check failed: local service unreachable")
+                            err.isNotEmpty() -> t("✘ 检查失败：","✘ Check failed: ") + err
+                            r.optBoolean("hasUpdate", false) && apk == null ->
+                                t("发现 ","Update available: ") + r.str("latest") + t("，但该版本没有 APK 包"," but no APK asset")
+                            r.optBoolean("hasUpdate", false) && unverified ->
+                                t("发现 ","Update available: ") + r.str("latest") +
+                                    t("，附件直链没校验通或缺少可信 sha256，去「诊断与维护 → 发布页」装"," — the APK link or its sha256 could not be verified, use Releases under Diagnostics & maintenance")
+                            r.optBoolean("hasUpdate", false) ->
+                                t("发现新版本 ","Update available: ") + r.str("latest") + t("（当前 "," (current ") + r.str("current") + t("）",")")
+                            channel == "stable" && cur.contains("-") && r.str("betaLatest").isNotEmpty() ->
+                                t(
+                                    "稳定通道最新 ${r.str("stableLatest")}；Beta 通道有 ${r.str("betaLatest")}，切到 Beta 再检查",
+                                    "Stable latest is ${r.str("stableLatest")}; Beta has ${r.str("betaLatest")} — switch to Beta to get it",
+                                )
+                            else -> {
+                                val chName = if (channel == "stable") t("稳定通道","stable") else t("Beta 通道","beta")
+                                t("已是最新：","Up to date: ") + r.str("latest").ifEmpty { cur } +
+                                    t("（当前 ","(current ") + cur + " / " + chName + "）"
+                            }
+                        }
+                        if (r != null) {
+                            if (r.optBoolean("hasUpdate", false)) {
+                                Logx.event("update", "检查更新：当前 $cur → 最新 " + r.str("latest") + " channel=$channel")
+                            } else {
+                                Logx.event("update", "检查更新：已最新 $cur channel=$channel")
+                            }
+                        }
+                    }
+                }
+                updateMsg?.let {
+                    Spacer(Modifier.height(8.dp))
+                    Text(it, color = Glass.InkDim, fontSize = 11.sp)
+                }
+                UpdateDownloader.pending?.let { (ver, apkUrl, _, apkSha, apkUrls) ->
+                    Spacer(Modifier.height(10.dp))
+                    // 附件名带 ABI（Release 里就是 arm64/armv7 两份），本地落盘也照这个命名，
+                    // 免得下载目录里分不清下的是哪一份
+                    val abi = if (android.os.Build.SUPPORTED_ABIS.any { it.contains("arm64") }) "arm64" else "armv7"
+                    val name = "we-mpkg-rs-android-$abi-$ver.apk"
+                    // pendingDone 已由 IO 线程算好；这里不再同步对 APK 做 SHA-256
+                    val done = if (UpdateDownloader.pending?.ver == ver) pendingDone else null
+                    GlassButton(
+                        when {
+                            dlBusy && dl.version == ver ->
+                                t("下载中 ","Downloading ") + (if (dl.percent >= 0) "${dl.percent}%" else dl.mbText)
+                            done != null -> t("安装 ${ver}","Install ${ver}")
+                            else -> t("下载 ${ver} 安装包","Download ${ver} APK")
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        primary = true,
+                        enabled = !dlBusy,
+                    ) {
+                        if (done != null) {
+                            val ok = UpdateInstaller.install(context, done)
+                            updateMsg = if (ok) t("已打开安装器","Opening installer")
+                            else t("请在系统里允许「安装未知应用」后重试","Allow installing unknown apps, then retry")
+                        } else {
+                            val urls = if (apkUrls.isNotEmpty()) apkUrls else listOf(apkUrl)
+                            UpdateDownloader.start(context, urls, name, ver, apkSha)
+                        }
+                    }
+                    if (dlBusy && dl.version == ver) {
+                        Spacer(Modifier.height(8.dp))
+                        Box(
+                            Modifier
+                                .fillMaxWidth()
+                                .height(4.dp)
+                                .clip(RoundedCornerShape(2.dp))
+                                .background(Color(0x22FFFFFF)),
+                        ) {
+                            Box(
+                                Modifier
+                                    .fillMaxWidth((dl.percent.coerceIn(0, 100) / 100f))
+                                    .height(4.dp)
+                                    .clip(RoundedCornerShape(2.dp))
+                                    .background(Glass.Blue),
+                            )
+                        }
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            dl.mbText + if (dl.resumedFrom > 0) t(" · 已从断点续传"," · resumed") else "",
+                            color = Glass.InkFaint, fontSize = 10.sp,
+                        )
+                    } else if (!dlBusy && dl.version == ver && dl.error != null) {
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            t("✘ ","✘ ") + dl.error + if (dl.resumedFrom > 0) t("（进度已保留，可继续下载）"," (progress kept, download to resume)") else "",
+                            color = Glass.InkDim, fontSize = 10.sp,
+                        )
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
+                SettingsRowDivider()
+                SettingRow(t("更新加速","Update mirrors"), mirrorSummary) { activeSheet = "mirrors" }
+                SettingsRowDivider()
+                SettingRow(t("发布页","Releases"), "GitHub Releases") {
+                    openUrl(context, "https://github.com/MacroCN/we-mpkg-rs/releases")
+                }
+            }
+
+            SettingsCard(t("诊断与维护","Diagnostics & maintenance")) {
+                SettingRow(
+                    t("诊断模式","Diagnostic mode"),
+                    if (diagOn) t("开启","On") else t("关闭","Off"),
+                ) { activeSheet = "diagMode" }
+                SettingsRowDivider()
+                SettingRow(t("日志占用","Log size"), logSize) { activeSheet = "logs" }
+                SettingsRowDivider()
+                SettingRow(
+                    t("文件访问权限","File access"),
+                    if (allFiles) t("已授权","Granted") else t("未授权","Not granted"),
+                ) {
+                    Native.get()?.requestAllFiles()
+                    // 有的 ROM 授权后不会立刻走 onResume，稍后再查一次
+                    scope.launch {
+                        delay(1200)
+                        allFiles = Native.get()?.allFilesAccess() == true
+                    }
+                }
+                SettingsRowDivider()
+                SettingRow(
+                    t("退出应用","Exit app"),
+                    t("关闭本地 Node 服务","Stops local Node"),
+                    danger = true,
+                ) { confirmExit = true }
+            }
+
+            Spacer(Modifier.height(if (GlassBridge.navVisible) 84.dp else 12.dp))
+        }
+    }
+
+    activeSheet?.let { sheet ->
+        ModalBottomSheet(
+            onDismissRequest = { activeSheet = null },
+            sheetState = sheetState,
+            containerColor = Glass.cardHigh,
+            contentColor = Glass.Ink,
+        ) {
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .imePadding()
+                    .padding(start = 20.dp, end = 20.dp, top = 4.dp, bottom = 28.dp),
+            ) {
+                when (sheet) {
+                    "mode" -> {
+                        SheetTitle(t("运行模式","Mode"))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            GlassChoiceChip(t("本地","Local"), isLocal && !showRemote) {
+                                showRemote = false
+                                if (!isLocal) {
+                                    Native.get()?.startLocal()
+                                    onServerChange("http://127.0.0.1:3092")
+                                }
+                            }
+                            GlassChoiceChip(t("远程","Remote"), showRemote) { showRemote = true }
+                        }
+                        Spacer(Modifier.height(10.dp))
+                        InfoRow(t("当前地址","Current URL"), currentUrl)
+                        if (showRemote) {
+                            Spacer(Modifier.height(10.dp))
+                            GlassInput(
+                                remoteUrl,
+                                { remoteUrl = it },
+                                t("电脑端地址，如 http://192.168.1.5:${com.wempkg.app.AppPorts.REMOTE}",
+                                  "Remote address, e.g. http://192.168.1.5:${com.wempkg.app.AppPorts.REMOTE}"),
+                            )
+                            // 判据交给 NetUrl，和实际补端口的地方同一份实现（https 无端口不补、不提示）
+                            val lacksPort = com.wempkg.app.NetUrl.lacksPort(remoteUrl)
+                            if (lacksPort) {
+                                Spacer(Modifier.height(6.dp))
+                                Text(
+                                    t("没写端口，将按 ${com.wempkg.app.AppPorts.REMOTE} 连接（电脑端默认端口；写 ${com.wempkg.app.AppPorts.WEB} 是手机自己的服务）",
+                                      "No port given — connecting to ${com.wempkg.app.AppPorts.REMOTE} (the desktop default; ${com.wempkg.app.AppPorts.WEB} is the phone's own service)"),
+                                    color = Glass.InkFaint, fontSize = 11.sp,
+                                )
+                            }
+                            Spacer(Modifier.height(8.dp))
+                            GlassInput(remoteToken, { remoteToken = it }, t("远程访问 token（可留空）","Remote access token (optional)"), password = true)
+                            Spacer(Modifier.height(10.dp))
+                            GlassButton(t("连接远程","Connect"), modifier = Modifier.fillMaxWidth(), primary = true, enabled = remoteUrl.isNotBlank()) {
+                                val url = remoteUrl.trim()
+                                // 地址里自带 ?token= 时优先用它，输入框留空也能连
+                                val tok = remoteToken.trim().ifEmpty { Api.tokenOf(url) }
+                                Native.get()?.startRemote(url, tok)
+                                onToken(tok)
+                                onServerChange(Api.apiBaseOf(url, com.wempkg.app.AppPorts.REMOTE))
+                                activeSheet = null
+                            }
+                        } else {
+                            Spacer(Modifier.height(6.dp))
+                            Text(
+                                t("本地模式：手机自己跑 Node + 打包引擎；要连电脑就切「远程」。","Local: the phone runs Node and the packer itself. Switch to Remote to use a PC."),
+                                color = Glass.InkFaint, fontSize = 11.sp,
+                            )
+                        }
+                        SheetFooter { activeSheet = null }
+                    }
+
+                    "account" -> {
+                        SheetTitle(t("Steam 账号","Steam account"))
+                        if (loggedIn) {
+                            InfoRow(t("状态","Status"), t("已登录","Signed in"))
+                            InfoRow(t("账号","Account"), accountName)
+                            Spacer(Modifier.height(12.dp))
+                            GlassButton(t("退出登录","Sign out"), modifier = Modifier.fillMaxWidth()) {
+                                scope.launch {
+                                    runCatching { Api.post("/api/logout") }
+                                        .onSuccess { hint = t("已退出登录","Signed out"); qrUrl = null; refresh() }
+                                        .onFailure { hint = "✘ " + it.message }
+                                }
+                            }
+                        } else {
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                GlassChoiceChip(t("扫码登录","QR"), mode == "qr", dense = true) { mode = "qr"; hint = null }
+                                GlassChoiceChip(t("账号密码","Password"), mode == "password", dense = true) { mode = "password"; hint = null }
+                                // 远程模式下本地 Node 不启动，导入写的是本地文件、不参与远程鉴权 —— 不显示入口
+                                if (isLocal) {
+                                    GlassChoiceChip(t("导入凭据","Import"), mode == "token", dense = true) { mode = "token"; hint = null }
+                                }
+                            }
+                            Spacer(Modifier.height(12.dp))
+
+                            when (mode) {
+                                "qr" -> {
+                                    val url = qrUrl
+                                    if (url == null) {
+                                        GlassButton(t("生成登录二维码","Generate QR"), modifier = Modifier.fillMaxWidth(), primary = true, enabled = !busy) {
+                                            runBusy {
+                                                val r = runCatching { Api.post("/api/login/start") }.getOrNull()
+                                                val u = r?.str("url").orEmpty()
+                                                if (u.isNotEmpty()) {
+                                                    qrUrl = u
+                                                    login = JSONObject().put("state", "pending")
+                                                    hint = t("用 Steam App 扫码确认","Scan with the Steam app")
+                                                } else {
+                                                    hint = "✘ " + (r?.str("error").orEmpty().ifEmpty { t("生成失败","Generation failed") })
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        QrImage(url, Modifier.align(Alignment.CenterHorizontally))
+                                        Spacer(Modifier.height(8.dp))
+                                        Text(
+                                            stateText(login),
+                                            color = Glass.InkDim,
+                                            fontSize = 12.sp,
+                                            modifier = Modifier.align(Alignment.CenterHorizontally),
+                                        )
+                                        Spacer(Modifier.height(8.dp))
+                                        GlassButton(t("重新生成","Regenerate"), modifier = Modifier.fillMaxWidth()) { qrUrl = null; hint = null }
+                                    }
+                                }
+
+                                "password" -> {
+                                    GlassInput(account, { account = it }, t("Steam 账号","Steam account"))
+                                    Spacer(Modifier.height(8.dp))
+                                    GlassInput(password, { password = it }, t("密码","Password"), password = true)
+                                    if (state == "needCode") {
+                                        Spacer(Modifier.height(8.dp))
+                                        GlassInput(guardCode, { guardCode = it }, t("Steam Guard 验证码","Steam Guard code"))
+                                        Spacer(Modifier.height(8.dp))
+                                        GlassButton(t("提交验证码","Submit code"), modifier = Modifier.fillMaxWidth(), primary = true, enabled = !busy) {
+                                            runBusy {
+                                                val r = runCatching {
+                                                    Api.post("/api/login/code", JSONObject().put("code", guardCode.trim()))
+                                                }.getOrNull()
+                                                hint = if (r?.optBoolean("ok", false) == true) t("验证码已提交","Code submitted") else "✘ " + (r?.str("error").orEmpty())
+                                            }
+                                        }
+                                    } else {
+                                        Spacer(Modifier.height(10.dp))
+                                        GlassButton(t("登录","Sign in"), modifier = Modifier.fillMaxWidth(), primary = true, enabled = !busy) {
+                                            runBusy {
+                                                val r = runCatching {
+                                                    Api.post(
+                                                        "/api/login/credentials",
+                                                        JSONObject().put("accountName", account.trim()).put("password", password),
+                                                    )
+                                                }.getOrNull()
+                                                if (r == null) {
+                                                    hint = t("✘ 请求失败","✘ Request failed")
+                                                } else {
+                                                    login = JSONObject()
+                                                        .put("state", r.str("state").ifEmpty { if (r.optBoolean("ok", false)) "pending" else "failed" })
+                                                        .put("error", r.str("error"))
+                                                    hint = if (r.optBoolean("ok", false)) t("已提交，按提示确认","Submitted — confirm on your phone") else "✘ " + r.str("error")
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                else -> {
+                                    if (!isLocal) {
+                                        // 用户可能在本地模式切到 token 后又切到远程：这里兜一层，别让输入框误导
+                                        Text(
+                                            t("远程模式请在服务端登录，本地导入不生效","Sign in on the server in remote mode"),
+                                            color = Glass.InkDim, fontSize = 12.sp,
+                                        )
+                                    } else {
+                                        GlassInput(tokenText, { tokenText = it }, t("粘贴 token.json 的内容","Paste the contents of token.json"), singleLine = false, minHeight = 96.dp)
+                                        Spacer(Modifier.height(10.dp))
+                                        GlassButton(
+                                            t("导入凭据","Import credential"),
+                                            modifier = Modifier.fillMaxWidth(),
+                                            primary = true,
+                                            enabled = tokenText.isNotBlank() && !busy,
+                                        ) {
+                                            runBusy {
+                                                // 走与扫码/密码登录同一条 HTTP 通道，服务端统一加密落盘（S1）
+                                                val r = runCatching {
+                                                    Api.post("/api/login/import-token", JSONObject().put("blob", tokenText.trim()))
+                                                }.getOrNull()
+                                                val ok = r?.optBoolean("ok", false) == true
+                                                hint = if (ok) {
+                                                    tokenText = ""
+                                                    "✔ 凭据已导入"
+                                                } else {
+                                                    "✘ " + (r?.str("error").orEmpty().ifEmpty { t("请求失败","Request failed") })
+                                                }
+                                                if (ok) refresh()
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        hint?.let {
+                            Spacer(Modifier.height(10.dp))
+                            Text(it, color = if (it.startsWith("✘")) Glass.Danger else Glass.InkDim, fontSize = 11.sp)
+                        }
+                        SheetFooter { activeSheet = null }
+                    }
+
+                    "output" -> {
+                        SheetTitle(t("输出目录","Output folder"))
+                        InfoRow(t("当前","Current"), d?.str("outputDir").orEmpty().ifEmpty { t("未设置","Not set") })
+                        InfoRow(t("默认","Default"), d?.str("defaultOutputDir").orEmpty())
+                        Spacer(Modifier.height(12.dp))
+                        GlassButton(t("选择目录","Choose folder"), modifier = Modifier.fillMaxWidth(), primary = true) {
+                            Native.get()?.pickFolder()
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        GlassButton(t("恢复默认","Reset"), modifier = Modifier.fillMaxWidth(), enabled = !busy) {
+                            val def = d?.str("defaultOutputDir").orEmpty()
+                            if (def.isBlank()) {
+                                dirMsg = t("当前环境没有默认目录","No default folder here")
+                            } else {
+                                busy = true
+                                scope.launch {
+                                    try {
+                                        runCatching { Api.post("/api/settings", JSONObject().put("outputDir", def)) }
+                                            .onSuccess { dirMsg = t("✔ 已恢复默认目录","✔ Restored default folder"); refresh() }
+                                            .onFailure { dirMsg = "✘ " + it.message }
+                                    } finally {
+                                        busy = false
+                                    }
+                                }
+                            }
+                        }
+                        dirMsg?.let {
+                            Spacer(Modifier.height(8.dp))
+                            Text(it, color = if (it.startsWith("✘")) Glass.Danger else Glass.InkDim, fontSize = 11.sp)
+                        }
+                        SheetFooter { activeSheet = null }
+                    }
+
+                    "cache" -> {
+                        SheetTitle(t("播放缓存","Play cache"))
+                        InfoRow(t("已占用","Used"), cacheSummary)
+                        Text(
+                            t("预览壁纸时加载的视频会完整缓存在输出目录的 play 下，方便下次秒开；清掉不影响已打包的 mpkg。","Videos loaded while previewing wallpapers are cached under play/ in the output folder for instant replay. Clearing does not touch packed mpkg files."),
+                            color = Glass.InkFaint,
+                            fontSize = 11.sp,
+                            modifier = Modifier.padding(top = 4.dp),
+                        )
+                        Spacer(Modifier.height(12.dp))
+                        GlassButton(t("刷新","Refresh"), modifier = Modifier.fillMaxWidth(), enabled = !cacheBusy) {
+                            cacheBusy = true
+                            scope.launch {
+                                try { loadCache() } finally { cacheBusy = false }
+                            }
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        GlassButton(t("清理全部","Clear all"), modifier = Modifier.fillMaxWidth(), enabled = !cacheBusy && cacheCount > 0) {
+                            cacheBusy = true
+                            scope.launch {
+                                try {
+                                    runCatching { Api.post("/api/play/cache", JSONObject().put("all", true)) }
+                                        .onSuccess { cacheMsg = t("✔ 播放缓存已清空","✔ Play cache cleared") }
+                                        .onFailure { cacheMsg = "✘ " + it.message }
+                                    loadCache()
+                                } finally {
+                                    cacheBusy = false
+                                }
+                            }
+                        }
+                        cacheMsg?.let {
+                            Spacer(Modifier.height(8.dp))
+                            Text(it, color = if (it.startsWith("✘")) Glass.Danger else Glass.InkDim, fontSize = 11.sp)
+                        }
+                        SheetFooter { activeSheet = null }
+                    }
+
+                    "proxy" -> {
+                        SheetTitle(t("网络代理","Proxy"))
+                        InfoRow(t("当前","Current"), d?.str("proxy").orEmpty().ifEmpty { t("跟随系统","System") })
+                        InfoRow(t("系统代理","System proxy"), d?.str("defaultProxy").orEmpty().ifEmpty { "—" })
+                        Spacer(Modifier.height(10.dp))
+                        GlassInput(
+                            proxyText ?: d?.str("proxy").orEmpty(),
+                            { proxyText = it },
+                            t("http://127.0.0.1:7890（留空 = 跟随系统）","http://127.0.0.1:7890 (empty = follow system)"),
+                        )
+                        Spacer(Modifier.height(10.dp))
+                        GlassButton(t("保存","Save"), modifier = Modifier.fillMaxWidth(), primary = true, enabled = !busy) {
+                            runBusy {
+                                val value = proxyText ?: d?.str("proxy").orEmpty()
+                                runCatching { Api.post("/api/settings", JSONObject().put("proxy", value)) }
+                                    .onSuccess {
+                                        proxyMsg = t("✔ 已保存","✔ Saved")
+                                        proxyText = null
+                                        refresh()
+                                    }
+                                    .onFailure { proxyMsg = "✘ " + it.message }
+                            }
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        GlassButton(t("测试","Test"), modifier = Modifier.fillMaxWidth(), enabled = !busy) {
+                            runBusy {
+                                // 必须用输入框里的值测，不能测已保存的那份
+                                val value = proxyText ?: d?.str("proxy").orEmpty()
+                                val r = runCatching {
+                                    Api.post("/api/proxy/test", JSONObject().put("proxy", value))
+                                }.getOrNull()
+                                proxyMsg = when {
+                                    r == null -> t("✘ 测试失败","✘ Test failed")
+                                    r.optBoolean("ok", false) ->
+                                        t("✔ 可用：","✔ OK: ") + "HTTP " + r.intOf("status", 0) + " · " + r.intOf("ms", 0) + " ms"
+                                    else -> "✘ " + r.str("error").ifEmpty { r.str("message").ifEmpty { t("不可用","Unavailable") } }
+                                }
+                            }
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        GlassButton(t("恢复默认","Reset"), modifier = Modifier.fillMaxWidth(), enabled = !busy) {
+                            runBusy {
+                                runCatching { Api.post("/api/settings", JSONObject().put("proxy", "")) }
+                                    .onSuccess {
+                                        proxyMsg = t("✔ 已恢复跟随系统","✔ Back to system proxy")
+                                        proxyText = null
+                                        refresh()
+                                    }
+                                    .onFailure { proxyMsg = "✘ " + it.message }
+                            }
+                        }
+                        proxyMsg?.let {
+                            Spacer(Modifier.height(8.dp))
+                            Text(it, color = if (it.startsWith("✘")) Glass.Danger else Glass.InkDim, fontSize = 11.sp)
+                        }
+                        SheetFooter { activeSheet = null }
+                    }
+
+                    "cdn" -> {
+                        SheetTitle(t("下载节点","Download nodes"))
+                        Text(
+                            t("两列是直连和当前代理的测速延迟；资源下载默认直连，直连失败才用代理兜底，元信息请求优先走代理。","The columns show direct and current-proxy latency. Asset downloads prefer direct and fall back to the proxy; metadata requests prefer the proxy."),
+                            color = Glass.InkFaint,
+                            fontSize = 11.sp,
+                        )
+                        Spacer(Modifier.height(10.dp))
+                        if (cdnServers.isEmpty()) {
+                            Text(t("还没有测速结果，点「测速」开始。","No results yet — tap Speed test."), color = Glass.InkFaint, fontSize = 11.sp)
+                        } else {
+                            val shown = if (cdnExpanded) cdnServers else cdnServers.take(4)
+                            Row(
+                                Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(t("节点","Node"), color = Glass.InkFaint, fontSize = 10.sp, modifier = Modifier.weight(1f))
+                                Text(t("直连","Direct"), color = Glass.InkFaint, fontSize = 10.sp, textAlign = TextAlign.End, modifier = Modifier.width(62.dp))
+                                Text(t("代理兜底","Proxy fallback"), color = Glass.InkFaint, fontSize = 10.sp, textAlign = TextAlign.End, modifier = Modifier.width(70.dp))
+                            }
+                            shown.forEach { row ->
+                                Row(
+                                    Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(row.host, color = Glass.InkDim, fontSize = 12.sp, maxLines = 1, modifier = Modifier.weight(1f))
+                                    Text(
+                                        row.direct,
+                                        color = if (row.directOk) Glass.Ok else Glass.Danger,
+                                        fontSize = 12.sp,
+                                        textAlign = TextAlign.End,
+                                        modifier = Modifier.width(62.dp).padding(start = 6.dp),
+                                    )
+                                    Text(
+                                        row.proxy,
+                                        color = when {
+                                            row.proxyOk -> Glass.Ok
+                                            row.proxyConfigured -> Glass.Danger
+                                            else -> Glass.InkFaint
+                                        },
+                                        fontSize = 12.sp,
+                                        textAlign = TextAlign.End,
+                                        modifier = Modifier.width(70.dp),
+                                    )
+                                }
+                            }
+                            if (cdnServers.size > 4) {
+                                Spacer(Modifier.height(6.dp))
+                                GlassButton(
+                                    if (cdnExpanded) t("收起","Collapse") else t("展开全部（${cdnServers.size}）","Show all (${cdnServers.size})"),
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) { cdnExpanded = !cdnExpanded }
+                            }
+                        }
+                        Spacer(Modifier.height(12.dp))
+                        GlassButton(
+                            if (cdnTesting) t("测速中…","Testing…") else t("测速","Speed test"),
+                            modifier = Modifier.fillMaxWidth(),
+                            primary = true,
+                            enabled = !cdnTesting,
+                        ) {
+                            cdnTesting = true
+                            cdnMsg = t("正在测速，可能要点时间…","Testing — this can take a while…")
+                            scope.launch {
+                                try {
+                                    val r = runCatching { Api.post("/api/cdn/test", JSONObject()) }.getOrNull()
+                                    if (r == null) {
+                                        cdnMsg = t("✘ 测速失败","✘ Speed test failed")
+                                    } else if (r.optBoolean("running", false)) {
+                                        // 启动预热或上一次手动测速还在跑时，接口会立刻返回 running。
+                                        // 以前这里直接当成“完成”，于是消息显示完成、列表却还是空的。
+                                        cdnMsg = t("测速已在进行中，完成后会自动刷新…","Speed test already running; refreshing when done…")
+                                        var settled = false
+                                        for (i in 0 until 90) {
+                                            delay(1000)
+                                            val st = loadCdnNodes() ?: continue
+                                            val state = st.str("state")
+                                            if (state == "done" || state == "error") {
+                                                settled = true
+                                                cdnMsg = when {
+                                                    state == "error" -> "✘ " + st.str("error").ifEmpty { t("测速失败","Speed test failed") }
+                                                    cdnServers.isEmpty() -> t("测速完成，但当前网络没有可用节点","Done, but no usable node on this network")
+                                                    else -> t("✔ 测速完成","✔ Speed test done")
+                                                }
+                                                break
+                                            }
+                                        }
+                                        if (!settled) cdnMsg = t("测速仍在进行，请稍后再打开","Still testing; reopen this panel later")
+                                    } else if (r.optBoolean("ok", false)) {
+                                        loadCdnNodes(r)
+                                        cdnMsg = if (cdnServers.isEmpty()) {
+                                            t("测速完成，但当前网络没有可用节点","Done, but no usable node on this network")
+                                        } else {
+                                            t("✔ 测速完成","✔ Speed test done")
+                                        }
+                                    } else {
+                                        cdnMsg = "✘ " + r.str("error").ifEmpty { t("测速失败","Speed test failed") }
+                                    }
+                                } finally {
+                                    cdnTesting = false
+                                }
+                            }
+                        }
+                        cdnMsg?.let {
+                            Spacer(Modifier.height(8.dp))
+                            Text(it, color = if (it.startsWith("✘")) Glass.Danger else Glass.InkDim, fontSize = 11.sp)
+                        }
+                        SheetFooter { activeSheet = null }
+                    }
+
+                    "mirrors" -> {
+                        SheetTitle(t("更新加速","Update mirrors"))
+                        Text(
+                            t("按前缀填写（如 https://ghfast.top），下载时自动拼成“前缀 + 原始 GitHub 链接”；多个用逗号分隔。下载走全部候选，更新检查会自动跳过不支持网页的纯文件代理。",
+                              "Enter a prefix (e.g. https://ghfast.top); the original GitHub URL is appended. Separate multiple with commas. Downloads try all; update checks skip file-only proxies."),
+                            color = Glass.InkFaint,
+                            fontSize = 11.sp,
+                        )
+                        Spacer(Modifier.height(12.dp))
+                        GlassInput(
+                            mirrorText ?: savedMirrors.joinToString(", "),
+                            { mirrorText = it },
+                            t("留空 = 内置默认；多个用逗号分隔", "Empty = built-in; separate with commas"),
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        // 默认地址比较长，用可换行的 Text，不要塞进 InfoRow 的单行 value 里
+                        Text(
+                            t("内置默认：","Built-in: ") + defaultMirrors.joinToString(" / "),
+                            color = Glass.InkFaint,
+                            fontSize = 11.sp,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Spacer(Modifier.height(12.dp))
+                        GlassButton(t("保存","Save"), modifier = Modifier.fillMaxWidth(), primary = true, enabled = !busy) {
+                            runBusy {
+                                val value = (mirrorText ?: savedMirrors.joinToString(", ")).trim()
+                                runCatching { Api.post("/api/settings", JSONObject().put("githubMirrors", value)) }
+                                    .onSuccess {
+                                        mirrorMsg = t("✔ 已保存，下次检查更新生效","✔ Saved; used on next update check")
+                                        mirrorText = null
+                                        refresh()
+                                    }
+                                    .onFailure { mirrorMsg = "✘ " + it.message }
+                            }
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        GlassButton(t("恢复默认","Reset"), modifier = Modifier.fillMaxWidth(), enabled = !busy) {
+                            runBusy {
+                                runCatching { Api.post("/api/settings", JSONObject().put("githubMirrors", "")) }
+                                    .onSuccess {
+                                        mirrorMsg = t("✔ 已恢复内置默认","✔ Back to built-in default")
+                                        mirrorText = null
+                                        refresh()
+                                    }
+                                    .onFailure { mirrorMsg = "✘ " + it.message }
+                            }
+                        }
+                        mirrorMsg?.let {
+                            Spacer(Modifier.height(8.dp))
+                            Text(it, color = if (it.startsWith("✘")) Glass.Danger else Glass.InkDim, fontSize = 11.sp)
+                        }
+                        SheetFooter { activeSheet = null }
+                    }
+
+                    "history" -> {
+                        SheetTitle(t("搜索与浏览历史","Search & view history"))
+                        Text(
+                            t(
+                                "开启后会在这台手机上记录最近搜索和看过的壁纸，方便下次快速打开；关闭会立即清空已有记录。",
+                                "When on, recent searches and viewed wallpapers are stored on this device. Turning it off clears them immediately.",
+                            ),
+                            color = Glass.InkFaint, fontSize = 11.sp,
+                        )
+                        Spacer(Modifier.height(12.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            GlassChoiceChip(t("开启","On"), saveHistory) {
+                                saveHistory = true
+                                BrowseHistory.setEnabled(context, true)
+                            }
+                            GlassChoiceChip(t("关闭","Off"), !saveHistory) {
+                                saveHistory = false
+                                BrowseHistory.setEnabled(context, false)
+                                BrowseStore.historyOpen = false
+                            }
+                        }
+                        Spacer(Modifier.height(10.dp))
+                        Text(
+                            t("历史只保存在本机，不会上传到服务端。","History stays on this device and is never uploaded."),
+                            color = Glass.InkFaint, fontSize = 10.sp,
+                        )
+                        SheetFooter { activeSheet = null }
+                    }
+
+                    "diagMode" -> {
+                        SheetTitle(t("诊断模式","Diagnostic mode"))
+                        Text(
+                            t(
+                                "开启后记录网络耗时、启动时间线和性能采样，用于排查卡顿、耗电与下载失败；会增加耗电和日志体积，只在排查问题时开。",
+                                "Records network timings, startup trace and perf samples for diagnosing jank, battery drain and download failures. Costs extra battery and log space — enable only while diagnosing.",
+                            ),
+                            color = Glass.InkFaint, fontSize = 11.sp,
+                        )
+                        Spacer(Modifier.height(10.dp))
+                        InfoRow(t("当前状态","Current"), if (diagOn) t("开启","On") else t("关闭","Off"))
+                        Spacer(Modifier.height(10.dp))
+                        GlassButton(
+                            if (diagOn) t("关闭诊断模式","Turn off") else t("开启诊断模式","Turn on"),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            val host = Native.get()
+                            if (host == null) {
+                                diagMsg = t("当前环境不支持","Not supported here")
+                            } else {
+                                diagMsg = host.setDiagMode(!diagOn)
+                                diagOn = host.diagMode()
+                                logSize = host.logStats() ?: logSize
+                            }
+                        }
+                        diagMsg?.let {
+                            Spacer(Modifier.height(8.dp))
+                            Text(it, color = Glass.InkDim, fontSize = 11.sp)
+                        }
+                        SheetFooter { activeSheet = null }
+                    }
+
+                    "logs" -> {
+                        SheetTitle(t("日志占用","Logs"))
+                        InfoRow(t("当前占用","Used"), logSize)
+                        InfoRow(t("项目","Project"), "MacroCN/we-mpkg-rs")
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            t("日志只用于排查问题；导出诊断包会打包设备信息、设置和最近日志，不包含账号凭据。",
+                              "Logs are for diagnostics only. Exporting bundles device info, settings and recent logs — no account credentials."),
+                            color = Glass.InkFaint, fontSize = 11.sp,
+                        )
+                        Spacer(Modifier.height(12.dp))
+                        GlassButton(t("导出诊断包","Export diagnostics"), modifier = Modifier.fillMaxWidth()) {
+                            activeSheet = null
+                            confirmDiagExport = true
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        GlassButton(t("清空日志","Clear logs"), modifier = Modifier.fillMaxWidth()) {
+                            val host = Native.get()
+                            logMsg = host?.clearLogs() ?: t("当前环境不支持","Not supported here")
+                            logSize = host?.logStats() ?: logSize
+                        }
+                        Spacer(Modifier.height(12.dp))
+                        GlassButton(t("问题反馈","Issues"), modifier = Modifier.fillMaxWidth()) {
+                            openUrl(context, "https://github.com/MacroCN/we-mpkg-rs/issues")
+                        }
+                        logMsg?.let {
+                            Spacer(Modifier.height(8.dp))
+                            Text(it, color = Glass.InkDim, fontSize = 11.sp)
+                        }
+                        SheetFooter { activeSheet = null }
+                    }
+                }
+            }
+        }
+    }
+
+    if (confirmExit) {
+        AlertDialog(
+            onDismissRequest = { confirmExit = false },
+            containerColor = Glass.cardHigh,
+            title = { Text(t("退出应用？","Exit app?"), color = Glass.Ink) },
+            text = {
+                Text(
+                    t("退出后会关闭本地 Node 服务，下载与打包会中断。","Exiting closes the local Node service; downloads and packing will stop."),
+                    color = Glass.InkDim, fontSize = 12.sp,
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmExit = false
+                    val host = Native.get()
+                    if (host == null) {
+                        Toast.makeText(context, t("当前环境不支持退出","Not supported here"), Toast.LENGTH_SHORT).show()
+                    } else {
+                        host.quitApp()
+                    }
+                }) { Text(t("退出","Exit"), color = Glass.Danger) }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmExit = false }) { Text(t("取消","Cancel"), color = Glass.InkDim) }
+            },
+        )
+    }
+
+    if (confirmDiagExport) {
+        AlertDialog(
+            onDismissRequest = { confirmDiagExport = false },
+            containerColor = Glass.cardHigh,
+            title = { Text(t("导出诊断包？","Export diagnostics?"), color = Glass.Ink) },
+            text = {
+                Text(
+                    t(
+                        "将打包：设备型号与系统版本、应用设置（代理账号密码已脱敏）、最近日志与崩溃记录。\n不含账号凭据、Cookie、下载的壁纸文件。\n导出后请自行确认分享对象。",
+                        "Includes device model, OS version, app settings (proxy credentials redacted), recent logs and crash records.\nNo account credentials, cookies or downloaded wallpapers.\nPlease check who you share it with.",
+                    ),
+                    color = Glass.InkDim, fontSize = 12.sp,
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmDiagExport = false
+                    val host = Native.get()
+                    logMsg = host?.exportDiagnostics() ?: t("当前环境不支持","Not supported here")
+                    logSize = host?.logStats() ?: logSize
+                    activeSheet = "logs"
+                }) { Text(t("导出","Export"), color = Glass.Blue) }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmDiagExport = false }) { Text(t("取消","Cancel"), color = Glass.InkDim) }
+            },
+        )
+    }
+}
+
+@Composable
+private fun SettingsCard(title: String, content: @Composable () -> Unit) {
+    GlassPanel(Modifier.fillMaxWidth(), padding = PaddingValues(horizontal = 16.dp, vertical = 12.dp)) {
+        Text(title, color = Glass.Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+        Spacer(Modifier.height(4.dp))
+        content()
+    }
+}
+
+@Composable
+private fun SettingRow(
+    label: String,
+    summary: String,
+    chevron: Boolean = true,
+    danger: Boolean = false,
+    onClick: (() -> Unit)? = null,
+) {
+    val clickModifier = if (onClick != null) Modifier.clickable { onClick.invoke() } else Modifier
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .then(clickModifier)
+            .heightIn(min = 48.dp)
+            .padding(vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            label,
+            color = if (danger) Glass.Danger else Glass.Ink,
+            fontSize = 13.sp,
+            modifier = Modifier.weight(0.9f),
+        )
+        Text(
+            summary,
+            color = Glass.InkFaint,
+            fontSize = 12.sp,
+            textAlign = TextAlign.End,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1.1f).padding(start = 12.dp),
+        )
+        if (chevron) {
+            Text(
+                "›",
+                color = if (danger) Glass.Danger else Glass.InkFaint,
+                fontSize = 18.sp,
+                modifier = Modifier.padding(start = 8.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun SettingSelectRow(
+    label: String,
+    value: String,
+    selected: String,
+    options: List<Pair<String, String>>,
+    onSelect: (String) -> Unit,
+) {
+    var expanded by remember { mutableStateOf(false) }
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val menuWidth = minOf(maxWidth, 280.dp)
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .clickable { expanded = true }
+                .heightIn(min = 48.dp)
+                .padding(vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                label,
+                color = Glass.Ink,
+                fontSize = 13.sp,
+                modifier = Modifier.weight(0.9f),
+            )
+            Row(
+                Modifier.weight(1.1f).padding(start = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    value,
+                    color = Glass.InkFaint,
+                    fontSize = 12.sp,
+                    textAlign = TextAlign.End,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                Text(
+                    "▾",
+                    color = Glass.InkFaint,
+                    fontSize = 14.sp,
+                    modifier = Modifier.padding(start = 6.dp),
+                )
+            }
+        }
+        DropdownMenu(
+            expanded = expanded,
+            onDismissRequest = { expanded = false },
+            modifier = Modifier.width(menuWidth),
+            offset = DpOffset(maxWidth - menuWidth, 2.dp),
+            shape = RoundedCornerShape(14.dp),
+            containerColor = Glass.cardHigh,
+            tonalElevation = 0.dp,
+            shadowElevation = 12.dp,
+        ) {
+            options.forEach { (key, text) ->
+                DropdownMenuItem(
+                    text = { Text(text, color = Glass.Ink, fontSize = 13.sp) },
+                    trailingIcon = {
+                        if (key == selected) Text("✓", color = Glass.Blue, fontSize = 13.sp)
+                    },
+                    onClick = {
+                        expanded = false
+                        onSelect(key)
+                    },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsRowDivider() {
+    Box(Modifier.fillMaxWidth().height(1.dp).background(Glass.line))
+}
+
+@Composable
+private fun SheetTitle(text: String) {
+    Text(text, color = Glass.Ink, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+    Spacer(Modifier.height(12.dp))
+}
+
+@Composable
+private fun SheetFooter(onDone: () -> Unit) {
+    Spacer(Modifier.height(20.dp))
+    GlassButton(t("完成","Done"), modifier = Modifier.fillMaxWidth(), onClick = onDone)
+}
+
+@Composable
+private fun InfoRow(label: String, value: String) {
+    Row(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+        Text(
+            label,
+            color = Glass.InkFaint,
+            fontSize = 12.sp,
+            modifier = Modifier.weight(0.4f),
+        )
+        Text(
+            value,
+            color = Glass.InkDim,
+            fontSize = 12.sp,
+            textAlign = TextAlign.End,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(0.6f).padding(start = 12.dp),
+        )
+    }
+}
+
+private fun openUrl(context: android.content.Context, url: String) {
+    runCatching {
+        context.startActivity(
+            android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url))
+                .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK),
+        )
+    }
+}
+
+@Composable
+private fun QrImage(content: String, modifier: Modifier = Modifier) {
+    val bitmap = remember(content) { runCatching { qrBitmap(content, 512) }.getOrNull() }
+    if (bitmap == null) {
+        Text(t("二维码生成失败，请重试","QR generation failed, try again"), color = Glass.Danger, fontSize = 12.sp)
+        return
+    }
+    Box(modifier.clip(RoundedCornerShape(18.dp)).background(Color.White).padding(10.dp)) {
+        Image(bitmap.asImageBitmap(), contentDescription = t("登录二维码","Sign-in QR code"), modifier = Modifier.size(200.dp))
+    }
+}
+
+private fun qrBitmap(content: String, size: Int): Bitmap {
+    val matrix = QRCodeWriter().encode(content, BarcodeFormat.QR_CODE, size, size)
+    val pixels = IntArray(size * size)
+    for (y in 0 until size) {
+        for (x in 0 until size) {
+            pixels[y * size + x] = if (matrix.get(x, y)) 0xFF05070C.toInt() else 0xFFFFFFFF.toInt()
+        }
+    }
+    return Bitmap.createBitmap(pixels, size, size, Bitmap.Config.ARGB_8888)
+}
+
+private fun stateText(login: JSONObject?): String = when (login?.str("state")) {
+    "pending" -> t("等待手机确认…","Waiting for phone approval…")
+    "needCode" -> t("需要在下方填 Steam Guard 验证码","Enter the Steam Guard code below")
+    "failed" -> "✘ " + (login?.str("error").orEmpty())
+    else -> ""
+}

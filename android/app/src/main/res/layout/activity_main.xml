@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 3.2 起界面完全由 Compose 绘制（GlassApp），这里只留一个空容器给 GlassHost 挂载。
+     网页界面（含启动页 / 首启向导 / 下载中心浮层）已随 WebView 一起移除；
+     底色交给 window（#0B0B0D / #F4F5F7，随 ui_prefs 的明暗），根容器保持透明。 -->
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/root"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@android:color/transparent" />

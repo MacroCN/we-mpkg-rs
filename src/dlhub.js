@@ -1,0 +1,1041 @@
+'use strict';
+/**
+ * 下载中心（独立进程）
+ *
+ * 为什么单独一个进程：网页一关、主界面一退，下载/打包不能跟着断。
+ *   - 安卓端（nodejs-mobile 不能多进程）：同一个模块在主进程内起服务，
+ *     页面关掉不影响任务，只有 App 被系统杀掉才会中断。
+ *
+ * 并发：最多同时跑 3 条任务（其余排队），队列与进度落盘，进程重启后自动接着排队。
+ */
+const fs = require('fs');
+const path = require('path');
+const http = require('http');
+const { URL } = require('url');
+
+const configMod = require('./config');
+const { config, ensureDirs } = configMod;
+const guard = require('./guard');
+const { json, readBody } = require('./http-util');
+const safeEqual = guard.safeEqual;
+const videoUtil = require('./video');
+
+/**
+ * 视频档位的默认值：按设备屏幕推荐。
+ * 1080p 屏→1080p 档、2K 屏→1440p、2K 以上→2160p；拿不到屏幕信息回落 high。
+ * 只影响视频（含视频纹理），图片档位仍由用户选择的 preset 决定。
+ */
+function defaultVideoPreset() {
+  return videoUtil.resolveVideoPreset(config.VIDEO_PRESET, config.SCREEN ? config.SCREEN.longEdge : 0);
+}
+
+// /api/hub/ping 报的版本号直接取 package.json，避免改版本时漏改一处
+let PKG_VERSION = 'unknown';
+try { PKG_VERSION = require('../package.json').version || PKG_VERSION; } catch { /* 资源包被裁剪时退 unknown */ }
+
+const DEFAULT_PORT = parseInt(String(process.env.WE_MPKG_DLHUB_PORT || '').trim() || '3091', 10);
+const MAX_CONCURRENT = 3;
+
+/**
+ * 本机下载中心的共享口令，由主服务在 start 时同步过来。
+ * 桌面独立跑 `dlhub` 时不设置，行为不变。
+ */
+let HUB_UI_TOKEN = '';
+function setUiToken(token) {
+  HUB_UI_TOKEN = String(token || '');
+}
+
+function uiHeaders() {
+  return HUB_UI_TOKEN ? { 'X-Wempkg-Ui': HUB_UI_TOKEN } : {};
+}
+
+// ---------------- 文件位置 ----------------
+
+function stateFile() {
+  return path.join(config.CACHE_DIR, 'dlhub-state.json');
+}
+
+function writeJsonAtomic(file, obj) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(obj, null, 2));
+  fs.renameSync(tmp, file);
+}
+
+function readJsonSafe(file) {
+  try {
+    const v = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return v && typeof v === 'object' ? v : null;
+  } catch { return null; }
+}
+
+// ---------------- 队列 ----------------
+
+const KEEP_HISTORY = 20;
+const JOB_PARAMS = ['itemId', 'title', 'raw', 'preset', 'videoPreset', 'preserveAudio', 'videoMagic', 'reference', 'mode'];
+
+function defaultProgress() {
+  return {
+    phase: 'queued', percent: null, detail: '排队中',
+    bytes: 0, total: 0, speed: 0, eta: null,
+    dlPercent: 0, packPercent: 0, packDone: 0, packTotal: 0,
+  };
+}
+
+/**
+ * 创建队列（不涉及 HTTP，方便单测）。
+ * @param {{maxConcurrent?:number, runner?:Function, file?:string, logger?:Function}} opts
+ */
+function createHub(opts = {}) {
+  const maxConcurrent = Math.max(1, Math.min(MAX_CONCURRENT, Number(opts.maxConcurrent) || MAX_CONCURRENT));
+  const runner = opts.runner || require('./packjob').runJob;
+  const file = opts.file || stateFile();
+  const logger = opts.logger || (() => {});
+  const jobs = new Map();
+  let seq = 0;
+  let running = 0;
+  let persistTimer = null;
+  let stopped = false;
+  let lastGcAt = 0;
+
+  // ---- 持久化（节流写盘，进程退出前 flush）----
+  function serializeJob(j) {
+    return {
+      id: j.id, itemId: j.itemId, title: j.title,
+      raw: !!j.raw, preset: j.preset, videoPreset: j.videoPreset, preserveAudio: !!j.preserveAudio,
+      mode: j.mode || null,
+      videoMagic: j.videoMagic, engine: j.engine || null, reference: j.reference || null,
+      state: j.state, progress: j.progress, error: j.error,
+      result: j.result ? {
+        outFile: j.result.outFile, size: j.result.size, type: j.result.type,
+        magic: j.result.magic, entryCount: j.result.entryCount,
+        preset: j.result.preset, tex: j.result.tex, shader: j.result.shader,
+        audio: j.result.audio, warnings: j.result.warnings,
+        rawDir: j.result.rawDir, raw: !!j.result.raw,
+        files: j.result.raw ? (j.result.files || []).length : undefined,
+        webExport: !!j.result.webExport, mode: j.result.mode || null,
+        rawExport: !!j.result.rawExport, unpacked: j.result.unpacked,
+        entry: j.result.entry, htmlCount: j.result.htmlCount,
+      } : null,
+      createdAt: j.createdAt, startedAt: j.startedAt, finishedAt: j.finishedAt,
+      log: j.log.slice(-400),
+    };
+  }
+
+  function persistNow() {
+    try {
+      writeJsonAtomic(file, { version: 2, savedAt: new Date().toISOString(), maxConcurrent, jobs: [...jobs.values()].filter((j) => !j.hidden).map(serializeJob) });
+    } catch (e) {
+      logger(`⚠ 队列写盘失败: ${e.message}`);
+    }
+    notifySse();
+  }
+
+  // ---- SSE：只有真的有订阅者时才建定时器，没人看就完全不推 ----
+  const sseSubs = new Set();
+  let sseTimer = null;
+
+  function snapshot() {
+    return { maxConcurrent, running, jobs: list().map((j) => view(j, { logs: true })) };
+  }
+
+  function sseFlush() {
+    if (!sseSubs.size) return;
+    let payload;
+    try { payload = `data: ${JSON.stringify(snapshot())}\n\n`; } catch { return; }
+    for (const res of sseSubs) {
+      try {
+        // 客户端已经断开（EPIPE）就顺手摘掉，别一直往上写
+        if (res.writableEnded || res.destroyed) { sseSubs.delete(res); continue; }
+        res.write(payload);
+      } catch {
+        sseSubs.delete(res);
+      }
+    }
+  }
+
+  /** 节流推送：进度变化很密，400ms 一次足够；有任务在跑就持续推，跑完自然停 */
+  function notifySse() {
+    if (stopped || !sseSubs.size) return;
+    if (sseTimer) return;
+    sseTimer = setTimeout(() => {
+      sseTimer = null;
+      sseFlush();
+      if (running && sseSubs.size) notifySse();
+    }, 400);
+    if (sseTimer.unref) sseTimer.unref();
+  }
+
+  function subscribe(res) {
+    sseSubs.add(res);
+    notifySse();
+  }
+
+  function unsubscribe(res) {
+    sseSubs.delete(res);
+  }
+
+  function persist() {
+    if (stopped) return;
+    if (persistTimer) return;
+    persistTimer = setTimeout(() => {
+      persistTimer = null;
+      persistNow();
+    }, 600);
+    if (persistTimer.unref) persistTimer.unref();
+  }
+
+  function load() {
+    const st = readJsonSafe(file);
+    if (!st || !Array.isArray(st.jobs)) return;
+    for (const raw of st.jobs) {
+      if (!raw || !raw.id || !raw.itemId) continue;
+      const job = {
+        id: raw.id, itemId: String(raw.itemId), title: raw.title || `wallpaper_${raw.itemId}`,
+        raw: !!raw.raw, preset: raw.preset || 'high', videoPreset: raw.videoPreset || defaultVideoPreset(),
+        preserveAudio: !!raw.preserveAudio,
+        mode: raw.mode || null,
+        videoMagic: raw.videoMagic || '0020', engine: raw.engine || null, reference: raw.reference || null,
+        state: raw.state === 'downloading' || raw.state === 'packing' ? 'queued' : (raw.state || 'queued'),
+        progress: defaultProgress(), error: raw.error || null, result: raw.result || null,
+        log: Array.isArray(raw.log) ? raw.log.slice(-400) : [],
+        createdAt: raw.createdAt || Date.now(), startedAt: raw.startedAt || null,
+        finishedAt: raw.finishedAt || null, cancelRequested: false, paused: false, hidden: false,
+      };
+      if (raw.state === 'downloading' || raw.state === 'packing') {
+        job.log.push('上次进程中断，已重新排队（下载支持按块续传）');
+        job.progress = Object.assign(defaultProgress(), { phase: 'queued', detail: '上次中断，重新排队' });
+      }
+      if (job.state === 'done' || job.state === 'failed' || job.state === 'cancelled') {
+        job.progress = raw.progress || job.progress;
+      }
+      jobs.set(job.id, job);
+      const n = parseInt(String(job.id).replace(/^d/, ''), 10);
+      if (Number.isFinite(n) && n > seq) seq = n;
+    }
+  }
+
+  function pruneHistory() {
+    const finished = [...jobs.values()].filter((j) => !j.hidden
+      && (j.state === 'done' || j.state === 'failed' || j.state === 'cancelled'));
+    if (finished.length <= KEEP_HISTORY) return;
+    finished.sort((a, b) => (b.finishedAt || 0) - (a.finishedAt || 0));
+    for (const j of finished.slice(KEEP_HISTORY)) jobs.delete(j.id);
+  }
+
+  function pushLog(job, line) {
+    if (!line) return;
+    job.log.push(String(line));
+    if (job.log.length > 800) job.log.splice(0, job.log.length - 800);
+  }
+
+  // ---- 进度：下载层按字节算，打包层按子阶段合成 ----
+  // 两层分开以后，下载到 99% 不会再「退回 8% 重新涨」，用户也不会误以为下载出了问题。
+  // 打包子阶段在「打包进度」里的占比区间；没有细粒度计数的阶段按时间缓慢爬升，
+  // 免得进度条长时间钉在一个数字上看起来像卡死。
+  const PACK_SPAN = {
+    prepare: [0, 8],
+    convert: [8, 66],
+    shader: [66, 74],
+    reference: [74, 84],
+    rawexport: [8, 66],
+    webexport: [8, 66],
+    write: [84, 99],
+    done: [100, 100],
+  };
+
+  function makeProgressTracker(job) {
+    let sampleAt = 0;      // 上次速率采样的时间点
+    let sampleBytes = 0;   // 上次速率采样的字节数
+    let speed = 0;
+    let lastKind = '';
+    let dlPercent = 0;
+    let packPercent = 0;
+    let packStage = '';
+    let stageAt = 0;
+
+    return (p) => {
+      if (!p || typeof p !== 'object') return;
+      const now = Date.now();
+      const raw = p.phase || job.progress.phase;
+      const kind = raw === 'download' ? 'download' : (raw === 'done' ? 'done' : 'packing');
+
+      if (kind !== lastKind) {
+        if (kind === 'download') pushLog(job, '开始下载');
+        if (kind === 'packing') {
+          if (lastKind === 'download') pushLog(job, '下载完成，开始打包（纹理 / 着色器适配）');
+          dlPercent = 100;
+          // 任务状态要跟着阶段走：以前 state 一直停在 downloading，
+          // 于是界面永远显示「下载中」，打包层也画不出来。
+          if (job.state === 'downloading' || job.state === 'queued') job.state = 'packing';
+        }
+        if (kind === 'done') { dlPercent = 100; packPercent = 100; }
+        lastKind = kind;
+        // 阶段切换必须重建采样窗口：沿用上一段的基准会把打包耗时算进速率里
+        sampleAt = 0;
+        sampleBytes = 0;
+        speed = 0;
+      }
+
+      const bytes = Number(p.bytes) || 0;
+      const total = Number(p.total) || 0;
+      const prev = job.progress || {};
+      let dlBytes = Number(prev.bytes) || 0;
+      let dlTotal = Number(prev.total) || 0;
+      let packDone = Number(prev.packDone) || 0;
+      let packTotal = Number(prev.packTotal) || 0;
+
+      if (kind === 'download') {
+        dlBytes = bytes;
+        if (total > 0) dlTotal = total;
+        // 速率：采样窗口满 600ms 才算一次，并且同时移动基准点。
+        // 之前每次回调都刷新 lastTime，窗口永远凑不满 → 速率长期不动或忽大忽小。
+        if (sampleAt && bytes >= sampleBytes) {
+          const dt = (now - sampleAt) / 1000;
+          if (dt >= 0.6) {
+            const inst = (bytes - sampleBytes) / dt;
+            speed = speed ? speed * 0.7 + inst * 0.3 : inst; // 平滑，避免跳字
+            sampleAt = now;
+            sampleBytes = bytes;
+          }
+        } else {
+          // 换了文件 / 重试导致字节回退时重新开窗，旧速率作废
+          sampleAt = now;
+          sampleBytes = bytes;
+          speed = 0;
+        }
+        let pct = null;
+        if (dlTotal > 0) pct = (bytes / dlTotal) * 100;
+        else if (typeof p.percent === 'number' && Number.isFinite(p.percent)) pct = p.percent;
+        // 只增不减：多个文件并行时字节是汇总的，个别文件重下也不该让进度倒退
+        if (pct !== null) dlPercent = Math.max(dlPercent, Math.min(99, pct));
+        packDone = 0;
+        packTotal = 0;
+      } else {
+        const span = PACK_SPAN[raw];
+        if (Number(p.total) > 0 && Number(p.done) >= 0) {
+          packDone = Number(p.done);
+          packTotal = Number(p.total);
+        } else {
+          // 当前子阶段没有细粒度计数（如写入 mpkg）：清掉上一阶段的 x/y，改按时间爬
+          packDone = 0;
+          packTotal = 0;
+        }
+        if (span) {
+          if (packStage !== raw) { packStage = raw; stageAt = now; }
+          const [from, to] = span;
+          let v;
+          if (packTotal > 0) {
+            v = from + (to - from) * Math.min(1, packDone / packTotal);
+          } else {
+            // 没有细分计数：每 2 秒爬 1 个百分点，最多爬到区间末尾
+            v = Math.min(to, from + ((now - stageAt) / 1000) * 0.5);
+          }
+          packPercent = Math.max(packPercent, v); // 子阶段之间只进不退
+        }
+      }
+
+      const percent = kind === 'done' ? 100 : Math.round(kind === 'download' ? dlPercent : packPercent);
+      const eta = kind === 'download' && speed > 1024 && dlTotal > dlBytes
+        ? Math.round((dlTotal - dlBytes) / speed) : null;
+
+      job.progress = {
+        phase: raw || prev.phase,
+        percent,
+        detail: p.detail || prev.detail,
+        bytes: dlBytes,
+        total: dlTotal,
+        speed: kind === 'download' ? Math.round(speed) : 0, // 打包阶段不再挂一个 0 B/s 的速度
+        eta,
+        dlPercent: Math.round(dlPercent),
+        packPercent: Math.round(packPercent),
+        packDone,
+        packTotal,
+        // 兼容性预检结果只在 inspect 阶段来一次，之前被整个丢掉，
+        // 于是网页/安卓详情页在打包过程中永远看不到「会不会黑屏」
+        compat: p.compat || prev.compat || null,
+        updatedAt: now,
+      };
+      job.progressAt = now;
+      notifySse(); // 有 SSE 订阅者时按 400ms 节流推进度，没有订阅者时什么都不做
+    };
+  }
+
+  function noLoginHint(err) {
+    return /还没有登录/.test(err.message || '') ? '（先登录 Steam 再重试）' : '';
+  }
+
+  async function run(job) {
+    running++;
+    job.state = 'downloading';
+    job.startedAt = job.startedAt || Date.now();
+    job.error = null;
+    const onProgress = makeProgressTracker(job);
+    try {
+      const { result } = await runner(job, {
+        onLog: (l) => pushLog(job, l),
+        onProgress,
+        isCancelled: () => !!job.cancelRequested,
+        isPaused: () => !!job.paused,
+      });
+      job.result = result;
+      if (job.cancelRequested) {
+        job.state = 'cancelled';
+        pushLog(job, '任务在阶段边界被取消（成品若已生成会保留）');
+      } else {
+        job.state = 'done';
+        job.progress = Object.assign(defaultProgress(), {
+          phase: 'done', percent: 100, detail: '完成',
+          bytes: job.progress.total || 0, total: job.progress.total || 0,
+          speed: 0, eta: 0, dlPercent: 100, packPercent: 100, updatedAt: Date.now(),
+        });
+      }
+    } catch (e) {
+      job.error = e && e.message ? e.message : String(e);
+      job.state = e && e.cancelled ? 'cancelled' : 'failed';
+      pushLog(job, `✘ ${job.error}${noLoginHint({ message: job.error })}`);
+    } finally {
+      job.paused = false; // 无论完成/失败/取消都不该再把「已暂停」留在卡片上
+      job.finishedAt = Date.now();
+      running--;
+      // 「移除」运行中任务时记录先隐藏，等这里真的停下来再从队列里彻底删掉，
+      // 避免下载器还在写目录、记录却已经没了（同条目立刻重下会互相踩文件）
+      if (job.hidden) {
+        jobs.delete(job.id);
+        purgeJobCache(job);
+      }
+      pruneHistory();
+      persist();
+      // 每个任务结束后顺手治理一次缓存/日志，但最多一小时一次（扫描目录别太勤）
+      if (Date.now() - lastGcAt > 3600 * 1000) {
+        lastGcAt = Date.now();
+        setImmediate(() => {
+          try { require('./cachegc').run({ cacheDir: config.CACHE_DIR, logDir: config.LOG_DIR, logger }); } catch { /* 治理失败不影响任务 */ }
+        });
+      }
+      setImmediate(tick);
+    }
+  }
+
+  function tick() {
+    if (stopped) return;
+    while (running < maxConcurrent) {
+      const next = [...jobs.values()]
+        .filter((j) => j.state === 'queued' && !j.cancelRequested)
+        .sort((a, b) => a.createdAt - b.createdAt)[0];
+      if (!next) return;
+      next.progress = Object.assign(defaultProgress(), { phase: 'download', percent: 0, detail: '准备下载' });
+      run(next); // 不 await：并发由 running 计数控制
+    }
+  }
+
+  function add(req = {}) {
+    if (!req.id) throw new Error('缺少 id');
+    // 这个值会拼成 downloads/js-<id>，必须纯数字（防 "../evil" 写到下载目录之外）
+    const itemId = guard.assertItemId(req.id);
+    const job = {
+      id: `d${++seq}`,
+      itemId,
+      title: String(req.title || `wallpaper_${itemId}`),
+      raw: !!req.raw,
+      mode: req.mode === 'web' ? 'web' : null,
+      preset: typeof req.preset === 'string' && req.preset ? req.preset : 'high',
+      videoPreset: typeof req.videoPreset === 'string' && req.videoPreset ? req.videoPreset : defaultVideoPreset(),
+      preserveAudio: !!req.preserveAudio,
+      videoMagic: typeof req.videoMagic === 'string' ? req.videoMagic : '0020',
+      engine: req.engine || null,
+      reference: req.reference || null,
+      state: 'queued',
+      progress: defaultProgress(),
+      error: null,
+      result: null,
+      log: [`已加入下载中心（并发上限 ${maxConcurrent}）`],
+      createdAt: Date.now(),
+      startedAt: null,
+      finishedAt: null,
+      cancelRequested: false,
+      paused: false,
+      hidden: false,
+    };
+    for (const k of JOB_PARAMS) if (job[k] === undefined) job[k] = req[k];
+    // 同一个条目同时只允许一条任务：两条同时写 downloads/js-<id> 会互相截断文件、
+    // 互相删目录（尤其是「移除运行中任务后马上重新下载」这种操作）
+    const busy = [...jobs.values()].find((j) => j.itemId === itemId
+      && (j.hidden || j.state === 'queued' || j.state === 'downloading'));
+    if (busy) {
+      const err = new Error(`该条目已有任务在跑（${busy.id}，${busy.hidden ? '正在停止' : busy.state}），请等它结束再下`);
+      err.code = 'ITEM_BUSY';
+      throw err;
+    }
+    jobs.set(job.id, job);
+    persistNow();
+    setImmediate(tick);
+    return job;
+  }
+
+  function get(id) {
+    return jobs.get(String(id)) || null;
+  }
+
+  function list() {
+    // 被「移除」的运行中任务是 hidden：立刻从界面/列表里消失，等它真停下来再从 Map 删
+    return [...jobs.values()].filter((j) => !j.hidden).sort((a, b) => b.createdAt - a.createdAt);
+  }
+
+  function cancel(id) {
+    const job = get(id);
+    if (!job) return false;
+    if (job.state === 'done' || job.state === 'failed' || job.state === 'cancelled') return false;
+    job.cancelRequested = true;
+    job.paused = false; // 暂停中的任务也要能被取消（否则分块循环还停在暂停等待里）
+    if (job.state === 'queued') {
+      job.state = 'cancelled';
+      job.finishedAt = Date.now();
+      job.progress = Object.assign(defaultProgress(), { phase: 'cancelled', detail: '已取消', dlPercent: job.progress.dlPercent || 0 });
+      pushLog(job, '已取消（排队中）');
+      persistNow();
+    } else {
+      pushLog(job, '已请求取消，将在当前阶段边界停止');
+      persist();
+    }
+    return true;
+  }
+
+  function retry(id) {
+    const job = get(id);
+    if (!job) return null;
+    if (job.state === 'queued' || job.state === 'downloading' || job.state === 'packing') return job;
+    job.state = 'queued';
+    job.error = null;
+    job.result = null;
+    job.cancelRequested = false;
+    job.paused = false; // 暂停中失败的任务重试时不能带着暂停标记，否则一进下载就卡住等「继续」
+    job.startedAt = null;
+    job.finishedAt = null;
+    job.progress = defaultProgress();
+    pushLog(job, `重新排队（第 ${job.attempts = (job.attempts || 0) + 1} 次重试）`);
+    persistNow();
+    setImmediate(tick);
+    return job;
+  }
+
+  /** 暂停：只对正在下载的任务有效；已下的分块和断点记录都保留 */
+  function pause(id) {
+    const job = get(id);
+    if (!job) return false;
+    if (job.state !== 'downloading' || job.cancelRequested || job.hidden) return false;
+    // 暂停只对 steamjs 生效；历史记录里可能还有旧版 steamcmd 引擎的任务，那些不支持暂停
+    if (job.engine && job.engine !== 'steamjs') return false;
+    // 打包阶段是 CPU 活儿，没有可暂停的下载循环，按钮不该在这个阶段出现
+    if (job.progress && job.progress.phase && job.progress.phase !== 'download') return false;
+    if (job.paused) return true;
+    job.paused = true;
+    pushLog(job, '已暂停（已下的分块保留，点「继续」接着下）');
+    persistNow();
+    return true;
+  }
+
+  /** 继续：把暂停中的任务放回下载循环 */
+  function resume(id) {
+    const job = get(id);
+    if (!job || !job.paused) return false;
+    job.paused = false;
+    pushLog(job, '继续下载');
+    persistNow();
+    return true;
+  }
+
+  /**
+   * 任务卡片移除时清理下载缓存。缓存现在默认保留到「移除卡片」才删：
+   * 同一条目换画质档位重打包时不重新下载。若还有同条目的活跃任务在跑，缓存先留着。
+   */
+  function purgeJobCache(job) {
+    if (!job || !job.itemId) return;
+    const active = [...jobs.values()].some((j) => j !== job && j.itemId === job.itemId
+      && (j.state === 'queued' || j.state === 'downloading' || j.state === 'packing'));
+    if (active) return;
+    try {
+      require('./packjob').clearDownloadCache(job.itemId).catch((e) => logger(`清理下载缓存失败: ${e.message}`));
+    } catch (e) { /* 清理失败不影响移除记录 */ }
+  }
+
+  /**
+   * 从列表移除。
+   * 已完成/失败/取消 → 直接删记录；
+   * 排队中/下载中/打包中 → 发取消信号 + 标 hidden（立刻从列表消失），
+   * 等 runner 真正退出后由 run() 的 finally 删掉记录。
+   * 这样「移除」点一下卡片就没了，同时不会出现「记录已删、下载还在写目录」的竞态。
+   */
+  function forget(id) {
+    const job = get(id);
+    if (!job) return false;
+    const running = job.state === 'downloading' || job.state === 'packing';
+    if (!['done', 'failed', 'cancelled'].includes(job.state)) {
+      job.cancelRequested = true;
+      job.paused = false;
+      job.state = 'cancelled';
+      job.finishedAt = Date.now();
+      if (running) {
+        // 只有真正在跑的任务才需要 runner 退出后再删；排队中的没有 runner，直接删
+        job.hidden = true;
+        job.log.push('已移除：任务正在停止，停止后自动清理记录');
+      }
+    }
+    if (!job.hidden) {
+      jobs.delete(job.id);
+      purgeJobCache(job);
+    }
+    persistNow();
+    return true;
+  }
+
+  function view(j, { logs = false } = {}) {
+    const base = {
+      id: j.id, itemId: j.itemId, title: j.title, state: j.state,
+      raw: j.raw, preset: j.preset, videoPreset: j.videoPreset, preserveAudio: j.preserveAudio, videoMagic: j.videoMagic,
+      progress: j.progress, error: j.error, createdAt: j.createdAt,
+      finishedAt: j.finishedAt, hasResult: !!j.result, paused: !!j.paused,
+      outFile: j.result && j.result.outFile ? path.basename(j.result.outFile) : null,
+      // 绝对路径只给本机网页/安卓外壳用：安卓要靠它拉起壁纸引擎导入，绕开 WebView 下载
+      outPath: j.result && j.result.outFile ? j.result.outFile : null,
+      size: j.result ? j.result.size : null,
+      type: j.result ? j.result.type : null,
+      rawDir: j.result && j.result.raw ? j.result.rawDir : null,
+      result: j.result ? (j.result.raw ? { raw: true, files: (j.result.files || []).length } : (j.result.rawExport ? {
+        type: j.result.type, size: j.result.size, rawExport: true, entries: j.result.entries,
+        unpacked: j.result.unpacked, warnings: j.result.warnings,
+        outPath: j.result.outFile || null,
+        outFile: j.result.outFile ? path.basename(j.result.outFile) : null,
+      } : {
+        type: j.result.type, size: j.result.size, magic: j.result.magic,
+        preset: j.result.preset, tex: j.result.tex, shader: j.result.shader, audio: j.result.audio,
+        warnings: j.result.warnings, entryCount: j.result.entryCount,
+        // 详情抽屉直接读 result.outPath 决定「保存 .mpkg」还是「导入壁纸引擎」
+        outPath: j.result.outFile || null,
+        outFile: j.result.outFile ? path.basename(j.result.outFile) : null,
+      })) : null,
+    };
+    if (logs) base.log = j.log.slice(-120);
+    return base;
+  }
+
+  function stop() {
+    stopped = true;
+    if (persistTimer) { clearTimeout(persistTimer); persistTimer = null; }
+    persistNow();
+  }
+
+  load();
+  const restored = [...jobs.values()].filter((j) => j.state === 'queued').length;
+  if (restored) setImmediate(tick);
+
+  return {
+    maxConcurrent,
+    add, get, list, cancel, retry, forget, pause, resume, view, stop, persistNow,
+    subscribe, unsubscribe, snapshot,
+    stats: () => ({
+      total: jobs.size, running,
+      queued: [...jobs.values()].filter((j) => j.state === 'queued').length,
+      done: [...jobs.values()].filter((j) => j.state === 'done').length,
+      failed: [...jobs.values()].filter((j) => j.state === 'failed').length,
+      restored,
+    }),
+    tick,
+    _jobs: jobs, // 测试用（只读）
+  };
+}
+
+// ---------------- HTTP ----------------
+
+/** 下载中心的写接口只接受同源请求，避免任意网页跨站操控本机队列 */
+function sameOriginRequest(req) {
+  const origin = req.headers.origin;
+  if (origin) {
+    try {
+      if (new URL(origin).host !== req.headers.host) return false;
+    } catch {
+      return false;
+    }
+  }
+  const site = req.headers['sec-fetch-site'];
+  if (site && site !== 'same-origin' && site !== 'none') return false;
+  return true;
+}
+
+function sendFile(res, file) {
+  if (!fs.existsSync(file)) { res.writeHead(404); return res.end('Not Found'); }
+  const st = fs.statSync(file);
+  const name = encodeURIComponent(path.basename(file));
+  res.writeHead(200, {
+    'Content-Type': 'application/octet-stream',
+    'Content-Length': String(st.size),
+    'Content-Disposition': `attachment; filename="${name}"; filename*=UTF-8''${name}`,
+  });
+  fs.createReadStream(file).pipe(res);
+}
+
+/**
+ * 给 hub 配一个 HTTP 服务。
+ * @param {{hub:object, port?:number, host?:string, onShutdown?:Function, logger?:Function}} opts
+ */
+function createServer({ hub, port = DEFAULT_PORT, host = '127.0.0.1', onShutdown, mainPort = 3090, logger = () => {} } = {}) {
+  const server = http.createServer(async (req, res) => {
+    const u = new URL(req.url, 'http://localhost');
+    const pn = u.pathname;
+    try {
+      // Host 白名单：下载中心只监听回环，rebinding 过来的请求 Host 是攻击者域名，这里直接拒
+      const hc = guard.checkHost(req.headers.host);
+      if (!hc.ok) return json(res, 403, { error: `拒绝请求：${hc.reason}` });
+      // 本机共享口令：主服务启动时同步过来；桌面独立跑没有口令，行为不变。
+      // ping 只回健康状态，不要求口令，避免主服务重启后误判 hub 已死而重复拉起。
+      if (HUB_UI_TOKEN && pn !== '/api/hub/ping') {
+        const got = String(req.headers['x-wempkg-ui'] || '').trim() || String(u.searchParams.get('token') || '');
+        if (!safeEqual(got, HUB_UI_TOKEN)) {
+          return json(res, 401, { error: '本机访问口令无效' });
+        }
+      }
+      // 写请求必须是 application/json：text/plain 之类是「简单请求」，浏览器不预检
+      if (!guard.jsonBodyOk(req)) return json(res, 415, { error: '写请求必须使用 application/json' });
+      if (pn.startsWith('/api/') && !sameOriginRequest(req)) {
+        return json(res, 403, { error: '拒绝跨站请求' });
+      }
+      // 主界面端口由主进程传入（安卓 RS 版用 3092，与主线 3090 错开）。
+      // 下载中心页面靠它拼「返回主界面」和成品下载链接，不能在前端写死。
+      if (pn === '/api/hub/info') {
+        const addr = server.address();
+        return json(res, 200, {
+          ok: true, mainPort,
+          hubPort: (addr && addr.port) || portOf(port),
+          version: PKG_VERSION,
+        });
+      }
+      if (pn === '/api/hub/ping') {
+        return json(res, 200, { ok: true, pid: process.pid, version: PKG_VERSION, maxConcurrent: hub.maxConcurrent, ...hub.stats() });
+      }
+      if (pn === '/api/hub/jobs' && req.method === 'GET') {
+        return json(res, 200, {
+          maxConcurrent: hub.maxConcurrent, running: hub.stats().running,
+          jobs: hub.list().map((j) => hub.view(j, { logs: true })),
+        });
+      }
+      if (pn === '/api/hub/events' && req.method === 'GET') {
+        // SSE：任务列表/进度变化主动推给页面，代替 1s 轮询
+        req.socket.setTimeout(0);
+        if (req.socket.setNoDelay) req.socket.setNoDelay(true);
+        res.writeHead(200, {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-store, no-transform',
+          Connection: 'keep-alive',
+          'X-Accel-Buffering': 'no',
+        });
+        res.write('retry: 2000\n\n');
+        hub.subscribe(res);
+        const hb = setInterval(() => {
+          try { if (!res.writableEnded) res.write(': ping\n\n'); } catch { /* 连接已断，close 回调会清理 */ }
+        }, 15000);
+        if (hb.unref) hb.unref();
+        const cleanup = () => {
+          clearInterval(hb);
+          hub.unsubscribe(res);
+        };
+        req.on('close', cleanup);
+        res.on('close', cleanup);
+        return;
+      }
+      if (pn === '/api/hub/jobs' && req.method === 'POST') {
+        let body;
+        try { body = JSON.parse((await readBody(req)) || '{}'); } catch (e) {
+          return json(res, e.statusCode || 400, { error: e.statusCode === 413 ? '请求体过大' : `请求体不是合法 JSON：${e.message}` });
+        }
+        try {
+          const job = hub.add(body);
+          return json(res, 200, { jobId: job.id });
+        } catch (e) {
+          return json(res, e && e.code === 'ITEM_BUSY' ? 409 : 400, { error: e.message });
+        }
+      }
+      if (pn.startsWith('/api/hub/jobs/')) {
+        const parts = pn.split('/').filter(Boolean); // api hub jobs <id> [action]
+        const id = parts[3];
+        const action = parts[4];
+        if (!guard.isValidJobId(id)) return json(res, 400, { error: '任务 id 不合法' });
+        if (action && !guard.isValidJobAction(action)) return json(res, 400, { error: '不支持的任务动作' });
+        if (action === 'cancel' && req.method === 'POST') {
+          const ok = hub.cancel(id);
+          return json(res, ok ? 200 : 404, ok ? { ok: true } : { error: '任务不存在或已结束' });
+        }
+        if (action === 'retry' && req.method === 'POST') {
+          const job = hub.retry(id);
+          return json(res, job ? 200 : 404, job ? { ok: true, jobId: job.id } : { error: '任务不存在' });
+        }
+        if (action === 'pause' && req.method === 'POST') {
+          const ok = hub.pause(id);
+          return json(res, ok ? 200 : 409, ok ? { ok: true } : { error: '只有正在下载的任务可以暂停' });
+        }
+        if (action === 'resume' && req.method === 'POST') {
+          const ok = hub.resume(id);
+          return json(res, ok ? 200 : 409, ok ? { ok: true } : { error: '任务不在暂停状态' });
+        }
+        if (action === 'forget' && req.method === 'POST') {
+          const ok = hub.forget(id);
+          return json(res, ok ? 200 : 404, ok ? { ok: true } : { error: '任务不存在（可能已被清除）' });
+        }
+        const job = hub.get(id);
+        if (!job) return json(res, 404, { error: '任务不存在' });
+        return json(res, 200, hub.view(job, { logs: true }));
+      }
+      if (pn.startsWith('/api/hub/file/')) {
+        const id = pn.split('/')[4];
+        if (!guard.isValidJobId(id)) { res.writeHead(400); return res.end('Bad job id'); }
+        const job = hub.get(id);
+        if (!job || !job.result || !job.result.outFile) { res.writeHead(404); return res.end('Not Found'); }
+        return sendFile(res, job.result.outFile);
+      }
+      // 视频壁纸预览：直接抽 manifest 里的 mp4，按 Range 边下边播。
+      // 必须跑在下载中心这条共享 Steam 连接上：播放与下载不会各自开一条会话
+      // （Steam 不允许同一 refresh token 同时开两条 CM 会话）。
+      if (pn === '/api/hub/play/meta' && req.method === 'GET') {
+        let id;
+        try { id = guard.assertItemId(u.searchParams.get('id')); } catch (e) { return json(res, 400, { error: e.message }); }
+        const vp = require('./videoplay');
+        try {
+          const s = await vp.openSession(id);
+          return json(res, 200, vp.metaOf(s));
+        } catch (e) {
+          return json(res, e.needLogin ? 401 : 502, { error: e.message, needLogin: !!e.needLogin });
+        }
+      }
+      if (pn === '/api/hub/play/video' && (req.method === 'GET' || req.method === 'HEAD')) {
+        let id;
+        try { id = guard.assertItemId(u.searchParams.get('id')); } catch (e) { return json(res, 400, { error: e.message }); }
+        const vp = require('./videoplay');
+        try {
+          return await vp.serveMedia(id, req, res);
+        } catch (e) {
+          if (!res.headersSent) {
+            res.writeHead(e.needLogin ? 401 : 502, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+            return res.end(JSON.stringify({ error: e.message, needLogin: !!e.needLogin }));
+          }
+          try { res.destroy(); } catch { /* ignore */ }
+          return;
+        }
+      }
+      // 播放器报错后来问「能不能重排一份索引在头的副本」：先催满缓存，再本地重排
+      if (pn === '/api/hub/play/faststart' && req.method === 'GET') {
+        let id;
+        try { id = guard.assertItemId(u.searchParams.get('id')); } catch (e) { return json(res, 400, { error: e.message }); }
+        const vp = require('./videoplay');
+        try {
+          return json(res, 200, await vp.ensureFaststart(id, !!u.searchParams.get('force')));
+        } catch (e) {
+          return json(res, e.needLogin ? 401 : 502, { error: e.message, needLogin: !!e.needLogin });
+        }
+      }
+      // 音频兜底：视频音轨平台解不了时，原生播放器来这里取「只含音轨」的 AAC；
+      // 用内置 ffmpeg 抽（视频还没缓存完就先回 202，客户端过几秒再来）。
+      if (pn === '/api/hub/play/audio' && (req.method === 'GET' || req.method === 'HEAD')) {
+        let id;
+        try { id = guard.assertItemId(u.searchParams.get('id')); } catch (e) { return json(res, 400, { error: e.message }); }
+        const vp = require('./videoplay');
+        try {
+          return await vp.serveAudioFallback(id, req, res);
+        } catch (e) {
+          if (!res.headersSent) {
+            res.writeHead(e.needLogin ? 401 : 502, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+            return res.end(JSON.stringify({ error: e.message, needLogin: !!e.needLogin }));
+          }
+          try { res.destroy(); } catch { /* ignore */ }
+          return;
+        }
+      }
+      // 关掉播放页：停掉后台补块（省流量），会话静置后由 sweep 回收
+      if (pn === '/api/hub/play/close' && req.method === 'POST') {
+        let body = {};
+        try { body = JSON.parse((await readBody(req)) || '{}') || {}; } catch (e) {
+          return json(res, e.statusCode || 400, { error: e.statusCode === 413 ? '请求体过大' : `请求体不是合法 JSON：${e.message}` });
+        }
+        const vp = require('./videoplay');
+        try {
+          const id = guard.assertItemId(body.id);
+          const ok = vp.pauseSession(id);
+          return json(res, 200, { ok: true, id, paused: ok });
+        } catch (e) {
+          return json(res, 400, { error: e.message });
+        }
+      }
+      // 播放缓存管理：列一下占了多大、清单个 / 清全部
+      if (pn === '/api/hub/play/cache' && req.method === 'GET') {
+        const vp = require('./videoplay');
+        try { return json(res, 200, vp.cacheList()); } catch (e) {
+          return json(res, 500, { error: e.message });
+        }
+      }
+      if (pn === '/api/hub/play/cache' && req.method === 'POST') {
+        let body = {};
+        try { body = JSON.parse((await readBody(req)) || '{}') || {}; } catch (e) {
+          return json(res, e.statusCode || 400, { error: e.statusCode === 413 ? '请求体过大' : `请求体不是合法 JSON：${e.message}` });
+        }
+        const vp = require('./videoplay');
+        try {
+          const all = body.all === true;
+          const id = all ? undefined : guard.assertItemId(body.id);
+          await vp.clearCache(id);
+          return json(res, 200, { ok: true, cleared: all ? 'all' : id });
+        } catch (e) {
+          return json(res, 400, { error: e.message });
+        }
+      }
+      if (pn === '/api/hub/cdn' && req.method === 'GET') {
+        const cdn = require('./cdn');
+        const cached = cdn.loadCached();
+        return json(res, 200, {
+          ok: true,
+          testedAt: cached ? cached.testedAt : 0,
+          geo: cached ? cached.geo : null,
+          servers: cached ? cached.servers : [],
+        });
+      }
+      // 复用下载中心这条 CM 连接测速，避免同一 refresh token 同时开两条会话
+      if (pn === '/api/hub/cdn/test' && req.method === 'POST') {
+        const cdn = require('./cdn');
+        const packjob = require('./packjob');
+        const client = await packjob.getSharedClient(() => {});
+        try {
+          const data = await cdn.testRanking(client, { onLog: () => {} });
+          return json(res, 200, { ok: true, testedAt: data.testedAt, network: data.network, geo: data.geo, servers: data.servers });
+        } finally {
+          cdn.releaseIdleSockets();
+        }
+      }
+      if (pn === '/api/hub/outputs') {
+        ensureDirs();
+        const files = [];
+        for (const f of await fs.promises.readdir(config.OUTPUT_DIR, { withFileTypes: true })) {
+          if (!f.isFile() || !f.name.toLowerCase().endsWith('.mpkg')) continue;
+          try {
+            const st = await fs.promises.stat(path.join(config.OUTPUT_DIR, f.name));
+            files.push({ name: f.name, size: st.size, mtime: st.mtimeMs });
+          } catch { /* 读取瞬间被删，跳过 */ }
+        }
+        files.sort((a, b) => b.mtime - a.mtime);
+        return json(res, 200, { dir: config.OUTPUT_DIR, files });
+      }
+      if (pn === '/api/hub/shutdown' && req.method === 'POST') {
+        json(res, 200, { ok: true });
+        setTimeout(() => { try { hub.stop(); } catch { /* ignore */ } if (onShutdown) onShutdown(); }, 50);
+        return;
+      }
+      if (pn.startsWith('/api/')) return json(res, 404, { error: 'Not Found' });
+      // 3.2 起下载中心页面（public/downloads*）下线，界面在 Compose 里；这里只留 /api/*\r
+      return json(res, 404, { error: 'web 界面已移除（3.2 起），只提供 /api/*' });
+    } catch (e) {
+      return json(res, 500, { error: e.message });
+    }
+  });
+  // 监听失败（多是最常见的 EADDRINUSE：上一进程的 hub 还占着 3093）时别让整条 Node 挂掉，
+  // 'error' 没有监听者会变成未捕获异常；这里只记一行，随后的 pingHub 会决定是复用还是重试
+  server.on('error', (e) => {
+    console.error('[dlhub] 下载中心监听失败:', (e && e.code) || (e && e.message) || e);
+  });
+  // 「已启动」必须等 listening 事件：listen() 是异步的，提前打印会在 EADDRINUSE 时
+  // 出现「已启动」和「监听失败」两条自相矛盾的日志
+  server.on('listening', () => {
+    const addr = server.address();
+    logger(`下载中心已在应用进程内启动: ${hubUrl(addr && addr.port ? addr.port : port)}`);
+  });
+  server.listen(port, host);
+  return server;
+}
+
+// ---------------- 主服务侧：按需拉起 ----------------
+
+function portOf(port) {
+  return Number(port) || DEFAULT_PORT;
+}
+
+function hubUrl(port) {
+  return `http://127.0.0.1:${portOf(port)}`;
+}
+
+/** 问一次 hub 是否活着（同步 HTTP，3 秒超时） */
+function pingHub(port, timeoutMs = 3000) {
+  return new Promise((resolve) => {
+    const req = http.get({ host: '127.0.0.1', port: portOf(port), path: '/api/hub/ping', timeout: timeoutMs }, (res) => {
+      let body = '';
+      res.on('data', (c) => { body += c; });
+      res.on('end', () => {
+        try {
+          const j = JSON.parse(body);
+          resolve(res.statusCode === 200 && j && j.ok ? j : null);
+        } catch { resolve(null); }
+      });
+    });
+    req.on('timeout', () => { req.destroy(); resolve(null); });
+    req.on('error', () => resolve(null));
+  });
+}
+
+/** 转发一个 JSON 请求到 hub，返回 {status, body} */
+function hubJson(port, method, pathname, body, timeoutMs = 30000) {
+  return new Promise((resolve, reject) => {
+    const payload = body === undefined ? null : Buffer.from(JSON.stringify(body));
+    const req = http.request({
+      host: '127.0.0.1', port: portOf(port), path: pathname, method,
+      headers: Object.assign(
+        payload ? { 'Content-Type': 'application/json', 'Content-Length': payload.length } : {},
+        uiHeaders()
+      ),
+      timeout: timeoutMs,
+    }, (res) => {
+      let text = '';
+      res.on('data', (c) => { text += c; });
+      res.on('end', () => {
+        try { resolve({ status: res.statusCode, body: JSON.parse(text) }); }
+        catch { resolve({ status: res.statusCode, body: { error: text.slice(0, 200) } }); }
+      });
+    });
+    req.on('timeout', () => { req.destroy(new Error('下载中心响应超时')); });
+    req.on('error', reject);
+    if (payload) req.write(payload);
+    req.end();
+  });
+}
+
+
+/**
+ * 确保 hub 在跑：安卓端必须进程内起服务（手机上不能多进程）。
+ * 并发首请求共享同一次拉起流程，避免重复建服务抢端口。
+ * @returns {Promise<{port:number,url:string,embedded:boolean}>}
+ */
+let hubEnsure = null;
+
+async function ensureHub({ port = DEFAULT_PORT, logger = () => {}, mainPort = 3090 } = {}) {
+  const p = portOf(port);
+  const key = String(p);
+  if (hubEnsure && hubEnsure.key === key) return hubEnsure.promise;
+  const promise = (async () => {
+  const alive = await pingHub(p);
+  if (alive) {
+    // 上一个进程还没退干净（装更新后短暂重叠）时会走到这里：没有这行日志，
+    // 诊断包里就只剩「这次启动没有下载中心」，看起来像启动失败
+    logger(`下载中心已在运行，直接复用: ${hubUrl(p)}（pid=${alive.pid ?? '?'}）`);
+    return { port: p, url: hubUrl(p), embedded: !!alive.embedded };
+  }
+
+  const hub = createHub({ logger });
+  // 成功日志挂在 server 的 listening 事件里打（见 createServer），这里不再先打一行
+  createServer({ hub, port: p, onShutdown: () => process.exit(0), mainPort, logger });
+  return { port: p, url: hubUrl(p), embedded: true };
+  })();
+  hubEnsure = { key, promise };
+  try {
+    return await promise;
+  } finally {
+    if (hubEnsure && hubEnsure.promise === promise) hubEnsure = null;
+  }
+}
+
+module.exports = {
+  DEFAULT_PORT,
+  createHub, createServer, ensureHub, pingHub, hubJson, setUiToken,
+};

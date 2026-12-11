@@ -1,0 +1,403 @@
+'use strict';
+/**
+ * 极简 HTTP 客户端（零依赖）：
+ *  - 支持直连 / HTTP 代理（https 目标走 CONNECT 隧道）
+ *  - 自动跟随重定向、超时、有限重试
+ */
+const http = require('http');
+const https = require('https');
+const tls = require('tls');
+const { URL } = require('url');
+const fs = require('fs');
+const path = require('path');
+const { config, effectiveProxy } = require('./config');
+const guard = require('./guard');
+
+const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
+
+function parseProxy(raw) {
+  if (!raw) return null;
+  let v = String(raw).trim();
+  if (!v) return null;
+  if (!/^\w+:\/\//.test(v)) v = `http://${v}`;
+  try {
+    const u = new URL(v);
+    if (!u.hostname) return null;
+    return {
+      hostname: u.hostname,
+      port: u.port ? parseInt(u.port, 10) : 80,
+      auth: u.username
+        ? 'Basic ' + Buffer.from(`${decodeURIComponent(u.username)}:${decodeURIComponent(u.password || '')}`).toString('base64')
+        : '',
+      raw: v,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 每次请求时读取当前代理，设置页改完立即生效。
+ * 手动填了就用手动；没填就跟随系统（安卓读外壳写下的系统代理 / VPN 状态，
+ * VPN TUN 模式下这里是空的，直连由系统路由进 VPN，不需要任何端口）。
+ */
+function currentProxy() {
+  return parseProxy(effectiveProxy());
+}
+
+/**
+ * 登录态 cookie（steamLoginSecure 等），由 src/webcookie.js 在拿到 Steam 登录凭据后注入。
+ * 有它时 steamcommunity 按「你账号」返回内容；没有就退化成匿名态。
+ */
+let loginCookie = '';
+
+function setLoginCookie(cookie) {
+  loginCookie = String(cookie || '');
+}
+
+/**
+ * 网络 trace（诊断模式）：只记「哪个域名、多久、什么状态、走了哪条路」，不记 URL 参数、
+ * 不记 body / Cookie / 响应内容——这些才是真正的隐私，而且对定位超时也没用。
+ *
+ * 开关走文件而不是环境变量：libwempkg-node.so 是预编译的，JNI 签名不能加参数，
+ * App 侧开诊断模式时在 .cache/diag-on 建文件，这边 5 秒缓存一次判定。
+ */
+let diagCache = { at: 0, on: false };
+
+// 网络日志同样要防膨胀：单日上限 2MB，只留最近 7 天
+const NET_LOG_DAY_MS = 86400 * 1000;
+const NET_LOG_MAX_BYTES = 2 * 1024 * 1024;
+const NET_LOG_KEEP_DAYS = 7;
+let netLogCleanDay = '';
+
+function cleanNetLogs(dir) {
+  const day = new Date().toISOString().slice(0, 10);
+  if (netLogCleanDay === day) return;
+  netLogCleanDay = day;
+  try {
+    for (const name of fs.readdirSync(dir)) {
+      if (!name.startsWith('net-')) continue;
+      const f = path.join(dir, name);
+      if (Date.now() - fs.statSync(f).mtimeMs > NET_LOG_KEEP_DAYS * NET_LOG_DAY_MS) fs.unlinkSync(f);
+    }
+  } catch { /* ignore */ }
+}
+
+function diagOn() {
+  const now = Date.now();
+  if (now - diagCache.at < 5000) return diagCache.on;
+  let on = false;
+  try { on = fs.existsSync(path.join(config.CACHE_DIR, 'diag-on')); } catch { /* ignore */ }
+  diagCache = { at: now, on };
+  return on;
+}
+
+function traceReq(on, urlStr, t0, status, attempt, proxy, err, method) {
+  if (!on) return;
+  try {
+    const u = new URL(urlStr);
+    const rec = {
+      t: new Date().toISOString(),
+      host: u.hostname,
+      path: u.pathname,
+      method: method || 'GET',
+      ms: Date.now() - t0,
+      status: status || 0,
+      attempt,
+      proxy: proxy ? (proxy.host + ':' + proxy.port) : 'direct',
+    };
+    if (err) { rec.err = String(err && err.message || err).slice(0, 200); rec.code = err && err.code || ''; }
+    fs.mkdirSync(config.LOG_DIR, { recursive: true });
+    cleanNetLogs(config.LOG_DIR);
+    const day = rec.t.slice(0, 10);
+    const file = path.join(config.LOG_DIR, `net-${day}.log`);
+    // 诊断日志不能把用户存储写满：到上限就停写，不影响请求本身
+    try { if (fs.statSync(file).size > NET_LOG_MAX_BYTES) return; } catch { /* 文件还不存在 */ }
+    fs.appendFileSync(file, JSON.stringify(rec) + '\n');
+  } catch { /* 诊断日志绝不能影响请求本身 */ }
+}
+
+/** 当前请求是否带上了账号登录态 */
+function hasLoginCookie() {
+  return !!loginCookie;
+}
+
+/**
+ * steamcommunity 的偏好 Cookie（避免反复的成人内容年龄确认）
+ * @param {{anon?:boolean}} opts anon:true 时故意不带登录态，用于「匿名 vs 账号」对比
+ */
+function steamCookie(opts = {}) {
+  return [
+    // 登录态必须放最前：它决定了内容集合，后面的偏好只是补充
+    opts.anon ? '' : loginCookie,
+    'birthtime=946684801',
+    'lastagecheckage=1-January-2000',
+    'mature_content=1',
+    'wants_mature_content=1',
+    'wants_community_generated_adult_content=1',
+    `Steam_Language=${config.LANG}`,
+    'timezoneOffset=28800,0',
+    config.COUNTRY ? `steamCountry=${config.COUNTRY}` : '',
+  ].filter(Boolean).join('; ');
+}
+
+/** 单次请求，不处理重定向 */
+function requestOnce(urlStr, opts, proxy) {
+  const u = new URL(urlStr);
+  const isHttps = u.protocol === 'https:';
+  const timeout = opts.timeout || 20000;
+  const headers = Object.assign({
+    'User-Agent': UA,
+    'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+    'Accept-Encoding': 'identity',
+    Connection: 'close',
+  }, opts.headers || {});
+  const bodyBuf = opts.body
+    ? (Buffer.isBuffer(opts.body) ? opts.body : Buffer.from(String(opts.body)))
+    : null;
+  if (bodyBuf) headers['Content-Length'] = String(bodyBuf.length);
+  // 可选：最多读取多少字节，用于 Range/HEAD 探针，避免服务端忽略 Range 时整包下载
+  const maxBytes = Math.max(0, Number(opts.maxBytes) || 0);
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    // 绝对超时：socket 的 setTimeout 只是「空闲超时」，服务端慢速滴漏数据时它会一直不触发。
+    // 这里再压一条总截止时间，保证请求一定会结束、重试/兜底判断不会被卡死。
+    const hardMs = Math.max(1000, Number(opts.totalTimeout) || Math.max(timeout * 4, 60000));
+    let hard = null;
+    let active = null;
+    let activeSocket = null;
+    const clear = () => { if (hard) { clearTimeout(hard); hard = null; } };
+    const fail = (e) => { if (!settled) { settled = true; clear(); reject(e); } };
+    const ok = (v) => { if (!settled) { settled = true; clear(); resolve(v); } };
+    hard = setTimeout(() => {
+      const err = new Error(`总超时(${hardMs}ms) ${urlStr}`);
+      err.code = 'ETIMEDOUT_TOTAL';
+      try { if (active && active.destroy) active.destroy(err); } catch { /* ignore */ }
+      try { if (activeSocket) activeSocket.destroy(err); } catch { /* ignore */ }
+      fail(err);
+    }, hardMs);
+    if (hard.unref) hard.unref();
+
+    const onResponse = (res) => {
+      const chunks = [];
+      let got = 0;
+      let stopped = false;
+      const done = () => {
+        if (stopped) return;
+        stopped = true;
+        ok({
+          status: res.statusCode,
+          headers: res.headers,
+          body: Buffer.concat(chunks),
+          url: urlStr,
+          truncated: maxBytes > 0 && got >= maxBytes,
+        });
+      };
+      const onData = (d) => {
+        if (stopped) return;
+        const take = maxBytes ? d.subarray(0, Math.max(0, maxBytes - got)) : d;
+        if (take.length) {
+          chunks.push(take);
+          got += take.length;
+        }
+        // 只读探测（如 Range: bytes=0-0）时，服务端不认 Range 可能回整个 APK；
+        // 到上限立刻断开，绝不能把几十 MB 收进内存。
+        if (maxBytes && got >= maxBytes) {
+          res.removeListener('data', onData);
+          done();
+          try { res.destroy(); } catch { /* ignore */ }
+        }
+      };
+      res.on('data', onData);
+      res.on('end', done);
+      res.on('error', fail);
+    };
+
+    const send = (req) => {
+      active = req;
+      req.setTimeout(timeout, () => req.destroy(new Error(`Timeout(${timeout}ms) ${urlStr}`)));
+      req.on('error', fail);
+      if (bodyBuf) req.write(bodyBuf);
+      req.end();
+    };
+
+    if (!proxy) {
+      const mod = isHttps ? https : http;
+      send(mod.request({
+        protocol: u.protocol,
+        hostname: u.hostname,
+        port: u.port || (isHttps ? 443 : 80),
+        path: u.pathname + u.search,
+        method: opts.method || 'GET',
+        headers,
+      }, onResponse));
+      return;
+    }
+
+    if (!isHttps) {
+      const h = Object.assign({}, headers);
+      if (proxy.auth) h['Proxy-Authorization'] = proxy.auth;
+      send(http.request({
+        hostname: proxy.hostname,
+        port: proxy.port,
+        method: opts.method || 'GET',
+        path: `${u.protocol}//${u.hostname}${u.port ? ':' + u.port : ''}${u.pathname}${u.search}`,
+        headers: h,
+      }, onResponse));
+      return;
+    }
+
+    // https over HTTP proxy: CONNECT 隧道
+    const connectHeaders = { Host: `${u.hostname}:${u.port || 443}` };
+    if (proxy.auth) connectHeaders['Proxy-Authorization'] = proxy.auth;
+    const connectReq = http.request({
+      hostname: proxy.hostname,
+      port: proxy.port,
+      method: 'CONNECT',
+      path: `${u.hostname}:${u.port || 443}`,
+      headers: connectHeaders,
+    });
+    active = connectReq;
+    connectReq.setTimeout(timeout, () => connectReq.destroy(new Error('Proxy CONNECT timeout')));
+    connectReq.on('error', fail);
+    connectReq.on('connect', (res, socket) => {
+      if (res.statusCode !== 200) {
+        socket.destroy();
+        return fail(new Error(`Proxy CONNECT ${res.statusCode}`));
+      }
+      activeSocket = socket;
+      const secure = tls.connect({ socket, servername: u.hostname }, () => {
+        const req = https.request({
+          hostname: u.hostname,
+          port: u.port || 443,
+          path: u.pathname + u.search,
+          method: opts.method || 'GET',
+          headers,
+          agent: false,
+          createConnection: () => secure,
+        }, onResponse);
+        active = req;
+        activeSocket = secure;
+        req.setTimeout(timeout, () => req.destroy(new Error(`Timeout(${timeout}ms) ${urlStr}`)));
+        req.on('error', fail);
+        if (bodyBuf) req.write(bodyBuf);
+        req.end();
+      });
+      secure.on('error', fail);
+    });
+    connectReq.end();
+  });
+}
+
+function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
+
+/**
+ * 发起请求，返回 { status, headers, body(Buffer), url }
+ */
+async function request(urlStr, opts = {}) {
+  const diag = diagOn();
+  const t0 = Date.now();
+  const retries = opts.retries === undefined ? 1 : opts.retries;
+  // 显式传 proxy:null 可强制直连；本机回环地址一律直连（代理对 127.0.0.1 只会返回 502）
+  let host = '';
+  try { host = new URL(urlStr).hostname; } catch { host = ''; }
+  const loopback = guard.isLoopbackHost(host);
+  const proxy = ('proxy' in opts) ? opts.proxy : (loopback ? null : currentProxy());
+  let lastErr;
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    let res;
+    try {
+      res = await requestOnce(urlStr, opts, proxy);
+    } catch (e) {
+      lastErr = e;
+      await sleep(500 * (attempt + 1));
+      continue;
+    }
+    // 手动跟随重定向（统一在这里处理）
+    let cur = res;
+    let redirects = 0;
+    while (cur.status >= 300 && cur.status < 400 && cur.headers && cur.headers.location && redirects < 5) {
+      const loc = cur.headers.location;
+      const fromUrl = cur.url || urlStr;
+      const next = new URL(loc, fromUrl).toString();
+      const method = cur.status === 303 ? 'GET' : (opts.method || 'GET');
+      const headers = Object.assign({}, opts.headers || {});
+      // 跨域重定向时不能把 Steam 登录态/授权头带到第三方站点
+      if (new URL(fromUrl).origin !== new URL(next).origin) {
+        for (const k of Object.keys(headers)) {
+          if (/^(cookie|authorization)$/i.test(k)) delete headers[k];
+        }
+      }
+      cur = await requestOnce(next, { ...opts, headers, method, body: method === 'GET' ? null : opts.body }, proxy);
+      redirects++;
+    }
+    if (cur.status >= 200 && cur.status < 300) {
+      traceReq(diag, urlStr, t0, cur.status, attempt, proxy, null, opts.method);
+      return cur;
+    }
+    lastErr = new Error(`HTTP ${cur.status} ${urlStr}`);
+    if (cur.status >= 400 && cur.status < 500) break;
+  }
+  // 安卓上代理软件换了端口/关了系统代理时，显式代理会直接连不上：
+  // 自动退一次直连（VPN TUN 模式下直连本来就能走），避免被写死的端口卡死。
+  if (proxy && process.platform === 'android' && !opts._directRetry) {
+    try {
+      const res = await requestOnce(urlStr, opts, null);
+      if (res.status >= 200 && res.status < 300) {
+        traceReq(diag, urlStr, t0, res.status, retries + 1, null, null, opts.method);
+        return res;
+      }
+      lastErr = new Error(`HTTP ${res.status} ${urlStr}`);
+    } catch (e) {
+      lastErr = lastErr || e;
+    }
+  }
+  traceReq(diag, urlStr, t0, 0, retries, proxy, lastErr, opts.method);
+  throw lastErr || new Error(`request failed: ${urlStr}`);
+}
+
+async function getText(url, opts = {}) {
+  // 登录 Cookie 只发给明确要求的请求；默认不带，避免误发给 GitHub 等第三方
+  const headers = Object.assign({}, opts.headers || {});
+  if (opts.cookie === true && !headers.Cookie) headers.Cookie = steamCookie();
+  const res = await request(url, { ...opts, headers });
+  return res.body.toString('utf8');
+}
+
+
+function formEncode(obj) {
+  return Object.entries(obj)
+    .filter(([, v]) => v !== undefined && v !== null && v !== '')
+    .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`)
+    .join('&');
+}
+
+async function postForm(url, fields, opts = {}) {
+  const body = Array.isArray(fields) ? fields.join('&') : formEncode(fields);
+  const res = await request(url, {
+    ...opts,
+    method: 'POST',
+    headers: Object.assign({
+      'Content-Type': 'application/x-www-form-urlencoded',
+      Accept: 'application/json, text/plain, */*',
+    }, opts.headers || {}),
+    body,
+  });
+  return res.body.toString('utf8');
+}
+
+/** 只走指定代理做一次连通性测试（不自动回退直连） */
+async function testProxy(raw, url = 'https://api.steampowered.com/ISteamWebAPIUtil/GetServerInfo/v1/', timeout = 10000) {
+  const p = parseProxy(raw);
+  if (!p) throw new Error('没有可用的代理：留空会跟随系统代理/VPN，但要确认系统代理或 VPN 已经开着');
+  const t0 = Date.now();
+  try {
+    const res = await requestOnce(url, { timeout }, p);
+    return { status: res.status, ms: Date.now() - t0 };
+  } catch (e) {
+    throw new Error(`代理不通或不是 HTTP 代理（${e.message}）：确认端口是 HTTP 代理，而不是 SOCKS`);
+  }
+}
+
+module.exports = { request, getText, postForm, parseProxy, testProxy, currentProxy, steamCookie, setLoginCookie, hasLoginCookie, UA, sleep};
