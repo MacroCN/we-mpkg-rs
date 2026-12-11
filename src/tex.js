@@ -39,6 +39,7 @@
 const fs = require('fs');
 const path = require('path');
 const videoUtil = require('./video');
+const { walkFiles } = require('./fsutil');
 
 /** 同目录临时文件 + rename，避免中断时留下半截 .tex；失败时清掉临时文件 */
 function writeFileAtomic(file, bytes) {
@@ -815,36 +816,31 @@ function convertTexBuffer(buf, opts = {}) {
 function measureUniformScale(dir, preset, semanticFn, skip, maxFileBytes) {
   if (!preset || (preset.reduction <= 1 && !preset.maxDimension)) return 1;
   let maxDim = 0;
-  const walk = (d) => {
-    for (const ent of fs.readdirSync(d, { withFileTypes: true })) {
-      const abs = path.join(d, ent.name);
-      if (ent.isDirectory()) { walk(abs); continue; }
-      if (!/\.tex$/i.test(ent.name)) continue;
-      const rel = path.relative(dir, abs).split(path.sep).join('/');
-      if (skip.has(rel)) continue;
-      try {
-        if (maxFileBytes && fs.statSync(abs).size > maxFileBytes) continue;
-        const buf = fs.readFileSync(abs);
-        const tex = parseTex(buf);
-        if (videoPayload(tex)) continue;
-        if (tex.header.flags & TEX_FLAGS.IsGif) continue;
-        const kind = classify(tex);
-        // mobile（上次已转好的 RGBA8）也要参与量尺：换档位再转时它们同样是可缩放彩色纹理，
-        // 漏掉它们会让「整包统一倍率」偏小，背景反而没缩。
-        if (kind === 'noimages') continue;
-        let semantic = semanticFn(rel);
-        // 和 convertTexBuffer 的兜底保持一致：判不出语义就当彩色图
-        if (semantic === 'unknown') semantic = 'color';
-        if (semantic === 'data') continue;
-        // 以「实际 mip 尺寸」为准：部分包 header.imageWidth 比真实载荷小
-        // （4K 截图可能只写 2048），按 header 量会漏掉最大的一张，整包倍率退回 1。
-        const mipW = tex.images[0] && tex.images[0].mips[0] ? tex.images[0].mips[0].width : 0;
-        const mipH = tex.images[0] && tex.images[0].mips[0] ? tex.images[0].mips[0].height : 0;
-        maxDim = Math.max(maxDim, tex.header.imageWidth, tex.header.imageHeight, mipW, mipH);
-      } catch { /* 坏文件留给正式转换阶段报错 */ }
-    }
-  };
-  walk(dir);
+  // 量尺阶段读不了目录就抛：算出的倍率会偏小，背景缩不下去、还得重打
+  walkFiles(dir, (abs, rel) => {
+    if (!/\.tex$/i.test(abs)) return;
+    if (skip.has(rel)) return;
+    try {
+      if (maxFileBytes && fs.statSync(abs).size > maxFileBytes) return;
+      const buf = fs.readFileSync(abs);
+      const tex = parseTex(buf);
+      if (videoPayload(tex)) return;
+      if (tex.header.flags & TEX_FLAGS.IsGif) return;
+      const kind = classify(tex);
+      // mobile（上次已转好的 RGBA8）也要参与量尺：换档位再转时它们同样是可缩放彩色纹理，
+      // 漏掉它们会让「整包统一倍率」偏小，背景反而没缩。
+      if (kind === 'noimages') return;
+      let semantic = semanticFn(rel);
+      // 和 convertTexBuffer 的兜底保持一致：判不出语义就当彩色图
+      if (semantic === 'unknown') semantic = 'color';
+      if (semantic === 'data') return;
+      // 以「实际 mip 尺寸」为准：部分包 header.imageWidth 比真实载荷小
+      // （4K 截图可能只写 2048），按 header 量会漏掉最大的一张，整包倍率退回 1。
+      const mipW = tex.images[0] && tex.images[0].mips[0] ? tex.images[0].mips[0].width : 0;
+      const mipH = tex.images[0] && tex.images[0].mips[0] ? tex.images[0].mips[0].height : 0;
+      maxDim = Math.max(maxDim, tex.header.imageWidth, tex.header.imageHeight, mipW, mipH);
+    } catch { /* 坏文件留给正式转换阶段报错 */ }
+  });
   return uniformScale(maxDim, preset);
 }
 
@@ -869,15 +865,11 @@ function convertTexDir(dir, opts = {}) {
   const outcomes = [];
 
   const files = [];
-  const walk = (d) => {
-    for (const ent of fs.readdirSync(d, { withFileTypes: true })) {
-      const abs = path.join(d, ent.name);
-      if (ent.isDirectory()) { walk(abs); continue; }
-      if (!/\.tex$/i.test(ent.name)) continue;
-      files.push({ abs, rel: path.relative(dir, abs).split(path.sep).join('/') });
-    }
-  };
-  walk(dir);
+  // 列不出目录就抛：漏掉的纹理不会被转换，会以未转换格式进包
+  walkFiles(dir, (abs, rel) => {
+    if (!/\.tex$/i.test(abs)) return;
+    files.push({ abs, rel });
+  });
 
   const pending = [];
   for (const { abs, rel } of files) {

@@ -1664,6 +1664,40 @@ await testAsync('HTTP 接口：创建 / 列表 / 取消 / 文件', async () => {
   hub.stop();
 });
 
+await testAsync('fsutil：relPath 统一 POSIX，walkFiles 严格/吞错按需切换', async () => {
+  const fsutil = require('../src/fsutil');
+  const root = tmp('fsutil');
+  fs.mkdirSync(path.join(root, 'a', 'b'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'a', 'b', 'c.txt'), 'x');
+  fs.writeFileSync(path.join(root, 'top.txt'), 'y');
+
+  const seen = [];
+  fsutil.walkFiles(root, (abs, rel) => seen.push(rel));
+  seen.sort();
+  assert.deepStrictEqual(seen, ['a/b/c.txt', 'top.txt'], 'walkFiles 给出的相对路径要排序后稳定');
+  assert.ok(seen.every((r) => !r.includes('\\')), '相对路径里不能出现反斜杠');
+  assert.strictEqual(fsutil.relPath(root, path.join(root, 'a', 'b', 'c.txt')), 'a/b/c.txt');
+
+  // 读不了的子目录：默认必须抛（打包器静默少文件比报错更难查），显式吞错才跳过
+  const skipChmod = process.platform === 'win32' || (typeof process.getuid === 'function' && process.getuid() === 0);
+  if (skipChmod) return; // 权限位在 Windows / root 下不生效，跳过这半段
+  const bad = path.join(root, 'nogood');
+  fs.mkdirSync(bad);
+  fs.writeFileSync(path.join(bad, 'secret.txt'), 'z');
+  fs.chmodSync(bad, 0o000);
+  try {
+    assert.throws(() => fsutil.walkFiles(root, () => {}), /EACCES|EPERM/, '默认严格模式要抛');
+    const partial = [];
+    fsutil.walkFiles(root, (abs) => partial.push(abs), { swallowErrors: true });
+    assert.ok(!partial.some((p) => p.includes('secret.txt')), '吞错模式下跳过不可读目录');
+
+    // 端到端：目录扫描入口（analyze）同样不能把不可读目录当成空目录
+    assert.throws(() => packer.analyze(root), /EACCES|EPERM/, '打包扫描不能静默少文件');
+  } finally {
+    fs.chmodSync(bad, 0o755);
+  }
+});
+
 await testAsync('HTTP 文件下载：支持 Range 断点续传，越界回 416，If-Range 不符回整份', async () => {
   const http = require('http');
   const d = deferredRunner();
