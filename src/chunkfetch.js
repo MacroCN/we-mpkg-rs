@@ -25,6 +25,7 @@ const vzip = require('./vzip');
 const vzstd = require('./vzstd');
 const { withFamily } = require('./netpref');
 const netagent = require('./netagent');
+const os = require('os');
 
 const IDLE_TIMEOUT_MS = 10 * 1000;
 const KEY_TTL_MS = 10 * 60 * 1000;
@@ -123,19 +124,51 @@ function maskAddr(ip) {
   return p.length === 4 ? `${p[0]}.${p[1]}.x.x` : v;
 }
 
+/**
+ * 本地地址落在哪块网卡上。
+ * 判「应用层直连」只看对端就够了，但手机挂加速器时对端是公网 CDN、出口却是 tun0：
+ * 这时「直连」只在应用层成立，链路其实被系统级 VPN 接走了。把网卡名一起打出来，省得误判。
+ */
+function localIface(addr, ifaces) {
+  const a = String(addr || '');
+  if (!a) return '';
+  try {
+    const map = ifaces || os.networkInterfaces();
+    for (const [name, list] of Object.entries(map || {})) {
+      for (const it of list || []) {
+        if (it && it.address === a) return name;
+      }
+    }
+  } catch { /* 拿不到就算了 */ }
+  return '';
+}
+
+/** 隧道网卡：tun/ppp/ipsec 这类就是 VPN 或加速器 */
+function isTunnelIface(name) {
+  return /^(tun|tap|ppp|ipsec|wg|utun|clat|vpn)/i.test(String(name || ''));
+}
+
 /** 拼一行直连取证文案（纯函数，便于测试） */
-function directLine(host, vhost, socket, tlsPort) {
+function directLine(host, vhost, socket, tlsPort, ifName) {
   if (!host || !socket) return '';
   const remote = socket.remoteAddress || '';
   const local = socket.localAddress || '';
   const viaLocal = netagent.isLocalHost(remote);
   const proxyOn = !!netagent.currentProxy();
+  const iface = ifName === undefined ? localIface(local) : String(ifName || '');
+  const tunnel = isTunnelIface(iface);
+  let verdict;
+  if (viaLocal) {
+    verdict = '对端是本机/局域网地址 → 这一块经本机代理中转，不是直连！';
+  } else if (tunnel) {
+    verdict = `对端是公网 CDN，但出口是 ${iface}（VPN/加速器隧道）→ 应用层直连，链路仍被系统接管`;
+  } else {
+    verdict = '对端是公网地址 → 直连 CDN，未经本机代理';
+  }
   return `  CDN 直连：${host}${vhost && vhost !== host ? `（vhost ${vhost}）` : ''}`
     + ` → ${maskAddr(remote)}:${socket.remotePort || tlsPort}`
-    + `（本机出口 ${maskAddr(local)}；`
-    + (viaLocal
-      ? '对端是本机/局域网地址 → 这一块经本机代理中转，不是直连！'
-      : '对端是公网地址 → 直连 CDN，未经本机代理')
+    + `（本机出口 ${maskAddr(local)}${iface ? `（${iface}）` : ''}；`
+    + verdict
     + `；应用代理${proxyOn ? '已配置（该块仍直连成功）' : '未配置'}）`;
 }
 
@@ -629,5 +662,7 @@ module.exports = {
   __paceDecode: paceDecode,
   // 测试用：直连取证文案（判断实际对端是本机代理还是公网 CDN）
   __directLine: directLine,
+  __localIface: localIface,
+  __isTunnelIface: isTunnelIface,
   __resetDirectProbe: () => directProbed.clear(),
 };

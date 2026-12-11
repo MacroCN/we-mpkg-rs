@@ -5360,9 +5360,21 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     }
     // vhost 不同时要带上，便于和 CDN 域名对照
     const v = cf.__directLine('cache2-hkg1.steamcontent.com', 'cache2-hkg1.fastly.steamcontent.com',
-      { remoteAddress: '8.8.4.4', remotePort: 443, localAddress: '172.16.0.5' }, 443);
+      { remoteAddress: '8.8.4.4', remotePort: 443, localAddress: '172.16.0.5' }, 443, 'wlan0');
     assert.ok(/vhost /.test(v), 'vhost 与 Host 不同时必须写出来');
     assert.ok(/未配置/.test(v) || /已配置/.test(v), '要带上应用代理状态');
+    assert.ok(/wlan0/.test(v), '出口网卡名要写出来');
+    assert.ok(!/隧道/.test(v), 'wlan0 不该说隧道');
+    // 加速器/VPN：对端是公网 CDN，但出口是 tun0 —— 必须点明「应用层直连、链路被接管」
+    const tun = cf.__directLine('cache6-hkg1.steamcontent.com', '',
+      { remoteAddress: '163.163.5.9', remotePort: 443, localAddress: '26.26.26.2' }, 443, 'tun0');
+    assert.ok(/tun0/.test(tun), '要写出隧道网卡名');
+    assert.ok(/应用层直连/.test(tun) && /系统接管|被系统/.test(tun), `挂加速器时的判词不对：${tun}`);
+    assert.ok(!/不是直连/.test(tun), 'tun0 下对端仍是真 CDN，不该判成「不是直连」');
+    // 网卡识别：地址能落到 tun0，且只认精确地址
+    assert.strictEqual(cf.__localIface('26.26.26.2', { tun0: [{ address: '26.26.26.2' }], wlan0: [{ address: '192.168.1.7' }] }), 'tun0');
+    assert.strictEqual(cf.__localIface('26.26.26.3', { tun0: [{ address: '26.26.26.2' }] }), '');
+    assert.ok(cf.__isTunnelIface('tun0') && cf.__isTunnelIface('ppp0') && !cf.__isTunnelIface('wlan0') && !cf.__isTunnelIface('rmnet_data0'));
   });
 
   // 解码线程是 unref 的，但显式收掉更干净（也避免 CI 上留下 2 条线程的告警）

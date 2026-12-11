@@ -46,7 +46,11 @@ function siblings() {
     if (!/^\d+$/.test(pid) || Number(pid) === process.pid) continue;
     try {
       const cmd = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8');
-      if (cmd.includes(pkg) && !cmd.includes('wempkg.js')) out.push(Number(pid));
+      // cmdline 用 NUL 分隔；顺带把进程名带上：安卓同包经常有 `:push` / `:sandbox` 这类伴生进程，
+      // 光说「另有 1 个进程」会让人以为是没退干净的旧 node。
+      const argv = cmd.split('\0').filter(Boolean);
+      const name = (argv[0] || '').trim();
+      if (cmd.includes(pkg) && !cmd.includes('wempkg.js')) out.push({ pid: Number(pid), name: name || '?' });
     } catch { /* 进程已退出或没权限 */ }
   }
   return out;
@@ -124,7 +128,9 @@ function tick() {
     .map((r) => `${r.name} ${r.pct}%`)
     .join(' · ');
   const sib = siblings();
-  const extra = sib.length ? `，同包另有 ${sib.length} 个进程（pid ${sib.slice(0, 3).join(',')}${sib.length > 3 ? '…' : ''}）` : '';
+  const extra = sib.length
+    ? `，同包另有 ${sib.length} 个进程（${sib.slice(0, 3).map((p) => `${p.name} pid ${p.pid}`).join('、')}${sib.length > 3 ? '…' : ''}）`
+    : '';
   if (top) console.log(`  CPU 线程：${top}（合计 ${s.total}%${extra}）`);
 }
 
@@ -177,8 +183,9 @@ function start() {
   // 装更新后旧进程还活着时，会出现两份 node 各下各的：先在这里明确报出来
   const sib = siblings();
   if (sib.length) {
-    console.log(`  ⚠ 同包另有 ${sib.length} 个进程在运行（pid ${sib.join(',')}）：`
-      + '装更新后旧进程没退干净时会出现两份 node 同时干活，请彻底结束应用后重开');
+    console.log(`  ⚠ 同包另有 ${sib.length} 个进程在运行（${sib.map((p) => `${p.name} pid ${p.pid}`).join('、')}）：`
+      + '可能是系统的伴生进程（:push / :sandbox 之类，正常），'
+      + '也可能是装更新后没退干净的旧实例（两份一起下就会翻倍发热）——看名字分辨');
   }
   if (!timer) {
     timer = setInterval(tick, SAMPLE_MS);
