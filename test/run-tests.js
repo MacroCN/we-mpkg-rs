@@ -5200,6 +5200,23 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     assert.ok(pool.snapshot().ok > before, '这一块应当由线程池解（没有走线程池说明线程白起了）');
   });
 
+  await testAsync('解码线程会把 tid 报上来：CPU 日志能把它标成 decode（与磁盘池区分）', async () => {
+    let pool;
+    try { pool = require('../src/decodepool'); } catch { return; }
+    if (!pool.available()) return; // 没有 worker_threads 的构建按跳过处理
+    const threadstat = require('../src/threadstat');
+    // 起一次线程（走 warm/first job），让它有机会上报 tid
+    const raw = Buffer.from('tid-probe');
+    await pool.decodeChunk(raw, null, '').catch(() => {});
+    const tids = pool.decodeTids();
+    assert.ok(tids.length > 0, '解码线程启动后必须把 tid 报上来');
+    for (const tid of tids) assert.ok(Number(tid) > 0, `tid 不合法：${tid}`);
+    // 标签映射：报上来的 tid 在 CPU 日志里必须叫 decode
+    const s2 = threadstat.snapshot();
+    const named = (s2.rows || []).filter((r) => tids.map(String).includes(String(r.tid)));
+    for (const r of named) assert.strictEqual(r.name, 'decode', `tid ${r.tid} 应标成 decode，实际 ${r.name}`);
+  });
+
   await testAsync('解码限速：超预算的块会让出时间，0 表示不限速', async () => {
     const chunkfetch = require('../src/chunkfetch');
     const keep = chunkfetch.decodeStats().pace.budgetMs;

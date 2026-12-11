@@ -52,6 +52,12 @@ function siblings() {
   return out;
 }
 
+/** 解码线程 tid（decodepool 报上来的）；拿不到就当空集 */
+function decodeTidSet() {
+  try { return new Set(require('./decodepool').decodeTids().map(String)); } catch { return EMPTY_TIDS; }
+}
+const EMPTY_TIDS = new Set();
+
 function readThreads() {
   const out = new Map();
   let tids;
@@ -76,7 +82,11 @@ function readThreads() {
       const isMain = String(tid) === String(process.pid);
       // 非主线程里，node 的线程 comm 在桌面是 node、安卓是 node-main，
       // 统一叫 worker，别让它冒充主线程。
-      const label = isMain ? name : (/^node(-main)?$/.test(name) ? 'worker' : name);
+      // 更细一层：解码线程会把 tid 报上来（/proc/thread-self），能对上就叫 decode。
+      // 剩下的 worker 基本都是 libuv 线程池（磁盘写入、DNS、zlib 这类），
+      // 「到底谁在烧核」一眼可辨：decode 高 = 解压成本，其余 worker 高 = 磁盘/系统调用。
+      let label = isMain ? name : (/^node(-main)?$/.test(name) ? 'worker' : name);
+      if (!isMain && label === 'worker' && decodeTidSet().has(String(tid))) label = 'decode';
       out.set(String(tid), { name: label, isMain, ticks });
     } catch { /* 线程刚好退出 */ }
   }

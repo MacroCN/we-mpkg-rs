@@ -20,6 +20,7 @@
  */
 
 const { parentPort } = require('worker_threads');
+const fs = require('fs');
 const crypto = require('crypto');
 const SteamCrypto = require('@doctormckay/steam-crypto');
 const vzip = require('./vzip');
@@ -42,12 +43,21 @@ parentPort.on('message', (msg) => {
   chain = chain.then(() => handle(msg)).catch(() => { /* 上报已在 handle 里做过 */ });
 });
 
+/**
+ * 本线程的 tid（Linux 的 /proc/thread-self 指向「当前线程」，不是进程）。
+ * 报给主线程后，CPU 线程日志才能把「解码」和 libuv 的磁盘 I/O 池分开：
+ * 两者 comm 都继承主线程的 node-main，光看名字永远分不清谁在烧核。
+ */
+function selfTid() {
+  try { return Number(fs.readFileSync('/proc/thread-self/stat', 'utf8').split(' ')[0]) || 0; } catch { return 0; }
+}
+
 async function handle(msg) {
   if (!msg || typeof msg !== 'object') return;
   if (msg.type === 'warm') {
     vzip.lzmaWasm();
     vzstd.warm();
-    parentPort.postMessage({ type: 'ready' });
+    parentPort.postMessage({ type: 'ready', tid: selfTid() });
     return;
   }
   const { id } = msg;

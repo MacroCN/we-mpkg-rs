@@ -118,6 +118,9 @@ function start() {
  * 一条线程没了：只清理它自己身上的活（在跑的 1 块 + 队列里没发的），
  * 其它线程的在跑任务不受影响 —— 以前是「全部 reject」，会把好线程上的块也算成失败。
  */
+/** 已知的解码线程 tid：CPU 日志用它把解码与 libuv 磁盘池分开 */
+const decodeTids = new Set();
+
 function dropWorker(slot, err) {
   const i = workers.indexOf(slot);
   if (i >= 0) workers.splice(i, 1);
@@ -160,7 +163,11 @@ function dispatch(slot, job) {
 
 function onMessage(slot, m) {
   if (!m) return;
-  if (m.type === 'ready') return; // 预热回执，不占任务位
+  if (m.type === 'ready') {
+    // 预热回执，不占任务位；顺手记下线程 tid，供 CPU 日志区分「解码」与「磁盘池」
+    if (m.tid) { slot.tid = Number(m.tid); decodeTids.add(slot.tid); }
+    return;
+  }
 
   const job = slot.job;
   if (!job || job.id !== m.id) {
@@ -276,4 +283,8 @@ function shutdown() {
   disabled = false;
 }
 
-module.exports = { available, decodeVzip, decodeChunk, snapshot, shutdown, WORKER_FILE };
+module.exports = {
+  available, decodeVzip, decodeChunk, snapshot, shutdown, WORKER_FILE,
+  // 解码线程的 tid（CPU 日志用）：线程 comm 继承主线程，靠名字分不出是谁
+  decodeTids: () => Array.from(decodeTids),
+};
