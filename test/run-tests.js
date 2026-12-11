@@ -4997,6 +4997,35 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     for (const k of ['aesMs', 'zstdMs', 'shaMs']) {
       assert.ok(k in before, `decodeStats 缺少 ${k}`);
     }
+    // 压缩格式分布也要有（VZstd / VZip 的耗时差一个数量级）
+    assert.ok(before.fmt && typeof before.fmt.vzstd === 'number' && typeof before.fmt.vzip === 'number');
+  });
+
+  await testAsync('VZip（LZMA）分块：自建解码器与 steam-user 的结果逐字节一致', async () => {
+    const lzma = require('lzma');
+    const chunkfetch = require('../src/chunkfetch');
+    const raw = Buffer.concat([Buffer.from(Array.from({ length: 200000 }, (_, i) => (i * 37) % 251)),
+      Buffer.alloc(12345, 7)]);
+    const alone = await new Promise((res, rej) => lzma.compress(raw, 5, (o, e) => (e ? rej(e) : res(Buffer.from(o)))));
+    // 拼成一个 Steam VZip 容器：'VZa' + 4 字节 + props(5) + 数据 + crc32(4) + 尺寸(4) + 'zv'
+    const props = alone.subarray(0, 5);
+    const size = alone.readUInt32LE(5);
+    const data = alone.subarray(13);
+    const head = Buffer.alloc(7);
+    head.write('VZa', 0, 'latin1');
+    const tail = Buffer.alloc(10);
+    tail.writeUInt32LE(0, 0);
+    tail.writeUInt32LE(size, 4);
+    tail.write('zv', 8, 'latin1');
+    const frame = Buffer.concat([head, props, data, tail]);
+
+    const viaWasm = chunkfetch.unzipVzip(frame);
+    assert.strictEqual(Buffer.compare(viaWasm, raw), 0, 'wasm 路径解出来的内容不一致');
+
+    chunkfetch.__setLzmaWasm(false); // 强制走内置 JS 解码器
+    const viaJs = chunkfetch.unzipVzip(frame);
+    chunkfetch.__setLzmaWasm(true);
+    assert.strictEqual(Buffer.compare(viaJs, raw), 0, 'JS 回退路径解出来的内容不一致');
   });
 
   await testAsync('线程 CPU 采样：能读到本进程的线程与名字', async () => {

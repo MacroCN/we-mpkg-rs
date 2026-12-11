@@ -21,6 +21,7 @@ const zlib = require('zlib');
 const SteamCrypto = require('@doctormckay/steam-crypto');
 const CdnCompression = require('steam-user/components/cdn_compression');
 const ByteBuffer = require('bytebuffer');
+const { warnOnce } = require('./warn');
 
 const IDLE_TIMEOUT_MS = 10 * 1000;
 const KEY_TTL_MS = 10 * 60 * 1000;
@@ -81,17 +82,94 @@ async function unzipZstd(data) {
   return buf;
 }
 
-async function unzip(data) {
-  if (data.length >= 4 && data.toString('utf8', 0, 4) === 'VSZa') {
+/**
+ * 解开 Steam 的 VZip 容器（LZMA）。
+ *
+ * 为什么不用 steam-user 的：它优先 require lzma-native（安卓上没有这个原生模块），
+ * 于是退回纯 JS 的 `lzma` 包 —— 那个实现每个输出字节都走一层函数调用，
+ * 本机 415~557 ms/MB，真机（arm64 大核）实测 750 ms/MB。一个 300 MB 的包光解压就 4 分钟，
+ * 主线程全程被钉住，界面三个 tab 就只能等。
+ *
+ * 这里改成「先 lzma-wasm（wasm，本机 ~40 ms/MB）→ 退回自研 JS 解码器（~80 ms/MB）」，
+ * 两条路都逐字节对齐过 steam-user 的结果。
+ */
+function unzipVzip(data) {
+  if (data.length < 23) throw new Error('VZip: 数据太短');
+  if (Buffer.from(data).toString('latin1', 0, 3) !== 'VZa') throw new Error('VZip: 头部不符');
+  const tail = data.length - 10;
+  const props = data.subarray(7, 12);          // 'VZa'(3) + 4 字节时间戳/CRC 之后是 5 字节属性
+  const compressed = data.subarray(12, tail);
+  const size = data.readUInt32LE(tail + 4);
+  if (Buffer.from(data).toString('latin1', tail + 8, tail + 10) !== 'zv') throw new Error('VZip: 尾部不符');
+  if (!(size > 0) || size > 64 * 1024 * 1024) throw new Error(`VZip: 解压长度异常（${size}）`);
+
+  // 拼成 .lzma("alone") 头：属性 5 字节 + 未压缩长度 8 字节，后面就是压缩流
+  const alone = Buffer.allocUnsafe(13 + compressed.length);
+  props.copy ? props.copy(alone, 0, 0, 5) : alone.set(props.subarray(0, 5), 0);
+  alone.writeUInt32LE(size, 5);
+  alone.writeUInt32LE(0, 9);
+  compressed.copy ? compressed.copy(alone, 13) : alone.set(compressed, 13);
+
+  const out = decodeLzma(alone, size);
+  if (out.length !== size) throw new Error(`VZip: 解压长度不符（期望 ${size}，实际 ${out.length}）`);
+  return out;
+}
+
+let lzmaWasmState = 0; // 0=未探测 1=可用 -1=不可用
+let lzmaWasmMod = null;
+
+function lzmaWasm() {
+  if (lzmaWasmState !== 0) return lzmaWasmState === 1 ? lzmaWasmMod : null;
+  try {
+    const mod = require('lzma-wasm');
+    if (typeof mod.initWasmSync === 'function') mod.initWasmSync();
+    lzmaWasmMod = mod;
+    lzmaWasmState = 1;
+  } catch (e) {
+    lzmaWasmState = -1;
+    warnOnce('lzma.wasm', 'lzma-wasm 不可用，LZMA 解压改用内置 JS 解码器', e);
+  }
+  return lzmaWasmMod;
+}
+
+/** LZMA 解压：优先 wasm，退回内置 JS 实现（两者输出逐字节一致） */
+function decodeLzma(alone, size) {
+  const mod = lzmaWasm();
+  if (mod) {
     try {
-      return await unzipZstd(data);
+      const out = mod.decompress(alone, { expectedSize: size, memLimit: 512 * 1024 * 1024 });
+      return Buffer.from(out.buffer ? out.buffer : out, out.byteOffset || 0, out.length);
+    } catch (e) {
+      // 单块失败就退回 JS 实现再试一次，别让一块数据把整条下载打断
+      warnOnce('lzma.wasm.decode', 'lzma-wasm 解压失败，本块改用内置 JS 解码器', e);
+    }
+  }
+  return require('./lzma').decodeAlone(alone);
+}
+
+async function unzip(data) {
+  if (data.length >= 4 && data.toString('latin1', 0, 4) === 'VSZa') {
+    try {
+      const out = await unzipZstd(data);
+      fmtStats.vzstd++;
+      return out;
     } catch (e) {
       // 复用的解码器/容器解析出问题就退回 steam-user 的实现，别让一块数据卡死整个下载
       if (/解压长度异常/.test(e.message)) throw e;
     }
   }
-  // VZip（lzma-native，原生）与 ZIP
+  if (data.length >= 4 && data.toString('latin1', 0, 3) === 'VZa') {
+    try {
+      const out = unzipVzip(data);
+      fmtStats.vzip++;
+      return out;
+    } catch (e) {
+      if (/解压长度异常|长度不符/.test(e.message)) throw e;
+    }
+  }
+  // 兜底：ZIP 分块，以及上面两条自建路径解析不了的情况
   const out = await CdnCompression.unzip(data);
+  fmtStats.other++;
   return Buffer.isBuffer(out) ? out : Buffer.from(out);
 }
 
@@ -284,6 +362,8 @@ async function fetchAndDecode(client, { appID, depotID, sha, server, timeoutMs =
 // 解码开销统计：每 64 MB 往日志里落一行，诊断包里能直接对比改前改后
 // （用 64 MB 而不是 512 MB：真机上一个 3 GB 的条目卡住时，要能马上看到数）
 const decStats = { bytes: 0, ms: 0, chunks: 0, aesMs: 0, zstdMs: 0, shaMs: 0 };
+// 分块压缩格式分布：VZstd（wasm zstd）与 VZip（LZMA）的耗时差一个数量级，必须分开记
+const fmtStats = { vzstd: 0, vzip: 0, other: 0 };
 const DEC_LOG_BYTES = 64 * 1024 * 1024;
 
 function noteDecode(bytes, ms, stages = {}) {
@@ -296,7 +376,8 @@ function noteDecode(bytes, ms, stages = {}) {
   if (decStats.bytes < DEC_LOG_BYTES) return;
   const mb = decStats.bytes / 1048576;
   const per = (v) => (v / mb).toFixed(1);
-  console.log(`  分块解码：${decStats.chunks} 块 / ${mb.toFixed(0)} MB，`
+  console.log(`  分块解码：${decStats.chunks} 块 / ${mb.toFixed(0)} MB`
+    + `（VZstd ${fmtStats.vzstd} / VZip ${fmtStats.vzip} / 其它 ${fmtStats.other}），`
     + `主线程占用 ${(decStats.ms / 1000).toFixed(1)} s（${(decStats.ms / mb).toFixed(1)} ms/MB：`
     + `解密 ${per(decStats.aesMs)} / 解压 ${per(decStats.zstdMs)} / sha1 ${per(decStats.shaMs)}）`);
   decStats.bytes = 0;
@@ -305,11 +386,14 @@ function noteDecode(bytes, ms, stages = {}) {
   decStats.aesMs = 0;
   decStats.zstdMs = 0;
   decStats.shaMs = 0;
+  fmtStats.vzstd = 0;
+  fmtStats.vzip = 0;
+  fmtStats.other = 0;
 }
 
 /** 解码统计快照（测试与诊断用） */
 function decodeStats() {
-  return { ...decStats };
+  return { ...decStats, fmt: { ...fmtStats } };
 }
 
 /** 这类错误说明「是我们自己拼的请求/解析有问题」，值得退回 steam-user 的实现再试一次 */
@@ -380,7 +464,10 @@ let fallbackLogged = false;
 
 module.exports = {
   install, fetchAndDecode, fetchEncrypted, depotKey, clearKeyCache, decodeStats,
+  // 解容器（VZstd / VZip）单独导出，测试可以直接喂真实容器字节
+  unzip, unzipVzip, unzipZstd,
   // 测试注入（生产代码不调用）
   __setFetchImpl: (fn) => { fetchImpl = fn || fetchEncrypted; },
   __setDecodeImpl: (fn) => { decodeImpl = fn || defaultDecode; },
+  __setLzmaWasm: (on) => { lzmaWasmState = on ? 0 : -1; lzmaWasmMod = null; },
 };
