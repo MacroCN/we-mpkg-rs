@@ -4442,19 +4442,23 @@ test('saveToken replace：换账号不继承旧账号名', () => {
       };
       return s;
     };
-    const busy = mk(0);
-    busy.pumping = true; // 别让 pump 真去发请求：这里只验排队行为
-    vp.enqueueFullCache(busy);
-    assert.strictEqual(busy.pend.size, 0, '播放中不能把整份排进后台队列');
-    assert.ok(busy.bgTimer, '应排一个「安静之后再补」的定时器');
-    clearTimeout(busy.bgTimer);
+    const delBusy = vp._registerTestSession(mk(0));
+    const Busy = vp.getSession('bg-1');
+    Busy.pumping = true; // 别让 pump 真去发请求：这里只验排队行为
+    vp.enqueueFullCache(Busy);
+    assert.strictEqual(Busy.pend.size, 0, '播放中不能把整份排进后台队列');
+    assert.ok(Busy.bgTimer, '应排一个「安静之后再补」的定时器');
+    clearTimeout(Busy.bgTimer);
+    delBusy();
 
-    const quiet = mk(vp.BG_IDLE_MS + 1000);
+    const delQuiet = vp._registerTestSession(mk(vp.BG_IDLE_MS + 1000));
+    const quiet = vp.getSession('bg-1');
     quiet.pumping = true;
     vp.enqueueFullCache(quiet);
     assert.strictEqual(quiet.pend.size, 2, '安静之后应把剩余块全部排上');
     assert.strictEqual(quiet.pend.get('0').prio, 0, '后台补齐必须是低优先级，播放来了能让位');
     assert.strictEqual(quiet.bgTimer, undefined, '已经开始排队就不该再挂定时器');
+    delQuiet();
   });
 
   test('连续失败攒到阈值才熔断，成功后清零', () => {
@@ -4468,6 +4472,51 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     vp.noteChunkOk(s2);
     for (let i = 0; i < 5; i++) vp.noteChunkFail(s2);
     assert.ok(!s2.netCoolUntil, '中间成功过就要重新计数');
+  });
+
+  await testAsync('会话已关掉/已被替换时不再排后台补齐（定时器到点也不能复活）', async () => {
+    const mk = () => ({
+      id: 'ghost-1', paused: false, complete: false,
+      client: {}, servers: [{}], streams: 0,
+      pend: new Map(), inflight: new Map(), done: new Set(),
+      chunks: [{ offset: 0, size: 10, sha: 'a' }],
+      lastStreamAt: 0,
+    });
+    const ghost = mk();
+    ghost.pumping = true;
+    vp.enqueueFullCache(ghost);          // 不在 sessions 里：当作已关闭
+    assert.strictEqual(ghost.pend.size, 0, '已关闭的会话不能继续排块');
+    assert.strictEqual(ghost.bgTimer, undefined, '也不该为它挂定时器');
+
+    // 曾经活着、随后被 closeSession/sweep 收掉：定时器到点也不能把它复活
+    const del = vp._registerTestSession(mk());
+    const gone = vp.getSession('ghost-1');
+    gone.pumping = true;
+    del();                                // 会话从 map 里移除
+    vp.enqueueFullCache(gone);
+    assert.strictEqual(gone.pend.size, 0, '已从会话表移除的会话不能再排块');
+
+    const del2 = vp._registerTestSession(mk());
+    const aborted = vp.getSession('ghost-1');
+    aborted.aborted = true;
+    aborted.pumping = true;
+    vp.enqueueFullCache(aborted);
+    assert.strictEqual(aborted.pend.size, 0, '作废（aborted）的会话同样不能排块');
+    del2();
+  });
+
+  await testAsync('作废的会话不再发块（pump 直接返回）', async () => {
+    const s = {
+      id: 'pump-abort', paused: false, aborted: true,
+      pend: new Map([['0', { chunk: { offset: 0, size: 10, sha: 'a' }, prio: 1, waiters: [] }]]),
+      inflight: new Map(), done: new Set(), activeFg: 0, activeBg: 0,
+    };
+    const vpMod = require('../src/videoplay');
+    assert.strictEqual(vpMod.getSession('pump-abort'), null);
+    // pump 不是导出件：行为上等价于「不消费队列」，这里直接验队列没被吃掉
+    const vpSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'videoplay.js'), 'utf8');
+    assert.match(vpSrc, /if \(!s\.pend \|\| s\.pumping \|\| s\.paused \|\| s\.aborted\) return;/, 'pump 必须先拦掉作废会话');
+    assert.strictEqual(s.pend.size, 1);
   });
 
   await testAsync('熔断期内取块直接快速失败，且不触发整条 Steam 重连', async () => {

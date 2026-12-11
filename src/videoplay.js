@@ -880,7 +880,7 @@ function takeJob(s, prio) {
 }
 
 function pump(s) {
-  if (!s.pend || s.pumping || s.paused) return;
+  if (!s.pend || s.pumping || s.paused || s.aborted) return;
   s.pumping = true;
   try {
     while (s.pend.size) {
@@ -1014,9 +1014,18 @@ function prefetch(s, from, n, prio) {
   pump(s);
 }
 
+/**
+ * 会话是否还活着。
+ * 流结束后的补齐是用定时器排的，等它到点时用户可能已经关掉播放页、会话被 sweep 收掉，
+ * 这时再去排块会重新 open 一个已关闭的文件句柄、把没人要的块继续下下来。
+ */
+function sessionAlive(s) {
+  return !!s && !s.aborted && sessions.get(s.id) === s;
+}
+
 /** 安静一会儿之后再补整份缓存：播放流一结束就有机会接着补，不用等 5 分钟的 sweep */
 function scheduleBgCatchup(s, delay) {
-  if (s.paused || s.bgTimer) return;
+  if (s.paused || s.bgTimer || !sessionAlive(s)) return;
   s.bgTimer = setTimeout(() => {
     s.bgTimer = null;
     enqueueFullCache(s);
@@ -1032,7 +1041,7 @@ function scheduleBgCatchup(s, delay) {
  * 的下载 + 解密 + sha1 全压到同一核，CPU 打满、发热、还抢播放器的带宽。
  */
 function enqueueFullCache(s) {
-  if (s.paused) return;
+  if (s.paused || !sessionAlive(s)) return;
   if (!s.pend || !s.chunks.length || s.complete || !s.client || !s.servers) return;
   // 有流在跑就别排：等它结束（serveMedia 的 finally 会重新叫一次）
   if (s.streams > 0) return;
@@ -1413,6 +1422,10 @@ async function serveMedia(id, req, res) {
   // 播放时 CPU 高但解码器是硬解，锅就在这条链路上，而不是没走 GPU。
   // 每个会话只记前 4 条，避免刷屏。
   const cpu0 = process.cpuUsage();
+  // 计数在请求开始时就定下来：noteDone 跑在 finish/close 上，那时 finally 可能已经把
+  // s.streams 减回去了，现读会把「两条并发」误判成「一条」
+  s.streams = (s.streams || 0) + 1;
+  const concurrent = s.streams > 1;
   let doneLogged = false;
   const noteDone = () => {
     if (doneLogged) return;
@@ -1422,13 +1435,12 @@ async function serveMedia(id, req, res) {
     const d = process.cpuUsage(cpu0);
     // 进程 CPU 是整进程口径：同时还有别的 Range 在跑时两条会互相叠加（读数偏大），
     // 标出来，免得把并发重叠当成单条流的开销。
-    const shared = (s.streams || 0) > 1 ? '（含并发流，读数偏大）' : '';
+    const shared = concurrent ? '（含并发流，读数偏大）' : '';
     s.log(`Range ${start}-${end} 完成 ${Date.now() - t0}ms，进程 CPU ${Math.round((d.user + d.system) / 1000)}ms${shared}`);
   };
   res.on('finish', noteDone);
   res.on('close', noteDone);
 
-  s.streams = (s.streams || 0) + 1;
   try {
     if (s.complete) {
       const rs = fs.createReadStream(s.filePath, { start, end });
@@ -2131,5 +2143,10 @@ module.exports = {
   prepareFaststart, manifestCheckDue,
   // 播放取流的策略件（测试用）：后台补齐闸门、令牌桶、退避、熔断
   enqueueFullCache, bgBudget, retryDelay, noteChunkFail, noteChunkOk, downloadChunk,
+  // 测试专用：把假会话挂进 sessions，才能验证「会话还活着才排块」这条闸
+  _registerTestSession(s) {
+    sessions.set(String(s.id), s);
+    return () => { if (sessions.get(String(s.id)) === s) sessions.delete(String(s.id)); };
+  },
   CHUNK_RETRY, RETRY_BASE_MS, RETRY_MAX_MS, BG_IDLE_MS, BG_RATE_BPS, NET_COOL_MS,
 };
