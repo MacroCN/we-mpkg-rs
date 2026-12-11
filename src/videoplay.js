@@ -12,8 +12,9 @@
  * 缓存策略（弱网优先，2.5.3 起）：
  *   1. 播放要的块走前台（FG_LANES 路并行），并且往后预读 READAHEAD_CHUNKS 块，
  *      拖动后一次预取 SEEK_AHEAD_CHUNKS 块 —— 把「一块一个 RTT」的串行等待摊平。
- *   2. 会话一就绪就把整个文件剩下的块排进后台队列（BG_LANES 路），
- *      播一遍的同时就攒成完整文件；没播完的部分也会在后台继续补齐。
+ *   2. 播完（流安静 8 秒）之后才把剩下的块排进后台队列（BG_LANES 路，限速 4MB/s），
+ *      慢慢补成完整文件；播放期间不做全量预取 —— 几 GB 的高码率视频一边播一边全量下载，
+ *      会把解密 + sha1 + 回填全压到同一核上（真机实测「进程 CPU ≈ 墙钟」）。
  *   3. 没下完的会话在没进展时才回收：sweep 看到这一轮一个块都没补上就记一轮，
  *      连续 STALL_ROUNDS 轮（约 15 分钟）仍无进展就关会话（条目被删、权限丢失、
  *      depot 密钥永久不可用这类「永远补不完」的情况不再无限重排）。
@@ -48,6 +49,19 @@ const CHUNK_RETRY = 4;         // 单块失败换节点的次数（弱网丢包�
 const CHUNK_TIMEOUT_MS = 12 * 1000; // 单块超过这么久没回就当节点卡住，换一个重试
 const READAHEAD_CHUNKS = 10;   // 播到某块时往后预取多少块（≈10MB，够一次解码窗口）
 const SEEK_AHEAD_CHUNKS = 32;  // 拖动进度条后一次预取多少块，大文件少回跳
+// 后台全量缓存的闸门与限速。
+// 之前会话一就绪就把整份排进后台，遇上 4K60 / 85Mbps 这种（实测 2.94GB）文件，
+// 播一次等于把整份下载 + 解密 + sha1 + 回填全压在同一核上：真机上「进程 CPU ≈ 墙钟」，
+// 而解码器其实在硬解、帧率满 60。所以播放期间只保留 streamRange 的定长预读，
+// 等这条流安静 BG_IDLE_MS 之后才继续整份补齐，并且限速 BG_RATE_BPS。
+const BG_IDLE_MS = 8 * 1000;        // 播放请求静默这么久才恢复后台补齐
+const BG_RATE_BPS = 4 * 1024 * 1024; // 后台补齐的吞吐上限（4MB/s，够把没播的部分慢慢补完）
+const BG_BURST_BYTES = BG_RATE_BPS * 2; // 突发额度：最多攒 2 秒的量，别一开闸就整批冲出去
+const RETRY_BASE_MS = 600;          // 单块失败后的退避基数（翻倍递增）
+const RETRY_MAX_MS = 5 * 1000;
+const NET_FAIL_WINDOW_MS = 20 * 1000; // 这个窗口内连续失败…
+const NET_FAIL_LIMIT = 6;             // …攒够这么多次就认定网络断了
+const NET_COOL_MS = 10 * 1000;        // 熔断冷却：这段时间取块直接快速失败，别原地重连烧 CPU
 const IDLE_CLOSE_MS = 20 * 60 * 1000; // 会话闲置这么久就关文件句柄（磁盘状态留着；没下完的不算闲置）
 const STALL_ROUNDS = 3;         // 连续几轮 sweep 一块都没补上就判定「永久补不完」，约 15 分钟
 const SWEEP_MS = 5 * 60 * 1000;
@@ -416,6 +430,30 @@ function parseRange(header, size) {
 
 function mimeOf(fileRel) {
   return MIME[path.extname(String(fileRel || '').toLowerCase())] || 'video/mp4';
+}
+
+/** 退避用：第 n 次失败后等多久（600ms 起翻倍，封顶 5s） */
+function retryDelay(n) {
+  return Math.min(RETRY_MAX_MS, RETRY_BASE_MS * Math.pow(2, Math.max(0, n - 1)));
+}
+
+/**
+ * 取块成败的计数：短时间连续失败说明整条链路（加速器/节点）已经不通，
+ * 这时再让 8 路并发一块块去撞超时只会白烧 CPU，先熔断 NET_COOL_MS。
+ */
+function noteChunkOk(s) {
+  s.failWin = null;
+}
+
+function noteChunkFail(s) {
+  const now = Date.now();
+  if (!s.failWin || now - s.failWin.t > NET_FAIL_WINDOW_MS) s.failWin = { t: now, n: 0 };
+  s.failWin.n += 1;
+  if (s.failWin.n < NET_FAIL_LIMIT) return;
+  if (now < (s.netCoolUntil || 0)) return;
+  s.failWin.n = 0;
+  s.netCoolUntil = now + NET_COOL_MS;
+  if (s.log) s.log(`网络连续失败 ${NET_FAIL_LIMIT} 次，暂停取块 ${Math.round(NET_COOL_MS / 1000)} 秒`);
 }
 
 /** 分块的 sha1（manifest 里给的就是 sha1，40 位 hex） */
@@ -848,13 +886,45 @@ function pump(s) {
     while (s.pend.size) {
       if (s.activeFg + s.activeBg >= CHUNK_CONCURRENCY) break;
       let job = s.activeFg < FG_LANES ? takeJob(s, 1) : null;
-      if (!job && s.activeBg < BG_LANES) job = takeJob(s, 0);
+      if (!job && s.activeBg < BG_LANES) {
+        job = takeJob(s, 0);
+        // 后台补缓存限速：预算不够就先放回队列，等额度攒够再开（避免大文件把带宽和 CPU 一起拉满）
+        if (job) {
+          const wait = bgBudget(s, job.chunk.size);
+          if (wait > 0) {
+            s.pend.set(String(job.chunk.offset), job);
+            schedulePump(s, wait);
+            break;
+          }
+        }
+      }
       if (!job) break;
       runJob(s, job);
     }
   } finally {
     s.pumping = false;
   }
+}
+
+/** 令牌桶：返回还需要等多少毫秒（额度够用时扣掉并返回 0） */
+function bgBudget(s, bytes) {
+  const now = Date.now();
+  if (!s.bgBucket) s.bgBucket = { t: now, bytes: BG_BURST_BYTES };
+  const b = s.bgBucket;
+  b.bytes = Math.min(BG_BURST_BYTES, b.bytes + ((now - b.t) / 1000) * BG_RATE_BPS);
+  b.t = now;
+  const need = bytes || 0;
+  if (b.bytes >= need) { b.bytes -= need; return 0; }
+  return Math.ceil(((need - b.bytes) / BG_RATE_BPS) * 1000);
+}
+
+function schedulePump(s, ms) {
+  if (s.pumpTimer || s.paused) return;
+  s.pumpTimer = setTimeout(() => {
+    s.pumpTimer = null;
+    pump(s);
+  }, Math.max(20, ms));
+  if (s.pumpTimer.unref) s.pumpTimer.unref();
 }
 
 function runJob(s, job) {
@@ -892,11 +962,13 @@ function runJob(s, job) {
         s.pend.clear();
       }
       saveSoon(s);
+      noteChunkOk(s);
       settleJob(job, null);
     })
     .catch((e) => {
       // 记下原因：sweep 判定「永久补不完」时要把它写进播放页日志，别只留一句「未知」
       s.lastError = e && e.message ? e.message : String(e);
+      noteChunkFail(s);
       settleJob(job, e);
     })
     .finally(() => {
@@ -942,10 +1014,33 @@ function prefetch(s, from, n, prio) {
   pump(s);
 }
 
-/** 把整个文件剩下的块全排进后台队列：播一遍就攒成完整缓存，下次不用联网 */
+/** 安静一会儿之后再补整份缓存：播放流一结束就有机会接着补，不用等 5 分钟的 sweep */
+function scheduleBgCatchup(s, delay) {
+  if (s.paused || s.bgTimer) return;
+  s.bgTimer = setTimeout(() => {
+    s.bgTimer = null;
+    enqueueFullCache(s);
+  }, Math.max(50, delay == null ? BG_IDLE_MS : delay));
+  if (s.bgTimer.unref) s.bgTimer.unref();
+}
+
+/**
+ * 把整个文件剩下的块排进后台队列：播一遍就攒成完整缓存，下次不用联网。
+ *
+ * 只在播放流安静下来之后才排（BG_IDLE_MS）。播放期间的按需块由 streamRange 的
+ * READAHEAD / SEEK_AHEAD 覆盖，再并上一路全量会把大文件（几 GB 的高码率视频）
+ * 的下载 + 解密 + sha1 全压到同一核，CPU 打满、发热、还抢播放器的带宽。
+ */
 function enqueueFullCache(s) {
   if (s.paused) return;
   if (!s.pend || !s.chunks.length || s.complete || !s.client || !s.servers) return;
+  // 有流在跑就别排：等它结束（serveMedia 的 finally 会重新叫一次）
+  if (s.streams > 0) return;
+  const quiet = Date.now() - (s.lastStreamAt || 0);
+  if (quiet < BG_IDLE_MS) {
+    scheduleBgCatchup(s, BG_IDLE_MS - quiet);
+    return;
+  }
   for (const c of s.chunks) {
     const key = String(c.offset);
     if (s.done.has(key) || s.pend.has(key) || (s.inflight && s.inflight.has(key))) continue;
@@ -1011,12 +1106,29 @@ function chunkOnce(s, chunk) {
   const steamjs = require('./steamjs');
   const cdn = require('./cdn');
   return new Promise((resolve, reject) => {
+    // 熔断：刚判定「网络拉不通」就别再一块一块地原地重连，
+    // 直接快速失败，让播放器过几秒再来 —— 比连开几十条超时重连省 CPU 得多。
+    const cool = (s.netCoolUntil || 0) - Date.now();
+    if (cool > 0) {
+      const e = new Error(`当前网络拉不到分块（连续失败，${Math.ceil(cool / 1000)} 秒后重试）`);
+      // 标记：这不是「连接半死」，别让 downloadChunk 再去整条重连一次（那要等 30 秒）
+      e.code = 'NET_COOL';
+      reject(e);
+      return;
+    }
     let tries = 0;
     let sameNode = 0;
     let timer = null;
     let lastErr = null;
     const clear = () => { if (timer) { clearTimeout(timer); timer = null; } };
-    const attempt = () => {
+    // 重试用同一条 timer 槽：delay>0 时先等退避，再真正发请求
+    const attempt = (delay) => {
+      if (delay > 0) {
+        clear();
+        timer = setTimeout(() => { timer = null; attempt(0); }, delay);
+        if (timer.unref) timer.unref();
+        return;
+      }
       const server = s.picker && s.picker.next();
       if (!server) { clear(); return reject(lastErr || new Error('没有可用的内容服务器')); }
       dropIdleIfStale();
@@ -1029,7 +1141,7 @@ function chunkOnce(s, chunk) {
         // 弱网下长时间没回音 = 这个节点走不通，换一个接着来
         if (s.picker) s.picker.fail(server, `timeout ${CHUNK_TIMEOUT_MS}ms`);
         tries += 1;
-        if (tries < CHUNK_RETRY) return attempt();
+        if (tries < CHUNK_RETRY) return attempt(retryDelay(tries));
         reject(new Error('内容分块下载超时（当前网络太慢）'));
       }, CHUNK_TIMEOUT_MS);
       s.client.downloadChunk(steamjs.APP_ID, steamjs.DEPOT_ID, chunk.sha, server, (err, data) => {
@@ -1042,25 +1154,27 @@ function chunkOnce(s, chunk) {
           resolve(data);
           return;
         }
-        // 连接被对端回收：节点没问题，清掉闲置连接原地再来一次，别把它判死
-        if (err && staleSocketError(err) && sameNode < 3) {
+        // 连接被对端回收：节点没问题，清掉闲置连接再来一次，别把它判死。
+        // 同一块最多原地重连 2 次，并且要退避一下 —— 之前是立刻重试 3 次，
+        // 8 路并发 × 多块同时命中死连接时就是一场重连风暴（诊断包里几十条
+        // 「cache*-tyo3 连接已失效（Request timed out）」就是这么刷出来的）。
+        if (err && staleSocketError(err) && sameNode < 2) {
           sameNode += 1;
-          tries += 0;
           if (s.log) s.log(`分块重连：${server.Host || '?'} 连接已失效（${err.message}），重建连接重试`);
-          return attempt();
+          return attempt(RETRY_BASE_MS * sameNode);
         }
         lastErr = err || new Error('内容分块校验失败（CDN 返回的数据不完整）');
         if (s.log) s.log(`分块重试：${server.Host || '?'} 失败（${lastErr.message}），换下一台节点`);
         // 数据对不上 sha 也算这台节点这一轮不行
         if (s.picker) s.picker.fail(server, lastErr.message);
         tries += 1;
-        if (tries < CHUNK_RETRY) return attempt();
+        if (tries < CHUNK_RETRY) return attempt(retryDelay(tries));
         if (s.log) s.log(`分块彻底失败：${lastErr && lastErr.message}${lastErr && lastErr.eresult !== undefined ? ' EResult=' + lastErr.eresult : ''}`);
         diagnose(s).catch(() => {});
         reject(lastErr);
       });
     };
-    attempt();
+    attempt(0);
   });
 }
 
@@ -1091,6 +1205,8 @@ async function resetClientForPlayback(s) {
 
 function downloadChunk(s, chunk) {
   return chunkOnce(s, chunk).catch(async (e) => {
+    // 熔断期内的快速失败不是连接问题：直接抛，别为它重连整条 Steam（30 秒白等）
+    if (e && e.code === 'NET_COOL') throw e;
     // CM 连接「半死」只会回 eresult（"Fail"），这里给一次重连补救的机会
     if (s.clientReset) {
       if (s.resetPending) { try { await s.resetPending; } catch { /* ignore */ } }
@@ -1128,9 +1244,12 @@ async function streamRange(s, res, start, end, isClosed, onFirstByte) {
   let first = true;
   const expect = end - start + 1;
   let idx = chunkIndexAt(s.chunks, start);
+  // 这条流还活着：后台整份缓存要让路（见 enqueueFullCache 的安静判定）
+  s.lastStreamAt = Date.now();
   // 开门就把一批块排上：第一块还在路上时，后面几块已经在并行下载
   prefetch(s, idx, SEEK_AHEAD_CHUNKS, 1);
   while (pos <= end && !isClosed()) {
+    s.lastStreamAt = Date.now();
     const c = s.chunks[idx];
     if (!c) break;
     const key = String(c.offset);
@@ -1301,11 +1420,15 @@ async function serveMedia(id, req, res) {
     if (!s.log || (s.diagReq || 0) >= 4) return;
     s.diagReq = (s.diagReq || 0) + 1;
     const d = process.cpuUsage(cpu0);
-    s.log(`Range ${start}-${end} 完成 ${Date.now() - t0}ms，进程 CPU ${Math.round((d.user + d.system) / 1000)}ms`);
+    // 进程 CPU 是整进程口径：同时还有别的 Range 在跑时两条会互相叠加（读数偏大），
+    // 标出来，免得把并发重叠当成单条流的开销。
+    const shared = (s.streams || 0) > 1 ? '（含并发流，读数偏大）' : '';
+    s.log(`Range ${start}-${end} 完成 ${Date.now() - t0}ms，进程 CPU ${Math.round((d.user + d.system) / 1000)}ms${shared}`);
   };
   res.on('finish', noteDone);
   res.on('close', noteDone);
 
+  s.streams = (s.streams || 0) + 1;
   try {
     if (s.complete) {
       const rs = fs.createReadStream(s.filePath, { start, end });
@@ -1319,12 +1442,24 @@ async function serveMedia(id, req, res) {
     if (!closed) res.end();
   } catch (e) {
     s.lastError = e && e.message ? e.message : String(e);
-    if (s.log) s.log(`拉流失败：${s.lastError}`);
-    if (s.diag) s.diag.push(`拉流失败：${s.lastError}`);
+    // 熔断期间播放器会每隔一两秒重试一次，同样的原因只记一遍，别把 node.log 刷满
+    const nowMs = Date.now();
+    const last = s.failLog;
+    const dup = last && last.msg === s.lastError && nowMs - last.at < 5000;
+    if (!dup) {
+      s.failLog = { msg: s.lastError, at: nowMs };
+      if (s.log) s.log(`拉流失败：${s.lastError}`);
+      if (s.diag) s.diag.push(`拉流失败：${s.lastError}`);
+    }
     // 分块失败时只能断开：浏览器会按原 Range 重试，换个节点接着来
     if (!closed) {
       try { res.destroy(); } catch { /* ignore */ }
     }
+  } finally {
+    s.streams = Math.max(0, (s.streams || 1) - 1);
+    s.lastStreamAt = Date.now();
+    // 这条流结束（播完、拖走、或客户端断开）：安静 8 秒后接着把整份补齐
+    if (!s.complete) scheduleBgCatchup(s);
   }
 }
 
@@ -1704,6 +1839,8 @@ async function closeSession(s) {
   s.aborted = true;
   cancelAudioJob(s.id);
   if (s.fh) { try { await s.fh.close(); } catch { /* ignore */ } s.fh = null; }
+  if (s.bgTimer) { clearTimeout(s.bgTimer); s.bgTimer = null; }
+  if (s.pumpTimer) { clearTimeout(s.pumpTimer); s.pumpTimer = null; }
   if (s.saveTimer) { clearTimeout(s.saveTimer); s.saveTimer = null; writeMetaNow(s); }
 }
 
@@ -1910,6 +2047,9 @@ function pauseSession(id) {
   if (!s) return false;
   s.paused = true;
   if (s.pend) s.pend.clear();
+  // 定时器也要停：暂停期间不该再被定时唤醒去排队
+  if (s.bgTimer) { clearTimeout(s.bgTimer); s.bgTimer = null; }
+  if (s.pumpTimer) { clearTimeout(s.pumpTimer); s.pumpTimer = null; }
   // 页面关了，这次「固定播放源」的会话结束：下次打开重新按当时的文件情况选源
   s.serveMode = '';
   s.reqLog = 0;
@@ -1989,4 +2129,7 @@ module.exports = {
   // 给测试用的内部件：副本作废、终态判定
   setupFromFile, invalidateFaststart, dropFaststartState, markFaststartFail, canRetryFaststart, faststartStatus,
   prepareFaststart, manifestCheckDue,
+  // 播放取流的策略件（测试用）：后台补齐闸门、令牌桶、退避、熔断
+  enqueueFullCache, bgBudget, retryDelay, noteChunkFail, noteChunkOk, downloadChunk,
+  CHUNK_RETRY, RETRY_BASE_MS, RETRY_MAX_MS, BG_IDLE_MS, BG_RATE_BPS, NET_COOL_MS,
 };

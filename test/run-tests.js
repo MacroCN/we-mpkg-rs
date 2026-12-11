@@ -4400,6 +4400,91 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     }
   });
 
+  console.log('\n[20] 视频播放：后台补齐让路播放、取块退避与熔断');
+
+  test('单块失败退避：600ms 起翻倍，封顶 5s', () => {
+    assert.strictEqual(vp.retryDelay(1), 600);
+    assert.strictEqual(vp.retryDelay(2), 1200);
+    assert.strictEqual(vp.retryDelay(3), 2400);
+    assert.strictEqual(vp.retryDelay(4), 4800);
+    assert.strictEqual(vp.retryDelay(9), 5000, '不能无限翻倍');
+    assert.strictEqual(vp.retryDelay(0), 600, '脏输入也不能返回负数/NaN');
+  });
+
+  test('后台补齐令牌桶：先给一笔突发额度，用完要按 4MB/s 排队', () => {
+    const s = {};
+    assert.strictEqual(vp.bgBudget(s, 1024 * 1024), 0, '满桶时 1MB 立即可取');
+    // 桶只有 2 秒额度（8MB），连续取到耗尽后必须给出等待时间
+    let waited = 0;
+    let paused = false;
+    for (let i = 0; i < 20; i++) {
+      const w = vp.bgBudget(s, 1024 * 1024);
+      if (w > 0) { waited = w; paused = true; break; }
+    }
+    assert.strictEqual(paused, true, '额度耗尽后必须要求等待');
+    assert.ok(waited > 0 && waited <= 1000, `等待应在一秒量级（实际 ${waited}ms）`);
+    // 超额请求不能扣额度：同一笔需求反复问，等待时间不应越问越大
+    const again = vp.bgBudget(s, 1024 * 1024);
+    assert.ok(again <= waited, '等待期间重复询问不该把额度越扣越少');
+  });
+
+  test('播放流还活着时不做整份预取，只排定时器；安静之后才把剩余块排上', () => {
+    const mk = (idleMs) => {
+      const s = {
+        id: 'bg-1', paused: false, complete: false,
+        client: {}, servers: [{}],
+        pend: new Map(), inflight: new Map(), done: new Set(),
+        chunks: [
+          { offset: 0, size: 10, sha: 'a' },
+          { offset: 10, size: 10, sha: 'b' },
+        ],
+        lastStreamAt: Date.now() - idleMs,
+      };
+      return s;
+    };
+    const busy = mk(0);
+    busy.pumping = true; // 别让 pump 真去发请求：这里只验排队行为
+    vp.enqueueFullCache(busy);
+    assert.strictEqual(busy.pend.size, 0, '播放中不能把整份排进后台队列');
+    assert.ok(busy.bgTimer, '应排一个「安静之后再补」的定时器');
+    clearTimeout(busy.bgTimer);
+
+    const quiet = mk(vp.BG_IDLE_MS + 1000);
+    quiet.pumping = true;
+    vp.enqueueFullCache(quiet);
+    assert.strictEqual(quiet.pend.size, 2, '安静之后应把剩余块全部排上');
+    assert.strictEqual(quiet.pend.get('0').prio, 0, '后台补齐必须是低优先级，播放来了能让位');
+    assert.strictEqual(quiet.bgTimer, undefined, '已经开始排队就不该再挂定时器');
+  });
+
+  test('连续失败攒到阈值才熔断，成功后清零', () => {
+    const s = { log() {} };
+    for (let i = 0; i < 5; i++) vp.noteChunkFail(s);
+    assert.ok(!s.netCoolUntil, '没到阈值不能熔断（偶发单块失败不该拦住播放）');
+    vp.noteChunkFail(s);
+    assert.ok(s.netCoolUntil > Date.now(), '第 6 次失败应进入冷却');
+    const s2 = { log() {} };
+    vp.noteChunkFail(s2); vp.noteChunkFail(s2);
+    vp.noteChunkOk(s2);
+    for (let i = 0; i < 5; i++) vp.noteChunkFail(s2);
+    assert.ok(!s2.netCoolUntil, '中间成功过就要重新计数');
+  });
+
+  await testAsync('熔断期内取块直接快速失败，且不触发整条 Steam 重连', async () => {
+    const s = {
+      id: 'cool-1',
+      netCoolUntil: Date.now() + 8000,
+      clientReset: false,
+      log: () => {},
+      chunks: [{ offset: 0, size: 1, sha: 'a'.repeat(40) }],
+    };
+    await assert.rejects(
+      () => vp.downloadChunk(s, s.chunks[0]),
+      (e) => e && e.code === 'NET_COOL' && /秒后重试/.test(e.message),
+    );
+    assert.strictEqual(s.clientReset, false, '熔断失败不是连接问题，不能标记成需要重连');
+  });
+
   console.log(`\n结果: ${passed} 通过 / ${failed} 失败${skipped ? ` / ${skipped} 跳过` : ''}`);
   if (failed) {
     for (const f of failures) console.error(`\n失败: ${f.name}\n${f.error.stack}`);
