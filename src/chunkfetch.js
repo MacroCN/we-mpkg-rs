@@ -217,10 +217,19 @@ function fetchEncrypted({ depotID, sha, server, token = '', idleTimeoutMs = IDLE
 }
 
 // ---- 取回并解好一块 ----
-/** 默认解码：AES 解密 → 解压 → sha1 校验（与 steam-user 的 downloadChunk 等效） */
-async function defaultDecode(enc, key, sha) {
+const hr = () => Number(process.hrtime.bigint()) / 1e6;
+
+/**
+ * 默认解码：AES 解密 → 解压 → sha1 校验（与 steam-user 的 downloadChunk 等效）。
+ * `timing` 由调用方传入，用来把三段各自的耗时分开记账（哪个阶段贵一眼能看出来）。
+ */
+async function defaultDecode(enc, key, sha, timing) {
+  const t = timing || {};
+  const t0 = hr();
   const plain = SteamCrypto.symmetricDecrypt(enc, key);
+  const t1 = hr();
   const out = await unzip(plain);
+  const t2 = hr();
   if (/^[0-9a-f]{40}$/.test(sha)) {
     const got = crypto.createHash('sha1').update(out).digest('hex');
     if (got !== sha) {
@@ -229,6 +238,9 @@ async function defaultDecode(enc, key, sha) {
       throw e;
     }
   }
+  t.aes = (t.aes || 0) + (t1 - t0);
+  t.zstd = (t.zstd || 0) + (t2 - t1);
+  t.sha = (t.sha || 0) + (hr() - t2);
   return out;
 }
 
@@ -260,28 +272,39 @@ async function fetchAndDecode(client, { appID, depotID, sha, server, timeoutMs =
   const enc = await fetchImpl({
     depotID, sha, server: srv, token, idleTimeoutMs: timeoutMs,
   });
-  // 统计「主线程被解码占住多久」：可解码是同步跑在调用方线程上的，
+  // 统计「主线程被解码占住多久」：解密/解压/校验是跑在调用方线程上的，
   // 这段时间里本机 API 一个请求都处理不了 —— 界面切页要等就是这个原因。
-  const t0 = process.hrtime.bigint();
-  const out = await decodeImpl(enc, key, sha);
-  noteDecode(out.length, Number(process.hrtime.bigint() - t0) / 1e6);
+  const t0 = hr();
+  const timing = {};
+  const out = await decodeImpl(enc, key, sha, timing);
+  noteDecode(out.length, hr() - t0, timing);
   return out;
 }
 
-// 解码开销统计：每 512 MB 往日志里落一行，诊断包里能直接对比改前改后
-const decStats = { bytes: 0, ms: 0, chunks: 0 };
-const DEC_LOG_BYTES = 512 * 1024 * 1024;
+// 解码开销统计：每 64 MB 往日志里落一行，诊断包里能直接对比改前改后
+// （用 64 MB 而不是 512 MB：真机上一个 3 GB 的条目卡住时，要能马上看到数）
+const decStats = { bytes: 0, ms: 0, chunks: 0, aesMs: 0, zstdMs: 0, shaMs: 0 };
+const DEC_LOG_BYTES = 64 * 1024 * 1024;
 
-function noteDecode(bytes, ms) {
+function noteDecode(bytes, ms, stages = {}) {
   decStats.bytes += bytes || 0;
   decStats.ms += ms || 0;
   decStats.chunks += 1;
+  decStats.aesMs += stages.aes || 0;
+  decStats.zstdMs += stages.zstd || 0;
+  decStats.shaMs += stages.sha || 0;
   if (decStats.bytes < DEC_LOG_BYTES) return;
   const mb = decStats.bytes / 1048576;
-  console.log(`  分块解码：${decStats.chunks} 块 / ${mb.toFixed(0)} MB，主线程占用 ${(decStats.ms / 1000).toFixed(1)} s（${(decStats.ms / mb).toFixed(1)} ms/MB）`);
+  const per = (v) => (v / mb).toFixed(1);
+  console.log(`  分块解码：${decStats.chunks} 块 / ${mb.toFixed(0)} MB，`
+    + `主线程占用 ${(decStats.ms / 1000).toFixed(1)} s（${(decStats.ms / mb).toFixed(1)} ms/MB：`
+    + `解密 ${per(decStats.aesMs)} / 解压 ${per(decStats.zstdMs)} / sha1 ${per(decStats.shaMs)}）`);
   decStats.bytes = 0;
   decStats.ms = 0;
   decStats.chunks = 0;
+  decStats.aesMs = 0;
+  decStats.zstdMs = 0;
+  decStats.shaMs = 0;
 }
 
 /** 解码统计快照（测试与诊断用） */
@@ -305,7 +328,11 @@ function shouldFallback(e) {
  * 自动退回原来的实现跑一次并打一条日志 —— 宁可慢一点，也不要把下载彻底打断。
  */
 function install(client) {
-  if (!client || client.__fastChunk || typeof client.downloadChunk !== 'function') return client;
+  if (!client || client.__fastChunk) return client;
+  if (typeof client.downloadChunk !== 'function') {
+    console.log('  ⚠ 分块取数：未接管（client 上没有 downloadChunk，仍走 steam-user 的实现）');
+    return client;
+  }
   const orig = client.downloadChunk.bind(client);
   client.downloadChunk = function downloadChunk(appID, depotID, chunkSha, server, callback) {
     if (typeof server === 'function') { callback = server; server = null; }
@@ -326,6 +353,7 @@ function install(client) {
     return run.then((chunk) => ({ chunk }));
   };
   client.__fastChunk = true;
+  console.log('  分块取数：已接管（自建收包，预分配 Buffer + 复用 zstd 解码器）');
   return client;
 }
 

@@ -4993,6 +4993,26 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     // 直接验证快照结构，不依赖真实解码（真解码要 Steam 数据）
     assert.ok(typeof before.bytes === 'number' && typeof before.ms === 'number');
     assert.ok('chunks' in before);
+    // 三段分开记账：解密 / 解压 / sha1
+    for (const k of ['aesMs', 'zstdMs', 'shaMs']) {
+      assert.ok(k in before, `decodeStats 缺少 ${k}`);
+    }
+  });
+
+  await testAsync('线程 CPU 采样：能读到本进程的线程与名字', async () => {
+    const threadstat = require('../src/threadstat');
+    threadstat.stop();
+    threadstat.sample();                 // 建立基准
+    const t0 = Date.now();
+    while (Date.now() - t0 < 60) { /* 烧一点 CPU，让窗口里有增量 */ }
+    const s = threadstat.snapshot();
+    threadstat.stop();
+    assert.ok(Array.isArray(s.rows), 'rows 必须是数组');
+    assert.ok(typeof s.total === 'number');
+    if (s.rows.length) {
+      assert.ok(typeof s.rows[0].name === 'string' && s.rows[0].name.length > 0);
+      assert.ok(typeof s.rows[0].pct === 'number');
+    }
   });
 
 

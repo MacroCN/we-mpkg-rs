@@ -318,6 +318,14 @@ function refreshWebLogin() {
 const server = http.createServer(async (req, res) => {
   const u = new URL(req.url, 'http://localhost');
   const pn = u.pathname;
+  // 慢请求取证：界面「读取中…」到底卡多久、卡在哪个接口，看这条日志
+  if (pn.startsWith('/api/')) {
+    const t0 = Date.now();
+    res.on('finish', () => {
+      const ms = Date.now() - t0;
+      if (ms >= 1000) console.log(`  ⏱ ${req.method} ${pn} ${ms} ms`);
+    });
+  }
   try {
     if (guardRequest(req, res, u, pn)) return;
     // 启动探测：只证明端口通了，不带任何业务数据；不要求 token，否则 App 首次冷启动
@@ -1070,6 +1078,8 @@ function start(port = config.PORT, opts = {}) {
       console.log(`\n  we-mpkg 已启动: http://localhost:${port}`);
       console.log(`  node 冷启动: ${Math.round(process.uptime() * 1000)}ms（含 require 链与解包检查）`);
       deferredMaintenance();
+      // 线程级 CPU / 事件循环卡顿取证：下载大文件时界面要等，日志里能直接看出是谁在烧核
+      try { require('./threadstat').start(); } catch { /* 采集失败不影响服务 */ }
       // 端口已就绪后再同步设置 webLoginTask；这样手动测速也不会和预热并发建 CM 会话。
       startWarmup();
       if (!guard.isLoopbackHost(host)) {

@@ -1,0 +1,161 @@
+'use strict';
+/**
+ * 运行期开销取证：线程级 CPU + 事件循环卡顿。
+ *
+ * 用来回答「下载大文件时为什么界面要等、为什么只有一个核在烧」：
+ *   1) 按线程统计 CPU（/proc/self/task/<tid>/stat + comm）：node-main 烧的，
+ *      还是 Compose/渲染线程烧的；
+ *   2) 事件循环卡顿：node-main 被同步活儿占住的真实时长，也就是 /api 无法响应的时长。
+ *
+ * 只有整个进程在窗口内忙到一定程度才落一行，空闲时完全不占日志。
+ * 采样本身是读几个 /proc 小文件，开销可以忽略。
+ */
+
+const fs = require('fs');
+
+const USER_HZ = 100;          // Android/Linux 默认
+const SAMPLE_MS = 10000;      // 采样窗口
+const BUSY_PCT = 40;          // 窗口内累计 ≥40% 单核才记一行
+const TOP_N = 6;
+const LAG_TICK_MS = 500;
+const LAG_WARN_MS = 1500;
+const LAG_LOG_LIMIT = 40;
+
+let timer = null;
+let prev = new Map();
+let lastAt = 0;
+let lagTimer = null;
+let lagExpect = 0;
+let lagLogged = 0;
+
+/**
+ * 同包的其它进程（装更新后旧进程没退干净时会出现两份 node 同时下载）。
+ * 只读 /proc/<pid>/cmdline，命中包名就算。返回 pid 列表。
+ */
+function siblings() {
+  const pkg = `${process.env.WE_MPKG_PKG || 'com.wempkg.rs.app'}`;
+  const out = [];
+  let pids;
+  try {
+    pids = fs.readdirSync('/proc');
+  } catch {
+    return out;
+  }
+  for (const pid of pids) {
+    if (!/^\d+$/.test(pid) || Number(pid) === process.pid) continue;
+    try {
+      const cmd = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8');
+      if (cmd.includes(pkg) && !cmd.includes('wempkg.js')) out.push(Number(pid));
+    } catch { /* 进程已退出或没权限 */ }
+  }
+  return out;
+}
+
+function readThreads() {
+  const out = new Map();
+  let tids;
+  try {
+    tids = fs.readdirSync('/proc/self/task');
+  } catch {
+    return out;
+  }
+  for (const tid of tids) {
+    try {
+      const st = fs.readFileSync(`/proc/self/task/${tid}/stat`, 'utf8');
+      const open = st.indexOf('(');
+      const close = st.lastIndexOf(')');
+      if (open < 0 || close < 0) continue;
+      const name = st.slice(open + 1, close);
+      const rest = st.slice(close + 2).split(' ');
+      // 第 14/15 个字段是 utime/stime；切掉 pid+comm 后下标从 state 起算
+      const ticks = (Number(rest[11]) || 0) + (Number(rest[12]) || 0);
+      out.set(String(tid), { name, ticks });
+    } catch { /* 线程刚好退出 */ }
+  }
+  return out;
+}
+
+/**
+ * 取一次窗口样本（不落日志，给测试用）。
+ * @returns {{total:number, rows:Array<{tid:string,name:string,pct:number}>}}
+ */
+function sample() {
+  const now = Date.now();
+  const cur = readThreads();
+  if (!cur.size) return { total: 0, rows: [] };
+  const dt = lastAt ? Math.max(0.2, (now - lastAt) / 1000) : SAMPLE_MS / 1000;
+  const rows = [];
+  for (const [tid, t] of cur) {
+    const p = prev.get(tid);
+    if (!p) continue;
+    const delta = t.ticks - p.ticks;
+    if (delta <= 0) continue;
+    rows.push({ tid, name: t.name, pct: Math.round((delta / USER_HZ) / dt * 100) });
+  }
+  prev = cur;
+  lastAt = now;
+  rows.sort((a, b) => b.pct - a.pct);
+  return { total: rows.reduce((s, r) => s + r.pct, 0), rows };
+}
+
+function tick() {
+  const s = sample();
+  if (s.total < BUSY_PCT) return;
+  const top = s.rows.slice(0, TOP_N)
+    .filter((r) => r.pct > 0)
+    .map((r) => `${r.name} ${r.pct}%`)
+    .join(' · ');
+  const sib = siblings();
+  const extra = sib.length ? `，同包另有 ${sib.length} 个进程（pid ${sib.slice(0, 3).join(',')}${sib.length > 3 ? '…' : ''}）` : '';
+  if (top) console.log(`  CPU 线程：${top}（合计 ${s.total}%${extra}）`);
+}
+
+/** 事件循环卡顿：能直接量出「/api 这段时间没法响应」 */
+function lagTick() {
+  const now = Date.now();
+  const lag = now - lagExpect;
+  lagExpect = now + LAG_TICK_MS;
+  if (lag <= LAG_WARN_MS) return;
+  if (lagLogged >= LAG_LOG_LIMIT) return;
+  lagLogged++;
+  console.log(`  ⚠ 事件循环卡顿 ${lag} ms（本机 API 在这段时间里无法响应）`
+    + (lagLogged === LAG_LOG_LIMIT ? '（后续同类不再记录）' : ''));
+}
+
+/** 启动采样（重复调用无副作用）；只在 serve 里调 */
+function start() {
+  // 第一次只建立基准，第二个窗口开始才有增量
+  prev = readThreads();
+  lastAt = Date.now();
+  // 装更新后旧进程还活着时，会出现两份 node 各下各的：先在这里明确报出来
+  const sib = siblings();
+  if (sib.length) {
+    console.log(`  ⚠ 同包另有 ${sib.length} 个进程在运行（pid ${sib.join(',')}）：`
+      + '装更新后旧进程没退干净时会出现两份 node 同时干活，请彻底结束应用后重开');
+  }
+  if (!timer) {
+    timer = setInterval(tick, SAMPLE_MS);
+    if (timer.unref) timer.unref();
+  }
+  if (!lagTimer) {
+    lagExpect = Date.now() + LAG_TICK_MS;
+    lagTimer = setInterval(lagTick, LAG_TICK_MS);
+    if (lagTimer.unref) lagTimer.unref();
+  }
+}
+
+function stop() {
+  if (timer) { clearInterval(timer); timer = null; }
+  if (lagTimer) { clearInterval(lagTimer); lagTimer = null; }
+  prev = new Map();
+  lastAt = 0;
+  lagLogged = 0;
+}
+
+/** 取一次原始快照（诊断/测试用，字段与日志同源） */
+function snapshot() {
+  const s = sample();
+  return { total: s.total, rows: s.rows.slice(0, 10), threads: s.rows.length };
+}
+
+module.exports = { start, stop, sample, snapshot, siblings };
