@@ -10,8 +10,8 @@
  * 真机上的表现就是「下一个大文件 = 一个大核满载、界面切页等半天」。
  *
  * 这里自己发请求：预分配 Buffer 直接拷、`Accept-Encoding: identity`、没有任何逐包回调。
- * 解密 / 解压 / sha1 留在调用方线程（原生 AES + 复用同一个 zstd 解码器），
- * 但省掉了字符串转换与重复拼接，开销降到原来的百分之几。
+ * 解密 / 解压 / sha1 默认整条链都在解码线程里（见 src/decodepool.js），主线程只收包与落盘；
+ * 线程起不来才退回本线程解，此时主线程占用仍比原实现低一个数量级。
  */
 
 const http = require('http');
@@ -20,9 +20,9 @@ const crypto = require('crypto');
 const zlib = require('zlib');
 const SteamCrypto = require('@doctormckay/steam-crypto');
 const CdnCompression = require('steam-user/components/cdn_compression');
-const ByteBuffer = require('bytebuffer');
 const { warnOnce } = require('./warn');
 const vzip = require('./vzip');
+const vzstd = require('./vzstd');
 
 const IDLE_TIMEOUT_MS = 10 * 1000;
 const KEY_TTL_MS = 10 * 60 * 1000;
@@ -47,46 +47,12 @@ function clearKeyCache() {
 }
 
 // ---- 解压 ----
-// Valve 的内容分块现在基本都是 VZstd。steam-user 的 unzip 每次 `new ZSTDDecoder()` 再 init()，
-// 等于每块都编译/实例化一遍 wasm；这里全进程复用一个实例。
-let zstdPromise = null;
-
-function zstdDecoder() {
-  if (!zstdPromise) {
-    const { ZSTDDecoder } = require('zstddec');
-    const d = new ZSTDDecoder();
-    zstdPromise = Promise.resolve(d.init()).then(() => d, (e) => {
-      zstdPromise = null;
-      throw e;
-    });
-  }
-  return zstdPromise;
-}
-
-/** 解开 Steam 的 VZstd 容器（布局见 steam-user 的 cdn_compression.js） */
-async function unzipZstd(data) {
-  const buffer = ByteBuffer.wrap(data, ByteBuffer.LITTLE_ENDIAN);
-  if (buffer.readUTF8String(4) !== 'VSZa') throw new Error('Zstd: 头部不符');
-  buffer.skip(4); // 压缩数据的 CRC，解压后还有一份，不重复校验
-  const compressed = buffer.slice(buffer.offset, buffer.limit - 15);
-  buffer.skip(compressed.remaining());
-  buffer.readUint32(); // 解压后的 CRC（sha1 已经兜底）
-  const size = buffer.readUint32();
-  buffer.skip(4);
-  if (buffer.readUTF8String(2) !== 'zsv') throw new Error('Zstd: 尾部不符');
-  if (!(size > 0) || size > 64 * 1024 * 1024) throw new Error(`Zstd: 解压长度异常（${size}）`);
-  const dec = await zstdDecoder();
-  const out = dec.decode(compressed.toBuffer(), size);
-  // decode 返回的是 wasm 堆里的视图，下次解码会被覆盖，必须拷出来
-  const buf = Buffer.from(out);
-  if (buf.length !== size) throw new Error(`Zstd: 解压长度不符（期望 ${size}，实际 ${buf.length}）`);
-  return buf;
-}
-
+// VZstd 与 VZip 各自的实现分在 ./vzstd 与 ./vzip：两个模块都只依赖自己需要的 wasm，
+// 解码线程可以单独 require，不用连带把 steam-user 的下载栈拉起来。
 async function unzip(data, opts) {
-  if (data.length >= 4 && data.toString('latin1', 0, 4) === 'VSZa') {
+  if (vzstd.isVzstd(data)) {
     try {
-      const out = await unzipZstd(data);
+      const out = await vzstd.unzipVzstd(data);
       fmtStats.vzstd++;
       return out;
     } catch (e) {
@@ -255,7 +221,7 @@ async function defaultDecode(enc, key, sha, timing) {
       // 主线程上确实做过的事：结构化克隆的收发拷贝（几百微秒级）
       t.ipc = (t.ipc || 0) + (Number(r.mainMs) || 0);
       if (r.out) {
-        // VZip：线程里已解好并算过 sha1，这里只比对
+        // VZip / VZstd：线程里已解到最终明文并算过 sha1，这里只比对
         if (wantSha && r.sha1 !== wantSha) {
           const e = new Error(`分块 hash 不一致：${wantSha.slice(0, 10)}…（得到 ${String(r.sha1).slice(0, 10)}…）`);
           e.badChunk = true;
@@ -263,7 +229,7 @@ async function defaultDecode(enc, key, sha, timing) {
         }
         return r.out;
       }
-      // 其它容器（VZstd / ZIP）：解密在线程里做完了，主线程只需解容器（本来只要 1~3 ms/MB），
+      // 只剩 ZIP 这类容器：解密在线程里做完了，主线程解容器（本来只要 1 ms/MB 量级），
       // 解完再按 plaintext 算 sha1 —— 线程里拿到的是压缩数据，那边算的校验和没法用。
       const t2 = hr();
       const out2 = await unzip(r.plain, { noPool: true });
@@ -385,7 +351,16 @@ function paceSleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
-/** 按预算让出时间片：超过本秒预算就睡到下一窗口，把 CPU 让给界面与其它进程 */
+/**
+ * 按预算让出时间片：超过本秒预算就睡到下一窗口，把 CPU 让给界面与其它进程。
+ *
+ * 记账必须是「减法」，不能睡完就清零：
+ *   1) 清零等于把这一秒多烧的账一笔勾销，长期实际占空比会高于设定值；
+ *   2) 下载是 4 路并发取块，每一路都会走到这里，各自清零会让预算实际放大到 2~3 倍
+ *      —— 表现就是「明明设了 300 ms/s，手机还是烫」；
+ *   3) 窗口起点也不能改成 now+wait，那样窗口边界会一直往后漂，永远进不了重置分支。
+ * 正确做法：睡眠只偿还「这一秒超出的部分」，窗口整体顺延 wait。
+ */
 async function paceDecode(costMs) {
   if (!paceOn || decodeBudgetMs <= 0) return;
   const now = Date.now();
@@ -396,11 +371,12 @@ async function paceDecode(costMs) {
   paceStats.used += costMs || 0;
   const over = paceStats.used - decodeBudgetMs;
   if (over <= 0) return;
-  const wait = Math.min(over, 1000);
+  // 欠账按整毫秒还，单次最多睡 1 s（更大的欠账留到下一轮继续还，避免长时间卡住一块）
+  const wait = Math.min(Math.ceil(over), 1000);
+  paceStats.used = over;        // 只扣掉已偿还的部分，欠账保留
+  paceStats.winStart += wait;   // 窗口整体顺延，边界不漂移
   paceStats.waitedMs += wait;
   paceStats.waits += 1;
-  paceStats.used = 0;
-  paceStats.winStart = Date.now() + wait;
   await paceSleep(wait);
 }
 
@@ -487,6 +463,21 @@ function shouldFallback(e) {
  * 兜底：我们自己拼的 URL / 解容器如果出了意料之外的问题（4xx、Zstd 解析报错），
  * 自动退回原来的实现跑一次并打一条日志 —— 宁可慢一点，也不要把下载彻底打断。
  */
+/**
+ * 线程池重建后（用户改了 decodeThreads）重算默认预算。
+ * 用户显式配了 decodeBudgetMs 就不动；没配时按「有没有池」给新默认值，
+ * 否则改完线程数还是按旧池的 600 / 300 在跑。
+ */
+function resetDefaultBudget() {
+  if (readBudgetFromSettings() !== null) return decodeBudgetMs;
+  let poolUp = false;
+  try { poolUp = require('./decodepool').available(); } catch { /* 起不来就按主线程算 */ }
+  decodeBudgetMs = poolUp ? 600 : 300;
+  paceStats.used = 0;
+  paceStats.winStart = 0;
+  return decodeBudgetMs;
+}
+
 /** settings.json 里的 decodeBudgetMs（毫秒 CPU/秒；0 = 不限速；null = 没配） */
 function readBudgetFromSettings() {
   try {
@@ -572,8 +563,8 @@ module.exports = {
   // 测试注入：整条解码链（解密 → 解压 → sha1），等价于 client.downloadChunk 的解码部分
   __decodeForTest: (enc, key, sha, timing) => defaultDecode(enc, key, sha, timing),
   // 解容器（VZstd / VZip）单独导出，测试可以直接喂真实容器字节
-  unzip, unzipZstd, unzipVzip: vzip.unzipVzip,
-  setDecodeBudget,
+  unzip, unzipZstd: vzstd.unzipVzstd, unzipVzip: vzip.unzipVzip,
+  setDecodeBudget, resetDefaultBudget,
   // 测试注入（生产代码不调用）
   __setFetchImpl: (fn) => { fetchImpl = fn || fetchEncrypted; },
   __setDecodeImpl: (fn) => { decodeImpl = fn || defaultDecode; },

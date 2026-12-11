@@ -404,7 +404,12 @@ const server = http.createServer(async (req, res) => {
               return json(res, 400, { ok: false, error: '解码线程数要在 1~8 之间' });
             }
             out.decodeThreads = configMod.writeSettings({ decodeThreads: Math.floor(n) }).decodeThreads;
-            try { require('./decodepool').shutdown(); } catch { /* ignore */ }
+            // 旧池先收掉，下一次 available() 会按新值重建；默认预算也要跟着按新池重算，
+            // 否则「3 条线程 → 1 条」之后还在按 600 ms/s 的额度解，反而更容易烫。
+            try {
+              require('./decodepool').shutdown();
+              out.decodeBudgetMs = require('./chunkfetch').resetDefaultBudget();
+            } catch { /* ignore */ }
           }
           if (body.githubMirrors !== undefined) {
             out.githubMirrors = configMod.setGithubMirrors(body.githubMirrors);

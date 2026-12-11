@@ -5121,6 +5121,58 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     assert.ok(bad && bad.badChunk === true, 'ZIP 分块的坏块也要被 sha1 拦住');
   });
 
+  await testAsync('VZstd：容器布局与官方实现一致，且能在线程里解到最终明文', async () => {
+    const crypto = require('crypto');
+    const SteamCrypto = require('@doctormckay/steam-crypto');
+    const vzstd = require('../src/vzstd');
+    const chunkfetch = require('../src/chunkfetch');
+
+    // 手工拼一个 zstd 帧（原始块 + 最后一块）：不引入编码器依赖也能造出合法容器
+    const raw = Buffer.from('vzstd raw-block payload 0123456789', 'utf8');
+    const frame = (() => {
+      const magic = Buffer.from([0x28, 0xb5, 0x2f, 0xfd]);
+      const fhd = Buffer.from([0x00]);   // 无内容长度 / 无字典 / 无校验
+      const wd = Buffer.from([0x00]);    // 窗口 1 KB，够放这条载荷
+      const bh = Buffer.alloc(3);
+      bh.writeUIntLE((raw.length << 3) | 1, 0, 3);
+      return Buffer.concat([magic, fhd, wd, bh, raw]);
+    })();
+    // VSZa | crc32(4) | 压缩流 | crc32(4) | 解压长度(4) | padding(4) | 'zsv'(3)
+    const head = Buffer.concat([Buffer.from('VSZa', 'latin1'), Buffer.alloc(4)]);
+    const tail = Buffer.alloc(15);
+    tail.writeUInt32LE(0, 0);
+    tail.writeUInt32LE(raw.length, 4);
+    tail.write('zsv', 12, 'latin1');
+    const container = Buffer.concat([head, frame, tail]);
+
+    assert.ok(vzstd.isVzstd(container), 'VSZa 头必须被识别为 VZstd');
+    assert.strictEqual(Buffer.compare(await vzstd.unzipVzstd(container), raw), 0, 'VZstd 解出来的内容不一致');
+
+    // 尾部标记是 3 字节 'zsv'：按 2 字节读会永远对不上，导致每块都静默退回 steam-user
+    const broken = Buffer.from(container);
+    broken.write('zsX', broken.length - 3, 'latin1');
+    let err = null;
+    try { await vzstd.unzipVzstd(broken); } catch (e) { err = e; }
+    assert.ok(err && /尾部不符/.test(err.message), '尾部标记不对时必须报错，而不是静默返回');
+
+    // 线程池可用时，VZstd 应当也在线程里解完（主线程只做 sha 比对）
+    let pool;
+    try { pool = require('../src/decodepool'); } catch { return; }
+    if (!pool.available()) return;
+    const key = crypto.randomBytes(32);
+    const sha = crypto.createHash('sha1').update(raw).digest('hex');
+    const before = pool.snapshot().ok;
+    const timing = {};
+    const out = await chunkfetch.__decodeForTest(SteamCrypto.symmetricEncrypt(container, key), key, sha, timing);
+    assert.strictEqual(Buffer.compare(out, raw), 0, 'VZstd 线程解出来的内容不一致');
+    assert.ok(pool.snapshot().ok > before, 'VZstd 应当由解码线程解（没有走线程说明又退回主线程了）');
+    assert.ok(timing.offMain > 0 && !timing.aes, '解密/解压都该记在 offMain 上');
+    // 坏块仍要拦住
+    let bad = null;
+    try { await chunkfetch.__decodeForTest(SteamCrypto.symmetricEncrypt(container, key), key, 'ef'.repeat(20), {}); } catch (e) { bad = e; }
+    assert.ok(bad && bad.badChunk === true, 'VZstd 的 sha 不符必须作为坏块抛出');
+  });
+
   await testAsync('解码线程：能起、能解，结果与同步解逐字节一致', async () => {
     let pool;
     try { pool = require('../src/decodepool'); } catch { return; }
@@ -5155,6 +5207,13 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     assert.ok(st.waits >= 1, '超预算后应当让出一次');
     assert.ok(st.waitedMs >= 20, `让出时间太短：${st.waitedMs} ms`);
     assert.ok(spent >= 20, `总耗时太短：${spent} ms`);
+
+    // 欠账不能被「睡一觉就清零」：否则 4 路并发时每次睡眠都免一次账，
+    // 实际占空比会放大到预算的 2~3 倍（真机上就是「设了 300 ms/s 还是烫」）
+    chunkfetch.setDecodeBudget(50);
+    await chunkfetch.__paceDecode(200);   // 一次烧掉 200 ms，应还账 150 ms
+    const debt = chunkfetch.decodeStats().pace.used;
+    assert.ok(debt >= 100, `超出的 CPU 应当作为欠账保留下来，实际只剩 ${debt} ms`);
 
     chunkfetch.setDecodeBudget(0);
     const t1 = Date.now();

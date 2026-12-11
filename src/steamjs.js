@@ -393,7 +393,10 @@ async function downloadFileResumable(client, fileManifest, target, opts = {}) {
       const st = JSON.parse(fs.readFileSync(partFile, 'utf8'));
       // 2.2.4 及更早的断点记录用 sha 标识分块；同一文件可能出现内容相同、
       // 但 offset 不同的块，继续沿用会误判为“已完成”。旧格式一律丢弃重下。
-      if (Number(st.size) === size && Array.isArray(st.doneOffsets)) {
+      // v 是断点格式版本：缺省=1（3.2.27 之前没有这个字段）。将来改格式时按版本分支，
+      // 不能靠「字段还在就照用」，否则新格式会被老代码按老语义解析出错块。
+      const ver = Number(st.v || 1);
+      if (ver === 1 && Number(st.size) === size && Array.isArray(st.doneOffsets)) {
         doneOffsets = new Set(st.doneOffsets
           .map((o) => String(parseInt(o, 10)))
           .filter((o) => /^\d+$/.test(o)));
@@ -411,8 +414,23 @@ async function downloadFileResumable(client, fileManifest, target, opts = {}) {
       fs.ftruncateSync(fd, 0);
       fs.ftruncateSync(fd, size);
     }
-    // 先落一个断点标记：以后就算进程被杀，也能看出「这个文件是下到一半的」
-    try { fs.writeFileSync(partFile, JSON.stringify({ size, doneOffsets: Array.from(doneOffsets) })); } catch (e) {
+    // 先落一个断点标记：以后就算进程被杀，也能看出「这个文件是下到一半的」。
+    // 写盘策略：先写 .tmp 再 rename（原子），并且串成一条链 —— 既不会写一半被 kill
+    // 留下半个 JSON，也不会让几个节流写互相覆盖成「更旧的一份进度」。
+    let partChain = Promise.resolve();
+    const partBody = () => JSON.stringify({ v: 1, size, doneOffsets: Array.from(doneOffsets) });
+    const writePart = () => {
+      const body = partBody();
+      // 上一次写失败（磁盘满/权限）不能把整条链毒死：清掉错误再排下一次，
+      // 否则后面所有进度都写不进去，一次偶发失败会把断点变成「永远停在那一刻」。
+      partChain = partChain.catch(() => {}).then(async () => {
+        const tmp = `${partFile}.tmp`;
+        await fs.promises.writeFile(tmp, body);
+        await fs.promises.rename(tmp, partFile);
+      });
+      return partChain;
+    };
+    try { await writePart(); } catch (e) {
       warnOnce('steam.part.save', '下载断点写入失败，进程被杀后可能需要重下', e);
     }
   
@@ -481,11 +499,9 @@ async function downloadFileResumable(client, fileManifest, target, opts = {}) {
       savePending = true;
       saveTimer = setTimeout(() => {
         savePending = false;
-        try {
-          fs.writeFileSync(partFile, JSON.stringify({ size, doneOffsets: Array.from(doneOffsets) }));
-        } catch (e) {
+        writePart().catch((e) => {
           warnOnce('steam.part.save', '下载断点写入失败，进程被杀后可能需要重下', e);
-        }
+        });
       }, 400);
     };
   
@@ -625,7 +641,7 @@ async function downloadFileResumable(client, fileManifest, target, opts = {}) {
     await Promise.all(workers);
   
     if (saveTimer) clearTimeout(saveTimer);
-    try { fs.writeFileSync(partFile, JSON.stringify({ size, doneOffsets: Array.from(doneOffsets) })); } catch (e) {
+    try { await writePart(); } catch (e) {
       warnOnce('steam.part.save', '下载断点写入失败，进程被杀后可能需要重下', e);
     }
   

@@ -11,6 +11,10 @@
  * 留在 Node 主线程就是「一个大核被钉满、界面卡、手机烫」。
  * 放在线程里，主线程只剩收包和落盘，两条线程还能分散到不同核。
  *
+ * 覆盖的容器：VZip（LZMA，主力）与 VZstd（zstd，占现在内容分块的大头）。
+ * 只剩 ZIP 分块仍回主线程解 —— 它本来就只要 1 ms/MB 量级，且 steam-user 的
+ * 实现绑在自己的模块上，搬进来要连带整包依赖，不值。
+ *
  * 依赖刻意保持很轻：steam-crypto（16 ms）+ ./vzip（20 ms 级），
  * 不引入 steam-user 那一大坨。
  */
@@ -19,15 +23,33 @@ const { parentPort } = require('worker_threads');
 const crypto = require('crypto');
 const SteamCrypto = require('@doctormckay/steam-crypto');
 const vzip = require('./vzip');
+const vzstd = require('./vzstd');
 
 const hr = () => Number(process.hrtime.bigint()) / 1e6;
 
 /** 预热：把 wasm 模块在第一条任务之前就载好，避免第一块多花几十毫秒 */
 vzip.lzmaWasm();
+vzstd.warm();
+
+/**
+ * 任务串行化：一个 worker 同时只该有一块在处理（池子也是这么派发的），
+ * 但 handler 里 now 有 await（VZstd 要等 wasm 初始化），这一瞬间如果又来一条消息，
+ * 直接并发处理会打乱「按 slot 记账」的前提，所以用一条 promise 链排队。
+ */
+let chain = Promise.resolve();
 
 parentPort.on('message', (msg) => {
+  chain = chain.then(() => handle(msg)).catch(() => { /* 上报已在 handle 里做过 */ });
+});
+
+async function handle(msg) {
   if (!msg || typeof msg !== 'object') return;
-  if (msg.type === 'warm') { vzip.lzmaWasm(); parentPort.postMessage({ type: 'ready' }); return; }
+  if (msg.type === 'warm') {
+    vzip.lzmaWasm();
+    vzstd.warm();
+    parentPort.postMessage({ type: 'ready' });
+    return;
+  }
   const { id } = msg;
   try {
     const enc = Buffer.from(msg.buf);
@@ -36,22 +58,25 @@ parentPort.on('message', (msg) => {
     const plain = key.length ? SteamCrypto.symmetricDecrypt(enc, key) : enc;
     const t1 = hr();
 
-    // VZip 就地解掉；其它容器（VZstd / ZIP）把明文交回主线程解 —— 那几种本来就快（1~3 ms/MB）
+    // VZip / VZstd 都在线程里解到明文；ZIP 这类其它容器把明文交回主线程
     let out = null;
-    let isVzip = false;
+    let kind = '';
     if (plain.length >= 4 && plain.toString('latin1', 0, 3) === 'VZa') {
-      isVzip = true;
+      kind = 'vzip';
       const parsed = vzip.parseVzip(plain);
       out = vzip.decodeLzma(parsed.alone, parsed.size);
       if (out.length !== parsed.size) {
         throw Object.assign(new Error(`VZip: 解压长度不符（期望 ${parsed.size}，实际 ${out.length}）`), { badChunk: true });
       }
+    } else if (vzstd.isVzstd(plain)) {
+      kind = 'vzstd';
+      out = await vzstd.unzipVzstd(plain);
     }
     const t2 = hr();
 
-    // 只有 VZip 才有「最终明文」可校验；其它容器这里拿到的还是压缩过的字节，
-    // 算出来的 sha1 和 manifest 里的 sha 根本不是一个东西 —— 那种情况留空，
-    // 由主线程解完容器再算（否则每一块 VZstd 都会被误判成坏块）。
+    // 只有解到「最终明文」的容器才有可校验的 sha；ZIP 分支拿到的还是压缩字节，
+    // 这里算出来的值和 manifest 的 sha 不是一个东西 —— 留空，由主线程解完再算
+    // （否则每一块 ZIP 都会被误判成坏块）。
     const sha1 = out && msg.sha ? crypto.createHash('sha1').update(out).digest('hex') : '';
     const t3 = hr();
 
@@ -60,7 +85,8 @@ parentPort.on('message', (msg) => {
       id,
       out,
       plain: out ? null : plain,
-      isVzip,
+      kind,
+      isVzip: kind === 'vzip',
       sha1,
       ms: { aes: t1 - t0, unzip: t2 - t1, sha: t3 - t2, total: t3 - t0 },
     });
@@ -69,7 +95,10 @@ parentPort.on('message', (msg) => {
       type: 'fail',
       id,
       message: (e && e.message) || String(e),
+      // VZip 长度不符=数据本身坏（主线程重解也一样），直接判坏块让上层重试这一块；
+      // VZstd 不在这里判：万一我们的容器解析和某个 CDN 变体对不上，主线程还能退回
+      // steam-user 的 unzip 再试一次，过早判死会把一个本来能下的文件整份判失败。
       badChunk: !!(e && e.badChunk),
     });
   }
-});
+}
