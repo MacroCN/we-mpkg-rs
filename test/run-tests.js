@@ -2513,6 +2513,17 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
     assert.match(cdn, /https:\/\/ipwho\.is\//, '备用探测要换成 https 的 ipwho.is');
   });
 
+  test('地域探测只保留 countryCode，没人读的字段不再进 geo', () => {
+    const cdn = fs.readFileSync(path.join(__dirname, '..', 'src', 'cdn.js'), 'utf8');
+    // country 是两路探针语义不一致的典型（ipinfo 给 CN、ipwho.is 给 China），且无人读取
+    assert.ok(!/country:\s*j\.country/.test(cdn), 'country 不进 geo');
+    assert.ok(!/city:\s*j\.city/.test(cdn), 'city 没有消费方');
+    assert.ok(!/region:\s*j\.region/.test(cdn), 'region 没有消费方');
+    // geo 只剩 countryCode + source；ISP / IP 仍在，但只给日志用
+    assert.match(cdn, /const geo = \{ countryCode: [^}]+, source:/, 'geo 只带 countryCode 与 source');
+    assert.match(cdn, /detected\.isp, detected\.ip/, 'ISP / 出口 IP 要留在日志里');
+  });
+
   test('GitHub 加速地址：默认模板、自定义与候选顺序', () => {
     const cfg = require('../src/config');
     const u = require('../src/update');
