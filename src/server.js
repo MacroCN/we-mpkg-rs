@@ -397,6 +397,15 @@ const server = http.createServer(async (req, res) => {
             out.decodeBudgetMs = configMod.writeSettings({ decodeBudgetMs: Math.round(n) }).decodeBudgetMs;
             try { require('./chunkfetch').setDecodeBudget(out.decodeBudgetMs); } catch { /* ignore */ }
           }
+          if (body.decodeThreads !== undefined) {
+            // 解码线程数：1~8。下一次取块时按新值重建线程池（旧线程 term 掉）。
+            const n = Number(body.decodeThreads);
+            if (!Number.isFinite(n) || n < 1 || n > 8) {
+              return json(res, 400, { ok: false, error: '解码线程数要在 1~8 之间' });
+            }
+            out.decodeThreads = configMod.writeSettings({ decodeThreads: Math.floor(n) }).decodeThreads;
+            try { require('./decodepool').shutdown(); } catch { /* ignore */ }
+          }
           if (body.githubMirrors !== undefined) {
             out.githubMirrors = configMod.setGithubMirrors(body.githubMirrors);
             // 下一次检查必须重新解析附件候选，不能沿用旧加速地址的缓存
@@ -423,6 +432,9 @@ const server = http.createServer(async (req, res) => {
         accountName: token ? token.accountName || null : null,
         hasToken: !!token,
         // 解码限速：0 = 不限速；不写就是默认值（见 chunkfetch 的 decodeBudgetMs）
+        decodeThreads: (() => {
+          try { return require('./decodepool').snapshot().workers; } catch { return null; }
+        })(),
         decodeBudgetMs: (() => {
           try {
             const { decodeStats } = require('./chunkfetch');

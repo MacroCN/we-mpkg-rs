@@ -83,7 +83,7 @@ async function unzipZstd(data) {
   return buf;
 }
 
-async function unzip(data) {
+async function unzip(data, opts) {
   if (data.length >= 4 && data.toString('latin1', 0, 4) === 'VSZa') {
     try {
       const out = await unzipZstd(data);
@@ -96,8 +96,9 @@ async function unzip(data) {
   }
   if (data.length >= 4 && data.toString('latin1', 0, 3) === 'VZa') {
     try {
-      // 优先交给解码线程（不占主线程、能分摊到别的核）；池子坏了会自己退回同步解
-      const out = await vzip.unzipVzipAsync(data);
+      // 线程池优先（不占主线程、能分摊到别的核）；池子坏了会自己退回同步解。
+      // 整条链已经在池子里解过的情况（noPool）就不再绕回去。
+      const out = opts && opts.noPool ? vzip.unzipVzip(data) : await vzip.unzipVzipAsync(data);
       fmtStats.vzip++;
       return out;
     } catch (e) {
@@ -240,24 +241,46 @@ const hr = () => Number(process.hrtime.bigint()) / 1e6;
  */
 async function defaultDecode(enc, key, sha, timing) {
   const t = timing || {};
+  const wantSha = /^[0-9a-f]{40}$/.test(sha) ? sha : '';
+
+  // 首选：整条链（解密 → 解压 → sha1）交给解码线程，主线程只剩收包与落盘。
+  // 这一步决定了「一个大核会不会被钉满」—— 见 src/decodepool.js 顶部说明。
+  const pool = require('./decodepool');
+  if (pool.available()) {
+    try {
+      const r = await pool.decodeChunk(enc, key, wantSha);
+      // 这些 CPU 不在主线程，但发热照样算在账上（限速按 offMain 扣）
+      const ms = r.ms || {};
+      t.offMain = (t.offMain || 0) + (Number(ms.total) || 0);
+      if (wantSha && r.sha1 !== wantSha) {
+        const e = new Error(`分块 hash 不一致：${wantSha.slice(0, 10)}…（得到 ${String(r.sha1).slice(0, 10)}…）`);
+        e.badChunk = true;
+        throw e;
+      }
+      if (r.out) return r.out;                 // VZip：线程里已经解好
+      // 其它容器（VZstd / ZIP）：解密已完成，主线程只需解容器（本来只要 1~3 ms/MB）
+      return await unzip(r.plain, { noPool: true });
+    } catch (e) {
+      if (e && e.badChunk) throw e;            // 数据本身不对，换回主线程也一样
+      warnOnce('decode.pool', '解码线程处理失败，本块改在主线程解', e);
+    }
+  }
+
   const t0 = hr();
   const plain = SteamCrypto.symmetricDecrypt(enc, key);
   const t1 = hr();
-  const out = await unzip(plain);
+  const out = await unzip(plain, { noPool: !pool.available() });
   const t2 = hr();
-  if (/^[0-9a-f]{40}$/.test(sha)) {
+  if (wantSha) {
     const got = crypto.createHash('sha1').update(out).digest('hex');
-    if (got !== sha) {
-      const e = new Error(`分块 hash 不一致：${sha.slice(0, 10)}…（得到 ${got.slice(0, 10)}…）`);
+    if (got !== wantSha) {
+      const e = new Error(`分块 hash 不一致：${wantSha.slice(0, 10)}…（得到 ${got.slice(0, 10)}…）`);
       e.badChunk = true;
       throw e;
     }
   }
   t.aes = (t.aes || 0) + (t1 - t0);
   t.zstd = (t.zstd || 0) + (t2 - t1);
-  // 解码线程里花的 CPU：主线程没被占住，但发热还是要算在账上（限速按这个扣）
-  const offMain = vzip.lastCost();
-  if (offMain > t2 - t1) t.offMain = (t.offMain || 0) + offMain;
   t.sha = (t.sha || 0) + (hr() - t2);
   return out;
 }
@@ -303,7 +326,7 @@ async function fetchAndDecode(client, { appID, depotID, sha, server, timeoutMs =
 
 // 解码开销统计：每 64 MB 往日志里落一行，诊断包里能直接对比改前改后
 // （用 64 MB 而不是 512 MB：真机上一个 3 GB 的条目卡住时，要能马上看到数）
-const decStats = { bytes: 0, ms: 0, chunks: 0, aesMs: 0, zstdMs: 0, shaMs: 0 };
+const decStats = { bytes: 0, ms: 0, chunks: 0, aesMs: 0, zstdMs: 0, shaMs: 0, offMs: 0 };
 // 分块压缩格式分布：VZstd（wasm zstd）与 VZip（LZMA）的耗时差一个数量级，必须分开记
 const fmtStats = { vzstd: 0, vzip: 0, other: 0 };
 // VZip 里到底是谁解的：wasm / 内置 JS / 解码线程（vzip.js 与 decodepool.js 各自记账）
@@ -375,6 +398,7 @@ function noteDecode(bytes, ms, stages = {}) {
   decStats.aesMs += stages.aes || 0;
   decStats.zstdMs += stages.zstd || 0;
   decStats.shaMs += stages.sha || 0;
+  decStats.offMs += stages.offMain || 0;
   if (decStats.bytes < DEC_LOG_BYTES) return;
   const mb = decStats.bytes / 1048576;
   const per = (v) => (v / mb).toFixed(1);
@@ -382,8 +406,18 @@ function noteDecode(bytes, ms, stages = {}) {
     + `（VZstd ${fmtStats.vzstd} / VZip ${fmtStats.vzip} / 其它 ${fmtStats.other}），`
     + `主线程占用 ${(decStats.ms / 1000).toFixed(1)} s（${(decStats.ms / mb).toFixed(1)} ms/MB：`
     + `解密 ${per(decStats.aesMs)} / 解压 ${per(decStats.zstdMs)} / sha1 ${per(decStats.shaMs)}）`
+    + (decStats.offMs > 0
+      ? `\n  解码线程：${(decStats.offMs / 1000).toFixed(1)} s（${per(decStats.offMs)} ms/MB，不在主线程）`
+      : '')
     + (fmtStats.vzip
       ? `\n  VZip 解码：解码线程 ${poolOk()} 块 / 主线程 wasm ${lzmaStats.wasmChunks} 块 / 主线程 JS ${lzmaStats.jsChunks} 块`
+        + (() => {
+          try {
+            const s2 = require('./decodepool').snapshot();
+            if (!s2.workers) return '';
+            return `\n  线程分布：${s2.workers} 条（累计 ${s2.perThread.join(' / ')} 块，各线程近似均分才说明真的在并行）`;
+          } catch { return ''; }
+        })()
       : '')
     + (paceOn && decodeBudgetMs > 0
       ? `\n  解码限速：预算 ${decodeBudgetMs} ms/s，本次让出 ${(paceStats.waitedMs / 1000).toFixed(1)} s（${paceStats.waits} 次）`
@@ -394,6 +428,7 @@ function noteDecode(bytes, ms, stages = {}) {
   decStats.aesMs = 0;
   decStats.zstdMs = 0;
   decStats.shaMs = 0;
+  decStats.offMs = 0;
   fmtStats.vzstd = 0;
   fmtStats.vzip = 0;
   fmtStats.other = 0;
@@ -510,6 +545,8 @@ let fallbackLogged = false;
 
 module.exports = {
   install, fetchAndDecode, fetchEncrypted, depotKey, clearKeyCache, decodeStats,
+  // 测试注入：整条解码链（解密 → 解压 → sha1），等价于 client.downloadChunk 的解码部分
+  __decodeForTest: (enc, key, sha, timing) => defaultDecode(enc, key, sha, timing),
   // 解容器（VZstd / VZip）单独导出，测试可以直接喂真实容器字节
   unzip, unzipZstd, unzipVzip: vzip.unzipVzip,
   setDecodeBudget,

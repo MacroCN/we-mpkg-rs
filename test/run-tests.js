@@ -5062,6 +5062,37 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     assert.strictEqual(r.js, 0);
   });
 
+  await testAsync('解码线程：解密+解压+sha1 整条链在线程里跑，结果与主线程一致', async () => {
+    let pool;
+    try { pool = require('../src/decodepool'); } catch { return; }
+    if (!pool.available()) return; // 没有 worker_threads 的构建跳过
+
+    const SteamCrypto = require('@doctormckay/steam-crypto');
+    const crypto = require('crypto');
+    const lzma = require('lzma');
+    const chunkfetch = require('../src/chunkfetch');
+    const key = crypto.randomBytes(32);
+    const raw = Buffer.concat([Buffer.from(Array.from({ length: 120000 }, (_, i) => (i * 53) % 251)), Buffer.alloc(30000, 4)]);
+    const sha = crypto.createHash('sha1').update(raw).digest('hex');
+    const alone = await new Promise((res, rej) => lzma.compress(raw, 5, (o, e) => (e ? rej(e) : res(Buffer.from(o)))));
+    const head = Buffer.alloc(7); head.write('VZa', 0, 'latin1');
+    const tail = Buffer.alloc(10);
+    tail.writeUInt32LE(alone.readUInt32LE(5), 4); tail.write('zv', 8, 'latin1');
+    const frame = Buffer.concat([head, alone.subarray(0, 5), alone.subarray(13), tail]);
+    const enc = SteamCrypto.symmetricEncrypt(frame, key);
+
+    const timing = {};
+    const out = await chunkfetch.__decodeForTest(enc, key, sha, timing);
+    assert.strictEqual(Buffer.compare(out, raw), 0, '线程里解出来的内容不一致');
+    assert.ok(timing.offMain > 0, '应当记账「这些 CPU 花在解码线程上」');
+    assert.ok(!timing.aes && !timing.sha, '解密与 sha1 不该再落在主线程');
+
+    // 坏块必须被拦住（sha1 在线程里算，判定仍在主线程）
+    let bad = null;
+    try { await chunkfetch.__decodeForTest(enc, key, 'ab'.repeat(20), {}); } catch (e) { bad = e; }
+    assert.ok(bad && bad.badChunk === true, 'sha1 不符必须作为坏块抛出');
+  });
+
   await testAsync('解码线程：能起、能解，结果与同步解逐字节一致', async () => {
     let pool;
     try { pool = require('../src/decodepool'); } catch { return; }
