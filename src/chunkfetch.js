@@ -24,6 +24,7 @@ const { warnOnce } = require('./warn');
 const vzip = require('./vzip');
 const vzstd = require('./vzstd');
 const { withFamily } = require('./netpref');
+const netagent = require('./netagent');
 
 const IDLE_TIMEOUT_MS = 10 * 1000;
 const KEY_TTL_MS = 10 * 60 * 1000;
@@ -99,6 +100,53 @@ function normalizeNetError(e) {
  * 错误信息尽量与 steam-user 保持一致（'Request timed out' / 'HTTP xxx' / 'socket hang up'），
  * 这样上层的「连接失效原地重连」判定不用改。
  */
+/**
+ * 直连取证：每个节点只报一次「实际连到了哪个 IP」。
+ *
+ * 光看代码只能证明「我们调的是 https.request(server.Host)」，证明不了运行时真的没被中转
+ * （代理回落、DNS 劫持、系统级 VPN 都会改变实际对端）。这里直接读 socket 的两端地址：
+ *   - 远端地址是本机/局域网 → 说明这一块是被本机代理或局域网中转接走的；
+ *   - 远端是公网 IP 且就是 CDN 域名解析出来的地址 → 真直连。
+ * IP 按既有约定打码（只留网段），不把完整地址写进诊断包。
+ */
+const DIRECT_PROBE_MAX = 8;
+const directProbed = new Set();
+
+function maskAddr(ip) {
+  const v = String(ip || '');
+  if (!v) return '?';
+  if (v.includes(':')) {
+    const parts = v.split(':').filter(Boolean);
+    return parts.slice(0, 2).join(':') + '::…';
+  }
+  const p = v.split('.');
+  return p.length === 4 ? `${p[0]}.${p[1]}.x.x` : v;
+}
+
+/** 拼一行直连取证文案（纯函数，便于测试） */
+function directLine(host, vhost, socket, tlsPort) {
+  if (!host || !socket) return '';
+  const remote = socket.remoteAddress || '';
+  const local = socket.localAddress || '';
+  const viaLocal = netagent.isLocalHost(remote);
+  const proxyOn = !!netagent.currentProxy();
+  return `  CDN 直连：${host}${vhost && vhost !== host ? `（vhost ${vhost}）` : ''}`
+    + ` → ${maskAddr(remote)}:${socket.remotePort || tlsPort}`
+    + `（本机出口 ${maskAddr(local)}；`
+    + (viaLocal
+      ? '对端是本机/局域网地址 → 这一块经本机代理中转，不是直连！'
+      : '对端是公网地址 → 直连 CDN，未经本机代理')
+    + `；应用代理${proxyOn ? '已配置（该块仍直连成功）' : '未配置'}）`;
+}
+
+function noteDirect(host, vhost, socket, tlsPort) {
+  const key = String(host || '');
+  if (!key || directProbed.has(key) || directProbed.size >= DIRECT_PROBE_MAX) return;
+  directProbed.add(key);
+  const line = directLine(host, vhost, socket, tlsPort);
+  try { if (line) console.log(line); } catch { /* 日志失败不影响下载 */ }
+}
+
 function fetchEncrypted({ depotID, sha, server, token = '', idleTimeoutMs = IDLE_TIMEOUT_MS }) {
   return new Promise((resolve, reject) => {
     const secure = server.https_support === 'mandatory';
@@ -146,6 +194,7 @@ function fetchEncrypted({ depotID, sha, server, token = '', idleTimeoutMs = IDLE
           done(new Error('HTTP ' + res.statusCode));
           return;
         }
+        noteDirect(host, vhost, res.socket, port);
         const gz = String(res.headers['content-encoding'] || '').toLowerCase() === 'gzip';
         const stream = gz ? res.pipe(zlib.createGunzip()) : res;
         const len = gz ? 0 : parseInt(res.headers['content-length'] || '0', 10);
@@ -578,4 +627,7 @@ module.exports = {
   __setLzmaWasm: (on) => { vzip.setLzmaWasm(on); },
   __setPaceOn: (on) => { paceOn = !!on; },
   __paceDecode: paceDecode,
+  // 测试用：直连取证文案（判断实际对端是本机代理还是公网 CDN）
+  __directLine: directLine,
+  __resetDirectProbe: () => directProbed.clear(),
 };

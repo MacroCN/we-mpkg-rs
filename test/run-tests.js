@@ -5345,6 +5345,26 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     vp._clearMemo();
   });
 
+  test('直连取证：公网对端判直连、本机/局域网对端必须判「被中转」，且 IP 打码', () => {
+    const cf = require('../src/chunkfetch');
+    const pub = cf.__directLine('cache11-tyo3.steamcontent.com', 'cache11-tyo3.steamcontent.com',
+      { remoteAddress: '23.45.66.77', remotePort: 443, localAddress: '192.168.1.9' }, 443);
+    assert.ok(/直连 CDN/.test(pub), `公网对端应判直连：${pub}`);
+    assert.ok(!/中转/.test(pub), '公网对端不该说中转');
+    assert.ok(!/23\.45\.66\.77/.test(pub), '完整 IP 不能写进日志，必须打码');
+    assert.ok(/23\.45\.x\.x/.test(pub), `打码格式不对：${pub}`);
+    // 127.0.0.1 / 10.x 这类对端 = 本机代理接走了，必须明确告警
+    for (const ip of ['127.0.0.1', '10.0.0.2', '192.168.1.1']) {
+      const line = cf.__directLine('cache1-hkg1.steamcontent.com', '', { remoteAddress: ip, remotePort: 8080, localAddress: '10.1.2.3' }, 443);
+      assert.ok(/不是直连/.test(line), `对端 ${ip} 必须判为被中转：${line}`);
+    }
+    // vhost 不同时要带上，便于和 CDN 域名对照
+    const v = cf.__directLine('cache2-hkg1.steamcontent.com', 'cache2-hkg1.fastly.steamcontent.com',
+      { remoteAddress: '8.8.4.4', remotePort: 443, localAddress: '172.16.0.5' }, 443);
+    assert.ok(/vhost /.test(v), 'vhost 与 Host 不同时必须写出来');
+    assert.ok(/未配置/.test(v) || /已配置/.test(v), '要带上应用代理状态');
+  });
+
   // 解码线程是 unref 的，但显式收掉更干净（也避免 CI 上留下 2 条线程的告警）
   try { require('../src/decodepool').shutdown(); } catch { /* 没有就算了 */ }
 
