@@ -1290,6 +1290,22 @@ async function serveMedia(id, req, res) {
   res.on('close', () => { closed = true; });
   req.on('aborted', () => { closed = true; });
 
+  // 诊断：这条 Range 期间进程吃了多少 CPU（解密、sha1、回填都在 Node 主线程上）。
+  // 播放时 CPU 高但解码器是硬解，锅就在这条链路上，而不是没走 GPU。
+  // 每个会话只记前 4 条，避免刷屏。
+  const cpu0 = process.cpuUsage();
+  let doneLogged = false;
+  const noteDone = () => {
+    if (doneLogged) return;
+    doneLogged = true;
+    if (!s.log || (s.diagReq || 0) >= 4) return;
+    s.diagReq = (s.diagReq || 0) + 1;
+    const d = process.cpuUsage(cpu0);
+    s.log(`Range ${start}-${end} 完成 ${Date.now() - t0}ms，进程 CPU ${Math.round((d.user + d.system) / 1000)}ms`);
+  };
+  res.on('finish', noteDone);
+  res.on('close', noteDone);
+
   try {
     if (s.complete) {
       const rs = fs.createReadStream(s.filePath, { start, end });

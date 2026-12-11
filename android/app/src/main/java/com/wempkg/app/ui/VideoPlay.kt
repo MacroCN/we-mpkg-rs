@@ -80,6 +80,7 @@ import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
 import com.wempkg.app.Logx
@@ -693,6 +694,11 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
                 if (state == Player.STATE_READY) {
                     if (video.duration > 0) durationMs = video.duration
                     playing = video.isPlaying
+                    // 码率和分辨率决定这台机器要不要吃软解：4K60 / HEVC 10bit / VP9 常没有硬解档位
+                    val f = video.videoFormat
+                    if (f != null) {
+                        Logx.i("player", "画面格式：${f.sampleMimeType} ${f.width}x${f.height} ${f.frameRate}fps ${f.bitrate}bps")
+                    }
                 }
             }
 
@@ -759,8 +765,25 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
             }
         }
         video.addListener(listener)
+        // 真正选中的解码器只有 AnalyticsListener 拿得到（Player.Listener 里没有）。
+        // Android 自带的 c2.android.* / OMX.google.* 是软件解码器，CPU 高、GPU 基本不动；
+        // 厂商解码器（c2.qti / c2.mtk / c2.exynos / OMX.<厂商>）走的是专用解码块，GPU 也基本不动。
+        val codecListener = object : AnalyticsListener {
+            override fun onVideoDecoderInitialized(
+                eventTime: AnalyticsListener.EventTime,
+                decoderName: String,
+                initializationDurationMs: Long,
+            ) {
+                val n = decoderName.lowercase()
+                val soft = n.startsWith("c2.android.") || n.startsWith("omx.google.") ||
+                    n.startsWith("c2.google.") || n.contains(".sw.")
+                Logx.i("player", "视频解码器：$decoderName（${if (soft) "软解" else "硬解"}，初始化 ${initializationDurationMs}ms）")
+            }
+        }
+        video.addAnalyticsListener(codecListener)
         onDispose {
             video.removeListener(listener)
+            runCatching { video.removeAnalyticsListener(codecListener) }
             video.release()
             faststartJob?.cancel()
             faststartJob = null
