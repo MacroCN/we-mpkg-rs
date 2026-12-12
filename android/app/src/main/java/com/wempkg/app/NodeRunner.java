@@ -89,9 +89,24 @@ public final class NodeRunner {
                 if (from.exists()) from.renameTo(new File(dir, "node.log." + (i + 1)));
             }
             f.renameTo(new File(dir, "node.log.1"));
+            // 日志被轮走了，旧的「清空点」偏移对新文件没有意义
+            new File(dir, "node.log.since").delete();
             Log.i(TAG, "node.log 已轮转");
         } catch (Throwable t) {
             Log.w(TAG, "node.log 轮转失败", t);
+        }
+    }
+
+    /** 清空点偏移只在「文件没被截断/轮转」时有效，否则丢掉 */
+    private static void dropStaleSince(Context ctx) {
+        try {
+            File mark = new File(ctx.getFilesDir(), "node.log.since");
+            if (!mark.exists()) return;
+            long since = Long.parseLong(mark.readText().trim());
+            File live = logFile(ctx);
+            if (!live.exists() || live.length() < since) mark.delete();
+        } catch (Throwable t) {
+            new File(ctx.getFilesDir(), "node.log.since").delete();
         }
     }
 
@@ -473,8 +488,9 @@ public final class NodeRunner {
                             + (android.os.SystemClock.elapsedRealtime() - t) + "ms）");
                     ensureProject(ctx);
                     rotateNodeLog(ctx);
-                    // node.log 每次启动都会被 redirect 重新截断，"清空点"只对上一次运行有效
-                    new File(ctx.getFilesDir(), "node.log.since").delete();
+                    // node.log 是追加打开（shim 里 fopen "a"），重启不会截断，"清空点"依然有效；
+                    // 只有文件比清空点还短（被手动截过、或刚轮转过）时才作废
+                    dropStaleSince(ctx);
                     BootTrace.mark("资源解包/校验完成");
                     cleanLegacyDownloadCache(ctx);
                     prepareSettings(ctx);

@@ -74,17 +74,38 @@ object DiagExport {
     fun clearLogs(ctx: Context) {
         Logx.dir()?.listFiles()?.forEach { runCatching { it.delete() } }
         val filesDir = ctx.filesDir
-        // node.log 是 Node 进程 stdout/stderr 的落点，fd 一直被它持有：
-        // 删掉只是 unlink，之后每一行都写进已经消失的 inode，直到进程重启才重新建文件。
-        // 所以运行中的 node.log 一律不动，只把当前长度记成「清空点」，导出时从这之后截取。
         val live = File(filesDir, "node.log")
         val mark = File(filesDir, "node.log.since")
+        // node.log 由 Node 侧持有 fd（shim 里 fopen(lp, "a")，即 O_APPEND）：
+        // 直接删只是 unlink，之后每一行都写进已经消失的 inode，磁盘一点没省。
+        // 在 O_APPEND 下把长度截成 0 是安全的——下一次写由内核取新的 EOF 作为偏移。
+        val truncated = runCatching {
+            if (live.exists()) java.io.RandomAccessFile(live, "rw").use { it.setLength(0L) }
+            true
+        }.getOrDefault(false)
         runCatching {
-            if (live.exists()) mark.writeText(live.length().toString()) else mark.delete()
+            when {
+                truncated -> mark.delete()                      // 真的清了，清空点没用了
+                live.exists() -> mark.writeText(live.length().toString()) // 截不动（被锁）就退化成偏移法
+                else -> mark.delete()
+            }
         }
         // 轮转出来的历史文件没人持 fd，可以直接删
         filesDir.listFiles { f -> NODE_ROTATED.matches(f.name) }?.forEach { runCatching { it.delete() } }
-        Logx.w("diag", "日志已清空")
+        Logx.w("diag", if (truncated) "日志已清空" else "日志已清空（node.log 被占用，仅记录清空点）")
+    }
+
+    /**
+     * 「日志占用」里 node.log 该算多少：只算清空点之后的字节。
+     * 真截断成功时清空点已删除，这里就是整份长度；截不动时至少让界面上的数字跟着清零，
+     * 否则用户点了「清空日志」看到体积还停在那儿，会以为没生效。
+     */
+    fun nodeLogBytes(ctx: Context): Long {
+        val live = File(ctx.filesDir, "node.log")
+        if (!live.exists()) return 0L
+        val len = live.length()
+        val since = nodeLogSince(ctx)
+        return if (since in 1 until len) len - since else if (since == len) 0L else len
     }
 
     private val NODE_ROTATED = Regex("node\\.log\\.\\d+")

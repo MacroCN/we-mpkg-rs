@@ -255,8 +255,14 @@ public class MainActivity extends ComponentActivity {
                     long total = 0;
                     File[] logs = new File(getFilesDir(), "logs").listFiles();
                     if (logs != null) for (File f : logs) total += f.length();
+                    // node.log 只算「清空点之后」的部分：它由 Node 持着 fd，清空时是截断而非删除，
+                    // 真截断失败时会退化成偏移法——两种情况都要让界面上的数字跟着清零
+                    total += DiagExport.INSTANCE.nodeLogBytes(MainActivity.this);
                     File[] root = getFilesDir().listFiles();
-                    if (root != null) for (File f : root) if (f.getName().startsWith("node.log")) total += f.length();
+                    if (root != null) for (File f : root) {
+                        // 轮转出来的 node.log.1/.2/.3 是真占用，单独计（清空时会被删掉）
+                        if (f.getName().matches("node\\.log\\.\\d+")) total += f.length();
+                    }
                     return String.format(java.util.Locale.US, "%.1f MB", total / 1048576.0);
                 } catch (Throwable t) {
                     return "—";
