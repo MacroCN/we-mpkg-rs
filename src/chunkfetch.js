@@ -28,6 +28,7 @@ const { withFamily } = require('./netpref');
 const netagent = require('./netagent');
 const diag = require('./diag');
 const os = require('os');
+const clock = require('./clock');
 
 const IDLE_TIMEOUT_MS = 10 * 1000;
 const KEY_TTL_MS = 10 * 60 * 1000;
@@ -453,7 +454,7 @@ function paceSleep(ms) {
 
 /** 当前还欠多少毫秒 CPU 的账（只用于日志与测试） */
 function pendingDebtMs() {
-  const wait = paceStats.allowanceAt - Date.now();
+  const wait = paceStats.allowanceAt - clock.nowMs();
   return wait > 0 ? (wait * decodeBudgetMs) / 1000 : 0;
 }
 
@@ -471,7 +472,8 @@ function pendingDebtMs() {
 async function paceDecode(costMs) {
   if (!paceOn || decodeBudgetMs <= 0) return;
   const cost = Math.max(0, Number(costMs) || 0);
-  const now = Date.now();
+  // 单调时钟：用户改系统时间不会把这份账本弄乱（见 src/clock.js）
+  const now = clock.nowMs();
   // 要还的时间 = 「这段 CPU 按预算本来该占用的墙钟」减掉「已经烧掉的墙钟」：
   // 预算 300 ms/s 时，40 ms CPU 对应 133 ms 墙钟，其中 40 ms 已经过去了，只需再等 93 ms。
   // 若直接推 cost*1000/budget，等于把已经过去的那段又算一遍，会按 (1 + budget/1000) 倍过冲

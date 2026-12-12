@@ -5349,6 +5349,43 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     chunkfetch.setDecodeBudget(keep);
   });
 
+  test('单调时钟：只增不减，且与墙钟基本对齐', () => {
+    const clock = require('../src/clock');
+    const a = clock.nowMs();
+    const b = clock.nowMs();
+    assert.ok(b >= a, `单调时钟不能回退：${a} → ${b}`);
+    const skew = Math.abs(clock.nowMs() - Date.now());
+    assert.ok(skew < 10000, `与墙钟偏差过大（${skew} ms），日志时间会看不懂`);
+    assert.ok(Number.isFinite(clock.wallNow()), 'wallNow 仍返回墙钟，供界面展示绝对时间');
+  });
+
+  await testAsync('解码线程崩溃后按退避自动补回（不永久降级）', async () => {
+    let pool;
+    try { pool = require('../src/decodepool'); } catch { return; }
+    if (!pool.available()) return; // 没有 worker_threads 的构建跳过
+    const before = pool.snapshot().workers;
+    process.env.WE_MPKG_RESPAWN_MS = '60,120,240'; // 把 5/15/45 s 压到毫秒级
+    try {
+      assert.ok(pool.__testCrashOne(), '应当有一条线程可被模拟崩溃');
+      const deadline = Date.now() + 4000;
+      while (Date.now() < deadline && pool.snapshot().workers < before) {
+        await new Promise((r) => setTimeout(r, 50)); // eslint-disable-line no-await-in-loop
+      }
+      assert.strictEqual(pool.snapshot().workers, before, '崩溃的线程应按退避补回来，而不是永久少一条');
+    } finally {
+      delete process.env.WE_MPKG_RESPAWN_MS;
+    }
+  });
+
+  test('解码线程重建退避：5 s / 15 s / 45 s，之后不再重试', () => {
+    const pool = require('../src/decodepool');
+    assert.strictEqual(pool.__respawnDelay(1), 5000);
+    assert.strictEqual(pool.__respawnDelay(2), 15000);
+    assert.strictEqual(pool.__respawnDelay(3), 45000);
+    assert.strictEqual(pool.__respawnDelay(9), 45000, '超过三次按最后一档封顶，不能无限缩短');
+    assert.strictEqual(pool.__respawnDelay(0), 5000, '非法次数也要给出合法退避');
+  });
+
   await testAsync('线程 CPU 采样：能读到本进程的线程与名字', async () => {
     const threadstat = require('../src/threadstat');
     threadstat.stop();

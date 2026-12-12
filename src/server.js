@@ -341,11 +341,11 @@ const server = http.createServer(async (req, res) => {
   const pn = u.pathname;
   // 慢请求取证：界面「读取中…」到底卡多久、卡在哪个接口，看这条日志
   if (pn.startsWith('/api/')) {
-    const t0 = Date.now();
+    const t0 = require('./clock').nowMs();
     res.on('finish', () => {
-      const ms = Date.now() - t0;
+      const ms = require('./clock').nowMs() - t0;
       // 事件流请求在后台被冻结时墙钟能有十几分钟，扣掉冻结段才是「真正慢了多少」
-      const frozen = require('./freeze').frozenBetween(t0, Date.now());
+      const frozen = require('./freeze').frozenBetween(t0, require('./clock').nowMs());
       const active = Math.max(0, ms - frozen);
       if (active >= 1000) {
         const tail = frozen >= 1000 ? `（另有 ${(frozen / 1000).toFixed(0)} s 系统冻结已扣除）` : '';

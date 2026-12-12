@@ -1,5 +1,6 @@
 // @ts-check
 'use strict';
+const clock = require('./clock');
 /**
  * 系统冻结记账：把「进程根本没被调度」的时间从各种「用时」里扣掉。
  *
@@ -38,7 +39,7 @@ function isFrozenWindow(gap, cpuMs) {
 }
 
 function tick() {
-  const now = Date.now();
+  const now = clock.nowMs();
   const gap = now - expect;
   expect = now + TICK_MS;
   let cpuMs = 0;
@@ -78,7 +79,7 @@ function frozenBetween(t0, t1) {
 /** 装上探针（幂等）。serve 启动时调一次，正式版也开 */
 function install() {
   if (timer) return api;
-  expect = Date.now() + TICK_MS;
+  expect = clock.nowMs() + TICK_MS;
   try { cpu0 = process.cpuUsage(); } catch { cpu0 = null; }
   timer = setInterval(tick, TICK_MS);
   if (timer.unref) timer.unref();

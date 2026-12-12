@@ -410,7 +410,9 @@ function createHub(opts = {}) {
     job.startedAt = job.startedAt || Date.now();
     job.error = null;
     const cpu0 = process.cpuUsage();
-    const t0 = Date.now();
+    // 计时走单调时钟：任务跨越系统校时/用户改时间时，「用时」不能被墙钟跳变污染
+    const clock = require('./clock');
+    const t0 = clock.nowMs();
     const onProgress = makeProgressTracker(job);
     try {
       const { result } = await runner(job, {
@@ -442,10 +444,10 @@ function createHub(opts = {}) {
       // 任务级开销：一个条目的总 CPU 到底花在哪一段，诊断包里能直接对比改前改后。
       // 正式版只留「用时」（排障要知道一个条目多久跑完），CPU 明细属于采样日志，仅在诊断模式打。
       try {
-        const wallMs = Date.now() - t0;
+        const wallMs = clock.nowMs() - t0;
         // 后台被系统冻结的那段不该算进「用时」：诊断包里出现过 267 MB 任务「用时 847 s」，
         // 而进程 CPU 只有 29.3 s——中间 13 分钟进程根本没被调度
-        const frozenMs = require('./freeze').frozenBetween(t0, Date.now());
+        const frozenMs = require('./freeze').frozenBetween(t0, clock.nowMs());
         job.frozenMs = frozenMs;
         const stat = { wallMs, frozenMs, cpuMs: null, mb: 0 };
         if (diag.verbose()) {
