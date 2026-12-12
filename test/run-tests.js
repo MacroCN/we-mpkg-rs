@@ -5796,6 +5796,36 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     assert.deepStrictEqual(hits, [], `Java 文件里混进了 Kotlin 写法：\n      ${hits.join('\n      ')}`);
   });
 
+  // ---------------- 任务收尾汇总行 ----------------
+  await testAsync('任务汇总行：完成只报用时，失败必须带原因，冻结要写出来', async () => {
+    const { jobSummaryLine } = require('../src/dlhub');
+    const done = jobSummaryLine({ id: 'd1', state: 'done' }, { wallMs: 23000, frozenMs: 0 });
+    assert.strictEqual(done, '  [job d1] done：用时 23 s');
+    // 冻结段要扣掉并注明
+    const frozen = jobSummaryLine({ id: 'd2', state: 'done' }, { wallMs: 847000, frozenMs: 780000 });
+    assert.ok(frozen.includes('用时 67 s'), frozen);
+    assert.ok(frozen.includes('另有 780 s 系统冻结已扣除'), frozen);
+    // 失败必须写原因：诊断包里只能看到「failed」时根本没法查
+    const failed = jobSummaryLine(
+      { id: 'd4', state: 'failed', error: '磁盘空间不足：剩余 1.2 GB\n需要 2.7 GB' },
+      { wallMs: 54000, frozenMs: 0 }
+    );
+    assert.ok(failed.includes('failed'), failed);
+    assert.ok(failed.includes('原因：磁盘空间不足：剩余 1.2 GB 需要 2.7 GB'), failed);
+    // 取消不是失败，不带原因；错误为空也不能出现空的「原因：」
+    assert.ok(!jobSummaryLine({ id: 'd5', state: 'cancelled' }, { wallMs: 1000, frozenMs: 0 }).includes('原因'));
+    assert.ok(!jobSummaryLine({ id: 'd6', state: 'failed', error: '   ' }, { wallMs: 1000, frozenMs: 0 }).includes('原因'));
+    // 诊断模式加 CPU 明细
+    const cpu = jobSummaryLine({ id: 'd7', state: 'done' }, { wallMs: 11000, frozenMs: 0, cpuMs: 17700, mb: 122 });
+    assert.ok(cpu.includes('进程 CPU 17.7 s（122 MB → 145.1 ms/MB）'), cpu);
+    // 小于 1 MB 的条目不打 ms/MB（除零没意义）
+    const tiny = jobSummaryLine({ id: 'd8', state: 'done' }, { wallMs: 1000, frozenMs: 0, cpuMs: 500, mb: 0.3 });
+    assert.ok(tiny.includes('进程 CPU 0.5 s') && !tiny.includes('ms/MB'), tiny);
+    // 超长错误要截断，别让一行日志刷屏
+    const long = jobSummaryLine({ id: 'd9', state: 'failed', error: 'x'.repeat(1000) }, { wallMs: 1, frozenMs: 0 });
+    assert.ok(long.length < 400, `一行太长：${long.length}`);
+  });
+
   // ---------------- 系统冻结记账 ----------------
   await testAsync('冻结记账：区间重叠求和、边界、乱序、无效区间', async () => {
     const freeze = require('../src/freeze');

@@ -102,6 +102,29 @@ function defaultProgress() {
  * 创建队列（不涉及 HTTP，方便单测）。
  * @param {{maxConcurrent?:number, runner?:Function, file?:string, logger?:Function}} opts
  */
+/**
+ * 任务收尾的一行汇总（纯函数，便于测试）。
+ *
+ * 之前失败任务只打「failed：用时 X s」，真实原因只存在 job.log（界面上能看到，诊断包里没有），
+ * 拿着诊断包只能看到「失败」两个字——2026-12-12 那个 1309 MB 的条目就是这么查不下去的。
+ * @param {{id:string, state:string, error?:string}} job
+ * @param {{wallMs:number, frozenMs:number, cpuMs?:number|null, mb?:number}} stat
+ */
+function jobSummaryLine(job, stat) {
+  const activeS = Math.max(0, stat.wallMs - stat.frozenMs) / 1000;
+  let line = `  [job ${job.id}] ${job.state}：用时 ${activeS.toFixed(0)} s`;
+  if (stat.frozenMs >= 1000) line += `（另有 ${(stat.frozenMs / 1000).toFixed(0)} s 系统冻结已扣除）`;
+  if (job.state !== 'done') {
+    const reason = String(job.error || '').replace(/\s+/g, ' ').trim().slice(0, 300);
+    if (reason) line += `，原因：${reason}`;
+  }
+  if (stat.cpuMs != null) {
+    line += `，进程 CPU ${(stat.cpuMs / 1000).toFixed(1)} s`;
+    if (stat.mb > 1) line += `（${stat.mb.toFixed(0)} MB → ${(stat.cpuMs / stat.mb).toFixed(1)} ms/MB）`;
+  }
+  return line;
+}
+
 function createHub(opts = {}) {
   const maxConcurrent = Math.max(1, Math.min(MAX_CONCURRENT, Number(opts.maxConcurrent) || MAX_CONCURRENT));
   const runner = opts.runner || require('./packjob').runJob;
@@ -424,17 +447,20 @@ function createHub(opts = {}) {
         // 而进程 CPU 只有 29.3 s——中间 13 分钟进程根本没被调度
         const frozenMs = require('./freeze').frozenBetween(t0, Date.now());
         job.frozenMs = frozenMs;
-        const wallS = Math.max(0, wallMs - frozenMs) / 1000;
-        let line = `  [job ${job.id}] ${job.state}：用时 ${wallS.toFixed(0)} s`;
-        if (frozenMs >= 1000) line += `（另有 ${(frozenMs / 1000).toFixed(0)} s 系统冻结已扣除）`;
+        const stat = { wallMs, frozenMs, cpuMs: null, mb: 0 };
         if (diag.verbose()) {
           const d = process.cpuUsage(cpu0);
-          const cpuMs = (d.user + d.system) / 1000;
-          const mb = (job.progress && job.progress.total ? job.progress.total : 0) / 1048576;
-          line += `，进程 CPU ${(cpuMs / 1000).toFixed(1)} s`
-            + (mb > 1 ? `（${mb.toFixed(0)} MB → ${(cpuMs / mb).toFixed(1)} ms/MB）` : '');
+          stat.cpuMs = (d.user + d.system) / 1000;
+          stat.mb = (job.progress && job.progress.total ? job.progress.total : 0) / 1048576;
         }
-        console.log(line);
+        console.log(jobSummaryLine(job, stat));
+        // 失败任务的最后几行是「到底卡在哪」的唯一线索，诊断包里必须有；
+        // 已经写进 node.log，导出时自然带上
+        if (job.state === 'failed' && diag.verbose()) {
+          for (const l of job.log.slice(-5)) {
+            console.log(`    · ${String(l).replace(/\s+/g, ' ').trim().slice(0, 200)}`);
+          }
+        }
       } catch { /* 统计失败不影响收尾 */ }
       // 「移除」运行中任务时记录先隐藏，等这里真的停下来再从队列里彻底删掉，
       // 避免下载器还在写目录、记录却已经没了（同条目立刻重下会互相踩文件）
@@ -1128,5 +1154,6 @@ async function ensureHub({ port = DEFAULT_PORT, logger = (/** @type {string} */ 
 
 module.exports = {
   DEFAULT_PORT,
+  jobSummaryLine,
   createHub, createServer, ensureHub, pingHub, hubJson, setUiToken,
 };
