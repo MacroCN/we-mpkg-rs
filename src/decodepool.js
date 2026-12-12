@@ -91,10 +91,12 @@ function start() {
       const slot = { w, busy: false, job: null, queue: [], done: 0 };
       w.on('message', (m) => onMessage(slot, m));
       w.on('error', (e) => {
-        if (!shuttingDown) warnOnce('decodepool.worker', '解码线程出错，这一条线程上的块转主线程解', e);
+        if (!shuttingDown && !slot.dying) warnOnce('decodepool.worker', '解码线程出错，这一条线程上的块转主线程解', e);
         dropWorker(slot, e);
       });
       w.on('exit', (code) => {
+        // 卡死被我们主动 terminate 的线程是自己弃掉的，别再报「线程异常退出」误导排查
+        if (slot.dying) return;
         if (code !== 0 && !shuttingDown) warnOnce('decodepool.exit', `解码线程退出（code=${code}），这一条线程上的块转主线程解`);
         dropWorker(slot, new Error(`解码线程已退出（code=${code}）`));
       });
@@ -152,7 +154,10 @@ function dispatch(slot, job) {
     // 它的队列立刻 reject 回主线程解，其它线程不受影响。
     if (slot.job === job) { slot.job = null; slot.busy = false; }
     job.reject(new Error('解码线程超时'));
+    slot.dying = true;
     try { slot.w.terminate(); } catch { /* ignore */ }
+    // 弃掉的线程不再补：池子里少一条不影响正确性（剩下的线程 + 主线程解），
+    // 但卡死意味着这条线程已经不可信，重建它反而可能反复超时。
     dropWorker(slot, new Error('解码线程超时'));
   }, CHUNK_TIMEOUT_MS);
   const t0 = hr();

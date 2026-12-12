@@ -5333,8 +5333,8 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     const keep = chunkfetch.decodeStats().pace.budgetMs;
     chunkfetch.__setPaceOn(true);
     chunkfetch.setDecodeBudget(50);
-    // 50 ms CPU / 秒 ⇒ 20 ms 的 CPU 必须换 400 ms 空闲。
-    // 旧实现「开窗 + 睡完减预算」会把同一笔账抵两次，实测只睡 0~10 ms，占空比是预算的三倍。
+    // 50 ms CPU / 秒 ⇒ 20 ms 的 CPU 对应 400 ms 墙钟，其中 20 ms 已经烧掉，还要再等约 380 ms。
+    // 旧实现「开窗 + 睡完减预算」把同一笔账抵两次，实测只睡 0~10 ms，占空比是预算的两三倍。
     const t0 = Date.now();
     await chunkfetch.__paceDecode(20);
     const once = Date.now() - t0;

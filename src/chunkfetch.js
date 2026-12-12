@@ -472,7 +472,12 @@ async function paceDecode(costMs) {
   if (!paceOn || decodeBudgetMs <= 0) return;
   const cost = Math.max(0, Number(costMs) || 0);
   const now = Date.now();
-  paceStats.allowanceAt = Math.max(paceStats.allowanceAt, now) + (cost * 1000) / decodeBudgetMs;
+  // 要还的时间 = 「这段 CPU 按预算本来该占用的墙钟」减掉「已经烧掉的墙钟」：
+  // 预算 300 ms/s 时，40 ms CPU 对应 133 ms 墙钟，其中 40 ms 已经过去了，只需再等 93 ms。
+  // 若直接推 cost*1000/budget，等于把已经过去的那段又算一遍，会按 (1 + budget/1000) 倍过冲
+  // —— 实测 30%、配置 300 ms/s 时只有 23%，用户看到的是「限速了但明显变慢」。
+  const overdue = Math.max(0, (cost * 1000) / decodeBudgetMs - cost);
+  paceStats.allowanceAt = Math.max(paceStats.allowanceAt, now) + overdue;
   paceStats.used = pendingDebtMs();
   const wait = paceStats.allowanceAt - now;
   if (wait < 1) return;
