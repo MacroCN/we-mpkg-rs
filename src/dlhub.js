@@ -9,6 +9,7 @@
  * 并发：最多同时跑 3 条任务（其余排队），队列与进度落盘，进程重启后自动接着排队。
  */
 const fs = require('fs');
+const diag = require('./diag');
 const path = require('path');
 const http = require('http');
 const { URL } = require('url');
@@ -370,6 +371,8 @@ function createHub(opts = {}) {
     job.state = 'downloading';
     job.startedAt = job.startedAt || Date.now();
     job.error = null;
+    const cpu0 = process.cpuUsage();
+    const t0 = Date.now();
     const onProgress = makeProgressTracker(job);
     try {
       const { result } = await runner(job, {
@@ -398,6 +401,20 @@ function createHub(opts = {}) {
       job.paused = false; // 无论完成/失败/取消都不该再把「已暂停」留在卡片上
       job.finishedAt = Date.now();
       running--;
+      // 任务级开销：一个条目的总 CPU 到底花在哪一段，诊断包里能直接对比改前改后。
+      // 正式版只留「用时」（排障要知道一个条目多久跑完），CPU 明细属于采样日志，仅在诊断模式打。
+      try {
+        const wallS = (Date.now() - t0) / 1000;
+        let line = `  [job ${job.id}] ${job.state}：用时 ${wallS.toFixed(0)} s`;
+        if (diag.verbose()) {
+          const d = process.cpuUsage(cpu0);
+          const cpuMs = (d.user + d.system) / 1000;
+          const mb = (job.progress && job.progress.total ? job.progress.total : 0) / 1048576;
+          line += `，进程 CPU ${(cpuMs / 1000).toFixed(1)} s`
+            + (mb > 1 ? `（${mb.toFixed(0)} MB → ${(cpuMs / mb).toFixed(1)} ms/MB）` : '');
+        }
+        console.log(line);
+      } catch { /* 统计失败不影响收尾 */ }
       // 「移除」运行中任务时记录先隐藏，等这里真的停下来再从队列里彻底删掉，
       // 避免下载器还在写目录、记录却已经没了（同条目立刻重下会互相踩文件）
       if (job.hidden) {
@@ -662,16 +679,89 @@ function sameOriginRequest(req) {
   return true;
 }
 
-function sendFile(res, file) {
-  if (!fs.existsSync(file)) { res.writeHead(404); return res.end('Not Found'); }
-  const st = fs.statSync(file);
+/**
+ * 解析单条 Range。返回：
+ *  - null           语法不认识 / 有多区间 → 忽略 Range，按 200 整份发（RFC 允许）
+ *  - {unsatisfiable} 语法对但区间越界 → 416
+ *  - {start, end}    可满足的闭区间
+ * 多区间（a-b,c-d）不做 multipart：断点续传用不上，硬拼反而容易出错，直接整份发。
+ */
+function parseRangeHeader(header, size) {
+  const m = /^bytes=(\d*)-(\d*)$/.exec(String(header || '').trim());
+  if (!m) return null;
+  const hasStart = m[1] !== '';
+  const hasEnd = m[2] !== '';
+  if (!hasStart && !hasEnd) return null;
+  if (!size) return { unsatisfiable: true };
+  let start;
+  let end;
+  if (!hasStart) {
+    // bytes=-N：最后 N 字节
+    const n = Number(m[2]);
+    if (!n) return { unsatisfiable: true };
+    start = Math.max(0, size - n);
+    end = size - 1;
+  } else {
+    start = Number(m[1]);
+    end = hasEnd ? Number(m[2]) : size - 1;
+    if (start >= size) return { unsatisfiable: true };
+    if (end < start) return { unsatisfiable: true };
+    if (end >= size) end = size - 1;
+  }
+  return { start, end };
+}
+
+/**
+ * 成品下载：支持 Range，大 .mpkg 断了能接着下。
+ * If-Range 用 ETag（大小 + mtime）比对，文件被重打过就整份重发，
+ * 避免把两代字节拼成一个看似完整、实际校验不过的包。
+ */
+function sendFile(req, res, file) {
+  let st;
+  try { st = fs.statSync(file); } catch { res.writeHead(404); return res.end('Not Found'); }
+  if (!st.isFile()) { res.writeHead(404); return res.end('Not Found'); }
+
+  const size = st.size;
+  const etag = `"${size.toString(16)}-${Math.floor(st.mtimeMs).toString(16)}"`;
+  const lastModified = st.mtime.toUTCString();
   const name = encodeURIComponent(path.basename(file));
-  res.writeHead(200, {
+  const headers = {
     'Content-Type': 'application/octet-stream',
-    'Content-Length': String(st.size),
     'Content-Disposition': `attachment; filename="${name}"; filename*=UTF-8''${name}`,
-  });
-  fs.createReadStream(file).pipe(res);
+    'Accept-Ranges': 'bytes',
+    'ETag': etag,
+    'Last-Modified': lastModified,
+  };
+
+  const rawRange = req.headers.range;
+  const ifRange = String(req.headers['if-range'] || '').trim();
+  // If-Range 不匹配（或给了个不认识的校验值）时，按 RFC 忽略 Range、发整份
+  const rangeHeader = rawRange && (!ifRange || ifRange === etag || ifRange === lastModified) ? rawRange : '';
+  const range = rangeHeader ? parseRangeHeader(rangeHeader, size) : null;
+
+  if (range && range.unsatisfiable) {
+    res.writeHead(416, Object.assign({}, headers, { 'Content-Range': `bytes */${size}`, 'Content-Length': '0' }));
+    return res.end();
+  }
+
+  let stream;
+  const headOnly = req.method === 'HEAD';
+  if (range) {
+    res.writeHead(206, Object.assign({}, headers, {
+      'Content-Range': `bytes ${range.start}-${range.end}/${size}`,
+      'Content-Length': String(range.end - range.start + 1),
+    }));
+    if (headOnly) return res.end();
+    stream = fs.createReadStream(file, { start: range.start, end: range.end });
+  } else {
+    res.writeHead(200, Object.assign({}, headers, { 'Content-Length': String(size) }));
+    if (headOnly) return res.end();
+    stream = fs.createReadStream(file);
+  }
+  // 读到一半文件被删/被占用：销毁响应，让客户端看到连接中断而不是「长度对不上的坏包」
+  stream.on('error', () => { try { res.destroy(); } catch { /* ignore */ } });
+  res.on('close', () => { try { stream.destroy(); } catch { /* ignore */ } });
+  stream.pipe(res);
 }
 
 /**
@@ -789,7 +879,7 @@ function createServer({ hub, port = DEFAULT_PORT, host = '127.0.0.1', onShutdown
         if (!guard.isValidJobId(id)) { res.writeHead(400); return res.end('Bad job id'); }
         const job = hub.get(id);
         if (!job || !job.result || !job.result.outFile) { res.writeHead(404); return res.end('Not Found'); }
-        return sendFile(res, job.result.outFile);
+        return sendFile(req, res, job.result.outFile);
       }
       // 视频壁纸预览：直接抽 manifest 里的 mp4，按 Range 边下边播。
       // 必须跑在下载中心这条共享 Steam 连接上：播放与下载不会各自开一条会话

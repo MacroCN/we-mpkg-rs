@@ -22,6 +22,7 @@ const shadercompat = require('./shadercompat');
 const convertplan = require('./convertplan');
 const { writeJsonAtomic } = require('./atomic-file');
 const { config, ensureDirs, tempDir } = require('./config');
+const { relPath, walkFiles } = require('./fsutil');
 
 const VIDEO_EXT = new Set(['.mp4', '.webm', '.avi', '.wmv', '.mkv', '.mov', '.m4v']);
 const SCENE_PKG = 'scene.pkg';
@@ -37,18 +38,12 @@ function safeFileName(s) {
 
 function listFiles(dir) {
   const out = [];
-  const walk = (d) => {
-    for (const ent of fs.readdirSync(d, { withFileTypes: true })) {
-      const abs = path.join(d, ent.name);
-      if (ent.isDirectory()) walk(abs);
-      else if (ent.isFile()) out.push(abs);
-    }
-  };
-  walk(dir);
+  // 读不了子目录要直接抛：解包/拷贝阶段静默少文件，包里就缺资源了
+  walkFiles(dir, (abs) => out.push(abs));
   // 固定顺序：不同文件系统 readdir 顺序不一致，排序后保证同一条目在任意平台产出完全相同的字节
   out.sort((a, b) => {
-    const ra = path.relative(dir, a).replace(/\\/g, '/');
-    const rb = path.relative(dir, b).replace(/\\/g, '/');
+    const ra = relPath(dir, a);
+    const rb = relPath(dir, b);
     return ra < rb ? -1 : (ra > rb ? 1 : 0);
   });
   return out;
@@ -312,14 +307,14 @@ function sceneHasAudioReactive(projectDir, opts = {}) {
         if (fs.statSync(abs).size > MAX_TEXT) continue;
         const text = fs.readFileSync(abs, 'utf8');
         if (/g_AudioSpectrum\d+(?:Left|Right)/.test(text)) {
-          return hit(`${path.relative(projectDir, abs).split(path.sep).join('/')} 含 g_AudioSpectrum`);
+          return hit(`${relPath(projectDir, abs)} 含 g_AudioSpectrum`);
         }
         if (AUDIO_HINT_RE.test(text)) {
-          return hit(`${path.relative(projectDir, abs).split(path.sep).join('/')} 提到音频响应`);
+          return hit(`${relPath(projectDir, abs)} 提到音频响应`);
         }
         // JSON 里直接写 "audio" / "spectrum" 这类键（不同壁纸命名不统一，按字面兜底）
         if ((ext === '.json' || ext === '.scene') && /"?(audio|spectrum|fft)[a-z]*"?\s*:/.test(text)) {
-          return hit(`${path.relative(projectDir, abs).split(path.sep).join('/')} 声明了音频相关属性`);
+          return hit(`${relPath(projectDir, abs)} 声明了音频相关属性`);
         }
       } catch { /* 读不到就跳过 */ }
     }
@@ -427,25 +422,18 @@ function repairSceneCompat(projectDir, opts = {}) {
  */
 function verifyShaders(projectDir) {
   const stats = { fixed: 0, literals: 0, structural: 0 };
-  const walk = (d) => {
-    let ents;
-    try { ents = fs.readdirSync(d, { withFileTypes: true }); } catch { return; }
-    for (const ent of ents) {
-      const abs = path.join(d, ent.name);
-      if (ent.isDirectory()) { walk(abs); continue; }
-      if (!shadercompat.isShaderPath(ent.name)) continue;
-      let src;
-      try { src = fs.readFileSync(abs, 'utf8'); } catch { continue; }
-      const rel = path.relative(projectDir, abs).split(path.sep).join('/');
-      const r = shadercompat.rewriteAll(src, { relPath: rel });
-      if (r.text === src) continue;
-      fs.writeFileSync(abs, r.text);
-      stats.fixed++;
-      stats.literals += r.literalsChanged;
-      stats.structural += r.structural;
-    }
-  };
-  walk(projectDir);
+  // 复检是「尽力而为」：某个子目录读不到不该让整包失败，跳过继续
+  walkFiles(projectDir, (abs, rel) => {
+    if (!shadercompat.isShaderPath(path.basename(abs))) return;
+    let src;
+    try { src = fs.readFileSync(abs, 'utf8'); } catch { return; }
+    const r = shadercompat.rewriteAll(src, { relPath: rel });
+    if (r.text === src) return;
+    fs.writeFileSync(abs, r.text);
+    stats.fixed++;
+    stats.literals += r.literalsChanged;
+    stats.structural += r.structural;
+  }, { swallowErrors: true });
   return stats;
 }
 
@@ -478,43 +466,31 @@ function collectAutosizeInfo(projectDir) {
     return found;
   };
 
-  const walk = (dir) => {
-    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
-      const abs = path.join(dir, ent.name);
-      if (ent.isDirectory()) { walk(abs); continue; }
-      if (!ent.name.endsWith('.json')) continue;
-      let model;
-      try { model = JSON.parse(fs.readFileSync(abs, 'utf8')); } catch { continue; }
-      if (!model || !model.autosize) continue;
-      const texs = model.material ? collectMaterial(model.material) : [];
-      const rel = path.relative(projectDir, abs).split(path.sep).join('/');
-      texs.puppet = !!model.puppet; // 骨骼/木偶模型的几何来自 mdl，不能按纹理尺寸补偿
-      models.set(rel, texs);
-    }
-  };
-  walk(modelsDir);
+  walkFiles(modelsDir, (abs, rel) => {
+    if (!abs.endsWith('.json')) return;
+    let model;
+    try { model = JSON.parse(fs.readFileSync(abs, 'utf8')); } catch { return; }
+    if (!model || !model.autosize) return;
+    const texs = model.material ? collectMaterial(model.material) : [];
+    texs.puppet = !!model.puppet; // 骨骼/木偶模型的几何来自 mdl，不能按纹理尺寸补偿
+    models.set(rel, texs);
+  });
   return { models };
 }
 
 /** 收集 materials 下每张 .tex 现在的实际像素尺寸（缩放之后），供 autosize 补偿用。 */
 function collectTexDims(projectDir) {
   const dims = new Map();
-  const walk = (dir) => {
-    let ents;
-    try { ents = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
-    for (const ent of ents) {
-      const abs = path.join(dir, ent.name);
-      if (ent.isDirectory()) { walk(abs); continue; }
-      if (!ent.name.toLowerCase().endsWith('.tex')) continue;
-      try {
-        const t = tex.parseTex(fs.readFileSync(abs));
-        const w = t.images?.[0]?.mips?.[0]?.width || t.header?.imageWidth || 0;
-        const h = t.images?.[0]?.mips?.[0]?.height || t.header?.imageHeight || 0;
-        if (w > 0 && h > 0) dims.set(ent.name, { w, h });
-      } catch { /* 解析不了就不参与 */ }
-    }
-  };
-  walk(path.join(projectDir, 'materials'));
+  // materials 可能不存在（纯视频/网页壁纸），读不到目录就跳过
+  walkFiles(path.join(projectDir, 'materials'), (abs) => {
+    if (!abs.toLowerCase().endsWith('.tex')) return;
+    try {
+      const t = tex.parseTex(fs.readFileSync(abs));
+      const w = t.images?.[0]?.mips?.[0]?.width || t.header?.imageWidth || 0;
+      const h = t.images?.[0]?.mips?.[0]?.height || t.header?.imageHeight || 0;
+      if (w > 0 && h > 0) dims.set(path.basename(abs), { w, h });
+    } catch { /* 解析不了就不参与 */ }
+  }, { swallowErrors: true });
   return dims;
 }
 
@@ -677,23 +653,23 @@ function flattenSceneVisibility(projectDir, opts = {}) {
   return changed;
 }
 
-function adaptForMobile(projectDir, opts = {}) {
-  const onLog = opts.onLog || (() => {});
-  const onProgress = opts.onProgress || (() => {});
-  const warnings = [];
-  const textureTotal = Math.max(0, Number(opts.textureTotal) || 0);
-  let textureDone = 0;
-  // 纹理引擎：Rust 是必需组件，缺引擎直接失败（不再有纯 JS 路径）
-  const engine0 = rusttex.info();
-  if (!engine0.enabled) {
+/** Rust 纹理引擎是必需组件，缺引擎直接失败（不再有纯 JS 路径），返回转换前的引擎快照 */
+function ensureRustEngine() {
+  const engine = rusttex.info();
+  if (!engine.enabled) {
     throw new Error('Rust 纹理引擎不可用，无法打包：'
       + '请先 cargo build --release --manifest-path rust/tex-cli/Cargo.toml，'
       + '或用 WE_RUST_TEX 指定 rust-tex 路径'
-      + (engine0.error ? `（${engine0.error.split('\n')[0]}）` : ''));
+      + (engine.error ? `（${engine.error.split('\n')[0]}）` : ''));
   }
-  onLog(`  纹理加速引擎: Rust（${engine0.path}${engine0.version ? ' v' + engine0.version : ''}）`);
-  const stats0 = { ...engine0.stats };
+  return engine;
+}
 
+/**
+ * 纹理阶段：报档位 → 量尺/收 autosize → convertTexDir。
+ * 进度回调由调用方给（它还要在闭包里累加计数），这里不自己数。
+ */
+function convertTextures(projectDir, opts, { onLog, onProgress, textureTotal, onResource }) {
   const preset = typeof opts.preset === 'string' ? tex.presetOf(opts.preset) : (opts.preset || tex.presetOf('high'));
   onLog(`  画质档位: ${preset.label}（图片 reduction=${preset.reduction}；视频 ${videoUtil.videoTarget(preset).label} 上限 ${videoUtil.videoTarget(preset).maxLongEdge || '不限'}px）`);
 
@@ -709,14 +685,13 @@ function adaptForMobile(projectDir, opts = {}) {
     videoMaxWidth: opts.videoMaxWidth,
     videoPreset: opts.videoPreset,
     checkpoint: opts.checkpoint,
-    onResource: () => {
-      textureDone++;
-      onProgress({ phase: 'convert', done: textureDone, total: textureTotal, detail: '纹理转换' });
-    },
+    onResource,
   });
-  warnings.push(...texRes.warnings);
+  return { preset, autosizeInfo, texRes };
+}
 
-  onProgress({ phase: 'shader', detail: '着色器兼容改写' });
+/** 着色器改写：先批量 patch，定稿前再复检一遍兜底 */
+function rewriteShaders(projectDir, opts, onLog, warnings) {
   const shaderStats = shadercompat.patchDir(projectDir, { onLog, checkpoint: opts.checkpoint });
   if (shaderStats.rewritten) {
     onLog(`  着色器兼容改写: ${shaderStats.rewritten} 个文件 / ${shaderStats.literals} 处补 .0 / ${shaderStats.structural} 处结构性修正`);
@@ -732,6 +707,33 @@ function adaptForMobile(projectDir, opts = {}) {
     shaderStats.literals += shaderVerify.literals;
     shaderStats.structural += shaderVerify.structural;
   }
+  return shaderStats;
+}
+
+function adaptForMobile(projectDir, opts = {}) {
+  const onLog = opts.onLog || (() => {});
+  const onProgress = opts.onProgress || (() => {});
+  const warnings = [];
+  const textureTotal = Math.max(0, Number(opts.textureTotal) || 0);
+  let textureDone = 0;
+
+  const engine0 = ensureRustEngine();
+  onLog(`  纹理加速引擎: Rust（${engine0.path}${engine0.version ? ' v' + engine0.version : ''}）`);
+  const stats0 = { ...engine0.stats };
+
+  const { autosizeInfo, texRes } = convertTextures(projectDir, opts, {
+    onLog,
+    onProgress,
+    textureTotal,
+    onResource: () => {
+      textureDone++;
+      onProgress({ phase: 'convert', done: textureDone, total: textureTotal, detail: '纹理转换' });
+    },
+  });
+  warnings.push(...texRes.warnings);
+
+  onProgress({ phase: 'shader', detail: '着色器兼容改写' });
+  const shaderStats = rewriteShaders(projectDir, opts, onLog, warnings);
 
   const dropped = repairSceneCompat(projectDir, { onLog, dropAudioLayers: opts.dropAudioLayers });
   warnings.push(...dropped.warnings);
@@ -780,19 +782,14 @@ function stripAudio(projectDir, opts = {}) {
     onLog('  音频保留：检测到音频交互（频谱/音频响应），删掉音频后相关效果收不到数据');
     return result;
   }
-  const walk = (d) => {
-    for (const ent of fs.readdirSync(d, { withFileTypes: true })) {
-      const abs = path.join(d, ent.name);
-      if (ent.isDirectory()) { walk(abs); continue; }
-      if (!AUDIO_EXT.has(path.extname(ent.name).toLowerCase())) continue;
-      const size = fs.statSync(abs).size;
-      fs.rmSync(abs, { force: true });
-      result.removed++;
-      result.bytes += size;
-      result.files.push(path.relative(projectDir, abs).split(path.sep).join('/'));
-    }
-  };
-  walk(projectDir);
+  walkFiles(projectDir, (abs, rel) => {
+    if (!AUDIO_EXT.has(path.extname(abs).toLowerCase())) return;
+    const size = fs.statSync(abs).size;
+    fs.rmSync(abs, { force: true });
+    result.removed++;
+    result.bytes += size;
+    result.files.push(rel);
+  });
   if (result.removed) {
     onLog(`  音频剥离: ${result.removed} 个文件 / ${(result.bytes / 1048576).toFixed(2)} MB`);
   }
@@ -986,6 +983,21 @@ async function packFromItemDir(itemDir, opts = {}) {
   const outDir = opts.outDir || config.OUTPUT_DIR;
   const outFile = path.join(outDir, `${safeFileName(title)}_${id}.mpkg`);
   const magic = pickMagic(prepared.type, opts.videoMagic);
+  // 写容器前先量一遍真实体积：头部 offset 是 i32，数据区与单条目都封顶 2 GiB。
+  // 在这里拦住能省掉「写到 2 GiB 才失败」的那几分钟，而且能直接点名是哪个文件太大。
+  // 纹理已经按档位压过，所以这里量到的是最终体积，不会误报。
+  {
+    let total = 0;
+    let biggest = null;
+    for (const f of listFiles(mobileDir)) {
+      let sz = 0;
+      try { sz = fs.statSync(f).size; } catch { continue; }
+      total += sz;
+      if (!biggest || sz > biggest.size) biggest = { file: relPath(mobileDir, f), size: sz };
+    }
+    const tooLarge = pkgformat.pkgSizeError(total, biggest);
+    if (tooLarge) throw tooLarge;
+  }
   onProgress({ phase: 'write', detail: '写入 mpkg' });
   const built = writeMpkg(mobileDir, outFile, { magic });
   onLog(`✔ 输出: ${outFile} (${(built.size / 1024 / 1024).toFixed(2)} MB, ${built.entries.length} 个文件, ${magic})`);
@@ -1036,7 +1048,7 @@ function sourceStamp(dir) {
   for (const f of listFiles(dir)) {
     try {
       const st = fs.statSync(f);
-      h.update(path.relative(dir, f).split(path.sep).join('/'));
+      h.update(relPath(dir, f));
       h.update(`${st.size}:${st.mtimeMs}\n`);
     } catch { /* 读取中消失就算了 */ }
   }
@@ -1136,7 +1148,7 @@ function analyze(inputPath) {
     out.kind = 'dir';
     out.project = readProjectJson(inputPath);
     out.files = listFiles(inputPath).map((f) => ({
-      path: path.relative(inputPath, f).split(path.sep).join('/'),
+      path: relPath(inputPath, f),
       size: fs.statSync(f).size,
     }));
     out.type = detectType(inputPath, out.project);

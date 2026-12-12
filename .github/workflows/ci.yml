@@ -48,5 +48,20 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      # 语法门禁：用例覆盖不到「某个文件根本 require 不进来 / 少一个括号」这类问题，
+      # 而这类问题在真机上的表现就是整块功能没了。node --check 是零依赖的解析检查。
+      - name: Syntax check（全量 node --check）
+        run: |
+          fail=0
+          while IFS= read -r f; do
+            node --check "$f" || { echo "::error file=$f::语法检查失败"; fail=1; }
+          done < <(git ls-files '*.js' | grep -v '^android/app/src/main/assets/')
+          exit $fail
+
+      # 依赖漏洞只报告不拦：传递依赖的升级窗口不由本项目决定，
+      # 但每次 PR 都能在日志里看到新增的高危项。
+      - name: npm audit（只报告）
+        run: npm audit --omit=dev || true
+
       - name: npm test
         run: npm test

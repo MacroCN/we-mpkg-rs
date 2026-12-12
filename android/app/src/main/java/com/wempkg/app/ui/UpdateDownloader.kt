@@ -142,9 +142,15 @@ object UpdateDownloader {
      */
     fun start(context: Context, urls: List<String>, fileName: String, version: String, sha256: String? = null) {
         if (state.running) return
-        val candidates = urls.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        // 只认 https：安装包是这条链路上唯一能直接落地成「可执行文件」的东西，
+        // 加速器一旦是明文 http，同一个 Wi-Fi 下谁都能把它换成自己的 APK。
+        // （sha256 空着的旧服务端更是只靠这一层兜底，不能放行明文。）
+        val candidates = urls.map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .filter { it.startsWith("https://", ignoreCase = true) }
+            .distinct()
         if (candidates.isEmpty()) {
-            state = State(error = "没有可用的下载地址")
+            state = State(error = "下载地址必须是 HTTPS（明文 HTTP 的加速器会被拒绝）")
             return
         }
         val app = context.applicationContext
@@ -344,7 +350,13 @@ object UpdateDownloader {
                 val loc = c.getHeaderField("Location")
                 c.disconnect()
                 if (loc.isNullOrBlank() || ++hops > 5) throw IllegalStateException("重定向异常")
-                target = if (loc.startsWith("http")) loc else URL(URL(target), loc).toString()
+                val nextUrl = URL(URL(target), loc)
+                // 不跟随降级跳转：GitHub 的 302 一律是 https 对象存储，
+                // 出现 http 目标只能是链路被改过，宁可直接报错。
+                if (!nextUrl.protocol.equals("https", ignoreCase = true)) {
+                    throw IllegalStateException("重定向到非 HTTPS 地址，已拒绝（" + nextUrl.protocol + "）")
+                }
+                target = nextUrl.toString()
                 continue
             }
             return c

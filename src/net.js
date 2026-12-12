@@ -12,6 +12,7 @@ const fs = require('fs');
 const path = require('path');
 const { config, effectiveProxy } = require('./config');
 const guard = require('./guard');
+const { withFamily } = require('./netpref');
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
 
@@ -29,7 +30,7 @@ function parseProxy(raw) {
       auth: u.username
         ? 'Basic ' + Buffer.from(`${decodeURIComponent(u.username)}:${decodeURIComponent(u.password || '')}`).toString('base64')
         : '',
-      raw: v,
+      // 不再回带完整 URL：里面可能含密码，且没有任何调用方需要它（要日志就走 redactProxy）
     };
   } catch {
     return null;
@@ -62,7 +63,7 @@ function setLoginCookie(cookie) {
  * 开关走文件而不是环境变量：libwempkg-node.so 是预编译的，JNI 签名不能加参数，
  * App 侧开诊断模式时在 .cache/diag-on 建文件，这边 5 秒缓存一次判定。
  */
-let diagCache = { at: 0, on: false };
+
 
 // 网络日志同样要防膨胀：单日上限 2MB，只留最近 7 天
 const NET_LOG_DAY_MS = 86400 * 1000;
@@ -84,12 +85,8 @@ function cleanNetLogs(dir) {
 }
 
 function diagOn() {
-  const now = Date.now();
-  if (now - diagCache.at < 5000) return diagCache.on;
-  let on = false;
-  try { on = fs.existsSync(path.join(config.CACHE_DIR, 'diag-on')); } catch { /* ignore */ }
-  diagCache = { at: now, on };
-  return on;
+  // 判定收口到 diag.js（同一个开关，网络 trace 与采样日志共用一份缓存）
+  return require('./diag').on();
 }
 
 function traceReq(on, urlStr, t0, status, attempt, proxy, err, method) {
@@ -224,40 +221,41 @@ function requestOnce(urlStr, opts, proxy) {
 
     if (!proxy) {
       const mod = isHttps ? https : http;
-      send(mod.request({
+      // family：安卓 VPN/加速器的 IPv6 常被黑洞，握手阶段就被 RST（见 netpref.js）
+      send(mod.request(withFamily({
         protocol: u.protocol,
         hostname: u.hostname,
         port: u.port || (isHttps ? 443 : 80),
         path: u.pathname + u.search,
         method: opts.method || 'GET',
         headers,
-      }, onResponse));
+      }), onResponse));
       return;
     }
 
     if (!isHttps) {
       const h = Object.assign({}, headers);
       if (proxy.auth) h['Proxy-Authorization'] = proxy.auth;
-      send(http.request({
+      send(http.request(withFamily({
         hostname: proxy.hostname,
         port: proxy.port,
         method: opts.method || 'GET',
         path: `${u.protocol}//${u.hostname}${u.port ? ':' + u.port : ''}${u.pathname}${u.search}`,
         headers: h,
-      }, onResponse));
+      }), onResponse));
       return;
     }
 
     // https over HTTP proxy: CONNECT 隧道
     const connectHeaders = { Host: `${u.hostname}:${u.port || 443}` };
     if (proxy.auth) connectHeaders['Proxy-Authorization'] = proxy.auth;
-    const connectReq = http.request({
+    const connectReq = http.request(withFamily({
       hostname: proxy.hostname,
       port: proxy.port,
       method: 'CONNECT',
       path: `${u.hostname}:${u.port || 443}`,
       headers: connectHeaders,
-    });
+    }));
     active = connectReq;
     connectReq.setTimeout(timeout, () => connectReq.destroy(new Error('Proxy CONNECT timeout')));
     connectReq.on('error', fail);
@@ -320,7 +318,16 @@ async function request(urlStr, opts = {}) {
     while (cur.status >= 300 && cur.status < 400 && cur.headers && cur.headers.location && redirects < 5) {
       const loc = cur.headers.location;
       const fromUrl = cur.url || urlStr;
-      const next = new URL(loc, fromUrl).toString();
+      // 不跟随「降级重定向」：https 被 302 到 http（或被换成 file:/data: 之类），
+      // 后面整包内容就进明文了 —— 更新包、manifest、节点测速结果都走这条 net 层。
+      const nextUrl = new URL(loc, fromUrl);
+      const fromProto = new URL(fromUrl).protocol;
+      if (nextUrl.protocol !== 'https:' && (fromProto === 'https:' || nextUrl.protocol !== 'http:')) {
+        // 直接抛：这类拒绝不该被「重试一次」掩盖成 HTTP 3xx 的普通错误
+        traceReq(diag, urlStr, t0, cur.status, attempt, proxy, null, opts.method);
+        throw new Error(`拒绝不安全的重定向：${fromProto} → ${nextUrl.protocol}（${urlStr}）`);
+      }
+      const next = nextUrl.toString();
       const method = cur.status === 303 ? 'GET' : (opts.method || 'GET');
       const headers = Object.assign({}, opts.headers || {});
       // 跨域重定向时不能把 Steam 登录态/授权头带到第三方站点

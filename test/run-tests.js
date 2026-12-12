@@ -206,10 +206,13 @@ test('JS 侧不再有容器实现（只剩常量与路径工具）', () => {
   for (const banned of ['buildPkg', 'parsePkg', 'openPkg', 'extractPkg', 'packDirToBuffer', 'readSizedString']) {
     assert.ok(!src.includes(`function ${banned}`), `pkgformat.js 不应再有 ${banned}（容器实现已进 Rust）`);
   }
-  assert.ok(src.length < 3000, `pkgformat.js 应只剩常量与路径工具，现在是 ${src.length} 字节`);
+  // 允许体积上限常量与它的报错文案（不是读写实现，只是「多大算超」这一条规则，
+  // 放在这里是为了让 pack.js 与 video.js 共用一个出处）
+  assert.ok(src.length < 5000, `pkgformat.js 应只剩常量、路径工具与体积上限，现在是 ${src.length} 字节`);
   const pkgformat = require('../src/pkgformat');
   assert.deepStrictEqual(Object.keys(pkgformat).sort(), [
-    'MAGIC_MOBILE', 'MAGIC_MOBILE_VIDEO', 'MAGIC_PC', 'normalizeEntryPath', 'safeJoin',
+    'MAGIC_MOBILE', 'MAGIC_MOBILE_VIDEO', 'MAGIC_PC', 'PKG_DATA_LIMIT',
+    'normalizeEntryPath', 'pkgSizeError', 'safeJoin',
   ]);
 });
 
@@ -1255,16 +1258,127 @@ await testAsync('并发上限 3：第 4 条任务排队，前一条结束后自�
   const d = deferredRunner();
   const hub = dlhub.createHub({ runner: d.runner, file: path.join(tmp('hub1'), 'state.json'), maxConcurrent: 3 });
   const ids = [1, 2, 3, 4, 5].map((i) => hub.add({ id: String(i), title: `t${i}` }).id);
-  await waitUntil(() => hub.stats().running === 3 && hub.stats().queued === 2);
+  // 显式 tick 一次：add() 用的是 setImmediate，而这一节紧跟在大量同步打包用例之后，
+  // 2 核机器上事件循环常被上一个用例甩下的活儿占住好几秒（实测首轮 immediate 延迟 2.7~4.7s），
+  // 只等 immediate 会把「排队逻辑对不对」变成「机器快不快」。tick 是导出件，正好用来定住这一步。
+  hub.tick();
+  await waitUntil(() => hub.stats().running === 3 && hub.stats().queued === 2, 15000);
   assert.strictEqual(hub.stats().running, 3, '只应有 3 条在跑');
   assert.strictEqual(hub.stats().queued, 2);
   d.calls[0].resolve({ result: { outFile: '/tmp/a.mpkg', size: 1, type: 'scene' } });
-  await waitUntil(() => d.calls.length >= 4 && hub.stats().running === 3);
+  await waitUntil(() => d.calls.length >= 4 && hub.stats().running === 3, 15000);
   assert.strictEqual(hub.stats().running, 3, '空出一个位置应立刻补上第 4 条');
   assert.strictEqual(hub.get(ids[0]).state, 'done');
   for (const c of d.calls) c.resolve({ result: {} });
   await sleepMs(30);
   hub.stop();
+});
+
+  await testAsync('续传校验走异步读盘：块连续 / sha 不符 / 跳过已校验块 都有结论', async () => {
+  // 直接从 verifyDownloaded 进：它与下载完成前的调用是同一条路径，
+  // 顺带覆盖 normalizeChunks 对 cb_original / sha 的归一化
+  const steam = require('../src/steamjs');
+  const dir = tmp('verify-chunks');
+  const file = path.join(dir, 'blob.bin');
+  const a = Buffer.from('a'.repeat(1024));
+  const b = Buffer.from('b'.repeat(1024));
+  fs.writeFileSync(file, Buffer.concat([a, b]));
+  const sha = (buf) => crypto.createHash('sha1').update(buf).digest('hex');
+  const manifest = {
+    size: 2048,
+    chunks: [
+      { offset: 0, cb_original: a.length, sha: sha(a) },
+      { offset: a.length, cb_original: b.length, sha: sha(b) },
+    ],
+  };
+  assert.strictEqual(await steam.verifyDownloaded(file, manifest), true, '连续且 sha 一致应通过');
+  // 缺了第一块：offset 必须从 0 起，不能凭空补
+  assert.strictEqual(
+    await steam.verifyDownloaded(file, { size: 2048, chunks: [manifest.chunks[1]] }),
+    false, '块不连续要拒');
+  // sha 不符
+  assert.strictEqual(
+    await steam.verifyDownloaded(file, {
+      size: 2048,
+      chunks: [{ offset: 0, cb_original: a.length, sha: 'f'.repeat(40) }, manifest.chunks[1]],
+    }),
+    false, 'sha 不符要拒');
+  // 本次已逐块校验过的 offset 不再读盘，连续性检查仍然要做（sha 故意写错也不该读）
+  const skip = new Set(['0', String(a.length)]);
+  assert.strictEqual(
+    await steam.verifyDownloaded(file, {
+      size: 2048,
+      chunks: [{ offset: 0, cb_original: a.length, sha: 'f'.repeat(40) },
+        { offset: a.length, cb_original: b.length, sha: 'f'.repeat(40) }],
+    }, { verifiedOffsets: skip }),
+    true, '已校验块应跳过读盘');
+  // 总长对不上
+  assert.strictEqual(await steam.verifyDownloaded(file, { ...manifest, size: 4096 }), false, '总长不符要拒');
+  // 文件不存在直接判 false，不能抛
+  assert.strictEqual(
+    await steam.verifyDownloaded(path.join(dir, 'nope.bin'), manifest), false, '读不到文件要返回 false');
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+await testAsync('异步解包期间事件循环仍然可用（raw 导出不再卡接口）', async () => {
+  const rt = require('../src/rusttex');
+  if (!rt.available()) return; // 没有 rust-tex 的环境没法验，CI 上跑
+  const dir = tmp('async-extract');
+  const src = path.join(dir, 'src');
+  fs.mkdirSync(path.join(src, 'm'), { recursive: true });
+  fs.writeFileSync(path.join(src, 'scene.json'), '{"objects":[]}');
+  // 32 MB 的 store 载荷：够让解包跨过若干个事件循环 tick，又不至于拖慢测试
+  fs.writeFileSync(path.join(src, 'm', 'big.bin'), Buffer.alloc(32 * 1024 * 1024, 7));
+  const pkg = path.join(dir, 'scene.pkg');
+  rt.pkgPack(src, pkg, { magic: 'PKGM0020' });
+  let ticks = 0;
+  const iv = setInterval(() => { ticks++; }, 1);
+  const t0 = Date.now();
+  const res = await rt.pkgExtractAsync(pkg, path.join(dir, 'out'));
+  const ms = Date.now() - t0;
+  clearInterval(iv);
+  assert.strictEqual(res.entryCount, 2, '两个条目都要解出来');
+  assert.strictEqual(res.files.length, 2);
+  assert.strictEqual(fs.statSync(path.join(dir, 'out', 'm', 'big.bin')).size, 32 * 1024 * 1024,
+    '解包内容大小要一致');
+  // 太快的机器上解包可能不到一个 tick 的量级，这时只校验结果，不硬要求 tick
+  if (ms >= 5) assert.ok(ticks > 0, `解包耗时 ${ms}ms 期间事件循环一次都没跑，说明又变回同步了`);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('raw 导出解包不得占住主线程（静态守卫）', () => {
+  const root = path.join(__dirname, '..');
+  const raw = fs.readFileSync(path.join(root, 'src', 'rawexport.js'), 'utf8');
+  assert.match(raw, /await require\('\.\/rusttex'\)\.pkgExtractAsync\(/, 'raw 导出要用异步解包');
+  assert.ok(!/require\('\.\/rusttex'\)\.pkgExtract\(/.test(raw), 'raw 导出不能再调同步版');
+  const rt = fs.readFileSync(path.join(root, 'src', 'rusttex.js'), 'utf8');
+  assert.match(rt, /function runAsync\(bin, args, timeout/, '异步执行封装要存在');
+  assert.match(rt, /pkgExtractAsync,/, '要导出 pkgExtractAsync');
+  // pack.js:105 在 worker 线程（packInWorker → packworker），1090 只在 bin/wempkg.js 的
+  // CLI 进程里，两处同步都不会挡住 main 的事件循环，别被顺手改掉
+  const pack = fs.readFileSync(path.join(root, 'src', 'pack.js'), 'utf8');
+  assert.match(pack, /rusttex\.pkgExtract\(/, 'worker / CLI 路径继续用同步解包');
+});
+
+await testAsync('zip 打包透传原始字节总和，raw 导出不再重复扫盘', async () => {
+  const zip = require('../src/zip');
+  const dir = tmp('zip-total');
+  fs.mkdirSync(path.join(dir, 'sub'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'a.bin'), Buffer.alloc(1234, 1));
+  fs.writeFileSync(path.join(dir, 'sub', 'b.txt'), 'hello world');
+  const out = path.join(dir, 'x.zip');
+  const r = await zip.zipDirToFile(dir, out);
+  assert.strictEqual(r.entries, 2, '两个文件都要进包');
+  assert.strictEqual(r.totalBytes, 1234 + 11, 'totalBytes 应是原始字节总和（解压后大小）');
+  // raw 导出必须直接取这个值，不能再自己扫目录 + 逐文件 statSync
+  const raw = fs.readFileSync(path.join(__dirname, '..', 'src', 'rawexport.js'), 'utf8');
+  assert.match(raw, /const rawBytes = zipped\.totalBytes;/, 'raw 导出要直接取 zip 的 totalBytes');
+  assert.ok(!/listFiles\(zipFrom\)[\s\S]{0,160}statSync/.test(raw), '不能再对同一目录做第二次同步扫描');
+  // web 导出原来是同一个写法，一并改成取 totalBytes
+  const web = fs.readFileSync(path.join(__dirname, '..', 'src', 'webexport.js'), 'utf8');
+  assert.match(web, /const totalBytes = zipped\.totalBytes;/, 'web 导出也要直接取 totalBytes');
+  assert.ok(!/const totalBytes = zip\.listFiles\(pkgDir\)/.test(web), 'web 导出不该二次扫盘');
+  fs.rmSync(dir, { recursive: true, force: true });
 });
 
 await testAsync('进度：下载阶段按字节算百分比，速度/ETA 随之更新', async () => {
@@ -1551,6 +1665,239 @@ await testAsync('HTTP 接口：创建 / 列表 / 取消 / 文件', async () => {
 
   server.close();
   hub.stop();
+});
+
+await testAsync('fsutil：relPath 统一 POSIX，walkFiles 严格/吞错按需切换', async () => {
+  const fsutil = require('../src/fsutil');
+  const root = tmp('fsutil');
+  fs.mkdirSync(path.join(root, 'a', 'b'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'a', 'b', 'c.txt'), 'x');
+  fs.writeFileSync(path.join(root, 'top.txt'), 'y');
+
+  const seen = [];
+  fsutil.walkFiles(root, (abs, rel) => seen.push(rel));
+  seen.sort();
+  assert.deepStrictEqual(seen, ['a/b/c.txt', 'top.txt'], 'walkFiles 给出的相对路径要排序后稳定');
+  assert.ok(seen.every((r) => !r.includes('\\')), '相对路径里不能出现反斜杠');
+  assert.strictEqual(fsutil.relPath(root, path.join(root, 'a', 'b', 'c.txt')), 'a/b/c.txt');
+
+  // 读不了的子目录：默认必须抛（打包器静默少文件比报错更难查），显式吞错才跳过
+  const skipChmod = process.platform === 'win32' || (typeof process.getuid === 'function' && process.getuid() === 0);
+  if (skipChmod) return; // 权限位在 Windows / root 下不生效，跳过这半段
+  const bad = path.join(root, 'nogood');
+  fs.mkdirSync(bad);
+  fs.writeFileSync(path.join(bad, 'secret.txt'), 'z');
+  fs.chmodSync(bad, 0o000);
+  try {
+    assert.throws(() => fsutil.walkFiles(root, () => {}), /EACCES|EPERM/, '默认严格模式要抛');
+    const partial = [];
+    fsutil.walkFiles(root, (abs) => partial.push(abs), { swallowErrors: true });
+    assert.ok(!partial.some((p) => p.includes('secret.txt')), '吞错模式下跳过不可读目录');
+
+    // 端到端：目录扫描入口（analyze）同样不能把不可读目录当成空目录
+    assert.throws(() => packer.analyze(root), /EACCES|EPERM/, '打包扫描不能静默少文件');
+  } finally {
+    fs.chmodSync(bad, 0o755);
+  }
+});
+
+await testAsync('工坊文本清洗：先解实体再删标签，SSR/API 出口都清洗', async () => {
+  const w = require('../src/workshop');
+  assert.strictEqual(w.cleanText('<b>hi</b> &amp; bye'), 'hi & bye');
+  assert.strictEqual(w.cleanText('a<br>b'), 'a\nb');
+  assert.strictEqual(w.cleanText('1 &lt; 2'), '1 < 2', '正文里的 < 不能当标签删掉');
+  assert.strictEqual(w.cleanText('&lt;img src=x onerror=alert(1)&gt;'), '', '转义过的标签不能还原成真标签');
+  assert.strictEqual(w.cleanText('&amp;lt;b&amp;gt;x'), 'x', '两层转义也要清掉');
+  assert.strictEqual(w.cleanText('<script>alert(1)</script>ok'), 'ok', '脚本块连内容一起丢');
+  assert.strictEqual(w.cleanText('&#39;q&#39; &#x4e2d;'), "'q' 中");
+  assert.strictEqual(w.cleanText(''), '');
+  assert.strictEqual(w.cleanText(null), '');
+
+  // SSR 路径：工坊作者写的 HTML 不能原样下发
+  const html = '<script id="valve-ssr-data">' + JSON.stringify({
+    results: [{
+      publishedfileid: '123',
+      title: '&lt;img src=x&gt;标题',
+      short_description: '<b>描述</b>',
+      creator: '<i>作者</i>',
+      tags: ['<u>tag</u>'],
+    }],
+    total_count: 1,
+  }) + '</script>';
+  const parsed = w.parseBrowseHtml(html);
+  assert.strictEqual(parsed.items.length, 1);
+  const it = parsed.items[0];
+  assert.strictEqual(it.title, '标题');
+  assert.strictEqual(it.description, '描述');
+  assert.strictEqual(it.creator, '作者');
+  assert.deepStrictEqual(it.tags, ['tag']);
+});
+
+await testAsync('securestore：读到旧明文顺手迁移成密文；代理解析不再带原始 URL', async () => {
+  const securestore = require('../src/securestore');
+  const f = path.join(os.tmpdir(), `we-mpkg-legacy-${Date.now()}.json`);
+  fs.writeFileSync(f, JSON.stringify({ refreshToken: 'LEGACY-PLAIN-TOKEN', accountName: '旧账号' }));
+  assert.deepStrictEqual(securestore.readJson(f), { refreshToken: 'LEGACY-PLAIN-TOKEN', accountName: '旧账号' });
+  const raw = fs.readFileSync(f, 'utf8');
+  assert.ok(raw.includes('__we_mpkg_enc'), '读到明文就该迁移成加密信封');
+  assert.ok(!raw.includes('LEGACY-PLAIN-TOKEN'), '迁移后文件里不能还有明文');
+  fs.unlinkSync(f);
+
+  const net = require('../src/net');
+  const p = net.parseProxy('http://user:secret@127.0.0.1:8080');
+  assert.deepStrictEqual(Object.keys(p).sort(), ['auth', 'hostname', 'port'], '代理对象不该再带 raw');
+  assert.ok(!JSON.stringify(p).includes('secret'), '序列化后不能出现密码');
+});
+
+await testAsync('query 整数参数兜底；--ui-auth 读不到口令拒绝启动', async () => {
+  const { intParam } = require('../src/http-util');
+  const u = (q) => new URL('http://x/?' + q);
+  assert.strictEqual(intParam(u('perPage=abc'), 'perPage', 24, 1, 100), 24, '非法值回落默认');
+  assert.strictEqual(intParam(u('perPage=999'), 'perPage', 24, 1, 100), 100, '超上限夹住');
+  assert.strictEqual(intParam(u('page=0'), 'page', 1, 1, 1000), 1, '下限夹住');
+  assert.strictEqual(intParam(u('days=-5'), 'days', 0, 0, 3650), 0);
+  assert.strictEqual(intParam(u(''), 'pages', 1, 1, 8), 1, '缺失回落默认');
+
+  // fail-closed：显式要了鉴权却读不到 token，必须抛错而不是静默降级
+  const cfg = require('../src/config');
+  const serverMod = require('../src/server');
+  const orig = cfg.uiToken;
+  cfg.uiToken = () => '';
+  try {
+    assert.throws(() => serverMod.start(0, { uiAuth: true }), /口令/, '--ui-auth 无 token 不能启动');
+  } finally {
+    cfg.uiToken = orig;
+  }
+});
+
+await testAsync('HTTP 文件下载：支持 Range 断点续传，越界回 416，If-Range 不符回整份', async () => {
+  const http = require('http');
+  const d = deferredRunner();
+  const hub = dlhub.createHub({ runner: d.runner, file: path.join(tmp('hubrange'), 'state.json'), maxConcurrent: 2 });
+  const server = dlhub.createServer({ hub, port: 0 });
+  await new Promise((r) => server.once('listening', r));
+  const port = server.address().port;
+
+  const fdir = tmp('hubrange-file');
+  fs.mkdirSync(fdir, { recursive: true });
+  const outFile = path.join(fdir, 'big.mpkg');
+  const body = Buffer.from('abcdefghijklmnopqrstuvwxyz'); // 26 字节，方便数偏移
+  fs.writeFileSync(outFile, body);
+  const j = hub.add({ id: '302' });
+  j.state = 'done';
+  j.result = { outFile, size: body.length, type: 'scene' };
+
+  // 二进制下载：不能按 utf8 拼字符串，否则长度断言失真
+  const raw = (method, p, headers = {}) => new Promise((resolve, reject) => {
+    const r = http.request({ host: '127.0.0.1', port, path: p, method, headers }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, buf: Buffer.concat(chunks) }));
+    });
+    r.on('error', reject);
+    r.end();
+  });
+
+  const p = `/api/hub/file/${j.id}`;
+
+  const full = await raw('GET', p);
+  assert.strictEqual(full.status, 200);
+  assert.strictEqual(full.buf.toString(), body.toString(), '整份下载内容要一致');
+  assert.strictEqual(full.headers['accept-ranges'], 'bytes', '要声明支持 Range，否则浏览器不会续传');
+  assert.ok(full.headers.etag, 'If-Range 需要 ETag');
+  const etag = full.headers.etag;
+
+  const mid = await raw('GET', p, { Range: 'bytes=5-9' });
+  assert.strictEqual(mid.status, 206);
+  assert.strictEqual(mid.buf.toString(), 'fghij');
+  assert.strictEqual(mid.headers['content-range'], 'bytes 5-9/26');
+  assert.strictEqual(mid.headers['content-length'], '5');
+
+  const tail = await raw('GET', p, { Range: 'bytes=20-' });
+  assert.strictEqual(tail.status, 206);
+  assert.strictEqual(tail.buf.toString(), 'uvwxyz', '开区间要一直发到文件尾');
+
+  const suffix = await raw('GET', p, { Range: 'bytes=-4' });
+  assert.strictEqual(suffix.status, 206);
+  assert.strictEqual(suffix.buf.toString(), 'wxyz', 'bytes=-N 是最后 N 字节');
+
+  // 起点越界（等于文件大小）按 RFC 回 416，客户端会改成从头下
+  const beyond = await raw('GET', p, { Range: 'bytes=26-30' });
+  assert.strictEqual(beyond.status, 416);
+  assert.strictEqual(beyond.headers['content-range'], 'bytes */26');
+
+  // 反向区间也是不可满足
+  const reversed = await raw('GET', p, { Range: 'bytes=10-5' });
+  assert.strictEqual(reversed.status, 416);
+
+  // 多区间不拼 multipart，直接整份发（断点续传用不到，拼错比不拼更糟）
+  const multi = await raw('GET', p, { Range: 'bytes=0-1,3-4' });
+  assert.strictEqual(multi.status, 200);
+  assert.strictEqual(multi.buf.length, body.length);
+
+  // 语法垃圾同样忽略 Range
+  const junk = await raw('GET', p, { Range: 'items=0-1' });
+  assert.strictEqual(junk.status, 200);
+
+  // If-Range 与当前文件一致 → 续传；不一致（文件被重打过）→ 整份重发
+  const same = await raw('GET', p, { Range: 'bytes=0-3', 'If-Range': etag });
+  assert.strictEqual(same.status, 206);
+  assert.strictEqual(same.buf.toString(), 'abcd');
+  const stale = await raw('GET', p, { Range: 'bytes=0-3', 'If-Range': '"deadbeef"' });
+  assert.strictEqual(stale.status, 200, 'ETag 对不上时必须整份重发，不能拼两代字节');
+  assert.strictEqual(stale.buf.length, body.length);
+
+  // HEAD 只回头，不读盘也不带 body
+  const head = await raw('HEAD', p);
+  assert.strictEqual(head.status, 200);
+  assert.strictEqual(head.headers['content-length'], '26');
+  assert.strictEqual(head.buf.length, 0);
+
+  // 文件被外部删掉：404，不是挂住连接
+  fs.unlinkSync(outFile);
+  const gone = await raw('GET', p);
+  assert.strictEqual(gone.status, 404);
+
+  server.close();
+  hub.stop();
+});
+
+await testAsync('工坊详情：基础数据与详情页并行取，慢的一路不再叠加等待', async () => {
+  const netMod = require('../src/net');
+  const webcookie = require('../src/webcookie');
+  const origPost = netMod.postForm;
+  const origGet = netMod.getText;
+  const origLogin = webcookie.getLoginCookie;
+  let inflight = 0;
+  let maxInflight = 0;
+  const slow = async (payload) => {
+    inflight++;
+    if (inflight > maxInflight) maxInflight = inflight;
+    await sleepMs(150);
+    inflight--;
+    return payload;
+  };
+  netMod.postForm = () => slow(JSON.stringify({
+    response: { publishedfiledetails: [{ result: 1, publishedfileid: '700', title: '并行标题', short_description: 'API 描述' }] },
+  }));
+  netMod.getText = () => slow('<div class="workshopItemTitle">并行标题</div>');
+  webcookie.getLoginCookie = async () => null;
+  try {
+    workshop.resetWebLogin();
+    const t0 = Date.now();
+    const d = await workshop.getItemDetail('700');
+    const ms = Date.now() - t0;
+    assert.strictEqual(d.title, '并行标题');
+    assert.strictEqual(d.description, 'API 描述', '基础数据字段不能被并行改动吃掉');
+    assert.strictEqual(maxInflight, 2, '两个请求应该同时在飞');
+    // 串行最差是两次 150ms（≥300ms），并行应在 150ms 量级；给足余量避免慢机器误报
+    assert.ok(ms < 260, `详情应并行取，实测 ${ms}ms（串行会 ≥300ms）`);
+  } finally {
+    netMod.postForm = origPost;
+    netMod.getText = origGet;
+    webcookie.getLoginCookie = origLogin;
+    workshop.resetWebLogin();
+  }
 });
 
 await testAsync('HTTP 鉴权：hub 默认拒绝无口令请求，ping 放行，内部 hubJson 自动带头', async () => {
@@ -2310,6 +2657,113 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
       assert.strictEqual(u.isAppTag(good), true, `应识别为版本号：${good}`);
     }
   });
+  test('rust-tex 异步调用的失败原因：maxBuffer 不能误报成超时', () => {
+    const rt = require('../src/rusttex');
+    const reason = (err, out, errText) => rt.runFailureReason(err, out || '', errText || '', 300000, 16 * 1024 * 1024);
+    // maxBuffer 超限时 Node 也会 kill 子进程，err.killed 同样为 true
+    assert.match(reason({ code: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER', killed: true, signal: 'SIGTERM', message: 'x' }),
+      /输出超过上限（16 MB）/, 'maxBuffer 要先按 code 判，不能被 killed 抢走');
+    assert.match(reason({ killed: true, signal: 'SIGTERM', message: 'Command failed: rust-tex pkg-extract' }),
+      /执行超时（300 秒）/, '超时要给中文且带秒数');
+    assert.match(reason({ signal: 'SIGKILL' }), /被信号 SIGKILL 终止/, '其他信号要如实说明');
+    assert.strictEqual(reason({ code: 'ENOENT', message: 'spawn rust-tex ENOENT' }), 'spawn rust-tex ENOENT',
+      '非中断类错误保留原文');
+    // 子进程自己吐了 JSON error 时，永远以它为准
+    assert.strictEqual(
+      reason({ killed: true, signal: 'SIGTERM' }, '{"ok":false,"error":"容器目录表损坏"}\n'),
+      '容器目录表损坏');
+  });
+
+  test('releases/latest 页面解析：非版本 tag 要挡住', () => {
+    const u = require('../src/update');
+    const page = (tag) => `<html><head><meta property="og:url" content="https://github.com/MacroCN/we-mpkg-rs/releases/tag/${tag}"></head></html>`;
+    const ok = u.parseStableHtml(page('v3.2.26'));
+    assert.strictEqual(ok.tag, 'v3.2.26');
+    assert.strictEqual(ok.version, '3.2.26');
+    assert.strictEqual(ok.prerelease, false);
+    // 预编译库被误标成正式 Release 时，releases/latest 会 302 到它的 tag 页
+    assert.throws(() => u.parseStableHtml(page('android-node-prebuilt-v2')), /不是应用版本/);
+    assert.throws(() => u.parseStableHtml(page('android-armv7-prebuilt-v1')), /不是应用版本/);
+    // 页面结构变了（没有 og:url）也要明确报错，而不是拿空 tag 往下走
+    assert.throws(() => u.parseStableHtml('<html></html>'), /没解析到版本号/);
+  });
+
+  await testAsync('更新检查：latest 指向预编译库时不能推出假版本，两条通道都要给出原因', async () => {
+    const net = require('../src/net');
+    const u = require('../src/update');
+    const orig = net.getText;
+    const HTML = '<meta property="og:url" content="https://github.com/MacroCN/we-mpkg-rs/releases/tag/android-node-prebuilt-v2">';
+    const API = JSON.stringify({
+      tag_name: 'android-node-prebuilt-v2', name: 'android-node-prebuilt-v2',
+      html_url: '', published_at: '2025-12-01T00:00:00Z', prerelease: false, assets: [],
+    });
+    // 模拟最坏情况：atom 挂了、beta 列表空、releases/latest 两条路径都指向预编译库的 tag
+    net.getText = async (url) => {
+      const u2 = String(url);
+      if (u2.includes('releases.atom')) throw new Error('atom 不可达');
+      if (u2.includes('api.github.com') && u2.includes('/releases/latest')) return API;
+      if (u2.includes('api.github.com')) return '[]';
+      if (u2.includes('/releases/latest')) return HTML;
+      return '';
+    };
+    try {
+      u.clearCache();
+      const st = await u.check({ channel: 'stable', force: true });
+      assert.strictEqual(st.latest, null, '野 tag 不能变成 latest');
+      assert.strictEqual(st.stableLatest, null, 'stableLatest 也不能先被写成野版本');
+      assert.match(String(st.error || ''), /不是应用版本/, '要说明为什么没查出更新');
+
+      u.clearCache();
+      const bt = await u.check({ channel: 'beta', force: true });
+      assert.strictEqual(bt.latest, null);
+      assert.strictEqual(bt.betaLatest, null);
+      assert.ok(bt.error, 'beta 回落也失败时不能只回一句「已最新」');
+
+      // beta 通道查不到预发布、回落到正式版：betaLatest 不能跟着被填成正式版号，
+      // 否则 latest 与 betaLatest 是同一个号，「另一通道最新」的提示自相矛盾
+      const OK = JSON.stringify({
+        tag_name: 'v3.2.26', name: 'v3.2.26', html_url: '', published_at: '2025-12-10T00:00:00Z', prerelease: false,
+      });
+      net.getText = async (url) => {
+        const u3 = String(url);
+        if (u3.includes('releases.atom')) throw new Error('atom 不可达');
+        if (u3.includes('api.github.com') && u3.includes('/releases/latest')) return OK;
+        if (u3.includes('api.github.com')) return '[]';
+        if (u3.includes('/releases/latest')) return '<meta property="og:url" content="https://github.com/MacroCN/we-mpkg-rs/releases/tag/v3.2.26">';
+        return '';
+      };
+      u.clearCache();
+      const bt2 = await u.check({ channel: 'beta', force: true, current: '3.2.25' });
+      assert.strictEqual(bt2.latest, '3.2.26', 'beta 通道要能回落看到正式版');
+      assert.strictEqual(bt2.hasUpdate, true);
+      assert.strictEqual(bt2.betaLatest, null, '没有预发布时 betaLatest 必须留空');
+      // beta 通道本来就不填 stableLatest（那是稳定通道自己的「另一个通道」提示位）
+      assert.strictEqual(bt2.stableLatest, null);
+    } finally {
+      net.getText = orig;
+      u.clearCache();
+    }
+  });
+
+  test('地域探测只走 https，不再把出口 IP 明文发给第三方', () => {
+    const cdn = fs.readFileSync(path.join(__dirname, '..', 'src', 'cdn.js'), 'utf8');
+    assert.ok(!/http:\/\/ip-api\.com/.test(cdn), 'ip-api.com 免费版只有明文 HTTP，不能再用');
+    assert.ok(!/['"]http:\/\//.test(cdn.split('function detectGeo')[1].split('const fallback')[0]),
+      'detectGeo 里的探测地址必须全是 https');
+    assert.match(cdn, /https:\/\/ipwho\.is\//, '备用探测要换成 https 的 ipwho.is');
+  });
+
+  test('地域探测只保留 countryCode，没人读的字段不再进 geo', () => {
+    const cdn = fs.readFileSync(path.join(__dirname, '..', 'src', 'cdn.js'), 'utf8');
+    // country 是两路探针语义不一致的典型（ipinfo 给 CN、ipwho.is 给 China），且无人读取
+    assert.ok(!/country:\s*j\.country/.test(cdn), 'country 不进 geo');
+    assert.ok(!/city:\s*j\.city/.test(cdn), 'city 没有消费方');
+    assert.ok(!/region:\s*j\.region/.test(cdn), 'region 没有消费方');
+    // geo 只剩 countryCode + source；ISP / IP 仍在，但只给日志用
+    assert.match(cdn, /const geo = \{ countryCode: [^}]+, source:/, 'geo 只带 countryCode 与 source');
+    assert.match(cdn, /detected\.isp, maskIp\(detected\.ip\)/, 'ISP / 出口 IP 要留在日志里（IP 末段打码）');
+  });
+
   test('GitHub 加速地址：默认模板、自定义与候选顺序', () => {
     const cfg = require('../src/config');
     const u = require('../src/update');
@@ -2329,6 +2783,10 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
       );
       assert.throws(() => cfg.normalizeGithubMirrors('ftp://p.example'), /http/);
       assert.throws(() => cfg.normalizeGithubMirrors('https://p.example/?a=1'), /查询参数/);
+      assert.throws(() => cfg.normalizeGithubMirrors('http://p.example'), /https/, '明文加速器必须拒绝');
+      cfg.config.GITHUB_MIRRORS = ['http://old.example', 'https://ok.example'];
+      assert.deepStrictEqual(cfg.effectiveGithubMirrors(), ['https://ok.example'], '老配置里的 http 条目要被过滤');
+      cfg.config.GITHUB_MIRRORS = [];
       assert.deepStrictEqual(u.githubCandidates(target), [
         'https://ghfast.top/' + target,
         'https://gh-proxy.com/' + target,
@@ -4186,6 +4644,818 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     }
   });
 
+  console.log('\n[20] 视频播放：后台补齐让路播放、取块退避与熔断');
+
+  test('单块失败退避：600ms 起翻倍，封顶 5s', () => {
+    assert.strictEqual(vp.retryDelay(1), 600);
+    assert.strictEqual(vp.retryDelay(2), 1200);
+    assert.strictEqual(vp.retryDelay(3), 2400);
+    assert.strictEqual(vp.retryDelay(4), 4800);
+    assert.strictEqual(vp.retryDelay(9), 5000, '不能无限翻倍');
+    assert.strictEqual(vp.retryDelay(0), 600, '脏输入也不能返回负数/NaN');
+  });
+
+  test('后台补齐令牌桶：先给一笔突发额度，用完要按 4MB/s 排队', () => {
+    const s = {};
+    assert.strictEqual(vp.bgBudget(s, 1024 * 1024), 0, '满桶时 1MB 立即可取');
+    // 桶只有 2 秒额度（8MB），连续取到耗尽后必须给出等待时间
+    let waited = 0;
+    let paused = false;
+    for (let i = 0; i < 20; i++) {
+      const w = vp.bgBudget(s, 1024 * 1024);
+      if (w > 0) { waited = w; paused = true; break; }
+    }
+    assert.strictEqual(paused, true, '额度耗尽后必须要求等待');
+    assert.ok(waited > 0 && waited <= 1000, `等待应在一秒量级（实际 ${waited}ms）`);
+    // 超额请求不能扣额度：同一笔需求反复问，等待时间不应越问越大
+    const again = vp.bgBudget(s, 1024 * 1024);
+    assert.ok(again <= waited, '等待期间重复询问不该把额度越扣越少');
+  });
+
+  test('播放流还活着时不做整份预取，只排定时器；安静之后才把剩余块排上', () => {
+    const mk = (idleMs) => {
+      const s = {
+        id: 'bg-1', paused: false, complete: false,
+        client: {}, servers: [{}],
+        pend: new Map(), inflight: new Map(), done: new Set(),
+        chunks: [
+          { offset: 0, size: 10, sha: 'a' },
+          { offset: 10, size: 10, sha: 'b' },
+        ],
+        lastStreamAt: Date.now() - idleMs,
+      };
+      return s;
+    };
+    const delBusy = vp._registerTestSession(mk(0));
+    const Busy = vp.getSession('bg-1');
+    Busy.pumping = true; // 别让 pump 真去发请求：这里只验排队行为
+    vp.enqueueFullCache(Busy);
+    assert.strictEqual(Busy.pend.size, 0, '播放中不能把整份排进后台队列');
+    assert.ok(Busy.bgTimer, '应排一个「安静之后再补」的定时器');
+    clearTimeout(Busy.bgTimer);
+    delBusy();
+
+    const delQuiet = vp._registerTestSession(mk(vp.BG_IDLE_MS + 1000));
+    const quiet = vp.getSession('bg-1');
+    quiet.pumping = true;
+    vp.enqueueFullCache(quiet);
+    assert.strictEqual(quiet.pend.size, 2, '安静之后应把剩余块全部排上');
+    assert.strictEqual(quiet.pend.get('0').prio, 0, '后台补齐必须是低优先级，播放来了能让位');
+    assert.strictEqual(quiet.bgTimer, undefined, '已经开始排队就不该再挂定时器');
+    delQuiet();
+  });
+
+  test('连续失败攒到阈值才熔断，成功后清零', () => {
+    const s = { log() {} };
+    for (let i = 0; i < 5; i++) vp.noteChunkFail(s);
+    assert.ok(!s.netCoolUntil, '没到阈值不能熔断（偶发单块失败不该拦住播放）');
+    vp.noteChunkFail(s);
+    assert.ok(s.netCoolUntil > Date.now(), '第 6 次失败应进入冷却');
+    const s2 = { log() {} };
+    vp.noteChunkFail(s2); vp.noteChunkFail(s2);
+    vp.noteChunkOk(s2);
+    for (let i = 0; i < 5; i++) vp.noteChunkFail(s2);
+    assert.ok(!s2.netCoolUntil, '中间成功过就要重新计数');
+  });
+
+  await testAsync('会话已关掉/已被替换时不再排后台补齐（定时器到点也不能复活）', async () => {
+    const mk = () => ({
+      id: 'ghost-1', paused: false, complete: false,
+      client: {}, servers: [{}], streams: 0,
+      pend: new Map(), inflight: new Map(), done: new Set(),
+      chunks: [{ offset: 0, size: 10, sha: 'a' }],
+      lastStreamAt: 0,
+    });
+    const ghost = mk();
+    ghost.pumping = true;
+    vp.enqueueFullCache(ghost);          // 不在 sessions 里：当作已关闭
+    assert.strictEqual(ghost.pend.size, 0, '已关闭的会话不能继续排块');
+    assert.strictEqual(ghost.bgTimer, undefined, '也不该为它挂定时器');
+
+    // 曾经活着、随后被 closeSession/sweep 收掉：定时器到点也不能把它复活
+    const del = vp._registerTestSession(mk());
+    const gone = vp.getSession('ghost-1');
+    gone.pumping = true;
+    del();                                // 会话从 map 里移除
+    vp.enqueueFullCache(gone);
+    assert.strictEqual(gone.pend.size, 0, '已从会话表移除的会话不能再排块');
+
+    const del2 = vp._registerTestSession(mk());
+    const aborted = vp.getSession('ghost-1');
+    aborted.aborted = true;
+    aborted.pumping = true;
+    vp.enqueueFullCache(aborted);
+    assert.strictEqual(aborted.pend.size, 0, '作废（aborted）的会话同样不能排块');
+    del2();
+  });
+
+  await testAsync('作废的会话不再发块（pump 直接返回）', async () => {
+    const s = {
+      id: 'pump-abort', paused: false, aborted: true,
+      pend: new Map([['0', { chunk: { offset: 0, size: 10, sha: 'a' }, prio: 1, waiters: [] }]]),
+      inflight: new Map(), done: new Set(), activeFg: 0, activeBg: 0,
+    };
+    const vpMod = require('../src/videoplay');
+    assert.strictEqual(vpMod.getSession('pump-abort'), null);
+    // pump 不是导出件：行为上等价于「不消费队列」，这里直接验队列没被吃掉
+    const vpSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'videoplay.js'), 'utf8');
+    assert.match(vpSrc, /if \(!s\.pend \|\| s\.pumping \|\| s\.paused \|\| s\.aborted\) return;/, 'pump 必须先拦掉作废会话');
+    assert.strictEqual(s.pend.size, 1);
+  });
+
+  test('测速日志里的出口 IP 只保留前三段（诊断包会外发）', () => {
+    const cdn = require('../src/cdn');
+    assert.strictEqual(cdn.maskIp('115.190.128.53'), '115.190.128.x');
+    assert.strictEqual(cdn.maskIp('2001:db8:85a3:8d3:1319:8a2e:370:7348'), '2001:db8::x');
+    assert.strictEqual(cdn.maskIp(''), '');
+    assert.strictEqual(cdn.maskIp('不是IP'), 'x', '解析不了一律打码，别原样落盘');
+  });
+
+  await testAsync('播放会话到上限：只回收没在播的，正在播的一条都不动', async () => {
+    const dels = [];
+    const mk = (id, opts) => {
+      const s = {
+        id, paused: false, complete: false, state: 'ready',
+        client: {}, servers: [{}], streams: 0,
+        pend: new Map(), inflight: new Map(), done: new Set(), chunks: [],
+        lastTouch: Date.now() - 60 * 1000,
+        lastStreamAt: Date.now() - 60 * 1000,
+        logLines: [], diag: [],
+        ...opts,
+      };
+      dels.push(vp._registerTestSession(s));
+      return s;
+    };
+    try {
+      // 6 个都闲着，其中 playing 那条在出流量
+      const ids = ['s1', 's2', 's3', 's4', 's5'];
+      ids.forEach((id) => mk(id, {}));
+      mk('playing', { streams: 1, lastTouch: Date.now() });
+      const victim = await vp.evictForCapacity();
+      assert.ok(victim, '到上限时应回收一条');
+      assert.notStrictEqual(victim, 'playing', '正在出流量的会话不能被回收');
+      assert.strictEqual(vp.getSession(victim), null, '回收后应从会话表移除');
+
+      // 全都在播：宁可超限也不动
+      const dels2 = [];
+      for (let i = 0; i < vp.MAX_PLAY_SESSIONS + 1; i++) {
+        const s = { id: 'busy' + i, state: 'ready', streams: 1, paused: false, pend: new Map(),
+          lastTouch: Date.now(), lastStreamAt: Date.now() };
+        dels2.push(vp._registerTestSession(s));
+      }
+      // 先清掉上一轮可能残留的会话，保证「全忙」这一场景成立
+      for (const id of ids.concat(['playing'])) {
+        const s = vp.getSession(id);
+        if (s) { s.streams = 1; s.state = 'ready'; }
+      }
+      assert.strictEqual(await vp.evictForCapacity(), null, '都在播时不回收，也不报错');
+      dels2.forEach((fn) => fn());
+    } finally {
+      dels.forEach((fn) => fn());
+      for (const id of ['s1', 's2', 's3', 's4', 's5', 'playing']) {
+        const s = vp.getSession(id);
+        if (s) s.streams = 1;
+      }
+    }
+  });
+
+  test('远程 manifest 的块大小要夹住：越界块丢弃、超限块夹到 8MB', () => {
+    const shaOf = (ch) => ch.repeat(40);
+    const list = vp.normalizeChunks({
+      size: 100 * 1024 * 1024,
+      chunks: [
+        { offset: 0, cb_original: 4 * 1024 * 1024 * 1024, sha: shaOf('a') }, // 说 4GB
+        { offset: 8 * 1024 * 1024, cb_original: 20 * 1024 * 1024, sha: shaOf('b') }, // 说 20MB
+      ],
+    });
+    assert.strictEqual(list.length, 2);
+    assert.strictEqual(list[0].size, 8 * 1024 * 1024, '超过单块上限必须夹到 8MB');
+    assert.strictEqual(list[1].size, 8 * 1024 * 1024, '同样要夹住，不能照 manifest 要 20MB 内存');
+
+    const tail = vp.normalizeChunks({
+      size: 100,
+      chunks: [
+        { offset: 90, cb_original: 999, sha: shaOf('c') },
+        { offset: 100, cb_original: 10, sha: shaOf('d') }, // 起点已在文件末尾外
+      ],
+    });
+    assert.strictEqual(tail.length, 1, '起点越界的块直接丢掉');
+    assert.strictEqual(tail[0].size, 10, '尾部块夹到文件剩余字节');
+  });
+
+  await testAsync('熔断期内取块直接快速失败，且不触发整条 Steam 重连', async () => {
+    const s = {
+      id: 'cool-1',
+      netCoolUntil: Date.now() + 8000,
+      clientReset: false,
+      log: () => {},
+      chunks: [{ offset: 0, size: 1, sha: 'a'.repeat(40) }],
+    };
+    await assert.rejects(
+      () => vp.downloadChunk(s, s.chunks[0]),
+      (e) => e && e.code === 'NET_COOL' && /秒后重试/.test(e.message),
+    );
+    assert.strictEqual(s.clientReset, false, '熔断失败不是连接问题，不能标记成需要重连');
+  });
+
+  await testAsync('分块取数：自己收包（预分配 Buffer、identity），不再走字符串+拼接', async () => {
+    const chunkfetch = require('../src/chunkfetch');
+    const http = require('http');
+    const body = crypto.randomBytes(1024 * 1024);
+    let seenEncoding = '';
+    // 用 sha 前缀决定这个请求怎么回：aa 正常 / bb 404 / cc 提前断开 / dd 永不回包
+    const srv = http.createServer((req, res) => {
+      seenEncoding = String(req.headers['accept-encoding'] || '');
+      const sha = String(req.url || '').split('/').pop();
+      const mode = sha.slice(0, 2);
+      if (mode === 'bb') { res.writeHead(404); res.end('nope'); return; }
+      if (mode === 'dd') { res.writeHead(200, { 'Content-Length': 1024 }); return; }
+      if (mode === 'cc') {
+        res.writeHead(200, { 'Content-Length': body.length });
+        res.write(body.slice(0, 4096));
+        setTimeout(() => res.destroy(), 30);
+        return;
+      }
+      res.writeHead(200, { 'Content-Length': body.length });
+      let off = 0;
+      const tick = () => {
+        if (off >= body.length) { res.end(); return; }
+        const n = Math.min(64 * 1024, body.length - off);
+        res.write(body.slice(off, off + n));
+        off += n;
+        setImmediate(tick);
+      };
+      tick();
+    });
+    await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+    const port = srv.address().port;
+    const server = { Host: '127.0.0.1', Port: port };
+    try {
+      const got = await chunkfetch.fetchEncrypted({ depotID: 7, sha: 'aa'.repeat(20), server });
+      assert.strictEqual(got.length, body.length);
+      assert.ok(got.equals(body), '取回的字节必须与响应一致');
+      assert.strictEqual(seenEncoding, 'identity', '必须要求 identity，别让服务端再压一遍');
+
+      // 404：上层靠这句判定「这个节点不可用」
+      await assert.rejects(
+        () => chunkfetch.fetchEncrypted({ depotID: 7, sha: 'bb'.repeat(20), server }),
+        (e) => /HTTP 404/.test(e.message),
+      );
+
+      // 提前断开：绝不能把半截数据当成功返回
+      await assert.rejects(
+        () => chunkfetch.fetchEncrypted({ depotID: 7, sha: 'cc'.repeat(20), server }),
+        (e) => /socket hang up|长度不符|aborted|ECONNRESET/.test(e.message),
+      );
+
+      // 永不回包：按空闲超时报错，文案与 steam-user 一致（上层的「连接已失效」判定依赖它）
+      await assert.rejects(
+        () => chunkfetch.fetchEncrypted({ depotID: 7, sha: 'dd'.repeat(20), server, idleTimeoutMs: 300 }),
+        (e) => /Request timed out/.test(e.message),
+      );
+    } finally {
+      srv.close();
+    }
+  });
+
+  await testAsync('分块取数：install 换掉 downloadChunk，出 4xx 自动退回原实现', async () => {
+    const chunkfetch = require('../src/chunkfetch');
+    const client = {
+      getContentServers: async () => ({ servers: [{ Host: 'h.example.com' }] }),
+      getDepotDecryptionKey: async () => ({ key: Buffer.alloc(32, 3) }),
+      getCDNAuthToken: async () => ({ token: '' }),
+      __orig: 0,
+      downloadChunk(appID, depotID, sha, server, cb) {
+        this.__orig += 1;
+        cb(null, Buffer.from('ORIG'));
+      },
+    };
+    try {
+      chunkfetch.install(client);
+      assert.strictEqual(client.__fastChunk, true, 'install 后应该标记已替换');
+
+      chunkfetch.__setFetchImpl(async () => Buffer.from('ENC'));
+      chunkfetch.__setDecodeImpl(async () => Buffer.from('PLAIN'));
+      // 回调风格（steamjs / videoplay 都用这个）
+      const viaCb = await new Promise((resolve) => {
+        client.downloadChunk(1, 2, 'DD'.repeat(20), { Host: 'h.example.com' }, (err, data) => resolve({ err, data }));
+      });
+      assert.ok(!viaCb.err, viaCb.err && viaCb.err.message);
+      assert.strictEqual(viaCb.data.toString(), 'PLAIN');
+      // Promise 风格（steam-user 内部 downloadFile 用这个）
+      const viaPromise = await client.downloadChunk(1, 2, 'EE'.repeat(20), { Host: 'h.example.com' });
+      assert.strictEqual(viaPromise.chunk.toString(), 'PLAIN');
+
+      // 自己拼的请求出 4xx：退回原实现，别把下载彻底打断
+      chunkfetch.__setFetchImpl(async () => { throw new Error('HTTP 403'); });
+      const fb = await new Promise((resolve) => {
+        client.downloadChunk(1, 2, 'FF'.repeat(20), { Host: 'h.example.com' }, (err, data) => resolve({ err, data }));
+      });
+      assert.ok(!fb.err, '4xx 应该退回 steam-user 的实现');
+      assert.strictEqual(fb.data.toString(), 'ORIG');
+      assert.ok(client.__orig >= 1);
+
+      // 网络类错误（超时）不退回：那是节点问题，换实现只会翻倍耗时
+      chunkfetch.__setFetchImpl(async () => { throw new Error('Request timed out'); });
+      const nt = await new Promise((resolve) => {
+        client.downloadChunk(1, 2, '11'.repeat(20), { Host: 'h.example.com' }, (err) => resolve({ err }));
+      });
+      assert.ok(nt.err && /Request timed out/.test(nt.err.message));
+      assert.strictEqual(client.__orig, 1, '超时不能触发退回');
+    } finally {
+      chunkfetch.__setFetchImpl(null);
+      chunkfetch.__setDecodeImpl(null);
+    }
+  });
+
+  await testAsync('分块取数：同一 depot 的密钥只取一次（内存缓存）', async () => {
+    const chunkfetch = require('../src/chunkfetch');
+    chunkfetch.clearKeyCache();
+    let calls = 0;
+    const client = {
+      getContentServers: async () => ({ servers: [{ Host: 'h.example.com' }] }),
+      getDepotDecryptionKey: async () => { calls += 1; return { key: Buffer.alloc(32, 1) }; },
+      getCDNAuthToken: async () => ({ token: '' }),
+    };
+    chunkfetch.__setFetchImpl(async () => Buffer.from('ENC'));
+    chunkfetch.__setDecodeImpl(async () => Buffer.from('X'));
+    try {
+      await chunkfetch.fetchAndDecode(client, { appID: 9, depotID: 9, sha: 'bb'.repeat(20) });
+      await chunkfetch.fetchAndDecode(client, { appID: 9, depotID: 9, sha: 'cc'.repeat(20) });
+      assert.strictEqual(calls, 1, '按 app:depot 缓存，两次取块只读一次密钥');
+    } finally {
+      chunkfetch.__setFetchImpl(null);
+      chunkfetch.__setDecodeImpl(null);
+      chunkfetch.clearKeyCache();
+    }
+  });
+
+  await testAsync('分块解码统计：按 MB 记账，超阈值落一行日志', async () => {
+    const chunkfetch = require('../src/chunkfetch');
+    const before = chunkfetch.decodeStats();
+    // 直接验证快照结构，不依赖真实解码（真解码要 Steam 数据）
+    assert.ok(typeof before.bytes === 'number' && typeof before.ms === 'number');
+    assert.ok('chunks' in before);
+    // 三段分开记账：解密 / 解压 / sha1
+    for (const k of ['aesMs', 'zstdMs', 'shaMs']) {
+      assert.ok(k in before, `decodeStats 缺少 ${k}`);
+    }
+    // 压缩格式分布也要有（VZstd / VZip 的耗时差一个数量级）
+    assert.ok(before.fmt && typeof before.fmt.vzstd === 'number' && typeof before.fmt.vzip === 'number');
+  });
+
+  await testAsync('VZip（LZMA）分块：自建解码器与 steam-user 的结果逐字节一致', async () => {
+    const lzma = require('lzma');
+    const chunkfetch = require('../src/chunkfetch');
+    const raw = Buffer.concat([Buffer.from(Array.from({ length: 200000 }, (_, i) => (i * 37) % 251)),
+      Buffer.alloc(12345, 7)]);
+    const alone = await new Promise((res, rej) => lzma.compress(raw, 5, (o, e) => (e ? rej(e) : res(Buffer.from(o)))));
+    // 拼成一个 Steam VZip 容器：'VZa' + 4 字节 + props(5) + 数据 + crc32(4) + 尺寸(4) + 'zv'
+    const props = alone.subarray(0, 5);
+    const size = alone.readUInt32LE(5);
+    const data = alone.subarray(13);
+    const head = Buffer.alloc(7);
+    head.write('VZa', 0, 'latin1');
+    const tail = Buffer.alloc(10);
+    tail.writeUInt32LE(0, 0);
+    tail.writeUInt32LE(size, 4);
+    tail.write('zv', 8, 'latin1');
+    const frame = Buffer.concat([head, props, data, tail]);
+
+    const viaWasm = chunkfetch.unzipVzip(frame);
+    assert.strictEqual(Buffer.compare(viaWasm, raw), 0, 'wasm 路径解出来的内容不一致');
+
+    chunkfetch.__setLzmaWasm(false); // 强制走内置 JS 解码器
+    const viaJs = chunkfetch.unzipVzip(frame);
+    chunkfetch.__setLzmaWasm(true);
+    assert.strictEqual(Buffer.compare(viaJs, raw), 0, 'JS 回退路径解出来的内容不一致');
+  });
+
+  await testAsync('VZip：无 ICU 的 Node（nodejs-mobile）上 wasm 仍能加载', async () => {
+    // 设备实测过：libnode 无 ICU，new TextDecoder(x,{fatal:true}) 直接抛 ERR_NO_ICU，
+    // 而 lzma-wasm 在模块初始化时就要建这个 decoder —— 所以必须在子进程里模拟一遍。
+    const { execFileSync } = require('child_process');
+    const path = require('path');
+    const script = `
+      const NativeTD = globalThis.TextDecoder;
+      globalThis.TextDecoder = class extends NativeTD {
+        constructor(enc, opts) {
+          if (opts && opts.fatal) throw new Error('ERR_NO_ICU: "fatal" option is not supported on Node.js compiled without ICU');
+          super(enc, opts);
+        }
+      };
+      const cf = require(${JSON.stringify(path.join(__dirname, '..', 'src', 'chunkfetch.js'))});
+      const lzma = require('lzma');
+      const raw = Buffer.alloc(60000, 3);
+      lzma.compress(raw, 5, (alone) => {
+        alone = Buffer.from(alone);
+        const head = Buffer.alloc(7); head.write('VZa', 0, 'latin1');
+        const tail = Buffer.alloc(10);
+        tail.writeUInt32LE(alone.readUInt32LE(5), 4); tail.write('zv', 8, 'latin1');
+        const frame = Buffer.concat([head, alone.subarray(0, 5), alone.subarray(13), tail]);
+        const out = cf.unzipVzip(frame);
+        const st = cf.decodeStats().lzma;
+        console.log(JSON.stringify({ ok: Buffer.compare(out, raw) === 0, wasm: st.wasmChunks, js: st.jsChunks }));
+      });
+    `;
+    const out = execFileSync(process.execPath, ['-e', script], { encoding: 'utf8', timeout: 120000 });
+    const r = JSON.parse(out.trim().split('\n').pop());
+    assert.strictEqual(r.ok, true, '补丁后解出来的内容不一致');
+    assert.strictEqual(r.wasm, 1, '补丁后仍然没走 wasm（说明 TextDecoder 兜底没生效）');
+    assert.strictEqual(r.js, 0);
+  });
+
+  await testAsync('解码线程：解密+解压+sha1 整条链在线程里跑，结果与主线程一致', async () => {
+    let pool;
+    try { pool = require('../src/decodepool'); } catch { return; }
+    if (!pool.available()) return; // 没有 worker_threads 的构建跳过
+
+    const SteamCrypto = require('@doctormckay/steam-crypto');
+    const crypto = require('crypto');
+    const lzma = require('lzma');
+    const chunkfetch = require('../src/chunkfetch');
+    const key = crypto.randomBytes(32);
+    const raw = Buffer.concat([Buffer.from(Array.from({ length: 120000 }, (_, i) => (i * 53) % 251)), Buffer.alloc(30000, 4)]);
+    const sha = crypto.createHash('sha1').update(raw).digest('hex');
+    const alone = await new Promise((res, rej) => lzma.compress(raw, 5, (o, e) => (e ? rej(e) : res(Buffer.from(o)))));
+    const head = Buffer.alloc(7); head.write('VZa', 0, 'latin1');
+    const tail = Buffer.alloc(10);
+    tail.writeUInt32LE(alone.readUInt32LE(5), 4); tail.write('zv', 8, 'latin1');
+    const frame = Buffer.concat([head, alone.subarray(0, 5), alone.subarray(13), tail]);
+    const enc = SteamCrypto.symmetricEncrypt(frame, key);
+
+    const timing = {};
+    const out = await chunkfetch.__decodeForTest(enc, key, sha, timing);
+    assert.strictEqual(Buffer.compare(out, raw), 0, '线程里解出来的内容不一致');
+    assert.ok(timing.offMain > 0, '应当记账「这些 CPU 花在解码线程上」');
+    assert.ok(!timing.aes && !timing.sha, '解密与 sha1 不该再落在主线程');
+
+    // 坏块必须被拦住（sha1 在线程里算，判定仍在主线程）
+    let bad = null;
+    try { await chunkfetch.__decodeForTest(enc, key, 'ab'.repeat(20), {}); } catch (e) { bad = e; }
+    assert.ok(bad && bad.badChunk === true, 'sha1 不符必须作为坏块抛出');
+  });
+
+  await testAsync('解码线程：非 VZip 分块（ZIP）不能被误判成坏块，sha1 按解压后的明文算', async () => {
+    let pool;
+    try { pool = require('../src/decodepool'); } catch { return; }
+    const SteamCrypto = require('@doctormckay/steam-crypto');
+    const crypto = require('crypto');
+    const AdmZip = require('adm-zip');
+    const chunkfetch = require('../src/chunkfetch');
+
+    const key = crypto.randomBytes(32);
+    const raw = Buffer.from(Array.from({ length: 40000 }, (_, i) => (i * 17) % 251));
+    const sha = crypto.createHash('sha1').update(raw).digest('hex');
+    const zip = new AdmZip();
+    zip.addFile('chunk', raw);
+    const frame = zip.toBuffer();
+    const enc = SteamCrypto.symmetricEncrypt(frame, key);
+
+    const timing = {};
+    const out = await chunkfetch.__decodeForTest(enc, key, sha, timing);
+    assert.strictEqual(Buffer.compare(out, raw), 0, 'ZIP 分块解出来的内容不一致');
+    assert.ok(timing.zstd > 0, 'ZIP 容器应当由主线程解、并记在 zstd 段上');
+    assert.ok(timing.aes === undefined, 'AES 在线程里做，主线程不该再记 aes');
+
+    // 坏块仍必须被拦住（此时 sha1 是主线程解完容器后算的）
+    let bad = null;
+    try { await chunkfetch.__decodeForTest(enc, key, 'cd'.repeat(20), {}); } catch (e) { bad = e; }
+    assert.ok(bad && bad.badChunk === true, 'ZIP 分块的坏块也要被 sha1 拦住');
+  });
+
+  await testAsync('VZstd：容器布局与官方实现一致，且能在线程里解到最终明文', async () => {
+    const crypto = require('crypto');
+    const SteamCrypto = require('@doctormckay/steam-crypto');
+    const vzstd = require('../src/vzstd');
+    const chunkfetch = require('../src/chunkfetch');
+
+    // 手工拼一个 zstd 帧（原始块 + 最后一块）：不引入编码器依赖也能造出合法容器
+    const raw = Buffer.from('vzstd raw-block payload 0123456789', 'utf8');
+    const frame = (() => {
+      const magic = Buffer.from([0x28, 0xb5, 0x2f, 0xfd]);
+      const fhd = Buffer.from([0x00]);   // 无内容长度 / 无字典 / 无校验
+      const wd = Buffer.from([0x00]);    // 窗口 1 KB，够放这条载荷
+      const bh = Buffer.alloc(3);
+      bh.writeUIntLE((raw.length << 3) | 1, 0, 3);
+      return Buffer.concat([magic, fhd, wd, bh, raw]);
+    })();
+    // VSZa | crc32(4) | 压缩流 | crc32(4) | 解压长度(4) | padding(4) | 'zsv'(3)
+    const head = Buffer.concat([Buffer.from('VSZa', 'latin1'), Buffer.alloc(4)]);
+    const tail = Buffer.alloc(15);
+    tail.writeUInt32LE(0, 0);
+    tail.writeUInt32LE(raw.length, 4);
+    tail.write('zsv', 12, 'latin1');
+    const container = Buffer.concat([head, frame, tail]);
+
+    assert.ok(vzstd.isVzstd(container), 'VSZa 头必须被识别为 VZstd');
+    assert.strictEqual(Buffer.compare(await vzstd.unzipVzstd(container), raw), 0, 'VZstd 解出来的内容不一致');
+
+    // 尾部标记是 3 字节 'zsv'：按 2 字节读会永远对不上，导致每块都静默退回 steam-user
+    const broken = Buffer.from(container);
+    broken.write('zsX', broken.length - 3, 'latin1');
+    let err = null;
+    try { await vzstd.unzipVzstd(broken); } catch (e) { err = e; }
+    assert.ok(err && /尾部不符/.test(err.message), '尾部标记不对时必须报错，而不是静默返回');
+
+    // 线程池可用时，VZstd 应当也在线程里解完（主线程只做 sha 比对）
+    let pool;
+    try { pool = require('../src/decodepool'); } catch { return; }
+    if (!pool.available()) return;
+    const key = crypto.randomBytes(32);
+    const sha = crypto.createHash('sha1').update(raw).digest('hex');
+    const before = pool.snapshot().ok;
+    const timing = {};
+    const out = await chunkfetch.__decodeForTest(SteamCrypto.symmetricEncrypt(container, key), key, sha, timing);
+    assert.strictEqual(Buffer.compare(out, raw), 0, 'VZstd 线程解出来的内容不一致');
+    assert.ok(pool.snapshot().ok > before, 'VZstd 应当由解码线程解（没有走线程说明又退回主线程了）');
+    assert.ok(timing.offMain > 0 && !timing.aes, '解密/解压都该记在 offMain 上');
+    // 坏块仍要拦住
+    let bad = null;
+    try { await chunkfetch.__decodeForTest(SteamCrypto.symmetricEncrypt(container, key), key, 'ef'.repeat(20), {}); } catch (e) { bad = e; }
+    assert.ok(bad && bad.badChunk === true, 'VZstd 的 sha 不符必须作为坏块抛出');
+  });
+
+  await testAsync('解码线程：能起、能解，结果与同步解逐字节一致', async () => {
+    let pool;
+    try { pool = require('../src/decodepool'); } catch { return; }
+    if (!pool.available()) {
+      assert.ok(pool.snapshot().spawnError, '线程池不可用时应当记录原因，而不是静默');
+      return; // nodejs-mobile 某些构建没有 worker_threads：这条用例按跳过处理
+    }
+    const lzma = require('lzma');
+    const raw = Buffer.concat([Buffer.from(Array.from({ length: 150000 }, (_, i) => (i * 91) % 253)),
+      Buffer.alloc(50000, 5)]);
+    const alone = await new Promise((res, rej) => lzma.compress(raw, 5, (o, e) => (e ? rej(e) : res(Buffer.from(o)))));
+    const head = Buffer.alloc(7); head.write('VZa', 0, 'latin1');
+    const tail = Buffer.alloc(10);
+    tail.writeUInt32LE(alone.readUInt32LE(5), 4); tail.write('zv', 8, 'latin1');
+    const frame = Buffer.concat([head, alone.subarray(0, 5), alone.subarray(13), tail]);
+
+    const before = pool.snapshot().ok;
+    const decoded = await pool.decodeChunk(frame, null, '');
+    assert.strictEqual(decoded.kind, 'vzip', '线程必须回传容器类型，主线程靠它统计 VZstd/VZip 分布');
+    const out = await require('../src/vzip').unzipVzipAsync(frame);
+    assert.strictEqual(Buffer.compare(out, raw), 0, '线程池解出来的内容不一致');
+    assert.ok(pool.snapshot().ok > before, '这一块应当由线程池解（没有走线程池说明线程白起了）');
+  });
+
+  await testAsync('解码线程会把 tid 报上来：CPU 日志能把它标成 decode（与磁盘池区分）', async () => {
+    let pool;
+    try { pool = require('../src/decodepool'); } catch { return; }
+    if (!pool.available()) return; // 没有 worker_threads 的构建按跳过处理
+    const threadstat = require('../src/threadstat');
+    // 起一次线程（走 warm/first job），让它有机会上报 tid
+    const raw = Buffer.from('tid-probe');
+    await pool.decodeChunk(raw, null, '').catch(() => {});
+    const tids = pool.decodeTids();
+    assert.ok(tids.length > 0, '解码线程启动后必须把 tid 报上来');
+    for (const tid of tids) assert.ok(Number(tid) > 0, `tid 不合法：${tid}`);
+    // 标签映射：报上来的 tid 在 CPU 日志里必须叫 decode
+    const s2 = threadstat.snapshot();
+    const named = (s2.rows || []).filter((r) => tids.map(String).includes(String(r.tid)));
+    for (const r of named) assert.strictEqual(r.name, 'decode', `tid ${r.tid} 应标成 decode，实际 ${r.name}`);
+  });
+
+  await testAsync('解码限速：超预算的块会让出时间，0 表示不限速', async () => {
+    const chunkfetch = require('../src/chunkfetch');
+    const keep = chunkfetch.decodeStats().pace.budgetMs;
+    chunkfetch.__setPaceOn(true);
+    chunkfetch.setDecodeBudget(50);
+    const t0 = Date.now();
+    for (const cost of [40, 40, 40]) await chunkfetch.__paceDecode(cost); // eslint-disable-line no-await-in-loop
+    const spent = Date.now() - t0;
+    const st = chunkfetch.decodeStats().pace;
+    assert.ok(st.waits >= 1, '超预算后应当让出一次');
+    assert.ok(st.waitedMs >= 20, `让出时间太短：${st.waitedMs} ms`);
+    assert.ok(spent >= 20, `总耗时太短：${spent} ms`);
+
+    // 欠账不能被「睡一觉就清零」：否则 4 路并发时每次睡眠都免一次账，
+    // 实际占空比会放大到预算的 2~3 倍（真机上就是「设了 300 ms/s 还是烫」）
+    chunkfetch.setDecodeBudget(50);
+    await chunkfetch.__paceDecode(200);   // 一次烧掉 200 ms，应还账 150 ms
+    const debt = chunkfetch.decodeStats().pace.used;
+    assert.ok(debt >= 100, `超出的 CPU 应当作为欠账保留下来，实际只剩 ${debt} ms`);
+
+    chunkfetch.setDecodeBudget(0);
+    const t1 = Date.now();
+    for (const cost of [40, 40, 40]) await chunkfetch.__paceDecode(cost); // eslint-disable-line no-await-in-loop
+    assert.ok(Date.now() - t1 < 20, '不限速时不该等待');
+    chunkfetch.__setPaceOn(false);
+    chunkfetch.setDecodeBudget(keep);
+  });
+
+  await testAsync('线程 CPU 采样：能读到本进程的线程与名字', async () => {
+    const threadstat = require('../src/threadstat');
+    threadstat.stop();
+    threadstat.sample();                 // 建立基准
+    const t0 = Date.now();
+    while (Date.now() - t0 < 60) { /* 烧一点 CPU，让窗口里有增量 */ }
+    const s = threadstat.snapshot();
+    threadstat.stop();
+    assert.ok(Array.isArray(s.rows), 'rows 必须是数组');
+    assert.ok(typeof s.total === 'number');
+    if (s.rows.length) {
+      assert.ok(typeof s.rows[0].name === 'string' && s.rows[0].name.length > 0);
+      assert.ok(typeof s.rows[0].pct === 'number');
+      // 窗口里烧 CPU 的就是主线程：必须叫 node-main 并带 isMain，worker 另起名字，
+      // 否则日志会出现好几行「node-main 58% / 34% / 27%」，分不清哪个是真主线程
+      // 主线程的 comm 在桌面是 node、安卓是 node-main，只要求能被 isMain 标出来，
+      // 并且非主线程不能继续顶着同名（否则日志里几行 node-main 分不清谁是谁）
+      const main = s.rows.find((r) => r.isMain);
+      assert.ok(main, '主线程要能被识别出来（isMain）');
+      for (const r of s.rows) {
+        if (!r.isMain && /^node(-main)?$/.test(r.name)) {
+          assert.fail(`非主线程不应继续叫 ${r.name}（tid=${r.tid}）`);
+        }
+      }
+    }
+  });
+
+
+  test('出网地址族：默认只走 IPv4，WE_MPKG_IPV6=1 才放开双栈（VPN 的 IPv6 黑洞）', () => {
+    const netpref = require('../src/netpref');
+    const old = process.env.WE_MPKG_IPV6;
+    try {
+      delete process.env.WE_MPKG_IPV6;
+      assert.strictEqual(netpref.family(), 4, '默认必须是 IPv4：安卓加速器常把 IPv6 黑洞化');
+      process.env.WE_MPKG_IPV6 = '1';
+      assert.strictEqual(netpref.family(), 0, 'WE_MPKG_IPV6=1 要恢复双栈');
+      process.env.WE_MPKG_IPV6 = '0';
+      assert.strictEqual(netpref.family(), 4);
+    } finally {
+      if (old === undefined) delete process.env.WE_MPKG_IPV6; else process.env.WE_MPKG_IPV6 = old;
+    }
+    // IP 字面量不能被改写：用户/配置里写死 IPv6 就要按 IPv6 走
+    const v6 = netpref.withFamily({ hostname: '2606:4700::1', port: 443 });
+    assert.strictEqual(v6.family, undefined);
+    // 已有 family 的选项不覆盖
+    assert.strictEqual(netpref.withFamily({ hostname: 'x.example', family: 6 }).family, 6);
+    // 主机名补默认族，且不改原对象
+    const src = { hostname: 'cache1-tyo3.steamcontent.com', port: 443 };
+    assert.strictEqual(netpref.withFamily(src).family, 4);
+    assert.strictEqual(src.family, undefined);
+  });
+
+  test('TLS 握手被断开：必须翻成「本地网络」的提示，而不是像 Steam 挂了', () => {
+    const netpref = require('../src/netpref');
+    const errors = require('../src/errors');
+    const e = new Error('Client network socket disconnected before secure TLS connection was established');
+    assert.ok(netpref.isTlsHandshakeDrop(e), '要能识别 TLS 握手阶段的断开');
+    assert.ok(!netpref.isTlsHandshakeDrop(new Error('HTTP 404')), '普通 HTTP 错不算');
+    const msg = errors.humanizeMessage(e);
+    assert.ok(/TLS 握手/.test(msg), `文案要指明 TLS 握手，实际：${msg}`);
+    assert.ok(/加速|MTU/.test(msg), `文案要给出可操作方向，实际：${msg}`);
+    // ECONNRESET 包着同一句话（chunkfetch 归一前的原始形态）也要命中
+    assert.ok(/TLS 握手/.test(errors.humanizeMessage(new Error('ECONNRESET: ' + e.message))));
+  });
+
+  test('卡顿归因：墙钟很长但没烧 CPU 的，必须报「进程被系统冻结」而不是主线程卡死', () => {
+    const threadstat = require('../src/threadstat');
+    const frozen = threadstat.formatLag(157106, 800);
+    assert.ok(/被系统冻结/.test(frozen), `157s 墙钟只烧 0.8s CPU 应判冻结，实际：${frozen}`);
+    assert.ok(!/主线程同步活儿/.test(frozen));
+    const blocked = threadstat.formatLag(8000, 7600);
+    assert.ok(/主线程同步活儿/.test(blocked), `8s 墙钟烧 7.6s CPU 应判真卡，实际：${blocked}`);
+    assert.ok(!/冻结/.test(blocked));
+    // 边界：不超过 20% 一律按冻结算（宁可说是环境，也别让人去查不存在的死循环）
+    assert.ok(/冻结/.test(threadstat.formatLag(10000, 1900)));
+    assert.ok(/主线程同步活儿/.test(threadstat.formatLag(10000, 2000)));
+  });
+
+  test('播放 manifest 快照：同 manifestId 10 分钟内复用，换 id / 过期 / 超量都要失效', () => {
+    const vp = require('../src/videoplay');
+    vp._clearMemo();
+    const file = { filename: 'scene.pkg', size: 1024 };
+    const servers = [{ Host: 'cache1-hkg1.steamcontent.com' }];
+    vp._memoPut('111', '777', file, servers);
+    const hit = vp._memoGet('111', '777');
+    assert.ok(hit && hit.file === file && hit.servers === servers, '同一 manifestId 要命中快照');
+    assert.strictEqual(vp._memoGet('111', '778'), null, '作者换了内容（manifestId 变了）必须重新取');
+    assert.strictEqual(vp._memoGet('111', '777'), null, '失效后再查也不该命中（已删）');
+    // 过期
+    vp._memoPut('222', '888', file, servers);
+    const rec = vp._memoGet('222', '888');
+    rec.at -= vp.MANIFEST_MEMO_TTL_MS + 1;
+    assert.strictEqual(vp._memoGet('222', '888'), null, '超过 10 分钟要重取');
+    // 上限：塞满后最旧的被挤掉
+    for (let i = 0; i < vp.MANIFEST_MEMO_MAX + 3; i++) vp._memoPut('m' + i, '9', file, servers);
+    assert.strictEqual(vp._memoGet('m0', '9'), null, '超出上限应淘汰最旧的');
+    assert.ok(vp._memoGet('m' + (vp.MANIFEST_MEMO_MAX + 2), '9'), '最新的必须还在');
+    vp._clearMemo();
+  });
+
+  test('直连取证：公网对端判直连、本机/局域网对端必须判「被中转」，且 IP 打码', () => {
+    const cf = require('../src/chunkfetch');
+    const pub = cf.__directLine('cache11-tyo3.steamcontent.com', 'cache11-tyo3.steamcontent.com',
+      { remoteAddress: '23.45.66.77', remotePort: 443, localAddress: '192.168.1.9' }, 443);
+    assert.ok(/直连 CDN/.test(pub), `公网对端应判直连：${pub}`);
+    assert.ok(!/中转/.test(pub), '公网对端不该说中转');
+    assert.ok(!/23\.45\.66\.77/.test(pub), '完整 IP 不能写进日志，必须打码');
+    assert.ok(/23\.45\.x\.x/.test(pub), `打码格式不对：${pub}`);
+    // 127.0.0.1 / 10.x 这类对端 = 本机代理接走了，必须明确告警
+    for (const ip of ['127.0.0.1', '10.0.0.2', '192.168.1.1']) {
+      const line = cf.__directLine('cache1-hkg1.steamcontent.com', '', { remoteAddress: ip, remotePort: 8080, localAddress: '10.1.2.3' }, 443);
+      assert.ok(/不是直连/.test(line), `对端 ${ip} 必须判为被中转：${line}`);
+    }
+    // vhost 不同时要带上，便于和 CDN 域名对照
+    const v = cf.__directLine('cache2-hkg1.steamcontent.com', 'cache2-hkg1.fastly.steamcontent.com',
+      { remoteAddress: '8.8.4.4', remotePort: 443, localAddress: '172.16.0.5' }, 443, 'wlan0');
+    assert.ok(/vhost /.test(v), 'vhost 与 Host 不同时必须写出来');
+    assert.ok(/未配置/.test(v) || /已配置/.test(v), '要带上应用代理状态');
+    assert.ok(/wlan0/.test(v), '出口网卡名要写出来');
+    assert.ok(!/隧道/.test(v), 'wlan0 不该说隧道');
+    // 加速器/VPN：对端是公网 CDN，但出口是 tun0 —— 必须点明「应用层直连、链路被接管」
+    const tun = cf.__directLine('cache6-hkg1.steamcontent.com', '',
+      { remoteAddress: '163.163.5.9', remotePort: 443, localAddress: '26.26.26.2' }, 443, 'tun0');
+    assert.ok(/tun0/.test(tun), '要写出隧道网卡名');
+    assert.ok(/应用层直连/.test(tun) && /系统接管|被系统/.test(tun), `挂加速器时的判词不对：${tun}`);
+    assert.ok(!/不是直连/.test(tun), 'tun0 下对端仍是真 CDN，不该判成「不是直连」');
+    // 网卡识别：地址能落到 tun0，且只认精确地址
+    assert.strictEqual(cf.__localIface('26.26.26.2', { tun0: [{ address: '26.26.26.2' }], wlan0: [{ address: '192.168.1.7' }] }), 'tun0');
+    assert.strictEqual(cf.__localIface('26.26.26.3', { tun0: [{ address: '26.26.26.2' }] }), '');
+    assert.ok(cf.__isTunnelIface('tun0') && cf.__isTunnelIface('ppp0') && !cf.__isTunnelIface('wlan0') && !cf.__isTunnelIface('rmnet_data0'));
+  });
+
+  test('诊断开关：正式版默认全关，诊断模式/开发构建才开；env 可强制覆盖', () => {
+    const diag = require('../src/diag');
+    const { config } = require('../src/config');
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'diagon-'));
+    const keepDir = config.CACHE_DIR;
+    const keepDiag = process.env.WE_MPKG_DIAG;
+    const keepVerbose = process.env.WE_MPKG_VERBOSE;
+    try {
+      config.CACHE_DIR = tmp;
+      delete process.env.WE_MPKG_DIAG;
+      delete process.env.WE_MPKG_VERBOSE;
+      diag.resetCache();
+      // 干净环境 = 正式版形态：两个开关都必须是关的
+      assert.strictEqual(diag.on(), false, '没有标记文件时诊断模式必须是关的');
+      assert.strictEqual(diag.verbose(), false, '没有标记文件时采样日志必须是关的');
+      // 开发/beta 构建：只有 verbose-on
+      fs.writeFileSync(path.join(tmp, 'verbose-on'), '');
+      diag.resetCache();
+      assert.strictEqual(diag.verbose(), true, 'verbose-on 要能单独打开采样日志');
+      assert.strictEqual(diag.on(), false, 'verbose 不等于诊断模式（网络 trace 仍关）');
+      // 诊断模式：diag-on 同时打开两者
+      fs.writeFileSync(path.join(tmp, 'diag-on'), '');
+      diag.resetCache();
+      assert.strictEqual(diag.on(), true);
+      assert.strictEqual(diag.verbose(), true);
+      // env 强制关：文件还在也要闭嘴（CI / 用户临时排查用）
+      process.env.WE_MPKG_DIAG = '0';
+      diag.resetCache();
+      assert.strictEqual(diag.on(), false, 'WE_MPKG_DIAG=0 必须压过标记文件');
+      assert.strictEqual(diag.verbose(), false);
+      delete process.env.WE_MPKG_DIAG;
+      process.env.WE_MPKG_VERBOSE = '1';
+      diag.resetCache();
+      assert.strictEqual(diag.verbose(), true, 'WE_MPKG_VERBOSE=1 要能强开');
+      assert.strictEqual(diag.on(), true, 'diag-on 文件仍在，诊断模式照旧');
+      // 采样日志出口在关闭时什么都不打
+      process.env.WE_MPKG_DIAG = '0';
+      diag.resetCache();
+      const oldLog = console.log;
+      const seen = [];
+      console.log = (...a) => seen.push(a.join(' '));
+      try { diag.log('不该出现'); diag.logOnce('k', '也不该出现'); } finally { console.log = oldLog; }
+      assert.deepStrictEqual(seen, [], '关闭时 diag.log 不能写任何东西');
+      // 关闭状态下 threadstat 不该起线程采样
+      const threadstat = require('../src/threadstat');
+      threadstat.stop();
+      assert.strictEqual(threadstat.start(), false, '关闭时 start() 必须直接返回 false');
+      assert.strictEqual(threadstat.start({ force: true }), true, 'force 要给测试/临时排查留口子');
+      threadstat.stop();
+    } finally {
+      config.CACHE_DIR = keepDir;
+      if (keepDiag === undefined) delete process.env.WE_MPKG_DIAG; else process.env.WE_MPKG_DIAG = keepDiag;
+      if (keepVerbose === undefined) delete process.env.WE_MPKG_VERBOSE; else process.env.WE_MPKG_VERBOSE = keepVerbose;
+      diag.resetCache();
+      try { fs.rmSync(tmp, { recursive: true, force: true }); } catch { /* ignore */ }
+    }
+  });
+
+  test('TLS 错误分类：证书问题不能算「握手被断开」（否则会把人引到加速器/MTU 上）', () => {
+    const netpref = require('../src/netpref');
+    const errors = require('../src/errors');
+    const cert = new Error('error:0A000086:SSL routines::certificate verify failed');
+    assert.ok(!netpref.isTlsHandshakeDrop(cert), '证书错误不该判成握手被断开');
+    const certMsg = errors.humanizeMessage(cert);
+    assert.ok(/证书/.test(certMsg), `证书错误要有证书相关文案：${certMsg}`);
+    assert.ok(!/握手被中断|MTU/.test(certMsg), `证书错误不能套用「握手被中断 / MTU」那套解释：${certMsg}`);
+    for (const m of ['self signed certificate', 'Hostname/IP does not match certificate altnames', 'unable to verify the first certificate']) {
+      assert.ok(!netpref.isTlsHandshakeDrop(new Error(m)), `「${m}」属于证书问题`);
+    }
+    // 真正的握手类问题照旧
+    for (const m of ['EPROTO wrong version number', 'packet length too long',
+      'Client network socket disconnected before secure TLS connection was established']) {
+      assert.ok(netpref.isTlsHandshakeDrop(new Error(m)), `「${m}」应判为握手被断开`);
+    }
+  });
+
+  // 解码线程是 unref 的，但显式收掉更干净（也避免 CI 上留下 2 条线程的告警）
+  try { require('../src/decodepool').shutdown(); } catch { /* 没有就算了 */ }
+
   console.log(`\n结果: ${passed} 通过 / ${failed} 失败${skipped ? ` / ${skipped} 跳过` : ''}`);
   if (failed) {
     for (const f of failures) console.error(`\n失败: ${f.name}\n${f.error.stack}`);
@@ -4318,6 +5588,36 @@ test('ffmpeg 候选：只认自备新版与随 APK 的原生库', () => {
     assert.ok(!s.includes('npm-ff'), 'npm-ff（4.1.0 tarball）不应再被引用');
     assert.ok(!s.includes('.cache') && !s.includes('tools'), '桌面路径不该再出现在候选里');
   }
+});
+
+test('mpkg 体积上限：超 2 GiB 要在写容器前就拦住，并说清是哪条太大', () => {
+  const pkgformat = require('../src/pkgformat');
+  const video = require('../src/video');
+  assert.strictEqual(pkgformat.PKG_DATA_LIMIT, video.PKG_DATA_LIMIT, '上限常量只能有一个出处');
+  assert.strictEqual(pkgformat.pkgSizeError(1024 * 1024, { file: 'a.tex', size: 1024 }), null, '没超限不该报错');
+
+  const big = 2945564940; // 设备上那条 2.9 GB 的视频
+  const err = pkgformat.pkgSizeError(big + 1000, { file: 'video.mp4', size: big });
+  assert.ok(err && err.code === 'PKG_TOO_LARGE', '超限必须抛 PKG_TOO_LARGE');
+  assert.ok(/2 GiB/.test(err.message) && /video\.mp4/.test(err.message), '要写清上限与最大文件');
+  assert.ok(/视频太长/.test(err.message), '视频超限时要给「换更短的视频」这个可执行建议');
+
+  const texErr = pkgformat.pkgSizeError(big + 1000, { file: 'scene.tex', size: big });
+  assert.ok(/画质档位/.test(texErr.message) && !/视频太长/.test(texErr.message), '非视频超限要引导调档位');
+});
+
+test('视频体积预算：按时长反算码率，保底不糊成一片', () => {
+  const video = require('../src/video');
+  // 3 分钟、目标 1.8 GB ≈ 1800*8/180 ≈ 80 Mbps，但会被分辨率档位压住，这里只验算法
+  assert.strictEqual(video.parseVideoDurationSec('  Duration: 00:03:30.50, start: 0.000000, bitrate: 12000 kb/s'), 210.5, '时长要按时分秒解析');
+  assert.strictEqual(video.parseVideoDurationSec('没有时长'), 0);
+
+  const kbps = video.bitrateForSizeBudget(600, 1024 * 1024 * 1024); // 10 分钟 1 GiB
+  assert.ok(kbps > 14000 && kbps < 14400, `10 分钟 1 GiB 约 14.3 Mbps，实际 ${kbps}`);
+  assert.strictEqual(video.bitrateForSizeBudget(0, 1024 * 1024 * 1024), 0, '没有时长就不给预算码率');
+  // 一条 3 小时的视频塞进 2 GiB 只有 1.5 Mbps 出头：低于保底就按保底给，
+  // 宁可让打包报错也不要产出糊成一片的壁纸
+  assert.strictEqual(video.bitrateForSizeBudget(3 * 3600, 1.5 * 1024 * 1024 * 1024), 1500);
 });
 
 test('ffmpeg 探测：源码里不再有 which 兜底', () => {

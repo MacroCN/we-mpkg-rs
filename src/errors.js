@@ -49,6 +49,12 @@ const TEXT_HINTS = [
   [/RateLimit|rate limit|too many|请求太频繁|429/i, ERESULT_TEXT[84]],
   [/\b(?:ban|banned)\b|封禁/i, ERESULT_TEXT[50]],
   [/ENOENT|no such file/i, '文件不存在，可能是内容已下架或缓存被清理'],
+  // 这句是 Node 的 TLS 建链阶段报错，九成是本地网络（加速器/VPN/MTU）而不是 Steam 挂了。
+  // 证书类错误要先排除：那是证书本身的问题，说成「加速器没接管」会把人带偏。
+  [/secure TLS connection was established|EPROTO|wrong version number|packet length too long/i,
+    'TLS 握手被中断：加速器/VPN 没接管这个域名，或链路 MTU 过大。换个加速节点、重连一次加速器再试（本应用已优先走 IPv4）'],
+  [/certificate|CERT_|self[- ]signed|unable to verify|altnames/i,
+    'HTTPS 证书校验失败：检查手机时间是否正确、是否被代理/加速器换了证书，或换个网络再试'],
 ];
 
 function rawText(e) {

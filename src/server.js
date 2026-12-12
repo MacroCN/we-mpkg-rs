@@ -38,7 +38,7 @@ const BROWSE_DEADLINE_MS = 25_000;
 const dlhub = require('./dlhub');
 const cdn = require('./cdn');
 const guard = require('./guard');
-const { json, readBody, withDeadline } = require('./http-util');
+const { json, readBody, withDeadline, intParam } = require('./http-util');
 const safeEqual = guard.safeEqual;
 
 function redactProxy(raw) {
@@ -318,6 +318,14 @@ function refreshWebLogin() {
 const server = http.createServer(async (req, res) => {
   const u = new URL(req.url, 'http://localhost');
   const pn = u.pathname;
+  // 慢请求取证：界面「读取中…」到底卡多久、卡在哪个接口，看这条日志
+  if (pn.startsWith('/api/')) {
+    const t0 = Date.now();
+    res.on('finish', () => {
+      const ms = Date.now() - t0;
+      if (ms >= 1000) console.log(`  ⏱ ${req.method} ${pn} ${ms} ms`);
+    });
+  }
   try {
     if (guardRequest(req, res, u, pn)) return;
     // 启动探测：只证明端口通了，不带任何业务数据；不要求 token，否则 App 首次冷启动
@@ -379,6 +387,30 @@ const server = http.createServer(async (req, res) => {
             // 已连接的 Steam 客户端还带着旧代理，下次下载前重建
             try { getPackJob().resetSharedClient(); } catch { /* ignore */ }
           }
+          if (body.decodeBudgetMs !== undefined) {
+            // 解码预算：每秒最多花多少毫秒 CPU 在解密/解压/sha1 上，0 = 不限速。
+            // 这是「网络很快但手机发烫」唯一的有效旋钮（LZMA 解压 69 ms/MB 是硬成本）。
+            const n = Number(body.decodeBudgetMs);
+            if (!Number.isFinite(n) || n < 0 || n > 2000) {
+              return json(res, 400, { ok: false, error: '解码预算要在 0~2000 之间（毫秒/秒）' });
+            }
+            out.decodeBudgetMs = configMod.writeSettings({ decodeBudgetMs: Math.round(n) }).decodeBudgetMs;
+            try { require('./chunkfetch').setDecodeBudget(out.decodeBudgetMs); } catch { /* ignore */ }
+          }
+          if (body.decodeThreads !== undefined) {
+            // 解码线程数：1~8。下一次取块时按新值重建线程池（旧线程 term 掉）。
+            const n = Number(body.decodeThreads);
+            if (!Number.isFinite(n) || n < 1 || n > 8) {
+              return json(res, 400, { ok: false, error: '解码线程数要在 1~8 之间' });
+            }
+            out.decodeThreads = configMod.writeSettings({ decodeThreads: Math.floor(n) }).decodeThreads;
+            // 旧池先收掉，下一次 available() 会按新值重建；默认预算也要跟着按新池重算，
+            // 否则「3 条线程 → 1 条」之后还在按 600 ms/s 的额度解，反而更容易烫。
+            try {
+              require('./decodepool').shutdown();
+              out.decodeBudgetMs = require('./chunkfetch').resetDefaultBudget();
+            } catch { /* ignore */ }
+          }
           if (body.githubMirrors !== undefined) {
             out.githubMirrors = configMod.setGithubMirrors(body.githubMirrors);
             // 下一次检查必须重新解析附件候选，不能沿用旧加速地址的缓存
@@ -404,6 +436,16 @@ const server = http.createServer(async (req, res) => {
         effectiveGithubMirrors: configMod.effectiveGithubMirrors(),
         accountName: token ? token.accountName || null : null,
         hasToken: !!token,
+        // 解码限速：0 = 不限速；不写就是默认值（见 chunkfetch 的 decodeBudgetMs）
+        decodeThreads: (() => {
+          try { return require('./decodepool').snapshot().workers; } catch { return null; }
+        })(),
+        decodeBudgetMs: (() => {
+          try {
+            const { decodeStats } = require('./chunkfetch');
+            return decodeStats().pace.budgetMs;
+          } catch { return null; }
+        })(),
         platform: `${process.platform}/${process.arch}`,
         engine: ENGINE_NAME || 'none',
       });
@@ -640,11 +682,11 @@ const server = http.createServer(async (req, res) => {
           sort: u.searchParams.get('sort') || 'trend',
           tags,
           groups,
-          page: parseInt(u.searchParams.get('page') || '1', 10),
-          perPage: Math.min(100, parseInt(u.searchParams.get('perPage') || '24', 10)),
+          page: intParam(u, 'page', 1, 1, 1000),
+          perPage: intParam(u, 'perPage', 24, 1, 100),
           // pages：一次连续抓多少页（网页模式一页 30 条，客户端是无限滚动，服务端替它把后面的页抓回来）
-          pages: Math.max(1, Math.min(workshop.MAX_DEEP_PAGES, parseInt(u.searchParams.get('pages') || '1', 10))),
-          days: Math.max(0, parseInt(u.searchParams.get('days') || '0', 10)),
+          pages: intParam(u, 'pages', 1, 1, workshop.MAX_DEEP_PAGES),
+          days: intParam(u, 'days', 0, 0, 3650),
           // 诊断用：anon=1 强制按匿名范围抓（对比「匿名 vs 账号」差多少）
           anon: u.searchParams.get('anon') === '1',
         }), BROWSE_DEADLINE_MS, `创意工坊检索超过 ${BROWSE_DEADLINE_MS / 1000} 秒`, 'BROWSE_TIMEOUT');
@@ -991,7 +1033,9 @@ function start(port = config.PORT, opts = {}) {
   // 只有安卓壳显式带 --ui-auth 才开本机鉴权；桌面/测试不传，保持旧行为。
   UI_TOKEN = opts.uiAuth ? String(opts.uiToken || configMod.uiToken() || '') : '';
   if (opts.uiAuth && !UI_TOKEN) {
-    console.log('  ⚠ 未读到 ui-token，本次不启用本机鉴权（不影响功能，但同机其它 App 可访问）');
+    // 显式要了鉴权却读不到口令：宁可起不来，也不要静默降级成「同机任意 App 都能调」。
+    // 安卓壳只在 token 文件可读时才传 --ui-auth，正常路径不会走到这里；桌面 CLI 带这个参数说明确实要鉴权。
+    throw new Error('未读到本机访问口令（.cache/ui-token），拒绝在 --ui-auth 下无鉴权启动');
   }
   dlhub.setUiToken(UI_TOKEN);
   ensureDirs();
@@ -1068,6 +1112,8 @@ function start(port = config.PORT, opts = {}) {
       console.log(`\n  we-mpkg 已启动: http://localhost:${port}`);
       console.log(`  node 冷启动: ${Math.round(process.uptime() * 1000)}ms（含 require 链与解包检查）`);
       deferredMaintenance();
+      // 线程级 CPU / 事件循环卡顿取证：下载大文件时界面要等，日志里能直接看出是谁在烧核
+      try { require('./threadstat').start(); } catch { /* 采集失败不影响服务 */ }
       // 端口已就绪后再同步设置 webLoginTask；这样手动测速也不会和预热并发建 CM 会话。
       startWarmup();
       if (!guard.isLoopbackHost(host)) {

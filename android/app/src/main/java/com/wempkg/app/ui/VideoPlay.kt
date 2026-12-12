@@ -80,9 +80,11 @@ import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
 import com.wempkg.app.Logx
+import com.wempkg.app.PerfSampler
 import com.wempkg.app.R
 import kotlin.math.cos
 import kotlin.math.sin
@@ -209,9 +211,24 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
     var faststartJob by remember { mutableStateOf<Job?>(null) }
     // 原始流已经重试过一次没有：首次播放失败先重试原始流，仍失败才考虑重排。
     var rawRetries by remember { mutableStateOf(0) }
+    // 已经通知过后端停补块：同一会话不重复发，重新开播时复位
+    var playClosed by remember { mutableStateOf(false) }
 
 
-    /** 彻底停播（退到后台 / 关掉小窗时用）：停 ExoPlayer，音频兜底也停 */
+    /**
+     * 通知后端别再给这个条目补块。后端是「页面开着才值得下」，关页面 / 退后台 / 关小窗
+     * 都不该继续把整个视频下完；这条原来是 onDispose 里单独发的，现在两处共用。
+     */
+    fun notifyPlayClose() {
+        // 退后台与关页面会连着各发一次，同一会话只发一次就够（后端是幂等的，但没必要重复）
+        if (playClosed) return
+        playClosed = true
+        CoroutineScope(Dispatchers.IO + SupervisorJob()).launch {
+            runCatching { Api.post("/api/play/close", org.json.JSONObject().put("id", item.id)) }
+        }
+    }
+
+    /** 彻底停播（退到后台 / 关掉小窗时用）：停 ExoPlayer，音频兜底也停，并让后端停补块 */
     fun stopAllPlayback() {
         faststartJob?.cancel()
         faststartJob = null
@@ -223,6 +240,8 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
         runCatching { audioPlayer?.stop() }
         playing = false
         buffering = false
+        // 播放器已经停了，再通知后端收手：否则 700ms 判定之后它还在后台按 chunk 补完整个文件
+        notifyPlayClose()
     }
 
     fun bump(text: String) {
@@ -675,11 +694,18 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
                 if (state == Player.STATE_READY) {
                     if (video.duration > 0) durationMs = video.duration
                     playing = video.isPlaying
+                    // 码率和分辨率决定这台机器要不要吃软解：4K60 / HEVC 10bit / VP9 常没有硬解档位
+                    val f = video.videoFormat
+                    if (f != null) {
+                        Logx.i("player", "画面格式：${f.sampleMimeType} ${f.width}x${f.height} ${f.frameRate}fps ${f.bitrate}bps")
+                    }
                 }
             }
 
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 playing = isPlaying
+                // 又开始放了，说明会话重新打开：下次退后台要再通知一次
+                if (isPlaying) playClosed = false
             }
 
             override fun onPlayerError(e: PlaybackException) {
@@ -739,8 +765,25 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
             }
         }
         video.addListener(listener)
+        // 真正选中的解码器只有 AnalyticsListener 拿得到（Player.Listener 里没有）。
+        // Android 自带的 c2.android.* / OMX.google.* 是软件解码器，CPU 高、GPU 基本不动；
+        // 厂商解码器（c2.qti / c2.mtk / c2.exynos / OMX.<厂商>）走的是专用解码块，GPU 也基本不动。
+        val codecListener = object : AnalyticsListener {
+            override fun onVideoDecoderInitialized(
+                eventTime: AnalyticsListener.EventTime,
+                decoderName: String,
+                initializationDurationMs: Long,
+            ) {
+                val n = decoderName.lowercase()
+                val soft = n.startsWith("c2.android.") || n.startsWith("omx.google.") ||
+                    n.startsWith("c2.google.") || n.contains(".sw.")
+                Logx.i("player", "视频解码器：$decoderName（${if (soft) "软解" else "硬解"}，初始化 ${initializationDurationMs}ms）")
+            }
+        }
+        video.addAnalyticsListener(codecListener)
         onDispose {
             video.removeListener(listener)
+            runCatching { video.removeAnalyticsListener(codecListener) }
             video.release()
             faststartJob?.cancel()
             faststartJob = null
@@ -749,14 +792,14 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
             audioPlayer?.release()
             audioPlayer = null
             // 关掉播放页就通知后端停掉后台补块，不然会一直下完整个文件白耗流量
-            CoroutineScope(Dispatchers.IO + SupervisorJob()).launch {
-                runCatching { Api.post("/api/play/close", org.json.JSONObject().put("id", item.id)) }
-            }
+            notifyPlayClose()
         }
     }
 
     // 初始音量/倍速（记住上次用的，和网页端存 localStorage 一个意思）
     LaunchedEffect(Unit) {
+        // 诊断模式下补一段 30 秒采样：启动那 10 秒里播放器还没起，抖帧全在窗口外
+        if (Logx.verbose) PerfSampler.start(context, PerfSampler.PLAY_SAMPLE_MS)
         video.volume = volume
         video.setPlaybackParameters(PlaybackParameters(speed))
     }

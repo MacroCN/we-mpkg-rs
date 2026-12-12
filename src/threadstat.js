@@ -1,0 +1,240 @@
+'use strict';
+/**
+ * 运行期开销取证：线程级 CPU + 事件循环卡顿。
+ *
+ * 用来回答「下载大文件时为什么界面要等、为什么只有一个核在烧」：
+ *   1) 按线程统计 CPU（/proc/self/task/<tid>/stat + comm）：node-main 烧的，
+ *      还是 Compose/渲染线程烧的；
+ *   2) 事件循环卡顿：node-main 被同步活儿占住的真实时长，也就是 /api 无法响应的时长。
+ *
+ * 只有整个进程在窗口内忙到一定程度才落一行，空闲时完全不占日志。
+ * 采样本身是读几个 /proc 小文件，开销可以忽略。
+ */
+
+const fs = require('fs');
+const diag = require('./diag');
+
+const USER_HZ = 100;          // Android/Linux 默认
+const SAMPLE_MS = 10000;      // 采样窗口
+const BUSY_PCT = 40;          // 窗口内累计 ≥40% 单核才记一行
+const TOP_N = 6;
+const LAG_TICK_MS = 500;
+const LAG_WARN_MS = 1500;
+const LAG_LOG_LIMIT = 40;
+
+let timer = null;
+let retryTimer = null;   // 诊断模式是运行期开关：先关着也要能「开了就自动开始采样」
+let prev = new Map();
+let lastAt = 0;
+let lagTimer = null;
+let lagExpect = 0;
+let lagLogged = 0;
+let lagCpu0 = null;   // 上一窗口的进程 CPU，用来区分「自己卡住」和「被系统冻结」
+
+/**
+ * 同包的其它进程（装更新后旧进程没退干净时会出现两份 node 同时下载）。
+ * 只读 /proc/<pid>/cmdline，命中包名就算。返回 pid 列表。
+ */
+function siblings() {
+  const pkg = `${process.env.WE_MPKG_PKG || 'com.wempkg.rs.app'}`;
+  const out = [];
+  let pids;
+  try {
+    pids = fs.readdirSync('/proc');
+  } catch {
+    return out;
+  }
+  for (const pid of pids) {
+    if (!/^\d+$/.test(pid) || Number(pid) === process.pid) continue;
+    try {
+      const cmd = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8');
+      // cmdline 用 NUL 分隔；顺带把进程名带上：安卓同包经常有 `:push` / `:sandbox` 这类伴生进程，
+      // 光说「另有 1 个进程」会让人以为是没退干净的旧 node。
+      const argv = cmd.split('\0').filter(Boolean);
+      const name = (argv[0] || '').trim();
+      if (cmd.includes(pkg) && !cmd.includes('wempkg.js')) out.push({ pid: Number(pid), name: name || '?' });
+    } catch { /* 进程已退出或没权限 */ }
+  }
+  return out;
+}
+
+/** 解码线程 tid（decodepool 报上来的）；拿不到就当空集 */
+function decodeTidSet() {
+  try { return new Set(require('./decodepool').decodeTids().map(String)); } catch { return EMPTY_TIDS; }
+}
+const EMPTY_TIDS = new Set();
+
+function readThreads() {
+  const out = new Map();
+  let tids;
+  try {
+    tids = fs.readdirSync('/proc/self/task');
+  } catch {
+    return out;
+  }
+  for (const tid of tids) {
+    try {
+      const st = fs.readFileSync(`/proc/self/task/${tid}/stat`, 'utf8');
+      const open = st.indexOf('(');
+      const close = st.lastIndexOf(')');
+      if (open < 0 || close < 0) continue;
+      const name = st.slice(open + 1, close);
+      const rest = st.slice(close + 2).split(' ');
+      // 第 14/15 个字段是 utime/stime；切掉 pid+comm 后下标从 state 起算
+      const ticks = (Number(rest[11]) || 0) + (Number(rest[12]) || 0);
+      // 主线程的 tid 就是进程 pid；worker 线程沿用主线程的 comm（都叫 node-main），
+      // 直接打名字会出现 4 行一模一样的「node-main 58% · 34% · 27%」，
+      // 看不出哪一行才是真主线程（用户和我们都容易被误导）。
+      const isMain = String(tid) === String(process.pid);
+      // 非主线程里，node 的线程 comm 在桌面是 node、安卓是 node-main，
+      // 统一叫 worker，别让它冒充主线程。
+      // 更细一层：解码线程会把 tid 报上来（/proc/thread-self），能对上就叫 decode。
+      // 剩下的 worker 基本都是 libuv 线程池（磁盘写入、DNS、zlib 这类），
+      // 「到底谁在烧核」一眼可辨：decode 高 = 解压成本，其余 worker 高 = 磁盘/系统调用。
+      let label = isMain ? name : (/^node(-main)?$/.test(name) ? 'worker' : name);
+      if (!isMain && label === 'worker' && decodeTidSet().has(String(tid))) label = 'decode';
+      out.set(String(tid), { name: label, isMain, ticks });
+    } catch { /* 线程刚好退出 */ }
+  }
+  return out;
+}
+
+/**
+ * 取一次窗口样本（不落日志，给测试用）。
+ * @returns {{total:number, rows:Array<{tid:string,name:string,pct:number}>}}
+ */
+function sample() {
+  const now = Date.now();
+  const cur = readThreads();
+  if (!cur.size) return { total: 0, rows: [] };
+  const dt = lastAt ? Math.max(0.2, (now - lastAt) / 1000) : SAMPLE_MS / 1000;
+  const rows = [];
+  for (const [tid, t] of cur) {
+    const p = prev.get(tid);
+    if (!p) continue;
+    const delta = t.ticks - p.ticks;
+    if (delta <= 0) continue;
+    rows.push({ tid, name: t.name, isMain: !!t.isMain, pct: Math.round((delta / USER_HZ) / dt * 100) });
+  }
+  prev = cur;
+  lastAt = now;
+  rows.sort((a, b) => b.pct - a.pct);
+  return { total: rows.reduce((s, r) => s + r.pct, 0), rows };
+}
+
+function tick() {
+  const s = sample();
+  if (s.total < BUSY_PCT) return;
+  const top = s.rows.slice(0, TOP_N)
+    .filter((r) => r.pct > 0)
+    .map((r) => `${r.name} ${r.pct}%`)
+    .join(' · ');
+  const sib = siblings();
+  const extra = sib.length
+    ? `，同包另有 ${sib.length} 个进程（${sib.slice(0, 3).map((p) => `${p.name} pid ${p.pid}`).join('、')}${sib.length > 3 ? '…' : ''}）`
+    : '';
+  if (top) console.log(`  CPU 线程：${top}（合计 ${s.total}%${extra}）`);
+}
+
+/**
+ * 事件循环卡顿：能直接量出「/api 这段时间没法响应」。
+ *
+ * 关键点：光看墙钟会被「进程被系统冻结」骗到。安卓把后台应用挂起（App Freezer /
+ * 省电策略 / 息屏）时定时器同样不跑，醒来时这里会报一个几十万毫秒的「卡顿」，
+ * 而进程这一窗口其实一毫秒 CPU 都没用 —— 那不是主线程被同步活儿占住，
+ * 是这个进程根本没在跑（播放器那头当然会断流）。所以这里同时算进程 CPU 增量：
+ *   CPU ≈ 墙钟  → 真卡：主线程被同步活儿占住
+ *   CPU ≈ 0    → 被冻结：日志要明确写出来，别让人再去查代码
+ */
+function lagTick() {
+  const now = Date.now();
+  const lag = now - lagExpect;
+  lagExpect = now + LAG_TICK_MS;
+  let cpuMs = 0;
+  try {
+    if (lagCpu0) { const d = process.cpuUsage(lagCpu0); cpuMs = (d.user + d.system) / 1000; }
+  } catch { /* 拿不到就算了 */ }
+  try { lagCpu0 = process.cpuUsage(); } catch { lagCpu0 = null; }
+  if (lag <= LAG_WARN_MS) return;
+  if (lagLogged >= LAG_LOG_LIMIT) return;
+  lagLogged++;
+  const tail = lagLogged === LAG_LOG_LIMIT ? '（后续同类不再记录）' : '';
+  console.log(formatLag(lag, cpuMs) + tail);
+}
+
+/**
+ * 卡顿归因文案（纯函数，便于测试）：
+ *   CPU ≈ 墙钟  → 真卡：主线程被同步活儿占住
+ *   CPU ≈ 0    → 被冻结：进程根本没在跑（安卓后台上挂起）
+ * 20% 是宽松线：真卡时主线程基本满，冻结时接近 0，中间地带很少见。
+ */
+function formatLag(lag, cpuMs) {
+  if (cpuMs >= lag * 0.2) {
+    return `  ⚠ 事件循环卡顿 ${lag} ms（本机 API 在这段时间里无法响应；`
+      + `窗口内进程 CPU ${Math.round(cpuMs)} ms，是主线程同步活儿占住的）`;
+  }
+  return `  ⚠ 进程被系统冻结 ${lag} ms（窗口内进程 CPU 只有 ${Math.round(cpuMs)} ms：`
+    + '应用在后台被挂起/息屏省电，不是主线程卡死；播放与下载在这段时间里本该是停的）';
+}
+
+/**
+ * 启动采样（重复调用无副作用）；只在 serve 里调。
+ *
+ * 默认只在「诊断模式 / 开发·beta 构建」下采集：这里读的是 /proc 下的线程 stat，
+ * 10 秒一轮 + 500 ms 一次的卡顿探针，正式版没必要一直跑。需要强制开时传 force。
+ * @returns {boolean} 是否真的开始采样
+ */
+function start(opts = {}) {
+  if (!opts.force && !diag.verbose()) { scheduleRetry(); return false; }
+  // 第一次只建立基准，第二个窗口开始才有增量
+  prev = readThreads();
+  lastAt = Date.now();
+  // 装更新后旧进程还活着时，会出现两份 node 各下各的：先在这里明确报出来
+  const sib = siblings();
+  if (sib.length) {
+    console.log(`  ⚠ 同包另有 ${sib.length} 个进程在运行（${sib.map((p) => `${p.name} pid ${p.pid}`).join('、')}）：`
+      + '可能是系统的伴生进程（:push / :sandbox 之类，正常），'
+      + '也可能是装更新后没退干净的旧实例（两份一起下就会翻倍发热）——看名字分辨');
+  }
+  if (!timer) {
+    timer = setInterval(tick, SAMPLE_MS);
+    if (timer.unref) timer.unref();
+  }
+  if (!lagTimer) {
+    lagExpect = Date.now() + LAG_TICK_MS;
+    try { lagCpu0 = process.cpuUsage(); } catch { lagCpu0 = null; }
+    lagTimer = setInterval(lagTick, LAG_TICK_MS);
+    if (lagTimer.unref) lagTimer.unref();
+  }
+  return true;
+}
+
+/** 关着的时候不采样，但每 30 秒看一眼开关：用户在设置里打开诊断模式不用重启应用 */
+function scheduleRetry() {
+  if (retryTimer) return;
+  retryTimer = setInterval(() => {
+    if (!diag.verbose()) return;
+    clearInterval(retryTimer);
+    retryTimer = null;
+    start();
+  }, 30000);
+  if (retryTimer.unref) retryTimer.unref();
+}
+
+function stop() {
+  if (retryTimer) { clearInterval(retryTimer); retryTimer = null; }
+  if (timer) { clearInterval(timer); timer = null; }
+  if (lagTimer) { clearInterval(lagTimer); lagTimer = null; }
+  prev = new Map();
+  lastAt = 0;
+  lagLogged = 0;
+}
+
+/** 取一次原始快照（诊断/测试用，字段与日志同源） */
+function snapshot() {
+  const s = sample();
+  return { total: s.total, rows: s.rows.slice(0, 10), threads: s.rows.length };
+}
+
+module.exports = {
+  formatLag, start, stop, sample, snapshot, siblings };

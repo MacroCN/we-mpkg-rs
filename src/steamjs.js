@@ -131,36 +131,37 @@ function normalizeChunks(fileManifest) {
  * 没有整文件 sha 时的兜底：按 offset 校验分块覆盖连续、无重叠，并逐块校验 sha。
  * 有整文件 sha 时不需要再逐块读一遍。
  */
-function verifyChunks(target, chunks, size, verifiedOffsets) {
+async function verifyChunks(target, chunks, size, verifiedOffsets) {
+  let fd = null;
   try {
-    const fd = fs.openSync(target, 'r');
+    // 续传遗留的块要在这里读一遍，几 GB 时同步读盘会把事件循环按住，
+    // 表现为状态接口/日志短暂无响应，这里统一走 fs.promises
+    fd = await fs.promises.open(target, 'r');
     const skip = verifiedOffsets instanceof Set ? verifiedOffsets : null;
-    try {
-      let expected = 0;
-      const sorted = (chunks || []).slice().sort((a, b) => Number(a.offset) - Number(b.offset));
-      for (const c of sorted) {
-        const offset = Number(c.offset);
-        const len = Number(c.size);
-        if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(len) || offset !== expected || len <= 0) return false;
-        // 本次下载已经逐块校验过的 offset 不再重复读盘；续传遗留的块仍会在这里读一遍。
-        if (!skip || !skip.has(String(offset))) {
-          const buf = Buffer.alloc(len);
-          let read = 0;
-          while (read < len) {
-            const n = fs.readSync(fd, buf, read, len - read, offset + read);
-            if (!n) return false;
-            read += n;
-          }
-          if (c.sha && sha1Hex(buf) !== String(c.sha).toLowerCase()) return false;
+    let expected = 0;
+    const sorted = (chunks || []).slice().sort((a, b) => Number(a.offset) - Number(b.offset));
+    for (const c of sorted) {
+      const offset = Number(c.offset);
+      const len = Number(c.size);
+      if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(len) || offset !== expected || len <= 0) return false;
+      // 本次下载已经逐块校验过的 offset 不再重复读盘；续传遗留的块仍会在这里读一遍。
+      if (!skip || !skip.has(String(offset))) {
+        const buf = Buffer.alloc(len);
+        let read = 0;
+        while (read < len) {
+          const { bytesRead } = await fd.read(buf, read, len - read, offset + read);
+          if (!bytesRead) return false;
+          read += bytesRead;
         }
-        expected += len;
+        if (c.sha && sha1Hex(buf) !== String(c.sha).toLowerCase()) return false;
       }
-      return expected === Number(size);
-    } finally {
-      fs.closeSync(fd);
+      expected += len;
     }
+    return expected === Number(size);
   } catch {
     return false;
+  } finally {
+    if (fd) await fd.close().catch(() => {});
   }
 }
 
@@ -174,12 +175,12 @@ async function verifyDownloaded(target, fileManifest, opts = {}) {
   // Steam manifest 的每个 chunk 都带 sha；逐块校验 + offset 连续性足以确认文件内容，
   // 不需要再把几 GB 文件完整读一遍。只有缺少逐块 sha 时才退回整文件 sha。
   if (chunks.length && chunks.every((c) => /^[0-9a-f]{40}$/i.test(String(c.sha)))) {
-    return verifyChunks(target, chunks, size, opts.verifiedOffsets);
+    return await verifyChunks(target, chunks, size, opts.verifiedOffsets);
   }
   if (fileSha) {
     return (await sha1File(target)) === fileSha;
   }
-  return verifyChunks(target, chunks, size, opts.verifiedOffsets);
+  return await verifyChunks(target, chunks, size, opts.verifiedOffsets);
 }
 
 /** 代理选项：Node 不读系统代理，必须显式传 */
@@ -333,6 +334,9 @@ async function connect(refreshToken, { onLog = () => {} } = {}) {
     if (typeof client.setPersona === 'function') client.setPersona(1); // 1 = EPersonaState.Online
   } catch { /* 无所谓 */ }
   onLog(`已连接: ${client.steamID ? logsafe.account(client.steamID.getSteamID64()) : 'unknown'}`);
+  // 分块下载换成本地实现：steam-user 的 downloadChunk 收包用 latin1 字符串 + O(n²) 拼接，
+  // 真机上一个大文件就能把一个核钉满（见 src/chunkfetch.js 头注释）
+  require('./chunkfetch').install(client);
   return client;
 }
 
@@ -389,7 +393,10 @@ async function downloadFileResumable(client, fileManifest, target, opts = {}) {
       const st = JSON.parse(fs.readFileSync(partFile, 'utf8'));
       // 2.2.4 及更早的断点记录用 sha 标识分块；同一文件可能出现内容相同、
       // 但 offset 不同的块，继续沿用会误判为“已完成”。旧格式一律丢弃重下。
-      if (Number(st.size) === size && Array.isArray(st.doneOffsets)) {
+      // v 是断点格式版本：缺省=1（3.2.27 之前没有这个字段）。将来改格式时按版本分支，
+      // 不能靠「字段还在就照用」，否则新格式会被老代码按老语义解析出错块。
+      const ver = Number(st.v || 1);
+      if (ver === 1 && Number(st.size) === size && Array.isArray(st.doneOffsets)) {
         doneOffsets = new Set(st.doneOffsets
           .map((o) => String(parseInt(o, 10)))
           .filter((o) => /^\d+$/.test(o)));
@@ -407,8 +414,23 @@ async function downloadFileResumable(client, fileManifest, target, opts = {}) {
       fs.ftruncateSync(fd, 0);
       fs.ftruncateSync(fd, size);
     }
-    // 先落一个断点标记：以后就算进程被杀，也能看出「这个文件是下到一半的」
-    try { fs.writeFileSync(partFile, JSON.stringify({ size, doneOffsets: Array.from(doneOffsets) })); } catch (e) {
+    // 先落一个断点标记：以后就算进程被杀，也能看出「这个文件是下到一半的」。
+    // 写盘策略：先写 .tmp 再 rename（原子），并且串成一条链 —— 既不会写一半被 kill
+    // 留下半个 JSON，也不会让几个节流写互相覆盖成「更旧的一份进度」。
+    let partChain = Promise.resolve();
+    const partBody = () => JSON.stringify({ v: 1, size, doneOffsets: Array.from(doneOffsets) });
+    const writePart = () => {
+      const body = partBody();
+      // 上一次写失败（磁盘满/权限）不能把整条链毒死：清掉错误再排下一次，
+      // 否则后面所有进度都写不进去，一次偶发失败会把断点变成「永远停在那一刻」。
+      partChain = partChain.catch(() => {}).then(async () => {
+        const tmp = `${partFile}.tmp`;
+        await fs.promises.writeFile(tmp, body);
+        await fs.promises.rename(tmp, partFile);
+      });
+      return partChain;
+    };
+    try { await writePart(); } catch (e) {
       warnOnce('steam.part.save', '下载断点写入失败，进程被杀后可能需要重下', e);
     }
   
@@ -477,11 +499,9 @@ async function downloadFileResumable(client, fileManifest, target, opts = {}) {
       savePending = true;
       saveTimer = setTimeout(() => {
         savePending = false;
-        try {
-          fs.writeFileSync(partFile, JSON.stringify({ size, doneOffsets: Array.from(doneOffsets) }));
-        } catch (e) {
+        writePart().catch((e) => {
           warnOnce('steam.part.save', '下载断点写入失败，进程被杀后可能需要重下', e);
-        }
+        });
       }, 400);
     };
   
@@ -522,12 +542,15 @@ async function downloadFileResumable(client, fileManifest, target, opts = {}) {
         reject(new Error(`分块长度不一致：期望 ${want}，实际 ${buf.length}`));
         return;
       }
-      // 真实 Steam manifest 的 chunk sha 是 40 位十六进制；下载完立刻校验，
-      // 避免坏块写进文件、最后再靠整文件扫盘才发现。测试里的合成 sha 不强校验。
-      const wantSha = String(c.sha || '').toLowerCase();
-      if (/^[0-9a-f]{40}$/.test(wantSha) && sha1Hex(buf) !== wantSha) {
-        reject(new Error(`分块 hash 不一致：${c.offset}`));
-        return;
+      // 装了 chunkfetch 的 client，sha1 已在解码步骤校验过（同一份数据、同一个 sha），不再重复算：
+      // 大文件每 MB 一次全量 sha1 纯属白烧 CPU。没装的 client（外部传入/测试桩）
+      // 仍然按原来的方式校验，避免坏块落盘。
+      if (!client.__fastChunk) {
+        const wantSha = String(c.sha || '').toLowerCase();
+        if (/^[0-9a-f]{40}$/.test(wantSha) && sha1Hex(buf) !== wantSha) {
+          reject(new Error(`分块 hash 不一致：${c.offset}`));
+          return;
+        }
       }
       let written = 0;
       const next = () => {
@@ -618,7 +641,7 @@ async function downloadFileResumable(client, fileManifest, target, opts = {}) {
     await Promise.all(workers);
   
     if (saveTimer) clearTimeout(saveTimer);
-    try { fs.writeFileSync(partFile, JSON.stringify({ size, doneOffsets: Array.from(doneOffsets) })); } catch (e) {
+    try { await writePart(); } catch (e) {
       warnOnce('steam.part.save', '下载断点写入失败，进程被杀后可能需要重下', e);
     }
   
@@ -927,4 +950,7 @@ module.exports = {
   getPublishedFileDetails, downloadItem, downloadFileResumable,
   getManifestFrom,
   printQr,
+  // 完整性校验对测试开放：逐块 sha / 块连续性 / verifiedOffsets 跳过这些边界
+  // 都在 verifyDownloaded 里，不需要为测试单独开 verifyChunks 的口子
+  verifyDownloaded,
 };

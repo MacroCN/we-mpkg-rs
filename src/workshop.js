@@ -105,17 +105,48 @@ const MAX_TAG_COMBOS = 8;
 /** 单次连续翻页的上限（页），防止误传参数把社区站刷爆 */
 const MAX_DEEP_PAGES = 8;
 
-function cleanText(v) {
-  return String(v || '')
-    .replace(/<br\s*\/?>/gi, '\n')
-    .replace(/<[^>]+>/g, '')
+/** 常见实体 + 数字/十六进制实体解码；解不出的保持原样，别把用户的字吃掉 */
+function decodeEntities(s) {
+  return String(s)
+    .replace(/&#x([0-9a-f]+);/gi, (m, h) => {
+      const n = Number.parseInt(h, 16);
+      return Number.isFinite(n) && n > 0 && n <= 0x10ffff ? String.fromCodePoint(n) : m;
+    })
+    .replace(/&#(\d+);/g, (m, d) => {
+      const n = Number.parseInt(d, 10);
+      return Number.isFinite(n) && n > 0 && n <= 0x10ffff ? String.fromCodePoint(n) : m;
+    })
     .replace(/&nbsp;/g, ' ')
-    .replace(/&amp;/g, '&')
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
     .replace(/&quot;/g, '"')
     .replace(/&#39;/g, "'")
+    .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, '&');
+}
+
+/**
+ * 工坊文本（标题/描述/作者/标签）统一清洗成纯文本。
+ *
+ * 必须**先解实体、再删标签**：反过来的话 `&lt;img src=x onerror=…&gt;` 会先躲过
+ * 标签过滤、再被还原成真标签，等于假清洗。两层转义（`&amp;lt;`）再跑一轮，
+ * 固定两轮，避免构造出的无限嵌套。标签只认「< 后面紧跟字母」的形态，
+ * 这样正文里的「1 < 2」不会被误删。
+ */
+function cleanText(v) {
+  let s = String(v == null ? '' : v);
+  if (!s) return '';
+  s = s.replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '');
+  for (let i = 0; i < 2; i++) {
+    s = decodeEntities(s)
+      .replace(/<!--[\s\S]*?-->/g, '')
+      .replace(/<br\s*\/?>/gi, '\n')
+      .replace(/<\/?[a-z][^<>]*>/gi, '');
+  }
+  return s
+    .replace(/\u00a0/g, ' ')
     .replace(/[ \t]+/g, ' ')
+    .replace(/\n{3,}/g, '\n\n')
     .trim();
 }
 
@@ -193,16 +224,18 @@ function parseSsrResults(html) {
   return null;
 }
 
-/** 把内嵌结果的字段归一化 */
+/** 把内嵌结果的字段归一化。SSR 的 title/description 是工坊作者写的原文（含 HTML），必须清洗后再下发 */
 function normalizeSsrItem(d) {
-  const tags = (d.tags || []).map((t) => (typeof t === 'string' ? t : (t.display_name || t.tag))).filter(Boolean);
+  const tags = (d.tags || [])
+    .map((t) => cleanText(typeof t === 'string' ? t : (t.display_name || t.tag)))
+    .filter(Boolean);
   return {
     id: String(d.publishedfileid),
-    title: d.title || `壁纸 ${d.publishedfileid}`,
+    title: cleanText(d.title) || `壁纸 ${d.publishedfileid}`,
     preview: d.preview_url || '',
     author: '',
-    creator: d.creator || '',
-    description: d.short_description || '',
+    creator: cleanText(d.creator),
+    description: cleanText(d.short_description),
     subscriptions: d.subscriptions || d.lifetime_subscriptions || 0,
     favorited: d.favorited || d.lifetime_favorited || 0,
     views: d.views || 0,
@@ -267,21 +300,24 @@ async function getFileDetails(ids) {
   return list.filter((d) => d && d.result === 1);
 }
 
+/** API 返回的字段同样来自工坊作者，和 HTML 路径一样清洗后再给上层合并 */
 function normalizeDetail(d, hint = {}) {
   return {
     id: String(d.publishedfileid || hint.id || ''),
-    title: d.title || hint.title || `壁纸 ${d.publishedfileid}`,
+    title: cleanText(d.title) || hint.title || `壁纸 ${d.publishedfileid}`,
     preview: d.preview_url || hint.preview || '',
     author: hint.author || '',
-    creator: d.creator || '',
-    description: d.short_description || '',
+    creator: cleanText(d.creator),
+    description: cleanText(d.short_description),
     subscriptions: d.lifetime_subscriptions || d.subscriptions || 0,
     favorited: d.lifetime_favorited || d.favorited || 0,
     views: d.views || 0,
     fileSize: d.file_size || 0,
     timeUpdated: d.time_updated || 0,
     timeCreated: d.time_created || 0,
-    tags: (d.tags || []).map((t) => (typeof t === 'string' ? t : t.tag)).filter(Boolean),
+    tags: (d.tags || [])
+      .map((t) => cleanText(typeof t === 'string' ? t : t.tag))
+      .filter(Boolean),
     appId: d.consumer_appid || d.appid || APP_ID,
   };
 }
@@ -291,27 +327,33 @@ async function getItemDetail(id, opts = {}) {
   // id 会被拼进社区页 URL，只接受纯数字
   id = require('./guard').assertItemId(id);
   await ensureWebLogin();
-  let base = null;
-  let baseFailed = false;
-  try {
-    const list = await getFileDetails([id]);
-    base = list[0] || null;
-  } catch (e) {
-    baseFailed = true;
-    warnOnce('workshop.detail.base', '工坊详情基础数据获取失败', e);
-  }
-
-  let html = '';
-  try {
-    html = await net.getText(`https://steamcommunity.com/sharedfiles/filedetails/?id=${id}`, {
+  // 基础数据（Web API）和详情页 HTML 互不依赖，串行跑等于白等一次跨境请求：
+  // HTML 那路在国内 5–10 秒是常态。两路各自兜底，失败语义与串行版本一致。
+  const [baseRes, htmlRes] = await Promise.all([
+    getFileDetails([id]).then((list) => ({ ok: true, list }), (e) => ({ ok: false, e })),
+    net.getText(`https://steamcommunity.com/sharedfiles/filedetails/?id=${id}`, {
       timeout: 12000,
       totalTimeout: 20_000,
       retries: 0,
       headers: { Cookie: net.steamCookie(), 'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8' },
-    });
-  } catch (e) {
+    }).then((text) => ({ ok: true, text }), (e) => ({ ok: false, e })),
+  ]);
+
+  let base = null;
+  let baseFailed = false;
+  if (baseRes.ok) {
+    base = baseRes.list[0] || null;
+  } else {
+    baseFailed = true;
+    warnOnce('workshop.detail.base', '工坊详情基础数据获取失败', baseRes.e);
+  }
+
+  let html = '';
+  if (htmlRes.ok) {
+    html = htmlRes.text;
+  } else {
     // 国内网络常失败；基础数据还在时只是少了描述/作者，留一行便于区分「没抓到」和「条目不存在」
-    warnOnce('workshop.detail.html', '工坊详情页 HTML 拉取失败，改用基础信息', e);
+    warnOnce('workshop.detail.html', '工坊详情页 HTML 拉取失败，改用基础信息', htmlRes.e);
   }
 
   const fromHtml = {};
@@ -967,6 +1009,7 @@ module.exports = {
   buildFilterLabels,
   getItemDetail,
   parseBrowseHtml,
+  cleanText,
   buildBrowseUrl,
   extractFilterGroups,
 };

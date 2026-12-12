@@ -20,6 +20,34 @@
  */
 const path = require('path');
 
+/**
+ * 容器头部用 i32 存 offset/length（WE 的读取器就是这么解的），
+ * 所以「数据区总量」和「单条目」都封顶 2 GiB。留 8 MiB 给目录与对齐。
+ * 这是唯一出处：video.js 的体积预算与 pack.js 的写前预检都引用它。
+ */
+const PKG_DATA_LIMIT = 2 * 1024 * 1024 * 1024 - 8 * 1024 * 1024;
+
+const VIDEO_EXT_RE = /\.(mp4|webm|mov|mkv|avi|wmv|m4v)$/i;
+
+/**
+ * 体积超限时的报错（没超返回 null）。
+ * 单独成函数是为了能直接单测文案与判定，不必真的造一个 2 GiB 的目录。
+ */
+function pkgSizeError(total, biggest, limit = PKG_DATA_LIMIT) {
+  if (!(Number(total) > limit)) return null;
+  const gb = (n) => (n / 1073741824).toFixed(2);
+  const e = new Error(
+    `打包内容 ${gb(total)} GB 超过 mpkg 上限（2 GiB）：`
+    + (biggest && biggest.file ? `最大的是 ${biggest.file}（${gb(biggest.size)} GB）。` : '')
+    + '当前 .pkg 头部用 32 位 offset 记录位置，装不下更大的容器。'
+    + (biggest && VIDEO_EXT_RE.test(biggest.file)
+      ? '这条视频太长，请换更短的视频；或把视频画质档位调低后重试。'
+      : '请把画质档位调低后重试。')
+  );
+  e.code = 'PKG_TOO_LARGE';
+  return e;
+}
+
 /** 桌面版来源包的魔数。运行时不参与写盘，只有测试/对照造源包时用（config.js 里那份已删，这里是唯一出处） */
 const MAGIC_PC = 'PKGV0024';
 /** 输出容器魔数：pack.js 的 pickMagic 选它（scene 及默认 video） */
@@ -44,6 +72,8 @@ function safeJoin(baseDir, relPath) {
 }
 
 module.exports = {
+  PKG_DATA_LIMIT,
+  pkgSizeError,
   MAGIC_PC,
   MAGIC_MOBILE,
   MAGIC_MOBILE_VIDEO,

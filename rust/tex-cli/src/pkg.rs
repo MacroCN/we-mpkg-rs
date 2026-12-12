@@ -161,7 +161,8 @@ impl Writer {
         let next = off.saturating_add(bytes.len() as u64);
         if next > i32::MAX as u64 {
             return Err(format!(
-                "容器超过 2GiB（已写 {} 字节，本条 {} 字节），当前 .pkg 头部不支持",
+                "容器超过 2GiB（已写 {} 字节，本条 {} 字节），当前 .pkg 头部用 32 位 offset，装不下更大的容器。\
+                 请把画质档位调低，或换一条更短的视频后重试",
                 off,
                 bytes.len()
             ));
@@ -188,10 +189,10 @@ impl Writer {
         for (i, len) in lengths.iter().enumerate() {
             let (off_pos, len_pos) = self.fields[i];
             let off_i = i32::try_from(off).map_err(|_| {
-                format!("容器超过 2GiB（第 {} 条 offset={}），当前 .pkg 头部不支持", i, off)
+                format!("容器超过 2GiB（第 {} 条 offset={}），当前 .pkg 头部用 32 位 offset，装不下更大的容器", i, off)
             })?;
             let len_i = i32::try_from(*len).map_err(|_| {
-                format!("单条目超过 2GiB（第 {} 条 length={}），当前 .pkg 头部不支持", i, len)
+                format!("单条目超过 2GiB（第 {} 条 length={}），请换更短的视频或降低画质档位后重试", i, len)
             })?;
             self.out.seek(SeekFrom::Start(off_pos)).map_err(|e| format!("seek 失败: {}", e))?;
             write_i32(&mut self.out, off_i)?;

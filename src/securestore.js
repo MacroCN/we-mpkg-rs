@@ -67,13 +67,20 @@ function writeJson(file, obj) {
   return true;
 }
 
-/** 读回对象；老明文文件也能读；解不开返回 null */
+/** 读回对象；老明文文件也能读（读到就顺手加密迁移）；解不开返回 null */
 function readJson(file) {
   let text;
   try { text = fs.readFileSync(file, 'utf8'); } catch { return null; }
   let parsed;
   try { parsed = JSON.parse(text); } catch { return null; }
-  if (!parsed || !parsed[MARK]) return parsed || null; // 旧版明文
+  if (!parsed || !parsed[MARK]) {
+    // 旧版明文：读得到就迁移成密文，别让升级用户的凭据一直明文躺在盘上。
+    // 只迁移「有内容的普通对象」；迁移失败不影响本次读取。
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && Object.keys(parsed).length) {
+      try { writeJson(file, parsed); } catch { /* 迁移是尽力而为 */ }
+    }
+    return parsed || null;
+  }
   // 旧桌面版用过 DPAPI 信封；移动端只认 AES-GCM，读到这种文件按未登录处理。
   if (parsed.kind && parsed.kind !== 'aes') return null;
   try {

@@ -24,7 +24,7 @@
 | 组件 | 许可 | 随附位置 |
 |---|---|---|
 | [node-steam-user](https://github.com/DoctorMcKay/node-steam-user) · [node-steam-session](https://github.com/DoctorMcKay/node-steam-session) · [steam-appticket](https://github.com/DoctorMcKay/node-steam-appticket) 等 | MIT | `node_modules/<包>/LICENSE` |
-| 其余 npm 依赖（protobufjs、pngjs、qrcode、adm-zip…） | MIT / BSD / Apache-2.0 | 各包目录内的 `LICENSE` / `NOTICE` |
+| 其余 npm 依赖（protobufjs、pngjs、qrcode、adm-zip、lzma-wasm…） | MIT / BSD / Apache-2.0 | 各包目录内的 `LICENSE` / `NOTICE`；`lzma-wasm` 为 MIT OR Apache-2.0，wasm 字节以 base64 内联在包内 |
 | [nodejs-mobile](https://github.com/nodejs-mobile/nodejs-mobile)（Node.js 运行时） | MIT（含内置 OpenSSL / ICU / V8 等声明） | 随 APK 分发（`libnode.so` 与 `nodejs-project.zip`）；`licenses/NodeJS-MIT.txt` 为兜底声明；Node.js 内置组件的许可见 <https://github.com/nodejs/node/blob/main/LICENSE> |
 | Android NDK / libc++（`libc++_shared.so`、JNI shim） | Apache-2.0 / LLVM | 随 APK 分发；许可原文见 `licenses/Apache-2.0.txt`、`licenses/LLVM-LICENSE.txt` |
 | Chromium（Edge headless） | BSD 等 | **不随本项目分发**，仅在用户本机作为外部程序调用，用于网页类壁纸的渲染与封装 |

@@ -1,0 +1,62 @@
+we-mpkg-rs 3.2.27-beta.16
+
+这一版针对「视频播放不了 + Client network socket disconnected before secure TLS
+connection was established」：**先把链路上的坑堵上**，再让错误提示说人话。
+
+## 0. 先说结论：这句报错不是 Steam 挂了，是本地链路
+
+`Client network socket disconnected before secure TLS connection was established`
+是 Node 在 **TLS 握手阶段**被断开时的原话。同一份诊断包里，它同时出现在
+
+- `CDN 节点: 测速失败 …`
+- `⚠ 工坊详情基础数据获取失败（ECONNRESET: …）`
+- 播放取块 `分块重连：cache11-tyo3/cache1-hkg1/cache2-hkg1 连接已失效`
+
+而当时 `settings.json` 里 `proxy` 是空的（日志一直打「当前网络（VPN / 无应用代理）」）。
+也就是说：应用没走代理，流量全交给系统的 VPN/加速器。这种「TCP 能连上、TLS 一出门就被丢」
+的典型成因只有两个，而且都在链路侧：
+
+1. **accelerator/VPN 只接管 IPv4，IPv6 被黑洞**。Node 按 getaddrinfo 顺序先试 AAAA，
+   握手包发出去没有回应 → 报上面那句。
+2. **链路 MTU 过大**（TUN 常见 1400/1280），ClientHello 超 MSS 被静默丢弃。
+
+所以这一版做的是：默认只走 IPv4（第 1 条的确定性修法），并把这句话翻成能操作的中文（第 3 条）。
+
+## 1. 新增 `src/netpref.js`：默认只走 IPv4
+
+- 新增 `family()`：默认 `4`；需要 IPv6（纯 v6 内网、自建反代）时设 `WE_MPKG_IPV6=1` 恢复双栈。
+- `withFamily(opts)`：给请求选项补地址族，但**主机是 IP 字面量时不动**
+  （写死 `2606:4700::1` 就该按 IPv6 走），已有 `family` 也不覆盖。
+- 接入点：`src/chunkfetch.js`（CDN 分块，播放与下载都走这里）、
+  `src/net.js` 三条出网分支（直连、http 代理、https over CONNECT 隧道
+  —— 工坊详情、manifest、更新包、节点测速都在这里）。
+
+Steam CDN 与 steamcommunity 都有 A 记录，强制 IPv4 不会掉功能；设 `WE_MPKG_IPV6=1` 可回滚。
+
+## 2. 播放失败时不再把锅甩给 CDN
+
+`src/videoplay.js` 的 `chunkOnce`：重试逻辑不变（同节点最多重连 2 次、之后换节点、走熔断），
+但把 TLS 握手类错误单独标出来：
+
+- 日志：`分块重试：cache1-hkg1 失败（…），TLS 握手被中断，换下一台节点`
+- 抛给播放器的错误改走 `errors.humanizeMessage()`，玩家看到人话而不是 Node 原文
+  （原始报错仍留在日志里，`code` 保留 `TLS_DROP` 便于排查）。
+
+## 3. `src/errors.js`：这句话有了中文解释
+
+```
+TLS 握手被中断：加速器/VPN 没接管这个域名，或链路 MTU 过大。
+换个加速节点、重连一次加速器再试（本应用已优先走 IPv4）
+```
+
+命中规则 `secure TLS connection was established|EPROTO|SSL routines`，也覆盖
+`ECONNRESET: ` 前缀包着同一句话的形态（chunkfetch 归一之前的原始形态）。
+
+## 说明
+
+- 测试 266 通过 / 0 失败 / 1 跳过（新增：地址族默认与覆盖规则、TLS 错误识别与人话文案）。
+- 如果换了 beta.16 还是这句报错：先断开加速器直连试一次，再换加速器节点试；
+  仍然只在加速器下复现的话，基本可以定死是 MTU/接管范围问题，需要往加速器侧调。
+- 上一版（beta.15）的两处日志修复仍需一份新诊断包确认：
+  `分块解码：…（VZstd N / VZip M / 其它 K）` 不应再全 0，
+  `CPU 线程：node-main … · worker …` 应能分出主线程。

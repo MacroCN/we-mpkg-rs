@@ -21,7 +21,7 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { execFileSync } = require('child_process');
+const { execFileSync, execFile } = require('child_process');
 
 const EXE = process.platform === 'win32' ? 'rust-tex.exe' : 'rust-tex';
 const MIN_VERSION = 3;
@@ -185,24 +185,74 @@ function run(bin, args, timeout = 60000, maxBuffer = 16 * 1024 * 1024) {
     out = execFileSync(bin, args, {
       encoding: 'utf8',
       timeout,
+      // Windows 桌面端从 GUI 进程 spawn 控制台程序会闪一下黑窗，
+      // 与 videoplay 里 ffmpeg 的处理保持一致
+      windowsHide: true,
       maxBuffer,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
   } catch (e) {
-    // rust-tex 失败时会把 {"ok":false,"error":"..."} 打到 stdout，优先用里面的原因
-    const text = String((e && e.stdout) || '').trim() || String((e && e.stderr) || '').trim();
-    const line = text.split('\n').filter(Boolean).pop() || '';
-    let reason = (e && e.message) || String(e);
-    try {
-      const info = JSON.parse(line);
-      if (info && info.error) reason = info.error;
-    } catch { /* 不是 JSON 就用原始错误 */ }
-    throw new Error(reason);
+    // 失败原因与 runAsync 共用一套归类：JSON error 优先，其次超时 / maxBuffer / 信号
+    throw new Error(runFailureReason(e, (e && e.stdout) || '', (e && e.stderr) || '', timeout, maxBuffer));
   }
   const line = out.trim().split('\n').pop();
   const info = JSON.parse(line);
   if (!info.ok) throw new Error(info.error || 'rust-tex 失败');
   return info;
+}
+
+/**
+ * 失败原因。优先用子进程自己吐的 JSON error（rust-tex 失败时会打到 stdout），
+ * 没有 JSON 才按中断类型给中文原因。
+ * 注意顺序：maxBuffer 超限时 Node 也会 kill 子进程（err.killed=true、signal=SIGTERM），
+ * 所以必须先看 code，再判超时，否则「输出太长」会被误报成「执行超时」。
+ */
+function runFailureReason(err, stdout, stderr, timeout, maxBuffer) {
+  const text = String(stdout || '').trim() || String(stderr || '').trim();
+  const line = text.split('\n').filter(Boolean).pop() || '';
+  try {
+    const info = JSON.parse(line);
+    if (info && info.error) return info.error;
+  } catch { /* 不是 JSON，往下按中断类型判 */ }
+  if (err && err.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') {
+    return `rust-tex 输出超过上限（${Math.round(maxBuffer / (1024 * 1024))} MB）`;
+  }
+  if (err && err.killed && err.signal === 'SIGTERM') {
+    return `rust-tex 执行超时（${Math.round(timeout / 1000)} 秒）`;
+  }
+  if (err && err.signal) return `rust-tex 被信号 ${err.signal} 终止`;
+  return (err && (err.message || String(err))) || 'rust-tex 执行失败';
+}
+
+/**
+ * run 的异步版：给主线程里的调用方用（raw 导出解包几百 MB 的 scene.pkg 时，
+ * execFileSync 会把事件循环整段占住，/api/settings、/api/outputs 全部排队超时）。
+ * 失败原因统一走 runFailureReason，与 run 的 JSON 优先顺序一致。
+ */
+function runAsync(bin, args, timeout = 60000, maxBuffer = 16 * 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    execFile(bin, args, {
+      encoding: 'utf8',
+      timeout,
+      windowsHide: true,
+      maxBuffer,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }, (err, stdout, stderr) => {
+      if (err) {
+        reject(new Error(runFailureReason(err, stdout, stderr, timeout, maxBuffer)));
+        return;
+      }
+      const line = String(stdout || '').trim().split('\n').pop();
+      try {
+        const info = JSON.parse(line);
+        if (!info.ok) reject(new Error(info.error || 'rust-tex 失败'));
+        else resolve(info);
+      } catch {
+        // 子进程吐了非 JSON（日志、半截输出），别把 "Unexpected token" 丢给用户
+        reject(new Error(`rust-tex 输出无法解析：${line || '(空输出)'}`.slice(0, 200)));
+      }
+    });
+  });
 }
 
 function scratch(name) {
@@ -244,6 +294,30 @@ function pkgExtract(file, outDir) {
     entryCount: list.entryCount,
     outDir,
     files: list.entries.map((e) => ({ path: e.path, dest: path.join(outDir, e.path), size: e.length })),
+  };
+}
+
+/**
+ * pkgExtract 的异步版：只给 main 服务主线程里的 raw 导出用。
+ * 同步版保持不动，因为它剩下的两个调用点都不在 main 的事件循环上：
+ *   - pack.js:105 prepareProjectDir：由 packInWorker → packworker.js 调进来，在 worker 线程里；
+ *   - pack.js:1090 packFromPath：只被 bin/wempkg.js 的 CLI 分支使用，是独立进程，
+ *     阻塞的只是这个 CLI 自己的事件循环，不影响 /api/settings、/api/outputs。
+ * 若将来把 packFromPath 接到 HTTP 接口（比如网页上传 .pkg 直接打包），
+ * 1090 行就会变成新的主线程阻塞点，届时需要一并放进 worker。
+ * 计数与同步版一致：pkg-list 与 pkg-extract 各 +1。
+ */
+async function pkgExtractAsync(file, outDir) {
+  const bin = requireEngine();
+  const list = await runAsync(bin, ['pkg-list', file], 120000, 128 * 1024 * 1024);
+  stats.pkg++;
+  const info = await runAsync(bin, ['pkg-extract', file, outDir], 300000, 16 * 1024 * 1024);
+  stats.pkg++;
+  return {
+    magic: info.magic,
+    entryCount: list.entryCount,
+    outDir,
+    files: (list.entries || []).map((e) => ({ path: e.path, dest: path.join(outDir, e.path), size: e.length })),
   };
 }
 
@@ -498,6 +572,9 @@ module.exports = {
   pkgList,
   pkgPack,
   pkgExtract,
+  pkgExtractAsync,
+  // 只给测试：runAsync 的失败原因归类（超时 / maxBuffer / 被信号 / JSON error）
+  runFailureReason,
   pkgConvert,
   pkgRead,
   texConvertBatch,

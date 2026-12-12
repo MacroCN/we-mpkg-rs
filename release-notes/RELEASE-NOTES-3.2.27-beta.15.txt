@@ -1,0 +1,49 @@
+we-mpkg-rs 3.2.27-beta.15
+
+这一版只修「诊断日志不可信」的两处，没有行为变化。beta.14 之后看诊断包踩到的两个坑。
+
+## 1. 格式分布一直是 0（beta.14 的修补没生效）
+
+beta.14 说修好了 `分块解码：…（VZstd 0 / VZip 0 / 其它 0）`，实际没修好：
+线程里解完的块，结果对象要经过 `decodepool.onMessage` 重新组装，
+那里只挑了 `out/plain/isVzip/sha1/ms` 几个字段，**新加的 `kind` 被丢掉了**，
+主线程拿不到容器类型，计数自然还是 0。
+
+现在 `kind` 一起回传（并保留 `isVzip` 兜底），计数恢复。同时补了断言：
+线程返回的结果必须带 `kind`，否则用例直接失败 —— 这类「日志字段在路上被吃掉」
+的问题，光看代码很容易漏。
+
+## 2. 线程 CPU 日志里 4 行都叫 node-main
+
+worker 线程沿用主线程的 comm（安卓上都是 `node-main`），所以日志长这样：
+
+```
+CPU 线程：node-main 58% · node-main 34% · node-main 27% · RenderThread 14% …
+```
+
+三行同名，分不清哪个是真主线程 —— 上一轮我自己看这份日志时也被误导过。
+现在按 `tid == pid` 认主线程（这是 Linux 的确定性事实），其余 node 线程统一叫 `worker`：
+
+```
+CPU 线程：node-main 58% · worker 34% · worker 27% · RenderThread 14% …
+```
+
+主线程是否被钉满、worker 摊了多少，一眼能看出来。桌面端主线程 comm 是 `node`，
+所以标签保留原名，只把非主线程改成 `worker`。
+
+## 附带说明（这次诊断包里看到的、本次没改的）
+
+- 那条 2.9 GB 的条目在预览时是**整份 Range 流式播放**：`Range 0-2945564939 完成 42595ms，进程 CPU 47473ms`。
+  这份 CPU 主要花在 2.9 GB 的 TLS 传输与 HTTP 收发上（zstd 解码每 MB 只有 1~2 ms），
+  不是解码线程的问题，也没法搬到别的线程（TLS 在 Node 主线程）。
+- 同一份日志里有多次 `分块重连：… Request timed out` 与一次 `起播慢：首字节 122571ms`，
+  同时 `CDN 测速失败 Client network socket disconnected before TLS`、工坊详情 `ECONNRESET`
+  —— 这段时间是网络/VPN 不稳，不是打包或解码逻辑的问题。
+- 本轮诊断包里没有打包动作，所以还看不出 beta.14 的「视频按体积重压」在真机上的效果，
+  下次跑那条 2.9 GB 的条目打包时留意这两行：
+  `视频 xxx.mp4 2xxx MB 超过容器预算（1.9 GiB），按 xx 分钟重压到 xxxx kbps 以内`
+  与 `✔ 输出: … (xxxx.xx MB, N 个文件, PKGM0020)`。
+
+## 说明
+
+- 测试 265 通过 / 0 失败 / 1 跳过。

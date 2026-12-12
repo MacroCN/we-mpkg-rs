@@ -40,6 +40,14 @@ const INPUT_GUARD = ['-nostdin', '-protocol_whitelist', 'file,crypto,data'];
  * 1080p 是 Android 兼容性定义里所有设备都保证能解码的底线，1440p/2160p
  * 只有部分机型能稳，默认档位由 recommendPresetForScreen() 按屏幕决定。
  */
+/**
+ * .pkg / .mpkg 头部用 i32 存 offset 与 length（WE 自己的读取器就是这么解），
+ * 所以**数据区总量与单条目都封顶 2 GiB**。超出时打包器会直接报错，
+ * 而且是在 2.9 GB 下载 + 纹理转换都跑完之后才报 —— 这才是真正难受的地方。
+ * 视频超过预算就按「时长 → 码率」反算着压。上限常量只在 pkgformat.js 里定义一份。
+ */
+const { PKG_DATA_LIMIT } = require('./pkgformat');
+
 const VIDEO_TARGETS = {
   high: { id: 'high', label: '2160p', maxLongEdge: 3840, kbps: 24000 },
   balanced: { id: 'balanced', label: '1440p', maxLongEdge: 2560, kbps: 14000 },
@@ -182,6 +190,51 @@ function parseVideoDims(text) {
   return { width: parseInt(m[1], 10), height: parseInt(m[2], 10) };
 }
 
+/** 从 `ffmpeg -i` 的 stderr 里取时长（秒）；取不到返回 0 */
+function parseVideoDurationSec(text) {
+  const m = /Duration:\s*(\d+):(\d{2}):(\d{2}(?:\.\d+)?)/.exec(String(text || ''));
+  if (!m) return 0;
+  const sec = parseInt(m[1], 10) * 3600 + parseInt(m[2], 10) * 60 + parseFloat(m[3]);
+  return Number.isFinite(sec) && sec > 0 ? sec : 0;
+}
+
+/**
+ * 一次 ffmpeg 调用同时拿尺寸和时长。
+ * 之前只解析尺寸、要另外再调一次，超长视频（几 GB）光探测就要多花几秒。
+ */
+function probeVideoMeta(ffmpeg, file, opts = {}) {
+  let text = '';
+  try {
+    text = execFileSync(ffmpeg, [...INPUT_GUARD, '-hide_banner', '-i', file], {
+      stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8', timeout: 30000,
+    }) || '';
+  } catch (e) {
+    // ffmpeg -i 不带输出文件时固定以 1 退出，信息在 stderr 里
+    text = String((e && (e.stderr || e.stdout)) || '');
+    if (!parseVideoDims(text) && opts.onLog) {
+      const first = String(text || (e && e.message) || '').split('\n').find((l) => l.trim()) || '无法执行 ffmpeg';
+      opts.onLog(`  ffmpeg 探测视频失败: ${first.trim().slice(0, 240)}`);
+    }
+  }
+  const dims = parseVideoDims(text);
+  const durationSec = parseVideoDurationSec(text);
+  if (!dims) return durationSec ? { width: 0, height: 0, durationSec } : null;
+  return { width: dims.width, height: dims.height, durationSec };
+}
+
+/**
+ * 按「总预算 + 时长」反算码率（kbps）。
+ * 保底 1.5 Mbps：再低就没有可用画质了，这种情况下宁可让打包失败并说清楚原因，
+ * 也不要产出一个糊成一片的壁纸。
+ */
+function bitrateForSizeBudget(durationSec, budgetBytes) {
+  const sec = Number(durationSec) || 0;
+  const bytes = Number(budgetBytes) || 0;
+  if (!(sec > 0) || !(bytes > 0)) return 0;
+  const kbps = Math.floor((bytes * 8) / 1000 / sec);
+  return Math.max(1500, kbps);
+}
+
 function probeVideoDims(ffmpeg, file, opts = {}) {
   try {
     const out = execFileSync(ffmpeg, [...INPUT_GUARD, '-hide_banner', '-i', file], {
@@ -225,12 +278,12 @@ function runTranscode(ffmpeg, src, dst, width, height, target, opts = {}) {
     '-i', src,
     '-an',
     '-vf', scaleFilter(width, height, target),
-    ...encoderArgs(ffmpeg, bitrateForLongEdge(target)),
+    ...encoderArgs(ffmpeg, opts.kbps ? Math.min(opts.kbps, bitrateForLongEdge(target) || Infinity) : bitrateForLongEdge(target)),
     // frameOnly：码流被截断/解不开时的兜底，只取一帧编成 H.264（图层还在，但不再动）
     ...(opts.frameOnly ? ['-frames:v', '1'] : []),
     '-movflags', '+faststart',
     dst,
-  ], { stdio: ['ignore', 'ignore', 'pipe'], timeout: 10 * 60 * 1000, maxBuffer: 8 * 1024 * 1024 });
+  ], { stdio: ['ignore', 'ignore', 'pipe'], timeout: (opts && opts.timeoutMs) || 10 * 60 * 1000, maxBuffer: 8 * 1024 * 1024 });
   if (!fs.existsSync(dst) || fs.statSync(dst).size < 24) throw new Error('转码产物为空');
   const head = fs.readFileSync(dst).subarray(4, 8).toString('latin1');
   if (head !== 'ftyp') throw new Error('转码产物不是有效的 MP4');
@@ -340,15 +393,41 @@ function transcodeProjectVideo(projectDir, preset, opts = {}) {
     if (opts.onLog) opts.onLog(`  ${ffmpegHelp.missingHelp()}`);
     return { changed: false, warnings };
   }
-  const dims = probeVideoDims(ffmpeg, src, opts);
-  const target = targetLongEdge(dims && dims.width, dims && dims.height, opts.videoPreset || preset, opts);
+  const meta = probeVideoMeta(ffmpeg, src, opts);
+  const dims = meta && meta.width ? { width: meta.width, height: meta.height } : null;
   if (!dims) {
     warnings.push(`无法读取视频尺寸，跳过转码: ${rel}`);
     return { changed: false, warnings };
   }
-  if (!target) {
+  let target = targetLongEdge(dims.width, dims.height, opts.videoPreset || preset, opts);
+
+  // 体积预算：容器是 i32 offset，单条目/总量都封顶 2 GiB。
+  // 素材本身已经比预算大时，就算分辨率不用降也必须重压一遍 —— 否则要等
+  // 「下载 2.9 GB + 转完全部纹理」之后才在写容器那一步失败。
+  const srcSize = (() => { try { return fs.statSync(src).size; } catch { return 0; } })();
+  const budget = Number(opts.maxPkgBytes) > 0 ? Number(opts.maxPkgBytes) : PKG_DATA_LIMIT;
+  // 触发线 0.85、目标 0.80：视频只是容器里的一条，得给纹理/preview 留出余量，
+  // 否则压完刚好卡在 2 GiB 附近，写容器时又会因为总量超限失败一次。
+  const overBudget = srcSize > budget * 0.85;
+  const sizeKbps = overBudget
+    ? bitrateForSizeBudget(meta && meta.durationSec, budget * 0.8)
+    : 0;
+
+  if (!target && !overBudget) {
     onLog(`  视频 ${rel} ${dims.width}x${dims.height}，当前画质档位无需降分辨率`);
     return { changed: false, warnings };
+  }
+  if (overBudget) {
+    // 码率被预算压得很低时，分辨率也要跟着降：4K 塞 8 Mbps 的观感远不如 1080p，
+    // 而且手机端 MediaCodec 编 4K 本来就更慢（超长视频会直接撞 10 分钟超时）。
+    const capByBitrate = sizeKbps >= 16000 ? 2160 : (sizeKbps >= 9000 ? 1920 : 1280);
+    if (!target || target > capByBitrate) {
+      target = Math.min(Math.max(dims.width, dims.height), capByBitrate);
+    }
+    const dur = meta && meta.durationSec;
+    const mb = (n) => (n / 1048576 >= 10 ? (n / 1048576).toFixed(0) : (n / 1048576).toFixed(1));
+    onLog(`  视频 ${rel} ${mb(srcSize)} MB 超过容器预算（${(budget / 1073741824).toFixed(1)} GiB），`
+      + `按${dur ? ` ${(dur / 60).toFixed(1)} 分钟` : '未知时长'}重压到 ${Math.round(sizeKbps)} kbps 以内`);
   }
 
   const ext = path.extname(rel).toLowerCase();
@@ -362,7 +441,9 @@ function transcodeProjectVideo(projectDir, preset, opts = {}) {
     let lastErr = null;
     for (const t of retryTargets) {
       try {
-        res = runTranscode(ffmpeg, src, tmp, dims.width, dims.height, t, opts);
+        res = runTranscode(ffmpeg, src, tmp, dims.width, dims.height, t,
+          // 超预算重压通常比常规转码慢得多（长视频 + 硬件编码），给 30 分钟
+          sizeKbps ? { ...opts, kbps: sizeKbps, timeoutMs: 30 * 60 * 1000 } : opts);
         break;
       } catch (e) {
         lastErr = e;
@@ -385,7 +466,15 @@ function transcodeProjectVideo(projectDir, preset, opts = {}) {
       fs.rmSync(src, { force: true });
     }
     if (fs.existsSync(tmp)) fs.rmSync(tmp, { force: true });
-    onLog(`  视频 ${rel} ${dims.width}x${dims.height} -> ${res.width}x${res.height}（${isAndroidRuntime(ffmpeg) ? 'MediaCodec' : 'libx264'}）`);
+    const outSize = (() => { try { return fs.statSync(path.resolve(projectDir, outRel)).size; } catch { return 0; } })();
+    onLog(`  视频 ${rel} ${dims.width}x${dims.height} -> ${res.width}x${res.height}`
+      + `${outSize && srcSize ? `，${(srcSize / 1048576).toFixed(0)} MB -> ${(outSize / 1048576).toFixed(0)} MB` : ''}`
+      + `（${isAndroidRuntime(ffmpeg) ? 'MediaCodec' : 'libx264'}）`);
+    if (outSize > budget) {
+      // 已经压过了还超：直接说清楚是「这条素材太长」，不要让用户去猜
+      warnings.push(`转码后仍有 ${(outSize / 1073741824).toFixed(2)} GB，超过容器上限：`
+        + '这条视频太长，打包会失败。建议换更短的视频，或把画质档位调低后再试');
+    }
     return { changed: true, warnings, from: dims, to: res, file: outRel };
   } catch (e) {
     try { fs.rmSync(tmp, { force: true }); } catch { /* ignore */ }
@@ -399,6 +488,10 @@ module.exports = {
   VIDEO_EXT,
   INPUT_GUARD,
   VIDEO_TARGETS,
+  PKG_DATA_LIMIT,
+  probeVideoMeta,
+  parseVideoDurationSec,
+  bitrateForSizeBudget,
   videoMaxWidth,
   videoPresetId,
   videoTarget,

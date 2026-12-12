@@ -476,6 +476,8 @@ function getJsonDirect(urlStr, timeoutMs = 6000) {
 /**
  * 判断客户端所在国家（决定优先测哪个地域的节点）。
  * 先用 IP 归属接口（直连，不走代理，反映真实出口），都失败就退回配置里的 STEAM_COUNTRY。
+ * 只返回 countryCode + source，外加 ISP/IP 给测速日志标明出口；城市、地区这些
+ * 客户端从来不读的字段不再往回带（旧 country 字段两路探针还是 "CN" / "China" 两种语义）。
  */
 async function detectGeo({ timeoutMs = 6000 } = {}) {
   // 手动指定优先：WE_MPKG_CDN_COUNTRY=CN / US / JP …（IP 接口不可用时也能定地域）
@@ -484,12 +486,18 @@ async function detectGeo({ timeoutMs = 6000 } = {}) {
   const probes = [
     {
       url: 'https://ipinfo.io/json',
-      parse: (j) => ({ countryCode: j.country, country: j.country, city: j.city, region: j.region, isp: j.org, ip: j.ip }),
+      parse: (j) => ({ countryCode: j.country, isp: j.org, ip: j.ip }),
     },
     {
-      url: 'http://ip-api.com/json/?fields=status,countryCode,country,regionName,city,isp,query&lang=zh-CN',
-      parse: (j) => (j && j.status === 'success'
-        ? { countryCode: j.countryCode, country: j.country, city: j.city, region: j.regionName, isp: j.isp, ip: j.query }
+      // 原来这里用 ip-api.com：免费版只给明文 HTTP，查一次就把出口 IP、ISP 裸奔过中间节点。
+      // 换 ipwho.is（https、免密钥），字段语义与 ipinfo 基本一致。
+      url: 'https://ipwho.is/',
+      parse: (j) => (j && j.success !== false && j.country_code
+        ? {
+          countryCode: j.country_code,
+          isp: (j.connection && j.connection.isp) || '',
+          ip: j.ip,
+        }
         : null),
     },
   ];
@@ -497,7 +505,7 @@ async function detectGeo({ timeoutMs = 6000 } = {}) {
     try {
       const j = await getJsonDirect(p.url, timeoutMs);
       const g = p.parse(j);
-      if (g && g.countryCode) return { ...g, source: 'ip' };
+      if (g && g.countryCode) return { countryCode: g.countryCode, source: 'ip', isp: g.isp || '', ip: g.ip || '' };
     } catch { /* 换下一个 */ }
   }
   const fallback = String(config.COUNTRY || '').toUpperCase();
@@ -812,14 +820,28 @@ installCdnGuard();
  * 测速并排序。返回 { testedAt, geo, servers }。
  * @param {object} client 已登录的 steam-user 实例
  */
+/** 日志里只留出口 IP 的前缀：诊断包会被用户发出去，末段没有排查价值却够定位到个人 */
+function maskIp(ip) {
+  const v = String(ip || '').trim();
+  if (!v) return '';
+  if (v.includes(':')) {
+    const parts = v.split(':').filter(Boolean);
+    return parts.length > 2 ? `${parts.slice(0, 2).join(':')}::x` : 'x';
+  }
+  const p = v.split('.');
+  return p.length === 4 ? `${p[0]}.${p[1]}.${p[2]}.x` : 'x';
+}
+
 async function testRanking(client, { onLog = () => {}, onProgress = null, countryCode = null } = {}) {
   const detected = await detectGeo().catch(() => ({}));
-  const geo = countryCode
-    ? Object.assign({}, detected, { countryCode: String(countryCode).toUpperCase(), source: 'manual' })
-    : detected;
+  const resolved = countryCode ? String(countryCode).toUpperCase() : '';
+  // geo 只带排序真正用到的国家码 + 来源，客户端拿到的 JSON 里不再有一堆没人读的字段；
+  // ISP / 出口 IP 只写进日志，排查「测速走了哪条出口」时还查得到。
+  const geo = { countryCode: resolved || detected.countryCode || '', source: countryCode ? 'manual' : (detected.source || 'unknown') };
   const servers = await fetchServers(client);
   if (!servers.length) throw new Error('拿不到 Steam 内容服务器列表');
-  onLog(`节点测速：${servers.length} 台，客户端地区 ${geo.countryCode || '未知'}`);
+  const where = [geo.countryCode || '未知', detected.isp, maskIp(detected.ip)].filter(Boolean).join(' / ');
+  onLog(`节点测速：${servers.length} 台，客户端地区 ${where}`);
   const probes = await probeAll(servers, { onProgress, withProxy: true });
   const ranked = rankResults(probes, geo.countryCode);
   const okCount = ranked.filter((s) => s.ok).length;
@@ -946,7 +968,8 @@ module.exports = {
   classifyHost, tierOf, rankResults, testRanking, getOrderedServers,
   getCachedOrderedServers,
   loadCached: readRankingFile, releaseIdleSockets,
-  networkInfo, matchesCurrentNetwork, healthSnapshot,
+  networkInfo, matchesCurrentNetwork, healthSnapshot, maskIp,
   recordSuccess,
+  isRuntimeFailed,
   ServerPicker,
 };
