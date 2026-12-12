@@ -37,6 +37,7 @@
     "src/workshop.js",
     "src/dlhub.js",
     "src/bggate.js",
+    "src/freeze.js",
     "src/lzma.js",
     "src/vzip.js",
     "src/vzstd.js",

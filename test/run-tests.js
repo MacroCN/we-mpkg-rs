@@ -5756,6 +5756,49 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     try { fs.rmSync(logPath, { force: true }); } catch { /* ignore */ }
   });
 
+  // ---------------- 系统冻结记账 ----------------
+  await testAsync('冻结记账：区间重叠求和、边界、乱序、无效区间', async () => {
+    const freeze = require('../src/freeze');
+    const { overlapMs } = freeze;
+    // 单窗口部分重叠
+    assert.strictEqual(overlapMs([{ from: 1000, to: 5000 }], 2000, 4000), 2000);
+    // 窗口完整落在区间内
+    assert.strictEqual(overlapMs([{ from: 2000, to: 3000 }], 1000, 5000), 1000);
+    // 区间被窗口包住
+    assert.strictEqual(overlapMs([{ from: 0, to: 10000 }], 3000, 4000), 1000);
+    // 完全不重叠
+    assert.strictEqual(overlapMs([{ from: 0, to: 100 }], 200, 300), 0);
+    // 多窗口、乱序：求和与顺序无关
+    const list = [{ from: 5000, to: 6000 }, { from: 1000, to: 1500 }, { from: 3000, to: 3500 }];
+    assert.strictEqual(overlapMs(list, 1200, 5200), 300 + 500 + 200, '5200 之后的窗口部分不能算进来');
+    // 空列表 / 反向区间 / 零长度区间都不能算出负数
+    assert.strictEqual(overlapMs([], 0, 1000), 0);
+    assert.strictEqual(overlapMs(list, 5000, 4000), 0);
+    assert.strictEqual(overlapMs([{ from: 0, to: 1000 }], 500, 500), 0);
+  });
+
+  await testAsync('冻结记账：install 幂等、frozenBetween 只算区间内、__reset 清零', async () => {
+    const freeze = require('../src/freeze');
+    freeze.__reset();
+    assert.strictEqual(freeze.stats().installed, false);
+    const t0 = 100000;
+    // 用两个模拟窗口代替真冻结：100s–160s、400s–460s
+    freeze.__push(t0 + 100000, t0 + 160000);
+    freeze.__push(t0 + 400000, t0 + 460000);
+    assert.strictEqual(freeze.frozenBetween(t0, t0 + 500000), 120000);
+    assert.strictEqual(freeze.frozenBetween(t0 + 120000, t0 + 420000), 40000 + 20000);
+    assert.strictEqual(freeze.frozenBetween(t0 + 200000, t0 + 300000), 0);
+    assert.strictEqual(freeze.stats().totalFrozenMs, 120000);
+    // install 两次只应有一个定时器（幂等）
+    freeze.install();
+    freeze.install();
+    assert.strictEqual(freeze.stats().installed, true);
+    freeze.__reset();
+    assert.strictEqual(freeze.stats().installed, false);
+    assert.strictEqual(freeze.stats().totalFrozenMs, 0);
+    assert.strictEqual(freeze.frozenBetween(0, 1e12), 0, '__reset 后旧窗口必须清空');
+  });
+
   // ---------------- 后台重活闸门 ----------------
   await testAsync('后台闸门：一次只放行一件、FIFO、出错不影响后续、卡死会被强制放行', async () => {
     const { Gate } = require('../src/bggate');
@@ -5932,6 +5975,19 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     // 超出 stale 窗口：彻底失效
     clock += 10000;
     assert.strictEqual(memo.peek('k'), null);
+  });
+
+  await testAsync('Memo：delete 能摘掉不值得缓存的结果', async () => {
+    const { Memo } = require('../src/memo');
+    let clock = 0;
+    const memo = new Memo({ ttlMs: 60000, staleMs: 0, max: 4, now: () => clock });
+    let calls = 0;
+    const load = async () => { calls++; return { n: calls }; };
+    assert.deepStrictEqual((await memo.run('k', load)).value, { n: 1 });
+    assert.strictEqual((await memo.run('k', load)).state, 'hit');
+    assert.strictEqual(memo.delete('k'), true);
+    assert.deepStrictEqual((await memo.run('k', load)).value, { n: 2 }, 'delete 之后应重新加载');
+    assert.strictEqual(memo.delete('missing'), false);
   });
 
   await testAsync('Memo：失败不写缓存，下一次还能重试；LRU 上限会淘汰最旧的', async () => {

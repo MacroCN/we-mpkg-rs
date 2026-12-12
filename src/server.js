@@ -180,6 +180,23 @@ function prewarmWebLogin() {
   return webLoginTask;
 }
 
+/**
+ * 等下载中心把手上的任务跑完（同一个 refresh token 不能同时开两条 CM 会话，
+ * 否则 Steam 会互踢）。原来这里直接抛错让用户「等任务结束再点」，实测基本等于让人干瞪眼：
+ * 一个几百 MB 的条目要跑几分钟。改成排队等，最多等 WAIT_IDLE_MS。
+ * @returns {Promise<any>} 最后一次探测到的 hub 状态（可能仍 busy）
+ */
+async function waitHubIdle(port, maxMs) {
+  const until = Date.now() + maxMs;
+  let last = null;
+  for (;;) {
+    try { last = await dlhub.pingHub(port, 800); } catch { last = null; }
+    if (!last || (last.running || 0) === 0) return last;
+    if (Date.now() >= until) return last;
+    await new Promise((r) => setTimeout(r, 2000));
+  }
+}
+
 /** 下载中心在跑就直接问它要（复用它的 CM 连接），否则本进程临时连一次 */
 async function runCdnTest() {
   if (cdnTestState.state === 'running') return cdnTestState;
@@ -193,9 +210,13 @@ async function runCdnTest() {
   cdnTestState = { state: 'running', startedAt: Date.now(), finishedAt: 0, error: null, progress: null, network: cdn.networkInfo() };
   try {
     let data = null;
-    const alive = await dlhub.pingHub(HUB_PORT, 800);
+    let alive = await dlhub.pingHub(HUB_PORT, 800);
+    if (alive && (alive.running || 0) > 0) {
+      console.log(`  CDN 节点: 有 ${alive.running} 个下载任务在跑，等它们结束再测速（最多等 3 分钟）`);
+      alive = await waitHubIdle(HUB_PORT, 180000);
+    }
     if (alive) {
-      if ((alive.running || 0) > 0) throw new Error('有下载任务正在跑，等它结束再测速（同一个账号不能同时开两条 CM 会话）');
+      if ((alive.running || 0) > 0) throw new Error('下载任务一直在跑，本次跳过测速（不影响正在进行的下载）');
       try {
         const r = await dlhub.hubJson(HUB_PORT, 'POST', '/api/hub/cdn/test', {}, 120000);
         if (r.status === 200 && r.body && r.body.ok !== false) data = r.body;
@@ -323,7 +344,13 @@ const server = http.createServer(async (req, res) => {
     const t0 = Date.now();
     res.on('finish', () => {
       const ms = Date.now() - t0;
-      if (ms >= 1000) console.log(`  ⏱ ${req.method} ${pn} ${ms} ms`);
+      // 事件流请求在后台被冻结时墙钟能有十几分钟，扣掉冻结段才是「真正慢了多少」
+      const frozen = require('./freeze').frozenBetween(t0, Date.now());
+      const active = Math.max(0, ms - frozen);
+      if (active >= 1000) {
+        const tail = frozen >= 1000 ? `（另有 ${(frozen / 1000).toFixed(0)} s 系统冻结已扣除）` : '';
+        console.log(`  ⏱ ${req.method} ${pn} ${active} ms${tail}`);
+      }
     });
   }
   try {
@@ -1125,6 +1152,10 @@ function start(port = config.PORT, opts = {}) {
       console.log(`  node 冷启动: ${Math.round(process.uptime() * 1000)}ms（含 require 链与解包检查）`);
       // 测试里只关心路由与守卫，缓存治理/预热/线程采样都关掉，免得跑一次测试就对外发请求。
       if (opts.maintenance !== false) deferredMaintenance();
+      // 冻结探针：正式版也要开，否则上报的「用时」会被后台挂起撑大（见 src/freeze.js）
+      if (opts.maintenance !== false) {
+        try { require('./freeze').install(); } catch { /* 记账失败只影响用时精确度 */ }
+      }
       // 线程级 CPU / 事件循环卡顿取证：下载大文件时界面要等，日志里能直接看出是谁在烧核
       if (opts.threadstat !== false) {
         try { require('./threadstat').start(); } catch { /* 采集失败不影响服务 */ }

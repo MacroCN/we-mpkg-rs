@@ -329,17 +329,39 @@ async function getItemDetail(id, opts = {}) {
   // id 会被拼进社区页 URL，只接受纯数字
   id = require('./guard').assertItemId(id);
   await ensureWebLogin();
+  const scope = !net.hasLoginCookie() ? 'anon' : 'account';
+  const key = JSON.stringify([
+    scope,
+    scope === 'account' ? net.loginCookieFingerprint() : '',
+    id,
+    !!opts.strict,   // strict 会抛错，不能和懒加载那次的结果混用
+  ]);
+  const r = await detailMemo.run(key, () => getItemDetailUncached(id, opts));
+  const out = Object.assign({}, r.value);
+  // 两路都失败时这里只剩一个「壁纸 <id>」的空壳：别把它缓存 4 分钟，
+  // 否则用户重试一次也还是空壳（网络恢复后要能立刻成功）。
+  const thin = !out.fileSize && !out.timeUpdated && !out.timeCreated;
+  if (thin && r.state === 'miss') detailMemo.delete(key);
+  if (r.state !== 'miss') out.cached = r.state;
+  return out;
+}
+
+/** 真正去抓的那一层（不含缓存）；id 已由 getItemDetail 归一化 */
+async function getItemDetailUncached(id, opts = {}) {
   // 基础数据（Web API）和详情页 HTML 互不依赖，串行跑等于白等一次跨境请求：
   // HTML 那路在国内 5–10 秒是常态。两路各自兜底，失败语义与串行版本一致。
+  const htmlCooling = Date.now() < htmlCooldownUntil;
   /** @type {[any, any]} 两路各自 {ok, ...}，形状不同，narrowing 交给下面的 if */
   const [baseRes, htmlRes] = /** @type {any} */ (await Promise.all([
     getFileDetails([id]).then((list) => ({ ok: true, list }), (e) => ({ ok: false, e })),
-    net.getText(`https://steamcommunity.com/sharedfiles/filedetails/?id=${id}`, {
-      timeout: 12000,
-      totalTimeout: 20_000,
-      retries: 0,
-      headers: { Cookie: net.steamCookie(), 'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8' },
-    }).then((text) => ({ ok: true, text }), (e) => ({ ok: false, e })),
+    htmlCooling
+      ? Promise.resolve({ ok: false, e: Object.assign(new Error('社区页 429 冷却中，先用基础数据'), { cooling: true }) })
+      : net.getText(`https://steamcommunity.com/sharedfiles/filedetails/?id=${id}`, {
+        timeout: 12000,
+        totalTimeout: 20_000,
+        retries: 0,
+        headers: { Cookie: net.steamCookie(), 'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8' },
+      }).then((text) => ({ ok: true, text }), (e) => ({ ok: false, e })),
   ]));
 
   let base = null;
@@ -354,6 +376,9 @@ async function getItemDetail(id, opts = {}) {
   let html = '';
   if (htmlRes.ok) {
     html = htmlRes.text;
+  } else if (isRateLimited(htmlRes.e)) {
+    htmlCooldownUntil = Date.now() + DETAIL_429_COOLDOWN_MS;
+    console.log(`  工坊详情页被限流（HTTP 429），${DETAIL_429_COOLDOWN_MS / 1000} s 内只用基础数据`);
   } else {
     // 国内网络常失败；基础数据还在时只是少了描述/作者，留一行便于区分「没抓到」和「条目不存在」
     warnOnce('workshop.detail.html', '工坊详情页 HTML 拉取失败，改用基础信息', htmlRes.e);
@@ -441,6 +466,7 @@ function resetWebLogin() {
   loginChecked = false;
   net.setLoginCookie('');
   clearBrowseCache();   // 换号后旧号的浏览结果不能留给新号
+  clearDetailCache();   // 详情同理（含 429 冷却，新号重新开始）
 }
 
 /**
@@ -669,6 +695,31 @@ const browseMemo = new Memo({ ttlMs: BROWSE_TTL_MS, staleMs: BROWSE_STALE_MS, ma
 /** 换账号 / 退出登录时清掉：旧号能看到的私密内容不该留给新号 */
 function clearBrowseCache() {
   browseMemo.clear();
+}
+
+/**
+ * 详情缓存 + 社区页 429 冷却。
+ *
+ * 详情页 HTML 是跨境请求（国内 5–10 s），而界面从任务卡片回详情、来回点同一条会反复打同一 id；
+ * 诊断包里出现过同一批 id 连续 HTTP 429 —— Steam 对 /sharedfiles/filedetails 有频控。
+ *   - 同一 id 4 分钟内直接复用（工坊详情变化很慢，4 分钟足够）；
+ *   - HTML 撞到 429 后 60 秒内干脆不拉 HTML，只回 Web API 的基础数据：
+ *     界面照样能打开，也不去加剧封禁。
+ * 429 之外的失败（超时、断网）不进冷却，下一次照常重试。
+ */
+const DETAIL_TTL_MS = 4 * 60 * 1000;
+const DETAIL_429_COOLDOWN_MS = 60 * 1000;
+const detailMemo = new Memo({ ttlMs: DETAIL_TTL_MS, staleMs: 0, max: 32 });
+let htmlCooldownUntil = 0;
+
+function clearDetailCache() {
+  detailMemo.clear();
+  htmlCooldownUntil = 0;
+}
+
+function isRateLimited(e) {
+  const msg = e && (e.message || e.error) ? String(e.message || e.error) : String(e || '');
+  return /\b429\b/.test(msg) || (e && e.statusCode === 429);
 }
 
 /**

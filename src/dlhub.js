@@ -419,8 +419,14 @@ function createHub(opts = {}) {
       // 任务级开销：一个条目的总 CPU 到底花在哪一段，诊断包里能直接对比改前改后。
       // 正式版只留「用时」（排障要知道一个条目多久跑完），CPU 明细属于采样日志，仅在诊断模式打。
       try {
-        const wallS = (Date.now() - t0) / 1000;
+        const wallMs = Date.now() - t0;
+        // 后台被系统冻结的那段不该算进「用时」：诊断包里出现过 267 MB 任务「用时 847 s」，
+        // 而进程 CPU 只有 29.3 s——中间 13 分钟进程根本没被调度
+        const frozenMs = require('./freeze').frozenBetween(t0, Date.now());
+        job.frozenMs = frozenMs;
+        const wallS = Math.max(0, wallMs - frozenMs) / 1000;
         let line = `  [job ${job.id}] ${job.state}：用时 ${wallS.toFixed(0)} s`;
+        if (frozenMs >= 1000) line += `（另有 ${(frozenMs / 1000).toFixed(0)} s 系统冻结已扣除）`;
         if (diag.verbose()) {
           const d = process.cpuUsage(cpu0);
           const cpuMs = (d.user + d.system) / 1000;

@@ -49,6 +49,11 @@ class Memo {
     return value;
   }
 
+  /** 删掉一个 key：调用方发现「这次拿到的结果不值得留」时用（失败壳/兜底数据） */
+  delete(key) {
+    return this.entries.delete(key);
+  }
+
   clear() {
     this.entries.clear();
     this.inflight.clear();
