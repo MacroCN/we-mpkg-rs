@@ -2296,7 +2296,11 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
         port,
         path: '/depot/probe',
         agent,
-        lookup: (host, opts, cb) => cb(null, [{ address: '127.0.0.1', family: 4 }]),
+        // Node 18 的 net 只吃 (err, address, family) 这种形式；数组形式是 20 之后才认的，
+        // 直接回数组在 18 上会抛 "Invalid IP address: [ [Object] ]"（CI 的 18 矩阵就是这么抓到的）
+        lookup: (host, opts, cb) => (opts && opts.all
+          ? cb(null, [{ address: '127.0.0.1', family: 4 }])
+          : cb(null, '127.0.0.1', 4)),
       }, (res) => {
         if (!firstSocket) firstSocket = req.socket;
         res.resume();
