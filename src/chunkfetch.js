@@ -25,6 +25,7 @@ const vzip = require('./vzip');
 const vzstd = require('./vzstd');
 const { withFamily } = require('./netpref');
 const netagent = require('./netagent');
+const diag = require('./diag');
 const os = require('os');
 
 const IDLE_TIMEOUT_MS = 10 * 1000;
@@ -174,7 +175,9 @@ function directLine(host, vhost, socket, tlsPort, ifName) {
 
 function noteDirect(host, vhost, socket, tlsPort) {
   const key = String(host || '');
-  if (!key || directProbed.has(key) || directProbed.size >= DIRECT_PROBE_MAX) return;
+  if (!key || directProbed.has(key)) return;
+  // 关着的时候连「已报过」都不记：用户在下载中途开诊断模式，还能补上这一条
+  if (!diag.verbose() || directProbed.size >= DIRECT_PROBE_MAX) return;
   directProbed.add(key);
   const line = directLine(host, vhost, socket, tlsPort);
   try { if (line) console.log(line); } catch { /* 日志失败不影响下载 */ }
@@ -489,6 +492,9 @@ function noteDecode(bytes, ms, stages = {}) {
   decStats.shaMs += stages.sha || 0;
   decStats.offMs += stages.offMain || 0;
   if (decStats.bytes < DEC_LOG_BYTES) return;
+  // 统计照常累加（/api 与测试要用），但拼字符串+打印只在诊断模式/开发构建下做：
+  // 正式版每 64 MB 刷一屏日志毫无意义，纯粹是给日志和 CPU 添负担
+  if (!diag.verbose()) { resetDecStats(); return; }
   const mb = decStats.bytes / 1048576;
   const per = (v) => (v / mb).toFixed(1);
   console.log(`  分块解码：${decStats.chunks} 块 / ${mb.toFixed(0)} MB`
@@ -511,6 +517,11 @@ function noteDecode(bytes, ms, stages = {}) {
     + (paceOn && decodeBudgetMs > 0
       ? `\n  解码限速：预算 ${decodeBudgetMs} ms/s，本次让出 ${(paceStats.waitedMs / 1000).toFixed(1)} s（${paceStats.waits} 次）`
       : ''));
+  resetDecStats();
+}
+
+/** 清零一屏统计（打印与否都要清，否则下一次会立刻再打一遍） */
+function resetDecStats() {
   decStats.bytes = 0;
   decStats.ms = 0;
   decStats.chunks = 0;

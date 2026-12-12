@@ -429,6 +429,31 @@ public final class NodeRunner {
         }
     }
 
+    /**
+     * 同步 .cache/verbose-on：Node 侧据此决定要不要打采样日志（见 src/diag.js）。
+     *
+     * 规则和 App 侧的日志分级一致（WempkgApp.onCreate 里的 verbose）：
+     *   debug / beta 包 → 始终开（我们靠这些日志定位发热、卡顿、TLS 断连）
+     *   正式版         → 只有用户开了诊断模式（files/.diag）才开
+     * 只是建/删一个空文件；建不出来就算了，Node 侧会当成「关」。
+     */
+    private static void syncVerboseFlag(Context ctx) {
+        try {
+            boolean verbose = BuildConfig.DEBUG || BuildConfig.VERSION_NAME.contains("beta")
+                    || new File(ctx.getFilesDir(), ".diag").exists();
+            File cache = new File(projectDir(ctx), ".cache");
+            File flag = new File(cache, "verbose-on");
+            if (verbose) {
+                if (!cache.exists()) cache.mkdirs();
+                if (!flag.exists()) flag.createNewFile();
+            } else if (flag.exists()) {
+                flag.delete();
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "verbose-on 标记写入失败（Node 侧按关闭处理）：" + t);
+        }
+    }
+
     public static void start(final Context ctx) {
         // libnode 的 node::Start 只能调一次：重复调用会直接把进程带走
         if (!STARTED.compareAndSet(false, true)) {
@@ -453,6 +478,9 @@ public final class NodeRunner {
                     BootTrace.mark("资源解包/校验完成");
                     cleanLegacyDownloadCache(ctx);
                     prepareSettings(ctx);
+                    // Node 侧的采样日志（线程级 CPU / 解码统计 / CDN 直连对端）默认只在诊断模式打，
+                    // 正式版保持安静。beta 与 debug 包一直要这些日志，用 verbose-on 标记它们。
+                    syncVerboseFlag(ctx);
                     String dir = projectDir(ctx);
                     // HOME 放私有 files 目录（cacheDir 会被「清除缓存」清掉）
                     File home = new File(ctx.getFilesDir(), "home");

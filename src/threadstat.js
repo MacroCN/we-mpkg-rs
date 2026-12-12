@@ -12,6 +12,7 @@
  */
 
 const fs = require('fs');
+const diag = require('./diag');
 
 const USER_HZ = 100;          // Android/Linux 默认
 const SAMPLE_MS = 10000;      // 采样窗口
@@ -22,6 +23,7 @@ const LAG_WARN_MS = 1500;
 const LAG_LOG_LIMIT = 40;
 
 let timer = null;
+let retryTimer = null;   // 诊断模式是运行期开关：先关着也要能「开了就自动开始采样」
 let prev = new Map();
 let lastAt = 0;
 let lagTimer = null;
@@ -175,8 +177,15 @@ function formatLag(lag, cpuMs) {
     + '应用在后台被挂起/息屏省电，不是主线程卡死；播放与下载在这段时间里本该是停的）';
 }
 
-/** 启动采样（重复调用无副作用）；只在 serve 里调 */
-function start() {
+/**
+ * 启动采样（重复调用无副作用）；只在 serve 里调。
+ *
+ * 默认只在「诊断模式 / 开发·beta 构建」下采集：这里读的是 /proc 下的线程 stat，
+ * 10 秒一轮 + 500 ms 一次的卡顿探针，正式版没必要一直跑。需要强制开时传 force。
+ * @returns {boolean} 是否真的开始采样
+ */
+function start(opts = {}) {
+  if (!opts.force && !diag.verbose()) { scheduleRetry(); return false; }
   // 第一次只建立基准，第二个窗口开始才有增量
   prev = readThreads();
   lastAt = Date.now();
@@ -197,9 +206,23 @@ function start() {
     lagTimer = setInterval(lagTick, LAG_TICK_MS);
     if (lagTimer.unref) lagTimer.unref();
   }
+  return true;
+}
+
+/** 关着的时候不采样，但每 30 秒看一眼开关：用户在设置里打开诊断模式不用重启应用 */
+function scheduleRetry() {
+  if (retryTimer) return;
+  retryTimer = setInterval(() => {
+    if (!diag.verbose()) return;
+    clearInterval(retryTimer);
+    retryTimer = null;
+    start();
+  }, 30000);
+  if (retryTimer.unref) retryTimer.unref();
 }
 
 function stop() {
+  if (retryTimer) { clearInterval(retryTimer); retryTimer = null; }
   if (timer) { clearInterval(timer); timer = null; }
   if (lagTimer) { clearInterval(lagTimer); lagTimer = null; }
   prev = new Map();

@@ -63,7 +63,7 @@ function setLoginCookie(cookie) {
  * 开关走文件而不是环境变量：libwempkg-node.so 是预编译的，JNI 签名不能加参数，
  * App 侧开诊断模式时在 .cache/diag-on 建文件，这边 5 秒缓存一次判定。
  */
-let diagCache = { at: 0, on: false };
+
 
 // 网络日志同样要防膨胀：单日上限 2MB，只留最近 7 天
 const NET_LOG_DAY_MS = 86400 * 1000;
@@ -85,12 +85,8 @@ function cleanNetLogs(dir) {
 }
 
 function diagOn() {
-  const now = Date.now();
-  if (now - diagCache.at < 5000) return diagCache.on;
-  let on = false;
-  try { on = fs.existsSync(path.join(config.CACHE_DIR, 'diag-on')); } catch { /* ignore */ }
-  diagCache = { at: now, on };
-  return on;
+  // 判定收口到 diag.js（同一个开关，网络 trace 与采样日志共用一份缓存）
+  return require('./diag').on();
 }
 
 function traceReq(on, urlStr, t0, status, attempt, proxy, err, method) {

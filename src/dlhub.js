@@ -9,6 +9,7 @@
  * 并发：最多同时跑 3 条任务（其余排队），队列与进度落盘，进程重启后自动接着排队。
  */
 const fs = require('fs');
+const diag = require('./diag');
 const path = require('path');
 const http = require('http');
 const { URL } = require('url');
@@ -400,14 +401,19 @@ function createHub(opts = {}) {
       job.paused = false; // 无论完成/失败/取消都不该再把「已暂停」留在卡片上
       job.finishedAt = Date.now();
       running--;
-      // 任务级开销：一个条目的总 CPU 到底花在哪一段，诊断包里能直接对比改前改后
+      // 任务级开销：一个条目的总 CPU 到底花在哪一段，诊断包里能直接对比改前改后。
+      // 正式版只留「用时」（排障要知道一个条目多久跑完），CPU 明细属于采样日志，仅在诊断模式打。
       try {
-        const d = process.cpuUsage(cpu0);
-        const cpuMs = (d.user + d.system) / 1000;
         const wallS = (Date.now() - t0) / 1000;
-        const mb = (job.progress && job.progress.total ? job.progress.total : 0) / 1048576;
-        console.log(`  [job ${job.id}] ${job.state}：用时 ${wallS.toFixed(0)} s，进程 CPU ${(cpuMs / 1000).toFixed(1)} s`
-          + (mb > 1 ? `（${mb.toFixed(0)} MB → ${(cpuMs / mb).toFixed(1)} ms/MB）` : ''));
+        let line = `  [job ${job.id}] ${job.state}：用时 ${wallS.toFixed(0)} s`;
+        if (diag.verbose()) {
+          const d = process.cpuUsage(cpu0);
+          const cpuMs = (d.user + d.system) / 1000;
+          const mb = (job.progress && job.progress.total ? job.progress.total : 0) / 1048576;
+          line += `，进程 CPU ${(cpuMs / 1000).toFixed(1)} s`
+            + (mb > 1 ? `（${mb.toFixed(0)} MB → ${(cpuMs / mb).toFixed(1)} ms/MB）` : '');
+        }
+        console.log(line);
       } catch { /* 统计失败不影响收尾 */ }
       // 「移除」运行中任务时记录先隐藏，等这里真的停下来再从队列里彻底删掉，
       // 避免下载器还在写目录、记录却已经没了（同条目立刻重下会互相踩文件）

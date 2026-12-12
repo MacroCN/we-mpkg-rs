@@ -5377,6 +5377,64 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     assert.ok(cf.__isTunnelIface('tun0') && cf.__isTunnelIface('ppp0') && !cf.__isTunnelIface('wlan0') && !cf.__isTunnelIface('rmnet_data0'));
   });
 
+  test('诊断开关：正式版默认全关，诊断模式/开发构建才开；env 可强制覆盖', () => {
+    const diag = require('../src/diag');
+    const { config } = require('../src/config');
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'diagon-'));
+    const keepDir = config.CACHE_DIR;
+    const keepDiag = process.env.WE_MPKG_DIAG;
+    const keepVerbose = process.env.WE_MPKG_VERBOSE;
+    try {
+      config.CACHE_DIR = tmp;
+      delete process.env.WE_MPKG_DIAG;
+      delete process.env.WE_MPKG_VERBOSE;
+      diag.resetCache();
+      // 干净环境 = 正式版形态：两个开关都必须是关的
+      assert.strictEqual(diag.on(), false, '没有标记文件时诊断模式必须是关的');
+      assert.strictEqual(diag.verbose(), false, '没有标记文件时采样日志必须是关的');
+      // 开发/beta 构建：只有 verbose-on
+      fs.writeFileSync(path.join(tmp, 'verbose-on'), '');
+      diag.resetCache();
+      assert.strictEqual(diag.verbose(), true, 'verbose-on 要能单独打开采样日志');
+      assert.strictEqual(diag.on(), false, 'verbose 不等于诊断模式（网络 trace 仍关）');
+      // 诊断模式：diag-on 同时打开两者
+      fs.writeFileSync(path.join(tmp, 'diag-on'), '');
+      diag.resetCache();
+      assert.strictEqual(diag.on(), true);
+      assert.strictEqual(diag.verbose(), true);
+      // env 强制关：文件还在也要闭嘴（CI / 用户临时排查用）
+      process.env.WE_MPKG_DIAG = '0';
+      diag.resetCache();
+      assert.strictEqual(diag.on(), false, 'WE_MPKG_DIAG=0 必须压过标记文件');
+      assert.strictEqual(diag.verbose(), false);
+      delete process.env.WE_MPKG_DIAG;
+      process.env.WE_MPKG_VERBOSE = '1';
+      diag.resetCache();
+      assert.strictEqual(diag.verbose(), true, 'WE_MPKG_VERBOSE=1 要能强开');
+      assert.strictEqual(diag.on(), true, 'diag-on 文件仍在，诊断模式照旧');
+      // 采样日志出口在关闭时什么都不打
+      process.env.WE_MPKG_DIAG = '0';
+      diag.resetCache();
+      const oldLog = console.log;
+      const seen = [];
+      console.log = (...a) => seen.push(a.join(' '));
+      try { diag.log('不该出现'); diag.logOnce('k', '也不该出现'); } finally { console.log = oldLog; }
+      assert.deepStrictEqual(seen, [], '关闭时 diag.log 不能写任何东西');
+      // 关闭状态下 threadstat 不该起线程采样
+      const threadstat = require('../src/threadstat');
+      threadstat.stop();
+      assert.strictEqual(threadstat.start(), false, '关闭时 start() 必须直接返回 false');
+      assert.strictEqual(threadstat.start({ force: true }), true, 'force 要给测试/临时排查留口子');
+      threadstat.stop();
+    } finally {
+      config.CACHE_DIR = keepDir;
+      if (keepDiag === undefined) delete process.env.WE_MPKG_DIAG; else process.env.WE_MPKG_DIAG = keepDiag;
+      if (keepVerbose === undefined) delete process.env.WE_MPKG_VERBOSE; else process.env.WE_MPKG_VERBOSE = keepVerbose;
+      diag.resetCache();
+      try { fs.rmSync(tmp, { recursive: true, force: true }); } catch { /* ignore */ }
+    }
+  });
+
   // 解码线程是 unref 的，但显式收掉更干净（也避免 CI 上留下 2 条线程的告警）
   try { require('../src/decodepool').shutdown(); } catch { /* 没有就算了 */ }
 
