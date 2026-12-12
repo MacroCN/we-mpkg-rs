@@ -69,6 +69,12 @@ jobs:
       - name: npm audit（只报告）
         run: npm audit --omit=dev || true
 
+      # 类型检查：只覆盖 9 个热路径模块（tsconfig.json 里逐个列），逐文件 // @ts-check 打开。
+      # 3.2.27 那轮修的 bug 里有一半是「字段名/常量手写对不上」，这类问题用例很难覆盖全，
+      # 类型检查是唯一能在提交前拦住的手段。
+      - name: Type check（checkJs，热路径模块）
+        run: npm run typecheck
+
       - name: npm test
         run: npm test
 

@@ -1,3 +1,4 @@
+// @ts-check
 'use strict';
 /**
  * 分块取数：替换 steam-user 的 `client.downloadChunk`。

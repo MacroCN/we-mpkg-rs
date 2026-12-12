@@ -129,6 +129,47 @@ function main() {
 
   walk(root, ctx);
 
+  // 先删开发依赖：typescript 有 23 MB、@types 2 MB，全进 APK 就是白送 25 MB。
+  // 只删「src/ bin/ 里没有任何 require 引用」的开发依赖，避免误删被运行时用到的包。
+  const pkgPath = path.join(__dirname, '..', 'package.json');
+  try {
+    const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+    const dev = Object.keys(pkg.devDependencies || {});
+    const runtimeSrc = ['src', 'bin']
+      .map((d) => path.join(__dirname, '..', d))
+      .filter((d) => fs.existsSync(d))
+      .map((d) => {
+        let text = '';
+        const walkSrc = (dir) => {
+          for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+            const abs = path.join(dir, ent.name);
+            if (ent.isDirectory()) walkSrc(abs);
+            else if (ent.name.endsWith('.js')) text += fs.readFileSync(abs, 'utf8');
+          }
+        };
+        walkSrc(d);
+        return text;
+      })
+      .join('\n');
+    for (const name of dev) {
+      if (runtimeSrc.includes(`require('${name}')`) || runtimeSrc.includes(`require("${name}")`)) continue;
+      const abs = path.join(root, ...name.split('/'));
+      if (!fs.existsSync(abs)) continue;
+      ctx.drop(abs, 'dir');
+      console.log(`  删除开发依赖: ${name}`);
+    }
+  } catch (e) {
+    console.warn(`  开发依赖裁剪跳过: ${e.message}`);
+  }
+
+  // .bin 里全是给 shell 用的符号链接（tsc、prettier…），APK 里没有 shell，
+  // 而且删掉开发依赖后它们会变成悬空链接，打包时 stat 直接 ENOENT。
+  const binDir = path.join(root, '.bin');
+  if (fs.existsSync(binDir)) {
+    ctx.drop(binDir, 'dir');
+    console.log('  删除 node_modules/.bin（shell 用的符号链接，运行时不需要）');
+  }
+
   // 再统计一次，避免把目录数和文件数混在一起
   let leftFiles = 0;
   let leftBytes = 0;

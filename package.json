@@ -10,7 +10,8 @@
     "start": "node bin/wempkg.js serve",
     "test": "node test/run-tests.js",
     "build:rust": "cargo build --release --manifest-path rust/tex-cli/Cargo.toml",
-    "test:cov": "node tools/coverage.js"
+    "test:cov": "node tools/coverage.js",
+    "typecheck": "tsc -p tsconfig.json"
   },
   "engines": {
     "node": ">=18"
@@ -23,7 +24,9 @@
     "steam-user": "^5.3.0"
   },
   "devDependencies": {
-    "jpeg-js": "^0.4.4"
+    "@types/node": "^18.19.130",
+    "jpeg-js": "^0.4.4",
+    "typescript": "^5.9.3"
   },
   "overrides": {
     "steam-appticket": {

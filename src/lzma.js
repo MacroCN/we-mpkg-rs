@@ -1,3 +1,4 @@
+// @ts-check
 'use strict';
 /*
  * SPDX-License-Identifier: MIT

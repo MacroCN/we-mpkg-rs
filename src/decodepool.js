@@ -1,3 +1,4 @@
+// @ts-check
 /*
  * SPDX-License-Identifier: MIT
  * Copyright (c) 2026 MacroCN
@@ -162,6 +163,10 @@ function dispatch(slot, job) {
   }
 }
 
+/**
+ * @param {any} slot
+ * @param {WorkerReply} m
+ */
 function onMessage(slot, m) {
   if (!m) return;
   if (m.type === 'ready') {
@@ -191,17 +196,20 @@ function onMessage(slot, m) {
     const out = m.out ? Buffer.from(m.out) : null;
     const plain = m.plain ? Buffer.from(m.plain) : null;
     const cloneMs = hr() - tc;
-    job.resolve({
+    // 显式标成 DecodeResult：字段增减、改名都会被 tsc 点出来
+    // （3.2.27 就是在这里漏了 kind，导致「VZstd / VZip / 其它」永远显示三个 0）
+    /** @type {DecodeResult} */
+    const result = {
       out,
       plain,
-      // 容器类型要一起回传：主线程靠它统计「VZstd / VZip / 其它」分布，
-      // 少了这个字段，日志会一直显示三个 0，看着像线程解压没生效。
+      // 容器类型要一起回传：主线程靠它统计「VZstd / VZip / 其它」分布
       kind: m.kind || (m.isVzip ? 'vzip' : ''),
       isVzip: !!m.isVzip,
       sha1: m.sha1 || '',
       ms: m.ms || {},
       mainMs: (job.ipcMs || 0) + cloneMs,
-    });
+    };
+    job.resolve(result);
   } else {
     const e = new Error(m.message || '解码线程失败');
     if (m.badChunk) e.badChunk = true;
@@ -231,6 +239,12 @@ function pickSlot() {
   return best;
 }
 
+/**
+ * 把一个解码任务塞进最短的那条队列。
+ * @param {{buf:Buffer|string, key:Buffer|null, sha:string}} msg
+ * @param {(r: DecodeResult) => void} resolve
+ * @param {(e: Error) => void} reject
+ */
 function submit(msg, resolve, reject) {
   if (!available()) { reject(new Error('解码线程池不可用')); return; }
   const slot = pickSlot();
@@ -241,7 +255,11 @@ function submit(msg, resolve, reject) {
   else slot.queue.push(job);
 }
 
-/** 解一块 VZip 容器（已解密的明文字节）。返回 Promise<{out,plain,sha1,ms}>。 */
+/**
+ * 解一块 VZip 容器（已解密的明文字节）。
+ * @param {Buffer} data
+ * @returns {Promise<DecodeResult>}
+ */
 function decodeVzip(data) {
   // 不用 transfer 列表：Node 会给 Buffer 的底层 ArrayBuffer 打「不可转移」标记
   // （实测报 25: Cannot transfer object of unsupported type），结构化克隆复制 1 MB
@@ -255,6 +273,13 @@ function decodeVzip(data) {
  *  - VZip：out 有值，sha1 是对 out 的校验和，主线程只要比对；
  *  - 其它容器（VZstd / ZIP）：out 为 null，plain 是解密后的容器字节，
  *    sha1 为空（此时校验和只有解完容器才算得对，交给主线程）。
+ */
+/**
+ * 解一块：解密 + 解压 + sha1 全在解码线程里做。
+ * @param {Buffer} enc 服务器给的密文
+ * @param {Buffer} key depot 密钥
+ * @param {string} sha 期望的明文 sha1（空字符串表示不校验）
+ * @returns {Promise<DecodeResult>}
  */
 function decodeChunk(enc, key, sha) {
   return new Promise((resolve, reject) => submit({ buf: enc, key: key || null, sha: sha || '' }, resolve, reject));

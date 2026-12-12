@@ -1,3 +1,4 @@
+// @ts-check
 'use strict';
 /**
  * 极小的缓存：TTL + 过期后先回旧的再后台刷新 + 同 key 单飞 + LRU 上限。

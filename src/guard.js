@@ -1,3 +1,4 @@
+// @ts-check
 'use strict';
 /**
  * 本地服务的入站校验工具。

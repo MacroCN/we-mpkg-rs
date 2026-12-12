@@ -1,0 +1,67 @@
+/**
+ * 本项目在 JS 里给 Error 挂了几个自定义字段（statusCode / code / badChunk ...）。
+ * 这些是运行时约定，写在 .d.ts 里让类型检查认识它们，比在每个模块里 cast 一遍干净。
+ */
+interface Error {
+  statusCode?: number;
+  code?: string;
+  /** chunkfetch/decodepool：这一块 sha1 对不上，是坏块而不是网络错误 */
+  badChunk?: boolean;
+  /** 分块取数：这个错误已经重试过，不要再退避 */
+  noRetry?: boolean;
+  /** 解析/格式错误时的补充字段 */
+  offset?: number;
+  retryable?: boolean;
+}
+
+/**
+ * WebAssembly 在 Node 里是全局的（nodejs-mobile 的构建也带 wasm），
+ * 但 @types/node 不声明它（它归 lib.webworker / lib.dom）。这里补一条，
+ * 免得为了一个 typeof 判断把整个 DOM 类型库拉进来。
+ */
+declare const WebAssembly: any;
+
+/**
+ * 解码线程与主线程之间的消息。字段名是当前唯一的约定，
+ * 3.2.27 就因为在主线程组装结果时漏了 `kind`，让「VZstd / VZip / 其它」的统计一直显示 0。
+ * 写成全局类型，主线程和线程两侧共用一份，改名/漏字段会被 tsc 直接点出来。
+ */
+type WorkerReply = {
+  type: 'ready' | 'done' | 'error';
+  id?: number;
+  /** 线程自己的 tid，供 CPU 日志把 decode 线程与磁盘池区分开 */
+  tid?: number;
+  /** 解出来的明文（可转移的 ArrayBuffer 或 Buffer） */
+  out?: any;
+  /** VZip 里解出来的那层内容（与 out 相同或更内层） */
+  plain?: any;
+  /** 容器类型：决定主线程的分布统计 */
+  kind?: 'vzip' | 'vzstd' | 'zip' | '';
+  isVzip?: boolean;
+  sha1?: string;
+  /** 线程内各阶段耗时（aes/decode 等） */
+  ms?: { [stage: string]: number };
+  message?: string;
+  badChunk?: boolean;
+};
+
+/** 主线程拿到的解码结果（decodepool.decodeChunk 的 resolve 值） */
+type DecodeResult = {
+  out: Buffer | null;
+  plain: Buffer | null;
+  kind: string;
+  isVzip: boolean;
+  sha1: string;
+  ms: { [stage: string]: number };
+  /** 主线程侧的 IPC + 拷贝耗时，用来和线程内 ms 对账 */
+  mainMs: number;
+};
+
+declare namespace NodeJS {
+  interface ProcessEnv {
+    WE_MPKG_DIAG?: string;
+    WE_MPKG_VERBOSE?: string;
+    WE_MPKG_IPV6?: string;
+    WE_MPKG_PROXY?: string;
+  }
+}
