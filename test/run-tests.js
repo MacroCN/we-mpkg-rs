@@ -5686,6 +5686,73 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     assert.ok(!/stillAlive/.test(out2), '判定崩溃环后不应该继续处理后续回调');
   });
 
+  // ---------------- Range 解析（播放与下载共用一份实现） ----------------
+  await testAsync('Range 解析：表驱动覆盖两套档位的全部边界', async () => {
+    const { parseRange, parseRangeStrict } = require('../src/range');
+    const media = { multi: 'first', eof: 'clamp' };
+    const file = { multi: 'refuse', eof: 'strict' };
+    const cases = [
+      // [说明, 头, size, 档位, 期望 start/end 或期望原因]
+      ['中间区段', 'bytes=5-9', 26, media, [5, 9]],
+      ['开区间到末尾', 'bytes=20-', 26, media, [20, 25]],
+      ['末尾 N 字节', 'bytes=-4', 26, media, [22, 25]],
+      ['末尾 N 超过文件长', 'bytes=-999', 26, media, [0, 25]],
+      ['end 越界夹到 size-1', 'bytes=20-999', 26, media, [20, 25]],
+      ['单字节', 'bytes=0-0', 26, media, [0, 0]],
+      ['整个文件', 'bytes=0-', 26, media, [0, 25]],
+      ['EOF 探测：start===size 夹到最后一字节', 'bytes=26-', 26, media, [25, 25]],
+      ['多段取第一段', 'bytes=0-1,3-4', 26, media, [0, 1]],
+      ['大小写不敏感', 'BYTES=1-2', 26, media, [1, 2]],
+      // 下载档位
+      ['下载：EOF 探测按 RFC 不可满足', 'bytes=26-30', 26, file, 'unsatisfiable'],
+      ['下载：start 越界不可满足', 'bytes=99-100', 26, file, 'unsatisfiable'],
+      ['下载：多段当作没带 Range', 'bytes=0-1,3-4', 26, file, 'multi'],
+      ['下载：正常区段与播放一致', 'bytes=5-9', 26, file, [5, 9]],
+      ['下载：末尾 N 字节与播放一致', 'bytes=-4', 26, file, [22, 25]],
+      // 两边都不可满足 / 忽略
+      ['反向区间', 'bytes=10-5', 26, media, 'unsatisfiable'],
+      ['反向区间（下载）', 'bytes=10-5', 26, file, 'unsatisfiable'],
+      ['bytes=-0', 'bytes=-0', 26, media, 'unsatisfiable'],
+      ['只有单位没有区段', 'bytes=-', 26, media, 'syntax'],
+      ['单位不对', 'items=0-1', 26, media, 'syntax'],
+      ['垃圾字符串', 'abc', 26, media, 'syntax'],
+      ['空文件任何 Range 都不可满足', 'bytes=0-', 0, media, 'unsatisfiable'],
+      ['空文件 bytes=-N', 'bytes=-5', 0, media, 'unsatisfiable'],
+    ];
+    for (const [desc, header, size, opts, want] of cases) {
+      const got = parseRangeStrict(header, size, opts);
+      if (Array.isArray(want)) {
+        assert.ok(got.ok, `${desc}：应该可满足，实际 ${JSON.stringify(got)}`);
+        assert.strictEqual(got.range.start, want[0], `${desc}：start 不对`);
+        assert.strictEqual(got.range.end, want[1], `${desc}：end 不对`);
+        assert.strictEqual(got.range.partial, true, `${desc}：必须标成 206`);
+        const lax = parseRange(header, size, opts);
+        assert.deepStrictEqual(lax, got.range, `${desc}：薄包装应返回同一区间`);
+      } else {
+        assert.strictEqual(got.ok, false, `${desc}：应该被拒，实际 ${JSON.stringify(got)}`);
+        assert.strictEqual(got.reason, want, `${desc}：原因不对（${got.reason}）`);
+        assert.strictEqual(parseRange(header, size, opts), null, `${desc}：薄包装应返回 null`);
+      }
+    }
+    // 不带 Range：两侧都当作整份发送
+    assert.strictEqual(parseRange(undefined, 26), null);
+    assert.strictEqual(parseRangeStrict('', 26).reason, 'empty');
+    // 默认档位（不传 opts）等价于播放档位
+    assert.deepStrictEqual(parseRange('bytes=26-', 26), { start: 25, end: 25, partial: true });
+    assert.deepStrictEqual(parseRange('bytes=0-1,3-4', 26), { start: 0, end: 1, partial: true });
+  });
+
+  await testAsync('发版纪律脚本：格式错要失败，新版本号要放行', async () => {
+    const { execFileSync, spawnSync } = require('child_process');
+    const script = path.join(__dirname, '..', 'tools', 'check-release-tag.js');
+    const bad = spawnSync(process.execPath, [script, 'not-a-tag'], { encoding: 'utf8' });
+    assert.strictEqual(bad.status, 1, '格式不对必须退出 1');
+    assert.ok(/格式不对/.test(bad.stderr), '错误信息要指明格式问题');
+    // 用一个远端不可能有的高版本：只验证「版本号往前进」这条分支放行
+    const ok = execFileSync(process.execPath, [script, 'v99.0.0'], { encoding: 'utf8' });
+    assert.ok(/校验通过/.test(ok), `高版本号应通过，实际: ${ok}`);
+  });
+
   // ---------------- 通用缓存（浏览页/接口用） ----------------
   await testAsync('Memo：TTL 内命中、同 key 单飞只发一次、过期先给旧值再后台刷新', async () => {
     const { Memo } = require('../src/memo');

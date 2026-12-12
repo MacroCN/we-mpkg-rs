@@ -29,6 +29,7 @@
     "src/netpref.js",
     "src/diag.js",
     "src/memo.js",
+    "src/range.js",
     "src/lzma.js",
     "src/vzip.js",
     "src/vzstd.js",

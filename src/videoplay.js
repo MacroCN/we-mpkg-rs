@@ -408,40 +408,9 @@ function isForceRaw(url) {
   return /(?:^|[?&])raw=1(?:&|$)/.test(String(url || ''));
 }
 
-/** 单条 Range 头；不支持多段（浏览器会另发请求） */
+/** 单条 Range 头：实现在 src/range.js（与成品下载共用同一套语义） */
 function parseRange(header, size) {
-  if (!header) return null;
-  const raw = String(header).trim();
-  // 媒体播放器偶尔会带逗号多段 Range（代理/重试合并都可能）；HTTP 语义应回
-  // multipart，但播放器只等一条媒体流，这里按第一段处理，别用一个 416 把播放打死。
-  const first = raw.split(',')[0].trim();
-  const m = /^bytes=(\d*)-(\d*)$/i.exec(first);
-  if (!m) return 'bad';
-  const [, a, b] = m;
-  if (!a && !b) return 'bad';
-  let start;
-  let end;
-  if (!a) {
-    const n = parseInt(b, 10);
-    if (!n) return 'bad';
-    start = Math.max(0, size - n);
-    end = size - 1;
-  } else {
-    start = parseInt(a, 10);
-    end = b === '' ? size - 1 : parseInt(b, 10);
-    // 个别播放器在 EOF 会再探一次 start=size（把末尾当独占下标）。按 416 回
-    // 会让 Media3 直接判 IO_BAD_HTTP_STATUS；这里夹到最后一个字节，代价只是
-    // 多读 1 字节，换来的是播放器能正常收尾。
-    if (start === size) {
-      if (!(size > 0)) return 'bad';
-      start = size - 1;
-      end = size - 1;
-    } else if (start > end || start >= size) {
-      return 'bad';
-    }
-    end = Math.min(end, size - 1);
-  }
-  return { start, end, partial: true };
+  return require('./range').parseRange(header, size) || 'bad';
 }
 
 function mimeOf(fileRel) {

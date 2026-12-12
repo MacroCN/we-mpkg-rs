@@ -690,31 +690,6 @@ function sameOriginRequest(req) {
  *  - {start, end}    可满足的闭区间
  * 多区间（a-b,c-d）不做 multipart：断点续传用不上，硬拼反而容易出错，直接整份发。
  */
-function parseRangeHeader(header, size) {
-  const m = /^bytes=(\d*)-(\d*)$/.exec(String(header || '').trim());
-  if (!m) return null;
-  const hasStart = m[1] !== '';
-  const hasEnd = m[2] !== '';
-  if (!hasStart && !hasEnd) return null;
-  if (!size) return { unsatisfiable: true };
-  let start;
-  let end;
-  if (!hasStart) {
-    // bytes=-N：最后 N 字节
-    const n = Number(m[2]);
-    if (!n) return { unsatisfiable: true };
-    start = Math.max(0, size - n);
-    end = size - 1;
-  } else {
-    start = Number(m[1]);
-    end = hasEnd ? Number(m[2]) : size - 1;
-    if (start >= size) return { unsatisfiable: true };
-    if (end < start) return { unsatisfiable: true };
-    if (end >= size) end = size - 1;
-  }
-  return { start, end };
-}
-
 /**
  * 成品下载：支持 Range，大 .mpkg 断了能接着下。
  * If-Range 用 ETag（大小 + mtime）比对，文件被重打过就整份重发，
@@ -741,7 +716,12 @@ function sendFile(req, res, file) {
   const ifRange = String(req.headers['if-range'] || '').trim();
   // If-Range 不匹配（或给了个不认识的校验值）时，按 RFC 忽略 Range、发整份
   const rangeHeader = rawRange && (!ifRange || ifRange === etag || ifRange === lastModified) ? rawRange : '';
-  const range = rangeHeader ? parseRangeHeader(rangeHeader, size) : null;
+  // 共用 src/range.js：播放和下载必须对同一个 Range 给出同一个答案，
+  // 否则「播放能收尾、下载回 416」这种不一致以后还会再出现。
+  const parsed = rangeHeader
+    ? require('./range').parseRangeStrict(rangeHeader, size, { multi: 'refuse', eof: 'strict' })
+    : null;
+  const range = parsed && parsed.ok ? parsed.range : (parsed && parsed.reason === 'unsatisfiable' ? { unsatisfiable: true } : null);
 
   if (range && range.unsatisfiable) {
     res.writeHead(416, Object.assign({}, headers, { 'Content-Range': `bytes */${size}`, 'Content-Length': '0' }));
