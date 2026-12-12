@@ -1996,6 +1996,44 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
     assert.ok(fs.existsSync(res.outFile));
   });
 
+  await testAsync('存储预检：空间不足时给「要清多少」的提示，写盘满盘也给同样口径', async () => {
+    const fsutil = require('../src/fsutil');
+    const rt = require('../src/rusttex');
+    const itemDir = makeItemDir();
+    const outDir = tmp('out-nospace');
+    const origFree = fsutil.freeBytes;
+    const origPack = rt.pkgPack;
+    try {
+      // 1) 预检拦截：只剩 10 MB，直接拒绝并说清楚
+      fsutil.freeBytes = () => 10 * 1024 * 1024;
+      await assert.rejects(
+        () => packer.packFromItemDir(itemDir, { id: 'nospace', title: 'NoSpace', outDir, onLog: () => {} }),
+        /存储空间不足/,
+        '空间不足必须在预检阶段就拦住',
+      );
+      // 2) 预检有量但写盘途中满盘：底层 ENOSPC 要换成能行动的话
+      fsutil.freeBytes = () => 10 * 1024 * 1024 * 1024;
+      rt.pkgPack = () => {
+        const e = new Error('spawn rust-tex: ENOSPC: no space left on device');
+        e.code = 'ENOSPC';
+        throw e;
+      };
+      await assert.rejects(
+        () => packer.packFromItemDir(itemDir, { id: 'nospace2', title: 'NS2', outDir, onLog: () => {} }),
+        /存储空间不足/,
+        '写盘满盘的错误也要翻译成用户能行动的提示',
+      );
+    } finally {
+      fsutil.freeBytes = origFree;
+      rt.pkgPack = origPack;
+    }
+    // 工具函数本身的口径
+    assert.strictEqual(fsutil.diskErrorHint(new Error('ok')), '');
+    assert.match(fsutil.diskErrorHint(Object.assign(new Error('x'), { code: 'ENOSPC' })), /清理/);
+    assert.strictEqual(fsutil.humanBytes(1024 * 1024), '1.0 MB');
+    assert.ok(fsutil.freeBytes(os.tmpdir()) > 0, '正常分区要能读到可用空间');
+  });
+
   await testAsync('打包 worker：outDir 穿过 worker 并产出成品', async () => {
     const packjob = require('../src/packjob');
     const itemDir = makeItemDir();
@@ -5347,6 +5385,36 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     assert.ok(par >= 250, `并发时让出时间应按合计成本算，实际 ${par} ms`);
     chunkfetch.__setPaceOn(false);
     chunkfetch.setDecodeBudget(keep);
+  });
+
+  await testAsync('后台重活闸门：同一时刻只跑一件，忙时让路而不是排队', async () => {
+    const vp = require('../src/videoplay');
+    assert.strictEqual(vp.__bgGate.stats().running, 0, '前置条件：闸门应空闲');
+
+    let ran = 0;
+    let peak = 0;
+    let running = 0;
+    const slow = async () => {
+      running += 1; ran += 1; peak = Math.max(peak, running);
+      await new Promise((r) => setTimeout(r, 120));
+      running -= 1;
+      return 'done';
+    };
+    const first = vp.__bgHeavy('t:first', slow);
+    // 第一件还在跑时再要一件：必须立刻让路（skipped），不能排队把请求挂住
+    const second = await vp.__bgHeavy('t:second', slow);
+    assert.strictEqual(second.skipped, true, '闸门忙时应让路');
+    assert.strictEqual(ran, 1, '让路的那件不能被执行');
+    const r1 = await first;
+    assert.strictEqual(r1.skipped, false);
+    assert.strictEqual(r1.value, 'done');
+    assert.strictEqual(peak, 1, '同一时刻只允许一件重活');
+
+    // 空闲后能正常受理
+    const third = await vp.__bgHeavy('t:third', async () => 42);
+    assert.strictEqual(third.skipped, false);
+    assert.strictEqual(third.value, 42);
+    assert.strictEqual(vp.__bgGate.stats().running, 0, '跑完要归还槽位');
   });
 
   test('单调时钟：只增不减，且与墙钟基本对齐', () => {

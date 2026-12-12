@@ -1571,9 +1571,26 @@ async function serveMedia(id, req, res) {
 /** 后台重活的全局闸门：校验、自检这类「整文件过一遍 CPU」的事一次只跑一件 */
 const bgGate = new Gate({
   concurrency: 1,
-  holdMs: 90 * 1000,
+  // ffmpeg 重排自带 120 s 超时；闸门持有上限要比它长，否则正常在跑的重排会被判成「卡住」
+  holdMs: 180 * 1000,
   onWarn: (m) => console.warn(`[videoplay] ${m}`),
 });
+
+/**
+ * 后台重活统一入口：容器自检、faststart 重排这类「整文件过一遍」的事都必须走这里。
+ *
+ * 为什么「忙就让路」而不是排队：这些活有的是播放请求顺带触发的（客户端 2 秒轮询一次），
+ * 排队会让请求一直挂着，几轮下来堆一串等待者；让路之后下一次轮询/补块自然重试，
+ * 延迟可控、也不会把会话堆在内存里。
+ *
+ * @param {string} label
+ * @param {() => Promise<any>} fn
+ * @returns {Promise<{skipped:boolean, value?:any}>}
+ */
+async function bgHeavy(label, fn) {
+  if (bgGate.busy) return { skipped: true };
+  return { skipped: false, value: await bgGate.run(label, fn) };
+}
 const bgGateTick = setInterval(() => bgGate.checkStuck(), 30 * 1000);
 if (bgGateTick.unref) bgGateTick.unref();
 
@@ -1623,10 +1640,15 @@ async function inspectCache(s) {
   const stamp = `${s.size}:${s.manifestId || ''}`;
   if (s.inspectResult && s.inspectStamp === stamp) return s.inspectResult;
   if (s.inspecting) return s.inspecting;
+  // 多个会话同时「整文件解析 moov」会叠在一起烧 CPU，统一过闸门；忙就先返回 null，
+  // 调用方本来就把 null 当「还没查完」，下一次补块/轮询会再来。
+  if (bgGate.busy) return null;
   s.inspecting = (async () => {
     let r;
     try {
-      r = await mp4check.inspectFile((pos, len) => readAt(s, pos, len), s.size);
+      const res = await bgHeavy(`inspect:${s.id}`, () => mp4check.inspectFile((pos, len) => readAt(s, pos, len), s.size));
+      r = res.skipped ? null : res.value;
+      if (!r) return null; // 闸门被别人占着：下次再来，别把「没查」写成结论
     } catch (e) {
       // 读不出来时不阻断播放：这条路径播放本身也会失败，交给播放器报错
       r = { ok: true, skipped: true, faststart: false, reason: `容器自检读取失败（已放行）：${e && e.message ? e.message : e}`, tracks: [] };
@@ -1803,7 +1825,14 @@ async function prepareFaststart(s, force) {
     if (s.log) s.log(force
       ? `faststart：按播放失败强制重排（moov ${fast ? '在文件头' : '在文件尾'}），让 ffmpeg 重写索引`
       : `faststart：moov 在 mdat 之后（判定=${fast}），开始本地重排`);
-    const r = await runFaststartRemux(s, copy);
+    // 重排会拉起 ffmpeg 子进程：多会话同时重排 + 下载任务解码就是「多核一起烧」。
+    // 闸门忙就先不动手（客户端 2 秒轮询会再来），不要排队等。
+    const heavy = await bgHeavy(`faststart:${s.id}`, () => runFaststartRemux(s, copy));
+    if (heavy.skipped) {
+      if (s.log) s.log('faststart：后台重活正在跑，稍后重试');
+      return false;
+    }
+    const r = heavy.value;
     if (s.aborted || !sessionIsCurrent(s)) return false;
     if (r.ok) {
       s.copyChecked = '';
@@ -2251,6 +2280,7 @@ module.exports = {
   prepareFaststart, manifestCheckDue,
   // 播放取流的策略件（测试用）：后台补齐闸门、令牌桶、退避、熔断
   enqueueFullCache, bgBudget, retryDelay, noteChunkFail, noteChunkOk, downloadChunk,
+  __bgHeavy: bgHeavy, __bgGate: bgGate,
   evictForCapacity, MAX_PLAY_SESSIONS,
   // 测试专用：把假会话挂进 sessions，才能验证「会话还活着才排块」这条闸
   _registerTestSession(s) {

@@ -45,4 +45,47 @@ function walkFiles(root, onFile, opts = {}) {
   walk(root);
 }
 
-module.exports = { relPath, walkFiles };
+/**
+ * 目录所在分区的可用字节数；拿不到（老运行时/平台不支持）返回 null。
+ *
+ * 用途是打包前的空间预检：手机存储写满时，现在甩给用户的是 `ENOSPC` / `No space left`，
+ * 看不出「要清多少」。
+ */
+function freeBytes(dir) {
+  try {
+    if (typeof fs.statfsSync === 'function') {
+      const st = fs.statfsSync(dir);
+      const bytes = Number(st.bavail) * Number(st.bsize);
+      return Number.isFinite(bytes) ? bytes : null;
+    }
+  } catch { /* 路径不存在 / 平台不支持 */ }
+  return null;
+}
+
+/** 人话的体积：日志与错误提示统一口径（1 位小数，够用且不啰嗦） */
+function humanBytes(n) {
+  const v = Number(n);
+  if (!Number.isFinite(v) || v < 0) return '未知';
+  if (v < 1024) return `${v} B`;
+  if (v < 1048576) return `${(v / 1024).toFixed(0)} KB`;
+  if (v < 1073741824) return `${(v / 1048576).toFixed(1)} MB`;
+  return `${(v / 1073741824).toFixed(2)} GB`;
+}
+
+/**
+ * 把磁盘写满一类错误翻译成能行动的话；不是这类错误返回空串。
+ * 打包与下载都复用它，免得各处各写一句。
+ */
+function diskErrorHint(e) {
+  const msg = String((e && (e.message || e.stderr || e)) || '');
+  const code = String((e && e.code) || '');
+  if (code === 'ENOSPC' || /ENOSPC|No space left on device|设备上没有空间|磁盘空间不足/i.test(msg)) {
+    return '存储空间不足：请清理手机存储或把输出目录改到大容量分区后重试';
+  }
+  if (code === 'EACCES' || code === 'EPERM' || /permission denied/i.test(msg)) {
+    return '没有写入权限：请检查输出目录权限，或换个目录';
+  }
+  return '';
+}
+
+module.exports = { relPath, walkFiles, freeBytes, humanBytes, diskErrorHint };

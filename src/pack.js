@@ -23,6 +23,7 @@ const convertplan = require('./convertplan');
 const { writeJsonAtomic } = require('./atomic-file');
 const { config, ensureDirs, tempDir } = require('./config');
 const { relPath, walkFiles } = require('./fsutil');
+const fsutil = require('./fsutil');
 
 const VIDEO_EXT = new Set(['.mp4', '.webm', '.avi', '.wmv', '.mkv', '.mov', '.m4v']);
 const SCENE_PKG = 'scene.pkg';
@@ -833,12 +834,37 @@ function replaceFile(tmp, outFile) {
 
 function writeMpkg(projectDir, outFile, opts = {}) {
   const magic = opts.magic || pkgformat.MAGIC_MOBILE;
-  fs.mkdirSync(path.dirname(outFile), { recursive: true });
+  const outDir = path.dirname(outFile);
+  fs.mkdirSync(outDir, { recursive: true });
+  // 空间预检：手机存储写满时，从 Rust 那边抛上来的只是 ENOSPC / No space left，
+  // 用户看不出「要清多少」。打包一份壁纸至少要有几百 MB 余量（临时文件 + 输出）。
+  const free = fsutil.freeBytes(outDir);
+  const FLOOR = 300 * 1024 * 1024;
+  if (free !== null && free < FLOOR) {
+    const e = new Error(`存储空间不足：输出目录所在分区只剩 ${fsutil.humanBytes(free)}，打包至少需要 ${fsutil.humanBytes(FLOOR)} 余量`);
+    e.code = 'ENOSPC';
+    e.friendly = true;
+    throw e;
+  }
   const tmp = tempOutputPath(outFile);
   try {
     // 3.0.5 起容器写入也走 Rust：目录排序、头部生成、数据流式追加都在引擎里，
     // JS 侧不再整包 Buffer 拼装（几 GB 的包也不炸内存）
-    const res = rusttex.pkgPack(projectDir, tmp, { magic });
+    let res;
+    try {
+      res = rusttex.pkgPack(projectDir, tmp, { magic });
+    } catch (e) {
+      // 写盘途中才写满（预检还有余量或拿不到 statfs）：把底层原文换成能行动的话
+      const hint = fsutil.diskErrorHint(e);
+      if (hint) {
+        const err = new Error(hint);
+        err.code = (e && e.code) || 'ENOSPC';
+        err.friendly = true;
+        err.cause = e;
+        throw err;
+      }
+      throw e;
+    }
     // 只有临时文件完整写完才替换成品，打包失败/超时不会留下半截 .mpkg，
     // 也不会把同名旧成品截断。
     replaceFile(tmp, outFile);
