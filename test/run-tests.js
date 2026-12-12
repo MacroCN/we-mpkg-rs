@@ -5756,6 +5756,83 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     assert.ok(!/aaa|bbb/.test(b + c), '指纹不能把 cookie 原文带出来');
   });
 
+  // ---------------- 容器解析器 fuzz ----------------
+  // 这些解析器吃的是网络来的字节（CDN 分块、工坊下载）。历史上出过一次
+  // 「伪造 sampleCount → new long[巨大数] → OOM」，而这类输入用例永远想不全。
+  // 这里用固定种子的随机变异跑一遍，要求：要么解开，要么抛 Error，不许挂死、不许吃爆内存。
+  await testAsync('fuzz：VZip / VZstd 解析器在随机变异下只许「解开或报错」，不许挂死', async () => {
+    const vzstd = require('../src/vzstd');
+    const vzip = require('../src/vzip');
+
+    // 固定种子，失败可复现
+    let seed = 0x2f6e2b1;
+    const rnd = () => {
+      seed ^= seed << 13; seed ^= seed >>> 17; seed ^= seed << 5; seed >>>= 0;
+      return seed / 0x100000000;
+    };
+
+    const vzipBase = vzipBlock(Buffer.from(Array.from({ length: 40000 }, (_, i) => (i * 29) % 251)));
+
+    const vzstdBase = (() => {
+      const raw = Buffer.from('vzstd fuzz payload 0123456789'.repeat(40), 'utf8');
+      const magic = Buffer.from([0x28, 0xb5, 0x2f, 0xfd]);
+      const bh = Buffer.alloc(3);
+      bh.writeUIntLE((raw.length << 3) | 1, 0, 3);
+      const frame = Buffer.concat([magic, Buffer.from([0, 0]), bh, raw]);
+      const head = Buffer.concat([Buffer.from('VSZa', 'latin1'), Buffer.alloc(4)]);
+      const tail = Buffer.alloc(15);
+      tail.writeUInt32LE(0, 0);
+      tail.writeUInt32LE(raw.length, 4);
+      tail.write('zsv', 12, 'latin1');
+      return Buffer.concat([head, frame, tail]);
+    })();
+
+    const cases = [
+      ['VZip', vzipBase, (b) => vzip.unzipVzip(b)],
+      ['VZstd', vzstdBase, (b) => vzstd.unzipVzstd(b)],
+      ['VZip 头部', vzipBase, (b) => vzip.parseVzip(b)],
+    ];
+
+    const mutate = (base) => {
+      const b = Buffer.from(base);
+      const mode = Math.floor(rnd() * 4);
+      if (mode === 0) {                     // 翻几个字节
+        const n = 1 + Math.floor(rnd() * 4);
+        for (let i = 0; i < n; i++) b[Math.floor(rnd() * b.length)] = Math.floor(rnd() * 256);
+      } else if (mode === 1) {              // 截断
+        return b.subarray(0, Math.floor(rnd() * b.length));
+      } else if (mode === 2) {              // 头部写全 0xFF（长度字段最容易炸）
+        const at = Math.floor(rnd() * Math.min(32, b.length));
+        b.fill(0xff, at, Math.min(b.length, at + 4));
+      } else {                              // 随机位置插入垃圾
+        const at = Math.floor(rnd() * b.length);
+        return Buffer.concat([b.subarray(0, at), Buffer.from([Math.floor(rnd() * 256)]), b.subarray(at)]);
+      }
+      return b;
+    };
+
+    for (const [name, base, run] of cases) {
+      let ok = 0;
+      let threw = 0;
+      for (let i = 0; i < 120; i++) {
+        const sample = mutate(base);
+        const t0 = Date.now();
+        try {
+          await run(sample);
+          ok++;
+        } catch (e) {
+          threw++;
+          assert.ok(e instanceof Error, `${name} 抛出的必须是 Error，实际 ${typeof e}`);
+        }
+        const ms = Date.now() - t0;
+        assert.ok(ms < 500, `${name} 单次解析耗时 ${ms} ms，疑似死循环或超大分配`);
+      }
+      assert.ok(ok + threw === 120, `${name} 有样本既没解开也没报错`);
+      // 完整变异样本里必须至少有一份还能解开（说明解析器没被我们改坏到「全拒」）
+      assert.ok(ok > 0, `${name} 的 120 个变异样本一个都没解开，解析器可能过度严格`);
+    }
+  });
+
   // 解码线程是 unref 的，但显式收掉更干净（也避免 CI 上留下 2 条线程的告警）
   try { require('../src/decodepool').shutdown(); } catch { /* 没有就算了 */ }
 

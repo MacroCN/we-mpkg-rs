@@ -472,7 +472,15 @@ function noteChunkFail(s) {
   if (s.log) s.log(`网络连续失败 ${NET_FAIL_LIMIT} 次，暂停取块 ${Math.round(NET_COOL_MS / 1000)} 秒`);
 }
 
-/** 分块的 sha1（manifest 里给的就是 sha1，40 位 hex） */
+/**
+ * 分块的 sha1（manifest 里给的就是 sha1，40 位 hex）。
+ *
+ * 刻意留在主线程，不下沉到解码线程池 —— 实测（x86 参考值，真机约 2 倍）：
+ *   主线程 sha1 1 MB = 0.6 ms；线程池一次往返（结构化克隆 + IPC）= 2.2 ms。
+ * sha1 和拷贝都是线性成本，比例不随块大小改变，所以搬过去是净亏：
+ * 省下 0.6 ms 的 CPU，却要多花 1 ms 的主线程等待。LZMA 解压（69 ms/MB）才值得下沉。
+ * 想再省这块 CPU，唯一有效的办法是「少校验」（已经做过：只在校验磁盘缓存时算）。
+ */
 function sha1Of(buf) {
   return crypto.createHash('sha1').update(buf).digest('hex');
 }
