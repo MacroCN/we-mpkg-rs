@@ -102,7 +102,14 @@ public final class NodeRunner {
         try {
             File mark = new File(ctx.getFilesDir(), "node.log.since");
             if (!mark.exists()) return;
-            long since = Long.parseLong(mark.readText().trim());
+            // Java 里没有 Kotlin 的 File.readText()，小文件这样读最省事
+            byte[] buf = new byte[(int) Math.min(mark.length(), 64)];
+            int n;
+            try (java.io.FileInputStream in = new java.io.FileInputStream(mark)) {
+                n = in.read(buf);
+            }
+            if (n <= 0) { mark.delete(); return; }
+            long since = Long.parseLong(new String(buf, 0, n, "UTF-8").trim());
             File live = logFile(ctx);
             if (!live.exists() || live.length() < since) mark.delete();
         } catch (Throwable t) {

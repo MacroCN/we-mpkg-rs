@@ -5756,6 +5756,46 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     try { fs.rmSync(logPath, { force: true }); } catch { /* ignore */ }
   });
 
+  // ---------------- Java 侧不许写 Kotlin 习惯 ----------------
+  // 教训：NodeRunner.java 里写了 Kotlin 的 mark.readText()，本机没有 Android SDK 编译不了，
+  // 一路过测试、过 typecheck，最后在发版流水线的 javac 才炸（v3.2.28-beta.2 第一次构建）。
+  test('android/*.java 里不能出现 Kotlin 专属的写法', () => {
+    const root = path.join(__dirname, '..', 'android', 'app', 'src', 'main', 'java');
+    const files = [];
+    const walk = (dir) => {
+      for (const name of fs.readdirSync(dir)) {
+        const full = path.join(dir, name);
+        if (fs.statSync(full).isDirectory()) walk(full);
+        else if (name.endsWith('.java')) files.push(full);
+      }
+    };
+    walk(root);
+    assert.ok(files.length >= 10, `没扫到 java 文件（${files.length}）`);
+    /** Kotlin 独有、javac 一定报 cannot find symbol 的调用 */
+    const banned = [
+      [/\.readText\s*\(/g, 'File.readText() 是 Kotlin 扩展'],
+      [/\.readBytes\s*\(/g, 'File.readBytes() 是 Kotlin 扩展'],
+      [/\.writeText\s*\(/g, 'File.writeText() 是 Kotlin 扩展'],
+      [/\.trimIndent\s*\(/g, 'trimIndent() 是 Kotlin 扩展'],
+      [/\.toInt\s*\(\s*\)/g, 'toInt() 是 Kotlin 扩展（Java 用 Integer.parseInt）'],
+      [/\bval\s+\w+\s*=/g, 'val 是 Kotlin 关键字'],
+      [/\bfun\s+\w+\s*\(/g, 'fun 是 Kotlin 关键字'],
+    ];
+    const hits = [];
+    for (const file of files) {
+      // 注释里提到这些名字是允许的（例如解释为什么不能用），只扫代码本身
+      const text = fs.readFileSync(file, 'utf8')
+        .replace(/\/\*[\s\S]*?\*\//g, '')
+        .replace(/\/\/[^\n]*/g, '');
+      for (const [re, why] of banned) {
+        for (const m of text.matchAll(re)) {
+          hits.push(`${path.relative(root, file)}: ${why} → ${m[0].trim()}`);
+        }
+      }
+    }
+    assert.deepStrictEqual(hits, [], `Java 文件里混进了 Kotlin 写法：\n      ${hits.join('\n      ')}`);
+  });
+
   // ---------------- 系统冻结记账 ----------------
   await testAsync('冻结记账：区间重叠求和、边界、乱序、无效区间', async () => {
     const freeze = require('../src/freeze');
