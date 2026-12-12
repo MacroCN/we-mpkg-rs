@@ -427,7 +427,11 @@ function createHub(opts = {}) {
       if (Date.now() - lastGcAt > 3600 * 1000) {
         lastGcAt = Date.now();
         setImmediate(() => {
-          try { require('./cachegc').run({ cacheDir: config.CACHE_DIR, logDir: config.LOG_DIR, logger }); } catch { /* 治理失败不影响任务 */ }
+          try {
+            require('./cachegc')
+              .run({ cacheDir: config.CACHE_DIR, logDir: config.LOG_DIR, logger })
+              .catch((e) => logger(`⚠ 缓存治理失败: ${e && e.message}`));
+          } catch { /* 治理失败不影响任务 */ }
         });
       }
       setImmediate(tick);

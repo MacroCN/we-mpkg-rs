@@ -1008,28 +1008,40 @@ const server = http.createServer(async (req, res) => {
 /**
  * 启动时清掉 24 小时以前的下载缓存目录。
  * 失败任务会保留缓存以便断点续传，但一直留着会占空间，过一天就自动回收。
+ *
+ * 异步做：一个下载目录可能是几百 MB 的树，同步删会把启动时的首个请求一起卡住。
+ * 目录多时每条之间让出一次事件循环，界面连上来时不会感到停顿。
  */
-function pruneStaleDownloads(maxAgeMs = 24 * 3600 * 1000) {
-  if (config.KEEP_DOWNLOAD) return;
+async function pruneStaleDownloads(maxAgeMs = 24 * 3600 * 1000) {
+  if (config.KEEP_DOWNLOAD) return 0;
   const base = config.DOWNLOAD_DIR;
   let entries = [];
-  try { entries = fs.readdirSync(base); } catch { return; }
+  try { entries = await fs.promises.readdir(base); } catch { return 0; }
   const now = Date.now();
+  let removed = 0;
   for (const name of entries) {
     if (!/^js-/.test(name)) continue;
     const p = path.join(base, name);
     try {
-      const st = fs.statSync(p);
+      const st = await fs.promises.stat(p);
       if (now - st.mtimeMs > maxAgeMs) {
-        fs.rmSync(p, { recursive: true, force: true });
+        await fs.promises.rm(p, { recursive: true, force: true });
         console.log(`  已回收过期下载缓存: ${p}`);
+        removed++;
       }
     } catch { /* ignore */ }
+    await new Promise((r) => setImmediate(r));
   }
+  return removed;
 }
 
 function start(port = config.PORT, opts = {}) {
   mainPort = port;
+  // 进程级兜底：安卓上 libnode 就在 App 进程里，node::Start 只能调一次，
+  // 一次没人 await 的 rejection 就足以让整个服务消失。测试可以传 crashGuard:false 关掉。
+  if (opts.crashGuard !== false) {
+    require('./crashguard').install({ logDir: config.LOG_DIR, logger: (m) => console.log(m) });
+  }
   // 只有安卓壳显式带 --ui-auth 才开本机鉴权；桌面/测试不传，保持旧行为。
   UI_TOKEN = opts.uiAuth ? String(opts.uiToken || configMod.uiToken() || '') : '';
   if (opts.uiAuth && !UI_TOKEN) {
@@ -1039,16 +1051,16 @@ function start(port = config.PORT, opts = {}) {
   }
   dlhub.setUiToken(UI_TOKEN);
   ensureDirs();
-  // 关键：端口要尽早就绪。缓存回收/日志治理会遍历目录（首次冷启动能吃掉好几秒），
+  // 关键：端口要尽早就绪。缓存回收/日志治理要遍历目录（首次冷启动可能涉及上万条目），
   // 一律推到 listen 之后在空跑时段做，界面先连上再慢慢收尾。
+  // 两者都是异步的（内部按批 setImmediate 让出），所以既不会卡住请求，也不会拖住进程退出。
   const deferredMaintenance = () => {
     setImmediate(() => {
-      try { pruneStaleDownloads(); } catch (e) { console.log(`  ⚠ 过期缓存回收跳过: ${e.message}`); }
-      try {
-        require('./cachegc').run({ cacheDir: config.CACHE_DIR, logDir: config.LOG_DIR, logger: (m) => console.log(m) });
-      } catch (e) {
-        console.log(`  ⚠ 缓存治理跳过: ${e.message}`);
-      }
+      pruneStaleDownloads()
+        .catch((e) => console.log(`  ⚠ 过期缓存回收跳过: ${e.message}`));
+      require('./cachegc')
+        .run({ cacheDir: config.CACHE_DIR, logDir: config.LOG_DIR, logger: (m) => console.log(m) })
+        .catch((e) => console.log(`  ⚠ 缓存治理跳过: ${e.message}`));
     });
     // 预热筛选分组：首次抓取要连社区站，用户进页面才发就白等一次跨境请求。
     // 失败不写缓存，下次用户进页面还会重试，所以这里吞掉异常即可。
@@ -1111,11 +1123,14 @@ function start(port = config.PORT, opts = {}) {
       // 和 Java 侧的 BootTrace 相减≈进程创建 + so 加载 + 线程调度
       console.log(`\n  we-mpkg 已启动: http://localhost:${port}`);
       console.log(`  node 冷启动: ${Math.round(process.uptime() * 1000)}ms（含 require 链与解包检查）`);
-      deferredMaintenance();
+      // 测试里只关心路由与守卫，缓存治理/预热/线程采样都关掉，免得跑一次测试就对外发请求。
+      if (opts.maintenance !== false) deferredMaintenance();
       // 线程级 CPU / 事件循环卡顿取证：下载大文件时界面要等，日志里能直接看出是谁在烧核
-      try { require('./threadstat').start(); } catch { /* 采集失败不影响服务 */ }
+      if (opts.threadstat !== false) {
+        try { require('./threadstat').start(); } catch { /* 采集失败不影响服务 */ }
+      }
       // 端口已就绪后再同步设置 webLoginTask；这样手动测速也不会和预热并发建 CM 会话。
-      startWarmup();
+      if (opts.warmup !== false) startWarmup();
       if (!guard.isLoopbackHost(host)) {
         console.log(`  网络监听地址: ${host}（已启用访问令牌，请用带 ?token= 的地址打开）`);
       }

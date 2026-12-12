@@ -9,7 +9,8 @@
   "scripts": {
     "start": "node bin/wempkg.js serve",
     "test": "node test/run-tests.js",
-    "build:rust": "cargo build --release --manifest-path rust/tex-cli/Cargo.toml"
+    "build:rust": "cargo build --release --manifest-path rust/tex-cli/Cargo.toml",
+    "test:cov": "node tools/coverage.js"
   },
   "engines": {
     "node": ">=18"

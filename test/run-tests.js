@@ -3773,7 +3773,7 @@ await testAsync('cachegc：临时目录 / 着色器缓存 / 续转计划 / 日�
   fs.writeFileSync(newManifest, '{}');
   fs.utimesSync(oldManifest, at(40 * DAY), at(40 * DAY));
 
-  const r = cachegc.run({
+  const r = await cachegc.run({
     cacheDir, logDir, logger: () => {},
     tempMaxAgeMs: 3 * DAY, tempKeepNewest: 1,
     itemMaxAgeMs: 30 * DAY, itemKeepNewest: 20,
@@ -5468,6 +5468,222 @@ test('saveToken replace：换账号不继承旧账号名', () => {
       'Client network socket disconnected before secure TLS connection was established']) {
       assert.ok(netpref.isTlsHandshakeDrop(new Error(m)), `「${m}」应判为握手被断开`);
     }
+  });
+
+  // ---------------- HTTP 路由与守卫（真起一个监听 0 端口的服务） ----------------
+  // 之前 server.js 只有 6% 行覆盖：鉴权、415、413、403 这些「只有服务端能拦」的分支
+  // 全靠人眼看代码。这里用真实请求打一遍，改动一破就会红。
+  {
+    const srvMod = require('../src/server');
+    const UI_TOKEN = 'test-ui-token-' + Math.random().toString(36).slice(2, 10);
+    let srv = null;
+    let base = '';
+    try {
+      srv = await srvMod.start(0, {
+        uiAuth: true,
+        uiToken: UI_TOKEN,
+        crashGuard: false,
+        maintenance: false,
+        warmup: false,
+        threadstat: false,
+      });
+      base = `http://127.0.0.1:${srv.address().port}`;
+    } catch (e) {
+      // 端口起不来（比如沙箱限制）就跳过这一段，不要连累其它用例
+      console.log(`  ⚠ HTTP 用例跳过：${e.message}`);
+      srv = null;
+    }
+    if (srv) {
+      const req = (p, init = {}, token = null) => fetch(base + p, {
+        ...init,
+        headers: {
+          ...(init.headers || {}),
+          ...(token ? { 'X-Wempkg-Ui': token } : {}),
+        },
+      });
+
+      await testAsync('HTTP：/api/ping 不需要口令，带 nonce 才回 HMAC 证明', async () => {
+        const r1 = await req('/api/ping');
+        assert.strictEqual(r1.status, 200);
+        const j1 = await r1.json();
+        assert.deepStrictEqual(j1, { ok: true }, '不带 nonce 时不能吐任何额外信息');
+
+        const r2 = await req('/api/ping?nonce=abc123');
+        const j2 = await r2.json();
+        assert.strictEqual(j2.ok, true);
+        assert.strictEqual(j2.nonce, 'abc123');
+        assert.ok(/^[0-9a-f]{32,}$/i.test(String(j2.proof || '')), '带 nonce 必须给 HMAC proof');
+
+        const r3 = await req('/api/ping?nonce=abc123');
+        assert.strictEqual((await r3.json()).proof, j2.proof, '同一 nonce 的 proof 必须稳定');
+      });
+
+      await testAsync('HTTP：开了本机鉴权后，其它接口没带口令一律 401', async () => {
+        const r = await req('/api/settings');
+        assert.strictEqual(r.status, 401, `期望 401，实际 ${r.status}`);
+        assert.ok(/口令/.test((await r.json()).error || ''));
+      });
+
+      await testAsync('HTTP：带对口令（头或 query）能读设置', async () => {
+        const r = await req('/api/settings', {}, UI_TOKEN);
+        assert.strictEqual(r.status, 200);
+        const j = await r.json();
+        assert.ok(j && typeof j === 'object', '设置必须是对象');
+        assert.ok(!/:\/\/[^/]*:[^/@]+@/.test(JSON.stringify(j)), '代理密码必须已打码出场');
+        const r2 = await req(`/api/settings?token=${encodeURIComponent(UI_TOKEN)}`);
+        assert.strictEqual(r2.status, 200, 'query 里的 token 也要认（App 用它拉首次设置）');
+      });
+
+      await testAsync('HTTP：跨站写请求 403（同机恶意网页不能关任务、改设置）', async () => {
+        const r = await req('/api/settings', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Origin: 'https://evil.example' },
+          body: '{}',
+        }, UI_TOKEN);
+        assert.strictEqual(r.status, 403, `期望 403，实际 ${r.status}`);
+        assert.ok(/跨站/.test((await r.json()).error || ''));
+
+        const r2 = await req('/api/settings', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'Sec-Fetch-Site': 'cross-site' },
+          body: '{}',
+        }, UI_TOKEN);
+        assert.strictEqual(r2.status, 403, 'Sec-Fetch-Site 也要拦');
+      });
+
+      await testAsync('HTTP：写请求不是 application/json 时 415（简单请求不触发预检，只能靠服务端）', async () => {
+        const r = await req('/api/settings', {
+          method: 'POST',
+          headers: { 'Content-Type': 'text/plain' },
+          body: '{"proxy":""}',
+        }, UI_TOKEN);
+        assert.strictEqual(r.status, 415, `期望 415，实际 ${r.status}`);
+      });
+
+      await testAsync('HTTP：请求体超过 2 MB 回 413，而不是把内存吃满', async () => {
+        const big = JSON.stringify({ pad: 'x'.repeat(3 * 1024 * 1024) });
+        const r = await req('/api/settings', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: big,
+        }, UI_TOKEN);
+        assert.strictEqual(r.status, 413, `期望 413，实际 ${r.status}`);
+      });
+
+      await testAsync('HTTP：非法 JSON 回 400，不是 500', async () => {
+        const r = await req('/api/settings', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: '{"proxy":',
+        }, UI_TOKEN);
+        assert.strictEqual(r.status, 400, `期望 400，实际 ${r.status}`);
+        assert.ok(/JSON/.test((await r.json()).error || ''));
+      });
+
+      await testAsync('HTTP：未知 /api 路径回 404 JSON，根路径提示界面已下线', async () => {
+        const r = await req('/api/definitely-not-a-route', {}, UI_TOKEN);
+        assert.strictEqual(r.status, 404);
+        const j = await r.json();
+        assert.ok(j.error);
+        const r2 = await req('/', {}, UI_TOKEN);
+        assert.strictEqual(r2.status, 404, '根路径不再提供网页界面');
+      });
+
+      await testAsync('HTTP：路径参数不当会拼进文件路径，必须被 guard 挡在 400', async () => {
+        // /api/item?id=../evil 会被拼进缓存目录；/api/jobs 的 id 会拼进 downloads/js-<id>。
+        // 两条都必须在「碰业务/起下载中心」之前就拒掉。
+        const r1 = await req('/api/item?id=' + encodeURIComponent('../../etc/passwd'), {}, UI_TOKEN);
+        assert.strictEqual(r1.status, 400, `期望 400，实际 ${r1.status}`);
+
+        const r2 = await req('/api/jobs', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id: '../evil' }),
+        }, UI_TOKEN);
+        assert.strictEqual(r2.status, 400, `期望 400，实际 ${r2.status}`);
+        assert.ok(/id|数字/.test((await r2.json()).error || ''));
+      });
+
+      await testAsync('HTTP：批量删成品只认 outputDir 下的 .mpkg，越界与不存在走 207 分项报告', async () => {
+        const r = await req('/api/outputs/delete', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ names: ['../evil.mpkg', 'nope.mpkg', 'notpkg.txt'] }),
+        }, UI_TOKEN);
+        assert.strictEqual(r.status, 207, `部分失败要回 207，实际 ${r.status}`);
+        const j = await r.json();
+        assert.strictEqual(j.ok, false);
+        assert.strictEqual(j.deleted.length, 0, '一个都不该删掉');
+        const reasons = j.failed.map((f) => f.error).join('｜');
+        assert.ok(/只能删除 mpkg 成品/.test(reasons), `非 mpkg 要单独说明：${reasons}`);
+        assert.ok(/不存在/.test(reasons), `未命中的文件要报不存在：${reasons}`);
+      });
+
+      srv.close();
+      // close() 不关 keep-alive 连接，销毁一下免得测试进程挂着不退
+      srv.closeAllConnections && srv.closeAllConnections();
+    }
+  }
+
+  // ---------------- 进程级兜底（crashguard） ----------------
+  await testAsync('crashguard：未处理的 rejection 只记录、不杀进程（libnode 一个进程只能起一次 node）', async () => {
+    const { execFileSync } = require('child_process');
+    const dir = tmp('crash');
+    const logPath = path.join(dir, 'crash.log');
+    const script = `
+      const crashguard = require(${JSON.stringify(path.join(__dirname, '..', 'src', 'crashguard.js'))});
+      crashguard.install({ logPath: ${JSON.stringify(logPath)}, logger: () => {} });
+      Promise.reject(new Error('模拟没人 await 的失败'));
+      setTimeout(() => {
+        const st = crashguard.stats();
+        console.log(JSON.stringify({ alive: true, rejections: st.rejections }));
+      }, 50);
+    `;
+    const out = execFileSync(process.execPath, ['-e', script], { encoding: 'utf8', timeout: 20000 });
+    const r = JSON.parse(out.trim().split('\n').pop());
+    assert.strictEqual(r.alive, true, '异常后进程必须还活着');
+    assert.strictEqual(r.rejections, 1);
+    const log = fs.readFileSync(logPath, 'utf8');
+    assert.ok(/未处理的 Promise 拒绝/.test(log), `日志里要有归因：${log.slice(0, 200)}`);
+    assert.ok(/模拟没人 await 的失败/.test(log));
+  });
+
+  await testAsync('crashguard：未捕获异常先落盘并继续；一分钟内连抛三次判定崩溃环才退出', async () => {
+    const { execFileSync } = require('child_process');
+    const dir = tmp('crash2');
+    const logPath = path.join(dir, 'crash.log');
+
+    const single = `
+      const crashguard = require(${JSON.stringify(path.join(__dirname, '..', 'src', 'crashguard.js'))});
+      crashguard.install({ logPath: ${JSON.stringify(logPath)}, logger: () => {} });
+      setTimeout(() => { throw new Error('模拟回调里抛的异常'); }, 10);
+      setTimeout(() => console.log(JSON.stringify({ alive: true, stats: crashguard.stats() })), 120);
+    `;
+    const out1 = execFileSync(process.execPath, ['-e', single], { encoding: 'utf8', timeout: 20000 });
+    const r1 = JSON.parse(out1.trim().split('\n').pop());
+    assert.strictEqual(r1.alive, true, '单次异常不应该把进程带走');
+    assert.strictEqual(r1.stats.exceptions, 1);
+    assert.ok(/未捕获异常/.test(fs.readFileSync(logPath, 'utf8')));
+
+    // 崩溃环：同一分钟里连抛三次 → 主动退出 70
+    const loop = `
+      const crashguard = require(${JSON.stringify(path.join(__dirname, '..', 'src', 'crashguard.js'))});
+      crashguard.install({ logPath: ${JSON.stringify(path.join(dir, 'loop.log'))}, logger: () => {} });
+      let n = 0;
+      const boom = () => { n++; setTimeout(() => { throw new Error('崩溃环 ' + n); }, 5); };
+      boom(); boom(); boom();
+      setTimeout(() => console.log(JSON.stringify({ stillAlive: true })), 400);
+    `;
+    let code = 0;
+    let out2 = '';
+    try {
+      out2 = execFileSync(process.execPath, ['-e', loop], { encoding: 'utf8', timeout: 20000 });
+    } catch (e) {
+      code = e.status;
+      out2 = String(e.stdout || '');
+    }
+    assert.strictEqual(code, 70, `崩溃环必须以 70 退出，实际 code=${code}`);
+    assert.ok(!/stillAlive/.test(out2), '判定崩溃环后不应该继续处理后续回调');
   });
 
   // 解码线程是 unref 的，但显式收掉更干净（也避免 CI 上留下 2 条线程的告警）
