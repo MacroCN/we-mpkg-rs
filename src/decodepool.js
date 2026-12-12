@@ -122,6 +122,7 @@ function start() {
 const decodeTids = new Set();
 
 function dropWorker(slot, err) {
+  if (slot && slot.tid) decodeTids.delete(slot.tid);
   const i = workers.indexOf(slot);
   if (i >= 0) workers.splice(i, 1);
   stats.workers = workers.length;

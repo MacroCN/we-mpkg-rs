@@ -36,11 +36,17 @@ function withFamily(opts) {
 }
 
 /** TLS 握手阶段被断开（典型就是上面那个 IPv6 黑洞 / MTU 过大 / 加速器没接管） */
-const TLS_DROP_RE = /secure TLS connection was established|EPROTO|SSL routines|wrong version number|packet length too long/i;
+const TLS_DROP_RE = /secure TLS connection was established|EPROTO|wrong version number|packet length too long/i;
+/**
+ * 证书类错误长得像 TLS 问题，但和「握手被断开」是两回事：
+ * 证书过期/域名不匹配/自签要提示换证书，不能被我们解释成「加速器没接管」。
+ */
+const CERT_RE = /certificate|CERT_|self[- ]signed|unable to verify|altnames|handshake failure/i;
 
 function isTlsHandshakeDrop(e) {
   const msg = String((e && e.message) || e || '');
+  if (CERT_RE.test(msg)) return false;
   return TLS_DROP_RE.test(msg);
 }
 
-module.exports = { family, withFamily, isTlsHandshakeDrop, TLS_DROP_RE };
+module.exports = { family, withFamily, isTlsHandshakeDrop, TLS_DROP_RE, CERT_RE };

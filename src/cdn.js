@@ -970,5 +970,6 @@ module.exports = {
   loadCached: readRankingFile, releaseIdleSockets,
   networkInfo, matchesCurrentNetwork, healthSnapshot, maskIp,
   recordSuccess,
+  isRuntimeFailed,
   ServerPicker,
 };

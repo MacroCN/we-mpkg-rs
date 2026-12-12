@@ -691,7 +691,12 @@ const manifestMemo = new Map(); // id -> { manifestId, file, servers, at }
 function memoGet(id, manifestId) {
   const m = manifestMemo.get(String(id));
   if (!m) return null;
-  if (Date.now() - m.at > MANIFEST_MEMO_TTL_MS || String(m.manifestId) !== String(manifestId)) {
+  const stale = Date.now() - m.at > MANIFEST_MEMO_TTL_MS
+    || String(m.manifestId) !== String(manifestId)
+    // 换了网络（Wi-Fi ↔ 5G ↔ 加速器开关）就必须重新测速：节点排序是「按网络」的，
+    // 拿上一条网络的节点列表去连，轻则慢、重则全部超时
+    || String(m.net || '') !== String(netKey());
+  if (stale) {
     manifestMemo.delete(String(id));
     return null;
   }
@@ -701,8 +706,13 @@ function memoGet(id, manifestId) {
 function memoPut(id, manifestId, file, servers) {
   const key = String(id);
   manifestMemo.delete(key);
-  manifestMemo.set(key, { manifestId: String(manifestId), file, servers, at: Date.now() });
+  manifestMemo.set(key, { manifestId: String(manifestId), file, servers, net: netKey(), at: Date.now() });
   while (manifestMemo.size > MANIFEST_MEMO_MAX) manifestMemo.delete(manifestMemo.keys().next().value);
+}
+
+/** 当前网络的键（cdn 模块按它隔离测速结果）；拿不到就当空串 */
+function netKey() {
+  try { return String(require('./cdn').networkInfo().key || ''); } catch { return ''; }
 }
 
 async function prepare(s) {
@@ -766,7 +776,14 @@ async function prepare(s) {
   // 「取服务器 → 取 manifest」：真机上这两步在网络不好时要 7~20 秒，
   // 播放器等不到首字节就会直接判「播放失败」——重启能好，但体验很差。
   // 这里留一份 10 分钟内的 manifest 快照（同一 manifestId 才用），只省请求，不改任何校验。
-  const memo = memoGet(s.id, manifestId);
+  let memo = memoGet(s.id, manifestId);
+  // 快照里的节点可能是上一轮已经判死的（5 分钟冷却）——不能让它们排在最前面再失败一次
+  if (memo) {
+    const cdnMod = require('./cdn');
+    const alive = memo.servers.filter((x) => x && x.Host && !cdnMod.isRuntimeFailed(x.Host));
+    if (!alive.length) memo = null;
+    else memo.servers = alive;
+  }
   let servers;
   let file;
   if (memo) {

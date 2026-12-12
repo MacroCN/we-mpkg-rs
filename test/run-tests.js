@@ -5435,6 +5435,24 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     }
   });
 
+  test('TLS 错误分类：证书问题不能算「握手被断开」（否则会把人引到加速器/MTU 上）', () => {
+    const netpref = require('../src/netpref');
+    const errors = require('../src/errors');
+    const cert = new Error('error:0A000086:SSL routines::certificate verify failed');
+    assert.ok(!netpref.isTlsHandshakeDrop(cert), '证书错误不该判成握手被断开');
+    const certMsg = errors.humanizeMessage(cert);
+    assert.ok(/证书/.test(certMsg), `证书错误要有证书相关文案：${certMsg}`);
+    assert.ok(!/握手被中断|MTU/.test(certMsg), `证书错误不能套用「握手被中断 / MTU」那套解释：${certMsg}`);
+    for (const m of ['self signed certificate', 'Hostname/IP does not match certificate altnames', 'unable to verify the first certificate']) {
+      assert.ok(!netpref.isTlsHandshakeDrop(new Error(m)), `「${m}」属于证书问题`);
+    }
+    // 真正的握手类问题照旧
+    for (const m of ['EPROTO wrong version number', 'packet length too long',
+      'Client network socket disconnected before secure TLS connection was established']) {
+      assert.ok(netpref.isTlsHandshakeDrop(new Error(m)), `「${m}」应判为握手被断开`);
+    }
+  });
+
   // 解码线程是 unref 的，但显式收掉更干净（也避免 CI 上留下 2 条线程的告警）
   try { require('../src/decodepool').shutdown(); } catch { /* 没有就算了 */ }
 
