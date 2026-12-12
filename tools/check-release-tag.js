@@ -108,6 +108,9 @@ if (tagSha) {
       errors.push(`${tag} 不在 origin/${wantBranch} 线上（正式 tag 只能从 main 打，beta tag 只能从 beta 打）`);
     }
   }
+} else if (strict) {
+  // CI 模式下 tag 必须已经存在：手动触发填错 tag 时，宁可现在红，也别在 checkout 阶段再绕一圈
+  errors.push(`CI 模式下 ${tag} 必须已经推送到远端`);
 } else {
   warnings.push(`${tag} 本地还不存在，按「打 tag 前预检」处理（只校验版本号）`);
 }

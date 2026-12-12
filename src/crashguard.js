@@ -26,6 +26,8 @@ const FATAL_LIMIT = 3;                // 一分钟内 3 次未捕获异常 → �
 
 let installed = false;
 let state = null;
+/** 装上的监听器引用：__reset 要在测试里摘干净，否则重复 install 会让每个错误被记两遍 */
+let handlers = null;
 
 function defaultState(opts) {
   return {
@@ -110,16 +112,16 @@ function install(opts = {}) {
   installed = true;
   state = defaultState(opts);
 
-  process.on('unhandledRejection', (reason) => {
+  const onRejection = (reason) => {
     const st = state;
     if (!st) return;
     st.rejections++;
     st.lastAt = Date.now();
     st.lastError = describe(reason).message;
     writeRecord(st, '未处理的 Promise 拒绝', describe(reason), '已忽略并继续运行');
-  });
+  };
 
-  process.on('uncaughtException', (err, origin) => {
+  const onException = (err, origin) => {
     const st = state;
     if (!st) return;
     st.exceptions++;
@@ -143,7 +145,11 @@ function install(opts = {}) {
       try { if (st.onFatal) st.onFatal(err); } catch { /* ignore */ }
       st.exit(70);
     }
-  });
+  };
+
+  process.on('unhandledRejection', onRejection);
+  process.on('uncaughtException', onException);
+  handlers = { onRejection, onException };
 
   return api;
 }
@@ -163,8 +169,13 @@ const api = {
       logPath: state.logPath,
     };
   },
-  /** 只在测试里用：把开关复位，允许重新 install */
+  /** 只在测试里用：把开关复位，允许重新 install（监听器一并摘下，避免计数翻倍） */
   __reset() {
+    if (handlers) {
+      process.removeListener('unhandledRejection', handlers.onRejection);
+      process.removeListener('uncaughtException', handlers.onException);
+      handlers = null;
+    }
     installed = false;
     state = null;
   },

@@ -409,8 +409,13 @@ function isForceRaw(url) {
   return /(?:^|[?&])raw=1(?:&|$)/.test(String(url || ''));
 }
 
-/** 单条 Range 头：实现在 src/range.js（与成品下载共用同一套语义） */
+/**
+ * 单条 Range 头：实现在 src/range.js（与成品下载共用同一套语义）。
+ * 注意「没带 Range」和「Range 写错」必须分开：前者要整份 200，后者才 416。
+ * src/range.js 两者都回 null，所以这里以 header 是否存在来区分。
+ */
 function parseRange(header, size) {
+  if (!header) return null;
   return require('./range').parseRange(header, size) || 'bad';
 }
 

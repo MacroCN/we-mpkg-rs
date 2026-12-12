@@ -58,12 +58,13 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      # 拦住「从 beta 打正式 tag」「版本号倒退」这类只能事后补救的错误：
-      # 校验失败时还没开始构建，删 tag 的成本几乎为零。
+      # 拦住「版本号倒退」这类只能事后补救的错误：失败时还没开始构建，删 tag 成本几乎为零。
+      # 不加 --strict：tag 触发的 checkout 里 origin/main 不一定存在，缺远端信息只告警，
+      # 「tag 是不是从对的线上打的」仍由本地 npm run check:release 负责，别让发版卡在这。
       - name: Check release discipline
         run: |
           tag="${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
-          node tools/check-release-tag.js "$tag" --strict
+          node tools/check-release-tag.js "$tag"
 
       - name: Resolve version
         run: |

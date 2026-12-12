@@ -82,4 +82,4 @@ jobs:
       # 阈值是「当前水平」而不是目标：只要求别往下掉，涨上去之后再手动抬。
       - name: 覆盖率门禁（src/ 行覆盖不得低于 56%）
         if: matrix.node == '24'
-        run: node tools/coverage.js --min 56
+        run: node tools/coverage.js --min 57

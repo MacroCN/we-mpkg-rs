@@ -699,13 +699,6 @@ function sameOriginRequest(req) {
 }
 
 /**
- * 解析单条 Range。返回：
- *  - null           语法不认识 / 有多区间 → 忽略 Range，按 200 整份发（RFC 允许）
- *  - {unsatisfiable} 语法对但区间越界 → 416
- *  - {start, end}    可满足的闭区间
- * 多区间（a-b,c-d）不做 multipart：断点续传用不上，硬拼反而容易出错，直接整份发。
- */
-/**
  * 成品下载：支持 Range，大 .mpkg 断了能接着下。
  * If-Range 用 ETag（大小 + mtime）比对，文件被重打过就整份重发，
  * 避免把两代字节拼成一个看似完整、实际校验不过的包。

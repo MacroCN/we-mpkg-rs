@@ -5740,6 +5740,22 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     assert.ok(!/stillAlive/.test(out2), '判定崩溃环后不应该继续处理后续回调');
   });
 
+  await testAsync('crashguard：__reset 后重新安装不会把同一个错误记两遍', async () => {
+    const cg = require('../src/crashguard');
+    const logPath = path.join(os.tmpdir(), `crash-reset-${process.pid}.log`);
+    try { fs.rmSync(logPath, { force: true }); } catch { /* ignore */ }
+    cg.__reset();
+    cg.install({ logPath, logger: () => {}, exit: () => {} });
+    process.emit('uncaughtException', new Error('reset-a'));
+    assert.strictEqual(cg.stats().exceptions, 1, '第一次安装应计一次');
+    cg.__reset();
+    cg.install({ logPath, logger: () => {}, exit: () => {} });
+    process.emit('uncaughtException', new Error('reset-b'));
+    assert.strictEqual(cg.stats().exceptions, 1, '__reset 要摘掉旧监听器，否则这里会变成 2');
+    cg.__reset();
+    try { fs.rmSync(logPath, { force: true }); } catch { /* ignore */ }
+  });
+
   // ---------------- 后台重活闸门 ----------------
   await testAsync('后台闸门：一次只放行一件、FIFO、出错不影响后续、卡死会被强制放行', async () => {
     const { Gate } = require('../src/bggate');
@@ -5857,6 +5873,12 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     // 不带 Range：两侧都当作整份发送
     assert.strictEqual(parseRange(undefined, 26), null);
     assert.strictEqual(parseRangeStrict('', 26).reason, 'empty');
+    // 播放侧包装必须把「没带」和「写错」分开，否则每个普通 GET 都会被 416 掉
+    const vp = require('../src/videoplay');
+    assert.strictEqual(vp.parseRange(undefined, 100), null, '没带 Range 要整份 200，不能判 bad');
+    assert.strictEqual(vp.parseRange('', 100), null, '空字符串同理');
+    assert.strictEqual(vp.parseRange('bytes=abc', 100), 'bad', '真正写错的才 416');
+    assert.deepStrictEqual(vp.parseRange('bytes=0-', 100).end, 99);
     // 默认档位（不传 opts）等价于播放档位
     assert.deepStrictEqual(parseRange('bytes=26-', 26), { start: 25, end: 25, partial: true });
     assert.deepStrictEqual(parseRange('bytes=0-1,3-4', 26), { start: 0, end: 1, partial: true });

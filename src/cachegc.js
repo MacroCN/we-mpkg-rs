@@ -266,8 +266,10 @@ async function pruneLogs(logDir, opts = {}) {
       const fh = await fsp.open(f.abs, 'r');
       let buf;
       try {
-        buf = Buffer.alloc(keep);
-        await fh.read(buf, 0, keep, start);
+        // 用实际读到的字节数：文件可能刚被别处截短，按 keep 全量回写会带一串 NUL
+        const alloc = Buffer.alloc(keep);
+        const { bytesRead } = await fh.read(alloc, 0, keep, start);
+        buf = alloc.subarray(0, bytesRead);
       } finally {
         await fh.close().catch(() => {});
       }
