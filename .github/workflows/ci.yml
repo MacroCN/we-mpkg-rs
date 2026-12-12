@@ -20,14 +20,20 @@ concurrency:
 
 jobs:
   selfcheck:
-    name: 离线自检
+    name: 离线自检（node ${{ matrix.node }}）
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # 18 = 真机 libnode 的版本（18.20.4，且没有 ICU）；24 = 开发机/CI 的默认版本。
+        # 只在 24 上跑会漏掉「用到了新版本才有的 API」「和小 ICU 相关的行为差异」这类问题。
+        node: ['18', '24']
     steps:
       - uses: actions/checkout@v7
 
       - uses: actions/setup-node@v7
         with:
-          node-version: '24'
+          node-version: ${{ matrix.node }}
           cache: npm
 
       # 纹理转换用例要求 bin/rust-tex 存在（仓库里不提交二进制），先编一份
@@ -63,5 +69,17 @@ jobs:
       - name: npm audit（只报告）
         run: npm audit --omit=dev || true
 
+      # 类型检查：只覆盖 9 个热路径模块（tsconfig.json 里逐个列），逐文件 // @ts-check 打开。
+      # 3.2.27 那轮修的 bug 里有一半是「字段名/常量手写对不上」，这类问题用例很难覆盖全，
+      # 类型检查是唯一能在提交前拦住的手段。
+      - name: Type check（checkJs，热路径模块）
+        run: npm run typecheck
+
       - name: npm test
         run: npm test
+
+      # 覆盖率门禁只在一个版本上跑（结果与 Node 版本无关，跑两遍浪费时间）。
+      # 阈值是「当前水平」而不是目标：只要求别往下掉，涨上去之后再手动抬。
+      - name: 覆盖率门禁（src/ 行覆盖不得低于 56%）
+        if: matrix.node == '24'
+        run: node tools/coverage.js --min 57

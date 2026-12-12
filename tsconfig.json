@@ -1,0 +1,47 @@
+{
+  // 只在「最容易出静默错误」的模块上开 JS 类型检查。
+  //
+  // 起因：3.2.27 那轮修掉的 4 个 bug（kind 字段回传时丢了、decodeTids 只增不减、
+  // 'zs' 与 'zsv' 比错、快照没带网络键）都是「字段名/常量手写对不上」，
+  // 人眼复查很难拦住，类型检查能拦住其中一大半。
+  //
+  // 刻意不全量开：老模块没有 JSDoc，全开会瞬间几千条噪音，谁都不会看。
+  // 这里是「新写的、或者改过多次的热路径」，先让它们干净，再逐步扩。
+  "compilerOptions": {
+    "allowJs": true,
+    "checkJs": false,
+    // 逐个文件用 // @ts-check 打开：checkJs:true 会连带把 import 进来的老模块一起查，噪音不可控
+    
+    "noEmit": true,
+    "target": "ES2022",
+    "lib": ["ES2022"],
+    "module": "commonjs",
+    "moduleResolution": "node",
+    "skipLibCheck": true,
+    // package.json / filters-snapshot.json 是用 require 读的，类型检查需要它
+    "resolveJsonModule": true,
+    "strict": false,
+    "noImplicitAny": false,
+    "forceConsistentCasingInFileNames": true,
+    "types": ["node"]
+  },
+  "files": [
+    "types/globals.d.ts",
+    "src/guard.js",
+    "src/netpref.js",
+    "src/diag.js",
+    "src/memo.js",
+    "src/range.js",
+    "src/cachegc.js",
+    "src/crashguard.js",
+    "src/workshop.js",
+    "src/dlhub.js",
+    "src/bggate.js",
+    "src/freeze.js",
+    "src/lzma.js",
+    "src/vzip.js",
+    "src/vzstd.js",
+    "src/chunkfetch.js",
+    "src/decodepool.js"
+  ]
+}

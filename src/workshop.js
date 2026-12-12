@@ -1,3 +1,4 @@
+// @ts-check
 'use strict';
 /**
  * 创意工坊检索：
@@ -10,6 +11,7 @@ const path = require('path');
 const net = require('./net');
 const { config } = require('./config');
 const { warnOnce } = require('./warn');
+const { Memo } = require('./memo');
 
 const APP_ID = config.APP_ID;
 
@@ -327,17 +329,40 @@ async function getItemDetail(id, opts = {}) {
   // id 会被拼进社区页 URL，只接受纯数字
   id = require('./guard').assertItemId(id);
   await ensureWebLogin();
+  const scope = !net.hasLoginCookie() ? 'anon' : 'account';
+  const key = JSON.stringify([
+    scope,
+    scope === 'account' ? net.loginCookieFingerprint() : '',
+    id,
+    !!opts.strict,   // strict 会抛错，不能和懒加载那次的结果混用
+  ]);
+  const r = await detailMemo.run(key, () => getItemDetailUncached(id, opts));
+  const out = Object.assign({}, r.value);
+  // 两路都失败时这里只剩一个「壁纸 <id>」的空壳：别把它缓存 4 分钟，
+  // 否则用户重试一次也还是空壳（网络恢复后要能立刻成功）。
+  const thin = !out.fileSize && !out.timeUpdated && !out.timeCreated;
+  if (thin && r.state === 'miss') detailMemo.delete(key);
+  if (r.state !== 'miss') out.cached = r.state;
+  return out;
+}
+
+/** 真正去抓的那一层（不含缓存）；id 已由 getItemDetail 归一化 */
+async function getItemDetailUncached(id, opts = {}) {
   // 基础数据（Web API）和详情页 HTML 互不依赖，串行跑等于白等一次跨境请求：
   // HTML 那路在国内 5–10 秒是常态。两路各自兜底，失败语义与串行版本一致。
-  const [baseRes, htmlRes] = await Promise.all([
+  const htmlCooling = Date.now() < htmlCooldownUntil;
+  /** @type {[any, any]} 两路各自 {ok, ...}，形状不同，narrowing 交给下面的 if */
+  const [baseRes, htmlRes] = /** @type {any} */ (await Promise.all([
     getFileDetails([id]).then((list) => ({ ok: true, list }), (e) => ({ ok: false, e })),
-    net.getText(`https://steamcommunity.com/sharedfiles/filedetails/?id=${id}`, {
-      timeout: 12000,
-      totalTimeout: 20_000,
-      retries: 0,
-      headers: { Cookie: net.steamCookie(), 'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8' },
-    }).then((text) => ({ ok: true, text }), (e) => ({ ok: false, e })),
-  ]);
+    htmlCooling
+      ? Promise.resolve({ ok: false, e: Object.assign(new Error('社区页 429 冷却中，先用基础数据'), { cooling: true }) })
+      : net.getText(`https://steamcommunity.com/sharedfiles/filedetails/?id=${id}`, {
+        timeout: 12000,
+        totalTimeout: 20_000,
+        retries: 0,
+        headers: { Cookie: net.steamCookie(), 'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8' },
+      }).then((text) => ({ ok: true, text }), (e) => ({ ok: false, e })),
+  ]));
 
   let base = null;
   let baseFailed = false;
@@ -351,6 +376,11 @@ async function getItemDetail(id, opts = {}) {
   let html = '';
   if (htmlRes.ok) {
     html = htmlRes.text;
+  } else if (isRateLimited(htmlRes.e)) {
+    htmlCooldownUntil = Date.now() + DETAIL_429_COOLDOWN_MS;
+    console.log(`  工坊详情页被限流（HTTP 429），${DETAIL_429_COOLDOWN_MS / 1000} s 内只用基础数据`);
+  } else if (htmlRes.e && htmlRes.e.cooling) {
+    // 冷却期内是我们自己主动不拉 HTML，不是抓取失败，别打告警污染日志
   } else {
     // 国内网络常失败；基础数据还在时只是少了描述/作者，留一行便于区分「没抓到」和「条目不存在」
     warnOnce('workshop.detail.html', '工坊详情页 HTML 拉取失败，改用基础信息', htmlRes.e);
@@ -437,6 +467,8 @@ async function ensureWebLogin(onLog) {
 function resetWebLogin() {
   loginChecked = false;
   net.setLoginCookie('');
+  clearBrowseCache();   // 换号后旧号的浏览结果不能留给新号
+  clearDetailCache();   // 详情同理（含 429 冷却，新号重新开始）
 }
 
 /**
@@ -647,11 +679,63 @@ async function browseOne(merged) {
   return out;
 }
 
-/** 统一入口
- *  opts: { search, sort, tags, groups, page, perPage, pages, days }
+/**
+ * 浏览结果缓存。
+ *
+ * 界面下拉刷新、切标签、来回翻页都会打同一条 URL，而一次抓取是跨境请求，
+ * 真机冷启 2.4 s、热态 1 s 出头，全花在这上面。缓存策略：
+ *   - 90 秒内直接复用（用户连点刷新不重复抓）；
+ *   - 90 秒~10 分钟内先回旧结果（界面立刻有内容），后台刷新；
+ *   - 同 key 并发只发一次真实请求（单飞），避免「狂点刷新打出十条请求被风控」。
+ *
+ * key 里带上 scope（账号/匿名）与登录 cookie 的账号指纹：换号之后不能拿到上一个号的结果。
+ */
+const BROWSE_TTL_MS = 90 * 1000;
+const BROWSE_STALE_MS = 10 * 60 * 1000;
+const browseMemo = new Memo({ ttlMs: BROWSE_TTL_MS, staleMs: BROWSE_STALE_MS, max: 24 });
+
+/** 换账号 / 退出登录时清掉：旧号能看到的私密内容不该留给新号 */
+function clearBrowseCache() {
+  browseMemo.clear();
+}
+
+/**
+ * 详情缓存 + 社区页 429 冷却。
+ *
+ * 详情页 HTML 是跨境请求（国内 5–10 s），而界面从任务卡片回详情、来回点同一条会反复打同一 id；
+ * 诊断包里出现过同一批 id 连续 HTTP 429 —— Steam 对 /sharedfiles/filedetails 有频控。
+ *   - 同一 id 4 分钟内直接复用（工坊详情变化很慢，4 分钟足够）；
+ *   - HTML 撞到 429 后 60 秒内干脆不拉 HTML，只回 Web API 的基础数据：
+ *     界面照样能打开，也不去加剧封禁。
+ * 429 之外的失败（超时、断网）不进冷却，下一次照常重试。
+ */
+const DETAIL_TTL_MS = 4 * 60 * 1000;
+const DETAIL_429_COOLDOWN_MS = 60 * 1000;
+const detailMemo = new Memo({ ttlMs: DETAIL_TTL_MS, staleMs: 0, max: 32 });
+let htmlCooldownUntil = 0;
+
+function clearDetailCache() {
+  detailMemo.clear();
+  htmlCooldownUntil = 0;
+}
+
+function isRateLimited(e) {
+  const msg = e && (e.message || e.error) ? String(e.message || e.error) : String(e || '');
+  return /\b429\b/.test(msg) || (e && e.statusCode === 429);
+}
+
+/**
+ * 统一入口
+ *  opts: { search, sort, tags, groups, page, perPage, pages, days, anon, onLog }
  *  tags   = 旧参数，等价于「所有标签同属一个分组」（全 AND，保留兼容）
  *  groups = [{ name, tags: [] }]，按官方语义解释：组内「或」、组间「与」、空组不过滤
  *  pages  = 一次连续抓多少页（合并去重后返回），用于对齐客户端「一直往下滚」的效果
+ *
+ *  返回值多一个 `cached`：'hit' 表示复用的新鲜结果，'stale' 表示先给的旧结果（后台在刷新）。
+ */
+/**
+ * @param {{search?:string, sort?:string, tags?:string[], groups?:any, page?:number,
+ *   perPage?:number, pages?:number, days?:number, anon?:boolean, onLog?:Function}} [opts]
  */
 async function browse(opts = {}) {
   const merged = Object.assign({ search: '', sort: 'trend', tags: [], groups: null, page: 1, perPage: 30, pages: 1, days: 0 }, opts);
@@ -660,6 +744,22 @@ async function browse(opts = {}) {
   if (!merged.anon) await ensureWebLogin(merged.onLog);
   const scope = merged.anon || !net.hasLoginCookie() ? 'anon' : 'account';
 
+  const key = JSON.stringify([
+    scope,
+    scope === 'account' ? net.loginCookieFingerprint() : '',
+    merged.search || '', merged.sort || '', merged.page || 1, merged.perPage || 30,
+    merged.pages || 1, merged.days || 0,
+    merged.tags || [], merged.groups || null,
+  ]);
+
+  const r = await browseMemo.run(key, () => browseUncached(merged));
+  const out = Object.assign({}, r.value);
+  if (r.state !== 'miss') out.cached = r.state;
+  return out;
+}
+
+/** 真正去抓的那一层（不含缓存） */
+async function browseUncached(merged) {
   const { combos, truncated } = expandTagGroups(merged.groups);
   const notes = [];
   if (truncated) notes.push(`同组勾选过多（超过 ${MAX_TAG_COMBOS} 种组合），已改为每组只取第一个标签`);
@@ -668,7 +768,7 @@ async function browse(opts = {}) {
     // 只有一个组合：就是纯交集，走原来的整段连续翻页
     const tags = merged.groups ? combos[0] : merged.tags;
     const out = await browseOne(Object.assign({}, merged, { tags }));
-    out.scope = scope; // 让前端明确显示这次抓到的是「账号范围」还是「匿名范围」
+    out.scope = merged.anon || !net.hasLoginCookie() ? 'anon' : 'account'; // 让前端明确显示这次抓到的是「账号范围」还是「匿名范围」
     if (notes.length) out.warning = [out.warning, notes.join('；')].filter(Boolean).join(' · ');
     return out;
   }
@@ -710,7 +810,7 @@ async function browse(opts = {}) {
     pageStart,
     pageEnd,
     pagesFetched: 1,
-    scope,
+    scope: merged.anon || !net.hasLoginCookie() ? 'anon' : 'account',
     unionCombos: combos.length,
     warning: [`已按官方「组内或 / 组间与」合并 ${combos.length} 个筛选组合`, ...notes, warning]
       .filter(Boolean).join(' · '),
@@ -989,6 +1089,7 @@ function extractFilterGroups(html) {
 
 
 module.exports = {
+  clearBrowseCache,
   APP_ID,
   POPULAR_TAGS,
   MAX_DEEP_PAGES,

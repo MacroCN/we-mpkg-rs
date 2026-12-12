@@ -63,6 +63,41 @@ function tmp(name) {
 }
 
 /**
+ * LZMA 压缩夹具必须由本项目自己负责，绝不能 require('lzma')。
+ *
+ * 'lzma' 只是 steam-user 的传递依赖：npm 通常会把它提升到顶层，测试才「碰巧」跑得通；
+ * 一旦 npm 把它嵌套进 node_modules/steam-user/node_modules/（版本冲突、换包管理器、
+ * 用 pnpm 的严格 node_modules）测试就直接 Cannot find module 'lzma'，
+ * 而生产代码其实一条都不依赖它 —— src 只用 lzma-wasm 与内置 src/lzma.js。
+ * 所以这里用生产同款 lzma-wasm 生成 alone 流，和线上走同一套编解码器。
+ */
+let lzmaWasmMod = null;
+function lzmaWasmForFixture() {
+  if (lzmaWasmMod) return lzmaWasmMod;
+  const mod = require('lzma-wasm');
+  if (typeof mod.initWasmSync === 'function') mod.initWasmSync();
+  lzmaWasmMod = mod;
+  return mod;
+}
+
+/** 压成 .lzma alone 流（5 字节 props + 8 字节原始长度 + 数据），与 Steam VZip 携带的格式一致 */
+function lzmaAlone(plain) {
+  return Buffer.from(lzmaWasmForFixture().compress(plain, { format: 'lzma' }));
+}
+
+/** 拼一个 Steam VZip 块：'VZa' + 4 字节 + props(5) + 数据 + crc32(4) + 尺寸(4) + 'zv' */
+function vzipBlock(plain) {
+  const alone = lzmaAlone(plain);
+  const head = Buffer.alloc(7);
+  head.write('VZa', 0, 'latin1');
+  const tail = Buffer.alloc(10);
+  tail.writeUInt32LE(0, 0);                     // crc32：生产解码不校验这一位
+  tail.writeUInt32LE(alone.readUInt32LE(5), 4); // 解出来的原始长度
+  tail.write('zv', 8, 'latin1');
+  return Buffer.concat([head, alone.subarray(0, 5), alone.subarray(13), tail]);
+}
+
+/**
  * 造一个容器文件（JS 容器实现 3.0.5 已删，这里统一走引擎 pkg-pack）。
  * 返回写好的文件路径；entries 里的路径必须是安全的相对路径。
  */
@@ -2261,7 +2296,11 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
         port,
         path: '/depot/probe',
         agent,
-        lookup: (host, opts, cb) => cb(null, [{ address: '127.0.0.1', family: 4 }]),
+        // Node 18 的 net 只吃 (err, address, family) 这种形式；数组形式是 20 之后才认的，
+        // 直接回数组在 18 上会抛 "Invalid IP address: [ [Object] ]"（CI 的 18 矩阵就是这么抓到的）
+        lookup: (host, opts, cb) => (opts && opts.all
+          ? cb(null, [{ address: '127.0.0.1', family: 4 }])
+          : cb(null, '127.0.0.1', 4)),
       }, (res) => {
         if (!firstSocket) firstSocket = req.socket;
         res.resume();
@@ -3738,7 +3777,7 @@ await testAsync('cachegc：临时目录 / 着色器缓存 / 续转计划 / 日�
   fs.writeFileSync(newManifest, '{}');
   fs.utimesSync(oldManifest, at(40 * DAY), at(40 * DAY));
 
-  const r = cachegc.run({
+  const r = await cachegc.run({
     cacheDir, logDir, logger: () => {},
     tempMaxAgeMs: 3 * DAY, tempKeepNewest: 1,
     itemMaxAgeMs: 30 * DAY, itemKeepNewest: 20,
@@ -5005,22 +5044,10 @@ test('saveToken replace：换账号不继承旧账号名', () => {
   });
 
   await testAsync('VZip（LZMA）分块：自建解码器与 steam-user 的结果逐字节一致', async () => {
-    const lzma = require('lzma');
     const chunkfetch = require('../src/chunkfetch');
     const raw = Buffer.concat([Buffer.from(Array.from({ length: 200000 }, (_, i) => (i * 37) % 251)),
       Buffer.alloc(12345, 7)]);
-    const alone = await new Promise((res, rej) => lzma.compress(raw, 5, (o, e) => (e ? rej(e) : res(Buffer.from(o)))));
-    // 拼成一个 Steam VZip 容器：'VZa' + 4 字节 + props(5) + 数据 + crc32(4) + 尺寸(4) + 'zv'
-    const props = alone.subarray(0, 5);
-    const size = alone.readUInt32LE(5);
-    const data = alone.subarray(13);
-    const head = Buffer.alloc(7);
-    head.write('VZa', 0, 'latin1');
-    const tail = Buffer.alloc(10);
-    tail.writeUInt32LE(0, 0);
-    tail.writeUInt32LE(size, 4);
-    tail.write('zv', 8, 'latin1');
-    const frame = Buffer.concat([head, props, data, tail]);
+    const frame = vzipBlock(raw);
 
     const viaWasm = chunkfetch.unzipVzip(frame);
     assert.strictEqual(Buffer.compare(viaWasm, raw), 0, 'wasm 路径解出来的内容不一致');
@@ -5034,8 +5061,11 @@ test('saveToken replace：换账号不继承旧账号名', () => {
   await testAsync('VZip：无 ICU 的 Node（nodejs-mobile）上 wasm 仍能加载', async () => {
     // 设备实测过：libnode 无 ICU，new TextDecoder(x,{fatal:true}) 直接抛 ERR_NO_ICU，
     // 而 lzma-wasm 在模块初始化时就要建这个 decoder —— 所以必须在子进程里模拟一遍。
+    //
+    // 夹具在父进程里先压好：子进程要模拟的是「无 ICU 环境下 wasm 还能不能加载」，
+    // 它自己也要建 wasm 才能压缩，那样测的就不是被测路径了。
     const { execFileSync } = require('child_process');
-    const path = require('path');
+    const raw = Buffer.alloc(60000, 3);
     const script = `
       const NativeTD = globalThis.TextDecoder;
       globalThis.TextDecoder = class extends NativeTD {
@@ -5045,20 +5075,21 @@ test('saveToken replace：换账号不继承旧账号名', () => {
         }
       };
       const cf = require(${JSON.stringify(path.join(__dirname, '..', 'src', 'chunkfetch.js'))});
-      const lzma = require('lzma');
-      const raw = Buffer.alloc(60000, 3);
-      lzma.compress(raw, 5, (alone) => {
-        alone = Buffer.from(alone);
-        const head = Buffer.alloc(7); head.write('VZa', 0, 'latin1');
-        const tail = Buffer.alloc(10);
-        tail.writeUInt32LE(alone.readUInt32LE(5), 4); tail.write('zv', 8, 'latin1');
-        const frame = Buffer.concat([head, alone.subarray(0, 5), alone.subarray(13), tail]);
-        const out = cf.unzipVzip(frame);
-        const st = cf.decodeStats().lzma;
-        console.log(JSON.stringify({ ok: Buffer.compare(out, raw) === 0, wasm: st.wasmChunks, js: st.jsChunks }));
-      });
+      const frame = Buffer.from(process.env.WEMPkg_TEST_VZIP_FRAME, 'base64');
+      const raw = Buffer.from(process.env.WEMPkg_TEST_VZIP_RAW, 'base64');
+      const out = cf.unzipVzip(frame);
+      const st = cf.decodeStats().lzma;
+      console.log(JSON.stringify({ ok: Buffer.compare(out, raw) === 0, wasm: st.wasmChunks, js: st.jsChunks }));
     `;
-    const out = execFileSync(process.execPath, ['-e', script], { encoding: 'utf8', timeout: 120000 });
+    const out = execFileSync(process.execPath, ['-e', script], {
+      encoding: 'utf8',
+      timeout: 120000,
+      env: {
+        ...process.env,
+        WEMPkg_TEST_VZIP_FRAME: vzipBlock(raw).toString('base64'),
+        WEMPkg_TEST_VZIP_RAW: raw.toString('base64'),
+      },
+    });
     const r = JSON.parse(out.trim().split('\n').pop());
     assert.strictEqual(r.ok, true, '补丁后解出来的内容不一致');
     assert.strictEqual(r.wasm, 1, '补丁后仍然没走 wasm（说明 TextDecoder 兜底没生效）');
@@ -5072,16 +5103,11 @@ test('saveToken replace：换账号不继承旧账号名', () => {
 
     const SteamCrypto = require('@doctormckay/steam-crypto');
     const crypto = require('crypto');
-    const lzma = require('lzma');
     const chunkfetch = require('../src/chunkfetch');
     const key = crypto.randomBytes(32);
     const raw = Buffer.concat([Buffer.from(Array.from({ length: 120000 }, (_, i) => (i * 53) % 251)), Buffer.alloc(30000, 4)]);
     const sha = crypto.createHash('sha1').update(raw).digest('hex');
-    const alone = await new Promise((res, rej) => lzma.compress(raw, 5, (o, e) => (e ? rej(e) : res(Buffer.from(o)))));
-    const head = Buffer.alloc(7); head.write('VZa', 0, 'latin1');
-    const tail = Buffer.alloc(10);
-    tail.writeUInt32LE(alone.readUInt32LE(5), 4); tail.write('zv', 8, 'latin1');
-    const frame = Buffer.concat([head, alone.subarray(0, 5), alone.subarray(13), tail]);
+    const frame = vzipBlock(raw);
     const enc = SteamCrypto.symmetricEncrypt(frame, key);
 
     const timing = {};
@@ -5183,14 +5209,9 @@ test('saveToken replace：换账号不继承旧账号名', () => {
       assert.ok(pool.snapshot().spawnError, '线程池不可用时应当记录原因，而不是静默');
       return; // nodejs-mobile 某些构建没有 worker_threads：这条用例按跳过处理
     }
-    const lzma = require('lzma');
     const raw = Buffer.concat([Buffer.from(Array.from({ length: 150000 }, (_, i) => (i * 91) % 253)),
       Buffer.alloc(50000, 5)]);
-    const alone = await new Promise((res, rej) => lzma.compress(raw, 5, (o, e) => (e ? rej(e) : res(Buffer.from(o)))));
-    const head = Buffer.alloc(7); head.write('VZa', 0, 'latin1');
-    const tail = Buffer.alloc(10);
-    tail.writeUInt32LE(alone.readUInt32LE(5), 4); tail.write('zv', 8, 'latin1');
-    const frame = Buffer.concat([head, alone.subarray(0, 5), alone.subarray(13), tail]);
+    const frame = vzipBlock(raw);
 
     const before = pool.snapshot().ok;
     const decoded = await pool.decodeChunk(frame, null, '');
@@ -5450,6 +5471,716 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     for (const m of ['EPROTO wrong version number', 'packet length too long',
       'Client network socket disconnected before secure TLS connection was established']) {
       assert.ok(netpref.isTlsHandshakeDrop(new Error(m)), `「${m}」应判为握手被断开`);
+    }
+  });
+
+  // ---------------- HTTP 路由与守卫（真起一个监听 0 端口的服务） ----------------
+  // 之前 server.js 只有 6% 行覆盖：鉴权、415、413、403 这些「只有服务端能拦」的分支
+  // 全靠人眼看代码。这里用真实请求打一遍，改动一破就会红。
+  {
+    const srvMod = require('../src/server');
+    const UI_TOKEN = 'test-ui-token-' + Math.random().toString(36).slice(2, 10);
+    let srv = null;
+    let base = '';
+    try {
+      srv = await srvMod.start(0, {
+        uiAuth: true,
+        uiToken: UI_TOKEN,
+        crashGuard: false,
+        maintenance: false,
+        warmup: false,
+        threadstat: false,
+      });
+      base = `http://127.0.0.1:${srv.address().port}`;
+    } catch (e) {
+      // 端口起不来（比如沙箱限制）就跳过这一段，不要连累其它用例
+      console.log(`  ⚠ HTTP 用例跳过：${e.message}`);
+      srv = null;
+    }
+    if (srv) {
+      const req = (p, init = {}, token = null) => fetch(base + p, {
+        ...init,
+        headers: {
+          ...(init.headers || {}),
+          ...(token ? { 'X-Wempkg-Ui': token } : {}),
+        },
+      });
+
+      await testAsync('HTTP：/api/ping 不需要口令，带 nonce 才回 HMAC 证明', async () => {
+        const r1 = await req('/api/ping');
+        assert.strictEqual(r1.status, 200);
+        const j1 = await r1.json();
+        assert.deepStrictEqual(j1, { ok: true }, '不带 nonce 时不能吐任何额外信息');
+
+        const r2 = await req('/api/ping?nonce=abc123');
+        const j2 = await r2.json();
+        assert.strictEqual(j2.ok, true);
+        assert.strictEqual(j2.nonce, 'abc123');
+        assert.ok(/^[0-9a-f]{32,}$/i.test(String(j2.proof || '')), '带 nonce 必须给 HMAC proof');
+
+        const r3 = await req('/api/ping?nonce=abc123');
+        assert.strictEqual((await r3.json()).proof, j2.proof, '同一 nonce 的 proof 必须稳定');
+      });
+
+      await testAsync('HTTP：开了本机鉴权后，其它接口没带口令一律 401', async () => {
+        const r = await req('/api/settings');
+        assert.strictEqual(r.status, 401, `期望 401，实际 ${r.status}`);
+        assert.ok(/口令/.test((await r.json()).error || ''));
+      });
+
+      // 路由表从 server.js 源码里现抽：以后新加一个 /api 端点，这条用例自动把它带上，
+      // 不需要有人记得回来补测试。守卫在路由之前统一执行，所以「不带口令」和
+      // 「跨站写」这两类请求都在进业务逻辑前被拦掉，扫一遍不会产生任何副作用。
+      await testAsync('HTTP：所有 /api 路由都在口令与跨站守卫之内（路由表自动提取）', async () => {
+        const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'server.js'), 'utf8');
+        const paths = new Set();
+        for (const m of src.matchAll(/pn\s*===\s*'(\/api\/[^']*)'/g)) paths.add(m[1]);
+        for (const m of src.matchAll(/pn\.startsWith\('(\/api\/[^']*)'\)/g)) paths.add(`${m[1]}probe`);
+        assert.ok(paths.size >= 28, `路由提取只拿到 ${paths.size} 条，提取逻辑可能失效`);
+        paths.delete('/api/ping'); // 启动探测专用，明确放行且只回 ok
+
+        const noAuth = [];
+        const crossSite = [];
+        for (const p of paths) {
+          const r = await req(p);
+          if (r.status !== 401) noAuth.push(`${p} → ${r.status}`);
+          // 带正确口令牌 + 跨站 Origin：守卫必须在路由前拦下（不碰业务）
+          const w = await req(p, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Origin: 'https://evil.example' },
+            body: '{}',
+          }, UI_TOKEN);
+          if (w.status !== 403) crossSite.push(`${p} → ${w.status}`);
+        }
+        assert.deepStrictEqual(noAuth, [], `这些路由没带口令却不是 401：${noAuth.join('、')}`);
+        assert.deepStrictEqual(crossSite, [], `这些路由跨站写没被拦：${crossSite.join('、')}`);
+      });
+
+      await testAsync('HTTP：Host 不是 localhost/IP 字面量时一律 403（DNS rebinding）', async () => {
+        const http = require('http');
+        const raw = (hostHeader) => new Promise((resolve, reject) => {
+          const r = http.request({
+            host: '127.0.0.1',
+            port: srv.address().port,
+            path: '/api/ping',
+            method: 'GET',
+            headers: { Host: hostHeader },
+          }, (res) => {
+            res.resume();
+            res.on('end', () => resolve(res.statusCode));
+          });
+          r.on('error', reject);
+          r.end();
+        });
+        assert.strictEqual(await raw('evil.example'), 403, '外部域名当 Host 必须拒');
+        assert.strictEqual(await raw('evil.example:8080'), 403, '带端口的外部域名也要拒');
+        const okHost = await raw(`127.0.0.1:${srv.address().port}`);
+        assert.strictEqual(okHost, 200, 'IP 字面量 + 端口是正常访问方式');
+      });
+
+      await testAsync('HTTP：带对口令（头或 query）能读设置', async () => {
+        const r = await req('/api/settings', {}, UI_TOKEN);
+        assert.strictEqual(r.status, 200);
+        const j = await r.json();
+        assert.ok(j && typeof j === 'object', '设置必须是对象');
+        assert.ok(!/:\/\/[^/]*:[^/@]+@/.test(JSON.stringify(j)), '代理密码必须已打码出场');
+        const r2 = await req(`/api/settings?token=${encodeURIComponent(UI_TOKEN)}`);
+        assert.strictEqual(r2.status, 200, 'query 里的 token 也要认（App 用它拉首次设置）');
+      });
+
+      await testAsync('HTTP：跨站写请求 403（同机恶意网页不能关任务、改设置）', async () => {
+        const r = await req('/api/settings', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Origin: 'https://evil.example' },
+          body: '{}',
+        }, UI_TOKEN);
+        assert.strictEqual(r.status, 403, `期望 403，实际 ${r.status}`);
+        assert.ok(/跨站/.test((await r.json()).error || ''));
+
+        const r2 = await req('/api/settings', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'Sec-Fetch-Site': 'cross-site' },
+          body: '{}',
+        }, UI_TOKEN);
+        assert.strictEqual(r2.status, 403, 'Sec-Fetch-Site 也要拦');
+      });
+
+      await testAsync('HTTP：写请求不是 application/json 时 415（简单请求不触发预检，只能靠服务端）', async () => {
+        const r = await req('/api/settings', {
+          method: 'POST',
+          headers: { 'Content-Type': 'text/plain' },
+          body: '{"proxy":""}',
+        }, UI_TOKEN);
+        assert.strictEqual(r.status, 415, `期望 415，实际 ${r.status}`);
+      });
+
+      await testAsync('HTTP：请求体超过 2 MB 回 413，而不是把内存吃满', async () => {
+        const big = JSON.stringify({ pad: 'x'.repeat(3 * 1024 * 1024) });
+        const r = await req('/api/settings', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: big,
+        }, UI_TOKEN);
+        assert.strictEqual(r.status, 413, `期望 413，实际 ${r.status}`);
+      });
+
+      await testAsync('HTTP：非法 JSON 回 400，不是 500', async () => {
+        const r = await req('/api/settings', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: '{"proxy":',
+        }, UI_TOKEN);
+        assert.strictEqual(r.status, 400, `期望 400，实际 ${r.status}`);
+        assert.ok(/JSON/.test((await r.json()).error || ''));
+      });
+
+      await testAsync('HTTP：未知 /api 路径回 404 JSON，根路径提示界面已下线', async () => {
+        const r = await req('/api/definitely-not-a-route', {}, UI_TOKEN);
+        assert.strictEqual(r.status, 404);
+        const j = await r.json();
+        assert.ok(j.error);
+        const r2 = await req('/', {}, UI_TOKEN);
+        assert.strictEqual(r2.status, 404, '根路径不再提供网页界面');
+      });
+
+      await testAsync('HTTP：路径参数不当会拼进文件路径，必须被 guard 挡在 400', async () => {
+        // /api/item?id=../evil 会被拼进缓存目录；/api/jobs 的 id 会拼进 downloads/js-<id>。
+        // 两条都必须在「碰业务/起下载中心」之前就拒掉。
+        const r1 = await req('/api/item?id=' + encodeURIComponent('../../etc/passwd'), {}, UI_TOKEN);
+        assert.strictEqual(r1.status, 400, `期望 400，实际 ${r1.status}`);
+
+        const r2 = await req('/api/jobs', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id: '../evil' }),
+        }, UI_TOKEN);
+        assert.strictEqual(r2.status, 400, `期望 400，实际 ${r2.status}`);
+        assert.ok(/id|数字/.test((await r2.json()).error || ''));
+      });
+
+      await testAsync('HTTP：批量删成品只认 outputDir 下的 .mpkg，越界与不存在走 207 分项报告', async () => {
+        const r = await req('/api/outputs/delete', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ names: ['../evil.mpkg', 'nope.mpkg', 'notpkg.txt'] }),
+        }, UI_TOKEN);
+        assert.strictEqual(r.status, 207, `部分失败要回 207，实际 ${r.status}`);
+        const j = await r.json();
+        assert.strictEqual(j.ok, false);
+        assert.strictEqual(j.deleted.length, 0, '一个都不该删掉');
+        const reasons = j.failed.map((f) => f.error).join('｜');
+        assert.ok(/只能删除 mpkg 成品/.test(reasons), `非 mpkg 要单独说明：${reasons}`);
+        assert.ok(/不存在/.test(reasons), `未命中的文件要报不存在：${reasons}`);
+      });
+
+      srv.close();
+      // close() 不关 keep-alive 连接，销毁一下免得测试进程挂着不退
+      srv.closeAllConnections && srv.closeAllConnections();
+    }
+  }
+
+  // ---------------- 进程级兜底（crashguard） ----------------
+  await testAsync('crashguard：未处理的 rejection 只记录、不杀进程（libnode 一个进程只能起一次 node）', async () => {
+    const { execFileSync } = require('child_process');
+    const dir = tmp('crash');
+    const logPath = path.join(dir, 'crash.log');
+    const script = `
+      const crashguard = require(${JSON.stringify(path.join(__dirname, '..', 'src', 'crashguard.js'))});
+      crashguard.install({ logPath: ${JSON.stringify(logPath)}, logger: () => {} });
+      Promise.reject(new Error('模拟没人 await 的失败'));
+      setTimeout(() => {
+        const st = crashguard.stats();
+        console.log(JSON.stringify({ alive: true, rejections: st.rejections }));
+      }, 50);
+    `;
+    const out = execFileSync(process.execPath, ['-e', script], { encoding: 'utf8', timeout: 20000 });
+    const r = JSON.parse(out.trim().split('\n').pop());
+    assert.strictEqual(r.alive, true, '异常后进程必须还活着');
+    assert.strictEqual(r.rejections, 1);
+    const log = fs.readFileSync(logPath, 'utf8');
+    assert.ok(/未处理的 Promise 拒绝/.test(log), `日志里要有归因：${log.slice(0, 200)}`);
+    assert.ok(/模拟没人 await 的失败/.test(log));
+  });
+
+  await testAsync('crashguard：未捕获异常先落盘并继续；一分钟内连抛三次判定崩溃环才退出', async () => {
+    const { execFileSync } = require('child_process');
+    const dir = tmp('crash2');
+    const logPath = path.join(dir, 'crash.log');
+
+    const single = `
+      const crashguard = require(${JSON.stringify(path.join(__dirname, '..', 'src', 'crashguard.js'))});
+      crashguard.install({ logPath: ${JSON.stringify(logPath)}, logger: () => {} });
+      setTimeout(() => { throw new Error('模拟回调里抛的异常'); }, 10);
+      setTimeout(() => console.log(JSON.stringify({ alive: true, stats: crashguard.stats() })), 120);
+    `;
+    const out1 = execFileSync(process.execPath, ['-e', single], { encoding: 'utf8', timeout: 20000 });
+    const r1 = JSON.parse(out1.trim().split('\n').pop());
+    assert.strictEqual(r1.alive, true, '单次异常不应该把进程带走');
+    assert.strictEqual(r1.stats.exceptions, 1);
+    assert.ok(/未捕获异常/.test(fs.readFileSync(logPath, 'utf8')));
+
+    // 崩溃环：同一分钟里连抛三次 → 主动退出 70
+    const loop = `
+      const crashguard = require(${JSON.stringify(path.join(__dirname, '..', 'src', 'crashguard.js'))});
+      crashguard.install({ logPath: ${JSON.stringify(path.join(dir, 'loop.log'))}, logger: () => {} });
+      let n = 0;
+      const boom = () => { n++; setTimeout(() => { throw new Error('崩溃环 ' + n); }, 5); };
+      boom(); boom(); boom();
+      setTimeout(() => console.log(JSON.stringify({ stillAlive: true })), 400);
+    `;
+    let code = 0;
+    let out2 = '';
+    try {
+      out2 = execFileSync(process.execPath, ['-e', loop], { encoding: 'utf8', timeout: 20000 });
+    } catch (e) {
+      code = e.status;
+      out2 = String(e.stdout || '');
+    }
+    assert.strictEqual(code, 70, `崩溃环必须以 70 退出，实际 code=${code}`);
+    assert.ok(!/stillAlive/.test(out2), '判定崩溃环后不应该继续处理后续回调');
+  });
+
+  await testAsync('crashguard：__reset 后重新安装不会把同一个错误记两遍', async () => {
+    const cg = require('../src/crashguard');
+    const logPath = path.join(os.tmpdir(), `crash-reset-${process.pid}.log`);
+    try { fs.rmSync(logPath, { force: true }); } catch { /* ignore */ }
+    cg.__reset();
+    cg.install({ logPath, logger: () => {}, exit: () => {} });
+    process.emit('uncaughtException', new Error('reset-a'));
+    assert.strictEqual(cg.stats().exceptions, 1, '第一次安装应计一次');
+    cg.__reset();
+    cg.install({ logPath, logger: () => {}, exit: () => {} });
+    process.emit('uncaughtException', new Error('reset-b'));
+    assert.strictEqual(cg.stats().exceptions, 1, '__reset 要摘掉旧监听器，否则这里会变成 2');
+    cg.__reset();
+    try { fs.rmSync(logPath, { force: true }); } catch { /* ignore */ }
+  });
+
+  // ---------------- Java 侧不许写 Kotlin 习惯 ----------------
+  // 教训：NodeRunner.java 里写了 Kotlin 的 mark.readText()，本机没有 Android SDK 编译不了，
+  // 一路过测试、过 typecheck，最后在发版流水线的 javac 才炸（v3.2.28-beta.2 第一次构建）。
+  test('android/*.java 里不能出现 Kotlin 专属的写法', () => {
+    const root = path.join(__dirname, '..', 'android', 'app', 'src', 'main', 'java');
+    const files = [];
+    const walk = (dir) => {
+      for (const name of fs.readdirSync(dir)) {
+        const full = path.join(dir, name);
+        if (fs.statSync(full).isDirectory()) walk(full);
+        else if (name.endsWith('.java')) files.push(full);
+      }
+    };
+    walk(root);
+    assert.ok(files.length >= 10, `没扫到 java 文件（${files.length}）`);
+    /** Kotlin 独有、javac 一定报 cannot find symbol 的调用 */
+    const banned = [
+      [/\.readText\s*\(/g, 'File.readText() 是 Kotlin 扩展'],
+      [/\.readBytes\s*\(/g, 'File.readBytes() 是 Kotlin 扩展'],
+      [/\.writeText\s*\(/g, 'File.writeText() 是 Kotlin 扩展'],
+      [/\.trimIndent\s*\(/g, 'trimIndent() 是 Kotlin 扩展'],
+      [/\.toInt\s*\(\s*\)/g, 'toInt() 是 Kotlin 扩展（Java 用 Integer.parseInt）'],
+      [/\bval\s+\w+\s*=/g, 'val 是 Kotlin 关键字'],
+      [/\bfun\s+\w+\s*\(/g, 'fun 是 Kotlin 关键字'],
+    ];
+    const hits = [];
+    for (const file of files) {
+      // 注释里提到这些名字是允许的（例如解释为什么不能用），只扫代码本身
+      const text = fs.readFileSync(file, 'utf8')
+        .replace(/\/\*[\s\S]*?\*\//g, '')
+        .replace(/\/\/[^\n]*/g, '');
+      for (const [re, why] of banned) {
+        for (const m of text.matchAll(re)) {
+          hits.push(`${path.relative(root, file)}: ${why} → ${m[0].trim()}`);
+        }
+      }
+    }
+    assert.deepStrictEqual(hits, [], `Java 文件里混进了 Kotlin 写法：\n      ${hits.join('\n      ')}`);
+  });
+
+  // ---------------- 任务收尾汇总行 ----------------
+  await testAsync('任务汇总行：完成只报用时，失败必须带原因，冻结要写出来', async () => {
+    const { jobSummaryLine } = require('../src/dlhub');
+    const done = jobSummaryLine({ id: 'd1', state: 'done' }, { wallMs: 23000, frozenMs: 0 });
+    assert.strictEqual(done, '  [job d1] done：用时 23 s');
+    // 冻结段要扣掉并注明
+    const frozen = jobSummaryLine({ id: 'd2', state: 'done' }, { wallMs: 847000, frozenMs: 780000 });
+    assert.ok(frozen.includes('用时 67 s'), frozen);
+    assert.ok(frozen.includes('另有 780 s 系统冻结已扣除'), frozen);
+    // 失败必须写原因：诊断包里只能看到「failed」时根本没法查
+    const failed = jobSummaryLine(
+      { id: 'd4', state: 'failed', error: '磁盘空间不足：剩余 1.2 GB\n需要 2.7 GB' },
+      { wallMs: 54000, frozenMs: 0 }
+    );
+    assert.ok(failed.includes('failed'), failed);
+    assert.ok(failed.includes('原因：磁盘空间不足：剩余 1.2 GB 需要 2.7 GB'), failed);
+    // 取消不是失败，不带原因；错误为空也不能出现空的「原因：」
+    assert.ok(!jobSummaryLine({ id: 'd5', state: 'cancelled' }, { wallMs: 1000, frozenMs: 0 }).includes('原因'));
+    assert.ok(!jobSummaryLine({ id: 'd6', state: 'failed', error: '   ' }, { wallMs: 1000, frozenMs: 0 }).includes('原因'));
+    // 诊断模式加 CPU 明细
+    const cpu = jobSummaryLine({ id: 'd7', state: 'done' }, { wallMs: 11000, frozenMs: 0, cpuMs: 17700, mb: 122 });
+    assert.ok(cpu.includes('进程 CPU 17.7 s（122 MB → 145.1 ms/MB）'), cpu);
+    // 小于 1 MB 的条目不打 ms/MB（除零没意义）
+    const tiny = jobSummaryLine({ id: 'd8', state: 'done' }, { wallMs: 1000, frozenMs: 0, cpuMs: 500, mb: 0.3 });
+    assert.ok(tiny.includes('进程 CPU 0.5 s') && !tiny.includes('ms/MB'), tiny);
+    // 超长错误要截断，别让一行日志刷屏
+    const long = jobSummaryLine({ id: 'd9', state: 'failed', error: 'x'.repeat(1000) }, { wallMs: 1, frozenMs: 0 });
+    assert.ok(long.length < 400, `一行太长：${long.length}`);
+  });
+
+  // ---------------- 系统冻结记账 ----------------
+  await testAsync('冻结记账：区间重叠求和、边界、乱序、无效区间', async () => {
+    const freeze = require('../src/freeze');
+    const { overlapMs } = freeze;
+    // 单窗口部分重叠
+    assert.strictEqual(overlapMs([{ from: 1000, to: 5000 }], 2000, 4000), 2000);
+    // 窗口完整落在区间内
+    assert.strictEqual(overlapMs([{ from: 2000, to: 3000 }], 1000, 5000), 1000);
+    // 区间被窗口包住
+    assert.strictEqual(overlapMs([{ from: 0, to: 10000 }], 3000, 4000), 1000);
+    // 完全不重叠
+    assert.strictEqual(overlapMs([{ from: 0, to: 100 }], 200, 300), 0);
+    // 多窗口、乱序：求和与顺序无关
+    const list = [{ from: 5000, to: 6000 }, { from: 1000, to: 1500 }, { from: 3000, to: 3500 }];
+    assert.strictEqual(overlapMs(list, 1200, 5200), 300 + 500 + 200, '5200 之后的窗口部分不能算进来');
+    // 空列表 / 反向区间 / 零长度区间都不能算出负数
+    assert.strictEqual(overlapMs([], 0, 1000), 0);
+    assert.strictEqual(overlapMs(list, 5000, 4000), 0);
+    assert.strictEqual(overlapMs([{ from: 0, to: 1000 }], 500, 500), 0);
+  });
+
+  await testAsync('冻结记账：迟到窗口的判定（抖动不算、真卡不算、冻结才算）', async () => {
+    const { isFrozenWindow } = require('../src/freeze');
+    // 普通抖动：1.5 s 迟到、CPU 几乎没有，也不记（门槛 3 s）
+    assert.strictEqual(isFrozenWindow(1500, 0), false);
+    // 迟到 10 s、进程一点 CPU 没花 → 被系统挂起
+    assert.strictEqual(isFrozenWindow(10000, 5), true);
+    // 迟到 10 s、CPU 花掉 4 s → 主线程被自己的同步活儿占住，是真卡，不能从用时里扣
+    assert.strictEqual(isFrozenWindow(10000, 4000), false);
+    // 刚好压在线上：20% 视为没冻结（宁可少扣）
+    assert.strictEqual(isFrozenWindow(10000, 2000), false);
+    assert.strictEqual(isFrozenWindow(10000, 1999), true);
+    // 异常输入不该抛
+    assert.strictEqual(isFrozenWindow(0, 0), false);
+    assert.strictEqual(isFrozenWindow(-5, 0), false);
+  });
+
+  await testAsync('冻结记账：install 幂等、frozenBetween 只算区间内、__reset 清零', async () => {
+    const freeze = require('../src/freeze');
+    freeze.__reset();
+    assert.strictEqual(freeze.stats().installed, false);
+    const t0 = 100000;
+    // 用两个模拟窗口代替真冻结：100s–160s、400s–460s
+    freeze.__push(t0 + 100000, t0 + 160000);
+    freeze.__push(t0 + 400000, t0 + 460000);
+    assert.strictEqual(freeze.frozenBetween(t0, t0 + 500000), 120000);
+    assert.strictEqual(freeze.frozenBetween(t0 + 120000, t0 + 420000), 40000 + 20000);
+    assert.strictEqual(freeze.frozenBetween(t0 + 200000, t0 + 300000), 0);
+    assert.strictEqual(freeze.stats().totalFrozenMs, 120000);
+    // install 两次只应有一个定时器（幂等）
+    freeze.install();
+    freeze.install();
+    assert.strictEqual(freeze.stats().installed, true);
+    freeze.__reset();
+    assert.strictEqual(freeze.stats().installed, false);
+    assert.strictEqual(freeze.stats().totalFrozenMs, 0);
+    assert.strictEqual(freeze.frozenBetween(0, 1e12), 0, '__reset 后旧窗口必须清空');
+  });
+
+  // ---------------- 后台重活闸门 ----------------
+  await testAsync('后台闸门：一次只放行一件、FIFO、出错不影响后续、卡死会被强制放行', async () => {
+    const { Gate } = require('../src/bggate');
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+    // 1) 并发 1：三件事按提交顺序串行，峰值只能是 1
+    let peak = 0;
+    const order = [];
+    let running = 0;
+    const gate = new Gate({ concurrency: 1 });
+    const job = (name, ms) => gate.run(name, async () => {
+      running++;
+      peak = Math.max(peak, running);
+      order.push(`start:${name}`);
+      await sleep(ms);
+      order.push(`end:${name}`);
+      running--;
+      return name;
+    });
+    const got = await Promise.all([job('a', 20), job('b', 5), job('c', 5)]);
+    assert.deepStrictEqual(got, ['a', 'b', 'c'], '结果要按提交顺序返回');
+    assert.strictEqual(peak, 1, `并发 1 时峰值只能是 1，实际 ${peak}`);
+    assert.deepStrictEqual(order, ['start:a', 'end:a', 'start:b', 'end:b', 'start:c', 'end:c']);
+    assert.strictEqual(gate.stats().peak, 1);
+    assert.strictEqual(gate.stats().done, 3);
+
+    // 2) 出错的任务只把错误抛给自己的调用方，闸门继续放行后面的人
+    const gate2 = new Gate({ concurrency: 1 });
+    const bad = gate2.run('boom', async () => { throw new Error('炸了'); });
+    const good = gate2.run('ok', async () => 42);
+    await assert.rejects(bad, /炸了/);
+    assert.strictEqual(await good, 42, '前一个任务抛错不能卡住队列');
+    assert.strictEqual(gate2.stats().queued, 0);
+    assert.ok(!gate2.busy, '跑完应该空闲');
+
+    // 3) 并发 2 时确实能并行
+    const gate3 = new Gate({ concurrency: 2 });
+    let live = 0;
+    let peak3 = 0;
+    await Promise.all([1, 2, 3].map((i) => gate3.run(`p${i}`, async () => {
+      live++; peak3 = Math.max(peak3, live);
+      await sleep(10);
+      live--;
+    })));
+    assert.strictEqual(peak3, 2, `并发 2 时峰值应为 2，实际 ${peak3}`);
+
+    // 4) 超时巡视：持闸不还的会被强制放行，并给出告警
+    let clock = 1000;
+    const warned = [];
+    const gate4 = new Gate({ concurrency: 1, holdMs: 5000, now: () => clock, onWarn: (m) => warned.push(m) });
+    let releaseFirst;
+    const stuck = gate4.run('stuck', () => new Promise((r) => { releaseFirst = r; }));
+    const waiting = gate4.run('waiting', async () => 'ok');
+    await sleep(10); // 让 stuck 真正拿到闸
+    assert.strictEqual(gate4.stats().running, 1);
+    clock += 6000;
+    assert.strictEqual(gate4.checkStuck(), 1, '超时的持闸者要被放掉');
+    assert.strictEqual(await waiting, 'ok', '后面的任务要能接着跑');
+    assert.ok(warned.some((m) => /stuck/.test(m) && /强制放行/.test(m)), `告警内容不对: ${warned}`);
+    assert.strictEqual(gate4.stats().timedOut, 1);
+    releaseFirst();
+    await stuck;
+    // 被强制放行后原任务再交回闸也不能把计数弄错（release 幂等）
+    assert.strictEqual(gate4.stats().running, 0);
+  });
+
+  // ---------------- Range 解析（播放与下载共用一份实现） ----------------
+  await testAsync('Range 解析：表驱动覆盖两套档位的全部边界', async () => {
+    const { parseRange, parseRangeStrict } = require('../src/range');
+    const media = { multi: 'first', eof: 'clamp' };
+    const file = { multi: 'refuse', eof: 'strict' };
+    const cases = [
+      // [说明, 头, size, 档位, 期望 start/end 或期望原因]
+      ['中间区段', 'bytes=5-9', 26, media, [5, 9]],
+      ['开区间到末尾', 'bytes=20-', 26, media, [20, 25]],
+      ['末尾 N 字节', 'bytes=-4', 26, media, [22, 25]],
+      ['末尾 N 超过文件长', 'bytes=-999', 26, media, [0, 25]],
+      ['end 越界夹到 size-1', 'bytes=20-999', 26, media, [20, 25]],
+      ['单字节', 'bytes=0-0', 26, media, [0, 0]],
+      ['整个文件', 'bytes=0-', 26, media, [0, 25]],
+      ['EOF 探测：start===size 夹到最后一字节', 'bytes=26-', 26, media, [25, 25]],
+      ['多段取第一段', 'bytes=0-1,3-4', 26, media, [0, 1]],
+      ['大小写不敏感', 'BYTES=1-2', 26, media, [1, 2]],
+      // 下载档位
+      ['下载：EOF 探测按 RFC 不可满足', 'bytes=26-30', 26, file, 'unsatisfiable'],
+      ['下载：start 越界不可满足', 'bytes=99-100', 26, file, 'unsatisfiable'],
+      ['下载：多段当作没带 Range', 'bytes=0-1,3-4', 26, file, 'multi'],
+      ['下载：正常区段与播放一致', 'bytes=5-9', 26, file, [5, 9]],
+      ['下载：末尾 N 字节与播放一致', 'bytes=-4', 26, file, [22, 25]],
+      // 两边都不可满足 / 忽略
+      ['反向区间', 'bytes=10-5', 26, media, 'unsatisfiable'],
+      ['反向区间（下载）', 'bytes=10-5', 26, file, 'unsatisfiable'],
+      ['bytes=-0', 'bytes=-0', 26, media, 'unsatisfiable'],
+      ['只有单位没有区段', 'bytes=-', 26, media, 'syntax'],
+      ['单位不对', 'items=0-1', 26, media, 'syntax'],
+      ['垃圾字符串', 'abc', 26, media, 'syntax'],
+      ['空文件任何 Range 都不可满足', 'bytes=0-', 0, media, 'unsatisfiable'],
+      ['空文件 bytes=-N', 'bytes=-5', 0, media, 'unsatisfiable'],
+    ];
+    for (const [desc, header, size, opts, want] of cases) {
+      const got = parseRangeStrict(header, size, opts);
+      if (Array.isArray(want)) {
+        assert.ok(got.ok, `${desc}：应该可满足，实际 ${JSON.stringify(got)}`);
+        assert.strictEqual(got.range.start, want[0], `${desc}：start 不对`);
+        assert.strictEqual(got.range.end, want[1], `${desc}：end 不对`);
+        assert.strictEqual(got.range.partial, true, `${desc}：必须标成 206`);
+        const lax = parseRange(header, size, opts);
+        assert.deepStrictEqual(lax, got.range, `${desc}：薄包装应返回同一区间`);
+      } else {
+        assert.strictEqual(got.ok, false, `${desc}：应该被拒，实际 ${JSON.stringify(got)}`);
+        assert.strictEqual(got.reason, want, `${desc}：原因不对（${got.reason}）`);
+        assert.strictEqual(parseRange(header, size, opts), null, `${desc}：薄包装应返回 null`);
+      }
+    }
+    // 不带 Range：两侧都当作整份发送
+    assert.strictEqual(parseRange(undefined, 26), null);
+    assert.strictEqual(parseRangeStrict('', 26).reason, 'empty');
+    // 播放侧包装必须把「没带」和「写错」分开，否则每个普通 GET 都会被 416 掉
+    const vp = require('../src/videoplay');
+    assert.strictEqual(vp.parseRange(undefined, 100), null, '没带 Range 要整份 200，不能判 bad');
+    assert.strictEqual(vp.parseRange('', 100), null, '空字符串同理');
+    assert.strictEqual(vp.parseRange('bytes=abc', 100), 'bad', '真正写错的才 416');
+    assert.deepStrictEqual(vp.parseRange('bytes=0-', 100).end, 99);
+    // 默认档位（不传 opts）等价于播放档位
+    assert.deepStrictEqual(parseRange('bytes=26-', 26), { start: 25, end: 25, partial: true });
+    assert.deepStrictEqual(parseRange('bytes=0-1,3-4', 26), { start: 0, end: 1, partial: true });
+  });
+
+  await testAsync('发版纪律脚本：格式错要失败，新版本号要放行', async () => {
+    const { execFileSync, spawnSync } = require('child_process');
+    const script = path.join(__dirname, '..', 'tools', 'check-release-tag.js');
+    const bad = spawnSync(process.execPath, [script, 'not-a-tag'], { encoding: 'utf8' });
+    assert.strictEqual(bad.status, 1, '格式不对必须退出 1');
+    assert.ok(/格式不对/.test(bad.stderr), '错误信息要指明格式问题');
+    // 用一个远端不可能有的高版本：只验证「版本号往前进」这条分支放行
+    const ok = execFileSync(process.execPath, [script, 'v99.0.0'], { encoding: 'utf8' });
+    assert.ok(/校验通过/.test(ok), `高版本号应通过，实际: ${ok}`);
+  });
+
+  // ---------------- 通用缓存（浏览页/接口用） ----------------
+  await testAsync('Memo：TTL 内命中、同 key 单飞只发一次、过期先给旧值再后台刷新', async () => {
+    const { Memo } = require('../src/memo');
+    let clock = 1000000;
+    const memo = new Memo({ ttlMs: 1000, staleMs: 5000, max: 3, now: () => clock });
+
+    let calls = 0;
+    const load = async () => {
+      calls++;
+      await new Promise((r) => setTimeout(r, 10));
+      return { n: calls };
+    };
+
+    // 并发 5 个：只能有一次真实抓取
+    const all = await Promise.all([1, 2, 3, 4, 5].map(() => memo.run('k', load)));
+    assert.strictEqual(calls, 1, `单飞失效，抓了 ${calls} 次`);
+    assert.ok(all.every((r) => r.value.n === 1), '并发请求必须拿到同一份结果');
+
+    // TTL 内命中
+    const hit = await memo.run('k', load);
+    assert.strictEqual(hit.state, 'hit');
+    assert.strictEqual(calls, 1);
+
+    // 过期但还在 stale 窗口：立刻回旧值，后台再刷一次
+    clock += 1500;
+    const stale = await memo.run('k', load);
+    assert.strictEqual(stale.state, 'stale', '过期后应先给旧值');
+    assert.strictEqual(stale.value.n, 1);
+    await new Promise((r) => setTimeout(r, 60));
+    assert.strictEqual(calls, 2, '后台应当刷新了一次');
+    const fresh = await memo.run('k', load);
+    assert.strictEqual(fresh.state, 'hit');
+    assert.strictEqual(fresh.value.n, 2);
+
+    // 超出 stale 窗口：彻底失效
+    clock += 10000;
+    assert.strictEqual(memo.peek('k'), null);
+  });
+
+  await testAsync('Memo：delete 能摘掉不值得缓存的结果', async () => {
+    const { Memo } = require('../src/memo');
+    let clock = 0;
+    const memo = new Memo({ ttlMs: 60000, staleMs: 0, max: 4, now: () => clock });
+    let calls = 0;
+    const load = async () => { calls++; return { n: calls }; };
+    assert.deepStrictEqual((await memo.run('k', load)).value, { n: 1 });
+    assert.strictEqual((await memo.run('k', load)).state, 'hit');
+    assert.strictEqual(memo.delete('k'), true);
+    assert.deepStrictEqual((await memo.run('k', load)).value, { n: 2 }, 'delete 之后应重新加载');
+    assert.strictEqual(memo.delete('missing'), false);
+  });
+
+  await testAsync('Memo：失败不写缓存，下一次还能重试；LRU 上限会淘汰最旧的', async () => {
+    const { Memo } = require('../src/memo');
+    const memo = new Memo({ ttlMs: 60000, staleMs: 0, max: 2 });
+    let n = 0;
+    await assert.rejects(() => memo.run('bad', async () => { throw new Error('网络断了'); }), /网络断了/);
+    assert.strictEqual(memo.size(), 0, '失败的结果不能进缓存');
+    const ok = await memo.run('bad', async () => { n++; return { ok: true }; });
+    assert.strictEqual(ok.value.ok, true, '同 key 失败后要能重试成功');
+
+    memo.set('a', 1); memo.set('b', 2); memo.set('c', 3);
+    assert.strictEqual(memo.size(), 2, '超过上限要淘汰');
+    assert.strictEqual(memo.peek('a'), null, '最旧的 a 应被淘汰');
+    assert.ok(memo.peek('c'));
+    memo.clear();
+    assert.strictEqual(memo.size(), 0);
+  });
+
+  await testAsync('浏览缓存 key：换账号后登录指纹变化，不能复用上一个号的结果', () => {
+    const net = require('../src/net');
+    net.setLoginCookie('');
+    const a = net.loginCookieFingerprint();
+    net.setLoginCookie('steamLoginSecure=aaa; sessionid=1');
+    const b = net.loginCookieFingerprint();
+    net.setLoginCookie('steamLoginSecure=bbb; sessionid=1');
+    const c = net.loginCookieFingerprint();
+    net.setLoginCookie('');
+    assert.strictEqual(a, '', '没登录时指纹为空');
+    assert.ok(b && c && b !== c, '不同账号必须算出不同指纹');
+    assert.ok(!/aaa|bbb/.test(b + c), '指纹不能把 cookie 原文带出来');
+  });
+
+  // ---------------- 容器解析器 fuzz ----------------
+  // 这些解析器吃的是网络来的字节（CDN 分块、工坊下载）。历史上出过一次
+  // 「伪造 sampleCount → new long[巨大数] → OOM」，而这类输入用例永远想不全。
+  // 这里用固定种子的随机变异跑一遍，要求：要么解开，要么抛 Error，不许挂死、不许吃爆内存。
+  await testAsync('fuzz：VZip / VZstd 解析器在随机变异下只许「解开或报错」，不许挂死', async () => {
+    const vzstd = require('../src/vzstd');
+    const vzip = require('../src/vzip');
+
+    // 固定种子，失败可复现
+    let seed = 0x2f6e2b1;
+    const rnd = () => {
+      seed ^= seed << 13; seed ^= seed >>> 17; seed ^= seed << 5; seed >>>= 0;
+      return seed / 0x100000000;
+    };
+
+    const vzipBase = vzipBlock(Buffer.from(Array.from({ length: 40000 }, (_, i) => (i * 29) % 251)));
+
+    const vzstdBase = (() => {
+      const raw = Buffer.from('vzstd fuzz payload 0123456789'.repeat(40), 'utf8');
+      const magic = Buffer.from([0x28, 0xb5, 0x2f, 0xfd]);
+      const bh = Buffer.alloc(3);
+      bh.writeUIntLE((raw.length << 3) | 1, 0, 3);
+      const frame = Buffer.concat([magic, Buffer.from([0, 0]), bh, raw]);
+      const head = Buffer.concat([Buffer.from('VSZa', 'latin1'), Buffer.alloc(4)]);
+      const tail = Buffer.alloc(15);
+      tail.writeUInt32LE(0, 0);
+      tail.writeUInt32LE(raw.length, 4);
+      tail.write('zsv', 12, 'latin1');
+      return Buffer.concat([head, frame, tail]);
+    })();
+
+    const cases = [
+      ['VZip', vzipBase, (b) => vzip.unzipVzip(b)],
+      ['VZstd', vzstdBase, (b) => vzstd.unzipVzstd(b)],
+      ['VZip 头部', vzipBase, (b) => vzip.parseVzip(b)],
+    ];
+
+    const mutate = (base) => {
+      const b = Buffer.from(base);
+      const mode = Math.floor(rnd() * 4);
+      if (mode === 0) {                     // 翻几个字节
+        const n = 1 + Math.floor(rnd() * 4);
+        for (let i = 0; i < n; i++) b[Math.floor(rnd() * b.length)] = Math.floor(rnd() * 256);
+      } else if (mode === 1) {              // 截断
+        return b.subarray(0, Math.floor(rnd() * b.length));
+      } else if (mode === 2) {              // 头部写全 0xFF（长度字段最容易炸）
+        const at = Math.floor(rnd() * Math.min(32, b.length));
+        b.fill(0xff, at, Math.min(b.length, at + 4));
+      } else {                              // 随机位置插入垃圾
+        const at = Math.floor(rnd() * b.length);
+        return Buffer.concat([b.subarray(0, at), Buffer.from([Math.floor(rnd() * 256)]), b.subarray(at)]);
+      }
+      return b;
+    };
+
+    for (const [name, base, run] of cases) {
+      let ok = 0;
+      let threw = 0;
+      for (let i = 0; i < 120; i++) {
+        const sample = mutate(base);
+        const t0 = Date.now();
+        try {
+          await run(sample);
+          ok++;
+        } catch (e) {
+          threw++;
+          assert.ok(e instanceof Error, `${name} 抛出的必须是 Error，实际 ${typeof e}`);
+        }
+        const ms = Date.now() - t0;
+        assert.ok(ms < 500, `${name} 单次解析耗时 ${ms} ms，疑似死循环或超大分配`);
+      }
+      assert.ok(ok + threw === 120, `${name} 有样本既没解开也没报错`);
+      // 完整变异样本里必须至少有一份还能解开（说明解析器没被我们改坏到「全拒」）
+      assert.ok(ok > 0, `${name} 的 120 个变异样本一个都没解开，解析器可能过度严格`);
     }
   });
 

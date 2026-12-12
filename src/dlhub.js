@@ -1,3 +1,4 @@
+// @ts-check
 'use strict';
 /**
  * 下载中心（独立进程）
@@ -20,6 +21,20 @@ const guard = require('./guard');
 const { json, readBody } = require('./http-util');
 const safeEqual = guard.safeEqual;
 const videoUtil = require('./video');
+
+// 播放、CDN 这两个模块体积大、且只在部分路由里用到，保持懒加载；
+// 但同一文件里写七处 `const vp = require('./videoplay')` 会被 TS 判成重复声明
+// （JS 里的 const-require 被当成 import 别名），所以收成一个带缓存的取值函数。
+let _videoplay = null;
+function videoplayMod() {
+  if (!_videoplay) _videoplay = require('./videoplay');
+  return _videoplay;
+}
+let _cdn = null;
+function cdnMod() {
+  if (!_cdn) _cdn = require('./cdn');
+  return _cdn;
+}
 
 /**
  * 视频档位的默认值：按设备屏幕推荐。
@@ -87,6 +102,29 @@ function defaultProgress() {
  * 创建队列（不涉及 HTTP，方便单测）。
  * @param {{maxConcurrent?:number, runner?:Function, file?:string, logger?:Function}} opts
  */
+/**
+ * 任务收尾的一行汇总（纯函数，便于测试）。
+ *
+ * 之前失败任务只打「failed：用时 X s」，真实原因只存在 job.log（界面上能看到，诊断包里没有），
+ * 拿着诊断包只能看到「失败」两个字——2026-12-12 那个 1309 MB 的条目就是这么查不下去的。
+ * @param {{id:string, state:string, error?:string}} job
+ * @param {{wallMs:number, frozenMs:number, cpuMs?:number|null, mb?:number}} stat
+ */
+function jobSummaryLine(job, stat) {
+  const activeS = Math.max(0, stat.wallMs - stat.frozenMs) / 1000;
+  let line = `  [job ${job.id}] ${job.state}：用时 ${activeS.toFixed(0)} s`;
+  if (stat.frozenMs >= 1000) line += `（另有 ${(stat.frozenMs / 1000).toFixed(0)} s 系统冻结已扣除）`;
+  if (job.state !== 'done') {
+    const reason = String(job.error || '').replace(/\s+/g, ' ').trim().slice(0, 300);
+    if (reason) line += `，原因：${reason}`;
+  }
+  if (stat.cpuMs != null) {
+    line += `，进程 CPU ${(stat.cpuMs / 1000).toFixed(1)} s`;
+    if (stat.mb > 1) line += `（${stat.mb.toFixed(0)} MB → ${(stat.cpuMs / stat.mb).toFixed(1)} ms/MB）`;
+  }
+  return line;
+}
+
 function createHub(opts = {}) {
   const maxConcurrent = Math.max(1, Math.min(MAX_CONCURRENT, Number(opts.maxConcurrent) || MAX_CONCURRENT));
   const runner = opts.runner || require('./packjob').runJob;
@@ -404,16 +442,25 @@ function createHub(opts = {}) {
       // 任务级开销：一个条目的总 CPU 到底花在哪一段，诊断包里能直接对比改前改后。
       // 正式版只留「用时」（排障要知道一个条目多久跑完），CPU 明细属于采样日志，仅在诊断模式打。
       try {
-        const wallS = (Date.now() - t0) / 1000;
-        let line = `  [job ${job.id}] ${job.state}：用时 ${wallS.toFixed(0)} s`;
+        const wallMs = Date.now() - t0;
+        // 后台被系统冻结的那段不该算进「用时」：诊断包里出现过 267 MB 任务「用时 847 s」，
+        // 而进程 CPU 只有 29.3 s——中间 13 分钟进程根本没被调度
+        const frozenMs = require('./freeze').frozenBetween(t0, Date.now());
+        job.frozenMs = frozenMs;
+        const stat = { wallMs, frozenMs, cpuMs: null, mb: 0 };
         if (diag.verbose()) {
           const d = process.cpuUsage(cpu0);
-          const cpuMs = (d.user + d.system) / 1000;
-          const mb = (job.progress && job.progress.total ? job.progress.total : 0) / 1048576;
-          line += `，进程 CPU ${(cpuMs / 1000).toFixed(1)} s`
-            + (mb > 1 ? `（${mb.toFixed(0)} MB → ${(cpuMs / mb).toFixed(1)} ms/MB）` : '');
+          stat.cpuMs = (d.user + d.system) / 1000;
+          stat.mb = (job.progress && job.progress.total ? job.progress.total : 0) / 1048576;
         }
-        console.log(line);
+        console.log(jobSummaryLine(job, stat));
+        // 失败任务的最后几行是「到底卡在哪」的唯一线索，诊断包里必须有；
+        // 已经写进 node.log，导出时自然带上
+        if (job.state === 'failed' && diag.verbose()) {
+          for (const l of job.log.slice(-5)) {
+            console.log(`    · ${String(l).replace(/\s+/g, ' ').trim().slice(0, 200)}`);
+          }
+        }
       } catch { /* 统计失败不影响收尾 */ }
       // 「移除」运行中任务时记录先隐藏，等这里真的停下来再从队列里彻底删掉，
       // 避免下载器还在写目录、记录却已经没了（同条目立刻重下会互相踩文件）
@@ -427,7 +474,11 @@ function createHub(opts = {}) {
       if (Date.now() - lastGcAt > 3600 * 1000) {
         lastGcAt = Date.now();
         setImmediate(() => {
-          try { require('./cachegc').run({ cacheDir: config.CACHE_DIR, logDir: config.LOG_DIR, logger }); } catch { /* 治理失败不影响任务 */ }
+          try {
+            require('./cachegc')
+              .run({ cacheDir: config.CACHE_DIR, logDir: config.LOG_DIR, logger })
+              .catch((e) => logger(`⚠ 缓存治理失败: ${e && e.message}`));
+          } catch { /* 治理失败不影响任务 */ }
         });
       }
       setImmediate(tick);
@@ -680,38 +731,6 @@ function sameOriginRequest(req) {
 }
 
 /**
- * 解析单条 Range。返回：
- *  - null           语法不认识 / 有多区间 → 忽略 Range，按 200 整份发（RFC 允许）
- *  - {unsatisfiable} 语法对但区间越界 → 416
- *  - {start, end}    可满足的闭区间
- * 多区间（a-b,c-d）不做 multipart：断点续传用不上，硬拼反而容易出错，直接整份发。
- */
-function parseRangeHeader(header, size) {
-  const m = /^bytes=(\d*)-(\d*)$/.exec(String(header || '').trim());
-  if (!m) return null;
-  const hasStart = m[1] !== '';
-  const hasEnd = m[2] !== '';
-  if (!hasStart && !hasEnd) return null;
-  if (!size) return { unsatisfiable: true };
-  let start;
-  let end;
-  if (!hasStart) {
-    // bytes=-N：最后 N 字节
-    const n = Number(m[2]);
-    if (!n) return { unsatisfiable: true };
-    start = Math.max(0, size - n);
-    end = size - 1;
-  } else {
-    start = Number(m[1]);
-    end = hasEnd ? Number(m[2]) : size - 1;
-    if (start >= size) return { unsatisfiable: true };
-    if (end < start) return { unsatisfiable: true };
-    if (end >= size) end = size - 1;
-  }
-  return { start, end };
-}
-
-/**
  * 成品下载：支持 Range，大 .mpkg 断了能接着下。
  * If-Range 用 ETag（大小 + mtime）比对，文件被重打过就整份重发，
  * 避免把两代字节拼成一个看似完整、实际校验不过的包。
@@ -737,11 +756,19 @@ function sendFile(req, res, file) {
   const ifRange = String(req.headers['if-range'] || '').trim();
   // If-Range 不匹配（或给了个不认识的校验值）时，按 RFC 忽略 Range、发整份
   const rangeHeader = rawRange && (!ifRange || ifRange === etag || ifRange === lastModified) ? rawRange : '';
-  const range = rangeHeader ? parseRangeHeader(rangeHeader, size) : null;
-
-  if (range && range.unsatisfiable) {
-    res.writeHead(416, Object.assign({}, headers, { 'Content-Range': `bytes */${size}`, 'Content-Length': '0' }));
-    return res.end();
+  // 共用 src/range.js：播放和下载必须对同一个 Range 给出同一个答案，
+  // 否则「播放能收尾、下载回 416」这种不一致以后还会再出现。
+  const parsed = rangeHeader
+    ? require('./range').parseRangeStrict(rangeHeader, size, { multi: 'refuse', eof: 'strict' })
+    : null;
+  let range = null;
+  if (parsed) {
+    // 用 `=== false` 而不是 `!parsed.ok`：JS 文件的类型检查里，取反不做字面量布尔的分支收窄
+    if (parsed.ok) range = parsed.range;
+    else if (parsed.ok === false && parsed.reason === 'unsatisfiable') {
+      res.writeHead(416, Object.assign({}, headers, { 'Content-Range': `bytes */${size}`, 'Content-Length': '0' }));
+      return res.end();
+    }
   }
 
   let stream;
@@ -766,7 +793,7 @@ function sendFile(req, res, file) {
 
 /**
  * 给 hub 配一个 HTTP 服务。
- * @param {{hub:object, port?:number, host?:string, onShutdown?:Function, logger?:Function}} opts
+ * @param {{hub?:object, port?:number, host?:string, mainPort?:number, onShutdown?:Function, logger?:Function}} opts
  */
 function createServer({ hub, port = DEFAULT_PORT, host = '127.0.0.1', onShutdown, mainPort = 3090, logger = () => {} } = {}) {
   const server = http.createServer(async (req, res) => {
@@ -792,7 +819,7 @@ function createServer({ hub, port = DEFAULT_PORT, host = '127.0.0.1', onShutdown
       // 主界面端口由主进程传入（安卓 RS 版用 3092，与主线 3090 错开）。
       // 下载中心页面靠它拼「返回主界面」和成品下载链接，不能在前端写死。
       if (pn === '/api/hub/info') {
-        const addr = server.address();
+        const addr = /** @type {import('net').AddressInfo} */ (server.address());
         return json(res, 200, {
           ok: true, mainPort,
           hubPort: (addr && addr.port) || portOf(port),
@@ -887,7 +914,7 @@ function createServer({ hub, port = DEFAULT_PORT, host = '127.0.0.1', onShutdown
       if (pn === '/api/hub/play/meta' && req.method === 'GET') {
         let id;
         try { id = guard.assertItemId(u.searchParams.get('id')); } catch (e) { return json(res, 400, { error: e.message }); }
-        const vp = require('./videoplay');
+        const vp = videoplayMod();
         try {
           const s = await vp.openSession(id);
           return json(res, 200, vp.metaOf(s));
@@ -898,7 +925,7 @@ function createServer({ hub, port = DEFAULT_PORT, host = '127.0.0.1', onShutdown
       if (pn === '/api/hub/play/video' && (req.method === 'GET' || req.method === 'HEAD')) {
         let id;
         try { id = guard.assertItemId(u.searchParams.get('id')); } catch (e) { return json(res, 400, { error: e.message }); }
-        const vp = require('./videoplay');
+        const vp = videoplayMod();
         try {
           return await vp.serveMedia(id, req, res);
         } catch (e) {
@@ -914,7 +941,7 @@ function createServer({ hub, port = DEFAULT_PORT, host = '127.0.0.1', onShutdown
       if (pn === '/api/hub/play/faststart' && req.method === 'GET') {
         let id;
         try { id = guard.assertItemId(u.searchParams.get('id')); } catch (e) { return json(res, 400, { error: e.message }); }
-        const vp = require('./videoplay');
+        const vp = videoplayMod();
         try {
           return json(res, 200, await vp.ensureFaststart(id, !!u.searchParams.get('force')));
         } catch (e) {
@@ -926,7 +953,7 @@ function createServer({ hub, port = DEFAULT_PORT, host = '127.0.0.1', onShutdown
       if (pn === '/api/hub/play/audio' && (req.method === 'GET' || req.method === 'HEAD')) {
         let id;
         try { id = guard.assertItemId(u.searchParams.get('id')); } catch (e) { return json(res, 400, { error: e.message }); }
-        const vp = require('./videoplay');
+        const vp = videoplayMod();
         try {
           return await vp.serveAudioFallback(id, req, res);
         } catch (e) {
@@ -944,7 +971,7 @@ function createServer({ hub, port = DEFAULT_PORT, host = '127.0.0.1', onShutdown
         try { body = JSON.parse((await readBody(req)) || '{}') || {}; } catch (e) {
           return json(res, e.statusCode || 400, { error: e.statusCode === 413 ? '请求体过大' : `请求体不是合法 JSON：${e.message}` });
         }
-        const vp = require('./videoplay');
+        const vp = videoplayMod();
         try {
           const id = guard.assertItemId(body.id);
           const ok = vp.pauseSession(id);
@@ -955,7 +982,7 @@ function createServer({ hub, port = DEFAULT_PORT, host = '127.0.0.1', onShutdown
       }
       // 播放缓存管理：列一下占了多大、清单个 / 清全部
       if (pn === '/api/hub/play/cache' && req.method === 'GET') {
-        const vp = require('./videoplay');
+        const vp = videoplayMod();
         try { return json(res, 200, vp.cacheList()); } catch (e) {
           return json(res, 500, { error: e.message });
         }
@@ -965,7 +992,7 @@ function createServer({ hub, port = DEFAULT_PORT, host = '127.0.0.1', onShutdown
         try { body = JSON.parse((await readBody(req)) || '{}') || {}; } catch (e) {
           return json(res, e.statusCode || 400, { error: e.statusCode === 413 ? '请求体过大' : `请求体不是合法 JSON：${e.message}` });
         }
-        const vp = require('./videoplay');
+        const vp = videoplayMod();
         try {
           const all = body.all === true;
           const id = all ? undefined : guard.assertItemId(body.id);
@@ -976,7 +1003,7 @@ function createServer({ hub, port = DEFAULT_PORT, host = '127.0.0.1', onShutdown
         }
       }
       if (pn === '/api/hub/cdn' && req.method === 'GET') {
-        const cdn = require('./cdn');
+        const cdn = cdnMod();
         const cached = cdn.loadCached();
         return json(res, 200, {
           ok: true,
@@ -987,7 +1014,7 @@ function createServer({ hub, port = DEFAULT_PORT, host = '127.0.0.1', onShutdown
       }
       // 复用下载中心这条 CM 连接测速，避免同一 refresh token 同时开两条会话
       if (pn === '/api/hub/cdn/test' && req.method === 'POST') {
-        const cdn = require('./cdn');
+        const cdn = cdnMod();
         const packjob = require('./packjob');
         const client = await packjob.getSharedClient(() => {});
         try {
@@ -1030,7 +1057,7 @@ function createServer({ hub, port = DEFAULT_PORT, host = '127.0.0.1', onShutdown
   // 「已启动」必须等 listening 事件：listen() 是异步的，提前打印会在 EADDRINUSE 时
   // 出现「已启动」和「监听失败」两条自相矛盾的日志
   server.on('listening', () => {
-    const addr = server.address();
+    const addr = /** @type {import('net').AddressInfo} */ (server.address());
     logger(`下载中心已在应用进程内启动: ${hubUrl(addr && addr.port ? addr.port : port)}`);
   });
   server.listen(port, host);
@@ -1099,7 +1126,7 @@ function hubJson(port, method, pathname, body, timeoutMs = 30000) {
  */
 let hubEnsure = null;
 
-async function ensureHub({ port = DEFAULT_PORT, logger = () => {}, mainPort = 3090 } = {}) {
+async function ensureHub({ port = DEFAULT_PORT, logger = (/** @type {string} */ _m) => {}, mainPort = 3090 } = {}) {
   const p = portOf(port);
   const key = String(p);
   if (hubEnsure && hubEnsure.key === key) return hubEnsure.promise;
@@ -1127,5 +1154,6 @@ async function ensureHub({ port = DEFAULT_PORT, logger = () => {}, mainPort = 30
 
 module.exports = {
   DEFAULT_PORT,
+  jobSummaryLine,
   createHub, createServer, ensureHub, pingHub, hubJson, setUiToken,
 };

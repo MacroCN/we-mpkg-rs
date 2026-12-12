@@ -180,6 +180,23 @@ function prewarmWebLogin() {
   return webLoginTask;
 }
 
+/**
+ * 等下载中心把手上的任务跑完（同一个 refresh token 不能同时开两条 CM 会话，
+ * 否则 Steam 会互踢）。原来这里直接抛错让用户「等任务结束再点」，实测基本等于让人干瞪眼：
+ * 一个几百 MB 的条目要跑几分钟。改成排队等，最多等 maxMs。
+ * @returns {Promise<any>} 最后一次探测到的 hub 状态（可能仍 busy）
+ */
+async function waitHubIdle(port, maxMs) {
+  const until = Date.now() + maxMs;
+  let last = null;
+  for (;;) {
+    try { last = await dlhub.pingHub(port, 800); } catch { last = null; }
+    if (!last || (last.running || 0) === 0) return last;
+    if (Date.now() >= until) return last;
+    await new Promise((r) => setTimeout(r, 2000));
+  }
+}
+
 /** 下载中心在跑就直接问它要（复用它的 CM 连接），否则本进程临时连一次 */
 async function runCdnTest() {
   if (cdnTestState.state === 'running') return cdnTestState;
@@ -193,9 +210,13 @@ async function runCdnTest() {
   cdnTestState = { state: 'running', startedAt: Date.now(), finishedAt: 0, error: null, progress: null, network: cdn.networkInfo() };
   try {
     let data = null;
-    const alive = await dlhub.pingHub(HUB_PORT, 800);
+    let alive = await dlhub.pingHub(HUB_PORT, 800);
+    if (alive && (alive.running || 0) > 0) {
+      console.log(`  CDN 节点: 有 ${alive.running} 个下载任务在跑，等它们结束再测速（最多等 3 分钟）`);
+      alive = await waitHubIdle(HUB_PORT, 180000);
+    }
     if (alive) {
-      if ((alive.running || 0) > 0) throw new Error('有下载任务正在跑，等它结束再测速（同一个账号不能同时开两条 CM 会话）');
+      if ((alive.running || 0) > 0) throw new Error('下载任务一直在跑，本次跳过测速（不影响正在进行的下载）');
       try {
         const r = await dlhub.hubJson(HUB_PORT, 'POST', '/api/hub/cdn/test', {}, 120000);
         if (r.status === 200 && r.body && r.body.ok !== false) data = r.body;
@@ -323,7 +344,13 @@ const server = http.createServer(async (req, res) => {
     const t0 = Date.now();
     res.on('finish', () => {
       const ms = Date.now() - t0;
-      if (ms >= 1000) console.log(`  ⏱ ${req.method} ${pn} ${ms} ms`);
+      // 事件流请求在后台被冻结时墙钟能有十几分钟，扣掉冻结段才是「真正慢了多少」
+      const frozen = require('./freeze').frozenBetween(t0, Date.now());
+      const active = Math.max(0, ms - frozen);
+      if (active >= 1000) {
+        const tail = frozen >= 1000 ? `（另有 ${(frozen / 1000).toFixed(0)} s 系统冻结已扣除）` : '';
+        console.log(`  ⏱ ${req.method} ${pn} ${active} ms${tail}`);
+      }
     });
   }
   try {
@@ -1008,28 +1035,40 @@ const server = http.createServer(async (req, res) => {
 /**
  * 启动时清掉 24 小时以前的下载缓存目录。
  * 失败任务会保留缓存以便断点续传，但一直留着会占空间，过一天就自动回收。
+ *
+ * 异步做：一个下载目录可能是几百 MB 的树，同步删会把启动时的首个请求一起卡住。
+ * 目录多时每条之间让出一次事件循环，界面连上来时不会感到停顿。
  */
-function pruneStaleDownloads(maxAgeMs = 24 * 3600 * 1000) {
-  if (config.KEEP_DOWNLOAD) return;
+async function pruneStaleDownloads(maxAgeMs = 24 * 3600 * 1000) {
+  if (config.KEEP_DOWNLOAD) return 0;
   const base = config.DOWNLOAD_DIR;
   let entries = [];
-  try { entries = fs.readdirSync(base); } catch { return; }
+  try { entries = await fs.promises.readdir(base); } catch { return 0; }
   const now = Date.now();
+  let removed = 0;
   for (const name of entries) {
     if (!/^js-/.test(name)) continue;
     const p = path.join(base, name);
     try {
-      const st = fs.statSync(p);
+      const st = await fs.promises.stat(p);
       if (now - st.mtimeMs > maxAgeMs) {
-        fs.rmSync(p, { recursive: true, force: true });
+        await fs.promises.rm(p, { recursive: true, force: true });
         console.log(`  已回收过期下载缓存: ${p}`);
+        removed++;
       }
     } catch { /* ignore */ }
+    await new Promise((r) => setImmediate(r));
   }
+  return removed;
 }
 
 function start(port = config.PORT, opts = {}) {
   mainPort = port;
+  // 进程级兜底：安卓上 libnode 就在 App 进程里，node::Start 只能调一次，
+  // 一次没人 await 的 rejection 就足以让整个服务消失。测试可以传 crashGuard:false 关掉。
+  if (opts.crashGuard !== false) {
+    require('./crashguard').install({ logDir: config.LOG_DIR, logger: (m) => console.log(m) });
+  }
   // 只有安卓壳显式带 --ui-auth 才开本机鉴权；桌面/测试不传，保持旧行为。
   UI_TOKEN = opts.uiAuth ? String(opts.uiToken || configMod.uiToken() || '') : '';
   if (opts.uiAuth && !UI_TOKEN) {
@@ -1039,16 +1078,16 @@ function start(port = config.PORT, opts = {}) {
   }
   dlhub.setUiToken(UI_TOKEN);
   ensureDirs();
-  // 关键：端口要尽早就绪。缓存回收/日志治理会遍历目录（首次冷启动能吃掉好几秒），
+  // 关键：端口要尽早就绪。缓存回收/日志治理要遍历目录（首次冷启动可能涉及上万条目），
   // 一律推到 listen 之后在空跑时段做，界面先连上再慢慢收尾。
+  // 两者都是异步的（内部按批 setImmediate 让出），所以既不会卡住请求，也不会拖住进程退出。
   const deferredMaintenance = () => {
     setImmediate(() => {
-      try { pruneStaleDownloads(); } catch (e) { console.log(`  ⚠ 过期缓存回收跳过: ${e.message}`); }
-      try {
-        require('./cachegc').run({ cacheDir: config.CACHE_DIR, logDir: config.LOG_DIR, logger: (m) => console.log(m) });
-      } catch (e) {
-        console.log(`  ⚠ 缓存治理跳过: ${e.message}`);
-      }
+      pruneStaleDownloads()
+        .catch((e) => console.log(`  ⚠ 过期缓存回收跳过: ${e.message}`));
+      require('./cachegc')
+        .run({ cacheDir: config.CACHE_DIR, logDir: config.LOG_DIR, logger: (m) => console.log(m) })
+        .catch((e) => console.log(`  ⚠ 缓存治理跳过: ${e.message}`));
     });
     // 预热筛选分组：首次抓取要连社区站，用户进页面才发就白等一次跨境请求。
     // 失败不写缓存，下次用户进页面还会重试，所以这里吞掉异常即可。
@@ -1111,11 +1150,18 @@ function start(port = config.PORT, opts = {}) {
       // 和 Java 侧的 BootTrace 相减≈进程创建 + so 加载 + 线程调度
       console.log(`\n  we-mpkg 已启动: http://localhost:${port}`);
       console.log(`  node 冷启动: ${Math.round(process.uptime() * 1000)}ms（含 require 链与解包检查）`);
-      deferredMaintenance();
+      // 测试里只关心路由与守卫，缓存治理/预热/线程采样都关掉，免得跑一次测试就对外发请求。
+      if (opts.maintenance !== false) deferredMaintenance();
+      // 冻结探针：正式版也要开，否则上报的「用时」会被后台挂起撑大（见 src/freeze.js）
+      if (opts.maintenance !== false) {
+        try { require('./freeze').install(); } catch { /* 记账失败只影响用时精确度 */ }
+      }
       // 线程级 CPU / 事件循环卡顿取证：下载大文件时界面要等，日志里能直接看出是谁在烧核
-      try { require('./threadstat').start(); } catch { /* 采集失败不影响服务 */ }
+      if (opts.threadstat !== false) {
+        try { require('./threadstat').start(); } catch { /* 采集失败不影响服务 */ }
+      }
       // 端口已就绪后再同步设置 webLoginTask；这样手动测速也不会和预热并发建 CM 会话。
-      startWarmup();
+      if (opts.warmup !== false) startWarmup();
       if (!guard.isLoopbackHost(host)) {
         console.log(`  网络监听地址: ${host}（已启用访问令牌，请用带 ?token= 的地址打开）`);
       }

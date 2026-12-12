@@ -1,3 +1,4 @@
+// @ts-check
 /*
  * SPDX-License-Identifier: MIT
  * Copyright (c) 2026 MacroCN
@@ -46,7 +47,12 @@ function patchTextDecoderForNoIcu() {
     }
     decode(buf) { return this._d.decode(buf); }
   }
-  globalThis.TextDecoder = TextDecoderNoFatal;
+  // 刻意只实现 lzma-wasm 用到的那两个成员（constructor + decode），
+  // 不是完整的 TextDecoder：这里要的是「在没有 ICU 的 Node 上别一上来就抛」。
+  // 所以绕过 TS 的结构检查，用 any 赋值。
+  /** @type {any} */
+  const shimClass = TextDecoderNoFatal;
+  globalThis.TextDecoder = shimClass;
   textDecoderPatched = true;
   return 'patched';
 }

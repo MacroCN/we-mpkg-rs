@@ -120,6 +120,15 @@ function hasLoginCookie() {
 }
 
 /**
+ * 当前登录 cookie 的指纹（不存原文，只给缓存 key 用）。
+ * 换号后 cookie 内容变了 → 浏览缓存自动换一个命名空间，不会把上一个号看到的内容给新号。
+ */
+function loginCookieFingerprint() {
+  if (!loginCookie) return '';
+  return require('crypto').createHash('sha1').update(loginCookie).digest('hex').slice(0, 16);
+}
+
+/**
  * steamcommunity 的偏好 Cookie（避免反复的成人内容年龄确认）
  * @param {{anon?:boolean}} opts anon:true 时故意不带登录态，用于「匿名 vs 账号」对比
  */
@@ -407,4 +416,4 @@ async function testProxy(raw, url = 'https://api.steampowered.com/ISteamWebAPIUt
   }
 }
 
-module.exports = { request, getText, postForm, parseProxy, testProxy, currentProxy, steamCookie, setLoginCookie, hasLoginCookie, UA, sleep};
+module.exports = { request, getText, postForm, parseProxy, testProxy, currentProxy, steamCookie, setLoginCookie, hasLoginCookie, loginCookieFingerprint, UA, sleep};

@@ -37,6 +37,7 @@ const { warnOnce } = require('./warn');
 const mp4check = require('./mp4check');
 const netpref = require('./netpref');
 const errors = require('./errors');
+const { Gate } = require('./bggate');
 
 const VIDEO_EXT = new Set(['.mp4', '.webm', '.mkv', '.mov', '.m4v', '.avi', '.wmv']);
 const MIME = {
@@ -408,40 +409,14 @@ function isForceRaw(url) {
   return /(?:^|[?&])raw=1(?:&|$)/.test(String(url || ''));
 }
 
-/** 单条 Range 头；不支持多段（浏览器会另发请求） */
+/**
+ * 单条 Range 头：实现在 src/range.js（与成品下载共用同一套语义）。
+ * 注意「没带 Range」和「Range 写错」必须分开：前者要整份 200，后者才 416。
+ * src/range.js 两者都回 null，所以这里以 header 是否存在来区分。
+ */
 function parseRange(header, size) {
   if (!header) return null;
-  const raw = String(header).trim();
-  // 媒体播放器偶尔会带逗号多段 Range（代理/重试合并都可能）；HTTP 语义应回
-  // multipart，但播放器只等一条媒体流，这里按第一段处理，别用一个 416 把播放打死。
-  const first = raw.split(',')[0].trim();
-  const m = /^bytes=(\d*)-(\d*)$/i.exec(first);
-  if (!m) return 'bad';
-  const [, a, b] = m;
-  if (!a && !b) return 'bad';
-  let start;
-  let end;
-  if (!a) {
-    const n = parseInt(b, 10);
-    if (!n) return 'bad';
-    start = Math.max(0, size - n);
-    end = size - 1;
-  } else {
-    start = parseInt(a, 10);
-    end = b === '' ? size - 1 : parseInt(b, 10);
-    // 个别播放器在 EOF 会再探一次 start=size（把末尾当独占下标）。按 416 回
-    // 会让 Media3 直接判 IO_BAD_HTTP_STATUS；这里夹到最后一个字节，代价只是
-    // 多读 1 字节，换来的是播放器能正常收尾。
-    if (start === size) {
-      if (!(size > 0)) return 'bad';
-      start = size - 1;
-      end = size - 1;
-    } else if (start > end || start >= size) {
-      return 'bad';
-    }
-    end = Math.min(end, size - 1);
-  }
-  return { start, end, partial: true };
+  return require('./range').parseRange(header, size) || 'bad';
 }
 
 function mimeOf(fileRel) {
@@ -472,7 +447,15 @@ function noteChunkFail(s) {
   if (s.log) s.log(`网络连续失败 ${NET_FAIL_LIMIT} 次，暂停取块 ${Math.round(NET_COOL_MS / 1000)} 秒`);
 }
 
-/** 分块的 sha1（manifest 里给的就是 sha1，40 位 hex） */
+/**
+ * 分块的 sha1（manifest 里给的就是 sha1，40 位 hex）。
+ *
+ * 刻意留在主线程，不下沉到解码线程池 —— 实测（x86 参考值，真机约 2 倍）：
+ *   主线程 sha1 1 MB = 0.6 ms；线程池一次往返（结构化克隆 + IPC）= 2.2 ms。
+ * sha1 和拷贝都是线性成本，比例不随块大小改变，所以搬过去是净亏：
+ * 省下 0.6 ms 的 CPU，却要多花 1 ms 的主线程等待。LZMA 解压（69 ms/MB）才值得下沉。
+ * 想再省这块 CPU，唯一有效的办法是「少校验」（已经做过：只在校验磁盘缓存时算）。
+ */
 function sha1Of(buf) {
   return crypto.createHash('sha1').update(buf).digest('hex');
 }
@@ -1585,27 +1568,42 @@ async function serveMedia(id, req, res) {
   }
 }
 
+/** 后台重活的全局闸门：校验、自检这类「整文件过一遍 CPU」的事一次只跑一件 */
+const bgGate = new Gate({
+  concurrency: 1,
+  holdMs: 90 * 1000,
+  onWarn: (m) => console.warn(`[videoplay] ${m}`),
+});
+const bgGateTick = setInterval(() => bgGate.checkStuck(), 30 * 1000);
+if (bgGateTick.unref) bgGateTick.unref();
+
 /** 后台把整份缓存过的文件逐块校验一遍；发现坏块就剔掉重新下 */
 async function bgVerify(s) {
   if (s.verifying) return;
   s.verifying = true;
   try {
-    for (const c of s.chunks.slice()) {
-      if (!sessions.has(s.id)) return; // 会话被关了就别继续读盘
-      const key = String(c.offset);
-      if (s.verified.has(key) || !s.done.has(key)) continue;
-      let buf;
-      try { buf = await readAt(s, c.offset, c.size); } catch { return; }
-      if (buf.length === c.size && sha1Of(buf) === c.sha) { s.verified.add(key); continue; }
-      // 坏块：撤销 done，重新排队；这时 complete 也要退回去，UI 才显示「后台缓存中」
-      s.done.delete(key);
-      s.bytesDone = Math.max(0, s.bytesDone - c.size);
-      s.complete = false;
-      // 旧 faststart 副本是从坏缓存重排出来的，必须一起作废，不能下一次继续下发。
-      dropFaststartState(s);
-      saveSoon(s);
-      requestChunk(s, c, 0).catch(() => {});
-    }
+    // 走全局闸门：6 个会话同时开 6 份校验，等于把整个文件 sha1 六遍叠在播放上，
+    // 手机端就是「后台很忙但界面在等」的那种烫。排队后总时长略长，峰值降到一份。
+    await bgGate.run(`verify:${s.id}`, async () => {
+      for (const c of s.chunks.slice()) {
+        if (!sessions.has(s.id)) return; // 会话被关了就别继续读盘
+        // 每块之后让出一次事件循环：sha1 是同步的，连着一整份跑会堵住播放请求的分发
+        await new Promise((r) => setImmediate(r));
+        const key = String(c.offset);
+        if (s.verified.has(key) || !s.done.has(key)) continue;
+        let buf;
+        try { buf = await readAt(s, c.offset, c.size); } catch { return; }
+        if (buf.length === c.size && sha1Of(buf) === c.sha) { s.verified.add(key); continue; }
+        // 坏块：撤销 done，重新排队；这时 complete 也要退回去，UI 才显示「后台缓存中」
+        s.done.delete(key);
+        s.bytesDone = Math.max(0, s.bytesDone - c.size);
+        s.complete = false;
+        // 旧 faststart 副本是从坏缓存重排出来的，必须一起作废，不能下一次继续下发。
+        dropFaststartState(s);
+        saveSoon(s);
+        requestChunk(s, c, 0).catch(() => {});
+      }
+    });
   } finally {
     s.verifying = false;
   }

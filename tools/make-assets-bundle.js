@@ -41,8 +41,13 @@ function collect(root) {
     for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
       const abs = path.join(dir, ent.name);
       const name = rel ? `${rel}/${ent.name}` : ent.name;
-      if (ent.isDirectory()) walk(abs, name);
-      else out.push({ abs, name });
+      if (ent.isDirectory()) { walk(abs, name); continue; }
+      // .bin/ 里是给 shell 用的符号链接；prune-node-modules 删掉 typescript 之类之后
+      // 这里会留下悬空链接，stat 会 ENOENT。悬空链接本来也不该进 APK，直接跳过。
+      if (ent.isSymbolicLink()) {
+        try { fs.statSync(abs); } catch { continue; }
+      }
+      out.push({ abs, name });
     }
   };
   walk(root, '');
