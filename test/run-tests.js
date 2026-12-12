@@ -5817,6 +5817,22 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     assert.strictEqual(overlapMs([{ from: 0, to: 1000 }], 500, 500), 0);
   });
 
+  await testAsync('冻结记账：迟到窗口的判定（抖动不算、真卡不算、冻结才算）', async () => {
+    const { isFrozenWindow } = require('../src/freeze');
+    // 普通抖动：1.5 s 迟到、CPU 几乎没有，也不记（门槛 3 s）
+    assert.strictEqual(isFrozenWindow(1500, 0), false);
+    // 迟到 10 s、进程一点 CPU 没花 → 被系统挂起
+    assert.strictEqual(isFrozenWindow(10000, 5), true);
+    // 迟到 10 s、CPU 花掉 4 s → 主线程被自己的同步活儿占住，是真卡，不能从用时里扣
+    assert.strictEqual(isFrozenWindow(10000, 4000), false);
+    // 刚好压在线上：20% 视为没冻结（宁可少扣）
+    assert.strictEqual(isFrozenWindow(10000, 2000), false);
+    assert.strictEqual(isFrozenWindow(10000, 1999), true);
+    // 异常输入不该抛
+    assert.strictEqual(isFrozenWindow(0, 0), false);
+    assert.strictEqual(isFrozenWindow(-5, 0), false);
+  });
+
   await testAsync('冻结记账：install 幂等、frozenBetween 只算区间内、__reset 清零', async () => {
     const freeze = require('../src/freeze');
     freeze.__reset();

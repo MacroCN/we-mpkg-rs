@@ -26,6 +26,17 @@ let totalFrozen = 0;
 /** @type {Array<{from:number,to:number}>} */
 let windows = [];
 
+/**
+ * 这一跳迟到的 gap 毫秒算不算「被系统冻结」。纯函数：tick 里只剩取值和记账。
+ * @param {number} gap 实际迟到多久
+ * @param {number} cpuMs 这一窗口进程用掉的 CPU
+ */
+function isFrozenWindow(gap, cpuMs) {
+  if (!(gap >= MIN_GAP_MS)) return false;   // 普通抖动（GC、syscall）不值得记账
+  if (cpuMs >= gap * FROZEN_CPU_RATIO) return false; // 主线程被自己的同步活儿占住：真卡，不该扣
+  return true;
+}
+
 function tick() {
   const now = Date.now();
   const gap = now - expect;
@@ -35,8 +46,7 @@ function tick() {
     if (cpu0) { const d = process.cpuUsage(cpu0); cpuMs = (d.user + d.system) / 1000; }
   } catch { /* 拿不到就当 0（宁可少扣） */ }
   try { cpu0 = process.cpuUsage(); } catch { cpu0 = null; }
-  if (gap < MIN_GAP_MS) return;
-  if (cpuMs >= gap * FROZEN_CPU_RATIO) return;
+  if (!isFrozenWindow(gap, cpuMs)) return;
   totalFrozen += gap;
   windows.push({ from: now - gap, to: now });
   if (windows.length > MAX_WINDOWS) windows.shift();
@@ -82,6 +92,7 @@ function stats() {
 const api = {
   install,
   frozenBetween,
+  isFrozenWindow,
   stats,
   /** 只在测试里用 */
   __reset() {

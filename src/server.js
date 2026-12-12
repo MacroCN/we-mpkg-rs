@@ -183,7 +183,7 @@ function prewarmWebLogin() {
 /**
  * 等下载中心把手上的任务跑完（同一个 refresh token 不能同时开两条 CM 会话，
  * 否则 Steam 会互踢）。原来这里直接抛错让用户「等任务结束再点」，实测基本等于让人干瞪眼：
- * 一个几百 MB 的条目要跑几分钟。改成排队等，最多等 WAIT_IDLE_MS。
+ * 一个几百 MB 的条目要跑几分钟。改成排队等，最多等 maxMs。
  * @returns {Promise<any>} 最后一次探测到的 hub 状态（可能仍 busy）
  */
 async function waitHubIdle(port, maxMs) {

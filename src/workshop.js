@@ -379,6 +379,8 @@ async function getItemDetailUncached(id, opts = {}) {
   } else if (isRateLimited(htmlRes.e)) {
     htmlCooldownUntil = Date.now() + DETAIL_429_COOLDOWN_MS;
     console.log(`  工坊详情页被限流（HTTP 429），${DETAIL_429_COOLDOWN_MS / 1000} s 内只用基础数据`);
+  } else if (htmlRes.e && htmlRes.e.cooling) {
+    // 冷却期内是我们自己主动不拉 HTML，不是抓取失败，别打告警污染日志
   } else {
     // 国内网络常失败；基础数据还在时只是少了描述/作者，留一行便于区分「没抓到」和「条目不存在」
     warnOnce('workshop.detail.html', '工坊详情页 HTML 拉取失败，改用基础信息', htmlRes.e);
