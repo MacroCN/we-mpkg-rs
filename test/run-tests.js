@@ -4503,9 +4503,9 @@ test('saveToken replace：换账号不继承旧账号名', () => {
   const cfg = require('../src/config');
 
   await testAsync('条目更新重建会话时，旧的 faststart 副本与版本标记一起删掉', async () => {
-    const oldOut = cfg.OUTPUT_DIR;
+    const oldOut = cfg.config.OUTPUT_DIR;
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'we-faststart-'));
-    cfg.OUTPUT_DIR = dir;
+    cfg.config.OUTPUT_DIR = dir;
     try {
       const id = 'upd-1001';
       const pd = vp.playDir(id);
@@ -4527,15 +4527,15 @@ test('saveToken replace：换账号不继承旧账号名', () => {
       assert.strictEqual(fs.statSync(s.filePath).size, 16);
       await s.fh.close();
     } finally {
-      cfg.OUTPUT_DIR = oldOut;
+      cfg.config.OUTPUT_DIR = oldOut;
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
 
   await testAsync('发现坏块后旧 faststart 副本和会话状态一起作废', async () => {
-    const oldOut = cfg.OUTPUT_DIR;
+    const oldOut = cfg.config.OUTPUT_DIR;
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'we-faststart-drop-'));
-    cfg.OUTPUT_DIR = dir;
+    cfg.config.OUTPUT_DIR = dir;
     try {
       const id = 'drop-1001';
       const pd = vp.playDir(id);
@@ -4560,7 +4560,7 @@ test('saveToken replace：换账号不继承旧账号名', () => {
       assert.strictEqual(s.noFaststartNeeded, false);
       assert.strictEqual(s.faststartFail, null);
     } finally {
-      cfg.OUTPUT_DIR = oldOut;
+      cfg.config.OUTPUT_DIR = oldOut;
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
@@ -4585,9 +4585,9 @@ test('saveToken replace：换账号不继承旧账号名', () => {
   });
 
   await testAsync('prepare 被取消后 setupFromFile 不能再打开/泄漏 fd', async () => {
-    const oldOut = cfg.OUTPUT_DIR;
+    const oldOut = cfg.config.OUTPUT_DIR;
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'we-abort-'));
-    cfg.OUTPUT_DIR = dir;
+    cfg.config.OUTPUT_DIR = dir;
     try {
       const s = { id: 'aborted-1', aborted: true };
       await assert.rejects(
@@ -4599,7 +4599,7 @@ test('saveToken replace：换账号不继承旧账号名', () => {
       );
       assert.strictEqual(s.fh, undefined, '被取消的会话不应留下文件句柄');
     } finally {
-      cfg.OUTPUT_DIR = oldOut;
+      cfg.config.OUTPUT_DIR = oldOut;
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
@@ -4638,9 +4638,9 @@ test('saveToken replace：换账号不继承旧账号名', () => {
   });
 
   await testAsync('大文件未缓存完也立即判定为无法重排', async () => {
-    const oldOut = cfg.OUTPUT_DIR;
+    const oldOut = cfg.config.OUTPUT_DIR;
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'we-faststart-big-'));
-    cfg.OUTPUT_DIR = dir;
+    cfg.config.OUTPUT_DIR = dir;
     try {
       const s = { id: 'big-incomplete', size: 200 * 1024 * 1024, complete: false };
       const r = await vp.prepareFaststart(s, false);
@@ -4648,7 +4648,7 @@ test('saveToken replace：换账号不继承旧账号名', () => {
       assert.ok(s.faststartFail, '应写入终态，不能只返回 preparing');
       assert.strictEqual(s.faststartFail.code, 'too-large');
     } finally {
-      cfg.OUTPUT_DIR = oldOut;
+      cfg.config.OUTPUT_DIR = oldOut;
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
@@ -5324,6 +5324,27 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     const t1 = Date.now();
     for (const cost of [40, 40, 40]) await chunkfetch.__paceDecode(cost); // eslint-disable-line no-await-in-loop
     assert.ok(Date.now() - t1 < 20, '不限速时不该等待');
+    chunkfetch.__setPaceOn(false);
+    chunkfetch.setDecodeBudget(keep);
+  });
+
+  await testAsync('解码限速：让出时间按预算兑现（并发也共享同一本账）', async () => {
+    const chunkfetch = require('../src/chunkfetch');
+    const keep = chunkfetch.decodeStats().pace.budgetMs;
+    chunkfetch.__setPaceOn(true);
+    chunkfetch.setDecodeBudget(50);
+    // 50 ms CPU / 秒 ⇒ 20 ms 的 CPU 必须换 400 ms 空闲。
+    // 旧实现「开窗 + 睡完减预算」会把同一笔账抵两次，实测只睡 0~10 ms，占空比是预算的三倍。
+    const t0 = Date.now();
+    await chunkfetch.__paceDecode(20);
+    const once = Date.now() - t0;
+    assert.ok(once >= 300, `20 ms 成本在 50 ms/s 下应让出约 400 ms，实际 ${once} ms`);
+    assert.ok(once <= 700, `让出时间过长：${once} ms`);
+    // 4 路并发取块共享 allowanceAt：各 5 ms 合计 20 ms，同样要排出约 400 ms
+    const t1 = Date.now();
+    await Promise.all([5, 5, 5, 5].map((c) => chunkfetch.__paceDecode(c)));
+    const par = Date.now() - t1;
+    assert.ok(par >= 250, `并发时让出时间应按合计成本算，实际 ${par} ms`);
     chunkfetch.__setPaceOn(false);
     chunkfetch.setDecodeBudget(keep);
   });

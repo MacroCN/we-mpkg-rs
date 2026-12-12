@@ -429,13 +429,20 @@ const DEC_LOG_BYTES = 64 * 1024 * 1024;
  */
 let decodeBudgetMs = 300;
 let paceOn = false; // 只有真正接管下载时才开始限速，测试与打包路径不受影响
-const paceStats = { winStart: 0, used: 0, waitedMs: 0, waits: 0 };
+/**
+ * 预算账本（漏桶）：`allowanceAt` 是「下一次允许立刻烧 CPU 的时间点」。
+ *
+ * 每烧 cost 毫秒 CPU，就要用 cost/budget 秒的真实时间把预算挣回来 —— 这段补偿时间
+ * 落在未来，于是 allowanceAt 往后推；调用方睡到那个时间点即可。
+ * 这套记法自带并发正确性：4 路取块共享同一个 allowanceAt，谁也免不了账。
+ */
+const paceStats = { allowanceAt: 0, used: 0, waitedMs: 0, waits: 0 };
 
 /** 设解码预算（毫秒 CPU / 秒，0 = 不限速） */
 function setDecodeBudget(ms) {
   const n = Number(ms);
   decodeBudgetMs = Number.isFinite(n) && n >= 0 ? n : decodeBudgetMs;
-  paceStats.winStart = 0;
+  paceStats.allowanceAt = 0;
   paceStats.used = 0;
   return decodeBudgetMs;
 }
@@ -444,33 +451,36 @@ function paceSleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
+/** 当前还欠多少毫秒 CPU 的账（只用于日志与测试） */
+function pendingDebtMs() {
+  const wait = paceStats.allowanceAt - Date.now();
+  return wait > 0 ? (wait * decodeBudgetMs) / 1000 : 0;
+}
+
 /**
- * 按预算让出时间片：超过本秒预算就睡到下一窗口，把 CPU 让给界面与其它进程。
+ * 按预算让出时间片：把超支的 CPU 用「睡回去」的方式还上。
  *
- * 记账必须是「减法」，不能睡完就清零：
- *   1) 清零等于把这一秒多烧的账一笔勾销，长期实际占空比会高于设定值；
- *   2) 下载是 4 路并发取块，每一路都会走到这里，各自清零会让预算实际放大到 2~3 倍
- *      —— 表现就是「明明设了 300 ms/s，手机还是烫」；
- *   3) 窗口起点也不能改成 now+wait，那样窗口边界会一直往后漂，永远进不了重置分支。
- * 正确做法：睡眠只偿还「这一秒超出的部分」，窗口整体顺延 wait。
+ * 为什么不是「按秒开窗、超了就睡、睡完清零」：那套写法在 3.2.28 里实测只兑现了约
+ * 三分之一的预算 —— 30 块 / 每块 100 ms 成本（共 3000 ms）在 300 ms/s 下只睡了 900 ms，
+ * 换算下来占空比仍在 30% 以上，真机表现就是「设了 300 ms/s 还是烫」。
+ * 原因是睡眠既顺延了窗口、又把 used 减掉一整份预算，同一笔账被抵了两次。
+ *
+ * 漏桶记法没有窗口边界可漂移：只维护「允许继续烧的时间点」，睡到那里就正好还清。
+ * 单次最多睡 1 s：更长的欠账留给下一块继续还，避免一块数据被卡住太久。
  */
 async function paceDecode(costMs) {
   if (!paceOn || decodeBudgetMs <= 0) return;
+  const cost = Math.max(0, Number(costMs) || 0);
   const now = Date.now();
-  if (!paceStats.winStart || now - paceStats.winStart >= 1000) {
-    paceStats.winStart = now;
-    paceStats.used = 0;
-  }
-  paceStats.used += costMs || 0;
-  const over = paceStats.used - decodeBudgetMs;
-  if (over <= 0) return;
-  // 欠账按整毫秒还，单次最多睡 1 s（更大的欠账留到下一轮继续还，避免长时间卡住一块）
-  const wait = Math.min(Math.ceil(over), 1000);
-  paceStats.used = over;        // 只扣掉已偿还的部分，欠账保留
-  paceStats.winStart += wait;   // 窗口整体顺延，边界不漂移
-  paceStats.waitedMs += wait;
+  paceStats.allowanceAt = Math.max(paceStats.allowanceAt, now) + (cost * 1000) / decodeBudgetMs;
+  paceStats.used = pendingDebtMs();
+  const wait = paceStats.allowanceAt - now;
+  if (wait < 1) return;
+  const sleep = Math.min(Math.ceil(wait), 1000);
+  paceStats.waitedMs += sleep;
   paceStats.waits += 1;
-  await paceSleep(wait);
+  await paceSleep(sleep);
+  paceStats.used = pendingDebtMs();
 }
 
 /** 解码线程累计解了多少块（日志窗口内用增量） */
@@ -575,7 +585,7 @@ function resetDefaultBudget() {
   try { poolUp = require('./decodepool').available(); } catch { /* 起不来就按主线程算 */ }
   decodeBudgetMs = poolUp ? 600 : 300;
   paceStats.used = 0;
-  paceStats.winStart = 0;
+  paceStats.allowanceAt = 0;
   return decodeBudgetMs;
 }
 

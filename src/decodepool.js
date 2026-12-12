@@ -146,9 +146,14 @@ function dispatch(slot, job) {
   slot.job = job;
   // 超时从「真正派发」开始算：排队等待不该算进单块的解码时间
   job.timer = setTimeout(() => {
-    if (slot.job === job) { slot.job = null; slot.busy = false; }
     stats.timeout += 1;
+    // 线程卡住时不能只把 slot 标成空闲：排队等在这条线程上的块会各自再等满 60 s，
+    // 4 路并发取块时表现为「一个坏块让整条下载停几分钟」。直接弃掉这条线程，
+    // 它的队列立刻 reject 回主线程解，其它线程不受影响。
+    if (slot.job === job) { slot.job = null; slot.busy = false; }
     job.reject(new Error('解码线程超时'));
+    try { slot.w.terminate(); } catch { /* ignore */ }
+    dropWorker(slot, new Error('解码线程超时'));
   }, CHUNK_TIMEOUT_MS);
   const t0 = hr();
   try {
