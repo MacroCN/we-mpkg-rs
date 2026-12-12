@@ -301,6 +301,9 @@ function sceneHasAudioReactive(projectDir, opts = {}) {
         if (sub) return sub;
         continue;
       }
+      // project.json 只描述通用设置，正文能力由调用方按 general.supportsaudioprocessing 单独读，
+      // 混进来会让「标志」和「文本扫描」两路永远同真同假，分歧日志就失去意义。
+      if (depth === 0 && ent.name.toLowerCase() === 'project.json') continue;
       const ext = path.extname(ent.name).toLowerCase();
       if (!SHADER_EXT.has(ext) && !DATA_EXT.has(ext)) continue;
       try {
@@ -776,10 +779,22 @@ function stripAudio(projectDir, opts = {}) {
   if (opts.preserveAudio) return result;
   // 壁纸里有音频交互（频谱/音频响应）时保留音频：删掉监听器就收不到数据，相关层会整层空掉。
   // 其余情况（只有一段 BGM）照旧剥离，官方导出手机版也不带。
-  const audioReactive = opts.autoKeepAudioReactive !== false && sceneHasAudioReactive(projectDir, { onLog });
+  //
+  // 判据两路取并集：
+  //   1) project.json 的 general.supportsaudioprocessing —— 官方文档写明「编辑器每次保存按场景实际用途写入」，
+  //      比我们扫文本权威，但只能证明「场景用了音频处理」，不区分频谱层是否被删；
+  //   2) 扫 schader/JSON 文本找 g_AudioSpectrum 之类 —— 能定位到具体层，但 SceneScript 里读音频就漏了。
+  // 先并集 + 记分歧，跑一版看数据再决定要不要把启发式降级成兜底。
+  const project = readProjectJson(projectDir);
+  const flagAudio = !!(project && project.general && project.general.supportsaudioprocessing === true);
+  const heurAudio = sceneHasAudioReactive(projectDir, { onLog });
+  if (flagAudio !== heurAudio) {
+    onLog(`  音频交互判定: project.json 标志=${flagAudio ? '有' : '无'}，文本扫描=${heurAudio ? '有' : '无'}（取并集，留作后续收敛依据）`);
+  }
+  const audioReactive = opts.autoKeepAudioReactive !== false && (flagAudio || heurAudio);
   if (audioReactive) {
     result.keptForAudioReactive = true;
-    onLog('  音频保留：检测到音频交互（频谱/音频响应），删掉音频后相关效果收不到数据');
+    onLog(`  音频保留：${flagAudio ? 'project.json 标记了音频处理' : '检测到音频交互'}（频谱/音频响应），删掉音频后相关效果收不到数据`);
     return result;
   }
   walkFiles(projectDir, (abs, rel) => {

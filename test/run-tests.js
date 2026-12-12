@@ -2654,6 +2654,68 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
     assert.strictEqual(compat.desktopPayloadOf({ file: 'app_wallpaper.EXE' }), 'app_wallpaper.EXE');
     fs.rmSync(dir, { recursive: true, force: true });
   });
+  test('音频剥离：project.json 的 supportsaudioprocessing 与文本扫描取并集', () => {
+    const pack = require('../src/pack');
+    const mk = () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'we-audio-flag-'));
+      fs.mkdirSync(path.join(dir, 'sounds'), { recursive: true });
+      fs.writeFileSync(path.join(dir, 'sounds', 'bgm.mp3'), Buffer.alloc(64));
+      return dir;
+    };
+    // 只有标志、没有可扫的着色器文本：仍要保留音频（并集，标志说了算）
+    const a = mk();
+    fs.writeFileSync(path.join(a, 'project.json'), JSON.stringify({ type: 'scene', general: { supportsaudioprocessing: true } }));
+    const logs = [];
+    const ra = pack.stripAudio(a, { onLog: (l) => logs.push(l) });
+    assert.strictEqual(ra.keptForAudioReactive, true);
+    assert.ok(fs.existsSync(path.join(a, 'sounds', 'bgm.mp3')), '标志为真时不能删音频');
+    assert.ok(logs.some((l) => /project\.json 标记了音频处理/.test(l)), logs.join('|'));
+    assert.ok(logs.some((l) => /标志=有，文本扫描=无/.test(l)), '分歧要留痕，方便后续收敛');
+    fs.rmSync(a, { recursive: true, force: true });
+    // 标志为假、文本也扫不到：照旧剥离
+    const b = mk();
+    fs.writeFileSync(path.join(b, 'project.json'), JSON.stringify({ type: 'scene', general: { supportsaudioprocessing: false } }));
+    const rb = pack.stripAudio(b, {});
+    assert.strictEqual(rb.removed, 1);
+    assert.strictEqual(fs.existsSync(path.join(b, 'sounds', 'bgm.mp3')), false);
+    fs.rmSync(b, { recursive: true, force: true });
+  });
+
+  test('兼容性报告：按官方文档标注手机端画质差异（HDR bloom / 阴影 / 体积光）', () => {
+    const compat = require('../src/compat');
+    // 官方文档 §7：Android 没有 HDR bloom、没有体积光，2D 场景没有阴影
+    const n1 = compat.mobileVisualNotes({ general: { hdr: true } });
+    assert.strictEqual(n1.length, 1);
+    assert.ok(/HDR bloom/.test(n1[0]) && /手机端没有 HDR 泛光/.test(n1[0]));
+    const n2 = compat.mobileVisualNotes({ objects: [{ castshadow: true }] });
+    assert.ok(n2.some((n) => /阴影/.test(n)), JSON.stringify(n2));
+    const n3 = compat.mobileVisualNotes({ objects: [{ lights: [{ volumetric: 1 }] }] });
+    assert.ok(n3.some((n) => /体积光/.test(n)), JSON.stringify(n3));
+    // 没有这些特性时不能瞎提示
+    assert.deepStrictEqual(compat.mobileVisualNotes({ general: { bloom: true, hdr: false } }), []);
+    assert.deepStrictEqual(compat.mobileVisualNotes(null), []);
+    // 只对 scene 生效：video 条目不该冒出场景相关的提示
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'we-compat-hdr-'));
+    fs.writeFileSync(path.join(dir, 'project.json'), JSON.stringify({ type: 'video', file: 'a.mp4' }));
+    fs.writeFileSync(path.join(dir, 'a.mp4'), Buffer.alloc(32));
+    assert.ok(!compat.inspect(dir).notes.some((n) => /HDR bloom/.test(n)));
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  test('兼容性报告：坏掉的 .tex 要报出文件名，不能只给个数', () => {
+    const compat = require('../src/compat');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'we-compat-badtex-'));
+    fs.mkdirSync(path.join(dir, 'materials'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'project.json'), JSON.stringify({ type: 'scene', file: 'scene.json' }));
+    fs.writeFileSync(path.join(dir, 'scene.json'), JSON.stringify({ objects: [] }));
+    fs.writeFileSync(path.join(dir, 'materials', 'broken.tex'), Buffer.from('not a tex file at all'));
+    const r = compat.inspect(dir);
+    const w = r.warnings.find((x) => /\.tex 解析失败/.test(x));
+    assert.ok(w, '应当报解析失败');
+    assert.ok(/materials[\\/]broken\.tex/.test(w), `警告里要有文件名：${w}`);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
   test('兼容性报告：video 类型没有 .tex 属正常，不该报「没找到纹理」', () => {
     const compat = require('../src/compat');
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'we-compat-video-'));

@@ -68,6 +68,46 @@ function rgbaBytes(texInfo, preset) {
  * @returns {{level:'ok'|'warn'|'bad', type:string, platform:string, summary:string,
  *           warnings:string[], notes:string[], textures:object, audio:object, video:object}}
  */
+/**
+ * 读项目里的场景文件（project.json 的 file，默认 scene.json）。
+ * 解不开就当没有：compat 只是给提示，不能因为场景文件读不了就挡住打包。
+ */
+function readScene(projectDir, project) {
+  const name = project && typeof project.file === 'string' && project.file ? project.file : 'scene.json';
+  try {
+    return JSON.parse(fs.readFileSync(path.join(projectDir, name.replace(/\\/g, '/')), 'utf8').replace(/^\uFEFF/, ''));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 手机端画质差异（官方文档明写的，不是我们转坏了）：
+ * 「Textures can be reduced during the transfer, HDR bloom and volumetric lighting do not exist there,
+ *   and 2D scenes have no shadows.」——docs.wallpaperengine.io/scene/ai-reference.md §7
+ *
+ * 用户拿电脑上的画面和手机比，最容易得出「打包坏了」的结论，所以单独给一条说明。
+ * 只做字符串级判断：这些键名是官方文档里列全的（hdr / castshadow / volumetric），误报代价也只是一句提示。
+ * @param {object|null} scene
+ * @returns {string[]}
+ */
+function mobileVisualNotes(scene) {
+  if (!scene || typeof scene !== 'object') return [];
+  let text = '';
+  try { text = JSON.stringify(scene); } catch { return []; }
+  const out = [];
+  if (/"hdr"\s*:\s*true/i.test(text)) {
+    out.push('用了 HDR bloom：手机端没有 HDR 泛光，画面会比电脑上暗、平一些');
+  }
+  if (/"castshadow"\s*:\s*true/i.test(text)) {
+    out.push('开了实时阴影：手机端 2D 场景不画阴影（3D 场景按机型降级）');
+  }
+  if (/volumetric/i.test(text)) {
+    out.push('用了体积光：手机端没有这个效果');
+  }
+  return out;
+}
+
 function inspect(projectDir, opts = {}) {
   const preset = typeof opts.preset === 'string' ? tex.presetOf(opts.preset) : (opts.preset || tex.presetOf('high'));
   const platform = opts.platform || process.platform;
@@ -100,6 +140,7 @@ function inspect(projectDir, opts = {}) {
   let videoTex = 0;
   let decodeTex = 0;
   let brokenTex = 0;
+  const brokenFiles = [];
   let maxW = 0;
   let maxH = 0;
   let estimateRgba = 0;
@@ -109,6 +150,7 @@ function inspect(projectDir, opts = {}) {
       t = tex.parseTex(fs.readFileSync(f));
     } catch {
       brokenTex++;
+      brokenFiles.push(path.relative(projectDir, f));
       continue;
     }
     texCount++;
@@ -123,7 +165,10 @@ function inspect(projectDir, opts = {}) {
     estimateRgba += rgbaBytes(t, preset);
   }
 
-  if (brokenTex) warnings.push(`${brokenTex} 个 .tex 解析失败，可能已经损坏或是特殊格式`);
+  if (brokenTex) {
+    const names = brokenFiles.slice(0, 3).join('、') + (brokenFiles.length > 3 ? ' 等' : '');
+    warnings.push(`${brokenTex} 个 .tex 解析失败，可能已经损坏或是特殊格式（${names}）`);
+  }
 
   const videoUtil = require('./video');
   const hasFfmpeg = !!videoUtil.findFfmpeg();
@@ -137,6 +182,9 @@ function inspect(projectDir, opts = {}) {
     notes.push('网页类会补成离线网页包（PWA），由 App 内置 WebView 打开');
   }
   if (type === 'preset') notes.push('预设类没有实际内容，打包后通常不能单独使用');
+  if (type === 'scene') {
+    for (const n of mobileVisualNotes(readScene(projectDir, project))) notes.push(n);
+  }
 
   if (videoTex > 0) {
     const target = videoUtil.targetLongEdge(maxW, maxH, preset);
@@ -200,4 +248,4 @@ function inspect(projectDir, opts = {}) {
   };
 }
 
-module.exports = { inspect, desktopPayloadOf };
+module.exports = { inspect, desktopPayloadOf, mobileVisualNotes };
