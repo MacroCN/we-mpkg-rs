@@ -37,6 +37,7 @@ const { warnOnce } = require('./warn');
 const mp4check = require('./mp4check');
 const netpref = require('./netpref');
 const errors = require('./errors');
+const { Gate } = require('./bggate');
 
 const VIDEO_EXT = new Set(['.mp4', '.webm', '.mkv', '.mov', '.m4v', '.avi', '.wmv']);
 const MIME = {
@@ -1562,27 +1563,42 @@ async function serveMedia(id, req, res) {
   }
 }
 
+/** 后台重活的全局闸门：校验、自检这类「整文件过一遍 CPU」的事一次只跑一件 */
+const bgGate = new Gate({
+  concurrency: 1,
+  holdMs: 90 * 1000,
+  onWarn: (m) => console.warn(`[videoplay] ${m}`),
+});
+const bgGateTick = setInterval(() => bgGate.checkStuck(), 30 * 1000);
+if (bgGateTick.unref) bgGateTick.unref();
+
 /** 后台把整份缓存过的文件逐块校验一遍；发现坏块就剔掉重新下 */
 async function bgVerify(s) {
   if (s.verifying) return;
   s.verifying = true;
   try {
-    for (const c of s.chunks.slice()) {
-      if (!sessions.has(s.id)) return; // 会话被关了就别继续读盘
-      const key = String(c.offset);
-      if (s.verified.has(key) || !s.done.has(key)) continue;
-      let buf;
-      try { buf = await readAt(s, c.offset, c.size); } catch { return; }
-      if (buf.length === c.size && sha1Of(buf) === c.sha) { s.verified.add(key); continue; }
-      // 坏块：撤销 done，重新排队；这时 complete 也要退回去，UI 才显示「后台缓存中」
-      s.done.delete(key);
-      s.bytesDone = Math.max(0, s.bytesDone - c.size);
-      s.complete = false;
-      // 旧 faststart 副本是从坏缓存重排出来的，必须一起作废，不能下一次继续下发。
-      dropFaststartState(s);
-      saveSoon(s);
-      requestChunk(s, c, 0).catch(() => {});
-    }
+    // 走全局闸门：6 个会话同时开 6 份校验，等于把整个文件 sha1 六遍叠在播放上，
+    // 手机端就是「后台很忙但界面在等」的那种烫。排队后总时长略长，峰值降到一份。
+    await bgGate.run(`verify:${s.id}`, async () => {
+      for (const c of s.chunks.slice()) {
+        if (!sessions.has(s.id)) return; // 会话被关了就别继续读盘
+        // 每块之后让出一次事件循环：sha1 是同步的，连着一整份跑会堵住播放请求的分发
+        await new Promise((r) => setImmediate(r));
+        const key = String(c.offset);
+        if (s.verified.has(key) || !s.done.has(key)) continue;
+        let buf;
+        try { buf = await readAt(s, c.offset, c.size); } catch { return; }
+        if (buf.length === c.size && sha1Of(buf) === c.sha) { s.verified.add(key); continue; }
+        // 坏块：撤销 done，重新排队；这时 complete 也要退回去，UI 才显示「后台缓存中」
+        s.done.delete(key);
+        s.bytesDone = Math.max(0, s.bytesDone - c.size);
+        s.complete = false;
+        // 旧 faststart 副本是从坏缓存重排出来的，必须一起作废，不能下一次继续下发。
+        dropFaststartState(s);
+        saveSoon(s);
+        requestChunk(s, c, 0).catch(() => {});
+      }
+    });
   } finally {
     s.verifying = false;
   }

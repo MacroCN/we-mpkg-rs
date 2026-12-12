@@ -5528,6 +5528,56 @@ test('saveToken replace：换账号不继承旧账号名', () => {
         assert.ok(/口令/.test((await r.json()).error || ''));
       });
 
+      // 路由表从 server.js 源码里现抽：以后新加一个 /api 端点，这条用例自动把它带上，
+      // 不需要有人记得回来补测试。守卫在路由之前统一执行，所以「不带口令」和
+      // 「跨站写」这两类请求都在进业务逻辑前被拦掉，扫一遍不会产生任何副作用。
+      await testAsync('HTTP：所有 /api 路由都在口令与跨站守卫之内（路由表自动提取）', async () => {
+        const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'server.js'), 'utf8');
+        const paths = new Set();
+        for (const m of src.matchAll(/pn\s*===\s*'(\/api\/[^']*)'/g)) paths.add(m[1]);
+        for (const m of src.matchAll(/pn\.startsWith\('(\/api\/[^']*)'\)/g)) paths.add(`${m[1]}probe`);
+        assert.ok(paths.size >= 28, `路由提取只拿到 ${paths.size} 条，提取逻辑可能失效`);
+        paths.delete('/api/ping'); // 启动探测专用，明确放行且只回 ok
+
+        const noAuth = [];
+        const crossSite = [];
+        for (const p of paths) {
+          const r = await req(p);
+          if (r.status !== 401) noAuth.push(`${p} → ${r.status}`);
+          // 带正确口令牌 + 跨站 Origin：守卫必须在路由前拦下（不碰业务）
+          const w = await req(p, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Origin: 'https://evil.example' },
+            body: '{}',
+          }, UI_TOKEN);
+          if (w.status !== 403) crossSite.push(`${p} → ${w.status}`);
+        }
+        assert.deepStrictEqual(noAuth, [], `这些路由没带口令却不是 401：${noAuth.join('、')}`);
+        assert.deepStrictEqual(crossSite, [], `这些路由跨站写没被拦：${crossSite.join('、')}`);
+      });
+
+      await testAsync('HTTP：Host 不是 localhost/IP 字面量时一律 403（DNS rebinding）', async () => {
+        const http = require('http');
+        const raw = (hostHeader) => new Promise((resolve, reject) => {
+          const r = http.request({
+            host: '127.0.0.1',
+            port: srv.address().port,
+            path: '/api/ping',
+            method: 'GET',
+            headers: { Host: hostHeader },
+          }, (res) => {
+            res.resume();
+            res.on('end', () => resolve(res.statusCode));
+          });
+          r.on('error', reject);
+          r.end();
+        });
+        assert.strictEqual(await raw('evil.example'), 403, '外部域名当 Host 必须拒');
+        assert.strictEqual(await raw('evil.example:8080'), 403, '带端口的外部域名也要拒');
+        const okHost = await raw(`127.0.0.1:${srv.address().port}`);
+        assert.strictEqual(okHost, 200, 'IP 字面量 + 端口是正常访问方式');
+      });
+
       await testAsync('HTTP：带对口令（头或 query）能读设置', async () => {
         const r = await req('/api/settings', {}, UI_TOKEN);
         assert.strictEqual(r.status, 200);
@@ -5688,6 +5738,72 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     }
     assert.strictEqual(code, 70, `崩溃环必须以 70 退出，实际 code=${code}`);
     assert.ok(!/stillAlive/.test(out2), '判定崩溃环后不应该继续处理后续回调');
+  });
+
+  // ---------------- 后台重活闸门 ----------------
+  await testAsync('后台闸门：一次只放行一件、FIFO、出错不影响后续、卡死会被强制放行', async () => {
+    const { Gate } = require('../src/bggate');
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+    // 1) 并发 1：三件事按提交顺序串行，峰值只能是 1
+    let peak = 0;
+    const order = [];
+    let running = 0;
+    const gate = new Gate({ concurrency: 1 });
+    const job = (name, ms) => gate.run(name, async () => {
+      running++;
+      peak = Math.max(peak, running);
+      order.push(`start:${name}`);
+      await sleep(ms);
+      order.push(`end:${name}`);
+      running--;
+      return name;
+    });
+    const got = await Promise.all([job('a', 20), job('b', 5), job('c', 5)]);
+    assert.deepStrictEqual(got, ['a', 'b', 'c'], '结果要按提交顺序返回');
+    assert.strictEqual(peak, 1, `并发 1 时峰值只能是 1，实际 ${peak}`);
+    assert.deepStrictEqual(order, ['start:a', 'end:a', 'start:b', 'end:b', 'start:c', 'end:c']);
+    assert.strictEqual(gate.stats().peak, 1);
+    assert.strictEqual(gate.stats().done, 3);
+
+    // 2) 出错的任务只把错误抛给自己的调用方，闸门继续放行后面的人
+    const gate2 = new Gate({ concurrency: 1 });
+    const bad = gate2.run('boom', async () => { throw new Error('炸了'); });
+    const good = gate2.run('ok', async () => 42);
+    await assert.rejects(bad, /炸了/);
+    assert.strictEqual(await good, 42, '前一个任务抛错不能卡住队列');
+    assert.strictEqual(gate2.stats().queued, 0);
+    assert.ok(!gate2.busy, '跑完应该空闲');
+
+    // 3) 并发 2 时确实能并行
+    const gate3 = new Gate({ concurrency: 2 });
+    let live = 0;
+    let peak3 = 0;
+    await Promise.all([1, 2, 3].map((i) => gate3.run(`p${i}`, async () => {
+      live++; peak3 = Math.max(peak3, live);
+      await sleep(10);
+      live--;
+    })));
+    assert.strictEqual(peak3, 2, `并发 2 时峰值应为 2，实际 ${peak3}`);
+
+    // 4) 超时巡视：持闸不还的会被强制放行，并给出告警
+    let clock = 1000;
+    const warned = [];
+    const gate4 = new Gate({ concurrency: 1, holdMs: 5000, now: () => clock, onWarn: (m) => warned.push(m) });
+    let releaseFirst;
+    const stuck = gate4.run('stuck', () => new Promise((r) => { releaseFirst = r; }));
+    const waiting = gate4.run('waiting', async () => 'ok');
+    await sleep(10); // 让 stuck 真正拿到闸
+    assert.strictEqual(gate4.stats().running, 1);
+    clock += 6000;
+    assert.strictEqual(gate4.checkStuck(), 1, '超时的持闸者要被放掉');
+    assert.strictEqual(await waiting, 'ok', '后面的任务要能接着跑');
+    assert.ok(warned.some((m) => /stuck/.test(m) && /强制放行/.test(m)), `告警内容不对: ${warned}`);
+    assert.strictEqual(gate4.stats().timedOut, 1);
+    releaseFirst();
+    await stuck;
+    // 被强制放行后原任务再交回闸也不能把计数弄错（release 幂等）
+    assert.strictEqual(gate4.stats().running, 0);
   });
 
   // ---------------- Range 解析（播放与下载共用一份实现） ----------------

@@ -1,3 +1,4 @@
+// @ts-check
 'use strict';
 /**
  * .cache / logs 的体积治理。

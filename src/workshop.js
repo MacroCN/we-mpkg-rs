@@ -1,3 +1,4 @@
+// @ts-check
 'use strict';
 /**
  * 创意工坊检索：
@@ -330,7 +331,8 @@ async function getItemDetail(id, opts = {}) {
   await ensureWebLogin();
   // 基础数据（Web API）和详情页 HTML 互不依赖，串行跑等于白等一次跨境请求：
   // HTML 那路在国内 5–10 秒是常态。两路各自兜底，失败语义与串行版本一致。
-  const [baseRes, htmlRes] = await Promise.all([
+  /** @type {[any, any]} 两路各自 {ok, ...}，形状不同，narrowing 交给下面的 if */
+  const [baseRes, htmlRes] = /** @type {any} */ (await Promise.all([
     getFileDetails([id]).then((list) => ({ ok: true, list }), (e) => ({ ok: false, e })),
     net.getText(`https://steamcommunity.com/sharedfiles/filedetails/?id=${id}`, {
       timeout: 12000,
@@ -338,7 +340,7 @@ async function getItemDetail(id, opts = {}) {
       retries: 0,
       headers: { Cookie: net.steamCookie(), 'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8' },
     }).then((text) => ({ ok: true, text }), (e) => ({ ok: false, e })),
-  ]);
+  ]));
 
   let base = null;
   let baseFailed = false;
@@ -671,12 +673,16 @@ function clearBrowseCache() {
 
 /**
  * 统一入口
- *  opts: { search, sort, tags, groups, page, perPage, pages, days }
+ *  opts: { search, sort, tags, groups, page, perPage, pages, days, anon, onLog }
  *  tags   = 旧参数，等价于「所有标签同属一个分组」（全 AND，保留兼容）
  *  groups = [{ name, tags: [] }]，按官方语义解释：组内「或」、组间「与」、空组不过滤
  *  pages  = 一次连续抓多少页（合并去重后返回），用于对齐客户端「一直往下滚」的效果
  *
  *  返回值多一个 `cached`：'hit' 表示复用的新鲜结果，'stale' 表示先给的旧结果（后台在刷新）。
+ */
+/**
+ * @param {{search?:string, sort?:string, tags?:string[], groups?:any, page?:number,
+ *   perPage?:number, pages?:number, days?:number, anon?:boolean, onLog?:Function}} [opts]
  */
 async function browse(opts = {}) {
   const merged = Object.assign({ search: '', sort: 'trend', tags: [], groups: null, page: 1, perPage: 30, pages: 1, days: 0 }, opts);

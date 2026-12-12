@@ -1,3 +1,4 @@
+// @ts-check
 'use strict';
 /**
  * 进程级异常兜底。

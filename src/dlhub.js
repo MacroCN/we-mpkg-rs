@@ -1,3 +1,4 @@
+// @ts-check
 'use strict';
 /**
  * 下载中心（独立进程）
@@ -20,6 +21,20 @@ const guard = require('./guard');
 const { json, readBody } = require('./http-util');
 const safeEqual = guard.safeEqual;
 const videoUtil = require('./video');
+
+// 播放、CDN 这两个模块体积大、且只在部分路由里用到，保持懒加载；
+// 但同一文件里写七处 `const vp = require('./videoplay')` 会被 TS 判成重复声明
+// （JS 里的 const-require 被当成 import 别名），所以收成一个带缓存的取值函数。
+let _videoplay = null;
+function videoplayMod() {
+  if (!_videoplay) _videoplay = require('./videoplay');
+  return _videoplay;
+}
+let _cdn = null;
+function cdnMod() {
+  if (!_cdn) _cdn = require('./cdn');
+  return _cdn;
+}
 
 /**
  * 视频档位的默认值：按设备屏幕推荐。
@@ -721,11 +736,14 @@ function sendFile(req, res, file) {
   const parsed = rangeHeader
     ? require('./range').parseRangeStrict(rangeHeader, size, { multi: 'refuse', eof: 'strict' })
     : null;
-  const range = parsed && parsed.ok ? parsed.range : (parsed && parsed.reason === 'unsatisfiable' ? { unsatisfiable: true } : null);
-
-  if (range && range.unsatisfiable) {
-    res.writeHead(416, Object.assign({}, headers, { 'Content-Range': `bytes */${size}`, 'Content-Length': '0' }));
-    return res.end();
+  let range = null;
+  if (parsed) {
+    // 用 `=== false` 而不是 `!parsed.ok`：JS 文件的类型检查里，取反不做字面量布尔的分支收窄
+    if (parsed.ok) range = parsed.range;
+    else if (parsed.ok === false && parsed.reason === 'unsatisfiable') {
+      res.writeHead(416, Object.assign({}, headers, { 'Content-Range': `bytes */${size}`, 'Content-Length': '0' }));
+      return res.end();
+    }
   }
 
   let stream;
@@ -750,7 +768,7 @@ function sendFile(req, res, file) {
 
 /**
  * 给 hub 配一个 HTTP 服务。
- * @param {{hub:object, port?:number, host?:string, onShutdown?:Function, logger?:Function}} opts
+ * @param {{hub?:object, port?:number, host?:string, mainPort?:number, onShutdown?:Function, logger?:Function}} opts
  */
 function createServer({ hub, port = DEFAULT_PORT, host = '127.0.0.1', onShutdown, mainPort = 3090, logger = () => {} } = {}) {
   const server = http.createServer(async (req, res) => {
@@ -776,7 +794,7 @@ function createServer({ hub, port = DEFAULT_PORT, host = '127.0.0.1', onShutdown
       // 主界面端口由主进程传入（安卓 RS 版用 3092，与主线 3090 错开）。
       // 下载中心页面靠它拼「返回主界面」和成品下载链接，不能在前端写死。
       if (pn === '/api/hub/info') {
-        const addr = server.address();
+        const addr = /** @type {import('net').AddressInfo} */ (server.address());
         return json(res, 200, {
           ok: true, mainPort,
           hubPort: (addr && addr.port) || portOf(port),
@@ -871,7 +889,7 @@ function createServer({ hub, port = DEFAULT_PORT, host = '127.0.0.1', onShutdown
       if (pn === '/api/hub/play/meta' && req.method === 'GET') {
         let id;
         try { id = guard.assertItemId(u.searchParams.get('id')); } catch (e) { return json(res, 400, { error: e.message }); }
-        const vp = require('./videoplay');
+        const vp = videoplayMod();
         try {
           const s = await vp.openSession(id);
           return json(res, 200, vp.metaOf(s));
@@ -882,7 +900,7 @@ function createServer({ hub, port = DEFAULT_PORT, host = '127.0.0.1', onShutdown
       if (pn === '/api/hub/play/video' && (req.method === 'GET' || req.method === 'HEAD')) {
         let id;
         try { id = guard.assertItemId(u.searchParams.get('id')); } catch (e) { return json(res, 400, { error: e.message }); }
-        const vp = require('./videoplay');
+        const vp = videoplayMod();
         try {
           return await vp.serveMedia(id, req, res);
         } catch (e) {
@@ -898,7 +916,7 @@ function createServer({ hub, port = DEFAULT_PORT, host = '127.0.0.1', onShutdown
       if (pn === '/api/hub/play/faststart' && req.method === 'GET') {
         let id;
         try { id = guard.assertItemId(u.searchParams.get('id')); } catch (e) { return json(res, 400, { error: e.message }); }
-        const vp = require('./videoplay');
+        const vp = videoplayMod();
         try {
           return json(res, 200, await vp.ensureFaststart(id, !!u.searchParams.get('force')));
         } catch (e) {
@@ -910,7 +928,7 @@ function createServer({ hub, port = DEFAULT_PORT, host = '127.0.0.1', onShutdown
       if (pn === '/api/hub/play/audio' && (req.method === 'GET' || req.method === 'HEAD')) {
         let id;
         try { id = guard.assertItemId(u.searchParams.get('id')); } catch (e) { return json(res, 400, { error: e.message }); }
-        const vp = require('./videoplay');
+        const vp = videoplayMod();
         try {
           return await vp.serveAudioFallback(id, req, res);
         } catch (e) {
@@ -928,7 +946,7 @@ function createServer({ hub, port = DEFAULT_PORT, host = '127.0.0.1', onShutdown
         try { body = JSON.parse((await readBody(req)) || '{}') || {}; } catch (e) {
           return json(res, e.statusCode || 400, { error: e.statusCode === 413 ? '请求体过大' : `请求体不是合法 JSON：${e.message}` });
         }
-        const vp = require('./videoplay');
+        const vp = videoplayMod();
         try {
           const id = guard.assertItemId(body.id);
           const ok = vp.pauseSession(id);
@@ -939,7 +957,7 @@ function createServer({ hub, port = DEFAULT_PORT, host = '127.0.0.1', onShutdown
       }
       // 播放缓存管理：列一下占了多大、清单个 / 清全部
       if (pn === '/api/hub/play/cache' && req.method === 'GET') {
-        const vp = require('./videoplay');
+        const vp = videoplayMod();
         try { return json(res, 200, vp.cacheList()); } catch (e) {
           return json(res, 500, { error: e.message });
         }
@@ -949,7 +967,7 @@ function createServer({ hub, port = DEFAULT_PORT, host = '127.0.0.1', onShutdown
         try { body = JSON.parse((await readBody(req)) || '{}') || {}; } catch (e) {
           return json(res, e.statusCode || 400, { error: e.statusCode === 413 ? '请求体过大' : `请求体不是合法 JSON：${e.message}` });
         }
-        const vp = require('./videoplay');
+        const vp = videoplayMod();
         try {
           const all = body.all === true;
           const id = all ? undefined : guard.assertItemId(body.id);
@@ -960,7 +978,7 @@ function createServer({ hub, port = DEFAULT_PORT, host = '127.0.0.1', onShutdown
         }
       }
       if (pn === '/api/hub/cdn' && req.method === 'GET') {
-        const cdn = require('./cdn');
+        const cdn = cdnMod();
         const cached = cdn.loadCached();
         return json(res, 200, {
           ok: true,
@@ -971,7 +989,7 @@ function createServer({ hub, port = DEFAULT_PORT, host = '127.0.0.1', onShutdown
       }
       // 复用下载中心这条 CM 连接测速，避免同一 refresh token 同时开两条会话
       if (pn === '/api/hub/cdn/test' && req.method === 'POST') {
-        const cdn = require('./cdn');
+        const cdn = cdnMod();
         const packjob = require('./packjob');
         const client = await packjob.getSharedClient(() => {});
         try {
@@ -1014,7 +1032,7 @@ function createServer({ hub, port = DEFAULT_PORT, host = '127.0.0.1', onShutdown
   // 「已启动」必须等 listening 事件：listen() 是异步的，提前打印会在 EADDRINUSE 时
   // 出现「已启动」和「监听失败」两条自相矛盾的日志
   server.on('listening', () => {
-    const addr = server.address();
+    const addr = /** @type {import('net').AddressInfo} */ (server.address());
     logger(`下载中心已在应用进程内启动: ${hubUrl(addr && addr.port ? addr.port : port)}`);
   });
   server.listen(port, host);
@@ -1083,7 +1101,7 @@ function hubJson(port, method, pathname, body, timeoutMs = 30000) {
  */
 let hubEnsure = null;
 
-async function ensureHub({ port = DEFAULT_PORT, logger = () => {}, mainPort = 3090 } = {}) {
+async function ensureHub({ port = DEFAULT_PORT, logger = (/** @type {string} */ _m) => {}, mainPort = 3090 } = {}) {
   const p = portOf(port);
   const key = String(p);
   if (hubEnsure && hubEnsure.key === key) return hubEnsure.promise;
