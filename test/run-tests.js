@@ -63,6 +63,41 @@ function tmp(name) {
 }
 
 /**
+ * LZMA 压缩夹具必须由本项目自己负责，绝不能 require('lzma')。
+ *
+ * 'lzma' 只是 steam-user 的传递依赖：npm 通常会把它提升到顶层，测试才「碰巧」跑得通；
+ * 一旦 npm 把它嵌套进 node_modules/steam-user/node_modules/（版本冲突、换包管理器、
+ * 用 pnpm 的严格 node_modules）测试就直接 Cannot find module 'lzma'，
+ * 而生产代码其实一条都不依赖它 —— src 只用 lzma-wasm 与内置 src/lzma.js。
+ * 所以这里用生产同款 lzma-wasm 生成 alone 流，和线上走同一套编解码器。
+ */
+let lzmaWasmMod = null;
+function lzmaWasmForFixture() {
+  if (lzmaWasmMod) return lzmaWasmMod;
+  const mod = require('lzma-wasm');
+  if (typeof mod.initWasmSync === 'function') mod.initWasmSync();
+  lzmaWasmMod = mod;
+  return mod;
+}
+
+/** 压成 .lzma alone 流（5 字节 props + 8 字节原始长度 + 数据），与 Steam VZip 携带的格式一致 */
+function lzmaAlone(plain) {
+  return Buffer.from(lzmaWasmForFixture().compress(plain, { format: 'lzma' }));
+}
+
+/** 拼一个 Steam VZip 块：'VZa' + 4 字节 + props(5) + 数据 + crc32(4) + 尺寸(4) + 'zv' */
+function vzipBlock(plain) {
+  const alone = lzmaAlone(plain);
+  const head = Buffer.alloc(7);
+  head.write('VZa', 0, 'latin1');
+  const tail = Buffer.alloc(10);
+  tail.writeUInt32LE(0, 0);                     // crc32：生产解码不校验这一位
+  tail.writeUInt32LE(alone.readUInt32LE(5), 4); // 解出来的原始长度
+  tail.write('zv', 8, 'latin1');
+  return Buffer.concat([head, alone.subarray(0, 5), alone.subarray(13), tail]);
+}
+
+/**
  * 造一个容器文件（JS 容器实现 3.0.5 已删，这里统一走引擎 pkg-pack）。
  * 返回写好的文件路径；entries 里的路径必须是安全的相对路径。
  */
@@ -5005,22 +5040,10 @@ test('saveToken replace：换账号不继承旧账号名', () => {
   });
 
   await testAsync('VZip（LZMA）分块：自建解码器与 steam-user 的结果逐字节一致', async () => {
-    const lzma = require('lzma');
     const chunkfetch = require('../src/chunkfetch');
     const raw = Buffer.concat([Buffer.from(Array.from({ length: 200000 }, (_, i) => (i * 37) % 251)),
       Buffer.alloc(12345, 7)]);
-    const alone = await new Promise((res, rej) => lzma.compress(raw, 5, (o, e) => (e ? rej(e) : res(Buffer.from(o)))));
-    // 拼成一个 Steam VZip 容器：'VZa' + 4 字节 + props(5) + 数据 + crc32(4) + 尺寸(4) + 'zv'
-    const props = alone.subarray(0, 5);
-    const size = alone.readUInt32LE(5);
-    const data = alone.subarray(13);
-    const head = Buffer.alloc(7);
-    head.write('VZa', 0, 'latin1');
-    const tail = Buffer.alloc(10);
-    tail.writeUInt32LE(0, 0);
-    tail.writeUInt32LE(size, 4);
-    tail.write('zv', 8, 'latin1');
-    const frame = Buffer.concat([head, props, data, tail]);
+    const frame = vzipBlock(raw);
 
     const viaWasm = chunkfetch.unzipVzip(frame);
     assert.strictEqual(Buffer.compare(viaWasm, raw), 0, 'wasm 路径解出来的内容不一致');
@@ -5034,8 +5057,11 @@ test('saveToken replace：换账号不继承旧账号名', () => {
   await testAsync('VZip：无 ICU 的 Node（nodejs-mobile）上 wasm 仍能加载', async () => {
     // 设备实测过：libnode 无 ICU，new TextDecoder(x,{fatal:true}) 直接抛 ERR_NO_ICU，
     // 而 lzma-wasm 在模块初始化时就要建这个 decoder —— 所以必须在子进程里模拟一遍。
+    //
+    // 夹具在父进程里先压好：子进程要模拟的是「无 ICU 环境下 wasm 还能不能加载」，
+    // 它自己也要建 wasm 才能压缩，那样测的就不是被测路径了。
     const { execFileSync } = require('child_process');
-    const path = require('path');
+    const raw = Buffer.alloc(60000, 3);
     const script = `
       const NativeTD = globalThis.TextDecoder;
       globalThis.TextDecoder = class extends NativeTD {
@@ -5045,20 +5071,21 @@ test('saveToken replace：换账号不继承旧账号名', () => {
         }
       };
       const cf = require(${JSON.stringify(path.join(__dirname, '..', 'src', 'chunkfetch.js'))});
-      const lzma = require('lzma');
-      const raw = Buffer.alloc(60000, 3);
-      lzma.compress(raw, 5, (alone) => {
-        alone = Buffer.from(alone);
-        const head = Buffer.alloc(7); head.write('VZa', 0, 'latin1');
-        const tail = Buffer.alloc(10);
-        tail.writeUInt32LE(alone.readUInt32LE(5), 4); tail.write('zv', 8, 'latin1');
-        const frame = Buffer.concat([head, alone.subarray(0, 5), alone.subarray(13), tail]);
-        const out = cf.unzipVzip(frame);
-        const st = cf.decodeStats().lzma;
-        console.log(JSON.stringify({ ok: Buffer.compare(out, raw) === 0, wasm: st.wasmChunks, js: st.jsChunks }));
-      });
+      const frame = Buffer.from(process.env.WEMPkg_TEST_VZIP_FRAME, 'base64');
+      const raw = Buffer.from(process.env.WEMPkg_TEST_VZIP_RAW, 'base64');
+      const out = cf.unzipVzip(frame);
+      const st = cf.decodeStats().lzma;
+      console.log(JSON.stringify({ ok: Buffer.compare(out, raw) === 0, wasm: st.wasmChunks, js: st.jsChunks }));
     `;
-    const out = execFileSync(process.execPath, ['-e', script], { encoding: 'utf8', timeout: 120000 });
+    const out = execFileSync(process.execPath, ['-e', script], {
+      encoding: 'utf8',
+      timeout: 120000,
+      env: {
+        ...process.env,
+        WEMPkg_TEST_VZIP_FRAME: vzipBlock(raw).toString('base64'),
+        WEMPkg_TEST_VZIP_RAW: raw.toString('base64'),
+      },
+    });
     const r = JSON.parse(out.trim().split('\n').pop());
     assert.strictEqual(r.ok, true, '补丁后解出来的内容不一致');
     assert.strictEqual(r.wasm, 1, '补丁后仍然没走 wasm（说明 TextDecoder 兜底没生效）');
@@ -5072,16 +5099,11 @@ test('saveToken replace：换账号不继承旧账号名', () => {
 
     const SteamCrypto = require('@doctormckay/steam-crypto');
     const crypto = require('crypto');
-    const lzma = require('lzma');
     const chunkfetch = require('../src/chunkfetch');
     const key = crypto.randomBytes(32);
     const raw = Buffer.concat([Buffer.from(Array.from({ length: 120000 }, (_, i) => (i * 53) % 251)), Buffer.alloc(30000, 4)]);
     const sha = crypto.createHash('sha1').update(raw).digest('hex');
-    const alone = await new Promise((res, rej) => lzma.compress(raw, 5, (o, e) => (e ? rej(e) : res(Buffer.from(o)))));
-    const head = Buffer.alloc(7); head.write('VZa', 0, 'latin1');
-    const tail = Buffer.alloc(10);
-    tail.writeUInt32LE(alone.readUInt32LE(5), 4); tail.write('zv', 8, 'latin1');
-    const frame = Buffer.concat([head, alone.subarray(0, 5), alone.subarray(13), tail]);
+    const frame = vzipBlock(raw);
     const enc = SteamCrypto.symmetricEncrypt(frame, key);
 
     const timing = {};
@@ -5183,14 +5205,9 @@ test('saveToken replace：换账号不继承旧账号名', () => {
       assert.ok(pool.snapshot().spawnError, '线程池不可用时应当记录原因，而不是静默');
       return; // nodejs-mobile 某些构建没有 worker_threads：这条用例按跳过处理
     }
-    const lzma = require('lzma');
     const raw = Buffer.concat([Buffer.from(Array.from({ length: 150000 }, (_, i) => (i * 91) % 253)),
       Buffer.alloc(50000, 5)]);
-    const alone = await new Promise((res, rej) => lzma.compress(raw, 5, (o, e) => (e ? rej(e) : res(Buffer.from(o)))));
-    const head = Buffer.alloc(7); head.write('VZa', 0, 'latin1');
-    const tail = Buffer.alloc(10);
-    tail.writeUInt32LE(alone.readUInt32LE(5), 4); tail.write('zv', 8, 'latin1');
-    const frame = Buffer.concat([head, alone.subarray(0, 5), alone.subarray(13), tail]);
+    const frame = vzipBlock(raw);
 
     const before = pool.snapshot().ok;
     const decoded = await pool.decodeChunk(frame, null, '');
