@@ -10,6 +10,7 @@ const path = require('path');
 const net = require('./net');
 const { config } = require('./config');
 const { warnOnce } = require('./warn');
+const { Memo } = require('./memo');
 
 const APP_ID = config.APP_ID;
 
@@ -437,6 +438,7 @@ async function ensureWebLogin(onLog) {
 function resetWebLogin() {
   loginChecked = false;
   net.setLoginCookie('');
+  clearBrowseCache();   // 换号后旧号的浏览结果不能留给新号
 }
 
 /**
@@ -647,11 +649,34 @@ async function browseOne(merged) {
   return out;
 }
 
-/** 统一入口
+/**
+ * 浏览结果缓存。
+ *
+ * 界面下拉刷新、切标签、来回翻页都会打同一条 URL，而一次抓取是跨境请求，
+ * 真机冷启 2.4 s、热态 1 s 出头，全花在这上面。缓存策略：
+ *   - 90 秒内直接复用（用户连点刷新不重复抓）；
+ *   - 90 秒~10 分钟内先回旧结果（界面立刻有内容），后台刷新；
+ *   - 同 key 并发只发一次真实请求（单飞），避免「狂点刷新打出十条请求被风控」。
+ *
+ * key 里带上 scope（账号/匿名）与登录 cookie 的账号指纹：换号之后不能拿到上一个号的结果。
+ */
+const BROWSE_TTL_MS = 90 * 1000;
+const BROWSE_STALE_MS = 10 * 60 * 1000;
+const browseMemo = new Memo({ ttlMs: BROWSE_TTL_MS, staleMs: BROWSE_STALE_MS, max: 24 });
+
+/** 换账号 / 退出登录时清掉：旧号能看到的私密内容不该留给新号 */
+function clearBrowseCache() {
+  browseMemo.clear();
+}
+
+/**
+ * 统一入口
  *  opts: { search, sort, tags, groups, page, perPage, pages, days }
  *  tags   = 旧参数，等价于「所有标签同属一个分组」（全 AND，保留兼容）
  *  groups = [{ name, tags: [] }]，按官方语义解释：组内「或」、组间「与」、空组不过滤
  *  pages  = 一次连续抓多少页（合并去重后返回），用于对齐客户端「一直往下滚」的效果
+ *
+ *  返回值多一个 `cached`：'hit' 表示复用的新鲜结果，'stale' 表示先给的旧结果（后台在刷新）。
  */
 async function browse(opts = {}) {
   const merged = Object.assign({ search: '', sort: 'trend', tags: [], groups: null, page: 1, perPage: 30, pages: 1, days: 0 }, opts);
@@ -660,6 +685,22 @@ async function browse(opts = {}) {
   if (!merged.anon) await ensureWebLogin(merged.onLog);
   const scope = merged.anon || !net.hasLoginCookie() ? 'anon' : 'account';
 
+  const key = JSON.stringify([
+    scope,
+    scope === 'account' ? net.loginCookieFingerprint() : '',
+    merged.search || '', merged.sort || '', merged.page || 1, merged.perPage || 30,
+    merged.pages || 1, merged.days || 0,
+    merged.tags || [], merged.groups || null,
+  ]);
+
+  const r = await browseMemo.run(key, () => browseUncached(merged));
+  const out = Object.assign({}, r.value);
+  if (r.state !== 'miss') out.cached = r.state;
+  return out;
+}
+
+/** 真正去抓的那一层（不含缓存） */
+async function browseUncached(merged) {
   const { combos, truncated } = expandTagGroups(merged.groups);
   const notes = [];
   if (truncated) notes.push(`同组勾选过多（超过 ${MAX_TAG_COMBOS} 种组合），已改为每组只取第一个标签`);
@@ -668,7 +709,7 @@ async function browse(opts = {}) {
     // 只有一个组合：就是纯交集，走原来的整段连续翻页
     const tags = merged.groups ? combos[0] : merged.tags;
     const out = await browseOne(Object.assign({}, merged, { tags }));
-    out.scope = scope; // 让前端明确显示这次抓到的是「账号范围」还是「匿名范围」
+    out.scope = merged.anon || !net.hasLoginCookie() ? 'anon' : 'account'; // 让前端明确显示这次抓到的是「账号范围」还是「匿名范围」
     if (notes.length) out.warning = [out.warning, notes.join('；')].filter(Boolean).join(' · ');
     return out;
   }
@@ -710,7 +751,7 @@ async function browse(opts = {}) {
     pageStart,
     pageEnd,
     pagesFetched: 1,
-    scope,
+    scope: merged.anon || !net.hasLoginCookie() ? 'anon' : 'account',
     unionCombos: combos.length,
     warning: [`已按官方「组内或 / 组间与」合并 ${combos.length} 个筛选组合`, ...notes, warning]
       .filter(Boolean).join(' · '),
@@ -989,6 +1030,7 @@ function extractFilterGroups(html) {
 
 
 module.exports = {
+  clearBrowseCache,
   APP_ID,
   POPULAR_TAGS,
   MAX_DEEP_PAGES,

@@ -5686,6 +5686,76 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     assert.ok(!/stillAlive/.test(out2), '判定崩溃环后不应该继续处理后续回调');
   });
 
+  // ---------------- 通用缓存（浏览页/接口用） ----------------
+  await testAsync('Memo：TTL 内命中、同 key 单飞只发一次、过期先给旧值再后台刷新', async () => {
+    const { Memo } = require('../src/memo');
+    let clock = 1000000;
+    const memo = new Memo({ ttlMs: 1000, staleMs: 5000, max: 3, now: () => clock });
+
+    let calls = 0;
+    const load = async () => {
+      calls++;
+      await new Promise((r) => setTimeout(r, 10));
+      return { n: calls };
+    };
+
+    // 并发 5 个：只能有一次真实抓取
+    const all = await Promise.all([1, 2, 3, 4, 5].map(() => memo.run('k', load)));
+    assert.strictEqual(calls, 1, `单飞失效，抓了 ${calls} 次`);
+    assert.ok(all.every((r) => r.value.n === 1), '并发请求必须拿到同一份结果');
+
+    // TTL 内命中
+    const hit = await memo.run('k', load);
+    assert.strictEqual(hit.state, 'hit');
+    assert.strictEqual(calls, 1);
+
+    // 过期但还在 stale 窗口：立刻回旧值，后台再刷一次
+    clock += 1500;
+    const stale = await memo.run('k', load);
+    assert.strictEqual(stale.state, 'stale', '过期后应先给旧值');
+    assert.strictEqual(stale.value.n, 1);
+    await new Promise((r) => setTimeout(r, 60));
+    assert.strictEqual(calls, 2, '后台应当刷新了一次');
+    const fresh = await memo.run('k', load);
+    assert.strictEqual(fresh.state, 'hit');
+    assert.strictEqual(fresh.value.n, 2);
+
+    // 超出 stale 窗口：彻底失效
+    clock += 10000;
+    assert.strictEqual(memo.peek('k'), null);
+  });
+
+  await testAsync('Memo：失败不写缓存，下一次还能重试；LRU 上限会淘汰最旧的', async () => {
+    const { Memo } = require('../src/memo');
+    const memo = new Memo({ ttlMs: 60000, staleMs: 0, max: 2 });
+    let n = 0;
+    await assert.rejects(() => memo.run('bad', async () => { throw new Error('网络断了'); }), /网络断了/);
+    assert.strictEqual(memo.size(), 0, '失败的结果不能进缓存');
+    const ok = await memo.run('bad', async () => { n++; return { ok: true }; });
+    assert.strictEqual(ok.value.ok, true, '同 key 失败后要能重试成功');
+
+    memo.set('a', 1); memo.set('b', 2); memo.set('c', 3);
+    assert.strictEqual(memo.size(), 2, '超过上限要淘汰');
+    assert.strictEqual(memo.peek('a'), null, '最旧的 a 应被淘汰');
+    assert.ok(memo.peek('c'));
+    memo.clear();
+    assert.strictEqual(memo.size(), 0);
+  });
+
+  await testAsync('浏览缓存 key：换账号后登录指纹变化，不能复用上一个号的结果', () => {
+    const net = require('../src/net');
+    net.setLoginCookie('');
+    const a = net.loginCookieFingerprint();
+    net.setLoginCookie('steamLoginSecure=aaa; sessionid=1');
+    const b = net.loginCookieFingerprint();
+    net.setLoginCookie('steamLoginSecure=bbb; sessionid=1');
+    const c = net.loginCookieFingerprint();
+    net.setLoginCookie('');
+    assert.strictEqual(a, '', '没登录时指纹为空');
+    assert.ok(b && c && b !== c, '不同账号必须算出不同指纹');
+    assert.ok(!/aaa|bbb/.test(b + c), '指纹不能把 cookie 原文带出来');
+  });
+
   // 解码线程是 unref 的，但显式收掉更干净（也避免 CI 上留下 2 条线程的告警）
   try { require('../src/decodepool').shutdown(); } catch { /* 没有就算了 */ }
 
