@@ -125,7 +125,11 @@ function normalizeNetError(e) {
  * 只回收「我们自己分配、且已经被拷走」的缓冲：postMessage 是同步拷贝，
  * 所以线程收到数据后原缓冲立即可以再用；解码若原样返回同一个缓冲则不回收（会串数据）。
  */
-const recvPool = { list: [], bytes: 0, cap: 24 * 1024 * 1024, hits: 0, misses: 0, saved: 0 };
+// 池子只该覆盖「在途」的用量：同时在途最多 4 块，所以 8 MB 就够。
+// 之前留 24/32 MB，池子一热外部内存就到 55 MB —— V8 是按外部内存的增量判 GC 的，
+// 长期挂着 55 MB 就等于把 GC 的油门踩住（诊断包里 v8 平台线程 5 s / 全量 GC 51 次，
+// 而全部解码明明已经在别的线程上）。宁可多分配几次 1 MB，也不要把 GC 拖起来。
+const recvPool = { list: [], bytes: 0, cap: 8 * 1024 * 1024, hits: 0, misses: 0, saved: 0 };
 const RECV_POOL_MAX = 8 * 1024 * 1024;   // 单块上限：再大就别留着占内存
 
 function takeRecvBuf(size) {
@@ -162,7 +166,7 @@ function giveRecvBuf(buf) {
  * 诊断包里 4 条平台线程各占 7~11%、合计吃掉 Node CPU 的四成多，根子就在这里。
  * 现在按块长分桶复用，缓冲被送到解码线程写完再还回来，整个过程不再新分配。
  */
-const decPool = { list: new Map(), bytes: 0, cap: 32 * 1024 * 1024, hits: 0, misses: 0 };
+const decPool = { list: new Map(), bytes: 0, cap: 8 * 1024 * 1024, hits: 0, misses: 0 };
 let decSizeHint = 0;      // 上一块解出来的长度，作为下一块的块长提示（Steam 分块几乎等长）
 /** 已经借出去的缓冲：只有这些才允许还池，避免把调用方自己 new 的 Buffer 收进来 */
 const pooledBufs = new WeakSet();
@@ -274,8 +278,16 @@ function directLine(host, vhost, socket, tlsPort, ifName) {
   } else {
     verdict = '对端是公网地址 → 直连 CDN，未经本机代理';
   }
+  // 协商结果比什么都重要：如果这台设备上 OpenSSL 判定没有 AES 硬件指令，
+  // 它会优先选 ChaCha20-Poly1305 —— 那我们测 AES 基准就测错了对象。
+  let tls = '';
+  try {
+    const c = typeof socket.getCipher === 'function' ? socket.getCipher() : null;
+    const p = typeof socket.getProtocol === 'function' ? socket.getProtocol() : '';
+    if (c && c.name) tls = `｜TLS ${p || c.version || '?'} / ${c.name}`;
+  } catch { /* 拿不到就不打 */ }
   return `  CDN 直连：${host}${vhost && vhost !== host ? `（vhost ${vhost}）` : ''}`
-    + ` → ${maskAddr(remote)}:${socket.remotePort || tlsPort}`
+    + ` → ${maskAddr(remote)}:${socket.remotePort || tlsPort}${tls}`
     + `（本机出口 ${maskAddr(local)}${iface ? `（${iface}）` : ''}；`
     + verdict
     + `；应用代理${proxyOn ? '已配置（该块仍直连成功）' : '未配置'}）`;
@@ -750,7 +762,10 @@ function noteDecode(bytes, ms, stages = {}) {
   // 取决于解密本身是 1 ms/MB 还是 10 ms/MB（见 aesbench.js 里的推导）
   if (!aesPrinted) {
     aesPrinted = true;
-    try { console.log(aesbench.report()); } catch { /* 测不出来就不打 */ }
+    try { console.log(aesbench.report()); } catch (e) {
+      // 不能静默：真机上这一行没打出来时，必须能知道是「基准失败」还是「没跑到」
+      console.log(`  本机 AEAD 解密基准失败：${e && e.message ? e.message : String(e)}`);
+    }
   }
   try { decStats.cpuBill = decStats.cpuMark ? cpuSince(decStats.cpuMark) : null; } catch { decStats.cpuBill = null; }
   // 这一屏覆盖了多长的墙钟：只有算得出「MB/s 与占空比」，才看得出限速到底有没有生效

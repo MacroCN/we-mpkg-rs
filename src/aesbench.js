@@ -26,28 +26,38 @@
 const crypto = require('crypto');
 const fs = require('fs');
 
+const PIECE = 64 * 1024;
+
+// 三种「TLS 里真会用到的」AEAD：手机如果没走 AES 硬件指令，OpenSSL 会优先协商
+// ChaCha20-Poly1305（它不依赖 AES 指令），此时只测 AES 会完全看错方向。
+const SUITES = [
+  { name: 'aes-128-gcm', keyLen: 16, ivLen: 12 },
+  { name: 'aes-256-gcm', keyLen: 32, ivLen: 12 },
+  { name: 'chacha20-poly1305', keyLen: 32, ivLen: 12 },
+];
 const KEY = Buffer.alloc(32, 1);
 const IV = Buffer.alloc(12, 2);
-const PIECE = 64 * 1024;
 
 /**
  * 生成一段密文（不计入计时）。
- * @param {number} bytes
+ * @param {string} name @param {number} keyLen @param {number} ivLen @param {number} bytes
  */
-function seal(bytes) {
-  const c = crypto.createCipheriv('aes-256-gcm', KEY, IV);
+function seal(name = 'aes-256-gcm', keyLen = 32, ivLen = 12, bytes = 4 * 1024 * 1024) {
+  const c = crypto.createCipheriv(name, KEY.subarray(0, keyLen), IV.subarray(0, ivLen));
   const out = [c.update(Buffer.alloc(bytes, 7)), c.final()];
-  return { data: Buffer.concat(out), tag: c.getAuthTag() };
+  // GCM / Poly1305 的 tag 要用 getAuthTag 取，Node 的类型定义里它不在 Cipher 上
+  const tag = /** @type {any} */ (c).getAuthTag();
+  return { data: Buffer.concat(out), tag };
 }
 
 /**
  * 解一段密文，返回耗时（毫秒）。
  * @param {Buffer} data @param {Buffer} tag
  */
-function openOnce(data, tag) {
+function openOnce(data, tag, name = 'aes-256-gcm', keyLen = 32, ivLen = 12) {
   const t0 = process.hrtime.bigint();
-  const d = crypto.createDecipheriv('aes-256-gcm', KEY, IV);
-  d.setAuthTag(tag);
+  const d = crypto.createDecipheriv(name, KEY.subarray(0, keyLen), IV.subarray(0, ivLen));
+  /** @type {any} */ (d).setAuthTag(tag);
   let off = 0;
   while (off < data.length) {
     const n = Math.min(PIECE, data.length - off);
@@ -56,6 +66,24 @@ function openOnce(data, tag) {
   }
   d.final();
   return Number(process.hrtime.bigint() - t0) / 1e6;
+}
+
+/**
+ * 单个 AEAD 套件的解密速度（MB/s），不支持的返回 null。
+ * @param {{name:string,keyLen:number,ivLen:number}} suite @param {number} bytes
+ */
+function benchSuite(suite, bytes) {
+  try {
+    const { data, tag } = seal(suite.name, suite.keyLen, suite.ivLen, bytes);
+    let best = Infinity;
+    for (let i = 0; i < 3; i++) {
+      const ms = openOnce(data, tag, suite.name, suite.keyLen, suite.ivLen);
+      if (ms < best) best = ms;
+    }
+    return { name: suite.name, msPerMb: best / (bytes / 1048576) };
+  } catch (e) {
+    return { name: suite.name, error: e && e.message ? e.message : String(e) };
+  }
 }
 
 /** 从 /proc/cpuinfo 里读 CPU 是否带 aes 指令（安卓可以读，读不到返回 null） */
@@ -70,24 +98,30 @@ function cpuAes() {
   }
 }
 
+/**
+ * @typedef {{ name: string, msPerMb?: number, error?: string }} SuiteResult
+ * @typedef {{ suites: SuiteResult[], msPerMb: number, fastest: string, mb: number,
+ *   openssl: string, cpuAes: boolean|null }} BenchResult
+ */
+/** @type {BenchResult|null} */
 let cached = null;
 
 /**
  * 跑一次基准（多次取最快，避免被调度抖动污染）。
  * @param {number} [mb] 测多少 MB
- * @returns {{ msPerMb: number, mb: number, openssl: string, cpuAes: boolean|null }}
+ * @returns {BenchResult}
  */
 function aesBench(mb = 4) {
   if (cached) return cached;
   const bytes = Math.max(1, Math.round(mb)) * 1024 * 1024;
-  const { data, tag } = seal(bytes);
-  let best = Infinity;
-  for (let i = 0; i < 3; i++) {
-    const ms = openOnce(data, tag);
-    if (ms < best) best = ms;
-  }
+  /** @type {SuiteResult[]} */
+  const suites = SUITES.map((x) => benchSuite(x, bytes));
+  const ok = suites.filter((x) => typeof x.msPerMb === 'number');
+  const fastest = ok.sort((a, b) => Number(a.msPerMb) - Number(b.msPerMb))[0] || null;
   cached = {
-    msPerMb: best / (bytes / 1048576),
+    suites,
+    msPerMb: fastest ? Number(fastest.msPerMb) : 0,
+    fastest: fastest ? fastest.name : '',
     mb: bytes / 1048576,
     openssl: String(process.versions.openssl || '?'),
     cpuAes: cpuAes(),
@@ -98,16 +132,17 @@ function aesBench(mb = 4) {
 /** 诊断日志用的一行 */
 function report() {
   const r = aesBench();
-  const speed = r.msPerMb > 0 ? (1000 / r.msPerMb).toFixed(0) : '?';
-  const hint = r.msPerMb > 5
-    ? '（疑似未走 AES 硬件指令：纯 C 实现的量级）'
-    : '（走硬件指令的正常量级）';
-  return `  本机 AES-GCM：${r.msPerMb.toFixed(2)} ms/MB ≈ ${speed} MB/s${hint}`
-    + `（${r.mb} MB / ${PIECE / 1024} KB 分片，openssl ${r.openssl}`
-    + `，cpu aes=${r.cpuAes === null ? '未知' : (r.cpuAes ? 'yes' : 'no')}）`;
+  const parts = r.suites.map((x) => (typeof x.msPerMb === 'number'
+    ? `${x.name} ${x.msPerMb.toFixed(2)} ms/MB≈${x.msPerMb > 0 ? (1000 / x.msPerMb).toFixed(0) : '?'} MB/s`
+    : `${x.name} 不可用（${x.error}）`));
+  const slow = r.msPerMb > 5;
+  return `  本机 AEAD 解密：${parts.join(' ／ ')}`
+    + `${slow ? '（疑似没有硬件加速：纯 C 实现的量级）' : ''}`
+    + `\n    基准：${r.mb} MB / ${PIECE / 1024} KB 分片，openssl ${r.openssl}`
+    + `，cpu aes=${r.cpuAes === null ? '未知' : (r.cpuAes ? 'yes' : 'no')}`;
 }
 
 /** 测试用：清缓存 / 直接测指定大小 */
 function reset() { cached = null; }
 
-module.exports = { aesBench, report, reset, seal, openOnce, cpuAes, PIECE };
+module.exports = { aesBench, report, reset, seal, openOnce, benchSuite, cpuAes, PIECE, SUITES };

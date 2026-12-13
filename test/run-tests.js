@@ -5146,7 +5146,7 @@ test('saveToken replace：换账号不继承旧账号名', () => {
   await testAsync('AES-GCM 自检：能测出本机解密速度，且加解密可还原', async () => {
     const aesbench = require('../src/aesbench');
     aesbench.reset();
-    const { data, tag } = aesbench.seal(256 * 1024);
+    const { data, tag } = aesbench.seal('aes-256-gcm', 32, 12, 256 * 1024);
     const t0 = process.hrtime.bigint();
     const d = require('crypto').createDecipheriv('aes-256-gcm', Buffer.alloc(32, 1), Buffer.alloc(12, 2));
     d.setAuthTag(tag);
@@ -5157,7 +5157,10 @@ test('saveToken replace：换账号不继承旧账号名', () => {
 
     const r = aesbench.aesBench(1);
     assert.ok(r.msPerMb > 0 && r.msPerMb < 1000, `ms/MB 异常：${r.msPerMb}`);
-    assert.ok(/AES-GCM：\d+\.\d+ ms\/MB/.test(aesbench.report()), aesbench.report());
+    // 三个套件都要有结果（可用或明确报错），不能悄悄缺项
+    assert.strictEqual(r.suites.length, 3, '套件数量不对');
+    for (const x of r.suites) assert.ok(typeof x.msPerMb === 'number' || x.error, `${x.name} 既没测出速度也没报错`);
+    assert.ok(/本机 AEAD 解密：/.test(aesbench.report()), aesbench.report());
     aesbench.reset();
   });
 
