@@ -108,7 +108,8 @@ function defaultProgress() {
  *
  * 之前失败任务只打「failed：用时 X s」，真实原因只存在 job.log（界面上能看到，诊断包里没有），
  * 拿着诊断包只能看到「失败」两个字——2026-12-12 那个 1309 MB 的条目就是这么查不下去的。
- * @param {{id:string, state:string, error?:string, phaseMs?:Record<string,number>}} job
+ * @param {{id:string, state:string, error?:string, phaseMs?:Record<string,number>,
+ *          phaseCpu?:Record<string,number>, phaseBill?:Record<string,any>}} job
  * @param {{wallMs:number, frozenMs:number, cpuMs?:number|null, nodeMs?:number|null,
  *          mb?:number, mbTotal?:number, bill?:object|null}} stat
  */
@@ -120,7 +121,13 @@ function jobSummaryLine(job, stat) {
   if (job.phaseMs && (job.phaseMs.download >= 1000 || job.phaseMs.packing >= 1000)) {
     const d = (job.phaseMs.download || 0) / 1000;
     const p = (job.phaseMs.packing || 0) / 1000;
-    line += `（下载 ${d.toFixed(0)} s / 打包 ${p.toFixed(0)} s）`;
+    const cd = job.phaseCpu && job.phaseCpu.download ? `，CPU ${(job.phaseCpu.download / 1000).toFixed(1)} s` : '';
+    const cp = job.phaseCpu && job.phaseCpu.packing ? `，CPU ${(job.phaseCpu.packing / 1000).toFixed(1)} s` : '';
+    const fb = (k) => job.phaseBill && job.phaseBill[k]
+      ? `［主 ${(job.phaseBill[k].main / 1000).toFixed(1)} / 解 ${(job.phaseBill[k].decode / 1000).toFixed(1)}`
+        + ` / 平台 ${(job.phaseBill[k].platform / 1000).toFixed(1)}］`
+      : '';
+    line += `（下载 ${d.toFixed(0)} s${cd}${fb('download')} / 打包 ${p.toFixed(0)} s${cp}${fb('packing')}）`;
   }
   if (job.state !== 'done') {
     const reason = String(job.error || '').replace(/\s+/g, ' ').trim().slice(0, 300);
@@ -424,9 +431,28 @@ function createHub(opts = {}) {
       if (prevAt && job.phaseLast) {
         job.phaseMs = job.phaseMs || {};
         job.phaseMs[job.phaseLast] = (job.phaseMs[job.phaseLast] || 0) + (at - prevAt);
+        // 阶段 CPU 也要分开记：一个 267 MB 的条目打包阶段就要烧十几秒，
+        // 混在总 CPU 里算 ms/MB，会让「下载到底贵不贵」永远看不出来
+        if (diag.verbose()) {
+          job.phaseCpu = job.phaseCpu || {};
+          job.phaseBill = job.phaseBill || {};
+          try {
+            const c = nodeCpuMs() - (job.phaseCpuAt || 0);
+            if (c > 0) job.phaseCpu[job.phaseLast] = (job.phaseCpu[job.phaseLast] || 0) + c;
+            // 阶段内的线程账单：下载阶段到底是谁在烧（主线程/解码/V8 平台），
+            // 只有把它和打包分开，才知道该改收包路径还是改 ffmpeg 那一段
+            const b = cpuSince(job.phaseMark);
+            const acc = job.phaseBill[job.phaseLast] || (job.phaseBill[job.phaseLast] = { main: 0, decode: 0, platform: 0, worker: 0 });
+            acc.main += b.main; acc.decode += b.decode; acc.platform += b.platform; acc.worker += b.worker;
+          } catch { /* 拿不到就算了 */ }
+        }
       }
       job.phaseAt = at;
       job.phaseLast = kind;
+      if (diag.verbose()) {
+        try { job.phaseCpuAt = nodeCpuMs(); } catch { job.phaseCpuAt = 0; }
+        try { job.phaseMark = cpuMark(); } catch { job.phaseMark = null; }
+      }
 
       const percent = kind === 'done' ? 100 : Math.round(kind === 'download' ? dlPercent : packPercent);
       const eta = kind === 'download' && speed > 1024 && dlTotal > dlBytes
@@ -505,7 +531,15 @@ function createHub(opts = {}) {
         if (job.phaseAt && job.phaseLast) {
           job.phaseMs = job.phaseMs || {};
           job.phaseMs[job.phaseLast] = (job.phaseMs[job.phaseLast] || 0) + Math.max(0, Date.now() - job.phaseAt);
+          if (diag.verbose() && job.phaseCpuAt) {
+            job.phaseCpu = job.phaseCpu || {};
+            try {
+              const c = nodeCpuMs() - job.phaseCpuAt;
+              if (c > 0) job.phaseCpu[job.phaseLast] = (job.phaseCpu[job.phaseLast] || 0) + c;
+            } catch { /* ignore */ }
+          }
           job.phaseAt = 0;
+          job.phaseCpuAt = 0;
         }
         // 后台被系统冻结的那段不该算进「用时」：诊断包里出现过 267 MB 任务「用时 847 s」，
         // 而进程 CPU 只有 29.3 s——中间 13 分钟进程根本没被调度

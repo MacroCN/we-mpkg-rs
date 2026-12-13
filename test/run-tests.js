@@ -6130,6 +6130,14 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     const phased = jobSummaryLine({ id: 'd13', state: 'done', phaseMs: { download: 8100, packing: 24900 } },
       { wallMs: 33000, frozenMs: 0, cpuMs: 16600, nodeMs: 12400, mb: 267, mbTotal: 267 });
     assert.ok(phased.includes('（下载 8 s / 打包 25 s）'), phased);
+    // 阶段内的线程账单：下载和打包分开看，才知道该改收包还是改 ffmpeg 那一段
+    const phasedBill = jobSummaryLine({ id: 'd15', state: 'done',
+      phaseMs: { download: 22000, packing: 22000 },
+      phaseCpu: { download: 7200, packing: 10400 },
+      phaseBill: { download: { main: 3100, decode: 2000, platform: 2000, worker: 100 } } },
+      { wallMs: 48000, frozenMs: 0, cpuMs: 24100, nodeMs: 17600, mb: 267, mbTotal: 267 });
+    assert.ok(phasedBill.includes('［主 3.1 / 解 2.0 / 平台 2.0］'), phasedBill);
+
     // 两个阶段都不到 1 s 时不啰嗦
     assert.ok(!jobSummaryLine({ id: 'd14', state: 'done', phaseMs: { download: 200, packing: 100 } },
       { wallMs: 1000, frozenMs: 0 }).includes('打包'));
