@@ -388,15 +388,22 @@ async function fetchAndDecode(client, { appID, depotID, sha, server, timeoutMs =
     const r = await client.getCDNAuthToken(appID, depotID, vhost);
     token = (r && r.token) || '';
   }
+  // 分阶段记进程 CPU：解码已经限速且单列，但「每 MB 还有几十毫秒花在别处」是谁花的
+  // 只能靠这一段量的 —— 收包阶段（TLS + 每包拷贝 + 分配）与解码阶段分开记账。
+  const cpu0 = process.cpuUsage();
   const enc = await fetchImpl({
     depotID, sha, server: srv, token, idleTimeoutMs: timeoutMs,
   });
+  const cpu1 = process.cpuUsage(cpu0);
   // 统计「主线程被解码占住多久」：解密/解压/校验是跑在调用方线程上的，
   // 这段时间里本机 API 一个请求都处理不了 —— 界面切页要等就是这个原因。
   const t0 = hr();
   const timing = {};
   const out = await decodeImpl(enc, key, sha, timing);
   const cost = hr() - t0;
+  const cpu2 = process.cpuUsage(cpu0);
+  decStats.cpuFetchMs += (cpu1.user + cpu1.system) / 1000;
+  decStats.cpuDecodeMs += ((cpu2.user + cpu2.system) - (cpu1.user + cpu1.system)) / 1000;
   // 「主线程占用」只该算主线程真正被占住的时间：线程池解的那几十毫秒是等待，不是占用。
   const segMs = (timing.aes || 0) + (timing.zstd || 0) + (timing.sha || 0) + (timing.ipc || 0);
   const mainMs = (timing.offMain || 0) > 0 ? segMs : cost;
@@ -410,7 +417,7 @@ async function fetchAndDecode(client, { appID, depotID, sha, server, timeoutMs =
 
 // 解码开销统计：每 64 MB 往日志里落一行，诊断包里能直接对比改前改后
 // （用 64 MB 而不是 512 MB：真机上一个 3 GB 的条目卡住时，要能马上看到数）
-const decStats = { bytes: 0, ms: 0, chunks: 0, aesMs: 0, zstdMs: 0, shaMs: 0, offMs: 0, wallStartAt: 0 };
+const decStats = { bytes: 0, ms: 0, chunks: 0, aesMs: 0, zstdMs: 0, shaMs: 0, offMs: 0, wallStartAt: 0, cpuFetchMs: 0, cpuDecodeMs: 0 };
 // 分块压缩格式分布：VZstd（wasm zstd）与 VZip（LZMA）的耗时差一个数量级，必须分开记
 const fmtStats = { vzstd: 0, vzip: 0, other: 0 };
 // VZip 里到底是谁解的：wasm / 内置 JS / 解码线程（vzip.js 与 decodepool.js 各自记账）
@@ -569,6 +576,8 @@ function noteDecode(bytes, ms, stages = {}) {
     + (wallSec
       ? `\n  吞吐：${mb.toFixed(0)} MB / ${wallSec.toFixed(1)} s = ${mbps} MB/s；`
         + `解码占用 ${cpuPerSec.toFixed(0)} ms/s（约 ${((cpuPerSec / 1000) * 100).toFixed(0)}% 单核）`
+        + `\n  分阶段 CPU：收包 ${(decStats.cpuFetchMs / 1000).toFixed(1)} s（${(decStats.cpuFetchMs / mb).toFixed(1)} ms/MB）`
+        + ` / 解码 ${(decStats.cpuDecodeMs / 1000).toFixed(1)} s（${(decStats.cpuDecodeMs / mb).toFixed(1)} ms/MB）`
       : '')
     + (paceOn && decodeBudgetMs > 0
       ? `\n  解码限速：预算 ${decodeBudgetMs} ms/s，本次让出 ${(paceStats.waitedMs / 1000).toFixed(1)} s（${paceStats.waits} 次）`
@@ -586,6 +595,8 @@ function resetDecStats() {
   decStats.shaMs = 0;
   decStats.offMs = 0;
   decStats.wallStartAt = 0;
+  decStats.cpuFetchMs = 0;
+  decStats.cpuDecodeMs = 0;
   fmtStats.vzstd = 0;
   fmtStats.vzip = 0;
   fmtStats.other = 0;

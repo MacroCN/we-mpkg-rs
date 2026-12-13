@@ -66,6 +66,7 @@ function siblings() {
  * 首次采样时把当时已有的 tid 记下来，之后新建的才算「我们的线程」。
  */
 let baselineTids = null;
+let inventoryLogged = false;
 /** GC 计数：V8 平台线程烧的 CPU 主要就是这件事，直接量出来省得猜 */
 const gcStats = { minor: 0, major: 0, ms: 0 };
 
@@ -161,10 +162,20 @@ function sample() {
 function tick() {
   const s = sample();
   if (s.total < BUSY_PCT) return;
+  // 带 tid：同名线程（v8 / worker）光看名字分不清是同一个还是不同的几条，
+  // 有了 tid 才能追「这条线程是不是一直占着，还是每窗换一条」
   const top = s.rows.slice(0, TOP_N)
     .filter((r) => r.pct > 0)
-    .map((r) => `${r.name} ${r.pct}%`)
+    .map((r) => `${r.name}#${r.tid} ${r.pct}%`)
     .join(' · ');
+  // 第一窗顺带打一次完整清单：哪些线程是我们起的解码线程、哪些是运行时自带的
+  if (!inventoryLogged && s.rows.length) {
+    const list = [...prev.entries()]
+      .filter(([, t]) => /node(-main)?|WorkerThread/i.test(t.name))
+      .map(([tid, t]) => `${t.name}#${tid}${decodeTidSet().has(String(tid)) ? '(解码)' : ''}`);
+    if (list.length) console.log(`  线程清单：${list.join(' · ')}`);
+    inventoryLogged = true;
+  }
   const sib = siblings();
   const extra = sib.length
     ? `，同包另有 ${sib.length} 个进程（${sib.slice(0, 3).map((p) => `${p.name} pid ${p.pid}`).join('、')}${sib.length > 3 ? '…' : ''}）`
@@ -280,6 +291,7 @@ function stop() {
   prev = new Map();
   lastAt = 0;
   lagLogged = 0;
+  inventoryLogged = false;
 }
 
 /** 取一次原始快照（诊断/测试用，字段与日志同源） */
