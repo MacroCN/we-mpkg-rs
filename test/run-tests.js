@@ -5405,6 +5405,25 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     cf.setDecodeBudget(keep);
   });
 
+  await testAsync('线程归因：启动时就有的线程记作 v8，新建的才算自己的线程', async () => {
+    const ts = require('../src/threadstat');
+    ts.stop();
+    ts.start({ force: true });
+    const { Worker } = require('worker_threads');
+    const w = new Worker('setInterval(() => {}, 1000)', { eval: true });
+    await new Promise((r) => setTimeout(r, 300));
+    ts.snapshot();                       // 先立基线（这一窗没有增量）
+    await new Promise((r) => setTimeout(r, 250));
+    // 让新线程真的烧点时间，才可能出现在增量行里
+    w.postMessage('x');
+    const s = ts.snapshot();
+    const labels = new Set((s.rows || []).map((r) => r.name));
+    assert.ok(labels.size > 0, '采样窗口内应当有忙的线程，否则测不出归因');
+    assert.ok(!labels.has('v8'), `启动后新建的线程不该被当成 V8 平台线程：${[...labels].join(',')}`);
+    await w.terminate();
+    ts.stop();
+  });
+
   await testAsync('后台重活闸门：同一时刻只跑一件，忙时让路而不是排队', async () => {
     const vp = require('../src/videoplay');
     assert.strictEqual(vp.__bgGate.stats().running, 0, '前置条件：闸门应空闲');

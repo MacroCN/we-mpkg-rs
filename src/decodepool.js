@@ -99,14 +99,29 @@ function start() {
   }
 }
 
+/** 当前进程的所有线程 tid（拿不到返回空集） */
+function taskTids() {
+  try {
+    const fs = require('fs');
+    return new Set(fs.readdirSync('/proc/self/task'));
+  } catch { return new Set(); }
+}
+
 /**
  * 建一条解码线程。失败返回 false（调用方据此决定是否整体降级）。
  * @param {any} Worker
  */
 function spawnOne(Worker) {
   try {
+    // 建线程前后各看一眼 /proc/self/task：等下真出来了，把新出现的 tid 记成解码线程。
+    // 只靠 worker 自己回执「我是哪个 tid」不够稳 —— 回执丢了、或者线程被重建，
+    // CPU 日志里就会漏标，看起来像「有一堆不明 worker 在烧核」。
+    const before = taskTids();
     const w = new Worker(WORKER_FILE);
     const slot = { w, busy: false, job: null, queue: [], done: 0 };
+    setTimeout(() => {
+      for (const tid of taskTids()) if (!before.has(tid)) decodeTids.add(Number(tid));
+    }, 300).unref?.();
     w.on('message', (m) => onMessage(slot, m));
     w.on('error', (e) => {
       if (!shuttingDown && !slot.dying) warnOnce('decodepool.worker', '解码线程出错，这一条线程上的块转主线程解', e);

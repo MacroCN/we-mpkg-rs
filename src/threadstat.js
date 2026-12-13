@@ -58,6 +58,31 @@ function siblings() {
   return out;
 }
 
+/**
+ * 进程启动时就存在的非主线程（V8 平台线程：并发标记/清扫、后台编译，一般 4~6 条）。
+ *
+ * 以前它们和 worker_threads 一样被叫作 worker，日志里就出现「worker 38% · 18% · 17% · 17% · 17%」，
+ * 看着像我们的解码线程在满载，实际可能全是 GC —— 归因错了就会去改错地方。
+ * 首次采样时把当时已有的 tid 记下来，之后新建的才算「我们的线程」。
+ */
+let baselineTids = null;
+/** GC 计数：V8 平台线程烧的 CPU 主要就是这件事，直接量出来省得猜 */
+const gcStats = { minor: 0, major: 0, ms: 0 };
+
+try {
+  const { PerformanceObserver } = require('perf_hooks');
+  const obs = new PerformanceObserver((list) => {
+    for (const e of list.getEntries()) {
+      const kind = (e.detail && e.detail.kind) !== undefined ? e.detail.kind : e.kind;
+      if (kind === 1) gcStats.minor += 1;          // Scavenge（新生代）
+      else if (kind === 2 || kind === 4) gcStats.major += 1; // Mark-Sweep / 增量标记
+      gcStats.ms += Number(e.duration) || 0;
+    }
+  });
+  obs.observe({ entryTypes: ['gc'] });
+  if (obs.unref) obs.unref();
+} catch { /* 老运行时不支持 GC 观测，跳过 */ }
+
 /** 解码线程 tid（decodepool 报上来的）；拿不到就当空集 */
 function decodeTidSet() {
   try { return new Set(require('./decodepool').decodeTids().map(String)); } catch { return EMPTY_TIDS; }
@@ -93,6 +118,7 @@ function readThreads() {
       // 「到底谁在烧核」一眼可辨：decode 高 = 解压成本，其余 worker 高 = 磁盘/系统调用。
       let label = isMain ? name : (/^node(-main)?$/.test(name) ? 'worker' : name);
       if (!isMain && label === 'worker' && decodeTidSet().has(String(tid))) label = 'decode';
+      else if (!isMain && label === 'worker' && baselineTids && baselineTids.has(String(tid))) label = 'v8';
       out.set(String(tid), { name: label, isMain, ticks });
     } catch { /* 线程刚好退出 */ }
   }
@@ -133,7 +159,21 @@ function tick() {
   const extra = sib.length
     ? `，同包另有 ${sib.length} 个进程（${sib.slice(0, 3).map((p) => `${p.name} pid ${p.pid}`).join('、')}${sib.length > 3 ? '…' : ''}）`
     : '';
-  if (top) console.log(`  CPU 线程：${top}（合计 ${s.total}%${extra}）`);
+  if (top) {
+    // GC 与内存一起报：V8 平台线程的 CPU 基本都花在 GC 上（频繁分配 1 MB 分块时尤其明显），
+    // 光看线程名分不清是「我们的活」还是「回收垃圾」，把次数和耗时直接摆出来
+    let gc = '';
+    if (gcStats.minor || gcStats.major || gcStats.ms >= 1) {
+      gc = `；GC 新生代 ${gcStats.minor} 次 / 全量 ${gcStats.major} 次，共 ${(gcStats.ms / 1000).toFixed(1)} s`;
+      gcStats.minor = 0; gcStats.major = 0; gcStats.ms = 0;
+    }
+    let mem = '';
+    try {
+      const m = process.memoryUsage();
+      mem = `；堆 ${(m.heapUsed / 1048576).toFixed(0)} MB / 外部 ${(m.external / 1048576).toFixed(0)} MB`;
+    } catch { /* ignore */ }
+    console.log(`  CPU 线程：${top}（合计 ${s.total}%${extra}${gc}${mem}）`);
+  }
 }
 
 /**
@@ -188,6 +228,8 @@ function start(opts = {}) {
   if (!opts.force && !diag.verbose()) { scheduleRetry(); return false; }
   // 第一次只建立基准，第二个窗口开始才有增量
   prev = readThreads();
+  // V8 的平台线程在进程启动时就建好了：这一刻的 tid 快照就是「不是我们的线程」的基线
+  if (!baselineTids) baselineTids = new Set(prev.keys());
   lastAt = Date.now();
   // 装更新后旧进程还活着时，会出现两份 node 各下各的：先在这里明确报出来
   const sib = siblings();
