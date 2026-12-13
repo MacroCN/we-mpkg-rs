@@ -382,6 +382,42 @@ function cpuSince(mark) {
   return out;
 }
 
+/**
+ * 子进程累计 CPU（毫秒）：ffmpeg 是单独的进程，打包段真正烧的 CPU 全在这里，
+ * 不计入本进程的 nodeMs —— 这就是打包"看着 25 s、Node 账只有 3 s"的原因。
+ * 按 PPid == 本进程扫描 /proc，抓到就直接读 utime+stime（与线程统计同一档精度）。
+ * @returns {{ms:number, list:Array<{pid:number,name:string,ms:number}>}}
+ */
+function childProcCpu() {
+  const list = [];
+  let tids;
+  try {
+    tids = fs.readdirSync('/proc');
+  } catch {
+    return { ms: 0, list };
+  }
+  const self = String(process.pid);
+  for (const d of tids) {
+    if (!/^\d+$/.test(d)) continue;
+    let st;
+    try {
+      st = fs.readFileSync(`/proc/${d}/stat`, 'utf8');
+    } catch {
+      continue; // 刚退出/没权限，跳过
+    }
+    const close = st.lastIndexOf(')');
+    if (close < 0) continue;
+    const name = st.slice(st.indexOf('(') + 1, close);
+    const rest = st.slice(close + 2).split(' ');
+    // state 是第 0 个，ppid 是第 1 个，utime/stime 是第 11/12 个
+    if (rest[1] !== self) continue;
+    const ms = ((Number(rest[11]) || 0) + (Number(rest[12]) || 0)) / USER_HZ * 1000;
+    list.push({ pid: Number(d), name, ms });
+  }
+  return { ms: list.reduce((a, x) => a + x.ms, 0), list };
+}
+
 module.exports = {
   formatLag, start, stop, sample, snapshot, siblings, nodeCpuMs,
-  cpuMark, cpuSince, classify };
+  cpuMark, cpuSince, classify, childProcCpu };
+

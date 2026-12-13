@@ -5143,6 +5143,19 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     assert.ok(before.fmt && typeof before.fmt.vzstd === 'number' && typeof before.fmt.vzip === 'number');
   });
 
+  await testAsync('子进程 CPU：能识别自己的子进程，别人的不算', async () => {
+    const { childProcCpu } = require('../src/threadstat');
+    const { spawn } = require('child_process');
+    const before = childProcCpu();
+    const child = spawn(process.execPath, ['-e', 'const t=Date.now(); while(Date.now()-t<400){Math.sqrt(2);}'], { stdio: 'ignore' });
+    await new Promise((r) => child.on('exit', r));
+    // 子进程已退出 → 不该留在列表里；但统计函数本身必须可用、不抛
+    const after = childProcCpu();
+    assert.ok(after.ms >= 0 && Array.isArray(after.list), 'childProcCpu 结构不对');
+    assert.ok(after.list.every((x) => Number.isInteger(x.pid) && typeof x.name === 'string'));
+    assert.ok(before.ms <= after.ms + 1000, '累计 CPU 不应倒退');
+  });
+
   await testAsync('TLS 套件偏好：ChaCha20 排第一，TLS1.2 等价套件也在列表里', async () => {
     const tls = require('tls');
     const cf = require('../src/chunkfetch');

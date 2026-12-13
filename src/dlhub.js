@@ -18,7 +18,7 @@ const { URL } = require('url');
 const configMod = require('./config');
 const { config, ensureDirs } = configMod;
 const guard = require('./guard');
-const { nodeCpuMs, cpuMark, cpuSince } = require('./threadstat');
+const { nodeCpuMs, cpuMark, cpuSince, childProcCpu } = require('./threadstat');
 
 // 诊断采样的最短间隔（毫秒）：进度回调每块一次，逐次全量采样会把「测自己」的成本
 // 记进被测算的账里。见 makeProgressTracker 里的注释。
@@ -114,7 +114,8 @@ function defaultProgress() {
  * 之前失败任务只打「failed：用时 X s」，真实原因只存在 job.log（界面上能看到，诊断包里没有），
  * 拿着诊断包只能看到「失败」两个字——2026-12-12 那个 1309 MB 的条目就是这么查不下去的。
  * @param {{id:string, state:string, error?:string, phaseMs?:Record<string,number>,
- *          phaseCpu?:Record<string,number>, phaseBill?:Record<string,any>}} job
+ *          phaseCpu?:Record<string,number>, phaseBill?:Record<string,any>,
+ *          phaseChild?:Record<string,number>}} job
  * @param {{wallMs:number, frozenMs:number, cpuMs?:number|null, nodeMs?:number|null,
  *          mb?:number, mbTotal?:number, bill?:object|null}} stat
  */
@@ -132,7 +133,10 @@ function jobSummaryLine(job, stat) {
       ? `［主 ${(job.phaseBill[k].main / 1000).toFixed(1)} / 解 ${(job.phaseBill[k].decode / 1000).toFixed(1)}`
         + ` / 平台 ${(job.phaseBill[k].platform / 1000).toFixed(1)}］`
       : '';
-    line += `（下载 ${d.toFixed(0)} s${cd}${fb('download')} / 打包 ${p.toFixed(0)} s${cp}${fb('packing')}）`;
+    // 打包段的真开销在子进程（ffmpeg）：本进程账只有几秒，但那一栏才是"打包为什么慢"的答案
+    const ch = job.phaseChild && job.phaseChild.packing
+      ? `，子进程 ${(job.phaseChild.packing / 1000).toFixed(1)} s` : '';
+    line += `（下载 ${d.toFixed(0)} s${cd}${fb('download')} / 打包 ${p.toFixed(0)} s${cp}${fb('packing')}${ch}）`;
   }
   if (job.state !== 'done') {
     const reason = String(job.error || '').replace(/\s+/g, ' ').trim().slice(0, 300);
@@ -471,6 +475,16 @@ function createHub(opts = {}) {
           acc.main += b.main; acc.decode += b.decode; acc.platform += b.platform; acc.worker += b.worker;
           job.phaseMark = cpuMark();
         } catch { job.phaseMark = null; }
+        // 子进程（ffmpeg / rusttex）的 CPU：打包段真正的开销全在这里，而且不计入本进程的账
+        try {
+          const c = childProcCpu().ms;
+          const d = c - (job.phaseChildAt || 0);
+          if (d > 0) {
+            job.phaseChild = job.phaseChild || {};
+            job.phaseChild[billPhase] = (job.phaseChild[billPhase] || 0) + d;
+          }
+          job.phaseChildAt = c;
+        } catch { /* 读不到就算了 */ }
       }
 
       const percent = kind === 'done' ? 100 : Math.round(kind === 'download' ? dlPercent : packPercent);
@@ -551,6 +565,16 @@ function createHub(opts = {}) {
         if (job.phaseAt && job.phaseLast) {
           job.phaseMs = job.phaseMs || {};
           job.phaseMs[job.phaseLast] = (job.phaseMs[job.phaseLast] || 0) + Math.max(0, Date.now() - job.phaseAt);
+          if (diag.verbose() && job.phaseChildAt) {
+            try {
+              const c = childProcCpu().ms - job.phaseChildAt;
+              if (c > 0) {
+                job.phaseChild = job.phaseChild || {};
+                job.phaseChild[job.phaseLast] = (job.phaseChild[job.phaseLast] || 0) + c;
+              }
+            } catch { /* ignore */ }
+            job.phaseChildAt = 0;
+          }
           if (diag.verbose() && job.phaseCpuAt) {
             job.phaseCpu = job.phaseCpu || {};
             try {
