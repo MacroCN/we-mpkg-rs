@@ -349,6 +349,8 @@ function fetchEncrypted({ depotID, sha, server, token = '', idleTimeoutMs = IDLE
         // TLS 记录 16 KB，默认水位下 1 MB 要回调 60 多次、每次都进一次 JS。
         // 抬高读水位把「多次小回调」合并成「几次大回调」，纯主线程省的。
         highWaterMark: 256 * 1024,
+        // 优先 ChaCha20-Poly1305：这台设备上 OpenSSL 的 AES 没走硬件指令（见 CIPHER_PREF 注释）
+        ciphers: CIPHER_PREF,
         headers: {
           Host: vhost,
           Accept: 'text/html,*/*;q=0.9',
@@ -515,6 +517,29 @@ async function pickServer(client, appID) {
   if (!list.length) return null;
   return list[Math.floor(Math.random() * list.length)];
 }
+
+// ---- TLS 套件偏好 ----
+// 真机实测（Xiaomi 2410DPN6CC，CPU 明确带 aes 指令）：
+//   aes-128-gcm 5.03 ms/MB ≈ 199 MB/s ／ aes-256-gcm 5.74 ms/MB ≈ 174 MB/s
+//   chacha20-poly1305 1.56 ms/MB ≈ 642 MB/s
+// 也就是这台设备上 libnode 的 OpenSSL 根本没走 AES 硬件指令（cross-compile 常见的
+// armcap 探测失败），而 ChaCha20 的纯 C 实现反而快 3 倍多。TLS 实际协商的是
+// TLS_AES_128_GCM_SHA256 —— 正好踩在最慢的那条路上。
+//
+// 对策不需要重编 libnode：把 ChaCha20-Poly1305 排到套件列表最前面，让协商改走它。
+// 服务端不支持 ChaCha20 时自动回落到 AES，不会连不上。TLS1.2 的等价套件也一并列上，
+// 否则老服务端会因为「列表里只有 TLS1.3 名字」而直接握手失败。
+const CIPHER_PREF = [
+  'TLS_CHACHA20_POLY1305_SHA256',
+  'TLS_AES_128_GCM_SHA256',
+  'TLS_AES_256_GCM_SHA384',
+  'ECDHE-ECDSA-CHACHA20-POLY1305',
+  'ECDHE-RSA-CHACHA20-POLY1305',
+  'ECDHE-ECDSA-AES128-GCM-SHA256',
+  'ECDHE-RSA-AES128-GCM-SHA256',
+  'ECDHE-ECDSA-AES256-GCM-SHA384',
+  'ECDHE-RSA-AES256-GCM-SHA384',
+].join(':');
 
 // ---- 全局在途块上限 ----
 // 每个下载任务是 4 路并发，下载中心最多同时跑 3 个任务 —— 也就是最多 12 条 TLS 连接
@@ -992,6 +1017,7 @@ module.exports = {
   __setDecodeImpl: (fn) => { decodeImpl = fn || defaultDecode; },
   __setLzmaWasm: (on) => { vzip.setLzmaWasm(on); },
   __setPaceOn: (on) => { paceOn = !!on; },
+  __cipherPref: () => CIPHER_PREF,
   __inflight: () => ({ now: inflight, max: maxInflight }),
   __setMaxInflight: setMaxInflight,
   __paceDecode: paceDecode,

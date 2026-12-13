@@ -5143,6 +5143,17 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     assert.ok(before.fmt && typeof before.fmt.vzstd === 'number' && typeof before.fmt.vzip === 'number');
   });
 
+  await testAsync('TLS 套件偏好：ChaCha20 排第一，TLS1.2 等价套件也在列表里', async () => {
+    const tls = require('tls');
+    const cf = require('../src/chunkfetch');
+    // 单独导出的常量便于断言；能建上下文说明服务端/客户端都不会因为字符串非法而失败
+    const pref = cf.__cipherPref();
+    assert.ok(pref.startsWith('TLS_CHACHA20_POLY1305_SHA256'), pref);
+    assert.ok(pref.includes('ECDHE-RSA-CHACHA20-POLY1305'), 'TLS1.2 回落套件缺失');
+    assert.ok(pref.includes('ECDHE-RSA-AES128-GCM-SHA256'), 'TLS1.2 AES 回落套件缺失');
+    tls.createSecureContext({ ciphers: pref }); // 不抛即合法
+  });
+
   await testAsync('AES-GCM 自检：能测出本机解密速度，且加解密可还原', async () => {
     const aesbench = require('../src/aesbench');
     aesbench.reset();
