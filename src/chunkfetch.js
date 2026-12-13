@@ -410,7 +410,7 @@ async function fetchAndDecode(client, { appID, depotID, sha, server, timeoutMs =
 
 // 解码开销统计：每 64 MB 往日志里落一行，诊断包里能直接对比改前改后
 // （用 64 MB 而不是 512 MB：真机上一个 3 GB 的条目卡住时，要能马上看到数）
-const decStats = { bytes: 0, ms: 0, chunks: 0, aesMs: 0, zstdMs: 0, shaMs: 0, offMs: 0 };
+const decStats = { bytes: 0, ms: 0, chunks: 0, aesMs: 0, zstdMs: 0, shaMs: 0, offMs: 0, wallStartAt: 0 };
 // 分块压缩格式分布：VZstd（wasm zstd）与 VZip（LZMA）的耗时差一个数量级，必须分开记
 const fmtStats = { vzstd: 0, vzip: 0, other: 0 };
 // VZip 里到底是谁解的：wasm / 内置 JS / 解码线程（vzip.js 与 decodepool.js 各自记账）
@@ -431,13 +431,21 @@ const DEC_LOG_BYTES = 64 * 1024 * 1024;
 let decodeBudgetMs = 300;
 let paceOn = false; // 只有真正接管下载时才开始限速，测试与打包路径不受影响
 /**
- * 预算账本（漏桶）：`allowanceAt` 是「下一次允许立刻烧 CPU 的时间点」。
+ * 预算账本（令牌桶，按 CPU 记账）。
  *
- * 每烧 cost 毫秒 CPU，就要用 cost/budget 秒的真实时间把预算挣回来 —— 这段补偿时间
- * 落在未来，于是 allowanceAt 往后推；调用方睡到那个时间点即可。
- * 这套记法自带并发正确性：4 路取块共享同一个 allowanceAt，谁也免不了账。
+ * 上一版是「漏桶 + 已烧掉的墙钟抵扣」：每块只还
+ *   overdue = cost*1000/budget - cost
+ * 这条式子默认「cost 毫秒 CPU 是在这段时间里独占烧掉的」。串行成立，并行就崩：
+ * 3 条解码线程同时各烧 20 ms、墙钟只走了 20 ms，三块都认为「这 20 ms 已经过去了」，
+ * 各自只欠三分之二份预算。真机实测（3.2.29-beta.2 诊断包）：预算 600 ms/s，
+ * 进程总 CPU 长期 180~210%（worker 48% + 21% + 21% + 21% + decode 21%），发热照旧 ——
+ * 每路都守规矩，合起来是三倍。
+ *
+ * 令牌桶没有这个假设：预算 300 ms/s 就是每秒只发 300 ms 令牌，谁烧谁扣，扣成负的按缺口睡回去。
+ * 并发多少路，总量都是同一个上限。桶容量取 1 秒预算：短暂空闲能提速，但攒不过一秒。
  */
 const paceStats = { allowanceAt: 0, used: 0, waitedMs: 0, waits: 0 };
+const bucket = { tokens: 300, at: 0 };
 
 /** 设解码预算（毫秒 CPU / 秒，0 = 不限速） */
 function setDecodeBudget(ms) {
@@ -445,6 +453,8 @@ function setDecodeBudget(ms) {
   decodeBudgetMs = Number.isFinite(n) && n >= 0 ? n : decodeBudgetMs;
   paceStats.allowanceAt = 0;
   paceStats.used = 0;
+  bucket.tokens = decodeBudgetMs;   // 桶容量 = 1 秒预算
+  bucket.at = clock.nowMs();
   return decodeBudgetMs;
 }
 
@@ -454,39 +464,58 @@ function paceSleep(ms) {
 
 /** 当前还欠多少毫秒 CPU 的账（只用于日志与测试） */
 function pendingDebtMs() {
-  const wait = paceStats.allowanceAt - clock.nowMs();
-  return wait > 0 ? (wait * decodeBudgetMs) / 1000 : 0;
+  if (decodeBudgetMs <= 0) return 0;
+  const now = clock.nowMs();
+  const raw = bucket.tokens + ((now - bucket.at) * decodeBudgetMs) / 1000;
+  return raw < 0 ? -raw : 0;
+}
+
+/**
+ * 纯记账：扣掉这块数据的 CPU，返回「按预算本该等多久」（不做睡眠）。
+ *
+ * 拆出来是为了让并发能被测到：三块数据在同一时刻 `now` 各记账一次，
+ * 谁该等多久一目了然，不用起真线程也能验证总占空比。
+ *
+ * @param {number} costMs 这块真正烧掉的 CPU 毫秒
+ * @param {number} [nowMs] 结算时刻（默认单调时钟现在）
+ * @returns {number} 需要让出的毫秒数（0 = 立刻放行）
+ */
+function bookCpu(costMs, nowMs) {
+  if (!paceOn || decodeBudgetMs <= 0) return 0;
+  const cost = Math.max(0, Number(costMs) || 0);
+  const now = Number.isFinite(nowMs) ? Number(nowMs) : clock.nowMs();
+  const cap = decodeBudgetMs;
+  // 时间戳缺失或倒退（测试用虚拟时刻；线上是单调时钟，不会倒退）就重设，别把账算成负的
+  if (!bucket.at || now < bucket.at) bucket.at = now;
+  // 先把「上次结算到现在」攒的令牌补上（封顶 1 秒预算，避免空闲很久后一口气烧爆）
+  bucket.tokens = Math.min(cap, bucket.tokens + ((now - bucket.at) * decodeBudgetMs) / 1000);
+  bucket.at = now;
+  bucket.tokens -= cost;
+  paceStats.used = bucket.tokens < 0 ? -bucket.tokens : 0;
+  if (bucket.tokens >= 0) {
+    paceStats.allowanceAt = now;
+    return 0;
+  }
+  const wait = (-bucket.tokens * 1000) / decodeBudgetMs;
+  paceStats.allowanceAt = now + wait;
+  return Math.min(1000, Math.ceil(wait));
 }
 
 /**
  * 按预算让出时间片：把超支的 CPU 用「睡回去」的方式还上。
  *
- * 为什么不是「按秒开窗、超了就睡、睡完清零」：那套写法在 3.2.28 里实测只兑现了约
- * 三分之一的预算 —— 30 块 / 每块 100 ms 成本（共 3000 ms）在 300 ms/s 下只睡了 900 ms，
- * 换算下来占空比仍在 30% 以上，真机表现就是「设了 300 ms/s 还是烫」。
- * 原因是睡眠既顺延了窗口、又把 used 减掉一整份预算，同一笔账被抵了两次。
- *
- * 漏桶记法没有窗口边界可漂移：只维护「允许继续烧的时间点」，睡到那里就正好还清。
  * 单次最多睡 1 s：更长的欠账留给下一块继续还，避免一块数据被卡住太久。
  */
 async function paceDecode(costMs) {
   if (!paceOn || decodeBudgetMs <= 0) return;
-  const cost = Math.max(0, Number(costMs) || 0);
-  // 单调时钟：用户改系统时间不会把这份账本弄乱（见 src/clock.js）
-  const now = clock.nowMs();
-  // 要还的时间 = 「这段 CPU 按预算本来该占用的墙钟」减掉「已经烧掉的墙钟」：
-  // 预算 300 ms/s 时，40 ms CPU 对应 133 ms 墙钟，其中 40 ms 已经过去了，只需再等 93 ms。
-  // 若直接推 cost*1000/budget，等于把已经过去的那段又算一遍，会按 (1 + budget/1000) 倍过冲
-  // —— 实测 30%、配置 300 ms/s 时只有 23%，用户看到的是「限速了但明显变慢」。
-  const overdue = Math.max(0, (cost * 1000) / decodeBudgetMs - cost);
-  paceStats.allowanceAt = Math.max(paceStats.allowanceAt, now) + overdue;
-  paceStats.used = pendingDebtMs();
-  const wait = paceStats.allowanceAt - now;
-  if (wait < 1) return;
-  const sleep = Math.min(Math.ceil(wait), 1000);
-  paceStats.waitedMs += sleep;
-  paceStats.waits += 1;
-  await paceSleep(sleep);
+  let sleep = bookCpu(costMs, clock.nowMs());
+  let guard = 0;
+  while (sleep > 0 && guard++ < 5) {
+    paceStats.waitedMs += sleep;
+    paceStats.waits += 1;
+    await paceSleep(sleep);
+    sleep = bookCpu(0, clock.nowMs());   // 睡醒再看还有没有欠账（并发时别人也扣过）
+  }
   paceStats.used = pendingDebtMs();
 }
 
@@ -502,6 +531,7 @@ function poolOk() {
 }
 
 function noteDecode(bytes, ms, stages = {}) {
+  if (!decStats.wallStartAt) decStats.wallStartAt = clock.nowMs();
   decStats.bytes += bytes || 0;
   decStats.ms += ms || 0;
   decStats.chunks += 1;
@@ -515,6 +545,10 @@ function noteDecode(bytes, ms, stages = {}) {
   if (!diag.verbose()) { resetDecStats(); return; }
   const mb = decStats.bytes / 1048576;
   const per = (v) => (v / mb).toFixed(1);
+  // 这一屏覆盖了多长的墙钟：只有算得出「MB/s 与占空比」，才看得出限速到底有没有生效
+  const wallSec = decStats.wallStartAt ? Math.max(0.001, (clock.nowMs() - decStats.wallStartAt) / 1000) : 0;
+  const mbps = wallSec ? (mb / wallSec).toFixed(1) : '?';
+  const cpuPerSec = wallSec ? decStats.offMs / wallSec : 0;
   console.log(`  分块解码：${decStats.chunks} 块 / ${mb.toFixed(0)} MB`
     + `（VZstd ${fmtStats.vzstd} / VZip ${fmtStats.vzip} / 其它 ${fmtStats.other}），`
     + `主线程占用 ${(decStats.ms / 1000).toFixed(1)} s（${(decStats.ms / mb).toFixed(1)} ms/MB：`
@@ -532,6 +566,10 @@ function noteDecode(bytes, ms, stages = {}) {
           } catch { return ''; }
         })()
       : '')
+    + (wallSec
+      ? `\n  吞吐：${mb.toFixed(0)} MB / ${wallSec.toFixed(1)} s = ${mbps} MB/s；`
+        + `解码占用 ${cpuPerSec.toFixed(0)} ms/s（约 ${((cpuPerSec / 1000) * 100).toFixed(0)}% 单核）`
+      : '')
     + (paceOn && decodeBudgetMs > 0
       ? `\n  解码限速：预算 ${decodeBudgetMs} ms/s，本次让出 ${(paceStats.waitedMs / 1000).toFixed(1)} s（${paceStats.waits} 次）`
       : ''));
@@ -547,6 +585,7 @@ function resetDecStats() {
   decStats.zstdMs = 0;
   decStats.shaMs = 0;
   decStats.offMs = 0;
+  decStats.wallStartAt = 0;
   fmtStats.vzstd = 0;
   fmtStats.vzip = 0;
   fmtStats.other = 0;
@@ -648,9 +687,11 @@ function install(client) {
   const fromEnv = process.env.WE_MPKG_DECODE_BUDGET;
   if (fromEnv !== undefined && fromEnv !== '') setDecodeBudget(fromEnv);
   paceOn = true;
+  // 「预算换算成多少 MB/s」按实测每 MB 的 CPU 成本算：解压成本变了这句提示才不会说谎
+  const perMb = decStats.bytes > 0 ? decStats.offMs / (decStats.bytes / 1048576) : 9;
   console.log('  分块取数：已接管（自建收包，预分配 Buffer + 复用 zstd 解码器）'
     + (decodeBudgetMs > 0
-      ? `；解码限速 ${decodeBudgetMs} ms/s（约 ${(decodeBudgetMs / 70).toFixed(1)} MB/s，${poolUp ? '由解码线程并行解' : '主线程解'}，settings.json 里 decodeBudgetMs: 0 可关掉）`
+      ? `；解码限速 ${decodeBudgetMs} ms/s（按约 ${perMb.toFixed(0)} ms/MB 折算上限约 ${(decodeBudgetMs / Math.max(1, perMb)).toFixed(1)} MB/s，${poolUp ? '由解码线程并行解' : '主线程解'}，settings.json 里 decodeBudgetMs: 0 可关掉）`
       : '；解码不限速'));
   return client;
 }
@@ -685,6 +726,8 @@ module.exports = {
   setDecodeBudget, resetDefaultBudget,
   // 测试注入（生产代码不调用）
   __setFetchImpl: (fn) => { fetchImpl = fn || fetchEncrypted; },
+  __bookCpu: (cost, now) => bookCpu(cost, now),
+  __paceState: () => ({ budgetMs: decodeBudgetMs, tokens: bucket.tokens, at: bucket.at }),
   __setDecodeImpl: (fn) => { decodeImpl = fn || defaultDecode; },
   __setLzmaWasm: (on) => { vzip.setLzmaWasm(on); },
   __setPaceOn: (on) => { paceOn = !!on; },

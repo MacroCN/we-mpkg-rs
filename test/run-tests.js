@@ -5338,53 +5338,71 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     for (const r of named) assert.strictEqual(r.name, 'decode', `tid ${r.tid} 应标成 decode，实际 ${r.name}`);
   });
 
-  await testAsync('解码限速：超预算的块会让出时间，0 表示不限速', async () => {
-    const chunkfetch = require('../src/chunkfetch');
-    const keep = chunkfetch.decodeStats().pace.budgetMs;
-    chunkfetch.__setPaceOn(true);
-    chunkfetch.setDecodeBudget(50);
-    const t0 = Date.now();
-    for (const cost of [40, 40, 40]) await chunkfetch.__paceDecode(cost); // eslint-disable-line no-await-in-loop
-    const spent = Date.now() - t0;
-    const st = chunkfetch.decodeStats().pace;
-    assert.ok(st.waits >= 1, '超预算后应当让出一次');
-    assert.ok(st.waitedMs >= 20, `让出时间太短：${st.waitedMs} ms`);
-    assert.ok(spent >= 20, `总耗时太短：${spent} ms`);
-
-    // 欠账不能被「睡一觉就清零」：否则 4 路并发时每次睡眠都免一次账，
-    // 实际占空比会放大到预算的 2~3 倍（真机上就是「设了 300 ms/s 还是烫」）
-    chunkfetch.setDecodeBudget(50);
-    await chunkfetch.__paceDecode(200);   // 一次烧掉 200 ms，应还账 150 ms
-    const debt = chunkfetch.decodeStats().pace.used;
-    assert.ok(debt >= 100, `超出的 CPU 应当作为欠账保留下来，实际只剩 ${debt} ms`);
-
-    chunkfetch.setDecodeBudget(0);
-    const t1 = Date.now();
-    for (const cost of [40, 40, 40]) await chunkfetch.__paceDecode(cost); // eslint-disable-line no-await-in-loop
-    assert.ok(Date.now() - t1 < 20, '不限速时不该等待');
-    chunkfetch.__setPaceOn(false);
-    chunkfetch.setDecodeBudget(keep);
+  await testAsync('解码限速：令牌桶按 CPU 记账，0 表示不限速', async () => {
+    const cf = require('../src/chunkfetch');
+    const keep = cf.decodeStats().pace.budgetMs;
+    cf.__setPaceOn(true);
+    cf.setDecodeBudget(300);
+    // 用虚拟时刻喂同一本账：桶容量 = 1 秒预算（300 ms）
+    let t = 1000;
+    assert.strictEqual(cf.__bookCpu(100, t), 0, '300 ms 预算下前 100 ms 不该等');
+    assert.strictEqual(cf.__bookCpu(100, t), 0);
+    assert.strictEqual(cf.__bookCpu(100, t), 0, '整秒额度用完之后才停');
+    const wait = cf.__bookCpu(100, t);
+    assert.ok(wait >= 300 && wait <= 400, `超出的 100 ms 应还约 333 ms，实际 ${wait}`);
+    // 时间过去后令牌会补回来，不用一直等
+    assert.strictEqual(cf.__bookCpu(0, t + 400), 0, '睡够 400 ms 后应当补回额度');
+    cf.setDecodeBudget(0);
+    assert.strictEqual(cf.__bookCpu(999, t), 0, '0 表示不限速');
+    cf.__setPaceOn(false);
+    cf.setDecodeBudget(keep);
   });
 
-  await testAsync('解码限速：让出时间按预算兑现（并发也共享同一本账）', async () => {
-    const chunkfetch = require('../src/chunkfetch');
-    const keep = chunkfetch.decodeStats().pace.budgetMs;
-    chunkfetch.__setPaceOn(true);
-    chunkfetch.setDecodeBudget(50);
-    // 50 ms CPU / 秒 ⇒ 20 ms 的 CPU 对应 400 ms 墙钟，其中 20 ms 已经烧掉，还要再等约 380 ms。
-    // 旧实现「开窗 + 睡完减预算」把同一笔账抵两次，实测只睡 0~10 ms，占空比是预算的两三倍。
+  await testAsync('解码限速：多路并发时总占空比受同一个预算约束', async () => {
+    const cf = require('../src/chunkfetch');
+    const keep = cf.decodeStats().pace.budgetMs;
+    cf.__setPaceOn(true);
+    cf.setDecodeBudget(600);
+    // 模拟 3 条解码线程同时开工：每轮三块各烧 100 ms（合计 300 ms CPU，墙钟只走一轮），
+    // 三路睡眠互相重叠，所以一轮的真实墙钟 = max(各自要睡的)，不是相加。
+    // 旧实现（按「已烧掉的墙钟」抵扣）会让三块都认为时间已经过去，合计占空比冲到 3 倍预算，
+    // 真机表现就是预算 600 ms/s 时进程总 CPU 长期 180~210%。
+    let now = 5000;
+    let wall = 0;
+    let cpu = 0;
+    for (let round = 0; round < 8; round += 1) {
+      const waits = [cf.__bookCpu(100, now), cf.__bookCpu(100, now), cf.__bookCpu(100, now)];
+      const d = Math.max(...waits);
+      now += d;
+      // 前两轮吃的是桶里攒的 1 秒额度（允许的突发），稳态从第 3 轮开始量
+      if (round >= 2) { cpu += 300; wall += d; }
+    }
+    assert.ok(cpu / (wall / 1000) <= 600 * 1.25,
+      `3 路并发时总占空比不能超预算（600 ms/s），实际 ${(cpu / (wall / 1000)).toFixed(0)} ms/s`);
+    cf.__setPaceOn(false);
+    cf.setDecodeBudget(keep);
+  });
+
+  await testAsync('解码限速：真实睡眠按预算兑现', async () => {
+    const cf = require('../src/chunkfetch');
+    const keep = cf.decodeStats().pace.budgetMs;
+    cf.__setPaceOn(true);
+    cf.setDecodeBudget(300);
     const t0 = Date.now();
-    await chunkfetch.__paceDecode(20);
-    const once = Date.now() - t0;
-    assert.ok(once >= 300, `20 ms 成本在 50 ms/s 下应让出约 400 ms，实际 ${once} ms`);
-    assert.ok(once <= 700, `让出时间过长：${once} ms`);
-    // 4 路并发取块共享 allowanceAt：各 5 ms 合计 20 ms，同样要排出约 400 ms
+    await cf.__paceDecode(150);
+    await cf.__paceDecode(150);
+    await cf.__paceDecode(150);   // 这一块超出整秒额度，应真的等约 500 ms
+    const spent = Date.now() - t0;
+    const st = cf.decodeStats().pace;
+    assert.ok(st.waits >= 1, '超预算后应当让出一次');
+    assert.ok(st.waitedMs >= 300, `让出时间太短：${st.waitedMs} ms`);
+    assert.ok(spent >= 300, `总耗时太短：${spent} ms`);
+    cf.setDecodeBudget(0);
     const t1 = Date.now();
-    await Promise.all([5, 5, 5, 5].map((c) => chunkfetch.__paceDecode(c)));
-    const par = Date.now() - t1;
-    assert.ok(par >= 250, `并发时让出时间应按合计成本算，实际 ${par} ms`);
-    chunkfetch.__setPaceOn(false);
-    chunkfetch.setDecodeBudget(keep);
+    await cf.__paceDecode(5000);
+    assert.ok(Date.now() - t1 < 20, '不限速时不该等待');
+    cf.__setPaceOn(false);
+    cf.setDecodeBudget(keep);
   });
 
   await testAsync('后台重活闸门：同一时刻只跑一件，忙时让路而不是排队', async () => {
