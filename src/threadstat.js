@@ -186,7 +186,26 @@ function tick() {
     .filter((r) => r.pct > 0)
     .map((r) => `${r.name}#${r.tid} ${r.pct}%`)
     .join(' · ');
-  // 第一窗顺带打一次完整清单：哪些线程是我们起的解码线程、哪些是运行时自带的
+  // 第一窗顺带打一次「全部线程」：名字 + tid + 相对进程启动的创建时刻。
+  // 之前只列 node 名字的线程，结果「v8#×4 各 16%」到底是并发标记还是解码线程，
+  // 光看日志判断不了 —— 有了创建时刻，进程启动时就有的才可能是 V8 平台线程。
+  if (!inventoryLogged && s.rows.length) {
+    try {
+      const self = fs.readFileSync('/proc/self/stat', 'utf8');
+      const selfStart = Number(self.slice(self.lastIndexOf(')') + 2).split(' ')[19]) || 0;
+      const all = [];
+      for (const tid of fs.readdirSync('/proc/self/task')) {
+        try {
+          const st = fs.readFileSync(`/proc/self/task/${tid}/stat`, 'utf8');
+          const name = st.slice(st.indexOf('(') + 1, st.lastIndexOf(')'));
+          const rest = st.slice(st.lastIndexOf(')') + 2).split(' ');
+          const start = Number(rest[19]) || 0;
+          all.push(`${name}#${tid}@${((start - selfStart) / 100).toFixed(1)}s`);
+        } catch { /* ignore */ }
+      }
+      if (all.length) console.log(`  全部线程：${all.join(' · ')}`);
+    } catch { /* ignore */ }
+  }
   if (!inventoryLogged && s.rows.length) {
     const list = [...prev.entries()]
       .filter(([, t]) => t.name === 'main' || /node(-main)?|WorkerThread/i.test(t.name))
@@ -222,8 +241,11 @@ function tick() {
       mem += ` / 上限 ${(hs.heap_size_limit / 1048576).toFixed(0)} MB`;
       let wh = '';
       try {
-        const wp = require('./decodepool').workerHeap();
+        const dp = require('./decodepool');
+        const wp = dp.workerHeap();
+        const wgc = dp.takeWorkerGc ? dp.takeWorkerGc() : null;
         if (wp) wh = ` / 解码线程堆 ${wp} MB`;
+        if (wgc && (wgc.scav || wgc.step)) wh += `（GC 新生代 ${wgc.scav} / 标记步 ${wgc.step}）`;
       } catch { /* ignore */ }
       mem += wh;
     } catch { /* ignore */ }

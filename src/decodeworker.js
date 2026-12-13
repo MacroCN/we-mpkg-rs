@@ -35,6 +35,21 @@ const hr = () => Number(process.hrtime.bigint()) / 1e6;
  * 退回普通拷贝 —— 不能因为省一次拷贝把整条解码链弄挂。
  */
 /** 线程自己的输出缓冲池：不再把解出来的明文送回主线程，就不用每块新分配 1 MB */
+// 线程自己那个 isolate 的 GC 计数：V8 平台线程是跨 isolate 共享的，
+// 主线程的 perf_hooks 看不到 worker 的回收，只能让它自己数、自己报。
+let wgc = { scav: 0, step: 0, ms: 0 };
+try {
+  const { PerformanceObserver } = require('perf_hooks');
+  new PerformanceObserver((list) => {
+    for (const e of list.getEntries()) {
+      const k = (e.detail && e.detail.kind) !== undefined ? e.detail.kind : e.kind;
+      if (k === 1) wgc.scav += 1;
+      else if (k === 4) wgc.step += 1;
+      wgc.ms += Number(e.duration) || 0;
+    }
+  }).observe({ entryTypes: ['gc'] });
+} catch { /* ignore */ }
+
 const outPool = new Map();
 function takeOut(size) {
   const arr = outPool.get(size);
@@ -196,7 +211,9 @@ async function handle(msg) {
         wheap: Math.round(process.memoryUsage().heapUsed / 1048576),
         ms: { aes: t1 - t0, unzip: t2 - t1, sha: t3 - t2, total: t3 - t0 },
         recycle: reuseIn,
+        wgc: { ...wgc },
       };
+      wgc = { scav: 0, step: 0, ms: 0 };
       // 密文缓冲照旧还回主线程（不然收包池又空了）；明文留在本线程，不传
       if (reuseIn) parentPort.postMessage(ret, [reuseIn.buffer]);
       else parentPort.postMessage(ret);

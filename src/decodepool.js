@@ -40,7 +40,7 @@ function defaultWorkers() {
   return Math.max(2, Math.min(3, Math.floor(cores / 2)));
 }
 
-const stats = { ok: 0, fail: 0, timeout: 0, spawnError: null, workers: 0, want: 0, workerHeapMb: 0 };
+const stats = { ok: 0, fail: 0, timeout: 0, spawnError: null, workers: 0, want: 0, workerHeapMb: 0, workerScav: 0, workerMark: 0 };
 
 let shuttingDown = false; // 主动终止（进程退出/测试清理）时不要报错
 let started = false;      // 是否已经尝试过起线程
@@ -307,6 +307,10 @@ function onMessage(slot, m) {
   if (m.type === 'done') {
     stats.ok += 1;
     if (m.wheap) stats.workerHeapMb = Number(m.wheap) || 0;
+    if (m.wgc) {
+      stats.workerScav += Number(m.wgc.scav) || 0;
+      stats.workerMark += Number(m.wgc.step) || 0;
+    }
     if (m.nowrite) {
       // 线程已经写完了盘：只回一个凭据，不带明文
       /** @type {any} */
@@ -434,6 +438,14 @@ function decodeChunk(enc, key, sha, outBuf, transferIn, write) {
 /** 解码线程自报的堆占用（MB），0 表示没拿到 */
 function workerHeap() { return stats.workerHeapMb || 0; }
 
+/** 取走解码线程的 GC 计数（取完清零，按窗口统计） */
+function takeWorkerGc() {
+  const r = { scav: stats.workerScav, step: stats.workerMark };
+  stats.workerScav = 0;
+  stats.workerMark = 0;
+  return r;
+}
+
 /** 快照：不触发起线程（GET /api/settings 会调用它） */
 function snapshot() {
   return {
@@ -461,7 +473,7 @@ function shutdown() {
 }
 
 module.exports = {
-  available, decodeVzip, decodeChunk, snapshot, shutdown, workerHeap, WORKER_FILE,
+  available, decodeVzip, decodeChunk, snapshot, shutdown, workerHeap, takeWorkerGc, WORKER_FILE,
   __respawnDelay: respawnDelay,
   /** 测试用：按「崩溃」路径丢掉一条线程（不带 dying 标记），验证自愈 */
   __testCrashOne() {
