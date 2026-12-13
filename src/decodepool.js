@@ -251,7 +251,9 @@ function dispatch(slot, job) {
     // 一旦有人复用同一块 Buffer 连续解码就会「ArrayBuffer is detached」。
     // 那 1 MB 的结构化克隆是值得付的（0.3~0.6 ms/MB），线程解完会把它的副本还回来，
     // 主线程照样能回池，省的是后面每块的分配和 GC。
-    for (const v of [job.msg.out]) {
+    // 解码输出缓冲一律转（池里的块，调用方不再用）；
+    // 密文缓冲只在调用方声明独占时（transferIn）才转，否则会把它手里那块弄成 detached。
+    for (const v of job.msg.transferIn ? [job.msg.out, job.msg.buf] : [job.msg.out]) {
       if (v && v.buffer && !v.buffer.detached && v.byteOffset === 0 && v.byteLength === v.buffer.byteLength
         && !transfer.includes(v.buffer)) transfer.push(v.buffer);
     }
@@ -402,9 +404,11 @@ function decodeVzip(data) {
  * @param {string} sha 期望的明文 sha1（空字符串表示不校验）
  * @returns {Promise<DecodeResult>}
  */
-function decodeChunk(enc, key, sha, outBuf) {
+function decodeChunk(enc, key, sha, outBuf, transferIn) {
   /** @type {any} */
-  const msg = { buf: enc, key: key || null, sha: sha || '', out: outBuf || null };
+  // transferIn：调用方保证这块密文归它独占、解码完就不再用了，直接转移过去（零拷贝）。
+  // 不转的话 postMessage 会在主线程上结构化克隆 1 MB —— 每块一次，等于每块触发一次新生代回收。
+  const msg = { buf: enc, key: key || null, sha: sha || '', out: outBuf || null, transferIn: !!transferIn };
   return new Promise((resolve, reject) => submit(msg, resolve, reject));
 }
 

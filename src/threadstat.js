@@ -207,6 +207,13 @@ function tick() {
     try {
       const m = process.memoryUsage();
       mem = `；堆 ${(m.heapUsed / 1048576).toFixed(0)} MB / 外部 ${(m.external / 1048576).toFixed(0)} MB`;
+      // 新空间大小决定了「多久扫一次新生代」：4 条 v8 平台线程吃满基本就是并行 scavenge。
+      // 只有把它和分配量摆在一起，才能判断该不该调 --max-semi-space-size。
+      const v8 = require('v8');
+      const sp = (v8.getHeapSpaceStatistics() || []).find((x) => x.space_name === 'new_space');
+      if (sp) {
+        mem += ` / 新空间 ${(sp.space_size / 1048576).toFixed(1)} MB（已用 ${(sp.space_used_size / 1048576).toFixed(1)}）`;
+      }
     } catch { /* ignore */ }
     console.log(`  CPU 线程：${top}（合计 ${s.total}%${extra}${gc}${mem}）`);
   }

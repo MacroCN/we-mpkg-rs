@@ -455,7 +455,7 @@ const hr = () => Number(process.hrtime.bigint()) / 1e6;
  * 默认解码：AES 解密 → 解压 → sha1 校验（与 steam-user 的 downloadChunk 等效）。
  * `timing` 由调用方传入，用来把三段各自的耗时分开记账（哪个阶段贵一眼能看出来）。
  */
-async function defaultDecode(enc, key, sha, timing, reuseBuf) {
+async function defaultDecode(enc, key, sha, timing, reuseBuf, transferIn) {
   const t = timing || {};
   const wantSha = /^[0-9a-f]{40}$/.test(sha) ? sha : '';
 
@@ -464,7 +464,9 @@ async function defaultDecode(enc, key, sha, timing, reuseBuf) {
   const pool = require('./decodepool');
   if (pool.available()) {
     try {
-      const r = await pool.decodeChunk(enc, key, wantSha, reuseBuf || null);
+      // transferIn：只有「这块密文归调用方独占」时才转移（正常取块就是这种情况），
+      // 否则结构化克隆那 1 MB 会把新生代扫个不停。
+      const r = await pool.decodeChunk(enc, key, wantSha, reuseBuf || null, !!transferIn);
       // 线程把密文那块的副本还回来了：立刻回池。以前只在 fetchAndDecodeInner 里
       // 还 enc 本身，走线程时那块早就不是原来那块了，池子永远是空的（命中 0/68）。
       if (r.recycle && r.recycle !== r.out && r.recycle !== r.plain) giveRecvBuf(r.recycle);
@@ -510,6 +512,9 @@ async function defaultDecode(enc, key, sha, timing, reuseBuf) {
       return out2;
     } catch (e) {
       if (e && e.badChunk) throw e;            // 数据本身不对，换回主线程也一样
+      // 已经转移进线程的块，主线程这边是 detached 的，解不了也还不了池 —— 直接放弃这块，
+      // 上层会重试（重试会重新收一块）。不然下面会把一个空缓冲当密文解，报出莫名其妙的数据错。
+      if (enc && enc.buffer && enc.buffer.detached) throw e;
       warnOnce('decode.pool', '解码线程处理失败，本块改在主线程解', e);
     }
   }
@@ -631,7 +636,8 @@ async function fetchAndDecodeInner(client, { appID, depotID, sha, server, timeou
   const t0 = hr();
   const timing = {};
   const hint = takeDecBuf();
-  const out = await decodeImpl(enc, key, sha, timing, hint);
+  // 第 6 个参数：enc 归本函数独占（取块路径），可以零拷贝转移进解码线程
+  const out = await decodeImpl(enc, key, sha, timing, hint, true);
   const cost = hr() - t0;
   // 密文缓冲的回收在 defaultDecode 里做（线程解/主线程解两条路各自还各自的），
   // 这里再还一次就会把同一块 Buffer 放进池子两次，可能被同时借给两个人。
