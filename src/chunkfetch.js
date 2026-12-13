@@ -201,6 +201,7 @@ function releaseDecoded(buf) {
 // 主线程收包明细：拷进预分配缓冲花多少、线程收发花多少。
 // 主线程剩的那几十毫秒一直没人认领，只能按「拷贝 / 收发 / 解密 / 解压」逐项量出来。
 const mstats = require('./mstats');
+const aesbench = require('./aesbench');
 const recvStats = { events: 0 };
 
 // ---- 收包 ----
@@ -723,6 +724,8 @@ function mainThreadNote(mb, mainMs = 0) {
   return `\n  主线程分项（ms/MB）：${parts.join(' / ')}${tail}`;
 }
 
+let aesPrinted = false;
+
 function noteDecode(bytes, ms, stages = {}) {
   if (!decStats.wallStartAt) {
     decStats.wallStartAt = clock.nowMs();
@@ -743,6 +746,12 @@ function noteDecode(bytes, ms, stages = {}) {
   if (!diag.verbose()) { resetDecStats(); return; }
   const mb = decStats.bytes / 1048576;
   const per = (v) => (v / mb).toFixed(1);
+  // 第一屏先报一次本机 AES-GCM 基准：分项里「其它（TLS/解析等）」到底能不能降，
+  // 取决于解密本身是 1 ms/MB 还是 10 ms/MB（见 aesbench.js 里的推导）
+  if (!aesPrinted) {
+    aesPrinted = true;
+    try { console.log(aesbench.report()); } catch { /* 测不出来就不打 */ }
+  }
   try { decStats.cpuBill = decStats.cpuMark ? cpuSince(decStats.cpuMark) : null; } catch { decStats.cpuBill = null; }
   // 这一屏覆盖了多长的墙钟：只有算得出「MB/s 与占空比」，才看得出限速到底有没有生效
   const wallSec = decStats.wallStartAt ? Math.max(0.001, (clock.nowMs() - decStats.wallStartAt) / 1000) : 0;
@@ -977,4 +986,5 @@ module.exports = {
   __isTunnelIface: isTunnelIface,
   __resetDirectProbe: () => directProbed.clear(),
   __mainThreadNote: (mb, mainMs) => mainThreadNote(mb, mainMs),
+  __resetAesPrinted: () => { aesPrinted = false; },
 };

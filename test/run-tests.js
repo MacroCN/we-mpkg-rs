@@ -5143,6 +5143,24 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     assert.ok(before.fmt && typeof before.fmt.vzstd === 'number' && typeof before.fmt.vzip === 'number');
   });
 
+  await testAsync('AES-GCM 自检：能测出本机解密速度，且加解密可还原', async () => {
+    const aesbench = require('../src/aesbench');
+    aesbench.reset();
+    const { data, tag } = aesbench.seal(256 * 1024);
+    const t0 = process.hrtime.bigint();
+    const d = require('crypto').createDecipheriv('aes-256-gcm', Buffer.alloc(32, 1), Buffer.alloc(12, 2));
+    d.setAuthTag(tag);
+    const out = Buffer.concat([d.update(data), d.final()]);
+    assert.ok(Number(process.hrtime.bigint() - t0) >= 0);
+    assert.strictEqual(out.length, 256 * 1024);
+    assert.ok(out.every((b) => b === 7), '解出来的内容应与原文一致');
+
+    const r = aesbench.aesBench(1);
+    assert.ok(r.msPerMb > 0 && r.msPerMb < 1000, `ms/MB 异常：${r.msPerMb}`);
+    assert.ok(/AES-GCM：\d+\.\d+ ms\/MB/.test(aesbench.report()), aesbench.report());
+    aesbench.reset();
+  });
+
   await testAsync('在途块全局封顶：多任务重叠时不会各自开满 4 路', async () => {
     const chunkfetch = require('../src/chunkfetch');
     const prevMax = chunkfetch.__inflight().max;
