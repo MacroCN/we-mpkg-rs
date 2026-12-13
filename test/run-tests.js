@@ -5149,12 +5149,16 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     mstats.reset();
     assert.strictEqual(chunkfetch.__mainThreadNote(64), '', '没有采样时不该多打一屏空行');
 
-    mstats.add('recvCopy', 64);   // 64 秒 / 64 MB → 1000 ms/MB
-    mstats.add('write', 6.4);     // 100 ms/MB
+    mstats.addMs('recvCopy', 64);   // 64 ms / 64 MB → 1.0 ms/MB
+    mstats.addMs('write', 6.4);     // 0.1 ms/MB
     const line = chunkfetch.__mainThreadNote(64);
     assert.ok(line.includes('主线程分项（ms/MB）'), line);
     assert.ok(/收包拷贝 \d+\.\d/.test(line), line);
     assert.ok(!line.includes('推送'), '没采样到的项不该出现：' + line);
+    // 主线程账单给进来时，差额要单列成「其它（TLS/解析等）」，否则覆盖不到的
+    // Node 内部开销会被误当成「还有一个没找到的大头」
+    const withRest = chunkfetch.__mainThreadNote(64, 640);  // 账单 10 ms/MB，已知 1.1
+    assert.ok(/其它（TLS\/解析等）8\.\d/.test(withRest), withRest);
     mstats.reset();
   });
 

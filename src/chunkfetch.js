@@ -667,7 +667,7 @@ function poolOk() {
  * 落盘/断点保存/进度推送拆成 ms/MB。没有采样的项不打印（避免一屏全 0.0）。
  * @param {number} mb 本窗口的 MB 数
  */
-function mainThreadNote(mb) {
+function mainThreadNote(mb, mainMs = 0) {
   const m = mstats.snapshot();
   /** @type {Array<[string, number]>} */
   const rows = [
@@ -675,7 +675,13 @@ function mainThreadNote(mb) {
     ['断点保存', m.save], ['进度', m.progress], ['推送', m.sse],
   ];
   const parts = rows.filter(([, v]) => v > 0).map(([k, v]) => `${k} ${(v / mb).toFixed(1)}`);
-  return parts.length ? `\n  主线程分项（ms/MB）：${parts.join(' / ')}` : '';
+  if (!parts.length) return '';
+  // 六项之和与「主线程账单」的差，就是埋点覆盖不到的那部分：TLS 解密、HTTP 解析、
+  // 流对象分发这类都在 Node 内部完成，只能靠差额倒推，否则永远以为「还有别的大头」。
+  const known = rows.reduce((a, [, v]) => a + (v > 0 ? v : 0), 0);
+  const rest = mainMs > 0 ? mainMs / mb - known / mb : 0;
+  const tail = rest > 0.5 ? ` / 其它（TLS/解析等）${rest.toFixed(1)}` : '';
+  return `\n  主线程分项（ms/MB）：${parts.join(' / ')}${tail}`;
 }
 
 function noteDecode(bytes, ms, stages = {}) {
@@ -708,7 +714,7 @@ function noteDecode(bytes, ms, stages = {}) {
     + `主线程占用 ${(decStats.ms / 1000).toFixed(1)} s（${(decStats.ms / mb).toFixed(1)} ms/MB：`
     + `解密 ${per(decStats.aesMs)} / 解压 ${per(decStats.zstdMs)} / sha1 ${per(decStats.shaMs)}`
     + `）`
-    + mainThreadNote(mb)
+    + mainThreadNote(mb, decStats.cpuBill ? decStats.cpuBill.main : 0)
     + (decStats.offMs > 0
       ? `\n  解码线程：${(decStats.offMs / 1000).toFixed(1)} s（${per(decStats.offMs)} ms/MB，不在主线程）`
       : '')
@@ -929,5 +935,5 @@ module.exports = {
   __localIface: localIface,
   __isTunnelIface: isTunnelIface,
   __resetDirectProbe: () => directProbed.clear(),
-  __mainThreadNote: (mb) => mainThreadNote(mb),
+  __mainThreadNote: (mb, mainMs) => mainThreadNote(mb, mainMs),
 };

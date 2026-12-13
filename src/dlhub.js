@@ -19,6 +19,10 @@ const configMod = require('./config');
 const { config, ensureDirs } = configMod;
 const guard = require('./guard');
 const { nodeCpuMs, cpuMark, cpuSince } = require('./threadstat');
+
+// 诊断采样的最短间隔（毫秒）：进度回调每块一次，逐次全量采样会把「测自己」的成本
+// 记进被测算的账里。见 makeProgressTracker 里的注释。
+const CPU_SAMPLE_MS = 250;
 const mstats = require('./mstats');
 const { json, readBody } = require('./http-util');
 const safeEqual = guard.safeEqual;
@@ -345,6 +349,7 @@ function createHub(opts = {}) {
     let packPercent = 0;
     let packStage = '';
     let stageAt = 0;
+    let cpuSampleAt = 0;
 
     return (p) => {
       if (!p || typeof p !== 'object') return;
@@ -353,7 +358,8 @@ function createHub(opts = {}) {
       const raw = p.phase || job.progress.phase;
       const kind = raw === 'download' ? 'download' : (raw === 'done' ? 'done' : 'packing');
 
-      if (kind !== lastKind) {
+      const phaseSwitch = kind !== lastKind;
+      if (phaseSwitch) {
         if (kind === 'download') pushLog(job, '开始下载');
         if (kind === 'packing') {
           if (lastKind === 'download') pushLog(job, '下载完成，开始打包（纹理 / 着色器适配）');
@@ -435,27 +441,36 @@ function createHub(opts = {}) {
       if (prevAt && job.phaseLast) {
         job.phaseMs = job.phaseMs || {};
         job.phaseMs[job.phaseLast] = (job.phaseMs[job.phaseLast] || 0) + (at - prevAt);
-        // 阶段 CPU 也要分开记：一个 267 MB 的条目打包阶段就要烧十几秒，
-        // 混在总 CPU 里算 ms/MB，会让「下载到底贵不贵」永远看不出来
-        if (diag.verbose()) {
-          job.phaseCpu = job.phaseCpu || {};
-          job.phaseBill = job.phaseBill || {};
-          try {
-            const c = nodeCpuMs() - (job.phaseCpuAt || 0);
-            if (c > 0) job.phaseCpu[job.phaseLast] = (job.phaseCpu[job.phaseLast] || 0) + c;
-            // 阶段内的线程账单：下载阶段到底是谁在烧（主线程/解码/V8 平台），
-            // 只有把它和打包分开，才知道该改收包路径还是改 ffmpeg 那一段
-            const b = cpuSince(job.phaseMark);
-            const acc = job.phaseBill[job.phaseLast] || (job.phaseBill[job.phaseLast] = { main: 0, decode: 0, platform: 0, worker: 0 });
-            acc.main += b.main; acc.decode += b.decode; acc.platform += b.platform; acc.worker += b.worker;
-          } catch { /* 拿不到就算了 */ }
-        }
       }
       job.phaseAt = at;
+      const phaseBefore = job.phaseLast;
       job.phaseLast = kind;
-      if (diag.verbose()) {
-        try { job.phaseCpuAt = nodeCpuMs(); } catch { job.phaseCpuAt = 0; }
-        try { job.phaseMark = cpuMark(); } catch { job.phaseMark = null; }
+      // 阶段 CPU 分栏要单独记：一个 267 MB 的条目打包阶段就要烧十几秒，混进总 CPU
+      // 算 ms/MB，「下载到底贵不贵」就永远看不出来。
+      //
+      // 但采样必须节流：nodeCpuMs()/cpuMark() 每次都是 readdir + 逐线程读 stat，
+      // 30 条线程约 2 ms，一次回调打两回。进度回调是「每块一次」（36 MB/s ≈ 36 次/s），
+      // 白送 4~5 ms/MB 的主线程开销 —— beta.13 诊断包里就是这么回事：
+      // 同一屏里「收包拷贝 0.1 / 线程收发 0.2」，只有「进度 4.7」离谱，因为量的是自己。
+      // 诊断只要 4 Hz 就够，账不会丢：差值一律从上次采样点累加，只是把采样点稀疏化。
+      if (diag.verbose() && (phaseSwitch || now - cpuSampleAt >= CPU_SAMPLE_MS)) {
+        // 阶段切换时，这次采样统计的是「刚刚结束的那一段」，别记到新阶段头上
+        const billPhase = (phaseSwitch && phaseBefore) || kind;
+        cpuSampleAt = now;
+        try {
+          const n = nodeCpuMs();
+          const d = n - (job.phaseCpuAt || 0);
+          job.phaseCpu = job.phaseCpu || {};
+          if (d > 0) job.phaseCpu[billPhase] = (job.phaseCpu[billPhase] || 0) + d;
+          job.phaseCpuAt = n;
+        } catch { /* 拿不到就算了 */ }
+        try {
+          const b = cpuSince(job.phaseMark);
+          job.phaseBill = job.phaseBill || {};
+          const acc = job.phaseBill[billPhase] || (job.phaseBill[billPhase] = { main: 0, decode: 0, platform: 0, worker: 0 });
+          acc.main += b.main; acc.decode += b.decode; acc.platform += b.platform; acc.worker += b.worker;
+          job.phaseMark = cpuMark();
+        } catch { job.phaseMark = null; }
       }
 
       const percent = kind === 'done' ? 100 : Math.round(kind === 'download' ? dlPercent : packPercent);

@@ -22,10 +22,17 @@ function mark() {
   return verbose() ? Number(process.hrtime.bigint()) / 1e6 : 0;
 }
 
-/** @param {string} key @param {number} since */
+/** @param {string} key @param {number} since @description since 是 mark() 返回的时间点 */
 function add(key, since) {
   if (!since) return;
-  acc[key] = (acc[key] || 0) + (Number(process.hrtime.bigint()) / 1e6 - since);
+  addMs(key, Number(process.hrtime.bigint()) / 1e6 - since);
+}
+
+/** 直接按毫秒累加（测试与外部注入用；生产路径一律走 mark/add） */
+function addMs(key, ms) {
+  const v = Number(ms);
+  if (!Number.isFinite(v)) return;
+  acc[key] = (acc[key] || 0) + v;
 }
 
 /** 当前累计值（毫秒） */
@@ -37,4 +44,4 @@ function reset() {
   for (const k of keys) acc[k] = 0;
 }
 
-module.exports = { mark, add, snapshot, reset, keys };
+module.exports = { mark, add, addMs, snapshot, reset, keys };
