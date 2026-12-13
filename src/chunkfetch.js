@@ -30,6 +30,19 @@ const diag = require('./diag');
 const os = require('os');
 const clock = require('./clock');
 
+/**
+ * 连接复用：每个分块都新建 TLS 连接的话，每次握手（ECDHE + 证书校验）在手机上
+ * 要几十毫秒 CPU —— 1 MB 一块就是几十 ms/MB，正好是诊断包里「每 MB 还有八十多毫秒」
+ * 里最大的一块。Node 18 的默认 agent 不开 keep-alive，所以必须显式给。
+ *
+ * 另外 keep-alive 还顺带省掉每次握手的 RTT：香港节点单程 40 ms 上下，
+ * 每块一个握手就是「每 MB 多等 80 ms」，下载速度也被它拖住。
+ */
+const keepAliveHttp = new http.Agent({ keepAlive: true, keepAliveMsecs: 15000, maxSockets: 8, maxFreeSockets: 8 });
+const keepAliveHttps = new https.Agent({ keepAlive: true, keepAliveMsecs: 15000, maxSockets: 8, maxFreeSockets: 8 });
+// 空闲太久的连接对端可能已经关了，先用掉最近的（LIFO），别去碰躺了半分钟的老连接
+for (const a of [keepAliveHttp, keepAliveHttps]) /** @type {any} */ (a).scheduling = 'lifo';
+
 const IDLE_TIMEOUT_MS = 10 * 1000;
 const KEY_TTL_MS = 10 * 60 * 1000;
 
@@ -258,6 +271,7 @@ function fetchEncrypted({ depotID, sha, server, token = '', idleTimeoutMs = IDLE
         port,
         path,
         method: 'GET',
+        agent: secure ? keepAliveHttps : keepAliveHttp,
         headers: {
           Host: vhost,
           Accept: 'text/html,*/*;q=0.9',

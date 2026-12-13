@@ -5338,6 +5338,29 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     for (const r of named) assert.strictEqual(r.name, 'decode', `tid ${r.tid} 应标成 decode，实际 ${r.name}`);
   });
 
+  await testAsync('分块取数：连续取块复用同一条连接（不再每块握手一次）', async () => {
+    const http = require('http');
+    const cf = require('../src/chunkfetch');
+    let conns = 0;
+    const srv = http.createServer((req, res) => {
+      res.writeHead(200, { 'content-length': '4' });
+      res.end(Buffer.from('abcd'));
+    });
+    srv.on('connection', () => { conns += 1; });
+    await new Promise((r) => srv.listen(0, r));
+    const port = srv.address().port;
+    const server = { Host: '127.0.0.1', Port: port, https_support: 'none' };
+    try {
+      for (let i = 0; i < 3; i += 1) {
+        // eslint-disable-next-line no-await-in-loop
+        await cf.fetchEncrypted({ depotID: '1', sha: 'a'.repeat(40), server, token: '', idleTimeoutMs: 3000 });
+      }
+      assert.strictEqual(conns, 1, `三块应当复用同一条连接，实际建了 ${conns} 条`);
+    } finally {
+      srv.close();
+    }
+  });
+
   await testAsync('收包缓冲池：同尺寸复用、不放回超大块、命中率可统计', async () => {
     const cf = require('../src/chunkfetch');
     const a = cf.__takeRecvBuf(1024 * 1024);
