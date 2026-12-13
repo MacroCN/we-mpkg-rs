@@ -80,6 +80,15 @@ async function handle(msg) {
     return;
   }
   const { id } = msg;
+  // 主线程可能把「上一块用完的缓冲」送进来复用：这样每块就不用再新分配 1 MB，
+  // 外部内存不再持续增长，V8 的标记线程也就不会一直在跑（诊断包里它占 Node CPU 的 42%）。
+  // 长度对不上就不用（宁可多分配，也不能把数据写串）。
+  const reuse = msg.out && msg.out.byteLength ? Buffer.from(msg.out.buffer, 0, msg.out.byteLength) : null;
+  let reused = false;
+  const pick = (size) => {
+    if (reuse && size > 0 && reuse.length === size && !reused) { reused = true; return reuse; }
+    return null; // 没有合适的复用缓冲就交给解码器自己分配
+  };
   try {
     // 结构化克隆已经把字节复制进来了，这里再做一次 Buffer.from 就是第三次拷贝。
     // 直接包一层零拷贝视图（克隆出来的都是独占 ArrayBuffer，偏移 0）。
@@ -97,13 +106,16 @@ async function handle(msg) {
     if (plain.length >= 4 && plain.toString('latin1', 0, 3) === 'VZa') {
       kind = 'vzip';
       const parsed = vzip.parseVzip(plain);
-      out = vzip.decodeLzma(parsed.alone, parsed.size);
+      // 直接解到复用缓冲里（省一次 1 MB 分配 + 一次拷贝）
+      out = vzip.decodeLzma(parsed.alone, parsed.size, pick(parsed.size));
       if (out.length !== parsed.size) {
         throw Object.assign(new Error(`VZip: 解压长度不符（期望 ${parsed.size}，实际 ${out.length}）`), { badChunk: true });
       }
     } else if (vzstd.isVzstd(plain)) {
       kind = 'vzstd';
-      out = await vzstd.unzipVzstd(plain);
+      // 解压长度写在容器尾部（crc4 + size4 + pad4 + 'zsv'3，size 在倒数第 11 字节起）
+      const hint = plain.length >= 15 ? plain.readUInt32LE(plain.length - 11) : 0;
+      out = await vzstd.unzipVzstd(plain, pick(hint));
     }
     const t2 = hr();
 
@@ -121,6 +133,7 @@ async function handle(msg) {
       kind,
       isVzip: kind === 'vzip',
       sha1,
+      pooled: reused,
       ms: { aes: t1 - t0, unzip: t2 - t1, sha: t3 - t2, total: t3 - t0 },
     }, [out, out ? null : plain]);
   } catch (e) {

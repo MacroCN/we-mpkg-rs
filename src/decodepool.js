@@ -222,6 +222,10 @@ function dropWorker(slot, err) {
   if (!slot.dying || workers.length < stats.want) scheduleRespawn();
 }
 
+/**
+ * 派发：能把大块直接转移给线程就转移（零拷贝），转不了就退回结构化克隆。
+ * 只转独占的 ArrayBuffer（视图覆盖整个 ArrayBuffer），池里的小 buffer 一律不转。
+ */
 function dispatch(slot, job) {
   slot.busy = true;
   slot.job = job;
@@ -241,7 +245,13 @@ function dispatch(slot, job) {
   }, CHUNK_TIMEOUT_MS);
   const t0 = hr();
   try {
-    slot.w.postMessage(job.msg);
+    const transfer = [];
+    for (const v of [job.msg.out]) {
+      if (v && v.buffer && !v.buffer.detached && v.byteOffset === 0 && v.byteLength === v.buffer.byteLength) transfer.push(v.buffer);
+    }
+    // 复用缓冲交出去后主线程这边就是 detached 状态，用不了也不该用（用完由线程还回来）
+    if (transfer.length) slot.w.postMessage(job.msg, transfer);
+    else slot.w.postMessage(job.msg);
     // 主线程上真正同步花掉的时间：结构化克隆的拷贝，记在任务的 mainMs 上
     job.ipcMs = (job.ipcMs || 0) + (hr() - t0);
   } catch (e) {
@@ -304,6 +314,8 @@ function onMessage(slot, m) {
       // 容器类型要一起回传：主线程靠它统计「VZstd / VZip / 其它」分布
       kind: m.kind || (m.isVzip ? 'vzip' : ''),
       isVzip: !!m.isVzip,
+      // 线程复用了我们送进去的缓冲：主线程用完（写盘完毕）要还池
+      pooled: !!m.pooled,
       sha1: m.sha1 || '',
       ms: m.ms || {},
       mainMs: (job.ipcMs || 0) + cloneMs,
@@ -380,8 +392,10 @@ function decodeVzip(data) {
  * @param {string} sha 期望的明文 sha1（空字符串表示不校验）
  * @returns {Promise<DecodeResult>}
  */
-function decodeChunk(enc, key, sha) {
-  return new Promise((resolve, reject) => submit({ buf: enc, key: key || null, sha: sha || '' }, resolve, reject));
+function decodeChunk(enc, key, sha, outBuf) {
+  /** @type {any} */
+  const msg = { buf: enc, key: key || null, sha: sha || '', out: outBuf || null };
+  return new Promise((resolve, reject) => submit(msg, resolve, reject));
 }
 
 /** 快照：不触发起线程（GET /api/settings 会调用它） */

@@ -40,8 +40,12 @@ function isVzstd(data) {
   return !!data && data.length >= 4 && data.toString('latin1', 0, 4) === 'VSZa';
 }
 
-/** 解开一个 VZstd 容器，返回解压后的明文 */
-async function unzipVzstd(data) {
+/**
+ * 解开一个 VZstd 容器，返回解压后的明文。
+ * @param {Buffer} data
+ * @param {Buffer=} into 可选：解到这块缓冲里（解码线程复用它，省掉每块一次 1 MB 新分配）
+ */
+async function unzipVzstd(data, into) {
   const buffer = ByteBuffer.wrap(data, ByteBuffer.LITTLE_ENDIAN);
   if (buffer.readUTF8String(4) !== 'VSZa') throw new Error('Zstd: 头部不符');
   buffer.skip(4); // 压缩数据的 CRC，解压后还有一份，不重复校验
@@ -58,10 +62,14 @@ async function unzipVzstd(data) {
   if (!(size > 0) || size > 64 * 1024 * 1024) throw new Error(`Zstd: 解压长度异常（${size}）`);
   const dec = await decoder();
   const out = dec.decode(compressed.toBuffer(), size);
-  // decode 返回的是 wasm 堆里的视图，下次解码会被覆盖，必须拷出来
-  const buf = Buffer.from(out);
-  if (buf.length !== size) throw new Error(`Zstd: 解压长度不符（期望 ${size}，实际 ${buf.length}）`);
-  return buf;
+  if (out.length !== size) throw new Error(`Zstd: 解压长度不符（期望 ${size}，实际 ${out.length}）`);
+  // decode 返回的是 wasm 堆里的视图，下次解码会被覆盖，必须拷出来。
+  // 有复用缓冲就直接拷进它（少一次 1 MB 的新分配）。
+  if (into && into.length === size) {
+    Buffer.from(into.buffer, into.byteOffset, into.length).set(Buffer.from(out.buffer || out, out.byteOffset || 0, out.length));
+    return into;
+  }
+  return Buffer.from(out);
 }
 
 module.exports = { isVzstd, unzipVzstd, warm, decoder: () => decoder() };

@@ -43,6 +43,8 @@ type WorkerReply = {
   ms?: { [stage: string]: number };
   message?: string;
   badChunk?: boolean;
+  /** 是否复用了主线程送进来的输出缓冲（复用则主线程写完要还池） */
+  pooled?: boolean;
 };
 
 /** 主线程拿到的解码结果（decodepool.decodeChunk 的 resolve 值） */
@@ -55,6 +57,8 @@ type DecodeResult = {
   ms: { [stage: string]: number };
   /** 主线程侧的 IPC + 拷贝耗时，用来和线程内 ms 对账 */
   mainMs: number;
+  /** 结果用的是主线程借出去的缓冲（零拷贝复用），写盘完成后要还池 */
+  pooled?: boolean;
 };
 
 declare namespace NodeJS {

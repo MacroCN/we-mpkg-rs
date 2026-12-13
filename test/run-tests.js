@@ -6075,6 +6075,37 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     assert.notStrictEqual(visibleSignature(base), visibleSignature(snap({ progress: { percent: 12, speed: 3210000, eta: 300 }, log: ['a', 'b'] })));
   });
 
+  await testAsync('解码缓冲池：连续多块复用同一块内存，内容逐字节一致', async () => {
+    const chunkfetch = require('../src/chunkfetch');
+    // 1 MB 的 VZstd 容器（原始块帧，不需要编码器）
+    const raw = Buffer.alloc(1 << 20);
+    for (let i = 0; i < raw.length; i += 1) raw[i] = (i * 31) & 0xff;
+    const bh = Buffer.alloc(3);
+    bh.writeUIntLE((raw.length << 3) | 1, 0, 3);
+    const frame = Buffer.concat([
+      Buffer.from([0x28, 0xb5, 0x2f, 0xfd]), Buffer.from([0x00]), Buffer.from([0x00]), bh, raw,
+    ]);
+    const head = Buffer.concat([Buffer.from('VSZa', 'latin1'), Buffer.alloc(4)]);
+    const tail = Buffer.alloc(15);
+    tail.writeUInt32LE(0, 0); tail.writeUInt32LE(raw.length, 4); tail.write('zsv', 12, 'latin1');
+    const container = Buffer.concat([head, frame, tail]);
+
+    chunkfetch.__resetDecPool();
+    let reused = 0;
+    for (let i = 0; i < 6; i += 1) {
+      // eslint-disable-next-line no-await-in-loop
+      const hint = chunkfetch.__takeDecBuf();
+      if (hint) reused += 1;
+      // eslint-disable-next-line no-await-in-loop
+      const out = await chunkfetch.__decodeForTest(container, null, '', {}, hint);
+      assert.strictEqual(Buffer.compare(out, raw), 0, `第 ${i} 块内容不一致`);
+      chunkfetch.releaseDecoded(out);   // 模拟写盘完成
+    }
+    const st = chunkfetch.decPoolStats();
+    assert.ok(reused >= 4, `应当复用上缓冲，实际只复用了 ${reused} 次`);
+    assert.ok(st.bytes <= (1 << 20), `池内字节数异常: ${st.bytes}`);
+  });
+
   await testAsync('CPU 账单：主线程/平台线程分得清，窗口区间只算一遍', async () => {
     const ts = require('../src/threadstat');
     // 归类：安卓上 node 主线程的 comm 与平台线程一样，只能靠 /proc/thread-self 认出来

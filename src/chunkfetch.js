@@ -153,6 +153,51 @@ function giveRecvBuf(buf) {
   recvPool.bytes += buf.length;
 }
 
+// ---- 解压输出缓冲池 ----
+/**
+ * 解码结果的 1 MB 缓冲也复用起来。
+ *
+ * 之前每块都是新分配：主线程持有 → 写盘 → 释放，30 MB/s 就是每秒三十次 1 MB 的
+ * 「外部内存」增长与释放。V8 看外部内存涨得快就频繁触发全量 GC，
+ * 诊断包里 4 条平台线程各占 7~11%、合计吃掉 Node CPU 的四成多，根子就在这里。
+ * 现在按块长分桶复用，缓冲被送到解码线程写完再还回来，整个过程不再新分配。
+ */
+const decPool = { list: new Map(), bytes: 0, cap: 32 * 1024 * 1024, hits: 0, misses: 0 };
+let decSizeHint = 0;      // 上一块解出来的长度，作为下一块的块长提示（Steam 分块几乎等长）
+/** 已经借出去的缓冲：只有这些才允许还池，避免把调用方自己 new 的 Buffer 收进来 */
+const pooledBufs = new WeakSet();
+
+function takeDecBuf() {
+  if (decSizeHint > 0) {
+    const arr = decPool.list.get(decSizeHint);
+    if (arr && arr.length) {
+      decPool.hits += 1;
+      const buf = arr.pop();
+      decPool.bytes -= buf.length;   // 借出去就不算在池子里，否则账面会一直涨
+      return buf;
+    }
+  }
+  decPool.misses += 1;
+  return null;
+}
+
+function giveDecBuf(buf) {
+  if (!buf || !buf.length) return;
+  const n = buf.length;
+  if (decPool.bytes + n > decPool.cap) return;
+  const arr = decPool.list.get(n) || [];
+  arr.push(buf);
+  decPool.list.set(n, arr);
+  decPool.bytes += n;
+}
+
+/** 写盘完成后调用：把借出去的解码缓冲还池（没借过就什么都不做） */
+function releaseDecoded(buf) {
+  if (!buf || !pooledBufs.has(buf)) return;
+  pooledBufs.delete(buf);
+  giveDecBuf(buf);
+}
+
 // ---- 收包 ----
 /**
  * 取一个分块的密文。只做网络 I/O，不做解密解压。
@@ -352,7 +397,7 @@ const hr = () => Number(process.hrtime.bigint()) / 1e6;
  * 默认解码：AES 解密 → 解压 → sha1 校验（与 steam-user 的 downloadChunk 等效）。
  * `timing` 由调用方传入，用来把三段各自的耗时分开记账（哪个阶段贵一眼能看出来）。
  */
-async function defaultDecode(enc, key, sha, timing) {
+async function defaultDecode(enc, key, sha, timing, reuseBuf) {
   const t = timing || {};
   const wantSha = /^[0-9a-f]{40}$/.test(sha) ? sha : '';
 
@@ -361,7 +406,7 @@ async function defaultDecode(enc, key, sha, timing) {
   const pool = require('./decodepool');
   if (pool.available()) {
     try {
-      const r = await pool.decodeChunk(enc, key, wantSha);
+      const r = await pool.decodeChunk(enc, key, wantSha, reuseBuf || null);
       // 这些 CPU 不在主线程，但发热照样算在账上（限速按 offMain 扣）
       const ms = r.ms || {};
       t.offMain = (t.offMain || 0) + (Number(ms.total) || 0);
@@ -378,6 +423,12 @@ async function defaultDecode(enc, key, sha, timing) {
           e.badChunk = true;
           throw e;
         }
+        // 记下块长（下一块照这个长度要复用缓冲），并登记「这块是借来的」，
+        // 写盘完成后由 releaseDecoded() 还池
+        decSizeHint = r.out.length;
+        // 不管这块是不是复用来的，都把「我们自己的解码输出」登记为可回收：
+        // 只登记复用来的话，池子第一次是空的、第一块永远不进池，之后永远是空的（命中率 0）。
+        pooledBufs.add(r.out);
         return r.out;
       }
       // 只剩 ZIP 这类容器：解密在线程里做完了，主线程解容器（本来只要 1 ms/MB 量级），
@@ -393,6 +444,8 @@ async function defaultDecode(enc, key, sha, timing) {
           throw e;
         }
       }
+      decSizeHint = out2.length;
+      pooledBufs.add(out2);
       return out2;
     } catch (e) {
       if (e && e.badChunk) throw e;            // 数据本身不对，换回主线程也一样
@@ -452,7 +505,8 @@ async function fetchAndDecode(client, { appID, depotID, sha, server, timeoutMs =
   // 这段时间里本机 API 一个请求都处理不了 —— 界面切页要等就是这个原因。
   const t0 = hr();
   const timing = {};
-  const out = await decodeImpl(enc, key, sha, timing);
+  const hint = takeDecBuf();
+  const out = await decodeImpl(enc, key, sha, timing, hint);
   const cost = hr() - t0;
   // 解码结果不是这块密文本身（是的话说明它被当成明文返回了，回收就会串数据），才收回归池
   if (out !== enc && out && out.buffer !== enc.buffer) giveRecvBuf(enc);
@@ -644,6 +698,10 @@ function noteDecode(bytes, ms, stages = {}) {
           })()
           : '')
       : '')
+    + (decPool.hits + decPool.misses
+      ? `\n  解码缓冲池：命中 ${decPool.hits}/${decPool.hits + decPool.misses}`
+        + `（池内 ${(decPool.bytes / 1048576).toFixed(0)} MB；命中高说明每块不再新分配 1 MB）`
+      : '')
     + (recvPool.hits + recvPool.misses
       ? `\n  收包缓冲池：命中 ${recvPool.hits}/${recvPool.hits + recvPool.misses}`
         + `（省 ${(recvPool.saved / 1048576).toFixed(0)} MB 分配）`
@@ -676,6 +734,8 @@ function resetDecStats() {
   lzmaStats.jsChunks = 0;
   paceStats.waitedMs = 0;
   paceStats.waits = 0;
+  decPool.hits = 0;
+  decPool.misses = 0;
 }
 
 /** 解码统计快照（测试与诊断用） */
@@ -803,13 +863,18 @@ let fallbackLogged = false;
 module.exports = {
   install, fetchAndDecode, fetchEncrypted, depotKey, clearKeyCache, decodeStats,
   // 测试注入：整条解码链（解密 → 解压 → sha1），等价于 client.downloadChunk 的解码部分
-  __decodeForTest: (enc, key, sha, timing) => defaultDecode(enc, key, sha, timing),
+  __decodeForTest: (enc, key, sha, timing, reuseBuf) => defaultDecode(enc, key, sha, timing, reuseBuf),
   // 解容器（VZstd / VZip）单独导出，测试可以直接喂真实容器字节
   unzip, unzipZstd: vzstd.unzipVzstd, unzipVzip: vzip.unzipVzip,
   setDecodeBudget, resetDefaultBudget,
   // 测试注入（生产代码不调用）
   __setFetchImpl: (fn) => { fetchImpl = fn || fetchEncrypted; },
   __recvPool: () => ({ ...recvPool, list: recvPool.list.length }),
+  // 解码输出缓冲池：写盘完成后还池，任务结束能看出命中率
+  releaseDecoded,
+  decPoolStats: () => ({ hits: decPool.hits, misses: decPool.misses, bytes: decPool.bytes, buckets: decPool.list.size }),
+  __takeDecBuf: () => takeDecBuf(),
+  __resetDecPool: () => { decPool.list.clear(); decPool.bytes = 0; decPool.hits = 0; decPool.misses = 0; decSizeHint = 0; },
   __takeRecvBuf: (n) => takeRecvBuf(n),
   __giveRecvBuf: (b) => giveRecvBuf(b),
   __bookCpu: (cost, now) => bookCpu(cost, now),

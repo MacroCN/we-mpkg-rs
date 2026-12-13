@@ -535,6 +535,8 @@ async function downloadFileResumable(client, fileManifest, target, opts = {}) {
       if (cancelledProbe()) throw cancelledError();
     };
 
+    // 解压输出的缓冲是借来的（chunkfetch 的池子），写完必须还回去，否则下一块又要新分配 1 MB
+    const giveBack = (buf) => { try { require('./chunkfetch').releaseDecoded(buf); } catch { /* ignore */ } };
     const writeChunk = (c, data) => new Promise((resolve, reject) => {
       const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
       const want = Number(c.size);
@@ -555,10 +557,11 @@ async function downloadFileResumable(client, fileManifest, target, opts = {}) {
       let written = 0;
       const next = () => {
         fs.write(fd, buf, written, buf.length - written, Number(c.offset) + written, (err, n) => {
-          if (err) return reject(err);
-          if (!n) return reject(new Error('分块写入 0 字节'));
+          if (err) { giveBack(buf); return reject(err); }
+          if (!n) { giveBack(buf); return reject(new Error('分块写入 0 字节')); }
           written += n;
           if (written < buf.length) return next();
+          giveBack(buf);
           resolve();
         });
       };

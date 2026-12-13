@@ -82,13 +82,16 @@ function lzmaWasm() {
 }
 
 /** LZMA 解压：优先 wasm，退回内置 JS 实现（两者输出逐字节一致） */
-function decodeLzma(alone, size) {
+function decodeLzma(alone, size, into) {
   const mod = lzmaWasm();
   if (mod) {
     try {
       const out = mod.decompress(alone, { expectedSize: size, memLimit: 512 * 1024 * 1024 });
       lzmaStats.wasmChunks += 1;
-      return Buffer.from(out.buffer ? out.buffer : out, out.byteOffset || 0, out.length);
+      const view = Buffer.from(out.buffer ? out.buffer : out, out.byteOffset || 0, out.length);
+      // 有复用缓冲就拷进去：省掉每块一次 1 MB 的新分配（wasm 堆视图不能直接交出去）
+      if (into && into.length === view.length) { view.copy(into); return into; }
+      return view;
     } catch (e) {
       // 单块失败就退回 JS 实现再试一次，别让一块数据把整条下载打断
       warnOnce('lzma.wasm.decode', 'lzma-wasm 解压失败，本块改用内置 JS 解码器', e);
