@@ -503,11 +503,50 @@ async function pickServer(client, appID) {
   return list[Math.floor(Math.random() * list.length)];
 }
 
+// ---- 全局在途块上限 ----
+// 每个下载任务是 4 路并发，下载中心最多同时跑 3 个任务 —— 也就是最多 12 条 TLS 连接
+// 在同一个 CPU 上解密。beta.14 诊断包里就出现过两个任务重叠：主线程 46%、4 条 v8 线程
+// 各 11%、10 s 内 57 次全量 GC，267 MB 烧了 13.5 s Node CPU。
+// 手机不是服务器：并发超过 4 路之后，多出来的只是多份缓冲和更密的 GC，吞吐并不会涨
+// （CDN 单连接本来就能跑 30 MB/s 以上）。所以把「同时取几块」按全局封顶，
+// 单任务照旧吃满 4 路，多任务时自动平分。
+let maxInflight = 4;
+let inflight = 0;
+/** @type {Array<() => void>} */
+const inflightWaiters = [];
+
+function setMaxInflight(n) {
+  const v = Math.floor(Number(n));
+  if (Number.isFinite(v) && v >= 1) maxInflight = Math.min(8, v);
+  return maxInflight;
+}
+
+async function acquireSlot() {
+  if (inflight < maxInflight) { inflight += 1; return; }
+  await new Promise((resolve) => { inflightWaiters.push(() => resolve(undefined)); });
+  inflight += 1;
+}
+
+function releaseSlot() {
+  inflight = Math.max(0, inflight - 1);
+  const next = inflightWaiters.shift();
+  if (next) next();
+}
+
 /**
  * 取一个分块并解密/解压/校验。
  * @returns {Promise<Buffer>} 解压后的内容（长度 = manifest 里的块长度）
  */
 async function fetchAndDecode(client, { appID, depotID, sha, server, timeoutMs = IDLE_TIMEOUT_MS }) {
+  await acquireSlot();
+  try {
+    return await fetchAndDecodeInner(client, { appID, depotID, sha, server, timeoutMs });
+  } finally {
+    releaseSlot();
+  }
+}
+
+async function fetchAndDecodeInner(client, { appID, depotID, sha, server, timeoutMs = IDLE_TIMEOUT_MS }) {
   const srv = server || await pickServer(client, appID);
   if (!srv) throw new Error('没有可用的内容服务器');
   const vhost = srv.vhost || srv.Host;
@@ -929,6 +968,8 @@ module.exports = {
   __setDecodeImpl: (fn) => { decodeImpl = fn || defaultDecode; },
   __setLzmaWasm: (on) => { vzip.setLzmaWasm(on); },
   __setPaceOn: (on) => { paceOn = !!on; },
+  __inflight: () => ({ now: inflight, max: maxInflight }),
+  __setMaxInflight: setMaxInflight,
   __paceDecode: paceDecode,
   // 测试用：直连取证文案（判断实际对端是本机代理还是公网 CDN）
   __directLine: directLine,

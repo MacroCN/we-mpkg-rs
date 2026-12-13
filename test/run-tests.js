@@ -5143,6 +5143,36 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     assert.ok(before.fmt && typeof before.fmt.vzstd === 'number' && typeof before.fmt.vzip === 'number');
   });
 
+  await testAsync('在途块全局封顶：多任务重叠时不会各自开满 4 路', async () => {
+    const chunkfetch = require('../src/chunkfetch');
+    const prevMax = chunkfetch.__inflight().max;
+    let peak = 0;
+    let now = 0;
+    chunkfetch.__setMaxInflight(2);
+    chunkfetch.__setFetchImpl(async () => Buffer.alloc(16));
+    chunkfetch.__setDecodeImpl(async (enc) => enc);
+    const one = async () => {
+      now += 1;
+      peak = Math.max(peak, now);
+      await new Promise((r) => setTimeout(r, 20));
+      now -= 1;
+      return Buffer.alloc(1);
+    };
+    chunkfetch.__setDecodeImpl(one);
+    try {
+      const fakeClient = { getDepotDecryptionKey: async () => ({ key: Buffer.alloc(32) }) };
+      await Promise.all(Array.from({ length: 6 }, () => chunkfetch.fetchAndDecode(fakeClient, {
+        appID: 1, depotID: 2, sha: 'a'.repeat(40), server: { Host: 'x', https_support: 'mandatory' },
+      })));
+      assert.strictEqual(peak, 2, `在途块峰值应被压到 2，实际 ${peak}`);
+      assert.strictEqual(chunkfetch.__inflight().now, 0, '全部结束后在途计数必须归零');
+    } finally {
+      chunkfetch.__setMaxInflight(prevMax);
+      chunkfetch.__setFetchImpl(null);
+      chunkfetch.__setDecodeImpl(null);
+    }
+  });
+
   await testAsync('主线程分项：按 ms/MB 列开销，没采样的项不打印', async () => {
     const chunkfetch = require('../src/chunkfetch');
     const mstats = require('../src/mstats');
