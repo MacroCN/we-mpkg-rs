@@ -5182,9 +5182,12 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     const r = aesbench.aesBench(1);
     assert.ok(r.msPerMb > 0 && r.msPerMb < 1000, `ms/MB 异常：${r.msPerMb}`);
     // 三个套件都要有结果（可用或明确报错），不能悄悄缺项
-    assert.strictEqual(r.suites.length, 3, '套件数量不对');
+    assert.strictEqual(r.suites.length, 4, '套件数量不对（3 个 AEAD + 1 个 CBC）');
     for (const x of r.suites) assert.ok(typeof x.msPerMb === 'number' || x.error, `${x.name} 既没测出速度也没报错`);
     assert.ok(/本机 AEAD 解密：/.test(aesbench.report()), aesbench.report());
+    // 分块解密（AES-256-CBC）单独一项：它是"要不要搬原生"的唯一依据
+    const cbc = aesbench.aesBench(1).suites.find((x) => x.name.startsWith('aes-256-cbc'));
+    assert.ok(cbc && (typeof cbc.msPerMb === 'number' || cbc.error), '缺少 CBC 分块解密基准');
     aesbench.reset();
   });
 

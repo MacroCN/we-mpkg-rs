@@ -106,6 +106,40 @@ function cpuAes() {
 /** @type {BenchResult|null} */
 let cached = null;
 
+
+/**
+ * Steam 分块用的是 **AES-256-CBC**（不是 GCM），这部分是我们自己的代码在解，
+ * 也是唯一有可能搬到原生层去绕开 OpenSSL 的一段。它的绝对值直接决定「值不值得搬」。
+ * 按真实形态测：每 1 MB 一块、单次 update（IV 每块独立，含首块 IV 拷贝）。
+ * @param {number} [mb]
+ */
+function benchCbc(mb = 4) {
+  try {
+    const key = Buffer.alloc(32, 3);
+    const iv = Buffer.alloc(16, 4);
+    const bytes = Math.max(1, Math.round(mb)) * 1024 * 1024;
+    const c = crypto.createCipheriv('aes-256-cbc', key, iv);
+    const ct = Buffer.concat([c.update(Buffer.alloc(bytes, 7)), c.final()]);
+    const out = Buffer.allocUnsafe(bytes);
+    let best = Infinity;
+    const CH = 1024 * 1024;
+    for (let i = 0; i < 3; i++) {
+      const t0 = process.hrtime.bigint();
+      for (let o = 0; o < ct.length; o += CH) {
+        const n = Math.min(CH, ct.length - o);
+        const d = crypto.createDecipheriv('aes-256-cbc', key, iv);
+        d.setAutoPadding(false);
+        /** @type {any} */ (d).update(ct.subarray(o, o + n), out.subarray(o, o + n));
+        d.final();
+      }
+      best = Math.min(best, Number(process.hrtime.bigint() - t0) / 1e6);
+    }
+    return { name: 'aes-256-cbc（分块解密）', msPerMb: best / (bytes / 1048576) };
+  } catch (e) {
+    return { name: 'aes-256-cbc（分块解密）', error: e && e.message ? e.message : String(e) };
+  }
+}
+
 /**
  * 跑一次基准（多次取最快，避免被调度抖动污染）。
  * @param {number} [mb] 测多少 MB
@@ -116,6 +150,7 @@ function aesBench(mb = 4) {
   const bytes = Math.max(1, Math.round(mb)) * 1024 * 1024;
   /** @type {SuiteResult[]} */
   const suites = SUITES.map((x) => benchSuite(x, bytes));
+  suites.push(benchCbc(bytes / 1048576));
   const ok = suites.filter((x) => typeof x.msPerMb === 'number');
   const fastest = ok.sort((a, b) => Number(a.msPerMb) - Number(b.msPerMb))[0] || null;
   cached = {
