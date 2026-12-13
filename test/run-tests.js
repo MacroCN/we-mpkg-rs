@@ -6191,6 +6191,29 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     assert.notStrictEqual(visibleSignature(base), visibleSignature(snap({ progress: { percent: 12, speed: 3210000, eta: 300 }, log: ['a', 'b'] })));
   });
 
+  await testAsync('收包缓冲池：解码完密文缓冲会回池（否则每块都新分配 1 MB）', async () => {
+    const cf = require('../src/chunkfetch');
+    // 小号 VZstd 容器
+    const raw = Buffer.alloc(64 << 10);
+    for (let i = 0; i < raw.length; i += 1) raw[i] = (i * 17) & 0xff;
+    const bh = Buffer.alloc(3);
+    bh.writeUIntLE((raw.length << 3) | 1, 0, 3);
+    const frame = Buffer.concat([Buffer.from([0x28, 0xb5, 0x2f, 0xfd]), Buffer.from([0x00]), Buffer.from([0x00]), bh, raw]);
+    const head = Buffer.concat([Buffer.from('VSZa', 'latin1'), Buffer.alloc(4)]);
+    const tail = Buffer.alloc(15);
+    tail.writeUInt32LE(0, 0); tail.writeUInt32LE(raw.length, 4); tail.write('zsv', 12, 'latin1');
+    const container = Buffer.concat([head, frame, tail]);
+
+    cf.__dropRecvPool();
+    const enc = cf.__takeRecvBuf(container.length);
+    container.copy(enc);
+    const out = await cf.__decodeForTest(enc, null, '', {}, null);
+    assert.strictEqual(Buffer.compare(out, raw), 0, '解出来的内容要一致');
+    const after = cf.__recvPool();
+    assert.ok(after.bytes >= container.length, `密文缓冲没回池：池内 ${after.bytes} 字节`);
+    cf.__dropRecvPool();
+  });
+
   await testAsync('解码缓冲池：连续多块复用同一块内存，内容逐字节一致', async () => {
     const chunkfetch = require('../src/chunkfetch');
     // 1 MB 的 VZstd 容器（原始块帧，不需要编码器）

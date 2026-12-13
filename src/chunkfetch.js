@@ -136,29 +136,49 @@ function normalizeNetError(e) {
 const recvPool = { list: [], bytes: 0, cap: 16 * 1024 * 1024, hits: 0, misses: 0, saved: 0 };
 const RECV_POOL_MAX = 8 * 1024 * 1024;   // 单块上限：再大就别留着占内存
 
+const RECV_ALIGN = 64 * 1024;            // 容量按 64 KB 对齐，块长略有出入也能复用同一块
+const RECV_SLACK = 512 * 1024;           // 用不完的余量：大块降级给小块用，别浪费
+
 function takeRecvBuf(size) {
   const n = Number(size) || 0;
-  if (n > 0 && n <= RECV_POOL_MAX) {
+  if (n > 0) {
+    const want = Math.ceil(n / RECV_ALIGN) * RECV_ALIGN;
+    // 先找同容量的；找不到就找「比它大、但别大太多」的最小一块，切个视图出去。
+    // 早先是严格等长匹配，结果压过 Steam 的分块长度根本对不同（CDN 每块压缩率不同，
+    // content-length 每条都不一样），命中率长期 0/68 —— 池子等于没有。
+    let best = -1;
     for (let i = 0; i < recvPool.list.length; i += 1) {
       const b = recvPool.list[i];
-      if (b.length === n) {
-        recvPool.list.splice(i, 1);
-        recvPool.bytes -= b.length;
-        recvPool.hits += 1;
-        recvPool.saved += b.length;
-        return b;
-      }
+      if (b.length === want) { best = i; break; }
+      if (b.length >= n && b.length <= want + RECV_SLACK
+        && (best < 0 || b.length < recvPool.list[best].length)) best = i;
     }
+    if (best >= 0) {
+      const b = recvPool.list[best];
+      recvPool.list.splice(best, 1);
+      recvPool.bytes -= b.length;
+      recvPool.hits += 1;
+      recvPool.saved += n;
+      return b.length === n ? b : b.subarray(0, n);
+    }
+    recvPool.misses += 1;
+    return Buffer.allocUnsafe(want).subarray(0, n);
   }
   recvPool.misses += 1;
-  return Buffer.allocUnsafe(Math.max(0, n));
+  return Buffer.allocUnsafe(0);
 }
 
 function giveRecvBuf(buf) {
-  if (!buf || !buf.length || buf.length > RECV_POOL_MAX) return;
-  if (recvPool.bytes + buf.length > recvPool.cap) return;
-  recvPool.list.push(buf);
-  recvPool.bytes += buf.length;
+  if (!buf || !buf.length) return;
+  let full = buf;
+  // 借出去时切过视图的，还回来要还原成整块（池子按整块记长度，下次才好命中）
+  if (buf.byteOffset > 0 || buf.byteLength !== buf.buffer.byteLength) {
+    try { full = Buffer.from(buf.buffer, 0, buf.buffer.byteLength); } catch { return; }
+  }
+  if (!full.length || full.length > RECV_POOL_MAX) return;
+  if (recvPool.bytes + full.length > recvPool.cap) return;
+  recvPool.list.push(full);
+  recvPool.bytes += full.length;
 }
 
 // ---- 解压输出缓冲池 ----
@@ -445,6 +465,9 @@ async function defaultDecode(enc, key, sha, timing, reuseBuf) {
   if (pool.available()) {
     try {
       const r = await pool.decodeChunk(enc, key, wantSha, reuseBuf || null);
+      // 线程把密文那块的副本还回来了：立刻回池。以前只在 fetchAndDecodeInner 里
+      // 还 enc 本身，走线程时那块早就不是原来那块了，池子永远是空的（命中 0/68）。
+      if (r.recycle && r.recycle !== r.out && r.recycle !== r.plain) giveRecvBuf(r.recycle);
       // 这些 CPU 不在主线程，但发热照样算在账上（限速按 offMain 扣）
       const ms = r.ms || {};
       t.offMain = (t.offMain || 0) + (Number(ms.total) || 0);
@@ -508,6 +531,8 @@ async function defaultDecode(enc, key, sha, timing, reuseBuf) {
   t.aes = (t.aes || 0) + (t1 - t0);
   t.zstd = (t.zstd || 0) + (t2 - t1);
   t.sha = (t.sha || 0) + (hr() - t2);
+  // 主线程解的这条路上 enc 还在自己手里，解完就还池（结果不是它本身才还）
+  if (out !== enc && out.buffer !== enc.buffer) giveRecvBuf(enc);
   return out;
 }
 
@@ -608,8 +633,8 @@ async function fetchAndDecodeInner(client, { appID, depotID, sha, server, timeou
   const hint = takeDecBuf();
   const out = await decodeImpl(enc, key, sha, timing, hint);
   const cost = hr() - t0;
-  // 解码结果不是这块密文本身（是的话说明它被当成明文返回了，回收就会串数据），才收回归池
-  if (out !== enc && out && out.buffer !== enc.buffer) giveRecvBuf(enc);
+  // 密文缓冲的回收在 defaultDecode 里做（线程解/主线程解两条路各自还各自的），
+  // 这里再还一次就会把同一块 Buffer 放进池子两次，可能被同时借给两个人。
   // 「主线程占用」只该算主线程真正被占住的时间：线程池解的那几十毫秒是等待，不是占用。
   const segMs = (timing.aes || 0) + (timing.zstd || 0) + (timing.sha || 0) + (timing.ipc || 0);
   const mainMs = (timing.offMain || 0) > 0 ? segMs : cost;

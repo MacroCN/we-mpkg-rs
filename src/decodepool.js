@@ -247,8 +247,13 @@ function dispatch(slot, job) {
   const t0 = hr();
   try {
     const transfer = [];
+    // 只转解码输出缓冲。收包缓冲**不能**转：转移后调用方手里那块就废了，
+    // 一旦有人复用同一块 Buffer 连续解码就会「ArrayBuffer is detached」。
+    // 那 1 MB 的结构化克隆是值得付的（0.3~0.6 ms/MB），线程解完会把它的副本还回来，
+    // 主线程照样能回池，省的是后面每块的分配和 GC。
     for (const v of [job.msg.out]) {
-      if (v && v.buffer && !v.buffer.detached && v.byteOffset === 0 && v.byteLength === v.buffer.byteLength) transfer.push(v.buffer);
+      if (v && v.buffer && !v.buffer.detached && v.byteOffset === 0 && v.byteLength === v.buffer.byteLength
+        && !transfer.includes(v.buffer)) transfer.push(v.buffer);
     }
     // 复用缓冲交出去后主线程这边就是 detached 状态，用不了也不该用（用完由线程还回来）
     const tSer = mstats.mark();
@@ -320,6 +325,8 @@ function onMessage(slot, m) {
       // 线程复用了我们送进去的缓冲：主线程用完（写盘完毕）要还池
       pooled: !!m.pooled,
       sha1: m.sha1 || '',
+      // 送进去的收包缓冲，线程用完原样还回来（主线程还池，下一块接着用）
+      recycle: wrapBuf(m.recycle),
       ms: m.ms || {},
       mainMs: (job.ipcMs || 0) + cloneMs,
     };

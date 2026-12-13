@@ -39,6 +39,8 @@ type WorkerReply = {
   kind?: 'vzip' | 'vzstd' | 'zip' | '';
   isVzip?: boolean;
   sha1?: string;
+  /** 密文那块缓冲的副本（线程用完还回来，主线程还收包池） */
+  recycle?: any;
   /** 线程内各阶段耗时（aes/decode 等） */
   ms?: { [stage: string]: number };
   message?: string;
@@ -59,6 +61,8 @@ type DecodeResult = {
   mainMs: number;
   /** 结果用的是主线程借出去的缓冲（零拷贝复用），写盘完成后要还池 */
   pooled?: boolean;
+  /** 密文那块的缓冲（线程里的副本），主线程拿到后直接还收包池 */
+  recycle?: Buffer | null;
 };
 
 declare namespace NodeJS {

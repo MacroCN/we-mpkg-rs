@@ -40,7 +40,7 @@ function postTransfer(msg, bufs) {
     if (!b || !b.buffer) continue;
     if (b.buffer.detached) continue;
     // 只有「视图恰好覆盖整个 ArrayBuffer」才能转移，否则会带走别的数据
-    if (b.byteOffset === 0 && b.byteLength === b.buffer.byteLength) list.push(b.buffer);
+    if (b.byteOffset === 0 && b.byteLength === b.buffer.byteLength && !list.includes(b.buffer)) list.push(b.buffer);
   }
   if (!list.length) { parentPort.postMessage(msg); return; }
   try { parentPort.postMessage(msg, list); }
@@ -96,6 +96,10 @@ async function handle(msg) {
     const enc = Buffer.isBuffer(src) ? src
       : Buffer.from(src.buffer, src.byteOffset || 0, src.byteLength);
     const key = Buffer.from(msg.key || []);
+    // 密文这块的缓冲区还回主线程（还池复用）。注意两点：
+    //  - 只有 out 和 enc 是两块内存时才还：ZIP 分支是把 enc 自己当结果交回去的，还了就是串数据；
+    //  - 解码器复用的是 msg.out 那块，跟 enc 无关。
+    let reuseIn = null;
     const t0 = hr();
     const plain = key.length ? SteamCrypto.symmetricDecrypt(enc, key) : enc;
     const t1 = hr();
@@ -125,17 +129,20 @@ async function handle(msg) {
     const sha1 = out && msg.sha ? crypto.createHash('sha1').update(out).digest('hex') : '';
     const t3 = hr();
 
+    if (out && enc && enc.buffer !== out.buffer) reuseIn = enc;
     postTransfer({
       type: 'done',
       id,
       out,
+      // 收包缓冲还回去：主线程靠它回池复用，不回就是每块新分配 1 MB
+      recycle: reuseIn,
       plain: out ? null : plain,
       kind,
       isVzip: kind === 'vzip',
       sha1,
       pooled: reused,
       ms: { aes: t1 - t0, unzip: t2 - t1, sha: t3 - t2, total: t3 - t0 },
-    }, [out, out ? null : plain]);
+    }, [out, out ? null : plain, reuseIn]);
   } catch (e) {
     parentPort.postMessage({
       type: 'fail',
