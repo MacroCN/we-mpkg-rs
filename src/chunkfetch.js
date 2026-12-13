@@ -98,6 +98,46 @@ function normalizeNetError(e) {
   return e;
 }
 
+// ---- 收包缓冲池 ----
+/**
+ * 收包缓冲复用：真机上每块 1 MB，下载 12 MB/s 就是每秒 12 次 1 MB 分配。
+ *
+ * 为什么要复用：V8 把 Buffer 记在「外部内存」上，外部内存每涨一截就可能触发一次标记，
+ * 而标记是**并发**跑的 —— 诊断包里那 4 条 v8 平台线程整齐地各占 8~10%，
+ * 就是并发标记的特征；GC 停顿本身只有 0.1 s/10 s，看着「GC 不忙」，CPU 却实实在在被吃掉。
+ * 复用缓冲把分配速率降下来，标记频率跟着降。
+ *
+ * 只回收「我们自己分配、且已经被拷走」的缓冲：postMessage 是同步拷贝，
+ * 所以线程收到数据后原缓冲立即可以再用；解码若原样返回同一个缓冲则不回收（会串数据）。
+ */
+const recvPool = { list: [], bytes: 0, cap: 24 * 1024 * 1024, hits: 0, misses: 0, saved: 0 };
+const RECV_POOL_MAX = 8 * 1024 * 1024;   // 单块上限：再大就别留着占内存
+
+function takeRecvBuf(size) {
+  const n = Number(size) || 0;
+  if (n > 0 && n <= RECV_POOL_MAX) {
+    for (let i = 0; i < recvPool.list.length; i += 1) {
+      const b = recvPool.list[i];
+      if (b.length === n) {
+        recvPool.list.splice(i, 1);
+        recvPool.bytes -= b.length;
+        recvPool.hits += 1;
+        recvPool.saved += b.length;
+        return b;
+      }
+    }
+  }
+  recvPool.misses += 1;
+  return Buffer.allocUnsafe(Math.max(0, n));
+}
+
+function giveRecvBuf(buf) {
+  if (!buf || !buf.length || buf.length > RECV_POOL_MAX) return;
+  if (recvPool.bytes + buf.length > recvPool.cap) return;
+  recvPool.list.push(buf);
+  recvPool.bytes += buf.length;
+}
+
 // ---- 收包 ----
 /**
  * 取一个分块的密文。只做网络 I/O，不做解密解压。
@@ -237,7 +277,7 @@ function fetchEncrypted({ depotID, sha, server, token = '', idleTimeoutMs = IDLE
         const stream = gz ? res.pipe(zlib.createGunzip()) : res;
         const len = gz ? 0 : parseInt(res.headers['content-length'] || '0', 10);
         // 绝大多数节点都给 content-length：直接预分配，边收边拷，不再有任何拼接
-        let out = len > 0 ? Buffer.allocUnsafe(len) : null;
+        let out = len > 0 ? takeRecvBuf(len) : null;
         let off = 0;
         let parts = null;
         arm();
@@ -270,6 +310,7 @@ function fetchEncrypted({ depotID, sha, server, token = '', idleTimeoutMs = IDLE
           if (out) {
             if (off !== out.length) {
               done(new Error(`分块长度不符：期望 ${out.length}，实收 ${off}`));
+              giveRecvBuf(out);   // 这块没交出去，收回池里
               return;
             }
             done(null, out);
@@ -402,6 +443,8 @@ async function fetchAndDecode(client, { appID, depotID, sha, server, timeoutMs =
   const out = await decodeImpl(enc, key, sha, timing);
   const cost = hr() - t0;
   const cpu2 = process.cpuUsage(cpu0);
+  // 解码结果不是这块密文本身（是的话说明它被当成明文返回了，回收就会串数据），才收回归池
+  if (out !== enc && out && out.buffer !== enc.buffer) giveRecvBuf(enc);
   decStats.cpuFetchMs += (cpu1.user + cpu1.system) / 1000;
   decStats.cpuDecodeMs += ((cpu2.user + cpu2.system) - (cpu1.user + cpu1.system)) / 1000;
   // 「主线程占用」只该算主线程真正被占住的时间：线程池解的那几十毫秒是等待，不是占用。
@@ -576,8 +619,12 @@ function noteDecode(bytes, ms, stages = {}) {
     + (wallSec
       ? `\n  吞吐：${mb.toFixed(0)} MB / ${wallSec.toFixed(1)} s = ${mbps} MB/s；`
         + `解码占用 ${cpuPerSec.toFixed(0)} ms/s（约 ${((cpuPerSec / 1000) * 100).toFixed(0)}% 单核）`
-        + `\n  分阶段 CPU：收包 ${(decStats.cpuFetchMs / 1000).toFixed(1)} s（${(decStats.cpuFetchMs / mb).toFixed(1)} ms/MB）`
+        + `\n  分阶段 CPU（多流并发时会重叠，只看趋势）：收包 ${(decStats.cpuFetchMs / 1000).toFixed(1)} s（${(decStats.cpuFetchMs / mb).toFixed(1)} ms/MB）`
         + ` / 解码 ${(decStats.cpuDecodeMs / 1000).toFixed(1)} s（${(decStats.cpuDecodeMs / mb).toFixed(1)} ms/MB）`
+      : '')
+    + (recvPool.hits + recvPool.misses
+      ? `\n  收包缓冲池：命中 ${recvPool.hits}/${recvPool.hits + recvPool.misses}`
+        + `（省 ${(recvPool.saved / 1048576).toFixed(0)} MB 分配）`
       : '')
     + (paceOn && decodeBudgetMs > 0
       ? `\n  解码限速：预算 ${decodeBudgetMs} ms/s，本次让出 ${(paceStats.waitedMs / 1000).toFixed(1)} s（${paceStats.waits} 次）`
@@ -597,6 +644,9 @@ function resetDecStats() {
   decStats.wallStartAt = 0;
   decStats.cpuFetchMs = 0;
   decStats.cpuDecodeMs = 0;
+  recvPool.hits = 0;
+  recvPool.misses = 0;
+  recvPool.saved = 0;
   fmtStats.vzstd = 0;
   fmtStats.vzip = 0;
   fmtStats.other = 0;
@@ -737,6 +787,9 @@ module.exports = {
   setDecodeBudget, resetDefaultBudget,
   // 测试注入（生产代码不调用）
   __setFetchImpl: (fn) => { fetchImpl = fn || fetchEncrypted; },
+  __recvPool: () => ({ ...recvPool, list: recvPool.list.length }),
+  __takeRecvBuf: (n) => takeRecvBuf(n),
+  __giveRecvBuf: (b) => giveRecvBuf(b),
   __bookCpu: (cost, now) => bookCpu(cost, now),
   __paceState: () => ({ budgetMs: decodeBudgetMs, tokens: bucket.tokens, at: bucket.at }),
   __setDecodeImpl: (fn) => { decodeImpl = fn || defaultDecode; },

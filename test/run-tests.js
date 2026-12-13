@@ -5338,6 +5338,22 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     for (const r of named) assert.strictEqual(r.name, 'decode', `tid ${r.tid} 应标成 decode，实际 ${r.name}`);
   });
 
+  await testAsync('收包缓冲池：同尺寸复用、不放回超大块、命中率可统计', async () => {
+    const cf = require('../src/chunkfetch');
+    const a = cf.__takeRecvBuf(1024 * 1024);
+    assert.strictEqual(a.length, 1024 * 1024);
+    cf.__giveRecvBuf(a);
+    const b = cf.__takeRecvBuf(1024 * 1024);
+    assert.strictEqual(b, a, '同尺寸再次申请应当拿到同一块（复用，不再分配）');
+    assert.ok(cf.__recvPool().hits >= 1, '命中要计数');
+    cf.__giveRecvBuf(b);
+    // 超过 8 MB 的单块不进池，避免大缓冲长期占着内存
+    const big = cf.__takeRecvBuf(9 * 1024 * 1024);
+    const before = cf.__recvPool().list;
+    cf.__giveRecvBuf(big);
+    assert.strictEqual(cf.__recvPool().list, before, '超过上限的块不该进池');
+  });
+
   await testAsync('解码限速：令牌桶按 CPU 记账，0 表示不限速', async () => {
     const cf = require('../src/chunkfetch');
     const keep = cf.decodeStats().pace.budgetMs;
