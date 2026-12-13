@@ -18,7 +18,7 @@ const { URL } = require('url');
 const configMod = require('./config');
 const { config, ensureDirs } = configMod;
 const guard = require('./guard');
-const { nodeCpuMs } = require('./threadstat');
+const { nodeCpuMs, cpuMark, cpuSince } = require('./threadstat');
 const { json, readBody } = require('./http-util');
 const safeEqual = guard.safeEqual;
 const videoUtil = require('./video');
@@ -110,7 +110,7 @@ function defaultProgress() {
  * 拿着诊断包只能看到「失败」两个字——2026-12-12 那个 1309 MB 的条目就是这么查不下去的。
  * @param {{id:string, state:string, error?:string}} job
  * @param {{wallMs:number, frozenMs:number, cpuMs?:number|null, nodeMs?:number|null,
- *          mb?:number, mbTotal?:number}} stat
+ *          mb?:number, mbTotal?:number, bill?:object|null}} stat
  */
 function jobSummaryLine(job, stat) {
   const activeS = Math.max(0, stat.wallMs - stat.frozenMs) / 1000;
@@ -125,7 +125,8 @@ function jobSummaryLine(job, stat) {
     // ms/MB 一律用 Node 的数和**实际下到的字节**：任务被取消时以前拿整份文件大小当分母，
     // 900 MB 的文件下了 36 MB 就取消，也会报出一个「8.5 ms/MB」的假数字。
     const mbNode = stat.nodeMs != null ? stat.nodeMs : stat.cpuMs;
-    line += `，Node CPU ${(mbNode / 1000).toFixed(1)} s / 进程 ${(stat.cpuMs / 1000).toFixed(1)} s`;
+    const bill = stat.bill ? `（主线程 ${(stat.bill.main / 1000).toFixed(1)} / 解码 ${(stat.bill.decode / 1000).toFixed(1)} / V8 平台 ${(stat.bill.platform / 1000).toFixed(1)} / worker ${(stat.bill.worker / 1000).toFixed(1)} s）` : '';
+    line += `，Node CPU ${(mbNode / 1000).toFixed(1)} s${bill} / 进程 ${(stat.cpuMs / 1000).toFixed(1)} s`;
     if (stat.mb > 1) {
       const partial = stat.mbTotal > stat.mb * 1.05 ? `已下 ${stat.mb.toFixed(0)} / 共 ${stat.mbTotal.toFixed(0)} MB` : `${stat.mb.toFixed(0)} MB`;
       line += `（${partial} → ${(mbNode / stat.mb).toFixed(1)} ms/MB）`;
@@ -447,6 +448,7 @@ function createHub(opts = {}) {
     job.error = null;
     const cpu0 = process.cpuUsage();
     const cpuNode0 = nodeCpuMs();
+    const cpuTaskMark = cpuMark();
     // 计时走单调时钟：任务跨越系统校时/用户改时间时，「用时」不能被墙钟跳变污染
     const clock = require('./clock');
     const t0 = clock.nowMs();
@@ -486,11 +488,15 @@ function createHub(opts = {}) {
         // 而进程 CPU 只有 29.3 s——中间 13 分钟进程根本没被调度
         const frozenMs = require('./freeze').frozenBetween(t0, clock.nowMs());
         job.frozenMs = frozenMs;
-        const stat = { wallMs, frozenMs, cpuMs: null, nodeMs: null, mb: 0, mbTotal: 0 };
+        const stat = { wallMs, frozenMs, cpuMs: null, nodeMs: null, mb: 0, mbTotal: 0, bill: null };
         if (diag.verbose()) {
           const d = process.cpuUsage(cpu0);
           stat.cpuMs = (d.user + d.system) / 1000;
-          try { stat.nodeMs = Math.max(0, nodeCpuMs() - cpuNode0); } catch { stat.nodeMs = null; }
+          try {
+            stat.nodeMs = Math.max(0, nodeCpuMs() - cpuNode0);
+            // 任务级账单：同一个任务从头到尾各栏线程烧了多少，不含并发重复记账
+            stat.bill = cpuSince(cpuTaskMark);
+          } catch { stat.nodeMs = null; stat.bill = null; }
           // 分母用实际下到的字节：取消/失败时分子分母都要是同一段活
           const p = job.progress || {};
           const done = Number(p.bytes) || 0;

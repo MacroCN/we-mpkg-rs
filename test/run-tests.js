@@ -6075,6 +6075,25 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     assert.notStrictEqual(visibleSignature(base), visibleSignature(snap({ progress: { percent: 12, speed: 3210000, eta: 300 }, log: ['a', 'b'] })));
   });
 
+  await testAsync('CPU 账单：主线程/平台线程分得清，窗口区间只算一遍', async () => {
+    const ts = require('../src/threadstat');
+    // 归类：安卓上 node 主线程的 comm 与平台线程一样，只能靠 /proc/thread-self 认出来
+    assert.strictEqual(ts.classify({ name: 'main', isMain: false }), 'main');
+    assert.strictEqual(ts.classify({ name: 'v8', isMain: false }), 'platform');
+    assert.strictEqual(ts.classify({ name: 'decode', isMain: false }), 'decode');
+    assert.strictEqual(ts.classify({ name: 'worker', isMain: false }), 'worker');
+    assert.strictEqual(ts.classify({ name: 'RenderThread', isMain: false }), 'other');
+    // 真跑一段忙循环：账单里主线程那段必须落在区间内（并发取块时不会翻倍）
+    const mark = ts.cpuMark();
+    const end = Date.now() + 250;
+    let x = 0;
+    while (Date.now() < end) { for (let i = 0; i < 1e5; i += 1) x += Math.sqrt(i); }
+    const bill = ts.cpuSince(mark);
+    assert.ok(bill.main >= 150 && bill.main <= 400, `主线程记账异常: ${bill.main}`);
+    assert.ok(bill.nodeMs >= bill.main, 'Node 总计不该小于其中一栏');
+    assert.ok(bill.nodeMs <= bill.totalMs + 1, 'Node 总计不该超过全进程');
+  });
+
   await testAsync('任务汇总行：完成只报用时，失败必须带原因，冻结要写出来', async () => {
     const { jobSummaryLine } = require('../src/dlhub');
     const done = jobSummaryLine({ id: 'd1', state: 'done' }, { wallMs: 23000, frozenMs: 0 });
@@ -6101,6 +6120,12 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     // 取消/失败的任务：分母必须是「已下多少」，不能拿整份文件大小充数
     const part = jobSummaryLine({ id: 'd10', state: 'cancelled' }, { wallMs: 18000, frozenMs: 0, cpuMs: 7600, nodeMs: 3200, mb: 36, mbTotal: 900 });
     assert.ok(part.includes('已下 36 / 共 900 MB → 88.9 ms/MB'), part);
+    // 任务级账单：各栏线程分列，看日志就知道下一步该改哪儿
+    const billed = jobSummaryLine({ id: 'd12', state: 'done' }, {
+      wallMs: 34000, frozenMs: 0, cpuMs: 19800, nodeMs: 14100, mb: 267, mbTotal: 267,
+      bill: { main: 5600, decode: 3000, platform: 4200, worker: 1300, nodeMs: 14100, totalMs: 19800, other: 5700 },
+    });
+    assert.ok(billed.includes('已下' ) === false && billed.includes('Node CPU 14.1 s（主线程 5.6 / 解码 3.0 / V8 平台 4.2 / worker 1.3 s）'), billed);
     // 拿不到 Node 明细（非 Linux 平台）时退回进程数，不能出现 NaN
     const noNode = jobSummaryLine({ id: 'd11', state: 'done' }, { wallMs: 1000, frozenMs: 0, cpuMs: 900, mb: 10 });
     assert.ok(noNode.includes('Node CPU 0.9 s') && noNode.includes('90.0 ms/MB'), noNode);

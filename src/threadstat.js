@@ -65,6 +65,20 @@ function siblings() {
  * 看着像我们的解码线程在满载，实际可能全是 GC —— 归因错了就会去改错地方。
  * 首次采样时把当时已有的 tid 记下来，之后新建的才算「我们的线程」。
  */
+/**
+ * 本线程（加载本模块的线程 = Node 主线程）的 tid。
+ *
+ * 安卓的 nodejs-mobile 把 Node 跑在一条 JNI 线程上，它的 comm 是 node-main，
+ * 和 V8 平台线程一模一样，光看名字分不清「主线程 40%」还是「平台线程在并发标记」。
+ * /proc/thread-self 指向调用线程自己，读一下就精确认出来（桌面 Node 上 tid === pid，同样成立）。
+ */
+const SELF_TID = (() => {
+  try {
+    const l = fs.readlinkSync('/proc/thread-self');
+    return String(l).replace(/\/+$/, '').split('/').pop() || null;
+  } catch { return null; }
+})();
+
 let baselineTids = null;
 let inventoryLogged = false;
 /** GC 计数：V8 平台线程烧的 CPU 主要就是这件事，直接量出来省得猜 */
@@ -125,7 +139,8 @@ function readThreads() {
       // CI 的 Node 20 叫 WorkerThread —— 三种都要认，否则解码线程会顶着原名混在日志里。
       const nodeThread = /^(node(-main)?|WorkerThread)$/.test(name);
       let label;
-      if (isMain) label = name;
+      if (SELF_TID && String(tid) === SELF_TID) label = 'main';
+      else if (isMain) label = name;
       else if (decodeTidSet().has(String(tid))) label = 'decode';
       else if (nodeThread) label = baselineTids && baselineTids.has(String(tid)) ? 'v8' : 'worker';
       else label = name;
@@ -171,7 +186,7 @@ function tick() {
   // 第一窗顺带打一次完整清单：哪些线程是我们起的解码线程、哪些是运行时自带的
   if (!inventoryLogged && s.rows.length) {
     const list = [...prev.entries()]
-      .filter(([, t]) => /node(-main)?|WorkerThread/i.test(t.name))
+      .filter(([, t]) => t.name === 'main' || /node(-main)?|WorkerThread/i.test(t.name))
       .map(([tid, t]) => `${t.name}#${tid}${decodeTidSet().has(String(tid)) ? '(解码)' : ''}`);
     if (list.length) console.log(`  线程清单：${list.join(' · ')}`);
     inventoryLogged = true;
@@ -317,11 +332,56 @@ function nodeCpuMs() {
   for (const [, t] of cur) {
     // 桌面 Node 的主线程 tid === pid、comm 是 node，它也算 Node 的账；
     // 安卓进程主线程是 Android UI（comm 是包名），不算。
-    if (t.name === 'v8' || t.name === 'worker' || t.name === 'decode' || /^V8 /.test(t.name)) ticks += t.ticks;
+    if (t.name === 'main' || t.name === 'v8' || t.name === 'worker' || t.name === 'decode' || /^V8 /.test(t.name)) ticks += t.ticks;
     else if (t.isMain && /^node(-main)?$/.test(t.name)) ticks += t.ticks;
   }
   return (ticks / USER_HZ) * 1000;
 }
 
+/** 线程归类：任务结束时的「账单」按这几栏拆，一眼看出是主线程、解码线程还是 GC 在烧 */
+function classify(t) {
+  if (t.name === 'main') return 'main';
+  if (t.name === 'decode') return 'decode';
+  if (t.name === 'v8' || /^V8 /.test(t.name)) return 'platform';
+  if (t.name === 'worker') return 'worker';
+  if (t.isMain && /^node(-main)?$/.test(t.name)) return 'main';
+  return 'other';
+}
+
+/**
+ * 打一个 CPU 记账起点；之后用 cpuSince() 取这段时间各栏烧了多少。
+ *
+ * 为什么要有这个：之前的「分阶段 CPU」是逐块记的，4 路并发取块时同一段时间被记了 4 次，
+ * 诊断包里就出现「64 MB 的窗口里收包花了 9.3 s CPU，而同窗口墙钟只有 1.7 s」的怪数
+ * （占空比 540%）。改成在窗口/任务边界上打一次点、结束时取一次差，同一个线程只算一遍。
+ */
+function cpuMark() {
+  const m = new Map();
+  for (const [tid, t] of readThreads()) m.set(tid, { ticks: t.ticks, cls: classify(t) });
+  return m;
+}
+
+/**
+ * @param {Map<string,{ticks:number,cls:string}>} mark
+ * @returns {{totalMs:number,nodeMs:number,main:number,decode:number,platform:number,worker:number,other:number}}
+ */
+function cpuSince(mark) {
+  const out = { totalMs: 0, nodeMs: 0, main: 0, decode: 0, platform: 0, worker: 0, other: 0 };
+  if (!mark) return out;
+  for (const [tid, t] of readThreads()) {
+    const p = mark.get(tid);
+    // 新线程（上一刻还不存在）用生命周期累计值当增量，短命线程也能看见
+    const d = p ? t.ticks - p.ticks : t.ticks;
+    if (d <= 0) continue;
+    const ms = (d / USER_HZ) * 1000;
+    const cls = p ? p.cls : classify(t);
+    out[cls] = (out[cls] || 0) + ms;
+    out.totalMs += ms;
+  }
+  out.nodeMs = out.main + out.decode + out.platform + out.worker;
+  return out;
+}
+
 module.exports = {
-  formatLag, start, stop, sample, snapshot, siblings, nodeCpuMs };
+  formatLag, start, stop, sample, snapshot, siblings, nodeCpuMs,
+  cpuMark, cpuSince, classify };
