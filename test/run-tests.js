@@ -5410,12 +5410,9 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     ts.stop();
     ts.start({ force: true });
     const { Worker } = require('worker_threads');
-    const w = new Worker('setInterval(() => {}, 1000)', { eval: true });
-    await new Promise((r) => setTimeout(r, 300));
-    ts.snapshot();                       // 先立基线（这一窗没有增量）
+    // 新线程必须真的烧 CPU，才有增量可看（空转的 setInterval 一 tick 都不涨）
+    const w = new Worker('const t = Date.now() + 800; while (Date.now() < t) {}', { eval: true });
     await new Promise((r) => setTimeout(r, 250));
-    // 让新线程真的烧点时间，才可能出现在增量行里
-    w.postMessage('x');
     const s = ts.snapshot();
     const labels = new Set((s.rows || []).map((r) => r.name));
     assert.ok(labels.size > 0, '采样窗口内应当有忙的线程，否则测不出归因');
@@ -6415,8 +6412,11 @@ test('saveToken replace：换账号不继承旧账号名', () => {
   console.log(`\n结果: ${passed} 通过 / ${failed} 失败${skipped ? ` / ${skipped} 跳过` : ''}`);
   if (failed) {
     for (const f of failures) console.error(`\n失败: ${f.name}\n${f.error.stack}`);
-    process.exitCode = 1;
   }
+  // 显式退出：测试里会起 worker 线程、GC 观测器、定时器，只要有一个没清干净，
+  // 进程就会一直挂着（CI 上表现为 npm test 卡在自检步骤直到超时）。
+  // stdout 已同步写完，这里直接退不影响输出。
+  process.exit(failed ? 1 : 0);
 })();
 
 test('src / tools 下的 JS 不能带 UTF-8 BOM（只有 .ps1 需要 BOM）', () => {

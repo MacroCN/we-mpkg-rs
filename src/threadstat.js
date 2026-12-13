@@ -137,8 +137,9 @@ function sample() {
   const rows = [];
   for (const [tid, t] of cur) {
     const p = prev.get(tid);
-    if (!p) continue;
-    const delta = t.ticks - p.ticks;
+    // 新线程在上一窗还不存在：它自己就是「这段时间一直在烧」，用生命周期累计值当增量，
+    // 否则刚起来的线程要等下一窗才看得见 —— 短命线程干脆永远不出现
+    const delta = p ? t.ticks - p.ticks : t.ticks;
     if (delta <= 0) continue;
     rows.push({ tid, name: t.name, isMain: !!t.isMain, pct: Math.round((delta / USER_HZ) / dt * 100) });
   }
