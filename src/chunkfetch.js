@@ -455,7 +455,7 @@ const hr = () => Number(process.hrtime.bigint()) / 1e6;
  * 默认解码：AES 解密 → 解压 → sha1 校验（与 steam-user 的 downloadChunk 等效）。
  * `timing` 由调用方传入，用来把三段各自的耗时分开记账（哪个阶段贵一眼能看出来）。
  */
-async function defaultDecode(enc, key, sha, timing, reuseBuf, transferIn) {
+async function defaultDecode(enc, key, sha, timing, reuseBuf, transferIn, writeTo) {
   const t = timing || {};
   const wantSha = /^[0-9a-f]{40}$/.test(sha) ? sha : '';
 
@@ -466,7 +466,22 @@ async function defaultDecode(enc, key, sha, timing, reuseBuf, transferIn) {
     try {
       // transferIn：只有「这块密文归调用方独占」时才转移（正常取块就是这种情况），
       // 否则结构化克隆那 1 MB 会把新生代扫个不停。
-      const r = await pool.decodeChunk(enc, key, wantSha, reuseBuf || null, !!transferIn);
+      // 线程写盘这条路不用主线程的解码池（明文根本不过主线程），借出去的那块还回去
+      const outBuf = writeTo ? null : (reuseBuf || null);
+      if (writeTo && reuseBuf) releaseDecoded(reuseBuf);
+      const r = await pool.decodeChunk(enc, key, wantSha, outBuf, !!transferIn, writeTo || null);
+      if (r.written) {
+        // 线程解完直接写盘了：主线程这边一块明文都没经手（也就没有那 1 MB 的外部内存分配）
+        if (r.recycle) giveRecvBuf(r.recycle);
+        const ms = r.ms || {};
+        t.offMain = (t.offMain || 0) + (Number(ms.total) || 0);
+        t.ipc = (t.ipc || 0) + (Number(r.mainMs) || 0);
+        t.threadWrite = (t.threadWrite || 0) + 1;
+        if (r.kind === 'vzstd') fmtStats.vzstd++;
+        else if (r.kind === 'vzip') fmtStats.vzip++;
+        decSizeHint = r.len;
+        return { written: r.written, len: r.len };
+      }
       // 线程把密文那块的副本还回来了：立刻回池。以前只在 fetchAndDecodeInner 里
       // 还 enc 本身，走线程时那块早就不是原来那块了，池子永远是空的（命中 0/68）。
       if (r.recycle && r.recycle !== r.out && r.recycle !== r.plain) giveRecvBuf(r.recycle);
@@ -609,16 +624,16 @@ function releaseSlot() {
  * 取一个分块并解密/解压/校验。
  * @returns {Promise<Buffer>} 解压后的内容（长度 = manifest 里的块长度）
  */
-async function fetchAndDecode(client, { appID, depotID, sha, server, timeoutMs = IDLE_TIMEOUT_MS }) {
+async function fetchAndDecode(client, { appID, depotID, sha, server, timeoutMs = IDLE_TIMEOUT_MS, writeTo }) {
   await acquireSlot();
   try {
-    return await fetchAndDecodeInner(client, { appID, depotID, sha, server, timeoutMs });
+    return await fetchAndDecodeInner(client, { appID, depotID, sha, server, timeoutMs, writeTo });
   } finally {
     releaseSlot();
   }
 }
 
-async function fetchAndDecodeInner(client, { appID, depotID, sha, server, timeoutMs = IDLE_TIMEOUT_MS }) {
+async function fetchAndDecodeInner(client, { appID, depotID, sha, server, timeoutMs = IDLE_TIMEOUT_MS, writeTo }) {
   const srv = server || await pickServer(client, appID);
   if (!srv) throw new Error('没有可用的内容服务器');
   const vhost = srv.vhost || srv.Host;
@@ -637,14 +652,14 @@ async function fetchAndDecodeInner(client, { appID, depotID, sha, server, timeou
   const timing = {};
   const hint = takeDecBuf();
   // 第 6 个参数：enc 归本函数独占（取块路径），可以零拷贝转移进解码线程
-  const out = await decodeImpl(enc, key, sha, timing, hint, true);
+  const out = await decodeImpl(enc, key, sha, timing, hint, true, writeTo || null);
   const cost = hr() - t0;
   // 密文缓冲的回收在 defaultDecode 里做（线程解/主线程解两条路各自还各自的），
   // 这里再还一次就会把同一块 Buffer 放进池子两次，可能被同时借给两个人。
   // 「主线程占用」只该算主线程真正被占住的时间：线程池解的那几十毫秒是等待，不是占用。
   const segMs = (timing.aes || 0) + (timing.zstd || 0) + (timing.sha || 0) + (timing.ipc || 0);
   const mainMs = (timing.offMain || 0) > 0 ? segMs : cost;
-  noteDecode(out.length, mainMs, timing);
+  noteDecode(out.written ? out.len : out.length, mainMs, timing);
   // 限速按「真正烧掉的 CPU」扣：线程里花的（offMain）+ 主线程上花的（解密/解压/sha1）。
   // 不能把主线程的「等线程」墙钟也加上，那样会把吞吐砍半。
   const cpu = (timing.aes || 0) + (timing.zstd || 0) + (timing.sha || 0) + (timing.offMain || 0);
@@ -969,10 +984,10 @@ function install(client) {
     return client;
   }
   const orig = client.downloadChunk.bind(client);
-  client.downloadChunk = function downloadChunk(appID, depotID, chunkSha, server, callback) {
+  client.downloadChunk = function downloadChunk(appID, depotID, chunkSha, server, callback, writeTo) {
     if (typeof server === 'function') { callback = server; server = null; }
     const sha = String(chunkSha || '').toLowerCase();
-    const run = fetchAndDecode(this, { appID, depotID, sha, server })
+    const run = fetchAndDecode(this, { appID, depotID, sha, server, writeTo })
       .catch(async (e) => {
         if (!shouldFallback(e)) throw e;
         if (!fallbackLogged) {

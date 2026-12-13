@@ -307,6 +307,22 @@ function onMessage(slot, m) {
   if (m.type === 'done') {
     stats.ok += 1;
     if (m.wheap) stats.workerHeapMb = Number(m.wheap) || 0;
+    if (m.nowrite) {
+      // 线程已经写完了盘：只回一个凭据，不带明文
+      /** @type {any} */
+      const w = {
+        written: m.wrote || 0,
+        recycle: wrapBuf(m.recycle),
+        len: m.len || 0,
+        kind: m.kind || '',
+        sha1: m.sha1 || '',
+        ms: m.ms || {},
+        mainMs: job.ipcMs || 0,
+      };
+      job.resolve(w);
+      pump(slot);
+      return;
+    }
     slot.done += 1;
     respawnAttempts = 0; // 能正常出结果就算恢复健康，下次掉线重新从 5 s 起算
     // 回传缓冲的拷贝也在主线程上：一起记进 mainMs，日志才对得上
@@ -405,11 +421,13 @@ function decodeVzip(data) {
  * @param {string} sha 期望的明文 sha1（空字符串表示不校验）
  * @returns {Promise<DecodeResult>}
  */
-function decodeChunk(enc, key, sha, outBuf, transferIn) {
+function decodeChunk(enc, key, sha, outBuf, transferIn, write) {
   /** @type {any} */
   // transferIn：调用方保证这块密文归它独占、解码完就不再用了，直接转移过去（零拷贝）。
   // 不转的话 postMessage 会在主线程上结构化克隆 1 MB —— 每块一次，等于每块触发一次新生代回收。
   const msg = { buf: enc, key: key || null, sha: sha || '', out: outBuf || null, transferIn: !!transferIn };
+  // write = {fd, offset, size}：解完在线程里直接落盘，明文不回主线程（省掉每块 1 MB 的外部内存分配）
+  if (write) msg.write = write;
   return new Promise((resolve, reject) => submit(msg, resolve, reject));
 }
 

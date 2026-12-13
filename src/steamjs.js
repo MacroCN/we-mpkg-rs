@@ -588,11 +588,25 @@ async function downloadFileResumable(client, fileManifest, target, opts = {}) {
         if (!server) break;
         dropIdleIfStale();
         const t0 = Date.now();
+        // 第六个参数：让解码线程解完直接落到这个 fd 的这个偏移上。
+        // 明文不回主线程，主线程就不会每块做一次 1 MB 的外部内存分配
+        // （V8 会按「外部内存压力」触发新生代回收，诊断里正好是一块一次）。
         const res = await new Promise((resolve) => {
-          client.downloadChunk(APP_ID, DEPOT_ID, c.sha, server, (err, data) => resolve({ err, data }));
+          client.downloadChunk(APP_ID, DEPOT_ID, c.sha, server, (err, data) => resolve({ err, data }),
+            { fd, offset: Number(c.offset), size: Number(c.size) });
         });
         const elapsedMs = Date.now() - t0;
         lastChunkAt = Date.now();
+        if (!res.err && res.data && res.data.written) {
+          // 解码线程已经校验过长度和 sha 并写完这块
+          cdn.recordSuccess(server.Host, { bytes: res.data.written, ms: elapsedMs });
+          doneOffsets.add(chunkOffset(c));
+          verifiedOffsets.add(chunkOffset(c));
+          bytesDone += Number(c.size);
+          onProgress({ bytesDownloaded: bytesDone, totalSizeBytes: size });
+          saveState();
+          return;
+        }
         if (!res.err && res.data) {
           // CDN 返回短块/长块时绝不能写进文件：否则会留下空洞或错位，
           // 最终 SHA 能兜底，但没有 sha 的分块只能靠这里拦住。

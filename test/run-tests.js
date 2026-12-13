@@ -6191,6 +6191,46 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     assert.notStrictEqual(visibleSignature(base), visibleSignature(snap({ progress: { percent: 12, speed: 3210000, eta: 300 }, log: ['a', 'b'] })));
   });
 
+  await testAsync('解码线程直写磁盘：校验长度/sha 后自己写，明文不回主线程', async () => {
+    const pool = require('../src/decodepool');
+    if (!pool.available()) {
+      skipped++;
+      console.log('  - 跳过「解码线程直写磁盘」：这个环境起不了解码线程');
+      return;
+    }
+    const crypto = require('crypto');
+    const raw = Buffer.alloc(64 << 10);
+    for (let i = 0; i < raw.length; i += 1) raw[i] = (i * 13) & 0xff;
+    const bh = Buffer.alloc(3);
+    bh.writeUIntLE((raw.length << 3) | 1, 0, 3);
+    const frame = Buffer.concat([Buffer.from([0x28, 0xb5, 0x2f, 0xfd]), Buffer.from([0x00]), Buffer.from([0x00]), bh, raw]);
+    const head = Buffer.concat([Buffer.from('VSZa', 'latin1'), Buffer.alloc(4)]);
+    const tail = Buffer.alloc(15);
+    tail.writeUInt32LE(0, 0); tail.writeUInt32LE(raw.length, 4); tail.write('zsv', 12, 'latin1');
+    const container = Buffer.concat([head, frame, tail]);
+    const sha = crypto.createHash('sha1').update(raw).digest('hex');
+
+    const tmp = path.join(os.tmpdir(), `wempkg-write-${process.pid}-${Date.now()}.bin`);
+    const fd = fs.openSync(tmp, 'w+');
+    try {
+      fs.writeSync(fd, Buffer.alloc(4096), 0, 4096, 0);   // 前面留点脏数据，确认按偏移写
+      const r = await pool.decodeChunk(Buffer.from(container), null, sha, null, false,
+        { fd, offset: 4096, size: raw.length });
+      assert.ok(r.written === raw.length, `应当写入 ${raw.length} 字节，实际 ${r.written}`);
+      assert.ok(!r.out, '线程写盘时不该把明文传回来');
+      const got = Buffer.alloc(raw.length);
+      fs.readSync(fd, got, 0, raw.length, 4096);
+      assert.strictEqual(Buffer.compare(got, raw), 0, '落盘内容要逐字节一致');
+      // sha 不对时必须拒写
+      const bad = await pool.decodeChunk(Buffer.from(container), null, 'a'.repeat(40), null, false,
+        { fd, offset: 0, size: raw.length }).then(() => null, (e) => e);
+      assert.ok(bad && bad.badChunk, 'sha 不一致要判坏块且不落盘');
+    } finally {
+      fs.closeSync(fd);
+      try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+    }
+  });
+
   await testAsync('收包缓冲池：解码完密文缓冲会回池（否则每块都新分配 1 MB）', async () => {
     const cf = require('../src/chunkfetch');
     // 小号 VZstd 容器

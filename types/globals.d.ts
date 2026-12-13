@@ -41,6 +41,12 @@ type WorkerReply = {
   sha1?: string;
   /** 密文那块缓冲的副本（线程用完还回来，主线程还收包池） */
   recycle?: any;
+  /** 线程里已经写完盘：只回凭据，不带明文 */
+  nowrite?: boolean;
+  wrote?: number;
+  len?: number;
+  /** 线程自报的堆占用（MB） */
+  wheap?: number;
   /** 线程内各阶段耗时（aes/decode 等） */
   ms?: { [stage: string]: number };
   message?: string;
@@ -63,6 +69,10 @@ type DecodeResult = {
   pooled?: boolean;
   /** 密文那块的缓冲（线程里的副本），主线程拿到后直接还收包池 */
   recycle?: Buffer | null;
+  /** 线程里写完盘时：实际写入字节数（此时 out 为空） */
+  written?: number;
+  /** 线程里写完盘时：这块明文长度 */
+  len?: number;
 };
 
 declare namespace NodeJS {

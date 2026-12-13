@@ -34,6 +34,38 @@ const hr = () => Number(process.hrtime.bigint()) / 1e6;
  * 独占的 ArrayBuffer 直接转移（零拷贝）；小 buffer（来自 Node 的 8 KB 池）不能转移，
  * 退回普通拷贝 —— 不能因为省一次拷贝把整条解码链弄挂。
  */
+/** 线程自己的输出缓冲池：不再把解出来的明文送回主线程，就不用每块新分配 1 MB */
+const outPool = new Map();
+function takeOut(size) {
+  const arr = outPool.get(size);
+  if (arr && arr.length) return arr.pop();
+  return null;
+}
+function giveOut(buf) {
+  if (!buf || !buf.length) return;
+  const arr = outPool.get(buf.length) || [];
+  if (arr.length >= 4) return;
+  arr.push(buf);
+  outPool.set(buf.length, arr);
+}
+
+/** 定位写：写到 offset 处，写不满就继续写（和主线程那条路一样的语义） */
+function writeAll(fd, buf, offset) {
+  return new Promise((resolve, reject) => {
+    let done = 0;
+    const next = () => {
+      fs.write(fd, buf, done, buf.length - done, offset + done, (err, n) => {
+        if (err) return reject(err);
+        if (!n) return reject(new Error('分块写入 0 字节'));
+        done += n;
+        if (done < buf.length) return next();
+        resolve(done);
+      });
+    };
+    next();
+  });
+}
+
 function postTransfer(msg, bufs) {
   const list = [];
   for (const b of bufs) {
@@ -86,6 +118,10 @@ async function handle(msg) {
   const reuse = msg.out && msg.out.byteLength ? Buffer.from(msg.out.buffer, 0, msg.out.byteLength) : null;
   let reused = false;
   const pick = (size) => {
+    if (size > 0) {
+      const own = takeOut(size);
+      if (own) { reused = true; return own; }
+    }
     if (reuse && size > 0 && reuse.length === size && !reused) { reused = true; return reuse; }
     return null; // 没有合适的复用缓冲就交给解码器自己分配
   };
@@ -130,6 +166,42 @@ async function handle(msg) {
     const t3 = hr();
 
     if (out && enc && enc.buffer !== out.buffer) reuseIn = enc;
+    // 写盘也在线程里做：明文一旦回到主线程，主线程那边每块就多一次 1 MB 的外部内存分配，
+    // V8 会按「外部内存压力」每块触发一次 scavenge（诊断包里 GC 正是「一块一次」）。
+    const wr = msg.write && typeof msg.write.fd === 'number' ? msg.write : null;
+    let wrote = 0;
+    if (wr) {
+      if (!out) throw Object.assign(new Error('这块没有解到明文，无法在线程里写盘'), { badChunk: true });
+      if (Number.isFinite(Number(wr.size)) && out.length !== Number(wr.size)) {
+        throw Object.assign(new Error(`分块长度不一致：期望 ${wr.size}，实际 ${out.length}`), { badChunk: true });
+      }
+      // 先校验后落盘：坏块绝不能写进文件
+      if (msg.sha && sha1 !== msg.sha) {
+        throw Object.assign(new Error(`分块 hash 不一致：${String(msg.sha).slice(0, 10)}…（得到 ${String(sha1).slice(0, 10)}…）`), { badChunk: true });
+      }
+      wrote = await writeAll(wr.fd, out, Number(wr.offset) || 0);
+    }
+    if (wrote) {
+      giveOut(out);   // 明文留在本线程复用，不回传
+      const ret = {
+        type: 'done',
+        id,
+        nowrite: true,
+        wrote,
+        len: out.length,
+        kind,
+        isVzip: kind === 'vzip',
+        sha1,
+        pooled: reused,
+        wheap: Math.round(process.memoryUsage().heapUsed / 1048576),
+        ms: { aes: t1 - t0, unzip: t2 - t1, sha: t3 - t2, total: t3 - t0 },
+        recycle: reuseIn,
+      };
+      // 密文缓冲照旧还回主线程（不然收包池又空了）；明文留在本线程，不传
+      if (reuseIn) parentPort.postMessage(ret, [reuseIn.buffer]);
+      else parentPort.postMessage(ret);
+      return;
+    }
     postTransfer({
       type: 'done',
       id,
