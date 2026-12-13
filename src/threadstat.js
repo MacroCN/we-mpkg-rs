@@ -116,9 +116,18 @@ function readThreads() {
       // 更细一层：解码线程会把 tid 报上来（/proc/thread-self），能对上就叫 decode。
       // 剩下的 worker 基本都是 libuv 线程池（磁盘写入、DNS、zlib 这类），
       // 「到底谁在烧核」一眼可辨：decode 高 = 解压成本，其余 worker 高 = 磁盘/系统调用。
-      let label = isMain ? name : (/^node(-main)?$/.test(name) ? 'worker' : name);
-      if (!isMain && label === 'worker' && decodeTidSet().has(String(tid))) label = 'decode';
-      else if (!isMain && label === 'worker' && baselineTids && baselineTids.has(String(tid))) label = 'v8';
+      // 先看是不是我们的解码线程，再按名字与「启动时是否已存在」分类：
+      //   decode  = 解码线程（decodepool 报的 tid）
+      //   v8      = 进程启动时就有的 node 线程（V8 平台线程：并发 GC / 后台编译）
+      //   worker  = 之后新建的其它 node 线程
+      // 线程名各运行时不一样：桌面 Node 是 node，安卓 nodejs-mobile 是 node-main，
+      // CI 的 Node 20 叫 WorkerThread —— 三种都要认，否则解码线程会顶着原名混在日志里。
+      const nodeThread = /^(node(-main)?|WorkerThread)$/.test(name);
+      let label;
+      if (isMain) label = name;
+      else if (decodeTidSet().has(String(tid))) label = 'decode';
+      else if (nodeThread) label = baselineTids && baselineTids.has(String(tid)) ? 'v8' : 'worker';
+      else label = name;
       out.set(String(tid), { name: label, isMain, ticks });
     } catch { /* 线程刚好退出 */ }
   }

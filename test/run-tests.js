@@ -5414,9 +5414,13 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     const w = new Worker('const t = Date.now() + 800; while (Date.now() < t) {}', { eval: true });
     await new Promise((r) => setTimeout(r, 250));
     const s = ts.snapshot();
-    const labels = new Set((s.rows || []).map((r) => r.name));
-    assert.ok(labels.size > 0, '采样窗口内应当有忙的线程，否则测不出归因');
-    assert.ok(!labels.has('v8'), `启动后新建的线程不该被当成 V8 平台线程：${[...labels].join(',')}`);
+    const rows = s.rows || [];
+    assert.ok(rows.length > 0, '采样窗口内应当有忙的线程，否则测不出归因');
+    // 刚起的线程烧了 800 ms，250 ms 窗口里必然高于 40%，而且必须叫 worker 而不是 v8
+    // （V8 平台线程在这个窗口里也可能被 GC 叫起来，所以只看那条最忙的）
+    const busy = rows.find((r) => r.pct >= 40);
+    assert.ok(busy, `应当能看到那条忙线程：${rows.map((r) => `${r.name} ${r.pct}%`).join(' · ')}`);
+    assert.strictEqual(busy.name, 'worker', `启动后新建的线程不该被当成 V8 平台线程：${busy.name}`);
     await w.terminate();
     ts.stop();
   });
