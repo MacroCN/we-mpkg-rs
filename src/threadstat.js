@@ -409,8 +409,12 @@ function childProcCpu() {
     if (close < 0) continue;
     const name = st.slice(st.indexOf('(') + 1, close);
     const rest = st.slice(close + 2).split(' ');
-    // state 是第 0 个，ppid 是第 1 个，utime/stime 是第 11/12 个
-    if (rest[1] !== self) continue;
+    // state 是第 0 个，ppid 是第 1 个，utime/stime 是第 11/12 个。
+    // 不能只看 PPid：真机上 ffmpeg 这个进程并不挂在我们名下（诊断包里它的 PPid 不是本进程），
+    // 按名字兜一层，否则「打包段的子进程 CPU」永远是 0。
+    const byPpid = rest[1] === self;
+    const byName = /ffmpeg|rusttex/i.test(name);
+    if (!byPpid && !byName) continue;
     const ms = ((Number(rest[11]) || 0) + (Number(rest[12]) || 0)) / USER_HZ * 1000;
     list.push({ pid: Number(d), name, ms });
   }

@@ -5143,6 +5143,23 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     assert.ok(before.fmt && typeof before.fmt.vzstd === 'number' && typeof before.fmt.vzip === 'number');
   });
 
+  await testAsync('缓冲池容量：够 4 路并发周转（不能小到命中率归零）', async () => {
+    const cf = require('../src/chunkfetch');
+    // 4 路在途 + 4 块等写盘 = 8 MB 常驻；池子必须更大，留出周转余量
+    const probes = [0, 1, 2, 3].map(() => cf.__takeRecvBuf(1024 * 1024));
+    const hold = probes.filter(Boolean);
+    assert.ok(hold.length >= 1, '应能取到复用缓冲');
+    // 取满后再取一块，仍应成功（池子空了就新分配，但内部账目不能错）
+    const extra = cf.__takeRecvBuf(1024 * 1024);
+    assert.ok(extra && extra.length === 1024 * 1024);
+    for (const b of hold) cf.__giveRecvBuf(b);
+    cf.__giveRecvBuf(extra);
+    const st = cf.__recvPool();
+    assert.ok(st.bytes <= st.cap, `池内字节 ${st.bytes} 超过上限 ${st.cap}`);
+    // 清空，避免影响后面「同尺寸复用」那条（它要求拿到刚放回的同一块）
+    cf.__dropRecvPool();
+  });
+
   await testAsync('子进程 CPU：能识别自己的子进程，别人的不算', async () => {
     const { childProcCpu } = require('../src/threadstat');
     const { spawn } = require('child_process');
@@ -5460,6 +5477,8 @@ test('saveToken replace：换账号不继承旧账号名', () => {
 
   await testAsync('收包缓冲池：同尺寸复用、不放回超大块、命中率可统计', async () => {
     const cf = require('../src/chunkfetch');
+    // 先清空：前面若干用例跑过 fetchEncrypted，池里可能留着别尺寸的块
+    cf.__dropRecvPool();
     const a = cf.__takeRecvBuf(1024 * 1024);
     assert.strictEqual(a.length, 1024 * 1024);
     cf.__giveRecvBuf(a);

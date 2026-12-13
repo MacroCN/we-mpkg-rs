@@ -125,11 +125,15 @@ function normalizeNetError(e) {
  * 只回收「我们自己分配、且已经被拷走」的缓冲：postMessage 是同步拷贝，
  * 所以线程收到数据后原缓冲立即可以再用；解码若原样返回同一个缓冲则不回收（会串数据）。
  */
-// 池子只该覆盖「在途」的用量：同时在途最多 4 块，所以 8 MB 就够。
-// 之前留 24/32 MB，池子一热外部内存就到 55 MB —— V8 是按外部内存的增量判 GC 的，
-// 长期挂着 55 MB 就等于把 GC 的油门踩住（诊断包里 v8 平台线程 5 s / 全量 GC 51 次，
-// 而全部解码明明已经在别的线程上）。宁可多分配几次 1 MB，也不要把 GC 拖起来。
-const recvPool = { list: [], bytes: 0, cap: 8 * 1024 * 1024, hits: 0, misses: 0, saved: 0 };
+// 池子要覆盖「在途 + 余量」：同时在途 4 块收包 + 4 块解码结果（都在等写盘）＝ 8 MB 常驻，
+// 再留 8 MB 给周转，才能命中。
+//
+// 这个数改过两次，两次都是被数据打回来的：
+//   - 24 MB：外部内存常年 55 MB，V8 按外部内存增量判 GC，全量 GC 51 次 / 10 s；
+//   - 8 MB：外部内存降到 27 MB，但四路并发下池子被抽干，收包缓冲池命中 0/68、解码池 0/70，
+//     等于每块都新分配 1 MB —— 平台线程又回到 1.2~1.6 s / 64 MB（64 MB 就是 68 次 1 MB 分配）。
+// 16 MB 是这两条曲线之间的点：够 4 路周转，外部内存也只有 30 MB 出头。
+const recvPool = { list: [], bytes: 0, cap: 16 * 1024 * 1024, hits: 0, misses: 0, saved: 0 };
 const RECV_POOL_MAX = 8 * 1024 * 1024;   // 单块上限：再大就别留着占内存
 
 function takeRecvBuf(size) {
@@ -166,7 +170,7 @@ function giveRecvBuf(buf) {
  * 诊断包里 4 条平台线程各占 7~11%、合计吃掉 Node CPU 的四成多，根子就在这里。
  * 现在按块长分桶复用，缓冲被送到解码线程写完再还回来，整个过程不再新分配。
  */
-const decPool = { list: new Map(), bytes: 0, cap: 8 * 1024 * 1024, hits: 0, misses: 0 };
+const decPool = { list: new Map(), bytes: 0, cap: 16 * 1024 * 1024, hits: 0, misses: 0 };
 let decSizeHint = 0;      // 上一块解出来的长度，作为下一块的块长提示（Steam 分块几乎等长）
 /** 已经借出去的缓冲：只有这些才允许还池，避免把调用方自己 new 的 Buffer 收进来 */
 const pooledBufs = new WeakSet();
@@ -1012,6 +1016,7 @@ module.exports = {
   __resetDecPool: () => { decPool.list.clear(); decPool.bytes = 0; decPool.hits = 0; decPool.misses = 0; decSizeHint = 0; },
   __takeRecvBuf: (n) => takeRecvBuf(n),
   __giveRecvBuf: (b) => giveRecvBuf(b),
+  __dropRecvPool: () => { recvPool.list.length = 0; recvPool.bytes = 0; },
   __bookCpu: (cost, now) => bookCpu(cost, now),
   __paceState: () => ({ budgetMs: decodeBudgetMs, tokens: bucket.tokens, at: bucket.at }),
   __setDecodeImpl: (fn) => { decodeImpl = fn || defaultDecode; },
