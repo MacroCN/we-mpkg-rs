@@ -376,9 +376,14 @@ async function getItemDetailUncached(id, opts = {}) {
   let html = '';
   if (htmlRes.ok) {
     html = htmlRes.text;
+    htmlBackoff = 1;   // 恢复了就把退避清零，下次再被限流从 60 s 起
   } else if (isRateLimited(htmlRes.e)) {
-    htmlCooldownUntil = Date.now() + DETAIL_429_COOLDOWN_MS;
-    console.log(`  工坊详情页被限流（HTTP 429），${DETAIL_429_COOLDOWN_MS / 1000} s 内只用基础数据`);
+    // 连续被限流时指数退避（60 s → 120 → … → 480 s）：诊断包里一次浏览会连着刷出
+    // 四五条「被限流」，说明 60 s 一到就去撞同一面墙，白白多一轮网络请求与界面刷新
+    const waitMs = DETAIL_429_COOLDOWN_MS * htmlBackoff;
+    htmlCooldownUntil = Date.now() + waitMs;
+    console.log(`  工坊详情页被限流（HTTP 429），${waitMs / 1000} s 内只用基础数据`);
+    htmlBackoff = Math.min(8, htmlBackoff * 2);
   } else if (htmlRes.e && htmlRes.e.cooling) {
     // 冷却期内是我们自己主动不拉 HTML，不是抓取失败，别打告警污染日志
   } else {
@@ -713,10 +718,13 @@ const DETAIL_TTL_MS = 4 * 60 * 1000;
 const DETAIL_429_COOLDOWN_MS = 60 * 1000;
 const detailMemo = new Memo({ ttlMs: DETAIL_TTL_MS, staleMs: 0, max: 32 });
 let htmlCooldownUntil = 0;
+/** 连续 429 的退避倍数：1 = 60 s，最多 8 = 480 s */
+let htmlBackoff = 1;
 
 function clearDetailCache() {
   detailMemo.clear();
   htmlCooldownUntil = 0;
+  htmlBackoff = 1;
 }
 
 function isRateLimited(e) {

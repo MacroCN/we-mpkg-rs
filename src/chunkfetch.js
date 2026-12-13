@@ -29,6 +29,8 @@ const netagent = require('./netagent');
 const diag = require('./diag');
 const os = require('os');
 const clock = require('./clock');
+// 按线程清单只累加 Node 侧线程的 CPU：process.cpuUsage() 会把整个进程（含安卓渲染线程）算进来
+const { nodeCpuMs } = require('./threadstat');
 
 /**
  * 连接复用：每个分块都新建 TLS 连接的话，每次握手（ECDHE + 证书校验）在手机上
@@ -443,24 +445,31 @@ async function fetchAndDecode(client, { appID, depotID, sha, server, timeoutMs =
     const r = await client.getCDNAuthToken(appID, depotID, vhost);
     token = (r && r.token) || '';
   }
-  // 分阶段记进程 CPU：解码已经限速且单列，但「每 MB 还有几十毫秒花在别处」是谁花的
+  // 分阶段记 CPU：解码已经限速且单列，但「每 MB 还有几十毫秒花在别处」是谁花的
   // 只能靠这一段量的 —— 收包阶段（TLS + 每包拷贝 + 分配）与解码阶段分开记账。
-  const cpu0 = process.cpuUsage();
+  // 记的是 **Node 自己线程**的 CPU，不是 process.cpuUsage()：后者是整个进程，
+  // 连 Android 渲染线程重绘玻璃模糊的账都会算进来（诊断包里 532 ms/MB 就是这么来的）。
+  // 只有诊断模式才逐块采样：nodeCpuMs 要读 /proc/self/task 下每条线程的 stat，
+  // 一整份 900 MB（900 块）× 3 次就成了八万次文件读。而这段数只在诊断窗口日志里出现。
+  const stageCpu = diag.verbose();
+  const cpu0 = stageCpu ? nodeCpuMs() : 0;
   const enc = await fetchImpl({
     depotID, sha, server: srv, token, idleTimeoutMs: timeoutMs,
   });
-  const cpu1 = process.cpuUsage(cpu0);
+  const cpu1 = stageCpu ? nodeCpuMs() : 0;
   // 统计「主线程被解码占住多久」：解密/解压/校验是跑在调用方线程上的，
   // 这段时间里本机 API 一个请求都处理不了 —— 界面切页要等就是这个原因。
   const t0 = hr();
   const timing = {};
   const out = await decodeImpl(enc, key, sha, timing);
   const cost = hr() - t0;
-  const cpu2 = process.cpuUsage(cpu0);
+  const cpu2 = stageCpu ? nodeCpuMs() : 0;
   // 解码结果不是这块密文本身（是的话说明它被当成明文返回了，回收就会串数据），才收回归池
   if (out !== enc && out && out.buffer !== enc.buffer) giveRecvBuf(enc);
-  decStats.cpuFetchMs += (cpu1.user + cpu1.system) / 1000;
-  decStats.cpuDecodeMs += ((cpu2.user + cpu2.system) - (cpu1.user + cpu1.system)) / 1000;
+  if (stageCpu) {
+    decStats.cpuFetchMs += cpu1 - cpu0;
+    decStats.cpuDecodeMs += cpu2 - cpu1;
+  }
   // 「主线程占用」只该算主线程真正被占住的时间：线程池解的那几十毫秒是等待，不是占用。
   const segMs = (timing.aes || 0) + (timing.zstd || 0) + (timing.sha || 0) + (timing.ipc || 0);
   const mainMs = (timing.offMain || 0) > 0 ? segMs : cost;
@@ -633,7 +642,7 @@ function noteDecode(bytes, ms, stages = {}) {
     + (wallSec
       ? `\n  吞吐：${mb.toFixed(0)} MB / ${wallSec.toFixed(1)} s = ${mbps} MB/s；`
         + `解码占用 ${cpuPerSec.toFixed(0)} ms/s（约 ${((cpuPerSec / 1000) * 100).toFixed(0)}% 单核）`
-        + `\n  分阶段 CPU（多流并发时会重叠，只看趋势）：收包 ${(decStats.cpuFetchMs / 1000).toFixed(1)} s（${(decStats.cpuFetchMs / mb).toFixed(1)} ms/MB）`
+        + `\n  分阶段 CPU（Node 自身线程，多流并发时会重叠，只看趋势）：收包 ${(decStats.cpuFetchMs / 1000).toFixed(1)} s（${(decStats.cpuFetchMs / mb).toFixed(1)} ms/MB）`
         + ` / 解码 ${(decStats.cpuDecodeMs / 1000).toFixed(1)} s（${(decStats.cpuDecodeMs / mb).toFixed(1)} ms/MB）`
       : '')
     + (recvPool.hits + recvPool.misses

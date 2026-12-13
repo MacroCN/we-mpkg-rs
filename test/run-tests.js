@@ -6062,6 +6062,19 @@ test('saveToken replace：换账号不继承旧账号名', () => {
   });
 
   // ---------------- 任务收尾汇总行 ----------------
+  await testAsync('界面指纹：末位抖动不推 SSE，百分比/状态变了必须推', async () => {
+    const { visibleSignature } = require('../src/dlhub');
+    const snap = (patch) => ({ jobs: [Object.assign({ id: 'd1', state: 'downloading', log: ['a'] }, patch)] });
+    const base = snap({ progress: { percent: 12, speed: 3210000, eta: 300 } });
+    // 速度 3.21 → 3.19 MB/s（同一档 100 KB/s）、eta 300 → 302 s（同一档 5 s）：用户看不出差别
+    const jitter = snap({ progress: { percent: 12, speed: 3190000, eta: 302 } });
+    assert.strictEqual(visibleSignature(base), visibleSignature(jitter), '末位抖动不该触发重绘');
+    // 百分比、状态、日志条数、暂停任一变了都必须推
+    assert.notStrictEqual(visibleSignature(base), visibleSignature(snap({ progress: { percent: 13, speed: 3210000, eta: 300 } })));
+    assert.notStrictEqual(visibleSignature(base), visibleSignature(snap({ state: 'packing', progress: { percent: 12, speed: 0, eta: 0 } })));
+    assert.notStrictEqual(visibleSignature(base), visibleSignature(snap({ progress: { percent: 12, speed: 3210000, eta: 300 }, log: ['a', 'b'] })));
+  });
+
   await testAsync('任务汇总行：完成只报用时，失败必须带原因，冻结要写出来', async () => {
     const { jobSummaryLine } = require('../src/dlhub');
     const done = jobSummaryLine({ id: 'd1', state: 'done' }, { wallMs: 23000, frozenMs: 0 });
@@ -6081,11 +6094,19 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     assert.ok(!jobSummaryLine({ id: 'd5', state: 'cancelled' }, { wallMs: 1000, frozenMs: 0 }).includes('原因'));
     assert.ok(!jobSummaryLine({ id: 'd6', state: 'failed', error: '   ' }, { wallMs: 1000, frozenMs: 0 }).includes('原因'));
     // 诊断模式加 CPU 明细
-    const cpu = jobSummaryLine({ id: 'd7', state: 'done' }, { wallMs: 11000, frozenMs: 0, cpuMs: 17700, mb: 122 });
-    assert.ok(cpu.includes('进程 CPU 17.7 s（122 MB → 145.1 ms/MB）'), cpu);
+    // 进程 CPU 与 Node CPU 分开报：后者才代表「我们自己的活」，ms/MB 也按它算。
+    // 老版本只有进程 CPU（含安卓渲染线程），把界面重绘也算进下载成本里，数字虚高。
+    const cpu = jobSummaryLine({ id: 'd7', state: 'done' }, { wallMs: 11000, frozenMs: 0, cpuMs: 17700, nodeMs: 8600, mb: 122, mbTotal: 122 });
+    assert.ok(cpu.includes('Node CPU 8.6 s / 进程 17.7 s（122 MB → 70.5 ms/MB）'), cpu);
+    // 取消/失败的任务：分母必须是「已下多少」，不能拿整份文件大小充数
+    const part = jobSummaryLine({ id: 'd10', state: 'cancelled' }, { wallMs: 18000, frozenMs: 0, cpuMs: 7600, nodeMs: 3200, mb: 36, mbTotal: 900 });
+    assert.ok(part.includes('已下 36 / 共 900 MB → 88.9 ms/MB'), part);
+    // 拿不到 Node 明细（非 Linux 平台）时退回进程数，不能出现 NaN
+    const noNode = jobSummaryLine({ id: 'd11', state: 'done' }, { wallMs: 1000, frozenMs: 0, cpuMs: 900, mb: 10 });
+    assert.ok(noNode.includes('Node CPU 0.9 s') && noNode.includes('90.0 ms/MB'), noNode);
     // 小于 1 MB 的条目不打 ms/MB（除零没意义）
-    const tiny = jobSummaryLine({ id: 'd8', state: 'done' }, { wallMs: 1000, frozenMs: 0, cpuMs: 500, mb: 0.3 });
-    assert.ok(tiny.includes('进程 CPU 0.5 s') && !tiny.includes('ms/MB'), tiny);
+    const tiny = jobSummaryLine({ id: 'd8', state: 'done' }, { wallMs: 1000, frozenMs: 0, cpuMs: 500, nodeMs: 400, mb: 0.3 });
+    assert.ok(tiny.includes('Node CPU 0.4 s') && !tiny.includes('ms/MB'), tiny);
     // 超长错误要截断，别让一行日志刷屏
     const long = jobSummaryLine({ id: 'd9', state: 'failed', error: 'x'.repeat(1000) }, { wallMs: 1, frozenMs: 0 });
     assert.ok(long.length < 400, `一行太长：${long.length}`);

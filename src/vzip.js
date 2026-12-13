@@ -15,6 +15,8 @@
  */
 
 const { warnOnce } = require('./warn');
+// 解码线程各自 require 一份本模块：凡是「启动就绪」类的日志都只让主线程打，避免刷屏
+const IN_MAIN_THREAD = (() => { try { return require('worker_threads').isMainThread; } catch { return true; } })();
 
 /** VZip 里到底是谁解的：光看 ms/MB 只能猜，这里直接记账 */
 const lzmaStats = { wasmChunks: 0, jsChunks: 0 };
@@ -66,9 +68,12 @@ function lzmaWasm() {
     if (typeof mod.initWasmSync === 'function') mod.initWasmSync();
     lzmaWasmMod = mod;
     lzmaWasmState = 1;
-    // 成功也要留一条：上一版就是因为只有失败有日志，才要靠「解压 170 ms/MB」反推走了哪条路
-    console.log('  LZMA 解码：lzma-wasm（wasm）就绪'
-      + (shim === 'patched' ? '（本机 Node 无 ICU，已为 TextDecoder 打忽略 fatal 的补丁）' : ''));
+    // 成功也要留一条：上一版就是因为只有失败有日志，才要靠「解压 170 ms/MB」反推走了哪条路。
+    // 只让主线程打：解码线程各自 require 一份本模块，诊断包里会出现两三条一模一样的「就绪」。
+    if (IN_MAIN_THREAD) {
+      console.log('  LZMA 解码：lzma-wasm（wasm）就绪'
+        + (shim === 'patched' ? '（本机 Node 无 ICU，已为 TextDecoder 打忽略 fatal 的补丁）' : ''));
+    }
   } catch (e) {
     lzmaWasmState = -1;
     warnOnce('lzma.wasm', 'lzma-wasm 不可用，LZMA 解压改用内置 JS 解码器', e);

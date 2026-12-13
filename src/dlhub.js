@@ -18,6 +18,7 @@ const { URL } = require('url');
 const configMod = require('./config');
 const { config, ensureDirs } = configMod;
 const guard = require('./guard');
+const { nodeCpuMs } = require('./threadstat');
 const { json, readBody } = require('./http-util');
 const safeEqual = guard.safeEqual;
 const videoUtil = require('./video');
@@ -108,7 +109,8 @@ function defaultProgress() {
  * 之前失败任务只打「failed：用时 X s」，真实原因只存在 job.log（界面上能看到，诊断包里没有），
  * 拿着诊断包只能看到「失败」两个字——2026-12-12 那个 1309 MB 的条目就是这么查不下去的。
  * @param {{id:string, state:string, error?:string}} job
- * @param {{wallMs:number, frozenMs:number, cpuMs?:number|null, mb?:number}} stat
+ * @param {{wallMs:number, frozenMs:number, cpuMs?:number|null, nodeMs?:number|null,
+ *          mb?:number, mbTotal?:number}} stat
  */
 function jobSummaryLine(job, stat) {
   const activeS = Math.max(0, stat.wallMs - stat.frozenMs) / 1000;
@@ -119,10 +121,34 @@ function jobSummaryLine(job, stat) {
     if (reason) line += `，原因：${reason}`;
   }
   if (stat.cpuMs != null) {
-    line += `，进程 CPU ${(stat.cpuMs / 1000).toFixed(1)} s`;
-    if (stat.mb > 1) line += `（${stat.mb.toFixed(0)} MB → ${(stat.cpuMs / stat.mb).toFixed(1)} ms/MB）`;
+    // 两个数分开报：Node 自己的线程 / 整个进程（后者含安卓渲染线程，界面动画也算在里面）。
+    // ms/MB 一律用 Node 的数和**实际下到的字节**：任务被取消时以前拿整份文件大小当分母，
+    // 900 MB 的文件下了 36 MB 就取消，也会报出一个「8.5 ms/MB」的假数字。
+    const mbNode = stat.nodeMs != null ? stat.nodeMs : stat.cpuMs;
+    line += `，Node CPU ${(mbNode / 1000).toFixed(1)} s / 进程 ${(stat.cpuMs / 1000).toFixed(1)} s`;
+    if (stat.mb > 1) {
+      const partial = stat.mbTotal > stat.mb * 1.05 ? `已下 ${stat.mb.toFixed(0)} / 共 ${stat.mbTotal.toFixed(0)} MB` : `${stat.mb.toFixed(0)} MB`;
+      line += `（${partial} → ${(mbNode / stat.mb).toFixed(1)} ms/MB）`;
+    }
   }
   return line;
+}
+
+/**
+ * 「界面上看得出来的东西」的指纹。客户端的任务卡只显示这些字段，
+ * 数字在最后一位抖一抖（速度 3.21→3.19 MB/s）用户根本分辨不出，却会让整个列表重排重绘。
+ * 改成指纹不变就不推：真机上排查发热时，线程明细里渲染线程长期 17%~28%，
+ * 而这段时间界面上其实什么都没变，纯属每 400 ms 白重绘一次。
+ */
+function visibleSignature(snap) {
+  return snap.jobs.map((j) => {
+    const p = j.progress || {};
+    const spd = Math.round((Number(p.speed) || 0) / 102400);        // 100 KB/s 一档
+    const eta = Math.round((Number(p.eta) || 0) / 5);               // 5 s 一档
+    return `${j.id}:${j.state}:${p.percent == null ? '' : p.percent}`
+      + `:${p.dlPercent == null ? '' : p.dlPercent}:${p.packPercent == null ? '' : p.packPercent}`
+      + `:${spd}:${eta}:${p.paused ? 1 : 0}:${(j.log || []).length}:${j.error ? 1 : 0}`;
+  }).join('|');
 }
 
 function createHub(opts = {}) {
@@ -178,10 +204,18 @@ function createHub(opts = {}) {
     return { maxConcurrent, running, jobs: list().map((j) => view(j, { logs: true })) };
   }
 
-  function sseFlush() {
+  let lastSig = '';
+
+  function sseFlush(force) {
     if (!sseSubs.size) return;
+    let snap;
+    try { snap = snapshot(); } catch { return; }
+    const sig = visibleSignature(snap);
+    // 状态没变就不写：但新订阅者（或刚重连）必须立刻拿到一份完整快照
+    if (!force && sig === lastSig) return;
+    lastSig = sig;
     let payload;
-    try { payload = `data: ${JSON.stringify(snapshot())}\n\n`; } catch { return; }
+    try { payload = `data: ${JSON.stringify(snap)}\n\n`; } catch { return; }
     for (const res of sseSubs) {
       try {
         // 客户端已经断开（EPIPE）就顺手摘掉，别一直往上写
@@ -199,7 +233,7 @@ function createHub(opts = {}) {
     if (sseTimer) return;
     sseTimer = setTimeout(() => {
       sseTimer = null;
-      sseFlush();
+      sseFlush(false);
       if (running && sseSubs.size) notifySse();
     }, 400);
     if (sseTimer.unref) sseTimer.unref();
@@ -207,6 +241,8 @@ function createHub(opts = {}) {
 
   function subscribe(res) {
     sseSubs.add(res);
+    // 新订阅者（含断线重连）先补一份完整快照，否则指纹相同会一直不推，界面空着
+    try { sseFlush(true); } catch { /* ignore */ }
     notifySse();
   }
 
@@ -410,6 +446,7 @@ function createHub(opts = {}) {
     job.startedAt = job.startedAt || Date.now();
     job.error = null;
     const cpu0 = process.cpuUsage();
+    const cpuNode0 = nodeCpuMs();
     // 计时走单调时钟：任务跨越系统校时/用户改时间时，「用时」不能被墙钟跳变污染
     const clock = require('./clock');
     const t0 = clock.nowMs();
@@ -449,11 +486,17 @@ function createHub(opts = {}) {
         // 而进程 CPU 只有 29.3 s——中间 13 分钟进程根本没被调度
         const frozenMs = require('./freeze').frozenBetween(t0, clock.nowMs());
         job.frozenMs = frozenMs;
-        const stat = { wallMs, frozenMs, cpuMs: null, mb: 0 };
+        const stat = { wallMs, frozenMs, cpuMs: null, nodeMs: null, mb: 0, mbTotal: 0 };
         if (diag.verbose()) {
           const d = process.cpuUsage(cpu0);
           stat.cpuMs = (d.user + d.system) / 1000;
-          stat.mb = (job.progress && job.progress.total ? job.progress.total : 0) / 1048576;
+          try { stat.nodeMs = Math.max(0, nodeCpuMs() - cpuNode0); } catch { stat.nodeMs = null; }
+          // 分母用实际下到的字节：取消/失败时分子分母都要是同一段活
+          const p = job.progress || {};
+          const done = Number(p.bytes) || 0;
+          const total = Number(p.total) || 0;
+          stat.mb = (done > 0 ? done : total) / 1048576;
+          stat.mbTotal = total / 1048576;
         }
         console.log(jobSummaryLine(job, stat));
         // 失败任务的最后几行是「到底卡在哪」的唯一线索，诊断包里必须有；
@@ -1157,5 +1200,6 @@ async function ensureHub({ port = DEFAULT_PORT, logger = (/** @type {string} */ 
 module.exports = {
   DEFAULT_PORT,
   jobSummaryLine,
+  visibleSignature,
   createHub, createServer, ensureHub, pingHub, hubJson, setUiToken,
 };

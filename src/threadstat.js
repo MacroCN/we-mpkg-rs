@@ -300,5 +300,28 @@ function snapshot() {
   return { total: s.total, rows: s.rows.slice(0, 10), threads: s.rows.length };
 }
 
+/**
+ * 「Node 自己烧了多少 CPU」的累计毫秒（单调递增，取两次差值即区间用量）。
+ *
+ * 为什么不能用 process.cpuUsage()：那读的是 /proc/self/stat，是**整个进程**所有线程之和。
+ * nodejs-mobile 里 Node 只是这个进程的一部分，同进程还跑着 Android 主线程和 RenderThread
+ * —— 界面上一个转圈动画或一次玻璃模糊重绘，都会被算进「下载用了多少 CPU」。
+ * 诊断包实测就撞到过：一个 65 MB 的任务报「收包 34.3 s（532 ms/MB）」，
+ * 而同一窗口线程明细里 Node 各线程加起来只有 20%~25%，其余全是渲染线程的账。
+ * 按线程清单只累加 Node 侧线程（v8 平台线程 / worker / decode / 桌面版主线程），
+ * 才能回答「这段活到底是不是 Node 干的」。
+ */
+function nodeCpuMs() {
+  const cur = readThreads();
+  let ticks = 0;
+  for (const [, t] of cur) {
+    // 桌面 Node 的主线程 tid === pid、comm 是 node，它也算 Node 的账；
+    // 安卓进程主线程是 Android UI（comm 是包名），不算。
+    if (t.name === 'v8' || t.name === 'worker' || t.name === 'decode' || /^V8 /.test(t.name)) ticks += t.ticks;
+    else if (t.isMain && /^node(-main)?$/.test(t.name)) ticks += t.ticks;
+  }
+  return (ticks / USER_HZ) * 1000;
+}
+
 module.exports = {
-  formatLag, start, stop, sample, snapshot, siblings };
+  formatLag, start, stop, sample, snapshot, siblings, nodeCpuMs };
