@@ -40,7 +40,7 @@ function defaultWorkers() {
   return Math.max(2, Math.min(3, Math.floor(cores / 2)));
 }
 
-const stats = { ok: 0, fail: 0, timeout: 0, spawnError: null, workers: 0, want: 0 };
+const stats = { ok: 0, fail: 0, timeout: 0, spawnError: null, workers: 0, want: 0, workerHeapMb: 0 };
 
 let shuttingDown = false; // 主动终止（进程退出/测试清理）时不要报错
 let started = false;      // 是否已经尝试过起线程
@@ -306,6 +306,7 @@ function onMessage(slot, m) {
 
   if (m.type === 'done') {
     stats.ok += 1;
+    if (m.wheap) stats.workerHeapMb = Number(m.wheap) || 0;
     slot.done += 1;
     respawnAttempts = 0; // 能正常出结果就算恢复健康，下次掉线重新从 5 s 起算
     // 回传缓冲的拷贝也在主线程上：一起记进 mainMs，日志才对得上
@@ -412,6 +413,9 @@ function decodeChunk(enc, key, sha, outBuf, transferIn) {
   return new Promise((resolve, reject) => submit(msg, resolve, reject));
 }
 
+/** 解码线程自报的堆占用（MB），0 表示没拿到 */
+function workerHeap() { return stats.workerHeapMb || 0; }
+
 /** 快照：不触发起线程（GET /api/settings 会调用它） */
 function snapshot() {
   return {
@@ -439,7 +443,7 @@ function shutdown() {
 }
 
 module.exports = {
-  available, decodeVzip, decodeChunk, snapshot, shutdown, WORKER_FILE,
+  available, decodeVzip, decodeChunk, snapshot, shutdown, workerHeap, WORKER_FILE,
   __respawnDelay: respawnDelay,
   /** 测试用：按「崩溃」路径丢掉一条线程（不带 dying 标记），验证自愈 */
   __testCrashOne() {

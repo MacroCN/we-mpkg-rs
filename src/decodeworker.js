@@ -141,6 +141,9 @@ async function handle(msg) {
       isVzip: kind === 'vzip',
       sha1,
       pooled: reused,
+      // 解码线程自己那个 isolate 的堆：worker 的 GC 也跑在同一组 V8 平台线程上，
+      // 主线程的 perf_hooks 看不到它，只能让它自己报。
+      wheap: Math.round(process.memoryUsage().heapUsed / 1048576),
       ms: { aes: t1 - t0, unzip: t2 - t1, sha: t3 - t2, total: t3 - t0 },
     }, [out, out ? null : plain, reuseIn]);
   } catch (e) {

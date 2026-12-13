@@ -82,15 +82,18 @@ const SELF_TID = (() => {
 let baselineTids = null;
 let inventoryLogged = false;
 /** GC 计数：V8 平台线程烧的 CPU 主要就是这件事，直接量出来省得猜 */
-const gcStats = { minor: 0, major: 0, ms: 0 };
+const gcStats = { minor: 0, step: 0, major: 0, ms: 0 };
 
 try {
   const { PerformanceObserver } = require('perf_hooks');
   const obs = new PerformanceObserver((list) => {
     for (const e of list.getEntries()) {
       const kind = (e.detail && e.detail.kind) !== undefined ? e.detail.kind : e.kind;
+      // 4 是「增量标记的一步」，不是一整个全量 GC；分开计数才知道 V8 是
+      // 「偶尔做一次全量」还是「一直在标记」。混在一起会误判成 60 次全量。
       if (kind === 1) gcStats.minor += 1;          // Scavenge（新生代）
-      else if (kind === 2 || kind === 4) gcStats.major += 1; // Mark-Sweep / 增量标记
+      else if (kind === 4) gcStats.step += 1;      // 增量标记步
+      else if (kind === 2) gcStats.major += 1;     // Mark-Compact（全量）
       gcStats.ms += Number(e.duration) || 0;
     }
   });
@@ -199,9 +202,9 @@ function tick() {
     // GC 与内存一起报：V8 平台线程的 CPU 基本都花在 GC 上（频繁分配 1 MB 分块时尤其明显），
     // 光看线程名分不清是「我们的活」还是「回收垃圾」，把次数和耗时直接摆出来
     let gc = '';
-    if (gcStats.minor || gcStats.major || gcStats.ms >= 1) {
-      gc = `；GC 新生代 ${gcStats.minor} 次 / 全量 ${gcStats.major} 次，共 ${(gcStats.ms / 1000).toFixed(1)} s`;
-      gcStats.minor = 0; gcStats.major = 0; gcStats.ms = 0;
+    if (gcStats.minor || gcStats.major || gcStats.step || gcStats.ms >= 1) {
+      gc = `；GC 新生代 ${gcStats.minor} 次 / 标记步 ${gcStats.step} / 全量 ${gcStats.major} 次，共 ${(gcStats.ms / 1000).toFixed(1)} s`;
+      gcStats.minor = 0; gcStats.step = 0; gcStats.major = 0; gcStats.ms = 0;
     }
     let mem = '';
     try {
@@ -214,6 +217,15 @@ function tick() {
       if (sp) {
         mem += ` / 新空间 ${(sp.space_size / 1048576).toFixed(1)} MB（已用 ${(sp.space_used_size / 1048576).toFixed(1)}）`;
       }
+      // 堆上限与 malloced：上限小的话「堆用到一半」就会一直标记，光看 used 看不出来
+      const hs = v8.getHeapStatistics();
+      mem += ` / 上限 ${(hs.heap_size_limit / 1048576).toFixed(0)} MB`;
+      let wh = '';
+      try {
+        const wp = require('./decodepool').workerHeap();
+        if (wp) wh = ` / 解码线程堆 ${wp} MB`;
+      } catch { /* ignore */ }
+      mem += wh;
     } catch { /* ignore */ }
     console.log(`  CPU 线程：${top}（合计 ${s.total}%${extra}${gc}${mem}）`);
   }
