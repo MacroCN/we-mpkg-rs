@@ -21,6 +21,7 @@ const cdn = require('./cdn');
 const logsafe = require('./logsafe');
 const { writeJsonAtomic } = require('./atomic-file');
 const { warnOnce } = require('./warn');
+const mstats = require('./mstats');
 
 const APP_ID = 431960;
 const DEPOT_ID = 431960;
@@ -499,7 +500,12 @@ async function downloadFileResumable(client, fileManifest, target, opts = {}) {
       savePending = true;
       saveTimer = setTimeout(() => {
         savePending = false;
-        writePart().catch((e) => {
+        const tS = mstats.mark();
+        // 断点状态里有几百个块偏移，400 ms 一次序列化+落盘也要计入主线程账
+        const pWrite = writePart();
+        if (pWrite && typeof pWrite.then === 'function') pWrite.then(() => mstats.add('save', tS), () => mstats.add('save', tS));
+        else mstats.add('save', tS);
+        pWrite.catch((e) => {
           warnOnce('steam.part.save', '下载断点写入失败，进程被杀后可能需要重下', e);
         });
       }, 400);
@@ -556,6 +562,7 @@ async function downloadFileResumable(client, fileManifest, target, opts = {}) {
       }
       let written = 0;
       const next = () => {
+        const tW = mstats.mark();
         fs.write(fd, buf, written, buf.length - written, Number(c.offset) + written, (err, n) => {
           if (err) { giveBack(buf); return reject(err); }
           if (!n) { giveBack(buf); return reject(new Error('分块写入 0 字节')); }
@@ -564,6 +571,8 @@ async function downloadFileResumable(client, fileManifest, target, opts = {}) {
           giveBack(buf);
           resolve();
         });
+        // 只记「提交写请求」的同步开销：等磁盘的时间不是 CPU，别混进来
+        mstats.add('write', tW);
       };
       next();
     });

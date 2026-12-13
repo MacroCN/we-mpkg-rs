@@ -5143,6 +5143,21 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     assert.ok(before.fmt && typeof before.fmt.vzstd === 'number' && typeof before.fmt.vzip === 'number');
   });
 
+  await testAsync('主线程分项：按 ms/MB 列开销，没采样的项不打印', async () => {
+    const chunkfetch = require('../src/chunkfetch');
+    const mstats = require('../src/mstats');
+    mstats.reset();
+    assert.strictEqual(chunkfetch.__mainThreadNote(64), '', '没有采样时不该多打一屏空行');
+
+    mstats.add('recvCopy', 64);   // 64 秒 / 64 MB → 1000 ms/MB
+    mstats.add('write', 6.4);     // 100 ms/MB
+    const line = chunkfetch.__mainThreadNote(64);
+    assert.ok(line.includes('主线程分项（ms/MB）'), line);
+    assert.ok(/收包拷贝 \d+\.\d/.test(line), line);
+    assert.ok(!line.includes('推送'), '没采样到的项不该出现：' + line);
+    mstats.reset();
+  });
+
   await testAsync('VZip（LZMA）分块：自建解码器与 steam-user 的结果逐字节一致', async () => {
     const chunkfetch = require('../src/chunkfetch');
     const raw = Buffer.concat([Buffer.from(Array.from({ length: 200000 }, (_, i) => (i * 37) % 251)),

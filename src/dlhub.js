@@ -19,6 +19,7 @@ const configMod = require('./config');
 const { config, ensureDirs } = configMod;
 const guard = require('./guard');
 const { nodeCpuMs, cpuMark, cpuSince } = require('./threadstat');
+const mstats = require('./mstats');
 const { json, readBody } = require('./http-util');
 const safeEqual = guard.safeEqual;
 const videoUtil = require('./video');
@@ -222,6 +223,7 @@ function createHub(opts = {}) {
 
   function sseFlush(force) {
     if (!sseSubs.size) return;
+    const tSse = mstats.mark();
     let snap;
     try { snap = snapshot(); } catch { return; }
     const sig = visibleSignature(snap);
@@ -230,6 +232,7 @@ function createHub(opts = {}) {
     lastSig = sig;
     let payload;
     try { payload = `data: ${JSON.stringify(snap)}\n\n`; } catch { return; }
+    mstats.add('sse', tSse);
     for (const res of sseSubs) {
       try {
         // 客户端已经断开（EPIPE）就顺手摘掉，别一直往上写
@@ -345,6 +348,7 @@ function createHub(opts = {}) {
 
     return (p) => {
       if (!p || typeof p !== 'object') return;
+      const tProg = mstats.mark();
       const now = Date.now();
       const raw = p.phase || job.progress.phase;
       const kind = raw === 'download' ? 'download' : (raw === 'done' ? 'done' : 'packing');
@@ -477,6 +481,7 @@ function createHub(opts = {}) {
       };
       job.progressAt = now;
       notifySse(); // 有 SSE 订阅者时按 400ms 节流推进度，没有订阅者时什么都不做
+      mstats.add('progress', tProg);   // 进度记账本身的 CPU（主线程账里的一项）
     };
   }
 

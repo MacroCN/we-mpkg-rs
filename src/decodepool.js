@@ -24,6 +24,7 @@
 const os = require('os');
 const path = require('path');
 const { warnOnce } = require('./warn');
+const mstats = require('./mstats');
 
 const hr = () => Number(process.hrtime.bigint()) / 1e6;
 
@@ -250,8 +251,10 @@ function dispatch(slot, job) {
       if (v && v.buffer && !v.buffer.detached && v.byteOffset === 0 && v.byteLength === v.buffer.byteLength) transfer.push(v.buffer);
     }
     // 复用缓冲交出去后主线程这边就是 detached 状态，用不了也不该用（用完由线程还回来）
+    const tSer = mstats.mark();
     if (transfer.length) slot.w.postMessage(job.msg, transfer);
     else slot.w.postMessage(job.msg);
+    mstats.add('ipc', tSer);
     // 主线程上真正同步花掉的时间：结构化克隆的拷贝，记在任务的 mainMs 上
     job.ipcMs = (job.ipcMs || 0) + (hr() - t0);
   } catch (e) {

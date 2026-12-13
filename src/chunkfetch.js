@@ -198,6 +198,11 @@ function releaseDecoded(buf) {
   giveDecBuf(buf);
 }
 
+// 主线程收包明细：拷进预分配缓冲花多少、线程收发花多少。
+// 主线程剩的那几十毫秒一直没人认领，只能按「拷贝 / 收发 / 解密 / 解压」逐项量出来。
+const mstats = require('./mstats');
+const recvStats = { events: 0 };
+
 // ---- 收包 ----
 /**
  * 取一个分块的密文。只做网络 I/O，不做解密解压。
@@ -299,16 +304,25 @@ function fetchEncrypted({ depotID, sha, server, token = '', idleTimeoutMs = IDLE
     const done = (err, buf) => {
       if (settled) return;
       settled = true;
-      if (timer) { clearTimeout(timer); timer = null; }
+      if (timer) { clearInterval(timer); timer = null; }
       if (err) reject(err); else resolve(buf);
     };
     let req = null;
+    // 每块 1 MB、TLS 记录 16 KB，data 事件能到 60~70 次；每次都 clearTimeout+setTimeout
+    // 等于一块要重排几十次定时器。改成「上次活动时间 + 一个秒级巡检」：
+    // 定时器只按 1 s 重复触发，绝大多数触发只看一眼时间戳就返回。
+    let lastAct = Date.now();
     const arm = () => {
-      if (timer) clearTimeout(timer);
-      timer = setTimeout(() => {
+      lastAct = Date.now();
+      if (timer || settled) return;
+      timer = setInterval(() => {
+        if (settled) { clearInterval(timer); timer = null; return; }
+        if (Date.now() - lastAct < idleTimeoutMs) return;
+        clearInterval(timer); timer = null;
         done(new Error('Request timed out'));
         try { if (req) req.destroy(); } catch { /* ignore */ }
-      }, idleTimeoutMs);
+      }, 1000);
+      if (timer && typeof timer.unref === 'function') timer.unref();
     };
     try {
       // family 见 netpref.js：安卓 VPN/加速器里 IPv6 常被黑洞，
@@ -319,6 +333,9 @@ function fetchEncrypted({ depotID, sha, server, token = '', idleTimeoutMs = IDLE
         path,
         method: 'GET',
         agent: secure ? keepAliveHttps : keepAliveHttp,
+        // TLS 记录 16 KB，默认水位下 1 MB 要回调 60 多次、每次都进一次 JS。
+        // 抬高读水位把「多次小回调」合并成「几次大回调」，纯主线程省的。
+        highWaterMark: 256 * 1024,
         headers: {
           Host: vhost,
           Accept: 'text/html,*/*;q=0.9',
@@ -344,11 +361,13 @@ function fetchEncrypted({ depotID, sha, server, token = '', idleTimeoutMs = IDLE
         arm();
         stream.on('data', (c) => {
           arm();
+          const tIn = mstats.mark();
           let buf = c;
           if (typeof c === 'string') buf = Buffer.from(c, 'binary'); // 正常不会走到：没有 setEncoding
           if (out && off + buf.length <= out.length) {
             buf.copy(out, off);
             off += buf.length;
+            if (tIn) { mstats.add('recvCopy', tIn); recvStats.events += 1; }
             return;
           }
           if (out) {
@@ -523,7 +542,7 @@ async function fetchAndDecode(client, { appID, depotID, sha, server, timeoutMs =
 
 // 解码开销统计：每 64 MB 往日志里落一行，诊断包里能直接对比改前改后
 // （用 64 MB 而不是 512 MB：真机上一个 3 GB 的条目卡住时，要能马上看到数）
-const decStats = { bytes: 0, ms: 0, chunks: 0, aesMs: 0, zstdMs: 0, shaMs: 0, offMs: 0, wallStartAt: 0, cpuMark: null, cpuBill: null };
+const decStats = { bytes: 0, ms: 0, chunks: 0, aesMs: 0, zstdMs: 0, shaMs: 0, ipcMs: 0, offMs: 0, wallStartAt: 0, cpuMark: null, cpuBill: null };
 // 分块压缩格式分布：VZstd（wasm zstd）与 VZip（LZMA）的耗时差一个数量级，必须分开记
 const fmtStats = { vzstd: 0, vzip: 0, other: 0 };
 // VZip 里到底是谁解的：wasm / 内置 JS / 解码线程（vzip.js 与 decodepool.js 各自记账）
@@ -643,6 +662,22 @@ function poolOk() {
   } catch { return 0; }
 }
 
+/**
+ * 主线程开销分项：主线程账只有总额时，优化全靠猜；这里把收包拷贝/线程收发/
+ * 落盘/断点保存/进度推送拆成 ms/MB。没有采样的项不打印（避免一屏全 0.0）。
+ * @param {number} mb 本窗口的 MB 数
+ */
+function mainThreadNote(mb) {
+  const m = mstats.snapshot();
+  /** @type {Array<[string, number]>} */
+  const rows = [
+    ['收包拷贝', m.recvCopy], ['线程收发', m.ipc], ['落盘', m.write],
+    ['断点保存', m.save], ['进度', m.progress], ['推送', m.sse],
+  ];
+  const parts = rows.filter(([, v]) => v > 0).map(([k, v]) => `${k} ${(v / mb).toFixed(1)}`);
+  return parts.length ? `\n  主线程分项（ms/MB）：${parts.join(' / ')}` : '';
+}
+
 function noteDecode(bytes, ms, stages = {}) {
   if (!decStats.wallStartAt) {
     decStats.wallStartAt = clock.nowMs();
@@ -655,6 +690,7 @@ function noteDecode(bytes, ms, stages = {}) {
   decStats.aesMs += stages.aes || 0;
   decStats.zstdMs += stages.zstd || 0;
   decStats.shaMs += stages.sha || 0;
+  decStats.ipcMs += stages.ipc || 0;
   decStats.offMs += stages.offMain || 0;
   if (decStats.bytes < DEC_LOG_BYTES) return;
   // 统计照常累加（/api 与测试要用），但拼字符串+打印只在诊断模式/开发构建下做：
@@ -670,7 +706,9 @@ function noteDecode(bytes, ms, stages = {}) {
   console.log(`  分块解码：${decStats.chunks} 块 / ${mb.toFixed(0)} MB`
     + `（VZstd ${fmtStats.vzstd} / VZip ${fmtStats.vzip} / 其它 ${fmtStats.other}），`
     + `主线程占用 ${(decStats.ms / 1000).toFixed(1)} s（${(decStats.ms / mb).toFixed(1)} ms/MB：`
-    + `解密 ${per(decStats.aesMs)} / 解压 ${per(decStats.zstdMs)} / sha1 ${per(decStats.shaMs)}）`
+    + `解密 ${per(decStats.aesMs)} / 解压 ${per(decStats.zstdMs)} / sha1 ${per(decStats.shaMs)}`
+    + `）`
+    + mainThreadNote(mb)
     + (decStats.offMs > 0
       ? `\n  解码线程：${(decStats.offMs / 1000).toFixed(1)} s（${per(decStats.offMs)} ms/MB，不在主线程）`
       : '')
@@ -720,7 +758,10 @@ function resetDecStats() {
   decStats.aesMs = 0;
   decStats.zstdMs = 0;
   decStats.shaMs = 0;
+  decStats.ipcMs = 0;
   decStats.offMs = 0;
+  recvStats.events = 0;
+  mstats.reset();
   decStats.wallStartAt = 0;
   decStats.cpuMark = null;
   decStats.cpuBill = null;
@@ -888,4 +929,5 @@ module.exports = {
   __localIface: localIface,
   __isTunnelIface: isTunnelIface,
   __resetDirectProbe: () => directProbed.clear(),
+  __mainThreadNote: (mb) => mainThreadNote(mb),
 };
