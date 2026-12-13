@@ -6126,6 +6126,14 @@ test('saveToken replace：换账号不继承旧账号名', () => {
       bill: { main: 5600, decode: 3000, platform: 4200, worker: 1300, nodeMs: 14100, totalMs: 19800, other: 5700 },
     });
     assert.ok(billed.includes('已下' ) === false && billed.includes('Node CPU 14.1 s（主线程 5.6 / 解码 3.0 / V8 平台 4.2 / worker 1.3 s）'), billed);
+    // 下载 / 打包分阶段：只报总时长的话，「下载很快却觉得慢」永远查不到打包头上
+    const phased = jobSummaryLine({ id: 'd13', state: 'done', phaseMs: { download: 8100, packing: 24900 } },
+      { wallMs: 33000, frozenMs: 0, cpuMs: 16600, nodeMs: 12400, mb: 267, mbTotal: 267 });
+    assert.ok(phased.includes('（下载 8 s / 打包 25 s）'), phased);
+    // 两个阶段都不到 1 s 时不啰嗦
+    assert.ok(!jobSummaryLine({ id: 'd14', state: 'done', phaseMs: { download: 200, packing: 100 } },
+      { wallMs: 1000, frozenMs: 0 }).includes('打包'));
+
     // 拿不到 Node 明细（非 Linux 平台）时退回进程数，不能出现 NaN
     const noNode = jobSummaryLine({ id: 'd11', state: 'done' }, { wallMs: 1000, frozenMs: 0, cpuMs: 900, mb: 10 });
     assert.ok(noNode.includes('Node CPU 0.9 s') && noNode.includes('90.0 ms/MB'), noNode);

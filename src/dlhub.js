@@ -108,7 +108,7 @@ function defaultProgress() {
  *
  * 之前失败任务只打「failed：用时 X s」，真实原因只存在 job.log（界面上能看到，诊断包里没有），
  * 拿着诊断包只能看到「失败」两个字——2026-12-12 那个 1309 MB 的条目就是这么查不下去的。
- * @param {{id:string, state:string, error?:string}} job
+ * @param {{id:string, state:string, error?:string, phaseMs?:Record<string,number>}} job
  * @param {{wallMs:number, frozenMs:number, cpuMs?:number|null, nodeMs?:number|null,
  *          mb?:number, mbTotal?:number, bill?:object|null}} stat
  */
@@ -116,6 +116,12 @@ function jobSummaryLine(job, stat) {
   const activeS = Math.max(0, stat.wallMs - stat.frozenMs) / 1000;
   let line = `  [job ${job.id}] ${job.state}：用时 ${activeS.toFixed(0)} s`;
   if (stat.frozenMs >= 1000) line += `（另有 ${(stat.frozenMs / 1000).toFixed(0)} s 系统冻结已扣除）`;
+  // 下载 / 打包各占多久：只报总时长的话，「下载很快却觉得慢」永远查不到打包头上
+  if (job.phaseMs && (job.phaseMs.download >= 1000 || job.phaseMs.packing >= 1000)) {
+    const d = (job.phaseMs.download || 0) / 1000;
+    const p = (job.phaseMs.packing || 0) / 1000;
+    line += `（下载 ${d.toFixed(0)} s / 打包 ${p.toFixed(0)} s）`;
+  }
   if (job.state !== 'done') {
     const reason = String(job.error || '').replace(/\s+/g, ' ').trim().slice(0, 300);
     if (reason) line += `，原因：${reason}`;
@@ -411,6 +417,17 @@ function createHub(opts = {}) {
         }
       }
 
+      // 阶段耗时：任务结束时能直接说「下载 8 s / 打包 25 s」，
+      // 否则只看总时长永远分不清是网络慢还是 ffmpeg 慢（267 MB 条目就有过 34 s 里 25 s 在打包）
+      const at = now;
+      const prevAt = job.phaseAt;
+      if (prevAt && job.phaseLast) {
+        job.phaseMs = job.phaseMs || {};
+        job.phaseMs[job.phaseLast] = (job.phaseMs[job.phaseLast] || 0) + (at - prevAt);
+      }
+      job.phaseAt = at;
+      job.phaseLast = kind;
+
       const percent = kind === 'done' ? 100 : Math.round(kind === 'download' ? dlPercent : packPercent);
       const eta = kind === 'download' && speed > 1024 && dlTotal > dlBytes
         ? Math.round((dlTotal - dlBytes) / speed) : null;
@@ -484,6 +501,12 @@ function createHub(opts = {}) {
       // 正式版只留「用时」（排障要知道一个条目多久跑完），CPU 明细属于采样日志，仅在诊断模式打。
       try {
         const wallMs = clock.nowMs() - t0;
+        // 收尾时把「最后一小段」也记进阶段账，否则总数永远比用时少一截
+        if (job.phaseAt && job.phaseLast) {
+          job.phaseMs = job.phaseMs || {};
+          job.phaseMs[job.phaseLast] = (job.phaseMs[job.phaseLast] || 0) + Math.max(0, Date.now() - job.phaseAt);
+          job.phaseAt = 0;
+        }
         // 后台被系统冻结的那段不该算进「用时」：诊断包里出现过 267 MB 任务「用时 847 s」，
         // 而进程 CPU 只有 29.3 s——中间 13 分钟进程根本没被调度
         const frozenMs = require('./freeze').frozenBetween(t0, clock.nowMs());

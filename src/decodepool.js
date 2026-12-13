@@ -252,6 +252,13 @@ function dispatch(slot, job) {
   }
 }
 
+/** 把线程转移回来的 Uint8Array 包成 Buffer 视图（不复制字节） */
+function wrapBuf(v) {
+  if (!v) return null;
+  if (Buffer.isBuffer(v)) return v;
+  try { return Buffer.from(v.buffer, v.byteOffset || 0, v.byteLength); } catch { return Buffer.from(v); }
+}
+
 /**
  * @param {any} slot
  * @param {WorkerReply} m
@@ -283,8 +290,10 @@ function onMessage(slot, m) {
     respawnAttempts = 0; // 能正常出结果就算恢复健康，下次掉线重新从 5 s 起算
     // 回传缓冲的拷贝也在主线程上：一起记进 mainMs，日志才对得上
     const tc = hr();
-    const out = m.out ? Buffer.from(m.out) : null;
-    const plain = m.plain ? Buffer.from(m.plain) : null;
+    // 线程那边是转移过来的（零拷贝）：这里再 Buffer.from 一次又变回拷贝，
+    // 1 MB/块 × 每秒几十块就是主线程 GC 的主要来源。只包视图，不复制。
+    const out = wrapBuf(m.out);
+    const plain = wrapBuf(m.plain);
     const cloneMs = hr() - tc;
     // 显式标成 DecodeResult：字段增减、改名都会被 tsc 点出来
     // （3.2.27 就是在这里漏了 kind，导致「VZstd / VZip / 其它」永远显示三个 0）

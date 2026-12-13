@@ -28,6 +28,25 @@ const vzstd = require('./vzstd');
 
 const hr = () => Number(process.hrtime.bigint()) / 1e6;
 
+/**
+ * 回传结果是整个进程里最热的拷贝：每块 1 MB，36 MB/s 的下载速度下就是每秒几十 MB
+ * 的临时内存，主线程的 GC 全被这些垃圾喂饱了（诊断包里 V8 平台线程占 Node CPU 的 46%）。
+ * 独占的 ArrayBuffer 直接转移（零拷贝）；小 buffer（来自 Node 的 8 KB 池）不能转移，
+ * 退回普通拷贝 —— 不能因为省一次拷贝把整条解码链弄挂。
+ */
+function postTransfer(msg, bufs) {
+  const list = [];
+  for (const b of bufs) {
+    if (!b || !b.buffer) continue;
+    if (b.buffer.detached) continue;
+    // 只有「视图恰好覆盖整个 ArrayBuffer」才能转移，否则会带走别的数据
+    if (b.byteOffset === 0 && b.byteLength === b.buffer.byteLength) list.push(b.buffer);
+  }
+  if (!list.length) { parentPort.postMessage(msg); return; }
+  try { parentPort.postMessage(msg, list); }
+  catch { parentPort.postMessage(msg); }
+}
+
 /** 预热：把 wasm 模块在第一条任务之前就载好，避免第一块多花几十毫秒 */
 vzip.lzmaWasm();
 vzstd.warm();
@@ -62,7 +81,11 @@ async function handle(msg) {
   }
   const { id } = msg;
   try {
-    const enc = Buffer.from(msg.buf);
+    // 结构化克隆已经把字节复制进来了，这里再做一次 Buffer.from 就是第三次拷贝。
+    // 直接包一层零拷贝视图（克隆出来的都是独占 ArrayBuffer，偏移 0）。
+    const src = msg.buf;
+    const enc = Buffer.isBuffer(src) ? src
+      : Buffer.from(src.buffer, src.byteOffset || 0, src.byteLength);
     const key = Buffer.from(msg.key || []);
     const t0 = hr();
     const plain = key.length ? SteamCrypto.symmetricDecrypt(enc, key) : enc;
@@ -90,7 +113,7 @@ async function handle(msg) {
     const sha1 = out && msg.sha ? crypto.createHash('sha1').update(out).digest('hex') : '';
     const t3 = hr();
 
-    parentPort.postMessage({
+    postTransfer({
       type: 'done',
       id,
       out,
@@ -99,7 +122,7 @@ async function handle(msg) {
       isVzip: kind === 'vzip',
       sha1,
       ms: { aes: t1 - t0, unzip: t2 - t1, sha: t3 - t2, total: t3 - t0 },
-    });
+    }, [out, out ? null : plain]);
   } catch (e) {
     parentPort.postMessage({
       type: 'fail',
