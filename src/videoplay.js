@@ -996,7 +996,9 @@ async function openSession(id) {
       if (s.complete) {
         // 先做容器自检：样本表不自洽的缓存不能当可播源，顺手触发一次修块
         inspectCache(s).catch(() => {});
-        if (shouldVerifyComplete(s)) bgVerify(s);
+        // 校验是后台活，出错绝不能冒到播放链路上（beta.44 就是这里炸了个 ReferenceError，
+        // 变成一条「未处理的 Promise 拒绝」，顺带把记账也跳过了）
+        if (shouldVerifyComplete(s)) bgVerify(s).catch(() => {});
       }
       return s;
     })
@@ -1743,7 +1745,9 @@ async function bgVerify(s) {
   if (s.verifying) return;
   s.verifying = true;
   let sawBad = false;
-  let finished = false;
+  let aborted = false;
+  const t0 = Date.now();
+  let bytes = 0;
   try {
     // 走全局闸门：6 个会话同时开 6 份校验，等于把整个文件 sha1 六遍叠在播放上，
     // 手机端就是「后台很忙但界面在等」的那种烫。排队后总时长略长，峰值降到一份。
@@ -1756,7 +1760,7 @@ async function bgVerify(s) {
         if (s.verified.has(key) || !s.done.has(key)) continue;
         let buf;
         try { buf = await readAt(s, c.offset, c.size); } catch { aborted = true; return; }
-        if (buf.length === c.size && sha1Of(buf) === c.sha) { s.verified.add(key); continue; }
+        if (buf.length === c.size && sha1Of(buf) === c.sha) { s.verified.add(key); bytes += c.size; continue; }
         sawBad = true;
         // 坏块：撤销 done，重新排队；这时 complete 也要退回去，UI 才显示「后台缓存中」
         s.done.delete(key);
@@ -1778,6 +1782,12 @@ async function bgVerify(s) {
   } else if (sawBad) {
     s.verifyStamp = '';
     writeMetaNow(s);
+  }
+  // 这条账要能看见：整份 sha 是在主线程上逐块算的，110 MB 大约 1~1.5 s CPU，
+  // 只该出现一次（有 verifyStamp 之后不再跑）。日志里反复出现就说明标记没写住。
+  if (bytes > 0 && s.log) {
+    s.log(`整份校验：${(bytes / 1048576).toFixed(1)} MB / ${Date.now() - t0} ms`
+      + `${sawBad ? '（发现坏块，已重新排队）' : '（已记账，下次不再重算）'}`);
   }
 }
 
@@ -2447,6 +2457,8 @@ module.exports = {
   _takeJob: takeJob, _makeJob: makeJob,
   // 测试用：「整份 sha 验过没有」的判定（有标记就别每次开播重算 110 MB）
   _shouldVerifyComplete: shouldVerifyComplete, _verifyStampOf: verifyStampOf,
+  // 测试用：真跑一遍整份校验（这条后台路径以前只被人眼看过，beta.44 就在里面漏了一个未声明变量）
+  _bgVerify: bgVerify, _sessions: sessions,
   // 测试用：manifest 快照（二次打开省掉「取节点 + 取 manifest」那两个大延迟）
   _memoGet: memoGet, _memoPut: memoPut,
   _clearMemo() { manifestMemo.clear(); },

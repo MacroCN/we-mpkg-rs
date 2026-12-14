@@ -5022,6 +5022,61 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     assert.strictEqual(vp._takeJob(bg, 0).chunk.offset, chunks[10].offset, '后台仍按 offset 从小到大');
   });
 
+  await testAsync('完整缓存整份校验真跑一遍：好块记账、坏块剔掉重下', async () => {
+    // 这条用例存在的理由：bgVerify 是「后台整份 sha」的主路径，以前只被人眼看过，
+    // beta.44 在里面漏声明一个变量 → 真机一条「未处理的 Promise 拒绝」，账也没记上。
+    const dir = path.join(require('../src/config').config.OUTPUT_DIR, 'play', '900001');
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.mkdirSync(dir, { recursive: true });
+    const good = crypto.randomBytes(4096);
+    const bad = crypto.randomBytes(4096);
+    const file = path.join(dir, 'video.mp4');
+    fs.writeFileSync(file, Buffer.concat([good, bad]));
+    const id = '900001';
+    const s = {
+      id,
+      filePath: file,
+      size: good.length + bad.length,
+      manifestId: 'mf-1',
+      chunks: [
+        { offset: 0, size: good.length, sha: crypto.createHash('sha1').update(good).digest('hex') },
+        // 第二块的期望 sha 故意对不上：模拟坏块
+        { offset: good.length, size: bad.length, sha: 'f'.repeat(40) },
+      ],
+      done: new Set(['0', String(good.length)]),
+      verified: new Set(),
+      complete: true,
+      bytesDone: good.length + bad.length,
+      log: () => {},
+    };
+    vp._sessions.set(id, s);
+    try {
+      await vp._bgVerify(s);
+      assert.ok(s.verified.has('0'), '好块必须记账进 verified');
+      assert.strictEqual(s.complete, false, '发现坏块要把 complete 退回去');
+      assert.ok(!s.done.has(String(good.length)), '坏块要从 done 里剔掉');
+      assert.strictEqual(s.verifyStamp, '', '有坏块时不能写「已整份验过」的标记');
+      const meta = JSON.parse(fs.readFileSync(path.join(dir, 'meta.json'), 'utf8'));
+      assert.strictEqual(meta.verifyStamp, '', 'meta 里也不能留过期标记');
+
+      // 换成全好的一份再验：这次要写标记，并且下次判定为「不用再验」
+      s.chunks = [{ offset: 0, size: good.length, sha: crypto.createHash('sha1').update(good).digest('hex') }];
+      s.done = new Set(['0']);
+      s.verified = new Set();
+      s.complete = true;
+      s.bytesDone = good.length;
+      await vp._bgVerify(s);
+      assert.strictEqual(s.verifyStamp, vp._verifyStampOf(s), '整份验完且无坏块必须记账');
+      assert.strictEqual(vp._shouldVerifyComplete(s), false, '记过账之后下次开播不再重算');
+      const meta2 = JSON.parse(fs.readFileSync(path.join(dir, 'meta.json'), 'utf8'));
+      assert.strictEqual(meta2.verifyStamp, vp._verifyStampOf(s), '标记要落进 meta，重启后仍有效');
+    } finally {
+      if (s.fh) { try { await s.fh.close(); } catch { /* ignore */ } }
+      vp._sessions.delete(id);
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test('完整缓存只整份验一次：验过的标记写进 meta，下次开播不再重算 sha', () => {
     // 背景：每打开一个已缓存完整的壁纸都会跑 bgVerify，把整份文件 sha1 一遍；
     // beta.43 真机日志里「Range 1200-… 完成 6908ms，进程 CPU 3689ms」就是它 —— 播还没开始就先热了。
