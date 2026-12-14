@@ -420,10 +420,11 @@ async function exportWebProject(srcDir, opts = {}) {
     onLog(`  ⚠ 图标生成失败（不影响预览）: ${e.message}`);
   }
 
-  fs.writeFileSync(path.join(pkgDir, TOUCH_SCRIPT), TOUCH_JS, 'utf8');
-  fs.writeFileSync(path.join(pkgDir, PWA_SCRIPT), PWA_JS, 'utf8');
-  fs.writeFileSync(path.join(pkgDir, MANIFEST_FILE), buildManifest(title), 'utf8');
-  fs.writeFileSync(path.join(pkgDir, README_FILE), README_TEXT(title, id), 'utf8');
+  // 逐文件异步写：导出在主线程兜底跑时，同步 writeFileSync 会把接口一起卡住
+  await fs.promises.writeFile(path.join(pkgDir, TOUCH_SCRIPT), TOUCH_JS, 'utf8');
+  await fs.promises.writeFile(path.join(pkgDir, PWA_SCRIPT), PWA_JS, 'utf8');
+  await fs.promises.writeFile(path.join(pkgDir, MANIFEST_FILE), buildManifest(title), 'utf8');
+  await fs.promises.writeFile(path.join(pkgDir, README_FILE), README_TEXT(title, id), 'utf8');
 
   // 逐个 html 注入适配内容
   const htmlFiles = zip.listFiles(pkgDir, (rel) => /\.html?$/i.test(rel));
@@ -431,8 +432,8 @@ async function exportWebProject(srcDir, opts = {}) {
   for (const f of htmlFiles) {
     if (f.rel === README_FILE) continue;
     const depth = f.rel.split('/').length - 1;
-    const raw = stripBom(fs.readFileSync(f.abs, 'utf8'));
-    fs.writeFileSync(f.abs, patchHtml(raw, depth), 'utf8');
+    const raw = stripBom(await fs.promises.readFile(f.abs, 'utf8'));
+    await fs.promises.writeFile(f.abs, patchHtml(raw, depth), 'utf8');
     patched++;
   }
   onLog(`  已为 ${patched} 个 html 注入 viewport / 触屏适配 / PWA 入口`);
@@ -440,7 +441,7 @@ async function exportWebProject(srcDir, opts = {}) {
   // service worker 预缓存列表：最终目录里除 sw.js 自身外的所有文件
   const all = zip.listFiles(pkgDir, (rel) => rel !== SW_FILE);
   const swList = all.map((f) => f.rel);
-  fs.writeFileSync(path.join(pkgDir, SW_FILE), buildServiceWorker(swList), 'utf8');
+  await fs.promises.writeFile(path.join(pkgDir, SW_FILE), buildServiceWorker(swList), 'utf8');
 
   onProgress({ phase: 'webexport', percent: null, detail: '压缩成 zip' });
   const suffix = opts.nameSuffix || 'web';

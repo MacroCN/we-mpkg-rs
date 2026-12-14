@@ -152,11 +152,14 @@ function requestOnce(urlStr, opts, proxy) {
   const u = new URL(urlStr);
   const isHttps = u.protocol === 'https:';
   const timeout = opts.timeout || 20000;
+  // 不再写死 Connection: close。原来每个请求都让服务端关连接，全局 keep-alive agent
+  // 永远没有可复用的 socket：一次浏览会话 20~40 个请求就是 20~40 次 TCP+TLS 握手，
+  // 而握手（密钥交换 + 证书校验）全在 Node 主线程上做。要让连接真的复用，这个头必须去掉。
+  // 调用方仍可用 opts.headers 覆盖（个别接口要独立连接时）。
   const headers = Object.assign({
     'User-Agent': UA,
     'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
     'Accept-Encoding': 'identity',
-    Connection: 'close',
   }, opts.headers || {});
   const bodyBuf = opts.body
     ? (Buffer.isBuffer(opts.body) ? opts.body : Buffer.from(String(opts.body)))

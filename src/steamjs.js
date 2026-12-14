@@ -19,7 +19,7 @@ const netagent = require('./netagent');
 const securestore = require('./securestore');
 const cdn = require('./cdn');
 const logsafe = require('./logsafe');
-const { writeJsonAtomic } = require('./atomic-file');
+const { writeJsonAtomic, createJsonWriter } = require('./atomic-file');
 const { warnOnce } = require('./warn');
 const mstats = require('./mstats');
 
@@ -776,13 +776,44 @@ function readManifestCache(manifestId) {
   }
 }
 
+/**
+ * 缓存只存「下载真正会用到」的字段：filename / size / flags / sha / chunks(offset,size,sha)。
+ * 整份 manifest 里还有大量下载用不到的结构（各种 cb_*、平台标记、重复字段），
+ * 几千条文件的地方光缩进就能堆到几 MB —— 而这份缓存每次下载都要 stringify 一遍。
+ */
+function slimManifest(manifest) {
+  const files = (manifest.files || []).map((f) => {
+    const out = {
+      filename: String(f.filename || ''),
+      size: intOf(f.size),
+      flags: String(f.flags == null ? 0 : f.flags),
+    };
+    const sha = shaHex(f.sha);
+    if (sha) out.sha = sha;
+    const sc = shaHex(f.sha_content != null ? f.sha_content : f.shaContent);
+    if (sc) out.sha_content = sc;
+    const chunks = normalizeChunks(f);
+    if (chunks.length) {
+      // normalizeChunks 已经归一成 { offset, size, sha }，这里只重排字段顺序，不重复计算
+      out.chunks = chunks.map((c) => ({ offset: c.offset, size: c.size, sha: c.sha }));
+    }
+    return out;
+  });
+  return { v: 2, files };
+}
+
+const manifestWriters = new Map();
+
 function writeManifestCache(manifestId, manifest) {
   const file = manifestCachePath(manifestId);
   if (!file || !manifest || !Array.isArray(manifest.files)) return;
   try {
     ensureDirs();
     fs.mkdirSync(MANIFEST_CACHE_DIR, { recursive: true });
-    writeJsonAtomic(file, manifest);
+    let w = manifestWriters.get(file);
+    if (!w) { w = createJsonWriter(file); manifestWriters.set(file, w); }
+    // 不 await：缓存是纯附加物，写不进去也不能拖住下载启动
+    Promise.resolve(w.write(slimManifest(manifest))).catch(() => {});
   } catch { /* 缓存失败不影响下载 */ }
 }
 

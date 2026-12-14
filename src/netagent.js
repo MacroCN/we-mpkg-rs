@@ -221,8 +221,18 @@ let installed = false;
 /** 接管全局 Agent：资源直连优先、元信息代理优先、本机强制直连 */
 function installDirectFirstAgents() {
   if (installed) return false;
-  http.globalAgent = new DirectFirstHttpAgent({ keepAlive: true });
-  https.globalAgent = new DirectFirstHttpsAgent({ keepAlive: true });
+  // 连接复用的边界：单 host 最多 8 条、空闲保留 4 条、空闲 15 秒回收、
+  // 复用取最近的（lifo，最热的 socket 不容易被服务端先超时掉）。
+  // 不设上限时 keep-alive 会把每条用过的连接都留着，长时间浏览会攒出几十条 socket。
+  const agentOpts = {
+    keepAlive: true,
+    keepAliveMsecs: 15000,
+    maxSockets: 8,
+    maxFreeSockets: 4,
+    scheduling: 'lifo',
+  };
+  http.globalAgent = new DirectFirstHttpAgent(agentOpts);
+  https.globalAgent = new DirectFirstHttpsAgent(agentOpts);
   installed = true;
   return true;
 }

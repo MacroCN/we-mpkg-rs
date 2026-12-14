@@ -3,6 +3,7 @@
  * Web 界面后端：浏览 / 详情 / 下载任务队列 / 成品下载
  */
 const http = require('http');
+const { pipeline } = require('stream');
 const fs = require('fs');
 const path = require('path');
 const { URL } = require('url');
@@ -285,6 +286,13 @@ let mainPort = config.PORT;
  * 启动时读入内存，运行中 token 文件被删也不降级。
  */
 let UI_TOKEN = '';
+
+/**
+ * 本机回环转发专用 agent：hub 与主服务同进程、端口固定，
+ * 用 keep-alive 复用几条本地连接，避免每个 Range 请求都新建一条 socket。
+ * 空闲 5 秒回收（拖动停手即释放），单 host 上限 6 条。
+ */
+const hubLoopAgent = new http.Agent({ keepAlive: true, keepAliveMsecs: 5000, maxSockets: 6, maxFreeSockets: 4 });
 
 /** 确保下载中心进程在跑；安卓端退回进程内 */
 async function hub() {
@@ -808,17 +816,21 @@ const server = http.createServer(async (req, res) => {
           if (req.headers[k]) headers[k] = req.headers[k];
         }
         const raw = u.searchParams.get('raw') === '1' ? '&raw=1' : '';
+        // hub 就在本进程里，但转发仍走本机回环：拉住连接复用，别每个 Range 都新建一条 socket
+        // （拖动进度条时几十个 Range 就是几十条本地连接 + 双份拷贝）
         const proxy = http.request({
           host: '127.0.0.1', port: h.port,
           path: `/api/hub/play/${tail}?id=${encodeURIComponent(id)}${raw}`,
           method: req.method, headers,
+          agent: hubLoopAgent,
         }, (up) => {
           const out = {};
           for (const k of ['content-type', 'content-length', 'content-range', 'accept-ranges', 'cache-control']) {
             if (up.headers[k]) out[k.replace(/(^|-)(\w)/g, (m) => m.toUpperCase())] = up.headers[k];
           }
           res.writeHead(up.statusCode || 502, out);
-          up.pipe(res);
+          // pipeline：一端出错/断开时两头一起收，不会留一条半死的上游
+          pipeline(up, res, () => { try { proxy.destroy(); } catch { /* ignore */ } });
         });
         proxy.on('error', (e) => {
           if (!res.headersSent) {
@@ -950,6 +962,7 @@ const server = http.createServer(async (req, res) => {
         const h = await hub();
         const target = new URL(`/api/hub/file/${encodeURIComponent(jobId)}`, h.url);
         const proxy = http.get({ host: '127.0.0.1', port: h.port, path: target.pathname, timeout: 5000,
+          agent: hubLoopAgent,
           headers: UI_TOKEN ? { 'X-Wempkg-Ui': UI_TOKEN } : {} }, (up) => {
           if (up.statusCode !== 200) {
             up.resume();
@@ -961,7 +974,7 @@ const server = http.createServer(async (req, res) => {
             'Content-Length': up.headers['content-length'] || '',
             'Content-Disposition': up.headers['content-disposition'] || 'attachment',
           });
-          up.pipe(res);
+          pipeline(up, res, () => { try { proxy.destroy(); } catch { /* ignore */ } });
         });
         proxy.on('timeout', () => { proxy.destroy(); if (!res.headersSent) { res.writeHead(504); res.end('下载中心响应超时'); } });
         proxy.on('error', (e) => { if (!res.headersSent) { res.writeHead(502); res.end(`下载中心不可用：${e.message}`); } });

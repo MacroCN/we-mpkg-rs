@@ -77,11 +77,13 @@ function stateFile() {
   return path.join(config.CACHE_DIR, 'dlhub-state.json');
 }
 
-function writeJsonAtomic(file, obj) {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(obj, null, 2));
-  fs.renameSync(tmp, file);
+// 快照写盘走异步「最后写入者胜」：任务状态更新很密，同步写会把主线程卡在
+// 几百 KB 的 stringify + writeFileSync 上（每条任务还带几百行日志）。
+const { createJsonWriter, writeJsonAtomic } = require('./atomic-file');
+let snapshotWriter = null;
+function writeSnapshot(file, obj) {
+  if (!snapshotWriter) snapshotWriter = createJsonWriter(file);
+  return snapshotWriter.write(obj);
 }
 
 function readJsonSafe(file) {
@@ -206,17 +208,30 @@ function createHub(opts = {}) {
         entry: j.result.entry, htmlCount: j.result.htmlCount,
       } : null,
       createdAt: j.createdAt, startedAt: j.startedAt, finishedAt: j.finishedAt,
-      log: j.log.slice(-400),
+      // 快照只留最后 40 行：日志是给界面看实时的，重启后没人翻 400 行，
+      // 但每写一次快照都要把这几百行 stringify 一遍（任务多时是几百 KB）
+      log: j.log.slice(-40),
+    };
+  }
+
+  function snapshotState() {
+    return {
+      version: 2,
+      savedAt: new Date().toISOString(),
+      maxConcurrent,
+      jobs: [...jobs.values()].filter((j) => !j.hidden).map(serializeJob),
     };
   }
 
   function persistNow() {
+    // 先推 SSE（界面要立刻看到），再排队写盘
+    notifySse();
     try {
-      writeJsonAtomic(file, { version: 2, savedAt: new Date().toISOString(), maxConcurrent, jobs: [...jobs.values()].filter((j) => !j.hidden).map(serializeJob) });
+      Promise.resolve(writeSnapshot(file, snapshotState()))
+        .catch((e) => logger(`⚠ 队列写盘失败: ${e.message}`));
     } catch (e) {
       logger(`⚠ 队列写盘失败: ${e.message}`);
     }
-    notifySse();
   }
 
   // ---- SSE：只有真的有订阅者时才建定时器，没人看就完全不推 ----
@@ -842,7 +857,13 @@ function createHub(opts = {}) {
   function stop() {
     stopped = true;
     if (persistTimer) { clearTimeout(persistTimer); persistTimer = null; }
-    persistNow();
+    notifySse();
+    // 收尾必须落地：异步写在这里赌不到进程还活着（而且测试与退出流程都是同步 stop）
+    try {
+      writeJsonAtomic(file, snapshotState());
+    } catch (e) {
+      logger(`⚠ 队列写盘失败: ${e.message}`);
+    }
   }
 
   load();

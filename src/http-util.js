@@ -44,7 +44,9 @@ function json(res, code, obj) {
     try { res.end(); } catch { /* 连接已断 */ }
     return;
   }
-  const body = JSON.stringify(obj);
+  // 调用方已经把 JSON 序列化过（缓存里存的是字符串）时别再 stringify 一遍：
+  // 大响应（工坊列表）每次多花 1~3 ms 主线程
+  const body = typeof obj === 'string' || Buffer.isBuffer(obj) ? obj : JSON.stringify(obj);
   res.writeHead(code, {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',

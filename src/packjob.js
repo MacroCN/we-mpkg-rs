@@ -186,15 +186,18 @@ let packQueue = Promise.resolve();
  * 在 worker 线程里跑同步打包，避免把主 Node 线程（本机 API）一起堵死。
  * worker 不可用时退回同步执行：功能不变，只是老运行时仍会有卡 UI 的风险。
  */
-function packInWorker(itemDir, opts, hooks = {}) {
-  const run = () => packInWorkerOnce(itemDir, opts, hooks);
+function packInWorker(itemDir, opts, hooks = {}, mode = 'pack') {
+  const run = () => packInWorkerOnce(itemDir, opts, hooks, mode);
   const p = packQueue.then(run, run);
   packQueue = p.catch(() => {});
   return p;
 }
 
-function packInWorkerOnce(itemDir, opts, hooks) {
-  if (!Worker) return packer.packFromItemDir(itemDir, opts);
+function packInWorkerOnce(itemDir, opts, hooks, mode = 'pack') {
+  const fallbackSync = () => (mode === 'raw'
+    ? require('./rawexport').exportRaw(itemDir, opts)
+    : packer.packFromItemDir(itemDir, opts));
+  if (!Worker) return fallbackSync();
   const onLog = hooks.onLog || (() => {});
   const onProgress = hooks.onProgress || (() => {});
   // 只传可结构化克隆的字段；回调函数不能进 workerData
@@ -206,12 +209,12 @@ function packInWorkerOnce(itemDir, opts, hooks) {
     let worker;
     try {
       worker = new Worker(path.join(__dirname, 'packworker.js'), {
-        workerData: { itemDir, opts: workerOpts },
+        workerData: { itemDir, opts: workerOpts, mode },
       });
     } catch (e) {
       // 个别 Android Node 运行时没有 worker_threads 实现：退回同步打包
-      onLog(`⚠ 打包线程不可用，退回主线程: ${e.message}`);
-      resolve(packer.packFromItemDir(itemDir, opts));
+      onLog(`⚠ ${mode === 'raw' ? '导出' : '打包'}线程不可用，退回主线程: ${e.message}`);
+      resolve(fallbackSync());
       return;
     }
     let settled = false;
@@ -223,14 +226,27 @@ function packInWorkerOnce(itemDir, opts, hooks) {
       if (!sawMessage && /ERR_WORKER_INIT_FAILED|ERR_WORKER_PATH|Cannot find module/i.test(String(e && e.message || e))) {
         settled = true;
         try { worker.terminate(); } catch { /* ignore */ }
-        onLog(`⚠ 打包线程初始化失败，退回主线程: ${e.message}`);
-        resolve(packer.packFromItemDir(itemDir, opts));
+        onLog(`⚠ ${mode === 'raw' ? '导出' : '打包'}线程初始化失败，退回主线程: ${e.message}`);
+        resolve(fallbackSync());
         return;
       }
       settled = true;
       try { worker.terminate(); } catch { /* ignore */ }
       reject(e);
     };
+    // 导出/打包期间主线程在等 worker：用户点取消要能真的停下来
+    let cancelTimer = null;
+    if (hooks.isCancelled) {
+      cancelTimer = setInterval(() => {
+        if (settled || !hooks.isCancelled()) return;
+        try { worker.postMessage({ type: 'cancel' }); } catch { /* ignore */ }
+        // 给线程 500 ms 自己收尾，再硬停
+        setTimeout(() => { try { worker.terminate(); } catch { /* ignore */ } }, 500).unref?.();
+        fail(new CancelledError());
+      }, 500);
+      if (cancelTimer.unref) cancelTimer.unref();
+    }
+    const clearCancel = () => { if (cancelTimer) { clearInterval(cancelTimer); cancelTimer = null; } };
     worker.on('message', (msg) => {
       if (!msg || !msg.type) return;
       sawMessage = true;
@@ -241,6 +257,7 @@ function packInWorkerOnce(itemDir, opts, hooks) {
       } else if (msg.type === 'done') {
         if (settled) return;
         settled = true;
+        clearCancel();
         resolve(msg.result);
         // 结果已经传回，worker 里没有需要保留的状态；主动回收线程，避免连续打包堆积线程
         try { worker.terminate(); } catch { /* ignore */ }
@@ -251,10 +268,11 @@ function packInWorkerOnce(itemDir, opts, hooks) {
         fail(e);
       }
     });
-    worker.once('error', fail);
+    worker.once('error', (e) => { clearCancel(); fail(e); });
     worker.once('exit', (code) => {
-      if (settled) return;
-      fail(new Error(`打包线程意外退出（code=${code}）`));
+      if (settled) return;   // 取消导致的退出不算异常
+      clearCancel();
+      fail(new Error(`${mode === 'raw' ? '导出' : '打包'}线程意外退出（code=${code}）`));
     });
   });
 }
@@ -307,15 +325,17 @@ async function runJob(job, hooks = {}) {
   // 「下载原始资源」：不产出 mpkg，把原始资源打成 zip（scene 先解包 pkg，web 走离线网页包）
   if (job.raw) {
     onLog('导出模式：下载原始资源（打包 zip）');
-    const rawexport = require('./rawexport');
-    const res = await rawexport.exportRaw(dl.dir, {
+    // 在线程里做：ZIP 写入的 CRC 是逐字节 JS，离线网页包还要 spawnSync 解预览图、
+    // 逐文件 writeFileSync —— 300 MB 壁纸留在主线程就是一两秒的全局停摆
+    const res = await packInWorker(dl.dir, {
       id: itemId,
       title: job.title,
       outDir: config.OUTPUT_DIR,
+    }, {
       onLog,
       onProgress: (p) => onProgress(Object.assign({ phase: p.phase || 'rawexport' }, p)),
       isCancelled: hooks.isCancelled,
-    });
+    }, 'raw');
     if (cancelled()) {
       try { if (res.outFile) fs.rmSync(res.outFile, { force: true }); } catch { /* ignore */ }
       throw new CancelledError('任务已取消（本次导出的原始资源包已删除）');

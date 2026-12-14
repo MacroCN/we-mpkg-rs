@@ -7,6 +7,7 @@
  * 不会读到写了一半的 JSON。
  */
 const fs = require('fs');
+const fsp = require('fs').promises;
 const path = require('path');
 
 function writeJsonAtomic(file, value) {
@@ -23,4 +24,72 @@ function writeJsonAtomic(file, value) {
   }
 }
 
-module.exports = { writeJsonAtomic };
+/**
+ * 异步版原子写：热路径（清单缓存、任务快照、CDN 健康度）用它，主线程不必再付
+ * 「几 MB 的 stringify + 同步写 + fsync 排队」这段时间 —— 那正是下载一启动就卡一下的来源。
+ *
+ * pretty 默认关：这些文件只有本程序读，两空格缩进能占掉 30% 左右的体积与 CPU。
+ * 诊断模式想要可读的 JSON 时再传 { pretty: true }。
+ *
+ * @param {string} file
+ * @param {unknown} value
+ * @param {{pretty?: boolean}} [opts]
+ */
+async function writeJsonAtomicAsync(file, value, opts = {}) {
+  const json = JSON.stringify(value, null, opts.pretty ? 2 : 0);
+  await fsp.mkdir(path.dirname(file), { recursive: true });
+  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    await fsp.writeFile(tmp, json, 'utf8');
+    await fsp.rename(tmp, file);
+  } catch (e) {
+    try { await fsp.unlink(tmp); } catch { /* 临时文件可能还没创建 */ }
+    throw e;
+  }
+}
+
+/**
+ * 给同一个文件做一个「最后写入者胜」的异步写入器：
+ * 热路径可能连续 checkpoint 几十次，这里合并成「正在写的那次 + 之后立刻补一次」，
+ * 既不会并发 rename 互相覆盖，也不会把主线程塞满 pending 的 promise。
+ *
+ * @param {string} file
+ * @param {{pretty?: boolean}} [opts]
+ */
+function createJsonWriter(file, opts = {}) {
+  let busy = false;
+  let queued = null;   // null=没有待写；否则是待写的 value（只留最后一个）
+  let lastError = null;
+
+  async function pump() {
+    if (busy) return;
+    busy = true;
+    try {
+      while (queued !== null) {
+        const value = queued;
+        queued = null;
+        try {
+          await writeJsonAtomicAsync(file, value, opts);
+          lastError = null;
+        } catch (e) {
+          lastError = e;
+        }
+      }
+    } finally {
+      busy = false;
+    }
+  }
+
+  return {
+    /** 排一次写；不 await 也安全（内部自己串行） */
+    write(value) {
+      queued = value;
+      return pump();
+    },
+    /** 等到当前排队的都写完（退出/关键节点用） */
+    async flush() { await pump(); },
+    get error() { return lastError; },
+  };
+}
+
+module.exports = { writeJsonAtomic, writeJsonAtomicAsync, createJsonWriter };

@@ -19,11 +19,14 @@ const http = require('http');
 const https = require('https');
 const net = require('./net');
 const { config, ensureDirs, effectiveProxy, systemNetInfo } = require('./config');
-const { writeJsonAtomic } = require('./atomic-file');
+const { writeJsonAtomicAsync, createJsonWriter } = require('./atomic-file');
 
 const APP_ID = config.APP_ID || '431960';
 const RANK_FILE = path.join(config.CACHE_DIR, 'cdn-ranking.json');
 const HEALTH_FILE = path.join(config.CACHE_DIR, 'cdn-health.json');
+// 「最后写入者胜」的异步写入器：健康度与排序都是高频小文件，串行化后不会互相覆盖
+const healthWriter = createJsonWriter(HEALTH_FILE);
+const rankWriter = createJsonWriter(RANK_FILE);
 const DISK_TTL = 24 * 3600 * 1000; // 排序结果 24 小时内可直接用（网络变化走各自槽）
 const MEM_TTL = 10 * 60 * 1000;    // 进程内 10 分钟内不重复测
 const RANK_PROBE_VERSION = 4;      // 探测规则升级（双通道测速 + 分流策略）后，旧缓存必须重测
@@ -593,8 +596,10 @@ function writeHealth() {
   store.updatedAt = Date.now();
   try {
     ensureDirs();
-    writeJsonAtomic(HEALTH_FILE, store);
-    try { healthMemory.mtimeMs = fs.statSync(HEALTH_FILE).mtimeMs; } catch { /* ignore */ }
+    // 异步写：健康度每条下载都可能刷一次，同步写会打断正在跑的分块
+    Promise.resolve(healthWriter.write(store)).then(() => {
+      try { healthMemory.mtimeMs = fs.statSync(HEALTH_FILE).mtimeMs; } catch { /* ignore */ }
+    }).catch(() => { /* 健康记录写不进去不影响下载 */ });
   } catch { /* 健康记录写不进去不影响下载 */ }
 }
 
@@ -729,7 +734,7 @@ function writeRankingFile(data) {
     const store = readRankingStore();
     store.networks[data.network.key] = data;
     pruneRankingStore(store);
-    writeJsonAtomic(RANK_FILE, store);
+    Promise.resolve(rankWriter.write(store)).catch(() => { /* 写不进去也不影响本次运行 */ });
   } catch { /* 写不进去也不影响本次运行 */ }
 }
 
