@@ -476,6 +476,38 @@ public final class NodeRunner {
         }
     }
 
+    /** 用户是否开着日志采集（默认开） */
+    static boolean capturesLogs(Context ctx) {
+        try {
+            // 与 WempkgApp/设置页共用同一份偏好（键名见 WempkgApp.PREFS / KEY_LOG_CAPTURE）
+            return ctx.getSharedPreferences("diag_prefs", Context.MODE_PRIVATE)
+                    .getBoolean("logCapture", true);
+        } catch (Throwable t) {
+            return true;
+        }
+    }
+
+    /**
+     * 把「关采集」标记同步到 Node 侧（.cache/logcap-off）。
+     *
+     * 为什么用文件：node 是预编译的 libnode，JNI 签名不能加参数；diag 开关也是这套做法。
+     * Node 每 5 秒复查一次，所以在设置页里切换不用重启服务。
+     */
+    static void syncLogCapFlag(Context ctx) {
+        try {
+            File flag = new File(projectDir(ctx), ".cache/logcap-off");
+            if (capturesLogs(ctx)) {
+                if (flag.exists()) flag.delete();
+                return;
+            }
+            File dir = flag.getParentFile();
+            if (dir != null && !dir.exists()) dir.mkdirs();
+            if (!flag.exists()) flag.createNewFile();
+        } catch (Throwable t) {
+            Log.w(TAG, "logcap-off 标记写入失败（Node 侧按「采集开」处理）：" + t);
+        }
+    }
+
     public static void start(final Context ctx) {
         // libnode 的 node::Start 只能调一次：重复调用会直接把进程带走
         if (!STARTED.compareAndSet(false, true)) {
@@ -504,6 +536,8 @@ public final class NodeRunner {
                     // Node 侧的采样日志（线程级 CPU / 解码统计 / CDN 直连对端）默认只在诊断模式打，
                     // 正式版保持安静。beta 与 debug 包一直要这些日志，用 verbose-on 标记它们。
                     syncVerboseFlag(ctx);
+                    // 采集关掉时 Node 只留 error：标记要在 node::Start 之前摆好
+                    syncLogCapFlag(ctx);
                     String dir = projectDir(ctx);
                     // HOME 放私有 files 目录（cacheDir 会被「清除缓存」清掉）
                     File home = new File(ctx.getFilesDir(), "home");

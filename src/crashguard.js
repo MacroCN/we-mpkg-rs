@@ -32,7 +32,8 @@ let handlers = null;
 function defaultState(opts) {
   return {
     logPath: opts.logPath || path.join(opts.logDir || path.join(process.cwd(), 'logs'), 'crash.log'),
-    logger: opts.logger || ((m) => console.log(m)),
+    // 用 error 通道：关闭日志采集后 console.log 会被整条丢掉，而崩溃/异常必须留在 node.log 里
+    logger: opts.logger || ((m) => console.error(m)),
     exit: opts.exit || ((code) => process.exit(code)),
     onFatal: opts.onFatal || null,
     rejections: 0,

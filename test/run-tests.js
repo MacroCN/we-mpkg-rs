@@ -7103,6 +7103,41 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     assert.strictEqual(pool.snapshot().workers, beforeWorkers, '三条坏密文之后线程必须一条不少');
   });
 
+  await testAsync('日志采集开关：关掉后普通日志整条丢弃，错误与崩溃照旧落盘', async () => {
+    const cap = require('../src/logcap');
+    const chunks = [];
+    const origWrite = process.stdout.write;
+    const origErrWrite = process.stderr.write;
+    const envBackup = process.env.WE_MPKG_LOG_CAPTURE;
+    // 直接接管 stdout+stderr：console.log 走 stdout，console.error 走 stderr
+    const collect = (c, enc, cb) => {
+      chunks.push(String(c));
+      if (typeof cb === 'function') cb();
+      return true;
+    };
+    process.stdout.write = collect;
+    process.stderr.write = collect;
+    try {
+      cap.install();
+      process.env.WE_MPKG_LOG_CAPTURE = '0';
+      console.log('SHOULD_NOT_APPEAR_LOG');
+      console.warn('SHOULD_NOT_APPEAR_WARN');
+      console.error('SHOULD_APPEAR_ERROR');
+      process.env.WE_MPKG_LOG_CAPTURE = '1';
+      console.log('SHOULD_APPEAR_LOG');
+    } finally {
+      if (envBackup === undefined) delete process.env.WE_MPKG_LOG_CAPTURE;
+      else process.env.WE_MPKG_LOG_CAPTURE = envBackup;
+      process.stdout.write = origWrite;
+      process.stderr.write = origErrWrite;
+    }
+    const text = chunks.join('');
+    assert.ok(!text.includes('SHOULD_NOT_APPEAR_LOG'), '关采集后 console.log 不能有任何输出（连字符串都不该拼）');
+    assert.ok(!text.includes('SHOULD_NOT_APPEAR_WARN'), '关采集后 console.warn 也要丢弃');
+    assert.ok(text.includes('SHOULD_APPEAR_ERROR'), 'error 必须保留：这是「只记录错误与崩溃」的底线');
+    assert.ok(text.includes('SHOULD_APPEAR_LOG'), '重新打开采集后普通日志要恢复');
+  });
+
   // 解码线程是 unref 的，但显式收掉更干净（也避免 CI 上留下 2 条线程的告警）
   try { require('../src/decodepool').shutdown(); } catch { /* 没有就算了 */ }
 

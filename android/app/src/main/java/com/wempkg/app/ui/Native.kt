@@ -18,6 +18,13 @@ interface NativeHost {
     fun diagMode(): Boolean
     fun setDiagMode(on: Boolean): String
 
+    /**
+     * 日志采集总开关（正式版可关）。关掉后只记录错误与崩溃，非必要采集不再跑：
+     * 不写 info/启动指纹、Node 侧普通输出丢弃、性能采样停掉。
+     */
+    fun logCapture(): Boolean
+    fun setLogCapture(on: Boolean): String
+
     /** 打包日志并拉起系统分享，返回给界面的一行提示 */
     fun exportDiagnostics(): String
     fun clearLogs(): String

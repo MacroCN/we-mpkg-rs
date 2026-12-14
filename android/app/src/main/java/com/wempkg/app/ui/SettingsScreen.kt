@@ -124,6 +124,9 @@ fun SettingsScreen(
     var diagOn by remember { mutableStateOf(Native.get()?.diagMode() == true) }
     var diagMsg by remember { mutableStateOf<String?>(null) }
     var logMsg by remember { mutableStateOf<String?>(null) }
+    // 日志采集总开关：状态以原生侧偏好为准（默认开）
+    var logCapOn by remember { mutableStateOf(Native.get()?.logCapture() != false) }
+    var logCapMsg by remember { mutableStateOf<String?>(null) }
     var logSize by remember { mutableStateOf("—") }
     var saveHistory by remember { mutableStateOf(BrowseHistory.enabled(context)) }
     var confirmDiagExport by remember { mutableStateOf(false) }
@@ -1175,11 +1178,36 @@ fun SettingsScreen(
                     "logs" -> {
                         SheetTitle(t("日志占用","Logs"))
                         InfoRow(t("当前占用","Used"), logSize)
+                        InfoRow(t("日志采集","Log capture"), if (logCapOn) t("开启","On") else t("关闭","Off"))
                         InfoRow(t("项目","Project"), "MacroCN/we-mpkg-rs")
                         Spacer(Modifier.height(6.dp))
                         Text(
                             t("日志只用于排查问题；导出诊断包会打包设备信息、设置和最近日志，不包含账号凭据。",
                               "Logs are for diagnostics only. Exporting bundles device info, settings and recent logs — no account credentials."),
+                            color = Glass.InkFaint, fontSize = 11.sp,
+                        )
+                        Spacer(Modifier.height(10.dp))
+                        GlassButton(
+                            if (logCapOn) t("关闭日志采集","Turn off capture") else t("开启日志采集","Turn on capture"),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            val host = Native.get()
+                            if (host == null) {
+                                logCapMsg = t("当前环境不支持","Not supported here")
+                            } else {
+                                logCapMsg = host.setLogCapture(!logCapOn)
+                                logCapOn = host.logCapture()
+                                logSize = host.logStats() ?: logSize
+                            }
+                        }
+                        logCapMsg?.let {
+                            Spacer(Modifier.height(8.dp))
+                            Text(it, color = Glass.InkDim, fontSize = 11.sp)
+                        }
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            t("关闭后不再记录运行日志：Node 侧的普通输出直接丢弃、性能采样停止，只保留错误与崩溃记录。",
+                              "When off, routine logs are dropped (Node stdout silenced, sampling stopped); only errors and crashes are kept."),
                             color = Glass.InkFaint, fontSize = 11.sp,
                         )
                         Spacer(Modifier.height(12.dp))

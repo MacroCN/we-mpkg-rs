@@ -12,6 +12,10 @@ import java.io.File
  *   - 正式版 → 只记 warn/error + 崩溃现场，不采样、不额外耗电
  */
 class WempkgApp : Application() {
+    companion object {
+        const val PREFS = "diag_prefs"
+        const val KEY_LOG_CAPTURE = "logCapture"
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -21,8 +25,13 @@ class WempkgApp : Application() {
         val verbose = diag || runCatching {
             BuildConfig.DEBUG || BuildConfig.VERSION_NAME.contains("beta")
         }.getOrDefault(false)
+        // 「日志采集」总开关（默认开）。关掉后：info/event 不写、Node 侧普通输出丢弃，
+        // 只留 error 与崩溃现场；beta 包的 verbose 也一并压掉
+        val capture = runCatching {
+            getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(KEY_LOG_CAPTURE, true)
+        }.getOrDefault(true)
 
-        Logx.init(filesDir, verbose)
+        Logx.init(filesDir, verbose, capture)
 
         // 启动指纹：用户随便截个图或说一句「卡」，先能确认他跑的哪个包、什么机器
         Logx.event(
@@ -32,12 +41,15 @@ class WempkgApp : Application() {
                 " " + Build.MANUFACTURER + " " + Build.MODEL +
                 " Android " + Build.VERSION.RELEASE + "/" + Build.VERSION.SDK_INT +
                 " abi=" + Build.SUPPORTED_ABIS.firstOrNull() +
-                " verbose=" + verbose + " diag=" + diag,
+                " verbose=" + verbose + " diag=" + diag + " capture=" + capture,
         )
 
         CrashHandler.install(this)
         BootTrace.init(this)
-        if (verbose) PerfSampler.start(this)
+        // 采集关掉就别采样了：性能采样本身就是「非必要采集」
+        if (verbose && capture) PerfSampler.start(this)
+        // Node 侧的开关标记要在 Node 起来之前摆好（用户这次没进设置页也算数）
+        NodeRunner.syncLogCapFlag(this)
     }
 
     /**

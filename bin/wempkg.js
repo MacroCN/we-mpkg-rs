@@ -16,6 +16,9 @@
 const fs = require('fs');
 const path = require('path');
 const { config, ensureDirs } = require('../src/config');
+// 日志采集总开关要在任何模块打日志之前装好：关了就丢弃 log/info/warn，
+// 只留 error 与崩溃栈（安卓设置页的「日志采集」写 .cache/logcap-off）
+try { require('../src/logcap').install(); } catch { /* 装不上也不影响业务 */ }
 
 // serve 只需要 config + server；pack/steamjs/workshop/guard 都按命令懒加载，
 // 避免打开应用时把纹理、视频、Steam 登录一整条依赖链全部解析一遍。
