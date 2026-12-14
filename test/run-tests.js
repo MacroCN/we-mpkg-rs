@@ -5077,6 +5077,23 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     }
   });
 
+  test('播放中不给 CDN 测速让路会卡画面：activeStreams 要能统计在途流', () => {
+    // 背景：App 启动 1.5 s 后会测 22 个节点延迟，全在 Node 主线程做 TLS。
+    // beta.45 诊断包里「缓冲 #1~#3（131/210/254 ms）」正好落在测速那十秒里 ——
+    // 启动预热要能看到「有人在播」并让路。
+    const fake = { id: '900002', streams: 2 };
+    vp._sessions.set(fake.id, fake);
+    try {
+      assert.strictEqual(vp.activeStreams(), 2, '一条 Range 记两个流就要算 2');
+      fake.streams = 0;
+      assert.strictEqual(vp.activeStreams(), 0, '流结束（streams 归零）后应当空闲');
+      fake.streams = 1;
+      assert.strictEqual(vp.activeStreams(), 1);
+    } finally {
+      vp._sessions.delete(fake.id);
+    }
+  });
+
   test('完整缓存只整份验一次：验过的标记写进 meta，下次开播不再重算 sha', () => {
     // 背景：每打开一个已缓存完整的壁纸都会跑 bgVerify，把整份文件 sha1 一遍；
     // beta.43 真机日志里「Range 1200-… 完成 6908ms，进程 CPU 3689ms」就是它 —— 播还没开始就先热了。

@@ -1139,6 +1139,15 @@ function start(port = config.PORT, opts = {}) {
             console.log(`  CDN 节点: 使用 ${Math.round((Date.now() - cached.testedAt) / 60000)} 分钟前的测速结果（${cdn.networkInfo().label}）`);
             return;
           }
+          // 正在播壁纸就先别测：22 个节点并发测延迟全在 Node 主线程上做 TLS，
+          // 和「往外吐视频分块」抢的是同一个线程和同一条网卡 —— 真机上表现为起播后
+          // 连续几次 100~250 ms 的缓冲（诊断包里缓冲 #1~#3 正好落在测速那 10 秒里）。
+          // 播放不依赖测速结果（缓存齐了直接从盘上读），等它停了再补测。
+          for (let i = 0; i < 20; i++) {
+            // 播放会话在下发播放的那个进程里（安卓端 hub 与主服务同进程，模块实例共享）
+            if (require('./videoplay').activeStreams() === 0) break;
+            await new Promise((r) => setTimeout(r, 3000));
+          }
           console.log(`  CDN 节点: 当前网络（${cdn.networkInfo().label}）没有测速缓存，开始测速…`);
           const st = await runCdnTest();
           console.log(`  CDN 节点: 测速完成（${(st.servers || []).filter((s) => s.ok).length}/${(st.servers || []).length} 可用）`);

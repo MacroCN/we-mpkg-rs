@@ -2435,6 +2435,13 @@ async function clearCache(id) {
   return true;
 }
 
+/** 有没有正在往外发字节的播放流（启动预热之类的后台活要给它让路） */
+function activeStreams() {
+  let n = 0;
+  for (const s of sessions.values()) n += Math.max(0, s.streams || 0);
+  return n;
+}
+
 module.exports = {
   openSession, getSession, serveMedia, metaOf, closeSession, isForceRaw,
   pickVideoFile, parseRange, playDir, normalizeChunks,
@@ -2446,7 +2453,7 @@ module.exports = {
   // 播放取流的策略件（测试用）：后台补齐闸门、令牌桶、退避、熔断
   enqueueFullCache, bgBudget, retryDelay, noteChunkFail, noteChunkOk, downloadChunk,
   __bgHeavy: bgHeavy, __bgGate: bgGate,
-  evictForCapacity, MAX_PLAY_SESSIONS,
+  evictForCapacity, MAX_PLAY_SESSIONS, activeStreams,
   // 测试专用：把假会话挂进 sessions，才能验证「会话还活着才排块」这条闸
   _registerTestSession(s) {
     sessions.set(String(s.id), s);
