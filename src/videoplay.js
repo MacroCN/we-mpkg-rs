@@ -1437,6 +1437,7 @@ function drain(res) {
 
 /** 把 [start,end] 按分块边下边写出去 */
 async function streamRange(s, res, start, end, isClosed, onFirstByte) {
+  const tStart = Date.now();
   let pos = start;
   let written = 0;
   let first = true;
@@ -1481,7 +1482,7 @@ async function streamRange(s, res, start, end, isClosed, onFirstByte) {
     prefetch(s, idx + 1, READAHEAD_CHUNKS, 1);
     s.fgFrom = c.offset; // 读到哪里，前台的「最近请求位置」就跟到哪里
     const chunkBuf = await readChunkVerified(s, c);
-    if (isClosed()) return;
+    if (isClosed()) return { written, ms: Date.now() - tStart, aborted: true };
     // 在整块里切出这一小段：播放器常按 64KB 一个 Range 来要，但读盘按整块更划算
     const from = Math.max(pos, c.offset) - c.offset;
     const to = Math.min(end, c.offset + c.size - 1) - c.offset;
@@ -1500,6 +1501,7 @@ async function streamRange(s, res, start, end, isClosed, onFirstByte) {
     if (s.log) s.log(msg);
     if (s.diag) s.diag.push(msg);
   }
+  return { written, ms: Date.now() - tStart, aborted: false };
 }
 
 /**
@@ -1648,8 +1650,19 @@ async function serveMedia(id, req, res) {
       }).pipe(res);
       return;
     }
-    await streamRange(s, res, start, end, () => closed, noteFirstByte);
+    const stats = await streamRange(s, res, start, end, () => closed, noteFirstByte);
     if (!closed) res.end();
+    // 这条流到底喂得多快：播放器断开/读完时,一次算清楚「发了多少 MB、用了多久、平均多少 MB/s」，
+    // 起播是不是被喂流卡住,看这一行就够,不用再靠 FPS 反推。
+    if (stats && stats.written > 0 && s.log) {
+      const sec = Math.max(1, stats.ms) / 1000;
+      const mbs = (stats.written / 1048576 / sec).toFixed(2);
+      const pct = Math.round((s.bytesDone / (s.size || 1)) * 100);
+      s.log(
+        `拉流汇总 ${start}-${end}：发 ${(stats.written / 1048576).toFixed(1)} MB / ${stats.ms} ms`
+          + `（平均 ${mbs} MB/s${stats.aborted ? '，客户端提前断开' : ''}，缓存 ${pct}%）`,
+      );
+    }
   } catch (e) {
     s.lastError = e && e.message ? e.message : String(e);
     // 熔断期间播放器会每隔一两秒重试一次，同样的原因只记一遍，别把 node.log 刷满
