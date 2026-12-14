@@ -1,0 +1,47 @@
+3.2.29-beta.38
+==============
+
+全仓 BUG 清扫（静态扫描 + 定点确认后落地的修复）
+
+1) 退出时任务状态可能被旧快照盖回去
+   场景：任务状态刚推进（或刚加进队列），persistNow 排了一次异步写；
+   紧接着退出走进 stop()，那里必须同步落一次最终状态。异步写要经过
+   writeFile → rename 两步，中间会让出事件循环，于是旧快照的 rename 后到，
+   把新状态盖回旧值 —— 重开应用后任务变回「排队中」，甚至重新下一遍。
+   修法：atomic-file 给每个目标文件记「最新写入序号」，每次写先领号；
+   异步写在真正 rename 之前比一次号，自己不是最新就丢掉 tmp 走人。
+   同步写也领号，所以「同步的退出落盘」永远压得住更早发出的异步写。
+
+2) 同一毫秒内并发写同一文件会共用临时文件名
+   临时名原来是 file.pid.毫秒.tmp：同毫秒两次写指向同一个 tmp，一个写完 rename 走了，
+   另一个还在往里写，最终可能落下一份被截断/拼接的 JSON。
+   现在临时名带进程内自增序号 + 随机后缀。
+
+3) 取消/失败时可能在解码线程还在写盘的时候就关掉 fd
+   分块下载是 4 路并发，收尾用的是 Promise.all：它收到第一条拒绝就返回，
+   另外几条 worker 手里那块还在解码线程里往同一个 fd 写；随后 finally 的
+   closeSync(fd) 把 fd 号放回池子 —— 线程再写就是 EBADF，更糟的是这个号可能
+   已经被别的文件/连接复用，数据就写串了。
+   改成 Promise.allSettled：等所有 worker 真正收手再关 fd（取消仍然立刻生效，
+   其它 worker 在下一个分块边界就会退出，不会多下）。
+
+4) 清单缓存的临时文件名同样做了唯一化（同一条目连着重下两次时可能撞名）。
+
+扫描范围与结论（本轮确认「没问题」的部分）
+- 语法：src/bin 全部文件 node --check 通过；tsc --noEmit 0 错。
+- 定时器：threadstat / freeze / videoplay / dlhub 心跳 / packjob 取消巡检，
+  逐个核对 clear + unref 都在（beta.37 修掉的那处是唯一漏网）。
+- 松散比较：只剩 chunkfetch 的 srv.usetokenauth == 1 与 workshop 的 parseInt(h, 16)，
+  两处都是协议字段/颜色值，语义正确，不改。
+- 未处理拒绝：decodeworker 的 fetchRaw 链条、http-util 的 withDeadline、
+  bggate / memo / cdn 的 then 链都已有 catch（或走 then(onOk, onErr)），无裸 reject。
+- 文件句柄：fsp.open / createWriteStream 共 18 处，全部有 try/finally 或 error 收尾。
+- 路径安全：/api/outputs/delete、下载目录、scene.pkg 解包目标都有 resolve + 前缀校验；
+  guard 的 Host / 回环 / jobId 校验未发现绕过。
+- zip 流式 CRC 累加与 centrals 偏移、range 解析（含 bytes=-N 与 EOF 探测）逐行核对，未发现边界错误。
+- tex 批处理：Rust 侧按输入下标写回结果、JS 侧按下标取，顺序一致（线程数不影响行序）。
+
+测试
+- 新增两条原子写用例：旧的异步写不得盖掉更新的同步写（含反向顺序）；
+  同一毫秒并发写同一文件后，文件必须是完整 JSON（不截断、不拼接）。
+- 全量：336 通过 / 0 失败 / 1 跳过（跳过项仍是缺少抓包夹具的筛选分组解析）。

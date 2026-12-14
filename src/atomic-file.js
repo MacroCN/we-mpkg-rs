@@ -10,11 +10,43 @@ const fs = require('fs');
 const fsp = require('fs').promises;
 const path = require('path');
 
+/**
+ * 每个目标文件的「最新写入序号」。
+ *
+ * 为什么需要：同步写和异步写会同时存在于同一个文件上（退出时 stop() 必须同步落盘，
+ * 平时 persistNow 走异步）。异步写要经过 writeFile → rename 两步，中间会让出事件循环：
+ * 如果这期间来了一次更新的同步写，旧异步写的 rename 后到，就会把新状态盖回旧状态
+ * —— 表现为「任务明明完成了，重开应用又变回排队中」。
+ * 所以每写一次先领一个序号，异步写在真正 rename 之前比一下：自己不是最新就丢 tmp 走人。
+ */
+let seqCounter = 0;
+const latestSeq = new Map();
+
+function nextSeq(file) {
+  const s = ++seqCounter;
+  latestSeq.set(file, s);
+  // 目标文件是有限的几个固定路径；万一被当成通用工具用出上百个 key，清一次即可
+  if (latestSeq.size > 512) latestSeq.clear();
+  return s;
+}
+
+function isStale(file, seq) {
+  const cur = latestSeq.get(file);
+  return cur != null && cur > seq;
+}
+
+let tmpCounter = 0;
+/** 临时文件名必须唯一：同一毫秒里并发写同一个文件时，同名 tmp 会互相截断 */
+function tmpName(file) {
+  return `${file}.${process.pid}.${Date.now()}.${++tmpCounter}.${Math.random().toString(36).slice(2, 6)}.tmp`;
+}
+
 function writeJsonAtomic(file, value) {
   // 先序列化：循环引用等错误在创建临时文件之前就抛，不留下垃圾
   const json = JSON.stringify(value, null, 2);
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+  nextSeq(file); // 同步写一定是最新的：让更早发出的异步写在 rename 前自己放弃
+  const tmp = tmpName(file);
   try {
     fs.writeFileSync(tmp, json, 'utf8');
     fs.renameSync(tmp, file);
@@ -34,14 +66,23 @@ function writeJsonAtomic(file, value) {
  * @param {string} file
  * @param {unknown} value
  * @param {{pretty?: boolean}} [opts]
+ * @returns {Promise<boolean>} false 表示这期间已有更新的写入落了盘，本次主动作废
  */
 async function writeJsonAtomicAsync(file, value, opts = {}) {
+  const seq = nextSeq(file);
   const json = JSON.stringify(value, null, opts.pretty ? 2 : 0);
   await fsp.mkdir(path.dirname(file), { recursive: true });
-  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+  const tmp = tmpName(file);
   try {
     await fsp.writeFile(tmp, json, 'utf8');
+    // 写 tmp 这段时间里可能有更新的写入（典型是退出时的同步落盘）已经落过盘了：
+    // 这时再 rename 就是把旧状态盖回去，直接丢掉这份 tmp。
+    if (isStale(file, seq)) {
+      try { await fsp.unlink(tmp); } catch { /* ignore */ }
+      return false;
+    }
     await fsp.rename(tmp, file);
+    return true;
   } catch (e) {
     try { await fsp.unlink(tmp); } catch { /* 临时文件可能还没创建 */ }
     throw e;

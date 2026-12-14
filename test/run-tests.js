@@ -7128,6 +7128,36 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     assert.strictEqual(JSON.parse(await fs.promises.readFile(f1, 'utf8')).i, 19);
   });
 
+  await testAsync('原子写：更早发出的异步写不会盖掉更新的同步写', async () => {
+    const { writeJsonAtomic, writeJsonAtomicAsync } = require('../src/atomic-file');
+    const dir = tmp('atomic3');
+    const f = path.join(dir, 'stale.json');
+    // 退出流程就是这样：平时走异步 checkpoint，stop() 里必须同步落一次最终状态。
+    // 旧实现里那条在飞的异步写会把最终状态盖回旧值，重启后任务变回「排队中」。
+    const inflight = writeJsonAtomicAsync(f, { v: 1 });
+    writeJsonAtomic(f, { v: 2 });
+    const wrote = await inflight;
+    assert.strictEqual(wrote, false, '过期的异步写必须自己作废，不能落盘');
+    assert.strictEqual(JSON.parse(await fs.promises.readFile(f, 'utf8')).v, 2, '文件必须是更新那次同步写的结果');
+    // 时间倒过来也要成立：先同步、后异步，异步就是最新的，要能正常落盘
+    writeJsonAtomic(f, { v: 3 });
+    assert.strictEqual(await writeJsonAtomicAsync(f, { v: 4 }), true);
+    assert.strictEqual(JSON.parse(await fs.promises.readFile(f, 'utf8')).v, 4);
+  });
+
+  await testAsync('原子写：同一毫秒并发写同一文件，临时文件不互相截断', async () => {
+    const { writeJsonAtomicAsync } = require('../src/atomic-file');
+    const dir = tmp('atomic4');
+    const f = path.join(dir, 'burst.json');
+    // 临时文件名以前是 file.pid.毫秒.tmp：同一毫秒里两次写会指向同一个 tmp，
+    // 一个写完 rename 走，另一个还在往里写，写出半份 JSON。
+    const n = 30;
+    await Promise.all(Array.from({ length: n }, (_, i) => writeJsonAtomicAsync(f, { i, pad: 'x'.repeat(200) })));
+    const back = JSON.parse(await fs.promises.readFile(f, 'utf8'));
+    assert.ok(Number.isInteger(back.i) && back.i >= 0 && back.i < n, `文件里必须是其中一次的完整 JSON，实际 ${JSON.stringify(back).slice(0, 80)}`);
+    assert.strictEqual(back.pad.length, 200, 'JSON 必须完整：不能是两次写拼起来的半份');
+  });
+
   await testAsync('日志采集开关：关掉后普通日志整条丢弃，错误与崩溃照旧落盘', async () => {
     const cap = require('../src/logcap');
     const chunks = [];

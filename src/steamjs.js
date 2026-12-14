@@ -663,7 +663,15 @@ async function downloadFileResumable(client, fileManifest, target, opts = {}) {
     const workers = [];
     const parallel = Math.min(4, pending.length);
     for (let i = 0; i < parallel; i++) workers.push(worker());
-    await Promise.all(workers);
+    // 不能用 Promise.all：它一收到第一条拒绝就返回，另外几条 worker 手里那块可能还在
+    // 解码线程里往同一个 fd 写 —— 随后 finally 里的 closeSync(fd) 会把 fd 号放回池子，
+    // 线程再写就是 EBADF，更糟的是这个号可能已经被别的文件/连接复用，数据就写串了。
+    // 取消/失败都要等所有 worker 真正收手，再关 fd。
+    const settledAll = await Promise.allSettled(workers);
+    if (!failure) {
+      const bad = settledAll.find((r) => r.status === 'rejected');
+      if (bad) failure = bad.reason;
+    }
   
     if (saveTimer) clearTimeout(saveTimer);
     try { await writePart(); } catch (e) {
@@ -807,7 +815,9 @@ function slimFile(f) {
  */
 async function writeManifestCacheAsync(file, manifest) {
   fs.mkdirSync(MANIFEST_CACHE_DIR, { recursive: true });
-  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+  // 临时名要唯一：同一条目被连着重下两次时，两次写可能落在同一毫秒里，
+  // 同名 tmp 会互相截断，写出来的缓存就可能是半份
+  const tmp = `${file}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}.tmp`;
   const out = fs.createWriteStream(tmp);
   // 错误只挂一次监听：逐块写的时候每块都挂 once('error') 会堆出几千个监听器
   let failed = null;
