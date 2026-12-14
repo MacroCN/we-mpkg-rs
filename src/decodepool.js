@@ -119,7 +119,7 @@ function spawnOne(Worker) {
     // CPU 日志里就会漏标，看起来像「有一堆不明 worker 在烧核」。
     const before = taskTids();
     const w = new Worker(WORKER_FILE);
-    const slot = { w, busy: false, job: null, queue: [], done: 0 };
+    const slot = { w, busy: false, job: null, queue: [], done: 0, pending: new Map() };
     setTimeout(() => {
       for (const tid of taskTids()) if (!before.has(tid)) decodeTids.add(Number(tid));
     }, 300).unref?.();
@@ -218,6 +218,14 @@ function dropWorker(slot, err) {
     job.reject(new Error(reason));
   }
   slot.queue = [];
+  // 线程自己收包的任务是并发在途的：线程没了，这些块全部回主线程收
+  if (slot.pending && slot.pending.size) {
+    for (const pj of slot.pending.values()) {
+      clearTimeout(pj.timer);
+      pj.reject(new Error(reason));
+    }
+    slot.pending.clear();
+  }
   slot.busy = false;
   // 崩溃/超时都要尝试补一条回来，否则跑几小时后并行度会永久退化到 1 条
   if (!slot.dying || workers.length < stats.want) scheduleRespawn();
@@ -288,6 +296,41 @@ function onMessage(slot, m) {
   if (m.type === 'ready') {
     // 预热回执，不占任务位；顺手记下线程 tid，供 CPU 日志区分「解码」与「磁盘池」
     if (m.tid) { slot.tid = Number(m.tid); decodeTids.add(slot.tid); }
+    return;
+  }
+
+  // 线程自己收包的任务：并发在途，按 id 认领
+  const pj = slot.pending && slot.pending.get(m.id);
+  if (pj) {
+    clearTimeout(pj.timer);
+    slot.pending.delete(m.id);
+    if (m.type === 'done') {
+      stats.ok += 1;
+      if (m.wheap) stats.workerHeapMb = Number(m.wheap) || 0;
+      if (m.wgc) {
+        stats.workerScav += Number(m.wgc.scav) || 0;
+        stats.workerMark += Number(m.wgc.step) || 0;
+      }
+      // 统一成主线程好用的形状（线程回执里字段叫 wrote，这里对齐成 written）
+      /** @type {FetchResult} */
+      const res = {
+        written: Number(m.wrote) || 0,
+        len: Number(m.len) || 0,
+        kind: m.kind || '',
+        sha1: m.sha1 || '',
+        ms: m.ms || {},
+        net: m.net || null,
+        heapMb: Number(m.wheap) || 0,
+      };
+      pj.resolve(res);
+    } else {
+      stats.fail += 1;
+      const e = new Error(m.message || '线程取块失败');
+      /** @type {any} */ (e).badChunk = !!m.badChunk;
+      /** @type {any} */ (e).notContainer = !!m.notContainer;
+      if (m.code) /** @type {any} */ (e).code = m.code;
+      pj.reject(e);
+    }
     return;
   }
 
@@ -435,6 +478,52 @@ function decodeChunk(enc, key, sha, outBuf, transferIn, write) {
   return new Promise((resolve, reject) => submit(msg, resolve, reject));
 }
 
+/**
+ * 把「收包 + 解密 + 解压 + 校验 + 写盘」整块交给某条线程，主线程只调度。
+ *
+ * 和 decodeChunk 的区别有两点：
+ *  1) 密文根本不过来 —— 线程自己连 CDN，跨线程的 1 MB 搬运彻底消失；
+ *     （beta.24/25 的 GC 就是这块搬运喂出来的，平台线程因此一直有活干）
+ *  2) 不占 slot 的「单任务位」：网络等待期间这条线程还能起别的块，
+ *     否则两条线程排队等网络，四条连接会退化成两条。
+ *
+ * @param {{req:{hostname:string,port:number,secure:boolean,path:string,vhost:string}, key:Buffer, sha:string, write:{fd:number,offset:number,size:number}, idleTimeoutMs?:number}} job
+ */
+function fetchChunk(job) {
+  return new Promise((resolve, reject) => {
+    if (!available()) { reject(new Error('解码线程池不可用')); return; }
+    /** @type {any} */
+    let best = null;
+    for (const s of workers) {
+      if (!best || s.pending.size < best.pending.size) best = s;
+      if (s.pending.size === 0) break;
+    }
+    if (!best) { reject(new Error('解码线程池不可用')); return; }
+    const id = nextId++;
+    const idle = Math.max(1000, Number(job.idleTimeoutMs) || CHUNK_TIMEOUT_MS / 4);
+    // 超时给足余量：单块超时由线程内的空闲巡检负责，这里只兜「线程彻底不理人」
+    const timeoutMs = idle + 20000;
+    const pj = {
+      id,
+      resolve,
+      reject,
+      timer: setTimeout(() => {
+        best.pending.delete(id);
+        stats.timeout += 1;
+        reject(new Error('线程取块超时'));
+      }, timeoutMs),
+    };
+    best.pending.set(id, pj);
+    try {
+      best.w.postMessage(Object.assign({ type: 'fetch', id }, job));
+    } catch (e) {
+      clearTimeout(pj.timer);
+      best.pending.delete(id);
+      reject(e);
+    }
+  });
+}
+
 /** 解码线程自报的堆占用（MB），0 表示没拿到 */
 function workerHeap() { return stats.workerHeapMb || 0; }
 
@@ -452,6 +541,7 @@ function snapshot() {
     ...stats,
     perThread: workers.map((w) => w.done),
     queued: workers.reduce((n, w) => n + w.queue.length, 0),
+    fetching: workers.reduce((n, w) => n + w.pending.size, 0),
     available: !disabled && workers.length > 0,
   };
 }
@@ -473,7 +563,7 @@ function shutdown() {
 }
 
 module.exports = {
-  available, decodeVzip, decodeChunk, snapshot, shutdown, workerHeap, takeWorkerGc, WORKER_FILE,
+  available, decodeVzip, decodeChunk, fetchChunk, snapshot, shutdown, workerHeap, takeWorkerGc, WORKER_FILE,
   __respawnDelay: respawnDelay,
   /** 测试用：按「崩溃」路径丢掉一条线程（不带 dying 标记），验证自愈 */
   __testCrashOne() {

@@ -6721,6 +6721,385 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     }
   });
 
+  /**
+   * 线程取块：解码线程自己连 CDN、自己解密解压校验、自己写盘。
+   *
+   * 这条路的全部意义在于「密文和明文都不跨线程」—— 只要还有 1 MB 在两条线程之间搬一次，
+   * 两头就会各多一次外部内存分配，V8 按「外部内存压力」每块扫一次新生代（beta.24/25 实测）。
+   * 所以这里要验证的不是「能解开」，而是「解在哪个线程、写没写对、错了能不能安全回退」。
+   */
+  async function withChunkServer(enc, fn) {
+    const http = require('http');
+    const hits = [];
+    const srv = http.createServer((req, res) => {
+      hits.push(req.url);
+      res.writeHead(200, { 'Content-Length': enc.length, 'Content-Type': 'application/octet-stream' });
+      res.end(enc);
+    });
+    await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+    try {
+      return await fn({ port: srv.address().port, hits });
+    } finally {
+      await new Promise((r) => srv.close(r));
+    }
+  }
+
+  await testAsync('线程取块：一条线程自己收包 / 解密 / 解压 / 校验 / 按偏移落盘，明文不回主线程', async () => {
+      const crypto = require('crypto');
+      const SteamCrypto = require('@doctormckay/steam-crypto');
+      const pool = require('../src/decodepool');
+      assert.ok(pool.available(), '解码线程池必须可用（这条路径的前提）');
+
+      const key = crypto.randomBytes(32);
+      const plain = Buffer.alloc(4096);
+      for (let i = 0; i < plain.length; i += 1) plain[i] = (i * 31) & 0xff;
+      const enc = SteamCrypto.symmetricEncrypt(vzipBlock(plain), key);
+      const sha = crypto.createHash('sha1').update(plain).digest('hex');
+
+      await withChunkServer(enc, async ({ port, hits }) => {
+        const file = path.join(tmp('wfwrite'), 'chunk.bin');
+        const fd = fs.openSync(file, 'w');
+        try {
+          const r = await pool.fetchChunk({
+            req: { hostname: '127.0.0.1', port, secure: false, path: `/depot/1/chunk/${sha}`, vhost: '127.0.0.1' },
+            key,
+            sha,
+            write: { fd, offset: 7, size: plain.length },
+            idleTimeoutMs: 2000,
+          });
+          assert.strictEqual(hits.length, 1, '线程必须自己发了一次请求');
+          assert.ok(!('out' in r), '只回凭据，不回明文（明文留在解码线程里复用）');
+          assert.strictEqual(r.written, plain.length);
+          assert.strictEqual(r.len, plain.length);
+          assert.strictEqual(r.kind, 'vzip');
+          assert.ok(r.net && typeof r.net.ms === 'number', '要带回收包耗时');
+          assert.ok(r.net.socket && 'remoteAddress' in r.net.socket, '要带回 socket 事实（直连取证要用）');
+        } finally {
+          fs.closeSync(fd);
+        }
+        const got = fs.readFileSync(file);
+        assert.strictEqual(got.length, 7 + plain.length, '按偏移写：前面那段应该是空洞');
+        assert.strictEqual(Buffer.compare(got.subarray(7), plain), 0, '落盘内容必须与明文逐字节一致');
+      });
+  });
+
+
+  /** 假 client：只提供 fetchAndDecode 需要的两个接口 */
+  function fakeSteamClient(depotKey) {
+    return {
+      getDepotDecryptionKey: async () => ({ key: depotKey }),
+      getContentServers: async () => ({ servers: [] }),
+      getCDNAuthToken: async () => ({ token: '' }),
+    };
+  }
+
+  await testAsync('线程取块：fetchAndDecode 默认就走线程收包（主线程收包一次都不该被调用）', async () => {
+      const crypto = require('crypto');
+      const SteamCrypto = require('@doctormckay/steam-crypto');
+      const cf = require('../src/chunkfetch');
+
+      const key = crypto.randomBytes(32);
+      const plain = Buffer.from('整条取块链：线程收包 → 解密 → 解压 → 校验 → 落盘', 'utf8');
+      const enc = SteamCrypto.symmetricEncrypt(vzipBlock(plain), key);
+      const sha = crypto.createHash('sha1').update(plain).digest('hex');
+
+      let mainFetchCalled = 0;
+      cf.__setFetchImpl(() => { mainFetchCalled += 1; return Promise.resolve(enc); });
+      cf.clearKeyCache();
+      const before = cf.__wfetch().chunks;
+
+      await withChunkServer(enc, async ({ port }) => {
+        const file = path.join(tmp('we2e'), 'chunk.bin');
+        const fd = fs.openSync(file, 'w');
+        try {
+          const r = await cf.fetchAndDecode(fakeSteamClient(key), {
+            appID: 480,
+            depotID: 731,
+            sha,
+            server: { Host: '127.0.0.1', Port: String(port), vhost: '127.0.0.1' },
+            writeTo: { fd, offset: 3, size: plain.length },
+          });
+          assert.strictEqual(mainFetchCalled, 0, '走线程收包时，主线程那条收包路径不该被调用');
+          assert.strictEqual(r.written, plain.length);
+        } finally {
+          fs.closeSync(fd);
+        }
+        const got = fs.readFileSync(file);
+        assert.strictEqual(Buffer.compare(got.subarray(3, 3 + plain.length), plain), 0);
+      });
+      assert.strictEqual(cf.__wfetch().chunks, before + 1, '统计要记到「线程取块」上');
+      cf.__setFetchImpl(null);
+  });
+
+  await testAsync('线程取块：连不上节点时自动退回主线程收包，这块照样能下下来', async () => {
+      const crypto = require('crypto');
+      const SteamCrypto = require('@doctormckay/steam-crypto');
+      const cf = require('../src/chunkfetch');
+
+      const key = crypto.randomBytes(32);
+      const plain = Buffer.from('线程连不上，主线程接着收', 'utf8');
+      const enc = SteamCrypto.symmetricEncrypt(vzipBlock(plain), key);
+      const sha = crypto.createHash('sha1').update(plain).digest('hex');
+
+      let mainFetchCalled = 0;
+      cf.__setFetchImpl(() => { mainFetchCalled += 1; return Promise.resolve(enc); });
+      cf.clearKeyCache();
+      const before = cf.__wfetch().chunks;
+
+      const file = path.join(tmp('wfbk'), 'chunk.bin');
+      const fd = fs.openSync(file, 'w');
+      try {
+        // 1 号端口不会有人监听：线程收包必然失败
+        const r = await cf.fetchAndDecode(fakeSteamClient(key), {
+          appID: 480,
+          depotID: 731,
+          sha,
+          server: { Host: '127.0.0.1', Port: '1', vhost: '127.0.0.1' },
+          writeTo: { fd, offset: 0, size: plain.length },
+        });
+        assert.strictEqual(mainFetchCalled, 1, '线程失败后必须由主线程收包兜住');
+        assert.ok(r.written || r.length, '这块最终要有结果');
+      } finally {
+        fs.closeSync(fd);
+      }
+      const got = fs.readFileSync(file);
+      assert.strictEqual(Buffer.compare(got.subarray(0, plain.length), plain), 0, '回退之后落盘内容必须正确');
+      assert.strictEqual(cf.__wfetch().chunks, before, '失败的那次不该算进「线程取块」成功数');
+      cf.__setFetchImpl(null);
+  });
+
+  await testAsync('线程取块：sha 不符判坏块且一个字节都不写', async () => {
+      const crypto = require('crypto');
+      const SteamCrypto = require('@doctormckay/steam-crypto');
+      const pool = require('../src/decodepool');
+
+      const key = crypto.randomBytes(32);
+      const plain = Buffer.from('这一块的 sha 我们已经故意写错，线程必须拒绝落盘', 'utf8');
+      const enc = SteamCrypto.symmetricEncrypt(vzipBlock(plain), key);
+      const wrong = 'f'.repeat(40);
+
+      await withChunkServer(enc, async ({ port }) => {
+        const file = path.join(tmp('wfbad'), 'chunk.bin');
+        const fd = fs.openSync(file, 'w');
+        let err = null;
+        try {
+          await pool.fetchChunk({
+            req: { hostname: '127.0.0.1', port, secure: false, path: '/depot/1/chunk/x', vhost: '127.0.0.1' },
+            key,
+            sha: wrong,
+            write: { fd, offset: 0, size: plain.length },
+            idleTimeoutMs: 2000,
+          });
+        } catch (e) { err = e; } finally { fs.closeSync(fd); }
+        assert.ok(err, 'sha 不符必须报错');
+        assert.ok(err.badChunk, '必须标成坏块（上层据此换节点重试这一块）');
+        assert.strictEqual(fs.statSync(file).size, 0, '坏块绝不能写进文件');
+      });
+  });
+
+  await testAsync('线程取块：不认识的容器不算坏块，交给主线程按原路径解', async () => {
+      const crypto = require('crypto');
+      const SteamCrypto = require('@doctormckay/steam-crypto');
+      const pool = require('../src/decodepool');
+
+      // 老 depot 的 ZIP 分块：线程解不了（也不该由它解），但绝不能判成坏块
+      const key = crypto.randomBytes(32);
+      const zip = Buffer.concat([Buffer.from('PK\u0003\u0004', 'latin1'), Buffer.alloc(64, 7)]);
+      const enc = SteamCrypto.symmetricEncrypt(zip, key);
+
+      await withChunkServer(enc, async ({ port }) => {
+        const file = path.join(tmp('wfzip'), 'chunk.bin');
+        const fd = fs.openSync(file, 'w');
+        let err = null;
+        try {
+          await pool.fetchChunk({
+            req: { hostname: '127.0.0.1', port, secure: false, path: '/depot/1/chunk/y', vhost: '127.0.0.1' },
+            key,
+            sha: '',
+            write: { fd, offset: 0, size: zip.length },
+            idleTimeoutMs: 2000,
+          });
+        } catch (e) { err = e; } finally { fs.closeSync(fd); }
+        assert.ok(err, '线程必须把这块让出来');
+        assert.strictEqual(!!err.badChunk, false, '不能判成坏块，否则这份内容会整份下不下来');
+        assert.ok(err.notContainer, '要明确告诉主线程「这不是我该解的容器」');
+        assert.strictEqual(fs.statSync(file).size, 0);
+      });
+  });
+
+  await testAsync('线程取块：并发的块不走单任务队列（网络等待期间线程还能接下一块）', async () => {
+      const crypto = require('crypto');
+      const SteamCrypto = require('@doctormckay/steam-crypto');
+      const pool = require('../src/decodepool');
+
+      const key = crypto.randomBytes(32);
+      const mk = (tag) => {
+        const plain = Buffer.from(`并发取块 ${tag}`.repeat(64), 'utf8');
+        return { plain, enc: SteamCrypto.symmetricEncrypt(vzipBlock(plain), key), sha: crypto.createHash('sha1').update(plain).digest('hex') };
+      };
+      const items = [mk('a'), mk('b'), mk('c'), mk('d')];
+
+      await withChunkServer(items[0].enc, async ({ port, hits }) => {
+        const dir = tmp('wfpar');
+        const fds = items.map((_, i) => fs.openSync(path.join(dir, `c${i}.bin`), 'w'));
+        try {
+          const one = (it, i) => pool.fetchChunk({
+            req: { hostname: '127.0.0.1', port, secure: false, path: `/depot/1/chunk/${it.sha}`, vhost: '127.0.0.1' },
+            key, sha: it.sha, write: { fd: fds[i], offset: 0, size: it.plain.length }, idleTimeoutMs: 2000,
+          });
+          // 服务器只发第一块的内容，其余块按内容不匹配失败 —— 这里只验「四个请求能同时在途」
+          const rs = await Promise.allSettled(items.map(one));
+          assert.strictEqual(hits.length, items.length, '四块必须各自发过请求，不能被串行化吞掉');
+          assert.ok(rs[0].status === 'fulfilled', '第一块应该成功');
+        } finally {
+          for (const fd of fds) fs.closeSync(fd);
+        }
+        const got = fs.readFileSync(path.join(dir, 'c0.bin'));
+        assert.strictEqual(Buffer.compare(got, items[0].plain), 0);
+      });
+  });
+
+  test('日志脱敏：Node 侧打印 accountName 必须走 logsafe.account', () => {
+    for (const f of ['src/server.js', 'src/webcookie.js', 'src/steamjs.js']) {
+      const lines = fs.readFileSync(path.join(__dirname, '..', f), 'utf8').split(/\r?\n/);
+      lines.forEach((line, i) => {
+        if (!/console\.log|onLog\(/.test(line)) return;
+        if (!/accountName/.test(line)) return;
+        assert.ok(/logsafe\.account\(/.test(line), `${f}:${i + 1} 直接打印了 accountName：${line.trim()}`);
+      });
+    }
+  });
+
+  /**
+   * 隐私守卫：仓库是公开的，而且 src/ 会被打进 APK 的 assets，所以「源码里出现个人信息」
+   * 等于「全网可见 + 每个安装包里都能解出来」。这里扫仓库文本与 assets 包，命中即失败。
+   *
+   * 只看能明确判定的模式（宁可漏报，不要误报把测试搞成噪音）：
+   *   - 常见凭据：PAT / AWS Key / 私钥头 / 三段式 JWT
+   *   - 手机号、SteamID64（测试里 7656119800000000x 的假号放行）
+   *   - 邮箱（只认常见 TLD，且 GitHub noreply 与 example.* 放行）
+   *   - 历史泄露值（黑名单，拼接构造，避免本文件自己命中扫描）
+   */
+  test('隐私：仓库与 assets 包内不得出现个人信息或凭据', () => {
+    const root = path.join(__dirname, '..');
+    const TEXT_EXT = /\.(js|json|md|txt|kt|java|rs|yml|yaml|bat|xml|gradle|properties|toml)$/i;
+    const SKIP_DIRS = new Set(['node_modules', '.git', 'build', '.gradle', 'jniLibs', 'output', 'logs', 'downloads', 'licenses']);
+    const SKIP_FILES = new Set(['package-lock.json']);
+    const TLDS = new Set(('com cn net org io dev me info tech xyz top edu gov uk jp de ru app local tw hk sg us')
+      .split(' '));
+    const MAX_BYTES = 2 << 20;
+    // 已知泄露值不入库：只存 (盐 + 值) 的 sha256 前 16 位。
+    // 背景：曾经把真实 Steam 账号名当作脱敏示例写进代码，随公开仓库和每个 APK 一起发布出去了。
+    // 这里用摘要比对守住「不许再写回来」，同时避免测试文件本身成为新的泄露源。
+    // 自检值同样拼接构造、摘要运行时现算，用来确认整条哈希比对链路没坏。
+    const DENY_SALT = 'wempkg-privacy';
+    const sha16 = (v) => crypto.createHash('sha256').update(DENY_SALT + v).digest('hex').slice(0, 16);
+    const PROBE_VALUE = 'probe_' + 'pii_value';
+    const DENY_SHA = new Set(['a7bb91c271073b30', sha16(PROBE_VALUE)]);
+
+    const hits = [];
+    const scanInto = (out, name, text) => {
+      const push = (kind, value) => out.push(`${kind} ${name}: ${value}`);
+      const RULES = [
+        [/\bghp_[A-Za-z0-9]{30,}\b/g, 'PAT'],
+        [/\bgithub_pat_[A-Za-z0-9_]{30,}\b/g, 'PAT'],
+        [/AKIA[0-9A-Z]{16}/g, 'AWS Key'],
+        [/-----BEGIN [A-Z ]*PRIVATE KEY-----/g, '私钥'],
+        [/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,}/g, 'JWT'],
+        [/(?<![\d.])1[3-9]\d{9}(?![\d.])/g, '手机号'],
+        [/\b7656119\d{10}\b/g, 'SteamID64'],
+      ];
+      for (const [re, kind] of RULES) {
+        for (const m of text.match(re) || []) {
+          if (kind === 'SteamID64' && /^7656119800000000\d$/.test(m)) continue; // 测试里的假号
+          push(kind, m);
+        }
+      }
+      for (const m of text.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g) || []) {
+        const tld = m.slice(m.lastIndexOf('.') + 1).toLowerCase();
+        if (!TLDS.has(tld)) continue;                       // Kotlin 的 this@foo.bar 之类的误报
+        if (/@(?:users\.)?noreply\.github\.com$/.test(m)) continue;
+        if (/@example\.(com|org|net)$/.test(m)) continue;
+        push('邮箱', m);
+      }
+      for (const m of text.match(/[A-Za-z0-9_.-]{4,64}/g) || []) {
+        if (DENY_SHA.has(sha16(m))) push('已知泄露值', m);
+      }
+    };
+    const scan = (name, text) => scanInto(hits, name, text);
+
+    const walk = (rel) => {
+      const abs = path.join(root, rel);
+      const st = fs.statSync(abs);
+      if (st.isDirectory()) {
+        if (SKIP_DIRS.has(path.basename(abs))) return;
+        for (const ent of fs.readdirSync(abs)) walk(rel ? `${rel}/${ent}` : ent);
+        return;
+      }
+      if (!TEXT_EXT.test(abs) || SKIP_FILES.has(path.basename(abs)) || st.size > MAX_BYTES) return;
+      scan(rel, fs.readFileSync(abs, 'utf8'));
+    };
+    for (const dir of ['src', 'bin', 'test', 'tools', 'android', 'rust', 'release-notes', '.github']) walk(dir);
+    for (const f of ['README.md', 'REPAIR-PLAN.md', 'RELEASING.md', 'package.json', 'THIRD-PARTY-NOTICES.md']) walk(f);
+
+    // assets 包会被原样装进 APK：单独再扫一遍包里属于本项目的条目，防止「源码改了但 zip 没重打」。
+    // 只扫 src/、bin/ 与根 package.json —— 包内 node_modules 里的作者邮箱是第三方元数据，不归我们管。
+    const zipPath = path.join(root, 'android', 'app', 'src', 'main', 'assets', 'nodejs-project.zip');
+    if (fs.existsSync(zipPath)) {
+      for (const [name, data] of readZipEntries(fs.readFileSync(zipPath))) {
+        const ours = name === 'package.json' || /^(?:src|bin)\/.+\.(?:js|json)$/i.test(name);
+        if (!ours) continue;
+        scan(`assets/${name}`, data.toString('utf8'));
+      }
+    }
+
+    assert.deepStrictEqual(hits.slice(0, 10), [],
+      `发现疑似个人信息/凭据（共 ${hits.length} 处，前 10 条）：\n      ${hits.slice(0, 10).join('\n      ')}`);
+
+    // 规则自检：样本必须被认出来，避免正则失效后测试静默变成空转。
+    // 样本拼接构造，否则这个测试文件自己就会被上面的扫描命中。
+    const probe = [];
+    scanInto(probe, '自检样本', [
+      '138' + '0013' + '8000',
+      'ghp_' + 'a'.repeat(36),
+      '7656119' + '8012345678',
+      'someone' + '@' + 'mail.com',
+      PROBE_VALUE,
+    ].join(' '));
+    assert.strictEqual(probe.length, 5, `隐私扫描规则失效，只命中 ${probe.length}/5 类样本`);
+  });
+
+  await testAsync('分块解密：与 steam-crypto 等价；坏密文只报坏块，不会打死解码线程', async () => {
+    const crypto = require('crypto');
+    const SteamCrypto = require('@doctormckay/steam-crypto');
+    const { decryptChunk } = require('../src/steamdecrypt');
+    const pool = require('../src/decodepool');
+
+    const key = crypto.randomBytes(32);
+    // 各种长度都要对得上：填充块（1~16 字节）最容易在这里被写错
+    for (const n of [1, 15, 16, 17, 63, 64, 1024]) {
+      const plain = crypto.randomBytes(n);
+      const enc = SteamCrypto.symmetricEncrypt(plain, key);
+      const mine = decryptChunk(enc, key);
+      assert.strictEqual(Buffer.compare(mine, plain), 0, `${n} 字节：解出来必须与原文一致`);
+      assert.strictEqual(Buffer.compare(mine, SteamCrypto.symmetricDecrypt(enc, key)), 0, `${n} 字节：必须与 steam-crypto 一致`);
+    }
+
+    // 坏密文：steam-crypto 那套实现会让 OpenSSL 的报错从流内部冒成未捕获异常
+    // （主线程 = 进程退出，解码线程 = 线程 ExitCode 1），这里必须只是普通拒绝
+    const beforeWorkers = pool.snapshot().workers;
+    let bad = 0;
+    for (const len of [20, 31, 100]) {
+      let err = null;
+      try { await pool.decodeChunk(Buffer.alloc(len, 9), key, '', null, false, null); } catch (e) { err = e; }
+      assert.ok(err, `${len} 字节的坏密文必须报错`);
+      assert.ok(err.badChunk, `${len} 字节：要标成坏块`);
+      bad += 1;
+    }
+    assert.strictEqual(bad, 3);
+    assert.strictEqual(pool.snapshot().workers, beforeWorkers, '三条坏密文之后线程必须一条不少');
+  });
+
   // 解码线程是 unref 的，但显式收掉更干净（也避免 CI 上留下 2 条线程的告警）
   try { require('../src/decodepool').shutdown(); } catch { /* 没有就算了 */ }
 
@@ -7253,115 +7632,7 @@ test('日志脱敏：账号与 SteamID 只留可辨认前缀', () => {
   assert.strictEqual(logsafe.account(null), '（未登录）');
 });
 
-test('日志脱敏：Node 侧打印 accountName 必须走 logsafe.account', () => {
-  for (const f of ['src/server.js', 'src/webcookie.js', 'src/steamjs.js']) {
-    const lines = fs.readFileSync(path.join(__dirname, '..', f), 'utf8').split(/\r?\n/);
-    lines.forEach((line, i) => {
-      if (!/console\.log|onLog\(/.test(line)) return;
-      if (!/accountName/.test(line)) return;
-      assert.ok(/logsafe\.account\(/.test(line), `${f}:${i + 1} 直接打印了 accountName：${line.trim()}`);
-    });
-  }
-});
 
-/**
- * 隐私守卫：仓库是公开的，而且 src/ 会被打进 APK 的 assets，所以「源码里出现个人信息」
- * 等于「全网可见 + 每个安装包里都能解出来」。这里扫仓库文本与 assets 包，命中即失败。
- *
- * 只看能明确判定的模式（宁可漏报，不要误报把测试搞成噪音）：
- *   - 常见凭据：PAT / AWS Key / 私钥头 / 三段式 JWT
- *   - 手机号、SteamID64（测试里 7656119800000000x 的假号放行）
- *   - 邮箱（只认常见 TLD，且 GitHub noreply 与 example.* 放行）
- *   - 历史泄露值（黑名单，拼接构造，避免本文件自己命中扫描）
- */
-test('隐私：仓库与 assets 包内不得出现个人信息或凭据', () => {
-  const root = path.join(__dirname, '..');
-  const TEXT_EXT = /\.(js|json|md|txt|kt|java|rs|yml|yaml|bat|xml|gradle|properties|toml)$/i;
-  const SKIP_DIRS = new Set(['node_modules', '.git', 'build', '.gradle', 'jniLibs', 'output', 'logs', 'downloads', 'licenses']);
-  const SKIP_FILES = new Set(['package-lock.json']);
-  const TLDS = new Set(('com cn net org io dev me info tech xyz top edu gov uk jp de ru app local tw hk sg us')
-    .split(' '));
-  const MAX_BYTES = 2 << 20;
-  // 已知泄露值不入库：只存 (盐 + 值) 的 sha256 前 16 位。
-  // 背景：曾经把真实 Steam 账号名当作脱敏示例写进代码，随公开仓库和每个 APK 一起发布出去了。
-  // 这里用摘要比对守住「不许再写回来」，同时避免测试文件本身成为新的泄露源。
-  // 自检值同样拼接构造、摘要运行时现算，用来确认整条哈希比对链路没坏。
-  const DENY_SALT = 'wempkg-privacy';
-  const sha16 = (v) => crypto.createHash('sha256').update(DENY_SALT + v).digest('hex').slice(0, 16);
-  const PROBE_VALUE = 'probe_' + 'pii_value';
-  const DENY_SHA = new Set(['a7bb91c271073b30', sha16(PROBE_VALUE)]);
-
-  const hits = [];
-  const scanInto = (out, name, text) => {
-    const push = (kind, value) => out.push(`${kind} ${name}: ${value}`);
-    const RULES = [
-      [/\bghp_[A-Za-z0-9]{30,}\b/g, 'PAT'],
-      [/\bgithub_pat_[A-Za-z0-9_]{30,}\b/g, 'PAT'],
-      [/AKIA[0-9A-Z]{16}/g, 'AWS Key'],
-      [/-----BEGIN [A-Z ]*PRIVATE KEY-----/g, '私钥'],
-      [/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,}/g, 'JWT'],
-      [/(?<![\d.])1[3-9]\d{9}(?![\d.])/g, '手机号'],
-      [/\b7656119\d{10}\b/g, 'SteamID64'],
-    ];
-    for (const [re, kind] of RULES) {
-      for (const m of text.match(re) || []) {
-        if (kind === 'SteamID64' && /^7656119800000000\d$/.test(m)) continue; // 测试里的假号
-        push(kind, m);
-      }
-    }
-    for (const m of text.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g) || []) {
-      const tld = m.slice(m.lastIndexOf('.') + 1).toLowerCase();
-      if (!TLDS.has(tld)) continue;                       // Kotlin 的 this@foo.bar 之类的误报
-      if (/@(?:users\.)?noreply\.github\.com$/.test(m)) continue;
-      if (/@example\.(com|org|net)$/.test(m)) continue;
-      push('邮箱', m);
-    }
-    for (const m of text.match(/[A-Za-z0-9_.-]{4,64}/g) || []) {
-      if (DENY_SHA.has(sha16(m))) push('已知泄露值', m);
-    }
-  };
-  const scan = (name, text) => scanInto(hits, name, text);
-
-  const walk = (rel) => {
-    const abs = path.join(root, rel);
-    const st = fs.statSync(abs);
-    if (st.isDirectory()) {
-      if (SKIP_DIRS.has(path.basename(abs))) return;
-      for (const ent of fs.readdirSync(abs)) walk(rel ? `${rel}/${ent}` : ent);
-      return;
-    }
-    if (!TEXT_EXT.test(abs) || SKIP_FILES.has(path.basename(abs)) || st.size > MAX_BYTES) return;
-    scan(rel, fs.readFileSync(abs, 'utf8'));
-  };
-  for (const dir of ['src', 'bin', 'test', 'tools', 'android', 'rust', 'release-notes', '.github']) walk(dir);
-  for (const f of ['README.md', 'REPAIR-PLAN.md', 'RELEASING.md', 'package.json', 'THIRD-PARTY-NOTICES.md']) walk(f);
-
-  // assets 包会被原样装进 APK：单独再扫一遍包里属于本项目的条目，防止「源码改了但 zip 没重打」。
-  // 只扫 src/、bin/ 与根 package.json —— 包内 node_modules 里的作者邮箱是第三方元数据，不归我们管。
-  const zipPath = path.join(root, 'android', 'app', 'src', 'main', 'assets', 'nodejs-project.zip');
-  if (fs.existsSync(zipPath)) {
-    for (const [name, data] of readZipEntries(fs.readFileSync(zipPath))) {
-      const ours = name === 'package.json' || /^(?:src|bin)\/.+\.(?:js|json)$/i.test(name);
-      if (!ours) continue;
-      scan(`assets/${name}`, data.toString('utf8'));
-    }
-  }
-
-  assert.deepStrictEqual(hits.slice(0, 10), [],
-    `发现疑似个人信息/凭据（共 ${hits.length} 处，前 10 条）：\n      ${hits.slice(0, 10).join('\n      ')}`);
-
-  // 规则自检：样本必须被认出来，避免正则失效后测试静默变成空转。
-  // 样本拼接构造，否则这个测试文件自己就会被上面的扫描命中。
-  const probe = [];
-  scanInto(probe, '自检样本', [
-    '138' + '0013' + '8000',
-    'ghp_' + 'a'.repeat(36),
-    '7656119' + '8012345678',
-    'someone' + '@' + 'mail.com',
-    PROBE_VALUE,
-  ].join(' '));
-  assert.strictEqual(probe.length, 5, `隐私扫描规则失效，只命中 ${probe.length}/5 类样本`);
-});
 
 async function testAsync(name, fn) {
   try {

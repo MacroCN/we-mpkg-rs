@@ -19,13 +19,16 @@ const http = require('http');
 const https = require('https');
 const crypto = require('crypto');
 const zlib = require('zlib');
-const SteamCrypto = require('@doctormckay/steam-crypto');
 const CdnCompression = require('steam-user/components/cdn_compression');
 const { warnOnce } = require('./warn');
 const vzip = require('./vzip');
 const vzstd = require('./vzstd');
 const { withFamily } = require('./netpref');
 const netagent = require('./netagent');
+// TLS 套件偏好放在 ciphers.js：主线程收包与解码线程收包必须用同一份
+const ciphers = require('./ciphers');
+const { decryptChunk } = require('./steamdecrypt');
+const CIPHER_PREF = ciphers.CIPHER_PREF;
 const diag = require('./diag');
 const os = require('os');
 const clock = require('./clock');
@@ -535,7 +538,9 @@ async function defaultDecode(enc, key, sha, timing, reuseBuf, transferIn, writeT
   }
 
   const t0 = hr();
-  const plain = SteamCrypto.symmetricDecrypt(enc, key);
+  // 解密走 ./steamdecrypt（不是 steam-crypto）：后者会让 OpenSSL 的报错从流内部冒成
+  // 未捕获异常 —— 一条坏密文就能把整个 Node 进程带走。这里失败就是普通的 badChunk。
+  const plain = decryptChunk(enc, key);
   const t1 = hr();
   // 走到这里说明线程没接（或刚失败）：别再把块丢回线程池绕一圈
   const out = await unzip(plain, { noPool: true });
@@ -560,6 +565,32 @@ async function defaultDecode(enc, key, sha, timing, reuseBuf, transferIn, writeT
 let fetchImpl = fetchEncrypted;
 let decodeImpl = defaultDecode;
 
+// ---- 整块交给解码线程（它自己收包） ----
+// 只要密文是从主线程 postMessage 过去的，每块就有 1 MB 在两条线程之间搬一次：
+// 两头各新分配一块外部内存 → V8 按「外部内存压力」每块扫一次新生代，
+// 平台线程因此长期有活干（beta.24/25 实测 1.1~1.5 s / 64 MB，占 Node CPU 四成）。
+// 让线程自己连 CDN 收包，这条搬运就整个消失：主线程只剩「发一个请求描述、收一个凭据」。
+// 收包/解密/解压/sha1/落盘全在一条线程里完成，一条 TLS 连接也只用一条线程的核。
+let fetchInWorker = null;      // null = 还没读过设置
+let fetchWorkerFailStreak = 0; // 连续失败次数：到阈值就整场回退主线程收包
+let fetchWorkerOff = false;
+let fetchWorkerNotContainer = 0; // 线程解不了的容器块数（ZIP 之类，走主线程原路径）
+const wfetchStats = { chunks: 0, bytes: 0 };
+const FETCH_WORKER_MAX_FAILS = 3;
+
+/** settings.json 里的 fetchInWorker !== false 才算开（故障时可一键关掉） */
+function readFetchInWorkerSetting() {
+  if (fetchInWorker !== null) return fetchInWorker;
+  try {
+    const { config } = require('./config');
+    const fs = require('fs');
+    const path = require('path');
+    const j = JSON.parse(fs.readFileSync(path.join(config.CACHE_DIR, 'settings.json'), 'utf8')) || {};
+    fetchInWorker = j.fetchInWorker !== false;
+  } catch { fetchInWorker = true; }
+  return fetchInWorker;
+}
+
 async function pickServer(client, appID) {
   const r = await client.getContentServers(appID);
   const list = (r && r.servers) || [];
@@ -567,28 +598,7 @@ async function pickServer(client, appID) {
   return list[Math.floor(Math.random() * list.length)];
 }
 
-// ---- TLS 套件偏好 ----
-// 真机实测（Xiaomi 2410DPN6CC，CPU 明确带 aes 指令）：
-//   aes-128-gcm 5.03 ms/MB ≈ 199 MB/s ／ aes-256-gcm 5.74 ms/MB ≈ 174 MB/s
-//   chacha20-poly1305 1.56 ms/MB ≈ 642 MB/s
-// 也就是这台设备上 libnode 的 OpenSSL 根本没走 AES 硬件指令（cross-compile 常见的
-// armcap 探测失败），而 ChaCha20 的纯 C 实现反而快 3 倍多。TLS 实际协商的是
-// TLS_AES_128_GCM_SHA256 —— 正好踩在最慢的那条路上。
-//
-// 对策不需要重编 libnode：把 ChaCha20-Poly1305 排到套件列表最前面，让协商改走它。
-// 服务端不支持 ChaCha20 时自动回落到 AES，不会连不上。TLS1.2 的等价套件也一并列上，
-// 否则老服务端会因为「列表里只有 TLS1.3 名字」而直接握手失败。
-const CIPHER_PREF = [
-  'TLS_CHACHA20_POLY1305_SHA256',
-  'TLS_AES_128_GCM_SHA256',
-  'TLS_AES_256_GCM_SHA384',
-  'ECDHE-ECDSA-CHACHA20-POLY1305',
-  'ECDHE-RSA-CHACHA20-POLY1305',
-  'ECDHE-ECDSA-AES128-GCM-SHA256',
-  'ECDHE-RSA-AES128-GCM-SHA256',
-  'ECDHE-ECDSA-AES256-GCM-SHA384',
-  'ECDHE-RSA-AES256-GCM-SHA384',
-].join(':');
+
 
 // ---- 全局在途块上限 ----
 // 每个下载任务是 4 路并发，下载中心最多同时跑 3 个任务 —— 也就是最多 12 条 TLS 连接
@@ -643,6 +653,68 @@ async function fetchAndDecodeInner(client, { appID, depotID, sha, server, timeou
     const r = await client.getCDNAuthToken(appID, depotID, vhost);
     token = (r && r.token) || '';
   }
+  // ---- 首选：整块交给解码线程，它自己连 CDN 收包 ----
+  // 只有这样，「每块 1 MB 跨线程搬运 → 两头各一次外部内存分配 → 每块一次 scavenge」
+  // 这条链才会被整个掐断；主线程在这条路上只剩发一个描述、收一个凭据。
+  if (writeTo && !fetchWorkerOff && readFetchInWorkerSetting()) {
+    try {
+      const pool = require('./decodepool');
+      if (pool.available() && typeof pool.fetchChunk === 'function') {
+        const secure = srv.https_support === 'mandatory';
+        const host = srv.Host;
+        const vhost = srv.vhost || host;
+        const port = Number(srv.Port) || (secure ? 443 : 80);
+        const t0 = hr();
+        const r = await pool.fetchChunk({
+          req: { hostname: host, port, secure, path: `/depot/${depotID}/chunk/${sha}${token || ''}`, vhost },
+          key,
+          sha,
+          write: { fd: writeTo.fd, offset: Number(writeTo.offset) || 0, size: Number(writeTo.size) || 0 },
+          idleTimeoutMs: timeoutMs,
+        });
+        const cost = hr() - t0;
+        fetchWorkerFailStreak = 0;
+        wfetchStats.chunks += 1;
+        wfetchStats.bytes += r.len || 0;
+        // 直连取证：socket 事实由线程带回来，这里按同一套规则拼那一行
+        const f = r.net && r.net.socket;
+        if (f) {
+          noteDirect(host, vhost, /** @type {any} */ ({
+            remoteAddress: f.remoteAddress,
+            localAddress: f.localAddress,
+            remotePort: f.remotePort,
+            getCipher: () => ({ name: f.cipher }),
+            getProtocol: () => f.protocol,
+          }), port);
+        }
+        const ms = r.ms || {};
+        // 主线程占用≈0：整条链都不在这里，只有一次 postMessage 的收发
+        noteDecode(r.len, 0, { offMain: Number(ms.total) || 0, ipc: 0 });
+        // 限速按线程里真正烧掉的 CPU 扣：解密/解压/sha1 + 收包拷贝（都算这台机器的账）
+        await paceDecode((Number(ms.total) || 0) + (Number(ms.net) || 0) * 0.15 + cost * 0.02);
+        return { written: r.written, len: r.len };
+      }
+    } catch (e) {
+      // 数据本身不对（长度/hash 不符）：换回主线程解也一样，直接让上层换节点重试
+      if (e && e.badChunk) throw e;
+      // 线程只认 VZip / VZstd：老 depot 的 ZIP 分块（或任何它解不了的容器）走主线程原路径，
+      // 这不算「线程出问题」，既不记失败次数，也不必刷告警
+      if (e && e.notContainer) {
+        fetchWorkerNotContainer += 1;
+        // 落到下面的主线程路径（它会按原来的方式解容器、落盘）
+      } else {
+        fetchWorkerFailStreak += 1;
+        if (fetchWorkerFailStreak >= FETCH_WORKER_MAX_FAILS && !fetchWorkerOff) {
+          fetchWorkerOff = true;
+          console.log(`  ⚠ 线程取块连续失败 ${fetchWorkerFailStreak} 次，本次运行改由主线程收包（${(e && e.message) || e}）`);
+        } else {
+          warnOnce('fetch.worker', '线程取块失败，本块改在主线程收', e);
+        }
+      }
+      // 落到下面的主线程路径：同一块重收一次，上层不会看到这次失败
+    }
+  }
+
   const enc = await fetchImpl({
     depotID, sha, server: srv, token, idleTimeoutMs: timeoutMs,
   });
@@ -856,6 +928,12 @@ function noteDecode(bytes, ms, stages = {}) {
     + (decStats.offMs > 0
       ? `\n  解码线程：${(decStats.offMs / 1000).toFixed(1)} s（${per(decStats.offMs)} ms/MB，不在主线程）`
       : '')
+    // 线程自己收包这条路：明文从头到尾没进过主线程（也就没有那 1 MB 的跨线程搬运）
+    + (wfetchStats.chunks
+      ? `\n  线程取块：${wfetchStats.chunks} 块 / ${(wfetchStats.bytes / 1048576).toFixed(0)} MB`
+        + `（收包+解密+解压+校验+落盘全在解码线程；主线程只发描述、收凭据）`
+        + (fetchWorkerNotContainer ? `；${fetchWorkerNotContainer} 块不是 VZip/VZstd，走主线程` : '')
+      : '')
     + (fmtStats.vzip
       ? `\n  VZip 解码：解码线程 ${poolOk()} 块 / 主线程 wasm ${lzmaStats.wasmChunks} 块 / 主线程 JS ${lzmaStats.jsChunks} 块`
         + (() => {
@@ -911,6 +989,9 @@ function resetDecStats() {
   decStats.cpuBill = null;
   recvPool.hits = 0;
   recvPool.misses = 0;
+  wfetchStats.chunks = 0;
+  wfetchStats.bytes = 0;
+  fetchWorkerNotContainer = 0;
   recvPool.saved = 0;
   fmtStats.vzstd = 0;
   fmtStats.vzip = 0;
@@ -1069,6 +1150,8 @@ module.exports = {
   __setLzmaWasm: (on) => { vzip.setLzmaWasm(on); },
   __setPaceOn: (on) => { paceOn = !!on; },
   __cipherPref: () => CIPHER_PREF,
+  /** 线程取块的窗口统计（测试用） */
+  __wfetch: () => ({ ...wfetchStats, notContainer: fetchWorkerNotContainer, off: fetchWorkerOff }),
   __inflight: () => ({ now: inflight, max: maxInflight }),
   __setMaxInflight: setMaxInflight,
   __paceDecode: paceDecode,

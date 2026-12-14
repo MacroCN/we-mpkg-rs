@@ -53,6 +53,30 @@ type WorkerReply = {
   badChunk?: boolean;
   /** 是否复用了主线程送进来的输出缓冲（复用则主线程写完要还池） */
   pooled?: boolean;
+  /** 解码线程自己那个 isolate 的 GC 计数 */
+  wgc?: { scav?: number; step?: number; ms?: number };
+  /** 失败来源：net（连接/超时）或 data（长度/hash 不符、容器不认识） */
+  phase?: string;
+  /** 线程解不了这种容器（不是坏块）：主线程按原路径解 */
+  notContainer?: boolean;
+  /** 线程取块时带回来的收包耗时与 socket 事实 */
+  net?: { ms?: number; socket?: any };
+  code?: string;
+};
+
+/** 线程自己收包取块的结果（decodepool.fetchChunk 的 resolve 值） */
+type FetchResult = {
+  /** 线程已经写进文件的字节数 */
+  written: number;
+  /** 明文长度 */
+  len: number;
+  kind: string;
+  sha1: string;
+  /** 线程内各阶段耗时（aes/unzip/sha/total/net） */
+  ms: { [stage: string]: number };
+  /** 收包阶段的事实：耗时 + socket（直连取证用） */
+  net: { ms?: number; socket?: any } | null;
+  heapMb: number;
 };
 
 /** 主线程拿到的解码结果（decodepool.decodeChunk 的 resolve 值） */
