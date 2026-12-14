@@ -89,6 +89,9 @@ object Logx {
     fun ringDump(): String = synchronized(lock) { ring.joinToString("") }
 
     private fun write(level: Char, tag: String, msg: String, tr: Throwable?) {
+        // 采集关掉：只留 error。先判级别再动手 —— logcat 那几下 Log.x 也是真开销
+        // （每条都要跨进程写日志缓冲区），关采集就该连它一起省掉
+        if (!capture && level != 'E') return
         runCatching {
             when (level) {
                 'I' -> Log.i(tag, msg)
@@ -96,8 +99,6 @@ object Logx {
                 else -> Log.e(tag, msg, tr)
             }
         }
-        // 采集关掉：只留 error。日志级别判断放在最前面，省掉格式化与 Log.x 的调用
-        if (!capture && level != 'E') return
         val line = synchronized(lock) {
             buildString(96) {
                 append(fmt.format(Date()))
