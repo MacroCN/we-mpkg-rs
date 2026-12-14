@@ -5022,6 +5022,21 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     assert.strictEqual(vp._takeJob(bg, 0).chunk.offset, chunks[10].offset, '后台仍按 offset 从小到大');
   });
 
+  test('完整缓存只整份验一次：验过的标记写进 meta，下次开播不再重算 sha', () => {
+    // 背景：每打开一个已缓存完整的壁纸都会跑 bgVerify，把整份文件 sha1 一遍；
+    // beta.43 真机日志里「Range 1200-… 完成 6908ms，进程 CPU 3689ms」就是它 —— 播还没开始就先热了。
+    const s1 = { size: 110497309, manifestId: 'aaa' };
+    assert.strictEqual(vp._shouldVerifyComplete(s1), true, '第一次（没有标记）必须验');
+    s1.verifyStamp = vp._verifyStampOf(s1);
+    assert.strictEqual(vp._shouldVerifyComplete(s1), false, '验过之后同一个文件不该再验');
+    // 作者更新了条目 → manifestId 变了 → 是另一份文件，要重新验
+    const s2 = { size: 110497309, manifestId: 'bbb', verifyStamp: vp._verifyStampOf(s1) };
+    assert.strictEqual(vp._shouldVerifyComplete(s2), true, '换了 manifest 必须重新验');
+    // 文件被重下、尺寸变了同理
+    const s3 = { size: 12345, manifestId: 'aaa', verifyStamp: vp._verifyStampOf(s1) };
+    assert.strictEqual(vp._shouldVerifyComplete(s3), true, '尺寸变了必须重新验');
+  });
+
   await testAsync('分块取数：自己收包（预分配 Buffer、identity），不再走字符串+拼接', async () => {
     const chunkfetch = require('../src/chunkfetch');
     const http = require('http');

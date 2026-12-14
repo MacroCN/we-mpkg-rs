@@ -372,6 +372,8 @@ function writeMetaNow(s) {
     done: Array.from(s.done),
     repairCount: s.repairCount || 0,
     manifestCheckedAt: s.manifestCheckedAt || 0,
+    // 整份 sha 验过的标记（`size:manifestId`）：有它就不必每次开播都把 110 MB 重算一遍
+    verifyStamp: s.verifyStamp || '',
     updatedAt: Date.now(),
   };
   const tmp = metaPath(dir) + '.tmp';
@@ -531,6 +533,8 @@ async function setupFromFile(s, file, manifestId, servers, client) {
   s.manifestCheckedAt = Date.now();
   s.done = new Set();
   s.verified = new Set();
+  // 换了文件/新 manifest：上一次的「整份已验」结论作废
+  s.verifyStamp = '';
   s.bytesDone = 0;
   s.complete = false;
   // 换了文件，上一份的容器结论作废
@@ -578,6 +582,7 @@ async function hydrateFromMeta(s, meta) {
   s.title = meta.title || s.title;
   s.preview = meta.preview || s.preview;
   s.repairCount = Number(meta.repairCount) || 0;
+  s.verifyStamp = meta.verifyStamp || '';
   s.done = new Set((meta.done || []).map(String));
   // 磁盘上这些块的成色未知（可能是杀进程/断电留下的），播放时再逐个校验
   s.verified = new Set();
@@ -984,11 +989,14 @@ async function openSession(id) {
       s.opening = null;
       // 一就绪就开始后台全量缓存：不占前台带宽，但播完这遍文件就齐了
       enqueueFullCache(s);
-      // 已经「整份缓存」的老文件也要过一遍 sha：坏块剔掉重新下，别让花屏留在盘上
+      // 已经「整份缓存」的老文件也要过一遍 sha：坏块剔掉重新下，别让花屏留在盘上。
+      // 但只验一次：验完把 `size:manifestId` 记进 meta，下次开同一个文件不再重算 ——
+      // 否则每点一次播放就把 110 MB sha1 重新过一遍（真机实测 3.7 s CPU），
+      // 手机还没开始播就先热了。
       if (s.complete) {
         // 先做容器自检：样本表不自洽的缓存不能当可播源，顺手触发一次修块
         inspectCache(s).catch(() => {});
-        bgVerify(s);
+        if (shouldVerifyComplete(s)) bgVerify(s);
       }
       return s;
     })
@@ -1720,23 +1728,36 @@ async function bgHeavy(label, fn) {
 const bgGateTick = setInterval(() => bgGate.checkStuck(), 30 * 1000);
 if (bgGateTick.unref) bgGateTick.unref();
 
+/** 整份 sha 校验的标记：换了 manifest / 重下了块就要重新验，否则一次就够 */
+function verifyStampOf(s) {
+  return `${s.size}:${s.manifestId || ''}`;
+}
+
+/** 完整缓存是否需要再来一遍整份 sha：只有「这份文件还没整份验过」时才需要 */
+function shouldVerifyComplete(s) {
+  return s.verifyStamp !== verifyStampOf(s);
+}
+
 /** 后台把整份缓存过的文件逐块校验一遍；发现坏块就剔掉重新下 */
 async function bgVerify(s) {
   if (s.verifying) return;
   s.verifying = true;
+  let sawBad = false;
+  let finished = false;
   try {
     // 走全局闸门：6 个会话同时开 6 份校验，等于把整个文件 sha1 六遍叠在播放上，
     // 手机端就是「后台很忙但界面在等」的那种烫。排队后总时长略长，峰值降到一份。
     await bgGate.run(`verify:${s.id}`, async () => {
       for (const c of s.chunks.slice()) {
-        if (!sessions.has(s.id)) return; // 会话被关了就别继续读盘
+        if (!sessions.has(s.id) || s.aborted) { aborted = true; return; } // 会话被关了就别继续读盘
         // 每块之后让出一次事件循环：sha1 是同步的，连着一整份跑会堵住播放请求的分发
         await new Promise((r) => setImmediate(r));
         const key = String(c.offset);
         if (s.verified.has(key) || !s.done.has(key)) continue;
         let buf;
-        try { buf = await readAt(s, c.offset, c.size); } catch { return; }
+        try { buf = await readAt(s, c.offset, c.size); } catch { aborted = true; return; }
         if (buf.length === c.size && sha1Of(buf) === c.sha) { s.verified.add(key); continue; }
+        sawBad = true;
         // 坏块：撤销 done，重新排队；这时 complete 也要退回去，UI 才显示「后台缓存中」
         s.done.delete(key);
         s.bytesDone = Math.max(0, s.bytesDone - c.size);
@@ -1747,8 +1768,16 @@ async function bgVerify(s) {
         requestChunk(s, c, 0).catch(() => {});
       }
     });
-  } finally {
+  } catch { /* 闸门异常不该影响播放：没验完就不记账，下次再验 */ } finally {
     s.verifying = false;
+  }
+  // 整份验完、没有坏块：把标记写进 meta，之后开同一个文件不再重算 sha
+  if (!aborted && !sawBad && s.complete) {
+    s.verifyStamp = verifyStampOf(s);
+    writeMetaNow(s);
+  } else if (sawBad) {
+    s.verifyStamp = '';
+    writeMetaNow(s);
   }
 }
 
@@ -2416,6 +2445,8 @@ module.exports = {
   CHUNK_RETRY, RETRY_BASE_MS, RETRY_MAX_MS, BG_IDLE_MS, BG_RATE_BPS, NET_COOL_MS,
   // 测试用：取块调度（「离最近请求位置最近」的排序）
   _takeJob: takeJob, _makeJob: makeJob,
+  // 测试用：「整份 sha 验过没有」的判定（有标记就别每次开播重算 110 MB）
+  _shouldVerifyComplete: shouldVerifyComplete, _verifyStampOf: verifyStampOf,
   // 测试用：manifest 快照（二次打开省掉「取节点 + 取 manifest」那两个大延迟）
   _memoGet: memoGet, _memoPut: memoPut,
   _clearMemo() { manifestMemo.clear(); },
