@@ -6774,6 +6774,9 @@ test('saveToken replace：换账号不继承旧账号名', () => {
           assert.strictEqual(r.kind, 'vzip');
           assert.ok(r.net && typeof r.net.ms === 'number', '要带回收包耗时');
           assert.ok(r.net.socket && 'remoteAddress' in r.net.socket, '要带回 socket 事实（直连取证要用）');
+        // 收包侧记账：把「TLS/解析」那 29 ms/MB 拆成「回调次数」与「拷贝耗时」靠这两个数
+        assert.ok(r.net.evts > 0, '要报回收包事件次数');
+        assert.ok(typeof r.net.copyMs === 'number', '要报回拷进缓冲的耗时');
         } finally {
           fs.closeSync(fd);
         }

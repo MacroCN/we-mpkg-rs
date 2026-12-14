@@ -201,7 +201,7 @@ function fetchRaw(r, idleTimeoutMs) {
         method: 'GET',
         agent: secure ? keepAliveHttps : keepAliveHttp,
         // TLS 记录 16 KB：抬水位把「多次小回调」合并成几次大回调
-        highWaterMark: 256 * 1024,
+        highWaterMark: 1024 * 1024,
         ciphers: CIPHER_PREF,
         headers: {
           Host: r.vhost,
@@ -220,13 +220,21 @@ function fetchRaw(r, idleTimeoutMs) {
         const len = parseInt(res.headers['content-length'] || '0', 10);
         let out = len > 0 ? takeRecv(len) : null;
         let off = 0;
+        // 收包侧记账：事件次数与「拷进自己缓冲」的耗时。
+        // 线程 CPU 里刨掉解密/解压/sha1 之后剩下的那块（实测约 29 ms/MB）到底是
+        // 每包几十次的 JS 回调开销，还是 TLS 本身，只能靠这两个数分开。
+        let evts = 0;
+        let copyMs = 0;
         const parts = [];
         arm();
         res.on('data', (c) => {
           arm();
+          evts += 1;
           const buf = typeof c === 'string' ? Buffer.from(c, 'binary') : c;
           if (out && off + buf.length <= out.length) {
+            const tC = hr();
             buf.copy(out, off);
+            copyMs += hr() - tC;
             off += buf.length;
             return;
           }
@@ -251,10 +259,10 @@ function fetchRaw(r, idleTimeoutMs) {
               done(new Error(`分块长度不符：期望 ${out.length}，实收 ${off}`));
               return;
             }
-            done(null, { buf: out, socket: facts });
+            done(null, { buf: out, socket: facts, evts, copyMs });
             return;
           }
-          done(null, { buf: Buffer.concat(parts, off), socket: facts });
+          done(null, { buf: Buffer.concat(parts, off), socket: facts, evts, copyMs });
         });
       });
     } catch (e) {
@@ -490,7 +498,7 @@ function handleFetch(msg) {
           kind: r.kind,
           sha1: r.sha1,
           wheap: heapMb(),
-          net: { ms: netMs, socket: res.socket || null },
+          net: { ms: netMs, socket: res.socket || null, evts: res.evts || 0, copyMs: res.copyMs || 0 },
           ms: Object.assign({}, r.ms, { net: netMs }),
           wgc: gcTake(),
         });

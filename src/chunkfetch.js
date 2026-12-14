@@ -575,7 +575,7 @@ let fetchInWorker = null;      // null = 还没读过设置
 let fetchWorkerFailStreak = 0; // 连续失败次数：到阈值就整场回退主线程收包
 let fetchWorkerOff = false;
 let fetchWorkerNotContainer = 0; // 线程解不了的容器块数（ZIP 之类，走主线程原路径）
-const wfetchStats = { chunks: 0, bytes: 0 };
+const wfetchStats = { chunks: 0, bytes: 0, evts: 0, copyMs: 0 };
 const FETCH_WORKER_MAX_FAILS = 3;
 
 /** settings.json 里的 fetchInWorker !== false 才算开（故障时可一键关掉） */
@@ -676,6 +676,8 @@ async function fetchAndDecodeInner(client, { appID, depotID, sha, server, timeou
         fetchWorkerFailStreak = 0;
         wfetchStats.chunks += 1;
         wfetchStats.bytes += r.len || 0;
+        wfetchStats.evts += (r.net && r.net.evts) || 0;
+        wfetchStats.copyMs += (r.net && r.net.copyMs) || 0;
         // 直连取证：socket 事实由线程带回来，这里按同一套规则拼那一行
         const f = r.net && r.net.socket;
         if (f) {
@@ -931,7 +933,8 @@ function noteDecode(bytes, ms, stages = {}) {
     // 线程自己收包这条路：明文从头到尾没进过主线程（也就没有那 1 MB 的跨线程搬运）
     + (wfetchStats.chunks
       ? `\n  线程取块：${wfetchStats.chunks} 块 / ${(wfetchStats.bytes / 1048576).toFixed(0)} MB`
-        + `（收包+解密+解压+校验+落盘全在解码线程；主线程只发描述、收凭据）`
+        + `（收包+解密+解压+校验+落盘全在解码线程；主线程只发描述、收凭据；`
+        + `收包事件 ${(wfetchStats.evts / (wfetchStats.bytes / 1048576)).toFixed(1)} 次/MB，拷进缓冲 ${(wfetchStats.copyMs / (wfetchStats.bytes / 1048576)).toFixed(1)} ms/MB）`
         + (fetchWorkerNotContainer ? `；${fetchWorkerNotContainer} 块不是 VZip/VZstd，走主线程` : '')
       : '')
     + (fmtStats.vzip
@@ -991,6 +994,8 @@ function resetDecStats() {
   recvPool.misses = 0;
   wfetchStats.chunks = 0;
   wfetchStats.bytes = 0;
+  wfetchStats.evts = 0;
+  wfetchStats.copyMs = 0;
   fetchWorkerNotContainer = 0;
   recvPool.saved = 0;
   fmtStats.vzstd = 0;
