@@ -238,10 +238,14 @@ public class MainActivity extends ComponentActivity {
                     getSharedPreferences("diag_prefs", MODE_PRIVATE).edit()
                             .putBoolean("logCapture", on).apply();
                     Logx.INSTANCE.setCapture(on);
-                    // 关采集就别采样、别再记 info：性能采样与网络 trace 都属于「非必要采集」
+                    // 关采集就别采样、别再记 info：性能采样与网络 trace 都属于「非必要采集」。
+                    // 顺手把深度诊断一起收掉：它的开关文件留着，下次打开采集（或下次冷启动）
+                    // 就会悄悄复活，用户会觉得「明明关过」
                     if (!on) {
                         Logx.INSTANCE.setVerbose(false);
                         PerfSampler.INSTANCE.stop();
+                        new File(getFilesDir(), ".diag").delete();
+                        new File(NodeRunner.projectDir(MainActivity.this), ".cache/diag-on").delete();
                     }
                     NodeRunner.syncLogCapFlag(MainActivity.this);
                     Logx.INSTANCE.event("logcap", on ? "日志采集已开启" : "日志采集已关闭");

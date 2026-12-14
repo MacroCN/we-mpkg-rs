@@ -587,12 +587,29 @@ fun SettingsScreen(
             }
 
             SettingsCard(t("诊断与维护","Diagnostics & maintenance")) {
-                SettingRow(
-                    t("诊断模式","Diagnostic mode"),
-                    if (diagOn) t("开启","On") else t("关闭","Off"),
-                ) { activeSheet = "diagMode" }
+                // 总开关放一级：不用点进去就知道「现在到底在不在记」，细节全收进二级。
+                // 「深度诊断」下沉到二级的日志面板，避免一级并列两个像日志开关的东西。
+                SettingToggleRow(
+                    label = t("日志采集","Log capture"),
+                    summary = if (logCapOn) {
+                        t("记录运行日志，出问题时能查","Logs on — needed to diagnose problems")
+                    } else {
+                        t("已关闭，只保留错误与崩溃","Off — only errors and crashes are kept")
+                    },
+                    checked = logCapOn,
+                ) { want ->
+                    val host = Native.get()
+                    if (host != null) {
+                        logCapMsg = host.setLogCapture(want)
+                        logCapOn = host.logCapture()
+                        logSize = host.logStats() ?: logSize
+                        // 采集一关，深度诊断就失效了；本地状态跟着刷新，别让二级里还显示「开着」
+                        diagOn = host.diagMode()
+                        logCapMsg?.let { Toast.makeText(context, it, Toast.LENGTH_SHORT).show() }
+                    }
+                }
                 SettingsRowDivider()
-                SettingRow(t("日志占用","Log size"), logSize) { activeSheet = "logs" }
+                SettingRow(t("日志与诊断","Logs & diagnostics"), logSize) { activeSheet = "logs" }
                 SettingsRowDivider()
                 SettingRow(
                     t("文件访问权限","File access"),
@@ -1143,21 +1160,39 @@ fun SettingsScreen(
                         SheetFooter { activeSheet = null }
                     }
 
-                    "diagMode" -> {
-                        SheetTitle(t("诊断模式","Diagnostic mode"))
+                    "logs" -> {
+                        SheetTitle(t("日志与诊断","Logs & diagnostics"))
+                        InfoRow(t("日志占用","Log size"), logSize)
+                        InfoRow(t("日志采集","Log capture"), if (logCapOn) t("开启","On") else t("关闭","Off"))
+                        Spacer(Modifier.height(6.dp))
                         Text(
-                            t(
-                                "开启后记录网络耗时、启动时间线和性能采样，用于排查卡顿、耗电与下载失败；会增加耗电和日志体积，只在排查问题时开。",
-                                "Records network timings, startup trace and perf samples for diagnosing jank, battery drain and download failures. Costs extra battery and log space — enable only while diagnosing.",
-                            ),
+                            t("日志只用于排查问题；导出诊断包会打包设备信息、设置和最近日志，不包含账号凭据。",
+                              "Logs are for diagnostics only. Exporting bundles device info, settings and recent logs — no account credentials."),
                             color = Glass.InkFaint, fontSize = 11.sp,
                         )
-                        Spacer(Modifier.height(10.dp))
-                        InfoRow(t("当前状态","Current"), if (diagOn) t("开启","On") else t("关闭","Off"))
-                        Spacer(Modifier.height(10.dp))
+                        Spacer(Modifier.height(14.dp))
+
+                        // 「深度诊断」紧跟在总开关下面，措辞统一成「额外记录…」，
+                        // 读起来就是「闸门 + 闸门后面的细水龙头」，不再是两个打架的开关
+                        Text(
+                            t("深度诊断","Deep diagnostics"),
+                            color = Glass.Ink, fontSize = 14.sp, fontWeight = FontWeight.Medium,
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            t("在日志采集开启的前提下，额外记录网络耗时、启动时间线与性能采样（24 小时后自动关闭）。会增加耗电和日志体积，只在排查卡顿、耗电、下载失败时开。",
+                              "On top of log capture, also records network timings, the startup timeline and perf samples (auto-off after 24 hours). Costs battery and log space — use it only while diagnosing jank, battery drain or download failures."),
+                            color = Glass.InkFaint, fontSize = 11.sp,
+                        )
+                        Spacer(Modifier.height(8.dp))
                         GlassButton(
-                            if (diagOn) t("关闭诊断模式","Turn off") else t("开启诊断模式","Turn on"),
+                            when {
+                                !logCapOn -> t("需要先开启日志采集","Enable log capture first")
+                                diagOn -> t("关闭深度诊断","Turn off")
+                                else -> t("开启深度诊断","Turn on")
+                            },
                             modifier = Modifier.fillMaxWidth(),
+                            enabled = logCapOn,
                         ) {
                             val host = Native.get()
                             if (host == null) {
@@ -1172,42 +1207,18 @@ fun SettingsScreen(
                             Spacer(Modifier.height(8.dp))
                             Text(it, color = Glass.InkDim, fontSize = 11.sp)
                         }
-                        SheetFooter { activeSheet = null }
-                    }
-
-                    "logs" -> {
-                        SheetTitle(t("日志占用","Logs"))
-                        InfoRow(t("当前占用","Used"), logSize)
-                        InfoRow(t("日志采集","Log capture"), if (logCapOn) t("开启","On") else t("关闭","Off"))
-                        InfoRow(t("项目","Project"), "MacroCN/we-mpkg-rs")
-                        Spacer(Modifier.height(6.dp))
-                        Text(
-                            t("日志只用于排查问题；导出诊断包会打包设备信息、设置和最近日志，不包含账号凭据。",
-                              "Logs are for diagnostics only. Exporting bundles device info, settings and recent logs — no account credentials."),
-                            color = Glass.InkFaint, fontSize = 11.sp,
-                        )
-                        Spacer(Modifier.height(10.dp))
-                        GlassButton(
-                            if (logCapOn) t("关闭日志采集","Turn off capture") else t("开启日志采集","Turn on capture"),
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            val host = Native.get()
-                            if (host == null) {
-                                logCapMsg = t("当前环境不支持","Not supported here")
-                            } else {
-                                logCapMsg = host.setLogCapture(!logCapOn)
-                                logCapOn = host.logCapture()
-                                logSize = host.logStats() ?: logSize
-                            }
+                        if (!logCapOn) {
+                            Spacer(Modifier.height(6.dp))
+                            Text(
+                                t("日志采集关着时深度诊断不生效（总开关优先）。要排查问题就回到上一级把日志采集打开。",
+                                  "Deep diagnostics is inactive while log capture is off (the master switch wins). Go back one level and turn log capture on to diagnose."),
+                                color = Glass.InkFaint, fontSize = 11.sp,
+                            )
                         }
-                        logCapMsg?.let {
-                            Spacer(Modifier.height(8.dp))
-                            Text(it, color = Glass.InkDim, fontSize = 11.sp)
-                        }
-                        Spacer(Modifier.height(6.dp))
+                        Spacer(Modifier.height(14.dp))
                         Text(
-                            t("关闭后不再记录运行日志：Node 侧的普通输出直接丢弃、性能采样停止，只保留错误与崩溃记录。",
-                              "When off, routine logs are dropped (Node stdout silenced, sampling stopped); only errors and crashes are kept."),
+                            t("采集关闭后的行为：普通运行日志直接丢弃（Node 侧不再输出）、深度诊断与性能采样停止，只保留错误与崩溃记录。",
+                              "When capture is off: routine logs are dropped (Node stops printing), deep diagnostics and perf sampling stop, and only errors and crashes are kept."),
                             color = Glass.InkFaint, fontSize = 11.sp,
                         )
                         Spacer(Modifier.height(12.dp))
@@ -1307,6 +1318,57 @@ private fun SettingsCard(title: String, content: @Composable () -> Unit) {
         Text(title, color = Glass.Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
         Spacer(Modifier.height(4.dp))
         content()
+    }
+}
+
+/**
+ * 一级页上的开关行：左边标题 + 一行说明，右边是自绘的胶囊开关。
+ * 为什么不用 Material3 的 Switch：这里的底色/滑轨都走 Glass 调色板，默认 M3 开关
+ * 在深色玻璃底上会亮成一块白，跟整页风格对不上。
+ */
+@Composable
+private fun SettingToggleRow(
+    label: String,
+    summary: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .heightIn(min = 52.dp)
+            .clickable { onCheckedChange(!checked) }
+            .padding(vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(label, color = Glass.Ink, fontSize = 14.5.sp, fontWeight = FontWeight.Medium)
+            Spacer(Modifier.height(3.dp))
+            Text(summary, color = Glass.InkFaint, fontSize = 11.sp)
+        }
+        Spacer(Modifier.width(12.dp))
+        SwitchPill(checked) { onCheckedChange(it) }
+    }
+}
+
+/** 胶囊开关本体：轨道 46x28，滑块 22，开着时滑块靠右并铺强调色 */
+@Composable
+private fun SwitchPill(checked: Boolean, onCheckedChange: (Boolean) -> Unit) {
+    val trackW = 46.dp
+    val trackH = 28.dp
+    val pad = 3.dp
+    val knob = trackH - pad * 2
+    Row(
+        Modifier
+            .size(trackW, trackH)
+            .clip(RoundedCornerShape(50))
+            .background(if (checked) Glass.Blue else Glass.chipSolid)
+            .clickable { onCheckedChange(!checked) }
+            .padding(pad),
+        horizontalArrangement = if (checked) Arrangement.End else Arrangement.Start,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(Modifier.size(knob).clip(RoundedCornerShape(50)).background(Color.White))
     }
 }
 
