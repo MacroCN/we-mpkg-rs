@@ -4997,6 +4997,31 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     assert.strictEqual(s.clientReset, false, '熔断失败不是连接问题，不能标记成需要重连');
   });
 
+  test('取块调度：掉了头去要文件尾（moov 在尾部）不会被上一轮头部预读块饿死', () => {
+    const chunks = Array.from({ length: 120 }, (_, i) => ({ offset: i * 1024 * 1024, size: 1024 * 1024, sha: 'a'.repeat(40) }));
+    const s = { pend: new Map(), fgFrom: 0 };
+    // 上一轮 Range 0-… 留下的头部预读块（播放器读完头部就把响应关了，这些块还挂在队列里）
+    for (let i = 0; i < 20; i++) s.pend.set(String(chunks[i].offset), vp._makeJob(chunks[i], 1));
+    // 新一轮 Range 直接跳到文件尾（streamRange 会一次预取 32 块）
+    const tailIdx = 88;
+    s.fgFrom = chunks[tailIdx].offset;
+    for (let i = tailIdx; i < 120; i++) s.pend.set(String(chunks[i].offset), vp._makeJob(chunks[i], 1));
+
+    const picked = vp._takeJob(s, 1);
+    assert.strictEqual(picked.chunk.offset, chunks[tailIdx].offset,
+      '前台取块必须优先新请求附近的那块（原来按 offset 从小到大取，尾部要等头部 20 块下完，实测首字节 6 秒）');
+    // 连着取 6 块（FG_LANES 的量）都应该落在尾部区域
+    for (let i = 0; i < 5; i++) {
+      const j = vp._takeJob(s, 1);
+      assert.ok(j && j.chunk.offset >= chunks[tailIdx].offset, '前几路必须都给新位置，不能回落到头部');
+    }
+    // 后台补缓存（prio 0）仍然按 offset 顺序：那里没人在等，顺序读盘最省
+    const bg = { pend: new Map(), fgFrom: chunks[100].offset };
+    bg.pend.set(String(chunks[50].offset), vp._makeJob(chunks[50], 0));
+    bg.pend.set(String(chunks[10].offset), vp._makeJob(chunks[10], 0));
+    assert.strictEqual(vp._takeJob(bg, 0).chunk.offset, chunks[10].offset, '后台仍按 offset 从小到大');
+  });
+
   await testAsync('分块取数：自己收包（预分配 Buffer、identity），不再走字符串+拼接', async () => {
     const chunkfetch = require('../src/chunkfetch');
     const http = require('http');

@@ -706,6 +706,33 @@ function memoPut(id, manifestId, file, servers) {
   while (manifestMemo.size > MANIFEST_MEMO_MAX) manifestMemo.delete(manifestMemo.keys().next().value);
 }
 
+/**
+ * 条目详情的短时缓存（只给播放用）。
+ *
+ * prepare 第一步要先问 Steam 要 published file details（hcontent_file 在里面），
+ * 真机上这一步 0.6~1.2 s，正好就是「点播放之后黑着屏等一秒」的那段时间。
+ * 同一首壁纸几分钟内反复点开完全没必要每次重问；过期就重新取，作者更新最多晚 5 分钟。
+ * 浏览页的 /api/item 不走这里，那边的「新」比「快」重要。
+ */
+const DETAILS_MEMO_TTL_MS = 5 * 60 * 1000;
+const detailsMemo = new Map(); // id -> { at, d }
+
+function detailsMemoGet(id) {
+  const key = String(id);
+  const m = detailsMemo.get(key);
+  if (!m) return null;
+  if (Date.now() - m.at > DETAILS_MEMO_TTL_MS) { detailsMemo.delete(key); return null; }
+  return m.d;
+}
+
+function detailsMemoPut(id, d) {
+  if (!d) return;
+  const key = String(id);
+  detailsMemo.delete(key);
+  detailsMemo.set(key, { at: Date.now(), d });
+  while (detailsMemo.size > 64) detailsMemo.delete(detailsMemo.keys().next().value);
+}
+
 /** 当前网络的键（cdn 模块按它隔离测速结果）；拿不到就当空串 */
 function netKey() {
   try { return String(require('./cdn').networkInfo().key || ''); } catch { return ''; }
@@ -732,21 +759,30 @@ async function prepare(s) {
   if (!token || !token.refreshToken) throw needLoginError();
 
   const log = () => {};
-  // 用共享连接取详情。这里设一个宽松的 30s 超时：Steam 正常响应远快于这个，
-  // 但手机上切网（Wi-Fi↔5G↔VPN）容易让 CM 连接「半死」——socket 还在、请求却一直不回包，
-  // 之前无超时就会卡死在「正在连接 Steam」。超时就主动断开重连、再试一次。
+  // 详情先查短时缓存：同一首壁纸几分钟内反复点开，不该每次都等一次 CM 往返（真机 0.6~1.2 s）
+  let details = null;
   let client = await packjob.getSharedClient(log);
-  let details;
-  try {
-    details = await withTimeout(steamjs.getPublishedFileDetails(client, [s.id]), DETAIL_TIMEOUT_MS, '取壁纸详情超时');
-  } catch (e) {
-    if (!e.timeout) throw e;
-    try { packjob.resetSharedClient(); } catch { /* ignore */ }
-    client = await packjob.getSharedClient(log);
-    details = await withTimeout(steamjs.getPublishedFileDetails(client, [s.id]), DETAIL_TIMEOUT_MS, '取壁纸详情超时');
+  const cachedDetails = detailsMemoGet(s.id);
+  if (cachedDetails) {
+    details = [cachedDetails];
+    if (s.log) s.log('prepare：条目详情命中 5 分钟缓存（跳过 CM 请求）');
+  }
+  if (!details) {
+    // 用共享连接取详情。这里设一个宽松的 30s 超时：Steam 正常响应远快于这个，
+    // 但手机上切网（Wi-Fi↔5G↔VPN）容易让 CM 连接「半死」——socket 还在、请求却一直不回包，
+    // 之前无超时就会卡死在「正在连接 Steam」。超时就主动断开重连、再试一次。
+    try {
+      details = await withTimeout(steamjs.getPublishedFileDetails(client, [s.id]), DETAIL_TIMEOUT_MS, '取壁纸详情超时');
+    } catch (e) {
+      if (!e.timeout) throw e;
+      try { packjob.resetSharedClient(); } catch { /* ignore */ }
+      client = await packjob.getSharedClient(log);
+      details = await withTimeout(steamjs.getPublishedFileDetails(client, [s.id]), DETAIL_TIMEOUT_MS, '取壁纸详情超时');
+    }
   }
   const d = details && details[0];
   if (!d) throw new Error('条目不存在、不可见，或详情接口异常');
+  if (!cachedDetails) detailsMemoPut(s.id, d);
   s.title = s.title || d.title || '';
   s.preview = s.preview || d.preview_url || '';
 
@@ -960,12 +996,28 @@ function settleJob(job, err) {
   for (const w of ws) { if (err) w.reject(err); else w.resolve(); }
 }
 
-/** 同优先级里取 offset 最小的：顺序读盘最省，也让「播一遍」变成「连续缓存」 */
+/**
+ * 同优先级里取「离最近一次请求位置最近」的那块。
+ *
+ * 为什么不是只按 offset 从小到大：播放器打开文件时常先要一小段头部，确认容器后再掉头去要
+ * 文件尾的 moov（moov 在文件尾的 mp4 全都这样）。上一轮 Range 留下的头部预读块还挂在
+ * prio 1 队列里，如果只按 offset 取，这 6 条前台通道会继续啃头部，新请求的尾部块排到最后
+ * —— 实测就是「首字节 6000 ms」（217 KB 的尾巴等了 6 秒）。
+ * 后台补缓存（prio 0）仍按 offset 顺序取：那里没有人在等，顺序读盘最省。
+ */
 function takeJob(s, prio) {
   let best = null;
+  const from = s.fgFrom;
   for (const job of s.pend.values()) {
     if (job.prio !== prio) continue;
-    if (!best || job.chunk.offset < best.chunk.offset) best = job;
+    if (!best) { best = job; continue; }
+    if (prio === 0 || from == null) {
+      if (job.chunk.offset < best.chunk.offset) best = job;
+      continue;
+    }
+    const d = Math.abs(job.chunk.offset - from);
+    const bd = Math.abs(best.chunk.offset - from);
+    if (d < bd || (d === bd && job.chunk.offset < best.chunk.offset)) best = job;
   }
   if (best) s.pend.delete(String(best.chunk.offset));
   return best;
@@ -1355,6 +1407,8 @@ async function streamRange(s, res, start, end, isClosed, onFirstByte) {
   let idx = chunkIndexAt(s.chunks, start);
   // 这条流还活着：后台整份缓存要让路（见 enqueueFullCache 的安静判定）
   s.lastStreamAt = Date.now();
+  // 记下这次要的位置：取块调度按「离它最近」优先，避免上一轮留下的预读块把新请求饿死
+  s.fgFrom = s.chunks[idx] ? s.chunks[idx].offset : start;
   // 开门就把一批块排上：第一块还在路上时，后面几块已经在并行下载
   prefetch(s, idx, SEEK_AHEAD_CHUNKS, 1);
   while (pos <= end && !isClosed()) {
@@ -1388,6 +1442,7 @@ async function streamRange(s, res, start, end, isClosed, onFirstByte) {
     }
     if (!s.done.has(key)) await ensureChunk(s, c, 1);
     prefetch(s, idx + 1, READAHEAD_CHUNKS, 1);
+    s.fgFrom = c.offset; // 读到哪里，前台的「最近请求位置」就跟到哪里
     const chunkBuf = await readChunkVerified(s, c);
     if (isClosed()) return;
     // 在整块里切出这一小段：播放器常按 64KB 一个 Range 来要，但读盘按整块更划算
@@ -2301,6 +2356,8 @@ module.exports = {
     return () => { if (sessions.get(String(s.id)) === s) sessions.delete(String(s.id)); };
   },
   CHUNK_RETRY, RETRY_BASE_MS, RETRY_MAX_MS, BG_IDLE_MS, BG_RATE_BPS, NET_COOL_MS,
+  // 测试用：取块调度（「离最近请求位置最近」的排序）
+  _takeJob: takeJob, _makeJob: makeJob,
   // 测试用：manifest 快照（二次打开省掉「取节点 + 取 manifest」那两个大延迟）
   _memoGet: memoGet, _memoPut: memoPut,
   _clearMemo() { manifestMemo.clear(); },
