@@ -468,10 +468,23 @@ function needLoginError() {
 
 async function fetchManifest(client, manifestId, servers, s) {
   const steamjs = require('./steamjs');
+  // 下载流程早就按 manifestId 缓存这份内容清单了（不可变，里面就有播放要的
+  // filename / size / chunks）。播放这边原来完全没用它：刚下完的条目再点播放，
+  // 还要为同一份 manifest 走一次网络 —— 真机上就是「点播放先卡 1 秒多」。
+  const cached = steamjs.readManifestCache ? steamjs.readManifestCache(manifestId) : null;
+  if (cached && Array.isArray(cached.files) && cached.files.length) {
+    if (s && s.log) s.log('prepare：manifest 命中磁盘缓存（跳过网络请求）');
+    return cached;
+  }
   let lastErr = null;
   for (const server of servers) {
     try {
-      return await steamjs.getManifestFrom(client, manifestId, server);
+      const m = await steamjs.getManifestFrom(client, manifestId, server);
+      // 播放先到也能顺手替下载把缓存写好；写失败不影响播放（缓存是纯附加物）
+      if (steamjs.writeManifestCache && m && Array.isArray(m.files)) {
+        try { steamjs.writeManifestCache(manifestId, m); } catch { /* ignore */ }
+      }
+      return m;
     } catch (e) {
       lastErr = e;
     }

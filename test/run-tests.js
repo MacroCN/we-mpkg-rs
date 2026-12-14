@@ -7158,6 +7158,29 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     assert.strictEqual(back.pad.length, 200, 'JSON 必须完整：不能是两次写拼起来的半份');
   });
 
+  await testAsync('manifest 缓存对播放可见：下完再点播放不必再走一次网络请求', async () => {
+    const steamjs = require('../src/steamjs');
+    const id = '99887766';
+    const manifest = {
+      files: [
+        { filename: 'video.mp4', size: 4096, flags: '0', sha: 'a'.repeat(40), chunks: [{ offset: 0, size: 4096, sha: 'b'.repeat(40) }] },
+        { filename: 'scene.json', size: 12, flags: '0', sha: 'c'.repeat(40) },
+      ],
+    };
+    steamjs.writeManifestCache(id, manifest);
+    // 写入是异步的（不阻塞下载启动）：等到文件真的落地
+    let cached = null;
+    for (let i = 0; i < 100 && !cached; i++) {
+      cached = steamjs.readManifestCache(id);
+      if (!cached) await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.ok(cached, 'writeManifestCache 之后 readManifestCache 必须能读到（播放侧靠这条复用）');
+    assert.strictEqual(cached.files.length, 2);
+    const video = cached.files.find((f) => f.filename === 'video.mp4');
+    assert.ok(video && Array.isArray(video.chunks) && video.chunks.length === 1, '播放要用的 chunks 必须留在缓存里');
+    assert.strictEqual(video.chunks[0].size, 4096);
+  });
+
   await testAsync('日志采集开关：关掉后普通日志整条丢弃，错误与崩溃照旧落盘', async () => {
     const cap = require('../src/logcap');
     const chunks = [];

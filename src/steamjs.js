@@ -1047,6 +1047,8 @@ module.exports = {
   createPasswordSession, finishSession,
   getPublishedFileDetails, downloadItem, downloadFileResumable,
   getManifestFrom,
+  // 播放侧复用同一份 manifest 缓存：刚下完的条目再点播放时不必重新走一次网络请求
+  readManifestCache, writeManifestCache,
   printQr,
   // 完整性校验对测试开放：逐块 sha / 块连续性 / verifiedOffsets 跳过这些边界
   // 都在 verifyDownloaded 里，不需要为测试单独开 verifyChunks 的口子
