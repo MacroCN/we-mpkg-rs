@@ -148,6 +148,55 @@ function steamCookie(opts = {}) {
 }
 
 /** 单次请求，不处理重定向 */
+/**
+ * 代理隧道复用：同一个「代理 + 目标 host:port」共用一条 https.Agent，
+ * 复用返回的 socket（复用即省一次 CONNECT 往返 + 一次 TLS 握手，都在主线程）。
+ * 隧道断了由 agent 自己重连；失败与超时仍由调用方的 fail/timeout 处理。
+ */
+const tunnelAgents = new Map();
+
+function tunnelAgent(proxy, u, timeout) {
+  const port = u.port || 443;
+  const key = `${proxy.hostname}:${proxy.port}|${u.hostname}:${port}|${proxy.auth ? 'a' : '-'}`;
+  let agent = tunnelAgents.get(key);
+  if (agent) return agent;
+  agent = new https.Agent({
+    keepAlive: true,
+    keepAliveMsecs: 10000,
+    maxSockets: 4,
+    maxFreeSockets: 2,
+    scheduling: 'lifo',
+    createConnection(options, cb) {
+      const connectHeaders = { Host: `${u.hostname}:${port}` };
+      if (proxy.auth) connectHeaders['Proxy-Authorization'] = proxy.auth;
+      const connectReq = http.request(withFamily({
+        hostname: proxy.hostname,
+        port: proxy.port,
+        method: 'CONNECT',
+        path: `${u.hostname}:${port}`,
+        headers: connectHeaders,
+      }));
+      connectReq.setTimeout(timeout, () => connectReq.destroy(new Error('Proxy CONNECT timeout')));
+      connectReq.on('error', (e) => cb(e));
+      connectReq.on('connect', (res, socket) => {
+        if (res.statusCode !== 200) {
+          socket.destroy();
+          cb(new Error(`Proxy CONNECT ${res.statusCode}`));
+          return;
+        }
+        const secure = tls.connect({ socket, servername: u.hostname });
+        secure.once('secureConnect', () => cb(null, secure));
+        secure.once('error', (e) => { secure.destroy(); cb(e); });
+      });
+      connectReq.end();
+    },
+  });
+  // 上限：手机上代理目标不会很多，但别让 Map 无限长
+  if (tunnelAgents.size > 16) tunnelAgents.clear();
+  tunnelAgents.set(key, agent);
+  return agent;
+}
+
 function requestOnce(urlStr, opts, proxy) {
   const u = new URL(urlStr);
   const isHttps = u.protocol === 'https:';
@@ -258,45 +307,19 @@ function requestOnce(urlStr, opts, proxy) {
       return;
     }
 
-    // https over HTTP proxy: CONNECT 隧道
-    const connectHeaders = { Host: `${u.hostname}:${u.port || 443}` };
-    if (proxy.auth) connectHeaders['Proxy-Authorization'] = proxy.auth;
-    const connectReq = http.request(withFamily({
-      hostname: proxy.hostname,
-      port: proxy.port,
-      method: 'CONNECT',
-      path: `${u.hostname}:${u.port || 443}`,
-      headers: connectHeaders,
-    }));
-    active = connectReq;
-    connectReq.setTimeout(timeout, () => connectReq.destroy(new Error('Proxy CONNECT timeout')));
-    connectReq.on('error', fail);
-    connectReq.on('connect', (res, socket) => {
-      if (res.statusCode !== 200) {
-        socket.destroy();
-        return fail(new Error(`Proxy CONNECT ${res.statusCode}`));
-      }
-      activeSocket = socket;
-      const secure = tls.connect({ socket, servername: u.hostname }, () => {
-        const req = https.request({
-          hostname: u.hostname,
-          port: u.port || 443,
-          path: u.pathname + u.search,
-          method: opts.method || 'GET',
-          headers,
-          agent: false,
-          createConnection: () => secure,
-        }, onResponse);
-        active = req;
-        activeSocket = secure;
-        req.setTimeout(timeout, () => req.destroy(new Error(`Timeout(${timeout}ms) ${urlStr}`)));
-        req.on('error', fail);
-        if (bodyBuf) req.write(bodyBuf);
-        req.end();
-      });
-      secure.on('error', fail);
-    });
-    connectReq.end();
+    // https over HTTP proxy：CONNECT 隧道也走 agent（按 host 复用）。
+    // 原来是 agent:false + 每次自己建 CONNECT，代理用户等于每个请求付「一次 CONNECT 往返
+    // + 一次 TLS 握手」；隧道建立后本该能复用同一条 socket 发下一个请求。
+    const proxyAgent = tunnelAgent(proxy, u, timeout);
+    send(https.request(withFamily({
+      protocol: 'https:',
+      hostname: u.hostname,
+      port: u.port || 443,
+      path: u.pathname + u.search,
+      method: opts.method || 'GET',
+      headers,
+      agent: proxyAgent,
+    }), onResponse));
   });
 }
 

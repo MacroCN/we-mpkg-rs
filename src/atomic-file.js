@@ -57,27 +57,30 @@ async function writeJsonAtomicAsync(file, value, opts = {}) {
  * @param {{pretty?: boolean}} [opts]
  */
 function createJsonWriter(file, opts = {}) {
-  let busy = false;
   let queued = null;   // null=没有待写；否则是待写的 value（只留最后一个）
   let lastError = null;
 
-  async function pump() {
-    if (busy) return;
-    busy = true;
-    try {
-      while (queued !== null) {
-        const value = queued;
-        queued = null;
-        try {
-          await writeJsonAtomicAsync(file, value, opts);
-          lastError = null;
-        } catch (e) {
-          lastError = e;
+  let pumping = null;
+
+  function pump() {
+    if (pumping) return pumping;
+    pumping = (async () => {
+      try {
+        while (queued !== null) {
+          const value = queued;
+          queued = null;
+          try {
+            await writeJsonAtomicAsync(file, value, opts);
+            lastError = null;
+          } catch (e) {
+            lastError = e;
+          }
         }
+      } finally {
+        pumping = null;
       }
-    } finally {
-      busy = false;
-    }
+    })();
+    return pumping;
   }
 
   return {
@@ -86,8 +89,17 @@ function createJsonWriter(file, opts = {}) {
       queued = value;
       return pump();
     },
-    /** 等到当前排队的都写完（退出/关键节点用） */
-    async flush() { await pump(); },
+    /**
+     * 等到「当前排队的 + 正在写的」都落盘。
+     * 必须循环等：pump 收尾的那一瞬间可能又有新值进来，单次 await 会漏掉。
+     */
+    async flush() {
+      let guard = 0;
+      while (pumping || queued !== null) {
+        await pump();
+        if (++guard > 1000) break;   // 防呆：写入一直不停时不要死等
+      }
+    },
     get error() { return lastError; },
   };
 }

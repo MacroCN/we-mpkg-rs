@@ -7103,6 +7103,31 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     assert.strictEqual(pool.snapshot().workers, beforeWorkers, '三条坏密文之后线程必须一条不少');
   });
 
+  await testAsync('原子写：异步版与串行写入器各自落到自己的文件（多 hub 不串写）', async () => {
+    const { writeJsonAtomicAsync, createJsonWriter } = require('../src/atomic-file');
+    const dir = tmp('atomic2');
+    const f1 = path.join(dir, 'a.json');
+    const f2 = path.join(dir, 'b.json');
+    await writeJsonAtomicAsync(f1, { hello: '世界', n: 1 });
+    const back = JSON.parse(await fs.promises.readFile(f1, 'utf8'));
+    assert.deepStrictEqual(back, { hello: '世界', n: 1 });
+    // 默认不带缩进（只是给机器读的缓存），给了 pretty 才有
+    assert.ok(!(await fs.promises.readFile(f1, 'utf8')).includes('\n  '), '默认应是紧凑 JSON');
+
+    // 两个写入器指向不同文件：写同一个进程里也不会互相覆盖（曾经的模块级单例 BUG）
+    const w1 = createJsonWriter(f1);
+    const w2 = createJsonWriter(f2);
+    await Promise.all([w1.write({ who: 'a' }), w2.write({ who: 'b' })]);
+    await Promise.all([w1.flush(), w2.flush()]);
+    assert.strictEqual(JSON.parse(await fs.promises.readFile(f1, 'utf8')).who, 'a');
+    assert.strictEqual(JSON.parse(await fs.promises.readFile(f2, 'utf8')).who, 'b');
+
+    // 连续写同一个文件：最后写入者胜，且不会写出半个 JSON
+    for (let i = 0; i < 20; i++) w1.write({ i });
+    await w1.flush();
+    assert.strictEqual(JSON.parse(await fs.promises.readFile(f1, 'utf8')).i, 19);
+  });
+
   await testAsync('日志采集开关：关掉后普通日志整条丢弃，错误与崩溃照旧落盘', async () => {
     const cap = require('../src/logcap');
     const chunks = [];

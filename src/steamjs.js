@@ -19,7 +19,6 @@ const netagent = require('./netagent');
 const securestore = require('./securestore');
 const cdn = require('./cdn');
 const logsafe = require('./logsafe');
-const { writeJsonAtomic, createJsonWriter } = require('./atomic-file');
 const { warnOnce } = require('./warn');
 const mstats = require('./mstats');
 
@@ -781,39 +780,71 @@ function readManifestCache(manifestId) {
  * 整份 manifest 里还有大量下载用不到的结构（各种 cb_*、平台标记、重复字段），
  * 几千条文件的地方光缩进就能堆到几 MB —— 而这份缓存每次下载都要 stringify 一遍。
  */
-function slimManifest(manifest) {
-  const files = (manifest.files || []).map((f) => {
-    const out = {
-      filename: String(f.filename || ''),
-      size: intOf(f.size),
-      flags: String(f.flags == null ? 0 : f.flags),
-    };
-    const sha = shaHex(f.sha);
-    if (sha) out.sha = sha;
-    const sc = shaHex(f.sha_content != null ? f.sha_content : f.shaContent);
-    if (sc) out.sha_content = sc;
-    const chunks = normalizeChunks(f);
-    if (chunks.length) {
-      // normalizeChunks 已经归一成 { offset, size, sha }，这里只重排字段顺序，不重复计算
-      out.chunks = chunks.map((c) => ({ offset: c.offset, size: c.size, sha: c.sha }));
-    }
-    return out;
-  });
-  return { v: 2, files };
+/** 单条文件的瘦身结果（流式写缓存与整体序列化共用） */
+function slimFile(f) {
+  const out = {
+    filename: String(f.filename || ''),
+    size: intOf(f.size),
+    flags: String(f.flags == null ? 0 : f.flags),
+  };
+  const sha = shaHex(f.sha);
+  if (sha) out.sha = sha;
+  const sc = shaHex(f.sha_content != null ? f.sha_content : f.shaContent);
+  if (sc) out.sha_content = sc;
+  const chunks = normalizeChunks(f);
+  if (chunks.length) {
+    // normalizeChunks 已经归一成 { offset, size, sha }，这里只重排字段顺序，不重复计算
+    out.chunks = chunks.map((c) => ({ offset: c.offset, size: c.size, sha: c.sha }));
+  }
+  return out;
 }
 
-const manifestWriters = new Map();
+/**
+ * 把清单写进缓存文件：**逐文件流式序列化**，不再把整份瘦身结果攒成一个对象再 stringify。
+ * 原因：几千条文件的 manifest 一次性 stringify 是 5~15 ms 的主线程突刺，
+ * 而这里每条文件的 JSON 只有几十到几百字节，边算边写，任何一次 await 都能让出事件循环。
+ * 逐条之间每 200 条主动让一次（写流背压时 await drain），避免把一次下载启动卡住。
+ */
+async function writeManifestCacheAsync(file, manifest) {
+  fs.mkdirSync(MANIFEST_CACHE_DIR, { recursive: true });
+  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+  const out = fs.createWriteStream(tmp);
+  // 错误只挂一次监听：逐块写的时候每块都挂 once('error') 会堆出几千个监听器
+  let failed = null;
+  out.on('error', (e) => { failed = failed || e; });
+  const write = (chunk) => new Promise((resolve, reject) => {
+    if (failed) { reject(failed); return; }
+    if (out.write(chunk)) { resolve(); return; }
+    out.once('drain', () => (failed ? reject(failed) : resolve()));
+  });
+  try {
+    await new Promise((resolve, reject) => { out.once('open', resolve); out.once('error', reject); });
+    await write('{"v":2,"files":[');
+    const files = (manifest.files || []);
+    for (let i = 0; i < files.length; i++) {
+      const json = JSON.stringify(slimFile(files[i]));
+      await write((i ? ',' : '') + json);
+      if (i % 200 === 199) await new Promise((r) => setImmediate(r));
+    }
+    await write(']}');
+    await new Promise((resolve, reject) => {
+      out.end((err) => (err ? reject(err) : resolve()));
+    });
+    await fs.promises.rename(tmp, file);
+  } catch (e) {
+    try { out.destroy(); } catch { /* ignore */ }
+    try { await fs.promises.unlink(tmp); } catch { /* ignore */ }
+    throw e;
+  }
+}
 
 function writeManifestCache(manifestId, manifest) {
   const file = manifestCachePath(manifestId);
   if (!file || !manifest || !Array.isArray(manifest.files)) return;
   try {
     ensureDirs();
-    fs.mkdirSync(MANIFEST_CACHE_DIR, { recursive: true });
-    let w = manifestWriters.get(file);
-    if (!w) { w = createJsonWriter(file); manifestWriters.set(file, w); }
     // 不 await：缓存是纯附加物，写不进去也不能拖住下载启动
-    Promise.resolve(w.write(slimManifest(manifest))).catch(() => {});
+    writeManifestCacheAsync(file, manifest).catch(() => {});
   } catch { /* 缓存失败不影响下载 */ }
 }
 

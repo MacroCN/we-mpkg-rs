@@ -80,10 +80,13 @@ function stateFile() {
 // 快照写盘走异步「最后写入者胜」：任务状态更新很密，同步写会把主线程卡在
 // 几百 KB 的 stringify + writeFileSync 上（每条任务还带几百行日志）。
 const { createJsonWriter, writeJsonAtomic } = require('./atomic-file');
-let snapshotWriter = null;
+// 按文件路径各持一个写入器：同一个进程里可能同时存在多个 hub（测试、桌面多实例），
+// 用模块级单例的话第二个 hub 的快照会写进第一个的文件里
+const snapshotWriters = new Map();
 function writeSnapshot(file, obj) {
-  if (!snapshotWriter) snapshotWriter = createJsonWriter(file);
-  return snapshotWriter.write(obj);
+  let w = snapshotWriters.get(file);
+  if (!w) { w = createJsonWriter(file); snapshotWriters.set(file, w); }
+  return w.write(obj);
 }
 
 function readJsonSafe(file) {

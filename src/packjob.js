@@ -219,23 +219,28 @@ function packInWorkerOnce(itemDir, opts, hooks, mode = 'pack') {
     }
     let settled = false;
     let sawMessage = false;
+    // 取消巡检的句柄：fail() 里也要能清（取消就是走 fail），所以提前声明
+    let cancelTimer = null;
+    const clearCancel = () => { if (cancelTimer) { clearInterval(cancelTimer); cancelTimer = null; } };
     const fail = (e) => {
       if (settled) return;
       // 少数 Android Node 构建能 new Worker，但初始化线程时失败；这时退回同步打包，
       // 至少任务能完成，不要让用户只看到「打包线程意外退出」。
       if (!sawMessage && /ERR_WORKER_INIT_FAILED|ERR_WORKER_PATH|Cannot find module/i.test(String(e && e.message || e))) {
         settled = true;
+        clearCancel();
         try { worker.terminate(); } catch { /* ignore */ }
         onLog(`⚠ ${mode === 'raw' ? '导出' : '打包'}线程初始化失败，退回主线程: ${e.message}`);
         resolve(fallbackSync());
         return;
       }
       settled = true;
+      // 取消路径也走这里：不清掉 500 ms 的取消巡检，它会一直空转到进程退出
+      clearCancel();
       try { worker.terminate(); } catch { /* ignore */ }
       reject(e);
     };
     // 导出/打包期间主线程在等 worker：用户点取消要能真的停下来
-    let cancelTimer = null;
     if (hooks.isCancelled) {
       cancelTimer = setInterval(() => {
         if (settled || !hooks.isCancelled()) return;
@@ -246,7 +251,6 @@ function packInWorkerOnce(itemDir, opts, hooks, mode = 'pack') {
       }, 500);
       if (cancelTimer.unref) cancelTimer.unref();
     }
-    const clearCancel = () => { if (cancelTimer) { clearInterval(cancelTimer); cancelTimer = null; } };
     worker.on('message', (msg) => {
       if (!msg || !msg.type) return;
       sawMessage = true;

@@ -221,9 +221,9 @@ let installed = false;
 /** 接管全局 Agent：资源直连优先、元信息代理优先、本机强制直连 */
 function installDirectFirstAgents() {
   if (installed) return false;
-  // 连接复用的边界：单 host 最多 8 条、空闲保留 4 条、空闲 15 秒回收、
-  // 复用取最近的（lifo，最热的 socket 不容易被服务端先超时掉）。
-  // 不设上限时 keep-alive 会把每条用过的连接都留着，长时间浏览会攒出几十条 socket。
+  // 连接复用的边界：单 host 最多 8 条、空闲最多保留 4 条（超出的直接关），复用取最近的 lifo。
+  // 注意 keepAliveMsecs 不是「空闲回收时间」，它是空闲 socket 上 TCP keep-alive 探测的间隔；
+  // 真正回收空闲连接的是 maxFreeSockets，其余靠服务端自己超时关。
   const agentOpts = {
     keepAlive: true,
     keepAliveMsecs: 15000,
