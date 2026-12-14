@@ -36,6 +36,28 @@ const { decryptChunk } = require('./steamdecrypt');
 
 const hr = () => Number(process.hrtime.bigint()) / 1e6;
 
+/**
+ * 线程内跑一次和主线程相同的 AEAD 基准。
+ *
+ * 为什么需要：主线程实测 aes-128-gcm ≈ 4.8 ms/MB，可解码线程账单里「解密+解压+sha1」
+ * 自报 20 ms/MB、线程 CPU 却有 53 ms/MB，中间约 30 ms/MB 拿不到归属。两种解释：
+ *   1) OpenSSL 记录层本身就这么贵（那就只能重编开汇编）；
+ *   2) 这类轻负载线程被 EAS 放到小核、频率压着跑，同一份工作在低频率下就是慢几倍。
+ * 在同一线程里跑同一份基准，就能把两者分开：worker 明显慢于主线程 → 是频率/调度，
+ * 重编 libnative 也没用；两者接近 → 才是实现问题。
+ */
+let benchCache = null;
+function benchOnce() {
+  if (benchCache) return benchCache;
+  try {
+    const r = require('./aesbench').aesBench();
+    benchCache = { msPerMb: Number(r.msPerMb) || 0, fastest: r.fastest || '', cpuAes: r.cpuAes };
+  } catch (e) {
+    benchCache = { msPerMb: 0, fastest: '', cpuAes: null, error: String((e && e.message) || e) };
+  }
+  return benchCache;
+}
+
 // 线程自己那个 isolate 的 GC 计数：V8 平台线程是跨 isolate 共享的，
 // 主线程的 perf_hooks 看不到 worker 的回收，只能让它自己数、自己报。
 let wgc = { scav: 0, step: 0, ms: 0 };
@@ -471,6 +493,8 @@ async function handle(msg) {
  */
 function handleFetch(msg) {
   const t0 = hr();
+  // 只在主线程明确要求时跑（诊断窗口的第一块），平时零开销
+  const bench = msg.bench ? benchOnce() : null;
   const idle = Math.max(1000, Number(msg.idleTimeoutMs) || 10000);
   fetchRaw(msg.req || {}, idle).then((res) => {
     const netMs = hr() - t0;
@@ -509,6 +533,7 @@ function handleFetch(msg) {
             ms: netMs, socket: res.socket || null,
             evts: res.evts || 0, copyMs: res.copyMs || 0,
             firstMs: res.firstMs || 0, writeMs, spanMs: hr() - t0,
+            bench,
           },
           ms: Object.assign({}, r.ms, { net: netMs }),
           wgc: gcTake(),

@@ -687,6 +687,8 @@ async function fetchAndDecodeInner(client, { appID, depotID, sha, server, timeou
         const t0 = hr();
         const r = await pool.fetchChunk({
           req: { hostname: host, port, secure, path: `/depot/${depotID}/chunk/${sha}${token || ''}`, vhost, hwm: readRecvHwm() },
+          // 诊断窗口的第一块顺便让解码线程跑一次 AEAD 基准（用来分辨「慢在实现」还是「慢在频率」）
+          bench: !benchAsked && diag.verbose(),
           key,
           sha,
           write: { fd: writeTo.fd, offset: Number(writeTo.offset) || 0, size: Number(writeTo.size) || 0 },
@@ -701,6 +703,7 @@ async function fetchAndDecodeInner(client, { appID, depotID, sha, server, timeou
         wfetchStats.writeMs += (r.net && r.net.writeMs) || 0;
         wfetchStats.firstMs += (r.net && r.net.firstMs) || 0;
         wfetchStats.spanMs += (r.net && r.net.spanMs) || 0;
+        if (r.net && r.net.bench) { wfetchStats.wbench = r.net.bench; benchAsked = true; }
         // 直连取证：socket 事实由线程带回来，这里按同一套规则拼那一行
         const f = r.net && r.net.socket;
         if (f) {
@@ -909,6 +912,8 @@ function mainThreadNote(mb, mainMs = 0) {
 }
 
 let aesPrinted = false;
+let benchAsked = false;
+let aesPrintedThread = false;
 
 function noteDecode(bytes, ms, stages = {}) {
   if (!decStats.wallStartAt) {
@@ -937,6 +942,17 @@ function noteDecode(bytes, ms, stages = {}) {
     try { console.log(aesbench.report()); } catch (e) {
       // 不能静默：真机上这一行没打出来时，必须能知道是「基准失败」还是「没跑到」
       console.log(`  本机 AEAD 解密基准失败：${e && e.message ? e.message : String(e)}`);
+    }
+  }
+  // 解码线程侧的同一种基准：和主线程那行并排看，才知道那 30 ms/MB 是「实现」还是「频率」
+  if (!aesPrintedThread && wfetchStats.wbench) {
+    aesPrintedThread = true;
+    const b = wfetchStats.wbench;
+    if (b.msPerMb > 0) {
+      console.log(`  解码线程 AEAD 解密：${b.fastest || '?'} ${Number(b.msPerMb).toFixed(2)} ms/MB`
+        + `（同一份基准在主线程见上一行；差距大 = 小核/低频，不是实现问题）`);
+    } else if (b.error) {
+      console.log(`  解码线程 AEAD 解密基准失败：${b.error}`);
     }
   }
   try { decStats.cpuBill = decStats.cpuMark ? cpuSince(decStats.cpuMark) : null; } catch { decStats.cpuBill = null; }
@@ -1192,5 +1208,5 @@ module.exports = {
   __isTunnelIface: isTunnelIface,
   __resetDirectProbe: () => directProbed.clear(),
   __mainThreadNote: (mb, mainMs) => mainThreadNote(mb, mainMs),
-  __resetAesPrinted: () => { aesPrinted = false; },
+  __resetAesPrinted: () => { aesPrinted = false; aesPrintedThread = false; benchAsked = false; },
 };
