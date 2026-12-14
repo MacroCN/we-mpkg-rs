@@ -600,6 +600,28 @@ function manifestCheckDue(s) {
 }
 
 /**
+ * 后台核对完整缓存的 manifest。
+ *
+ * 为什么不在 prepare 里 await：这一整轮是「连 CM → 取详情」的网络往返，真机 1~2 s，
+ * 而本地文件其实随时能播。先后台跑，开播完全不等它；并发多次请求也只会有一个在跑。
+ */
+function scheduleRevalidate(s) {
+  if (s.revalidating) return;
+  // 立刻打时间戳：并发的 openSession 不该各自再发起一次核对
+  s.manifestCheckedAt = Date.now();
+  const gen = s.generation;
+  s.revalidating = revalidateCompleteCache(s)
+    .catch((e) => {
+      if (s.log) s.log(`完整缓存：后台核对失败，继续用本地缓存（${(e && e.message) || e}）`);
+      return false;
+    })
+    .finally(() => {
+      s.revalidating = null;
+      if (s.generation === gen) s.manifestCheckedAt = Date.now();
+    });
+}
+
+/**
  * 完整缓存也要偶尔回源核对 hcontent_file：作者更新条目后 manifestId 会变，
  * 但旧逻辑在 prepare() 里看到 s.complete 就直接返回，用户会一直播上一版视频。
  *
@@ -627,19 +649,23 @@ async function revalidateCompleteCache(s) {
     if (s.log) s.log(`完整缓存：连接 Steam 失败，先播本地缓存（${e.message}）`);
     return false;
   }
-  let details;
-  try {
-    details = await withTimeout(
-      steamjs.getPublishedFileDetails(client, [s.id]),
-      META_REVALIDATE_TIMEOUT_MS,
-      '核对壁纸 manifest 超时',
-    );
-  } catch (e) {
-    s.manifestCheckedAt = Date.now();
-    if (s.log) s.log(`完整缓存：核对 manifest 失败，先播本地缓存（${e.message}）`);
-    return false;
+  let d = detailsMemoGet(s.id);
+  if (!d) {
+    let details;
+    try {
+      details = await withTimeout(
+        steamjs.getPublishedFileDetails(client, [s.id]),
+        META_REVALIDATE_TIMEOUT_MS,
+        '核对壁纸 manifest 超时',
+      );
+    } catch (e) {
+      s.manifestCheckedAt = Date.now();
+      if (s.log) s.log(`完整缓存：核对 manifest 失败，先播本地缓存（${e.message}）`);
+      return false;
+    }
+    d = details && details[0];
+    if (d) detailsMemoPut(s.id, d);
   }
-  const d = details && details[0];
   const manifestId = d ? String(d.hcontent_file || '') : '';
   if (!manifestId) {
     s.manifestCheckedAt = Date.now();
@@ -651,6 +677,14 @@ async function revalidateCompleteCache(s) {
   s.manifestCheckedAt = Date.now();
   if (manifestId === String(s.manifestId)) {
     writeMetaNow(s);
+    return false;
+  }
+
+  // 有流在跑时绝不能换文件：setupFromFile 会用 'w+' 打开同一个文件并截断，
+  // 正在播的那条流马上就读到半截数据。先记下来，等这条流结束后再刷新。
+  if ((s.streams || 0) > 0 || (s.activeFg || 0) + (s.activeBg || 0) > 0) {
+    s.refreshPending = manifestId;
+    if (s.log) s.log('完整缓存：manifest 已更新，但正在播放，等这条流结束后再刷新');
     return false;
   }
 
@@ -747,7 +781,10 @@ async function prepare(s) {
     await hydrateFromMeta(s, meta);
     if (s.complete) {
       if (!manifestCheckDue(s)) return; // 刚核对过，完全不需要联网
-      await revalidateCompleteCache(s);
+      // 缓存已经齐了、能离线播：核对 manifest 是一次纯网络往返（真机 1~2 s），
+      // 不能让它卡在「点播放之后黑屏那一段」。先放画面，核对在后台跑；
+      // 真发现作者更新了，也只是把缓存标记成待刷新，等没有流在跑时再换。
+      scheduleRevalidate(s);
       return;
     }
   }
@@ -1631,6 +1668,14 @@ async function serveMedia(id, req, res) {
   } finally {
     s.streams = Math.max(0, (s.streams || 1) - 1);
     s.lastStreamAt = Date.now();
+    // 后台核对发现作者更新了、但当时正在播：现在流结束了再换，绝不截断正在读的文件
+    if (s.refreshPending && s.streams === 0 && (s.activeFg || 0) + (s.activeBg || 0) === 0) {
+      const want = s.refreshPending;
+      s.refreshPending = null;
+      if (s.log) s.log(`完整缓存：播放已结束，按新 manifest（${want}）刷新缓存`);
+      s.revalidating = null;
+      scheduleRevalidate(s);
+    }
     // 这条流结束（播完、拖走、或客户端断开）：安静 8 秒后接着把整份补齐
     if (!s.complete) scheduleBgCatchup(s);
   }
