@@ -3,6 +3,7 @@
  * Web 界面后端：浏览 / 详情 / 下载任务队列 / 成品下载
  */
 const http = require('http');
+const { pipeline } = require('stream');
 const fs = require('fs');
 const path = require('path');
 const { URL } = require('url');
@@ -286,6 +287,13 @@ let mainPort = config.PORT;
  */
 let UI_TOKEN = '';
 
+/**
+ * 本机回环转发专用 agent：hub 与主服务同进程、端口固定，
+ * 用 keep-alive 复用几条本地连接，避免每个 Range 请求都新建一条 socket。
+ * 空闲 5 秒回收（拖动停手即释放），单 host 上限 6 条。
+ */
+const hubLoopAgent = new http.Agent({ keepAlive: true, keepAliveMsecs: 5000, maxSockets: 6, maxFreeSockets: 4 });
+
 /** 确保下载中心进程在跑；安卓端退回进程内 */
 async function hub() {
   if (hubReady) {
@@ -341,11 +349,11 @@ const server = http.createServer(async (req, res) => {
   const pn = u.pathname;
   // 慢请求取证：界面「读取中…」到底卡多久、卡在哪个接口，看这条日志
   if (pn.startsWith('/api/')) {
-    const t0 = Date.now();
+    const t0 = require('./clock').nowMs();
     res.on('finish', () => {
-      const ms = Date.now() - t0;
+      const ms = require('./clock').nowMs() - t0;
       // 事件流请求在后台被冻结时墙钟能有十几分钟，扣掉冻结段才是「真正慢了多少」
-      const frozen = require('./freeze').frozenBetween(t0, Date.now());
+      const frozen = require('./freeze').frozenBetween(t0, require('./clock').nowMs());
       const active = Math.max(0, ms - frozen);
       if (active >= 1000) {
         const tail = frozen >= 1000 ? `（另有 ${(frozen / 1000).toFixed(0)} s 系统冻结已扣除）` : '';
@@ -808,17 +816,21 @@ const server = http.createServer(async (req, res) => {
           if (req.headers[k]) headers[k] = req.headers[k];
         }
         const raw = u.searchParams.get('raw') === '1' ? '&raw=1' : '';
+        // hub 就在本进程里，但转发仍走本机回环：拉住连接复用，别每个 Range 都新建一条 socket
+        // （拖动进度条时几十个 Range 就是几十条本地连接 + 双份拷贝）
         const proxy = http.request({
           host: '127.0.0.1', port: h.port,
           path: `/api/hub/play/${tail}?id=${encodeURIComponent(id)}${raw}`,
           method: req.method, headers,
+          agent: hubLoopAgent,
         }, (up) => {
           const out = {};
           for (const k of ['content-type', 'content-length', 'content-range', 'accept-ranges', 'cache-control']) {
             if (up.headers[k]) out[k.replace(/(^|-)(\w)/g, (m) => m.toUpperCase())] = up.headers[k];
           }
           res.writeHead(up.statusCode || 502, out);
-          up.pipe(res);
+          // pipeline：一端出错/断开时两头一起收，不会留一条半死的上游
+          pipeline(up, res, () => { try { proxy.destroy(); } catch { /* ignore */ } });
         });
         proxy.on('error', (e) => {
           if (!res.headersSent) {
@@ -950,6 +962,7 @@ const server = http.createServer(async (req, res) => {
         const h = await hub();
         const target = new URL(`/api/hub/file/${encodeURIComponent(jobId)}`, h.url);
         const proxy = http.get({ host: '127.0.0.1', port: h.port, path: target.pathname, timeout: 5000,
+          agent: hubLoopAgent,
           headers: UI_TOKEN ? { 'X-Wempkg-Ui': UI_TOKEN } : {} }, (up) => {
           if (up.statusCode !== 200) {
             up.resume();
@@ -961,7 +974,7 @@ const server = http.createServer(async (req, res) => {
             'Content-Length': up.headers['content-length'] || '',
             'Content-Disposition': up.headers['content-disposition'] || 'attachment',
           });
-          up.pipe(res);
+          pipeline(up, res, () => { try { proxy.destroy(); } catch { /* ignore */ } });
         });
         proxy.on('timeout', () => { proxy.destroy(); if (!res.headersSent) { res.writeHead(504); res.end('下载中心响应超时'); } });
         proxy.on('error', (e) => { if (!res.headersSent) { res.writeHead(502); res.end(`下载中心不可用：${e.message}`); } });
@@ -1125,6 +1138,15 @@ function start(port = config.PORT, opts = {}) {
           if (cached && Date.now() - cached.testedAt < 2 * 3600 * 1000) {
             console.log(`  CDN 节点: 使用 ${Math.round((Date.now() - cached.testedAt) / 60000)} 分钟前的测速结果（${cdn.networkInfo().label}）`);
             return;
+          }
+          // 正在播壁纸就先别测：22 个节点并发测延迟全在 Node 主线程上做 TLS，
+          // 和「往外吐视频分块」抢的是同一个线程和同一条网卡 —— 真机上表现为起播后
+          // 连续几次 100~250 ms 的缓冲（诊断包里缓冲 #1~#3 正好落在测速那 10 秒里）。
+          // 播放不依赖测速结果（缓存齐了直接从盘上读），等它停了再补测。
+          for (let i = 0; i < 20; i++) {
+            // 播放会话在下发播放的那个进程里（安卓端 hub 与主服务同进程，模块实例共享）
+            if (require('./videoplay').activeStreams() === 0) break;
+            await new Promise((r) => setTimeout(r, 3000));
           }
           console.log(`  CDN 节点: 当前网络（${cdn.networkInfo().label}）没有测速缓存，开始测速…`);
           const st = await runCdnTest();

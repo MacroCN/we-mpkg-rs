@@ -39,10 +39,44 @@ type WorkerReply = {
   kind?: 'vzip' | 'vzstd' | 'zip' | '';
   isVzip?: boolean;
   sha1?: string;
+  /** 密文那块缓冲的副本（线程用完还回来，主线程还收包池） */
+  recycle?: any;
+  /** 线程里已经写完盘：只回凭据，不带明文 */
+  nowrite?: boolean;
+  wrote?: number;
+  len?: number;
+  /** 线程自报的堆占用（MB） */
+  wheap?: number;
   /** 线程内各阶段耗时（aes/decode 等） */
   ms?: { [stage: string]: number };
   message?: string;
   badChunk?: boolean;
+  /** 是否复用了主线程送进来的输出缓冲（复用则主线程写完要还池） */
+  pooled?: boolean;
+  /** 解码线程自己那个 isolate 的 GC 计数 */
+  wgc?: { scav?: number; step?: number; ms?: number };
+  /** 失败来源：net（连接/超时）或 data（长度/hash 不符、容器不认识） */
+  phase?: string;
+  /** 线程解不了这种容器（不是坏块）：主线程按原路径解 */
+  notContainer?: boolean;
+  /** 线程取块时带回来的收包耗时与 socket 事实 */
+  net?: { ms?: number; socket?: any };
+  code?: string;
+};
+
+/** 线程自己收包取块的结果（decodepool.fetchChunk 的 resolve 值） */
+type FetchResult = {
+  /** 线程已经写进文件的字节数 */
+  written: number;
+  /** 明文长度 */
+  len: number;
+  kind: string;
+  sha1: string;
+  /** 线程内各阶段耗时（aes/unzip/sha/total/net） */
+  ms: { [stage: string]: number };
+  /** 收包阶段的事实：耗时 + socket（直连取证用） */
+  net: { ms?: number; socket?: any } | null;
+  heapMb: number;
 };
 
 /** 主线程拿到的解码结果（decodepool.decodeChunk 的 resolve 值） */
@@ -55,6 +89,14 @@ type DecodeResult = {
   ms: { [stage: string]: number };
   /** 主线程侧的 IPC + 拷贝耗时，用来和线程内 ms 对账 */
   mainMs: number;
+  /** 结果用的是主线程借出去的缓冲（零拷贝复用），写盘完成后要还池 */
+  pooled?: boolean;
+  /** 密文那块的缓冲（线程里的副本），主线程拿到后直接还收包池 */
+  recycle?: Buffer | null;
+  /** 线程里写完盘时：实际写入字节数（此时 out 为空） */
+  written?: number;
+  /** 线程里写完盘时：这块明文长度 */
+  len?: number;
 };
 
 declare namespace NodeJS {

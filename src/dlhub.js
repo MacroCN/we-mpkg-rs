@@ -18,6 +18,12 @@ const { URL } = require('url');
 const configMod = require('./config');
 const { config, ensureDirs } = configMod;
 const guard = require('./guard');
+const { nodeCpuMs, cpuMark, cpuSince, childProcCpu } = require('./threadstat');
+
+// 诊断采样的最短间隔（毫秒）：进度回调每块一次，逐次全量采样会把「测自己」的成本
+// 记进被测算的账里。见 makeProgressTracker 里的注释。
+const CPU_SAMPLE_MS = 250;
+const mstats = require('./mstats');
 const { json, readBody } = require('./http-util');
 const safeEqual = guard.safeEqual;
 const videoUtil = require('./video');
@@ -71,11 +77,16 @@ function stateFile() {
   return path.join(config.CACHE_DIR, 'dlhub-state.json');
 }
 
-function writeJsonAtomic(file, obj) {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(obj, null, 2));
-  fs.renameSync(tmp, file);
+// 快照写盘走异步「最后写入者胜」：任务状态更新很密，同步写会把主线程卡在
+// 几百 KB 的 stringify + writeFileSync 上（每条任务还带几百行日志）。
+const { createJsonWriter, writeJsonAtomic } = require('./atomic-file');
+// 按文件路径各持一个写入器：同一个进程里可能同时存在多个 hub（测试、桌面多实例），
+// 用模块级单例的话第二个 hub 的快照会写进第一个的文件里
+const snapshotWriters = new Map();
+function writeSnapshot(file, obj) {
+  let w = snapshotWriters.get(file);
+  if (!w) { w = createJsonWriter(file); snapshotWriters.set(file, w); }
+  return w.write(obj);
 }
 
 function readJsonSafe(file) {
@@ -107,22 +118,65 @@ function defaultProgress() {
  *
  * 之前失败任务只打「failed：用时 X s」，真实原因只存在 job.log（界面上能看到，诊断包里没有），
  * 拿着诊断包只能看到「失败」两个字——2026-12-12 那个 1309 MB 的条目就是这么查不下去的。
- * @param {{id:string, state:string, error?:string}} job
- * @param {{wallMs:number, frozenMs:number, cpuMs?:number|null, mb?:number}} stat
+ * @param {{id:string, state:string, error?:string, phaseMs?:Record<string,number>,
+ *          phaseCpu?:Record<string,number>, phaseBill?:Record<string,any>,
+ *          phaseChild?:Record<string,number>}} job
+ * @param {{wallMs:number, frozenMs:number, cpuMs?:number|null, nodeMs?:number|null,
+ *          mb?:number, mbTotal?:number, bill?:object|null}} stat
  */
 function jobSummaryLine(job, stat) {
   const activeS = Math.max(0, stat.wallMs - stat.frozenMs) / 1000;
   let line = `  [job ${job.id}] ${job.state}：用时 ${activeS.toFixed(0)} s`;
   if (stat.frozenMs >= 1000) line += `（另有 ${(stat.frozenMs / 1000).toFixed(0)} s 系统冻结已扣除）`;
+  // 下载 / 打包各占多久：只报总时长的话，「下载很快却觉得慢」永远查不到打包头上
+  if (job.phaseMs && (job.phaseMs.download >= 1000 || job.phaseMs.packing >= 1000)) {
+    const d = (job.phaseMs.download || 0) / 1000;
+    const p = (job.phaseMs.packing || 0) / 1000;
+    const cd = job.phaseCpu && job.phaseCpu.download ? `，CPU ${(job.phaseCpu.download / 1000).toFixed(1)} s` : '';
+    const cp = job.phaseCpu && job.phaseCpu.packing ? `，CPU ${(job.phaseCpu.packing / 1000).toFixed(1)} s` : '';
+    const fb = (k) => job.phaseBill && job.phaseBill[k]
+      ? `［主 ${(job.phaseBill[k].main / 1000).toFixed(1)} / 解 ${(job.phaseBill[k].decode / 1000).toFixed(1)}`
+        + ` / 平台 ${(job.phaseBill[k].platform / 1000).toFixed(1)}］`
+      : '';
+    // 打包段的真开销在子进程（ffmpeg）：本进程账只有几秒，但那一栏才是"打包为什么慢"的答案
+    const ch = job.phaseChild && job.phaseChild.packing
+      ? `，子进程 ${(job.phaseChild.packing / 1000).toFixed(1)} s` : '';
+    line += `（下载 ${d.toFixed(0)} s${cd}${fb('download')} / 打包 ${p.toFixed(0)} s${cp}${fb('packing')}${ch}）`;
+  }
   if (job.state !== 'done') {
     const reason = String(job.error || '').replace(/\s+/g, ' ').trim().slice(0, 300);
     if (reason) line += `，原因：${reason}`;
   }
   if (stat.cpuMs != null) {
-    line += `，进程 CPU ${(stat.cpuMs / 1000).toFixed(1)} s`;
-    if (stat.mb > 1) line += `（${stat.mb.toFixed(0)} MB → ${(stat.cpuMs / stat.mb).toFixed(1)} ms/MB）`;
+    // 两个数分开报：Node 自己的线程 / 整个进程（后者含安卓渲染线程，界面动画也算在里面）。
+    // ms/MB 一律用 Node 的数和**实际下到的字节**：任务被取消时以前拿整份文件大小当分母，
+    // 900 MB 的文件下了 36 MB 就取消，也会报出一个「8.5 ms/MB」的假数字。
+    const mbNode = stat.nodeMs != null ? stat.nodeMs : stat.cpuMs;
+    const bill = stat.bill ? `（主线程 ${(stat.bill.main / 1000).toFixed(1)} / 解码 ${(stat.bill.decode / 1000).toFixed(1)} / V8 平台 ${(stat.bill.platform / 1000).toFixed(1)} / worker ${(stat.bill.worker / 1000).toFixed(1)} s）` : '';
+    line += `，Node CPU ${(mbNode / 1000).toFixed(1)} s${bill} / 进程 ${(stat.cpuMs / 1000).toFixed(1)} s`;
+    if (stat.mb > 1) {
+      const partial = stat.mbTotal > stat.mb * 1.05 ? `已下 ${stat.mb.toFixed(0)} / 共 ${stat.mbTotal.toFixed(0)} MB` : `${stat.mb.toFixed(0)} MB`;
+      line += `（${partial} → ${(mbNode / stat.mb).toFixed(1)} ms/MB）`;
+    }
   }
   return line;
+}
+
+/**
+ * 「界面上看得出来的东西」的指纹。客户端的任务卡只显示这些字段，
+ * 数字在最后一位抖一抖（速度 3.21→3.19 MB/s）用户根本分辨不出，却会让整个列表重排重绘。
+ * 改成指纹不变就不推：真机上排查发热时，线程明细里渲染线程长期 17%~28%，
+ * 而这段时间界面上其实什么都没变，纯属每 400 ms 白重绘一次。
+ */
+function visibleSignature(snap) {
+  return snap.jobs.map((j) => {
+    const p = j.progress || {};
+    const spd = Math.round((Number(p.speed) || 0) / 102400);        // 100 KB/s 一档
+    const eta = Math.round((Number(p.eta) || 0) / 5);               // 5 s 一档
+    return `${j.id}:${j.state}:${p.percent == null ? '' : p.percent}`
+      + `:${p.dlPercent == null ? '' : p.dlPercent}:${p.packPercent == null ? '' : p.packPercent}`
+      + `:${spd}:${eta}:${p.paused ? 1 : 0}:${(j.log || []).length}:${j.error ? 1 : 0}`;
+  }).join('|');
 }
 
 function createHub(opts = {}) {
@@ -157,17 +211,30 @@ function createHub(opts = {}) {
         entry: j.result.entry, htmlCount: j.result.htmlCount,
       } : null,
       createdAt: j.createdAt, startedAt: j.startedAt, finishedAt: j.finishedAt,
-      log: j.log.slice(-400),
+      // 快照只留最后 40 行：日志是给界面看实时的，重启后没人翻 400 行，
+      // 但每写一次快照都要把这几百行 stringify 一遍（任务多时是几百 KB）
+      log: j.log.slice(-40),
+    };
+  }
+
+  function snapshotState() {
+    return {
+      version: 2,
+      savedAt: new Date().toISOString(),
+      maxConcurrent,
+      jobs: [...jobs.values()].filter((j) => !j.hidden).map(serializeJob),
     };
   }
 
   function persistNow() {
+    // 先推 SSE（界面要立刻看到），再排队写盘
+    notifySse();
     try {
-      writeJsonAtomic(file, { version: 2, savedAt: new Date().toISOString(), maxConcurrent, jobs: [...jobs.values()].filter((j) => !j.hidden).map(serializeJob) });
+      Promise.resolve(writeSnapshot(file, snapshotState()))
+        .catch((e) => logger(`⚠ 队列写盘失败: ${e.message}`));
     } catch (e) {
       logger(`⚠ 队列写盘失败: ${e.message}`);
     }
-    notifySse();
   }
 
   // ---- SSE：只有真的有订阅者时才建定时器，没人看就完全不推 ----
@@ -178,10 +245,20 @@ function createHub(opts = {}) {
     return { maxConcurrent, running, jobs: list().map((j) => view(j, { logs: true })) };
   }
 
-  function sseFlush() {
+  let lastSig = '';
+
+  function sseFlush(force) {
     if (!sseSubs.size) return;
+    const tSse = mstats.mark();
+    let snap;
+    try { snap = snapshot(); } catch { return; }
+    const sig = visibleSignature(snap);
+    // 状态没变就不写：但新订阅者（或刚重连）必须立刻拿到一份完整快照
+    if (!force && sig === lastSig) return;
+    lastSig = sig;
     let payload;
-    try { payload = `data: ${JSON.stringify(snapshot())}\n\n`; } catch { return; }
+    try { payload = `data: ${JSON.stringify(snap)}\n\n`; } catch { return; }
+    mstats.add('sse', tSse);
     for (const res of sseSubs) {
       try {
         // 客户端已经断开（EPIPE）就顺手摘掉，别一直往上写
@@ -199,7 +276,7 @@ function createHub(opts = {}) {
     if (sseTimer) return;
     sseTimer = setTimeout(() => {
       sseTimer = null;
-      sseFlush();
+      sseFlush(false);
       if (running && sseSubs.size) notifySse();
     }, 400);
     if (sseTimer.unref) sseTimer.unref();
@@ -207,6 +284,8 @@ function createHub(opts = {}) {
 
   function subscribe(res) {
     sseSubs.add(res);
+    // 新订阅者（含断线重连）先补一份完整快照，否则指纹相同会一直不推，界面空着
+    try { sseFlush(true); } catch { /* ignore */ }
     notifySse();
   }
 
@@ -292,14 +371,17 @@ function createHub(opts = {}) {
     let packPercent = 0;
     let packStage = '';
     let stageAt = 0;
+    let cpuSampleAt = 0;
 
     return (p) => {
       if (!p || typeof p !== 'object') return;
+      const tProg = mstats.mark();
       const now = Date.now();
       const raw = p.phase || job.progress.phase;
       const kind = raw === 'download' ? 'download' : (raw === 'done' ? 'done' : 'packing');
 
-      if (kind !== lastKind) {
+      const phaseSwitch = kind !== lastKind;
+      if (phaseSwitch) {
         if (kind === 'download') pushLog(job, '开始下载');
         if (kind === 'packing') {
           if (lastKind === 'download') pushLog(job, '下载完成，开始打包（纹理 / 着色器适配）');
@@ -374,6 +456,55 @@ function createHub(opts = {}) {
         }
       }
 
+      // 阶段耗时：任务结束时能直接说「下载 8 s / 打包 25 s」，
+      // 否则只看总时长永远分不清是网络慢还是 ffmpeg 慢（267 MB 条目就有过 34 s 里 25 s 在打包）
+      const at = now;
+      const prevAt = job.phaseAt;
+      if (prevAt && job.phaseLast) {
+        job.phaseMs = job.phaseMs || {};
+        job.phaseMs[job.phaseLast] = (job.phaseMs[job.phaseLast] || 0) + (at - prevAt);
+      }
+      job.phaseAt = at;
+      const phaseBefore = job.phaseLast;
+      job.phaseLast = kind;
+      // 阶段 CPU 分栏要单独记：一个 267 MB 的条目打包阶段就要烧十几秒，混进总 CPU
+      // 算 ms/MB，「下载到底贵不贵」就永远看不出来。
+      //
+      // 但采样必须节流：nodeCpuMs()/cpuMark() 每次都是 readdir + 逐线程读 stat，
+      // 30 条线程约 2 ms，一次回调打两回。进度回调是「每块一次」（36 MB/s ≈ 36 次/s），
+      // 白送 4~5 ms/MB 的主线程开销 —— beta.13 诊断包里就是这么回事：
+      // 同一屏里「收包拷贝 0.1 / 线程收发 0.2」，只有「进度 4.7」离谱，因为量的是自己。
+      // 诊断只要 4 Hz 就够，账不会丢：差值一律从上次采样点累加，只是把采样点稀疏化。
+      if (diag.verbose() && (phaseSwitch || now - cpuSampleAt >= CPU_SAMPLE_MS)) {
+        // 阶段切换时，这次采样统计的是「刚刚结束的那一段」，别记到新阶段头上
+        const billPhase = (phaseSwitch && phaseBefore) || kind;
+        cpuSampleAt = now;
+        try {
+          const n = nodeCpuMs();
+          const d = n - (job.phaseCpuAt || 0);
+          job.phaseCpu = job.phaseCpu || {};
+          if (d > 0) job.phaseCpu[billPhase] = (job.phaseCpu[billPhase] || 0) + d;
+          job.phaseCpuAt = n;
+        } catch { /* 拿不到就算了 */ }
+        try {
+          const b = cpuSince(job.phaseMark);
+          job.phaseBill = job.phaseBill || {};
+          const acc = job.phaseBill[billPhase] || (job.phaseBill[billPhase] = { main: 0, decode: 0, platform: 0, worker: 0 });
+          acc.main += b.main; acc.decode += b.decode; acc.platform += b.platform; acc.worker += b.worker;
+          job.phaseMark = cpuMark();
+        } catch { job.phaseMark = null; }
+        // 子进程（ffmpeg / rusttex）的 CPU：打包段真正的开销全在这里，而且不计入本进程的账
+        try {
+          const c = childProcCpu().ms;
+          const d = c - (job.phaseChildAt || 0);
+          if (d > 0) {
+            job.phaseChild = job.phaseChild || {};
+            job.phaseChild[billPhase] = (job.phaseChild[billPhase] || 0) + d;
+          }
+          job.phaseChildAt = c;
+        } catch { /* 读不到就算了 */ }
+      }
+
       const percent = kind === 'done' ? 100 : Math.round(kind === 'download' ? dlPercent : packPercent);
       const eta = kind === 'download' && speed > 1024 && dlTotal > dlBytes
         ? Math.round((dlTotal - dlBytes) / speed) : null;
@@ -397,6 +528,7 @@ function createHub(opts = {}) {
       };
       job.progressAt = now;
       notifySse(); // 有 SSE 订阅者时按 400ms 节流推进度，没有订阅者时什么都不做
+      mstats.add('progress', tProg);   // 进度记账本身的 CPU（主线程账里的一项）
     };
   }
 
@@ -410,7 +542,11 @@ function createHub(opts = {}) {
     job.startedAt = job.startedAt || Date.now();
     job.error = null;
     const cpu0 = process.cpuUsage();
-    const t0 = Date.now();
+    const cpuNode0 = nodeCpuMs();
+    const cpuTaskMark = cpuMark();
+    // 计时走单调时钟：任务跨越系统校时/用户改时间时，「用时」不能被墙钟跳变污染
+    const clock = require('./clock');
+    const t0 = clock.nowMs();
     const onProgress = makeProgressTracker(job);
     try {
       const { result } = await runner(job, {
@@ -442,16 +578,50 @@ function createHub(opts = {}) {
       // 任务级开销：一个条目的总 CPU 到底花在哪一段，诊断包里能直接对比改前改后。
       // 正式版只留「用时」（排障要知道一个条目多久跑完），CPU 明细属于采样日志，仅在诊断模式打。
       try {
-        const wallMs = Date.now() - t0;
+        const wallMs = clock.nowMs() - t0;
+        // 收尾时把「最后一小段」也记进阶段账，否则总数永远比用时少一截
+        if (job.phaseAt && job.phaseLast) {
+          job.phaseMs = job.phaseMs || {};
+          job.phaseMs[job.phaseLast] = (job.phaseMs[job.phaseLast] || 0) + Math.max(0, Date.now() - job.phaseAt);
+          if (diag.verbose() && job.phaseChildAt) {
+            try {
+              const c = childProcCpu().ms - job.phaseChildAt;
+              if (c > 0) {
+                job.phaseChild = job.phaseChild || {};
+                job.phaseChild[job.phaseLast] = (job.phaseChild[job.phaseLast] || 0) + c;
+              }
+            } catch { /* ignore */ }
+            job.phaseChildAt = 0;
+          }
+          if (diag.verbose() && job.phaseCpuAt) {
+            job.phaseCpu = job.phaseCpu || {};
+            try {
+              const c = nodeCpuMs() - job.phaseCpuAt;
+              if (c > 0) job.phaseCpu[job.phaseLast] = (job.phaseCpu[job.phaseLast] || 0) + c;
+            } catch { /* ignore */ }
+          }
+          job.phaseAt = 0;
+          job.phaseCpuAt = 0;
+        }
         // 后台被系统冻结的那段不该算进「用时」：诊断包里出现过 267 MB 任务「用时 847 s」，
         // 而进程 CPU 只有 29.3 s——中间 13 分钟进程根本没被调度
-        const frozenMs = require('./freeze').frozenBetween(t0, Date.now());
+        const frozenMs = require('./freeze').frozenBetween(t0, clock.nowMs());
         job.frozenMs = frozenMs;
-        const stat = { wallMs, frozenMs, cpuMs: null, mb: 0 };
+        const stat = { wallMs, frozenMs, cpuMs: null, nodeMs: null, mb: 0, mbTotal: 0, bill: null };
         if (diag.verbose()) {
           const d = process.cpuUsage(cpu0);
           stat.cpuMs = (d.user + d.system) / 1000;
-          stat.mb = (job.progress && job.progress.total ? job.progress.total : 0) / 1048576;
+          try {
+            stat.nodeMs = Math.max(0, nodeCpuMs() - cpuNode0);
+            // 任务级账单：同一个任务从头到尾各栏线程烧了多少，不含并发重复记账
+            stat.bill = cpuSince(cpuTaskMark);
+          } catch { stat.nodeMs = null; stat.bill = null; }
+          // 分母用实际下到的字节：取消/失败时分子分母都要是同一段活
+          const p = job.progress || {};
+          const done = Number(p.bytes) || 0;
+          const total = Number(p.total) || 0;
+          stat.mb = (done > 0 ? done : total) / 1048576;
+          stat.mbTotal = total / 1048576;
         }
         console.log(jobSummaryLine(job, stat));
         // 失败任务的最后几行是「到底卡在哪」的唯一线索，诊断包里必须有；
@@ -690,7 +860,13 @@ function createHub(opts = {}) {
   function stop() {
     stopped = true;
     if (persistTimer) { clearTimeout(persistTimer); persistTimer = null; }
-    persistNow();
+    notifySse();
+    // 收尾必须落地：异步写在这里赌不到进程还活着（而且测试与退出流程都是同步 stop）
+    try {
+      writeJsonAtomic(file, snapshotState());
+    } catch (e) {
+      logger(`⚠ 队列写盘失败: ${e.message}`);
+    }
   }
 
   load();
@@ -1155,5 +1331,6 @@ async function ensureHub({ port = DEFAULT_PORT, logger = (/** @type {string} */ 
 module.exports = {
   DEFAULT_PORT,
   jobSummaryLine,
+  visibleSignature,
   createHub, createServer, ensureHub, pingHub, hubJson, setUiToken,
 };

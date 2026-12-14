@@ -341,6 +341,8 @@ fun GlassButton(
     primary: Boolean = false,
     /** 破坏性操作（移除/删除）：文字与描边用危险色，但底仍是浅胶囊，不抢主按钮 */
     danger: Boolean = false,
+    /** 需要一眼看到的操作（例如清空日志）：直接把底色铺成实心危险色 */
+    solidFill: Boolean = false,
     enabled: Boolean = true,
     onClick: () -> Unit,
 ) {
@@ -352,6 +354,7 @@ fun GlassButton(
                 when {
                     !enabled -> SolidColor(Glass.chipSolid)
                     primary -> SolidColor(Glass.Blue)
+                    danger && solidFill -> SolidColor(Glass.Danger)
                     else -> SolidColor(Glass.chip)
                 },
             )
@@ -374,6 +377,7 @@ fun GlassButton(
             text,
             color = when {
                 !enabled -> Glass.InkFaint
+                danger && solidFill -> Color.White
                 danger -> Glass.Danger
                 else -> Glass.Ink
             },

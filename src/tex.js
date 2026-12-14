@@ -158,7 +158,7 @@ function parseTexLayout(buf, mode) {
 
   const cm = readNString(buf, off);
   off = cm.next;
-  if (!/^TEXB000[1-4]$/.test(cm.value)) throw new Error(`未知的图片容器: ${cm.value}`);
+  if (!/^TEXB000[1-4]$/.test(cm.value)) throw new Error(`未知的图片容器 ${cm.value}（可能是新版 Wallpaper Engine 的贴图格式，请反馈条目 id）`);
   const imageCount = buf.readInt32LE(off);
   off += 4;
   if (imageCount < 0 || imageCount > 4096) throw new Error(`图片数异常: ${imageCount}`);

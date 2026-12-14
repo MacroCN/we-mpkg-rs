@@ -336,33 +336,51 @@ async function getItemDetail(id, opts = {}) {
     id,
     !!opts.strict,   // strict 会抛错，不能和懒加载那次的结果混用
   ]);
-  const r = await detailMemo.run(key, () => getItemDetailUncached(id, opts));
+  const r = await detailMemo.run(key, () => getItemDetailUncached(id, opts, key));
   const out = Object.assign({}, r.value);
   // 两路都失败时这里只剩一个「壁纸 <id>」的空壳：别把它缓存 4 分钟，
   // 否则用户重试一次也还是空壳（网络恢复后要能立刻成功）。
   const thin = !out.fileSize && !out.timeUpdated && !out.timeCreated;
-  if (thin && r.state === 'miss') detailMemo.delete(key);
+  // partial：详情页 HTML 还没回来就先返回了基础数据。这种结果也不能进缓存，
+  // 不然接下来 4 分钟里每次打开都少描述/作者；后台那份拿到后会自己写进 memo。
+  const partial = !!out.partial;
+  if ((thin || partial) && r.state === 'miss') detailMemo.delete(key);
+  delete out.partial;
   if (r.state !== 'miss') out.cached = r.state;
   return out;
 }
 
 /** 真正去抓的那一层（不含缓存）；id 已由 getItemDetail 归一化 */
-async function getItemDetailUncached(id, opts = {}) {
+async function getItemDetailUncached(id, opts = {}, memoKey = '') {
   // 基础数据（Web API）和详情页 HTML 互不依赖，串行跑等于白等一次跨境请求：
   // HTML 那路在国内 5–10 秒是常态。两路各自兜底，失败语义与串行版本一致。
   const htmlCooling = Date.now() < htmlCooldownUntil;
+  /** 详情页那一路（可能被 429 冷却直接短路） */
+  const htmlPromise = htmlCooling
+    ? Promise.resolve({ ok: false, e: Object.assign(new Error('社区页 429 冷却中，先用基础数据'), { cooling: true }) })
+    : net.getText(`https://steamcommunity.com/sharedfiles/filedetails/?id=${id}`, {
+      timeout: 12000,
+      totalTimeout: 20_000,
+      retries: 0,
+      headers: { Cookie: net.steamCookie(), 'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8' },
+    }).then((text) => ({ ok: true, text }), (e) => ({ ok: false, e }));
+
+  const basePromise = getFileDetails([id]).then((list) => ({ ok: true, list }), (e) => ({ ok: false, e }));
+  // 详情页只是「描述/作者/更多标签」，缺了它页面照样能开。跨境链路下它动辄 5 s，
+  // 所以给它一个软期限：超时先用基础数据把页面放出来，HTML 到了再回填缓存。
+  // strict（按 id 精确搜索）不走软期限，那种请求要的是「有没有这个条目」的确定答案。
+  const soft = opts.strict ? 0 : DETAIL_HTML_SOFT_WAIT_MS;
+  let softTimer = null;
+  const softHit = soft
+    ? new Promise((resolve) => { softTimer = setTimeout(() => resolve({ ok: false, e: { soft: true } }), soft); })
+    : null;
   /** @type {[any, any]} 两路各自 {ok, ...}，形状不同，narrowing 交给下面的 if */
   const [baseRes, htmlRes] = /** @type {any} */ (await Promise.all([
-    getFileDetails([id]).then((list) => ({ ok: true, list }), (e) => ({ ok: false, e })),
-    htmlCooling
-      ? Promise.resolve({ ok: false, e: Object.assign(new Error('社区页 429 冷却中，先用基础数据'), { cooling: true }) })
-      : net.getText(`https://steamcommunity.com/sharedfiles/filedetails/?id=${id}`, {
-        timeout: 12000,
-        totalTimeout: 20_000,
-        retries: 0,
-        headers: { Cookie: net.steamCookie(), 'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8' },
-      }).then((text) => ({ ok: true, text }), (e) => ({ ok: false, e })),
+    basePromise,
+    softHit ? Promise.race([htmlPromise, softHit]) : htmlPromise,
   ]));
+  if (softTimer) clearTimeout(softTimer);
+  const htmlLate = !!(htmlRes.e && htmlRes.e.soft);
 
   let base = null;
   let baseFailed = false;
@@ -373,21 +391,10 @@ async function getItemDetailUncached(id, opts = {}) {
     warnOnce('workshop.detail.base', '工坊详情基础数据获取失败', baseRes.e);
   }
 
-  let html = '';
-  if (htmlRes.ok) {
-    html = htmlRes.text;
-  } else if (isRateLimited(htmlRes.e)) {
-    htmlCooldownUntil = Date.now() + DETAIL_429_COOLDOWN_MS;
-    console.log(`  工坊详情页被限流（HTTP 429），${DETAIL_429_COOLDOWN_MS / 1000} s 内只用基础数据`);
-  } else if (htmlRes.e && htmlRes.e.cooling) {
-    // 冷却期内是我们自己主动不拉 HTML，不是抓取失败，别打告警污染日志
-  } else {
-    // 国内网络常失败；基础数据还在时只是少了描述/作者，留一行便于区分「没抓到」和「条目不存在」
-    warnOnce('workshop.detail.html', '工坊详情页 HTML 拉取失败，改用基础信息', htmlRes.e);
-  }
-
-  const fromHtml = {};
-  if (html) {
+  // 详情页 HTML 的结果（可能这次还没到）：解析并合并到基础数据上
+  const applyHtml = (html) => {
+    if (!html) return {};
+    const fromHtml = {};
     const t = html.match(/<div class="workshopItemTitle">([^<]+)<\/div>/);
     if (t) fromHtml.title = cleanText(t[1]);
     const img = html.match(/id="previewImageMain"[^>]+src="([^"]+)"/) || html.match(/id="previewImage"[^>]+src="([^"]+)"/);
@@ -402,15 +409,64 @@ async function getItemDetailUncached(id, opts = {}) {
       if (v && !tags.includes(v)) tags.push(v);
     }
     fromHtml.tags = tags;
+    return fromHtml;
+  };
+  const mergeHtml = (fromHtml) => {
+    const merged = normalizeDetail(
+      Object.assign({ publishedfileid: id }, base || {}),
+      { id, title: fromHtml.title, preview: fromHtml.preview }
+    );
+    if (fromHtml.description) merged.description = fromHtml.description;
+    if (fromHtml.author) merged.author = fromHtml.author;
+    if (fromHtml.tags && fromHtml.tags.length) merged.tags = fromHtml.tags;
+    return merged;
+  };
+
+  /** 详情页这一路的失败处理（429 冷却 / 告警）；软期限到期时也会在后台补跑 */
+  const noteHtmlFailure = (e) => {
+    if (isRateLimited(e)) {
+      // 连续被限流时指数退避（60 s → 120 → … → 480 s）：诊断包里一次浏览会连着刷出
+      // 四五条「被限流」，说明 60 s 一到就去撞同一面墙，白白多一轮网络请求与界面刷新
+      const waitMs = DETAIL_429_COOLDOWN_MS * htmlBackoff;
+      htmlCooldownUntil = Date.now() + waitMs;
+      console.log(`  工坊详情页被限流（HTTP 429），${waitMs / 1000} s 内只用基础数据`);
+      htmlBackoff = Math.min(8, htmlBackoff * 2);
+    } else if (e && e.cooling) {
+      // 冷却期内是我们自己主动不拉 HTML，不是抓取失败，别打告警污染日志
+    } else {
+      // 国内网络常失败；基础数据还在时只是少了描述/作者，留一行便于区分「没抓到」和「条目不存在」
+      warnOnce('workshop.detail.html', '工坊详情页 HTML 拉取失败，改用基础信息', e);
+    }
+  };
+
+  let html = '';
+  if (htmlRes.ok) {
+    html = htmlRes.text;
+    htmlBackoff = 1;   // 恢复了就把退避清零，下次再被限流从 60 s 起
+  } else if (htmlLate) {
+    // 软期限到期：先把基础数据放出去，HTML 到了再回填 memo，下一次打开就是全的
+    if (memoKey) {
+      /** @type {Promise<any>} */
+      const lateHtml = htmlPromise;
+      lateHtml.then((late) => {
+        if (late && late.ok) {
+          htmlBackoff = 1;
+          const filled = mergeHtml(applyHtml(late.text));
+          if (!opts.strict) detailMemo.set(memoKey, filled);
+        } else if (late && late.e) {
+          noteHtmlFailure(late.e);
+        }
+      }).catch(() => {});
+    }
+    warnOnce('workshop.detail.htmlslow', `工坊详情页 HTML 超过 ${DETAIL_HTML_SOFT_WAIT_MS} ms，先用基础数据返回（后台继续取）`);
+  } else {
+    noteHtmlFailure(htmlRes.e);
   }
 
-  const merged = normalizeDetail(
-    Object.assign({ publishedfileid: id }, base || {}),
-    { id, title: fromHtml.title, preview: fromHtml.preview }
-  );
-  if (fromHtml.description) merged.description = fromHtml.description;
-  if (fromHtml.author) merged.author = fromHtml.author;
-  if (fromHtml.tags && fromHtml.tags.length) merged.tags = fromHtml.tags;
+  const fromHtml = applyHtml(html);
+  const merged = mergeHtml(fromHtml);
+  // 详情页还没到就先放出去了：标上 partial，让上层别把这份「少描述/作者」的结果缓存住
+  if (htmlLate) merged.partial = true;
   // 普通详情页允许「先用 id 打开、后面再补」，所以默认不报错；
   // 按 id 精确搜索必须区分「确实没有这个条目」和「网络查不到」。
   if (opts.strict && !base && !fromHtml.title) {
@@ -711,12 +767,21 @@ function clearBrowseCache() {
  */
 const DETAIL_TTL_MS = 4 * 60 * 1000;
 const DETAIL_429_COOLDOWN_MS = 60 * 1000;
+/**
+ * 详情页 HTML 的软期限。跨境访问 steamcommunity 详情页 5~10 s 是常态，
+ * 而描述/作者只是页面上的一小块：超过这个时间就先用基础数据把页面放出去，
+ * HTML 到了再回填缓存（真机上「点进详情卡 5 秒」主要就是这一段）。
+ */
+const DETAIL_HTML_SOFT_WAIT_MS = 1500;
 const detailMemo = new Memo({ ttlMs: DETAIL_TTL_MS, staleMs: 0, max: 32 });
 let htmlCooldownUntil = 0;
+/** 连续 429 的退避倍数：1 = 60 s，最多 8 = 480 s */
+let htmlBackoff = 1;
 
 function clearDetailCache() {
   detailMemo.clear();
   htmlCooldownUntil = 0;
+  htmlBackoff = 1;
 }
 
 function isRateLimited(e) {

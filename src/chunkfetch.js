@@ -19,15 +19,34 @@ const http = require('http');
 const https = require('https');
 const crypto = require('crypto');
 const zlib = require('zlib');
-const SteamCrypto = require('@doctormckay/steam-crypto');
 const CdnCompression = require('steam-user/components/cdn_compression');
 const { warnOnce } = require('./warn');
 const vzip = require('./vzip');
 const vzstd = require('./vzstd');
 const { withFamily } = require('./netpref');
 const netagent = require('./netagent');
+// TLS 套件偏好放在 ciphers.js：主线程收包与解码线程收包必须用同一份
+const ciphers = require('./ciphers');
+const { decryptChunk } = require('./steamdecrypt');
+const CIPHER_PREF = ciphers.CIPHER_PREF;
 const diag = require('./diag');
 const os = require('os');
+const clock = require('./clock');
+// 窗口级 CPU 账单：按线程分栏统计，且只在窗口边界打点（逐块打点会被并发重复计数）
+const { cpuMark, cpuSince } = require('./threadstat');
+
+/**
+ * 连接复用：每个分块都新建 TLS 连接的话，每次握手（ECDHE + 证书校验）在手机上
+ * 要几十毫秒 CPU —— 1 MB 一块就是几十 ms/MB，正好是诊断包里「每 MB 还有八十多毫秒」
+ * 里最大的一块。Node 18 的默认 agent 不开 keep-alive，所以必须显式给。
+ *
+ * 另外 keep-alive 还顺带省掉每次握手的 RTT：香港节点单程 40 ms 上下，
+ * 每块一个握手就是「每 MB 多等 80 ms」，下载速度也被它拖住。
+ */
+const keepAliveHttp = new http.Agent({ keepAlive: true, keepAliveMsecs: 15000, maxSockets: 8, maxFreeSockets: 8 });
+const keepAliveHttps = new https.Agent({ keepAlive: true, keepAliveMsecs: 15000, maxSockets: 8, maxFreeSockets: 8 });
+// 空闲太久的连接对端可能已经关了，先用掉最近的（LIFO），别去碰躺了半分钟的老连接
+for (const a of [keepAliveHttp, keepAliveHttps]) /** @type {any} */ (a).scheduling = 'lifo';
 
 const IDLE_TIMEOUT_MS = 10 * 1000;
 const KEY_TTL_MS = 10 * 60 * 1000;
@@ -96,6 +115,125 @@ function normalizeNetError(e) {
   }
   return e;
 }
+
+// ---- 收包缓冲池 ----
+/**
+ * 收包缓冲复用：真机上每块 1 MB，下载 12 MB/s 就是每秒 12 次 1 MB 分配。
+ *
+ * 为什么要复用：V8 把 Buffer 记在「外部内存」上，外部内存每涨一截就可能触发一次标记，
+ * 而标记是**并发**跑的 —— 诊断包里那 4 条 v8 平台线程整齐地各占 8~10%，
+ * 就是并发标记的特征；GC 停顿本身只有 0.1 s/10 s，看着「GC 不忙」，CPU 却实实在在被吃掉。
+ * 复用缓冲把分配速率降下来，标记频率跟着降。
+ *
+ * 只回收「我们自己分配、且已经被拷走」的缓冲：postMessage 是同步拷贝，
+ * 所以线程收到数据后原缓冲立即可以再用；解码若原样返回同一个缓冲则不回收（会串数据）。
+ */
+// 池子要覆盖「在途 + 余量」：同时在途 4 块收包 + 4 块解码结果（都在等写盘）＝ 8 MB 常驻，
+// 再留 8 MB 给周转，才能命中。
+//
+// 这个数改过两次，两次都是被数据打回来的：
+//   - 24 MB：外部内存常年 55 MB，V8 按外部内存增量判 GC，全量 GC 51 次 / 10 s；
+//   - 8 MB：外部内存降到 27 MB，但四路并发下池子被抽干，收包缓冲池命中 0/68、解码池 0/70，
+//     等于每块都新分配 1 MB —— 平台线程又回到 1.2~1.6 s / 64 MB（64 MB 就是 68 次 1 MB 分配）。
+// 16 MB 是这两条曲线之间的点：够 4 路周转，外部内存也只有 30 MB 出头。
+const recvPool = { list: [], bytes: 0, cap: 16 * 1024 * 1024, hits: 0, misses: 0, saved: 0 };
+const RECV_POOL_MAX = 8 * 1024 * 1024;   // 单块上限：再大就别留着占内存
+
+const RECV_ALIGN = 64 * 1024;            // 容量按 64 KB 对齐，块长略有出入也能复用同一块
+const RECV_SLACK = 512 * 1024;           // 用不完的余量：大块降级给小块用，别浪费
+
+function takeRecvBuf(size) {
+  const n = Number(size) || 0;
+  if (n > 0) {
+    const want = Math.ceil(n / RECV_ALIGN) * RECV_ALIGN;
+    // 先找同容量的；找不到就找「比它大、但别大太多」的最小一块，切个视图出去。
+    // 早先是严格等长匹配，结果压过 Steam 的分块长度根本对不同（CDN 每块压缩率不同，
+    // content-length 每条都不一样），命中率长期 0/68 —— 池子等于没有。
+    let best = -1;
+    for (let i = 0; i < recvPool.list.length; i += 1) {
+      const b = recvPool.list[i];
+      if (b.length === want) { best = i; break; }
+      if (b.length >= n && b.length <= want + RECV_SLACK
+        && (best < 0 || b.length < recvPool.list[best].length)) best = i;
+    }
+    if (best >= 0) {
+      const b = recvPool.list[best];
+      recvPool.list.splice(best, 1);
+      recvPool.bytes -= b.length;
+      recvPool.hits += 1;
+      recvPool.saved += n;
+      return b.length === n ? b : b.subarray(0, n);
+    }
+    recvPool.misses += 1;
+    return Buffer.allocUnsafe(want).subarray(0, n);
+  }
+  recvPool.misses += 1;
+  return Buffer.allocUnsafe(0);
+}
+
+function giveRecvBuf(buf) {
+  if (!buf || !buf.length) return;
+  let full = buf;
+  // 借出去时切过视图的，还回来要还原成整块（池子按整块记长度，下次才好命中）
+  if (buf.byteOffset > 0 || buf.byteLength !== buf.buffer.byteLength) {
+    try { full = Buffer.from(buf.buffer, 0, buf.buffer.byteLength); } catch { return; }
+  }
+  if (!full.length || full.length > RECV_POOL_MAX) return;
+  if (recvPool.bytes + full.length > recvPool.cap) return;
+  recvPool.list.push(full);
+  recvPool.bytes += full.length;
+}
+
+// ---- 解压输出缓冲池 ----
+/**
+ * 解码结果的 1 MB 缓冲也复用起来。
+ *
+ * 之前每块都是新分配：主线程持有 → 写盘 → 释放，30 MB/s 就是每秒三十次 1 MB 的
+ * 「外部内存」增长与释放。V8 看外部内存涨得快就频繁触发全量 GC，
+ * 诊断包里 4 条平台线程各占 7~11%、合计吃掉 Node CPU 的四成多，根子就在这里。
+ * 现在按块长分桶复用，缓冲被送到解码线程写完再还回来，整个过程不再新分配。
+ */
+const decPool = { list: new Map(), bytes: 0, cap: 16 * 1024 * 1024, hits: 0, misses: 0 };
+let decSizeHint = 0;      // 上一块解出来的长度，作为下一块的块长提示（Steam 分块几乎等长）
+/** 已经借出去的缓冲：只有这些才允许还池，避免把调用方自己 new 的 Buffer 收进来 */
+const pooledBufs = new WeakSet();
+
+function takeDecBuf() {
+  if (decSizeHint > 0) {
+    const arr = decPool.list.get(decSizeHint);
+    if (arr && arr.length) {
+      decPool.hits += 1;
+      const buf = arr.pop();
+      decPool.bytes -= buf.length;   // 借出去就不算在池子里，否则账面会一直涨
+      return buf;
+    }
+  }
+  decPool.misses += 1;
+  return null;
+}
+
+function giveDecBuf(buf) {
+  if (!buf || !buf.length) return;
+  const n = buf.length;
+  if (decPool.bytes + n > decPool.cap) return;
+  const arr = decPool.list.get(n) || [];
+  arr.push(buf);
+  decPool.list.set(n, arr);
+  decPool.bytes += n;
+}
+
+/** 写盘完成后调用：把借出去的解码缓冲还池（没借过就什么都不做） */
+function releaseDecoded(buf) {
+  if (!buf || !pooledBufs.has(buf)) return;
+  pooledBufs.delete(buf);
+  giveDecBuf(buf);
+}
+
+// 主线程收包明细：拷进预分配缓冲花多少、线程收发花多少。
+// 主线程剩的那几十毫秒一直没人认领，只能按「拷贝 / 收发 / 解密 / 解压」逐项量出来。
+const mstats = require('./mstats');
+const aesbench = require('./aesbench');
+const recvStats = { events: 0 };
 
 // ---- 收包 ----
 /**
@@ -167,8 +305,16 @@ function directLine(host, vhost, socket, tlsPort, ifName) {
   } else {
     verdict = '对端是公网地址 → 直连 CDN，未经本机代理';
   }
+  // 协商结果比什么都重要：如果这台设备上 OpenSSL 判定没有 AES 硬件指令，
+  // 它会优先选 ChaCha20-Poly1305 —— 那我们测 AES 基准就测错了对象。
+  let tls = '';
+  try {
+    const c = typeof socket.getCipher === 'function' ? socket.getCipher() : null;
+    const p = typeof socket.getProtocol === 'function' ? socket.getProtocol() : '';
+    if (c && c.name) tls = `｜TLS ${p || c.version || '?'} / ${c.name}`;
+  } catch { /* 拿不到就不打 */ }
   return `  CDN 直连：${host}${vhost && vhost !== host ? `（vhost ${vhost}）` : ''}`
-    + ` → ${maskAddr(remote)}:${socket.remotePort || tlsPort}`
+    + ` → ${maskAddr(remote)}:${socket.remotePort || tlsPort}${tls}`
     + `（本机出口 ${maskAddr(local)}${iface ? `（${iface}）` : ''}；`
     + verdict
     + `；应用代理${proxyOn ? '已配置（该块仍直连成功）' : '未配置'}）`;
@@ -198,16 +344,25 @@ function fetchEncrypted({ depotID, sha, server, token = '', idleTimeoutMs = IDLE
     const done = (err, buf) => {
       if (settled) return;
       settled = true;
-      if (timer) { clearTimeout(timer); timer = null; }
+      if (timer) { clearInterval(timer); timer = null; }
       if (err) reject(err); else resolve(buf);
     };
     let req = null;
+    // 每块 1 MB、TLS 记录 16 KB，data 事件能到 60~70 次；每次都 clearTimeout+setTimeout
+    // 等于一块要重排几十次定时器。改成「上次活动时间 + 一个秒级巡检」：
+    // 定时器只按 1 s 重复触发，绝大多数触发只看一眼时间戳就返回。
+    let lastAct = Date.now();
     const arm = () => {
-      if (timer) clearTimeout(timer);
-      timer = setTimeout(() => {
+      lastAct = Date.now();
+      if (timer || settled) return;
+      timer = setInterval(() => {
+        if (settled) { clearInterval(timer); timer = null; return; }
+        if (Date.now() - lastAct < idleTimeoutMs) return;
+        clearInterval(timer); timer = null;
         done(new Error('Request timed out'));
         try { if (req) req.destroy(); } catch { /* ignore */ }
-      }, idleTimeoutMs);
+      }, 1000);
+      if (timer && typeof timer.unref === 'function') timer.unref();
     };
     try {
       // family 见 netpref.js：安卓 VPN/加速器里 IPv6 常被黑洞，
@@ -217,6 +372,11 @@ function fetchEncrypted({ depotID, sha, server, token = '', idleTimeoutMs = IDLE
         port,
         path,
         method: 'GET',
+        agent: secure ? keepAliveHttps : keepAliveHttp,
+        // 读水位见 readRecvHwm()：每次读都会按这个大小分配缓冲，抬大反而更贵
+        highWaterMark: readRecvHwm(),
+        // 优先 ChaCha20-Poly1305：这台设备上 OpenSSL 的 AES 没走硬件指令（见 CIPHER_PREF 注释）
+        ciphers: CIPHER_PREF,
         headers: {
           Host: vhost,
           Accept: 'text/html,*/*;q=0.9',
@@ -236,17 +396,19 @@ function fetchEncrypted({ depotID, sha, server, token = '', idleTimeoutMs = IDLE
         const stream = gz ? res.pipe(zlib.createGunzip()) : res;
         const len = gz ? 0 : parseInt(res.headers['content-length'] || '0', 10);
         // 绝大多数节点都给 content-length：直接预分配，边收边拷，不再有任何拼接
-        let out = len > 0 ? Buffer.allocUnsafe(len) : null;
+        let out = len > 0 ? takeRecvBuf(len) : null;
         let off = 0;
         let parts = null;
         arm();
         stream.on('data', (c) => {
           arm();
+          const tIn = mstats.mark();
           let buf = c;
           if (typeof c === 'string') buf = Buffer.from(c, 'binary'); // 正常不会走到：没有 setEncoding
           if (out && off + buf.length <= out.length) {
             buf.copy(out, off);
             off += buf.length;
+            if (tIn) { mstats.add('recvCopy', tIn); recvStats.events += 1; }
             return;
           }
           if (out) {
@@ -269,6 +431,7 @@ function fetchEncrypted({ depotID, sha, server, token = '', idleTimeoutMs = IDLE
           if (out) {
             if (off !== out.length) {
               done(new Error(`分块长度不符：期望 ${out.length}，实收 ${off}`));
+              giveRecvBuf(out);   // 这块没交出去，收回池里
               return;
             }
             done(null, out);
@@ -294,7 +457,7 @@ const hr = () => Number(process.hrtime.bigint()) / 1e6;
  * 默认解码：AES 解密 → 解压 → sha1 校验（与 steam-user 的 downloadChunk 等效）。
  * `timing` 由调用方传入，用来把三段各自的耗时分开记账（哪个阶段贵一眼能看出来）。
  */
-async function defaultDecode(enc, key, sha, timing) {
+async function defaultDecode(enc, key, sha, timing, reuseBuf, transferIn, writeTo) {
   const t = timing || {};
   const wantSha = /^[0-9a-f]{40}$/.test(sha) ? sha : '';
 
@@ -303,7 +466,27 @@ async function defaultDecode(enc, key, sha, timing) {
   const pool = require('./decodepool');
   if (pool.available()) {
     try {
-      const r = await pool.decodeChunk(enc, key, wantSha);
+      // transferIn：只有「这块密文归调用方独占」时才转移（正常取块就是这种情况），
+      // 否则结构化克隆那 1 MB 会把新生代扫个不停。
+      // 线程写盘这条路不用主线程的解码池（明文根本不过主线程），借出去的那块还回去
+      const outBuf = writeTo ? null : (reuseBuf || null);
+      if (writeTo && reuseBuf) releaseDecoded(reuseBuf);
+      const r = await pool.decodeChunk(enc, key, wantSha, outBuf, !!transferIn, writeTo || null);
+      if (r.written) {
+        // 线程解完直接写盘了：主线程这边一块明文都没经手（也就没有那 1 MB 的外部内存分配）
+        if (r.recycle) giveRecvBuf(r.recycle);
+        const ms = r.ms || {};
+        t.offMain = (t.offMain || 0) + (Number(ms.total) || 0);
+        t.ipc = (t.ipc || 0) + (Number(r.mainMs) || 0);
+        t.threadWrite = (t.threadWrite || 0) + 1;
+        if (r.kind === 'vzstd') fmtStats.vzstd++;
+        else if (r.kind === 'vzip') fmtStats.vzip++;
+        decSizeHint = r.len;
+        return { written: r.written, len: r.len };
+      }
+      // 线程把密文那块的副本还回来了：立刻回池。以前只在 fetchAndDecodeInner 里
+      // 还 enc 本身，走线程时那块早就不是原来那块了，池子永远是空的（命中 0/68）。
+      if (r.recycle && r.recycle !== r.out && r.recycle !== r.plain) giveRecvBuf(r.recycle);
       // 这些 CPU 不在主线程，但发热照样算在账上（限速按 offMain 扣）
       const ms = r.ms || {};
       t.offMain = (t.offMain || 0) + (Number(ms.total) || 0);
@@ -320,6 +503,12 @@ async function defaultDecode(enc, key, sha, timing) {
           e.badChunk = true;
           throw e;
         }
+        // 记下块长（下一块照这个长度要复用缓冲），并登记「这块是借来的」，
+        // 写盘完成后由 releaseDecoded() 还池
+        decSizeHint = r.out.length;
+        // 不管这块是不是复用来的，都把「我们自己的解码输出」登记为可回收：
+        // 只登记复用来的话，池子第一次是空的、第一块永远不进池，之后永远是空的（命中率 0）。
+        pooledBufs.add(r.out);
         return r.out;
       }
       // 只剩 ZIP 这类容器：解密在线程里做完了，主线程解容器（本来只要 1 ms/MB 量级），
@@ -335,15 +524,22 @@ async function defaultDecode(enc, key, sha, timing) {
           throw e;
         }
       }
+      decSizeHint = out2.length;
+      pooledBufs.add(out2);
       return out2;
     } catch (e) {
       if (e && e.badChunk) throw e;            // 数据本身不对，换回主线程也一样
+      // 已经转移进线程的块，主线程这边是 detached 的，解不了也还不了池 —— 直接放弃这块，
+      // 上层会重试（重试会重新收一块）。不然下面会把一个空缓冲当密文解，报出莫名其妙的数据错。
+      if (enc && enc.buffer && enc.buffer.detached) throw e;
       warnOnce('decode.pool', '解码线程处理失败，本块改在主线程解', e);
     }
   }
 
   const t0 = hr();
-  const plain = SteamCrypto.symmetricDecrypt(enc, key);
+  // 解密走 ./steamdecrypt（不是 steam-crypto）：后者会让 OpenSSL 的报错从流内部冒成
+  // 未捕获异常 —— 一条坏密文就能把整个 Node 进程带走。这里失败就是普通的 badChunk。
+  const plain = decryptChunk(enc, key);
   const t1 = hr();
   // 走到这里说明线程没接（或刚失败）：别再把块丢回线程池绕一圈
   const out = await unzip(plain, { noPool: true });
@@ -359,12 +555,61 @@ async function defaultDecode(enc, key, sha, timing) {
   t.aes = (t.aes || 0) + (t1 - t0);
   t.zstd = (t.zstd || 0) + (t2 - t1);
   t.sha = (t.sha || 0) + (hr() - t2);
+  // 主线程解的这条路上 enc 还在自己手里，解完就还池（结果不是它本身才还）
+  if (out !== enc && out.buffer !== enc.buffer) giveRecvBuf(enc);
   return out;
 }
 
 // 测试用注入点：真机上就是下面这两个默认实现
 let fetchImpl = fetchEncrypted;
 let decodeImpl = defaultDecode;
+
+// ---- 整块交给解码线程（它自己收包） ----
+// 只要密文是从主线程 postMessage 过去的，每块就有 1 MB 在两条线程之间搬一次：
+// 两头各新分配一块外部内存 → V8 按「外部内存压力」每块扫一次新生代，
+// 平台线程因此长期有活干（beta.24/25 实测 1.1~1.5 s / 64 MB，占 Node CPU 四成）。
+// 让线程自己连 CDN 收包，这条搬运就整个消失：主线程只剩「发一个请求描述、收一个凭据」。
+// 收包/解密/解压/sha1/落盘全在一条线程里完成，一条 TLS 连接也只用一条线程的核。
+let fetchInWorker = null;      // null = 还没读过设置
+let fetchWorkerFailStreak = 0; // 连续失败次数：到阈值就整场回退主线程收包
+let fetchWorkerOff = false;
+let fetchWorkerNotContainer = 0; // 线程解不了的容器块数（ZIP 之类，走主线程原路径）
+const wfetchStats = { chunks: 0, bytes: 0, evts: 0, copyMs: 0, writeMs: 0, firstMs: 0, spanMs: 0 };
+const FETCH_WORKER_MAX_FAILS = 3;
+
+let recvHwm = null;
+/**
+ * 收包读水位（字节）。默认 64 KB —— 这个值不是越大越好：
+ * Node 的 TCP/TLS 读路径**每读一次就按水位大小分配一块缓冲**，而 TLS 记录只有约 18 KB，
+ * 一次读回来基本就是一条记录。水位抬到 1 MB 时，每 18 KB 数据都要走一次 1 MB 的分配，
+ * 64 MB 下载就是 3600 多次大块分配（页错误 + 内存抖动），实测反而更贵（beta.29 抬到 1 MB 后
+ * 账从 68.6 涨到 76.7 ms/MB）。所以默认回到 64 KB，允许 settings.json 里调。
+ */
+function readRecvHwm() {
+  if (recvHwm !== null) return recvHwm;
+  try {
+    const { config } = require('./config');
+    const fs = require('fs');
+    const path = require('path');
+    const j = JSON.parse(fs.readFileSync(path.join(config.CACHE_DIR, 'settings.json'), 'utf8')) || {};
+    const v = Number(j.recvHighWater);
+    recvHwm = Number.isFinite(v) && v >= 16 * 1024 && v <= 1024 * 1024 ? Math.floor(v) : 64 * 1024;
+  } catch { recvHwm = 64 * 1024; }
+  return recvHwm;
+}
+
+/** settings.json 里的 fetchInWorker !== false 才算开（故障时可一键关掉） */
+function readFetchInWorkerSetting() {
+  if (fetchInWorker !== null) return fetchInWorker;
+  try {
+    const { config } = require('./config');
+    const fs = require('fs');
+    const path = require('path');
+    const j = JSON.parse(fs.readFileSync(path.join(config.CACHE_DIR, 'settings.json'), 'utf8')) || {};
+    fetchInWorker = j.fetchInWorker !== false;
+  } catch { fetchInWorker = true; }
+  return fetchInWorker;
+}
 
 async function pickServer(client, appID) {
   const r = await client.getContentServers(appID);
@@ -373,11 +618,52 @@ async function pickServer(client, appID) {
   return list[Math.floor(Math.random() * list.length)];
 }
 
+
+
+// ---- 全局在途块上限 ----
+// 每个下载任务是 4 路并发，下载中心最多同时跑 3 个任务 —— 也就是最多 12 条 TLS 连接
+// 在同一个 CPU 上解密。beta.14 诊断包里就出现过两个任务重叠：主线程 46%、4 条 v8 线程
+// 各 11%、10 s 内 57 次全量 GC，267 MB 烧了 13.5 s Node CPU。
+// 手机不是服务器：并发超过 4 路之后，多出来的只是多份缓冲和更密的 GC，吞吐并不会涨
+// （CDN 单连接本来就能跑 30 MB/s 以上）。所以把「同时取几块」按全局封顶，
+// 单任务照旧吃满 4 路，多任务时自动平分。
+let maxInflight = 4;
+let inflight = 0;
+/** @type {Array<() => void>} */
+const inflightWaiters = [];
+
+function setMaxInflight(n) {
+  const v = Math.floor(Number(n));
+  if (Number.isFinite(v) && v >= 1) maxInflight = Math.min(8, v);
+  return maxInflight;
+}
+
+async function acquireSlot() {
+  if (inflight < maxInflight) { inflight += 1; return; }
+  await new Promise((resolve) => { inflightWaiters.push(() => resolve(undefined)); });
+  inflight += 1;
+}
+
+function releaseSlot() {
+  inflight = Math.max(0, inflight - 1);
+  const next = inflightWaiters.shift();
+  if (next) next();
+}
+
 /**
  * 取一个分块并解密/解压/校验。
  * @returns {Promise<Buffer>} 解压后的内容（长度 = manifest 里的块长度）
  */
-async function fetchAndDecode(client, { appID, depotID, sha, server, timeoutMs = IDLE_TIMEOUT_MS }) {
+async function fetchAndDecode(client, { appID, depotID, sha, server, timeoutMs = IDLE_TIMEOUT_MS, writeTo }) {
+  await acquireSlot();
+  try {
+    return await fetchAndDecodeInner(client, { appID, depotID, sha, server, timeoutMs, writeTo });
+  } finally {
+    releaseSlot();
+  }
+}
+
+async function fetchAndDecodeInner(client, { appID, depotID, sha, server, timeoutMs = IDLE_TIMEOUT_MS, writeTo }) {
   const srv = server || await pickServer(client, appID);
   if (!srv) throw new Error('没有可用的内容服务器');
   const vhost = srv.vhost || srv.Host;
@@ -387,6 +673,76 @@ async function fetchAndDecode(client, { appID, depotID, sha, server, timeoutMs =
     const r = await client.getCDNAuthToken(appID, depotID, vhost);
     token = (r && r.token) || '';
   }
+  // ---- 首选：整块交给解码线程，它自己连 CDN 收包 ----
+  // 只有这样，「每块 1 MB 跨线程搬运 → 两头各一次外部内存分配 → 每块一次 scavenge」
+  // 这条链才会被整个掐断；主线程在这条路上只剩发一个描述、收一个凭据。
+  if (writeTo && !fetchWorkerOff && readFetchInWorkerSetting()) {
+    try {
+      const pool = require('./decodepool');
+      if (pool.available() && typeof pool.fetchChunk === 'function') {
+        const secure = srv.https_support === 'mandatory';
+        const host = srv.Host;
+        const vhost = srv.vhost || host;
+        const port = Number(srv.Port) || (secure ? 443 : 80);
+        const t0 = hr();
+        const r = await pool.fetchChunk({
+          req: { hostname: host, port, secure, path: `/depot/${depotID}/chunk/${sha}${token || ''}`, vhost, hwm: readRecvHwm() },
+          // 诊断窗口的第一块顺便让解码线程跑一次 AEAD 基准（用来分辨「慢在实现」还是「慢在频率」）
+          bench: !benchAsked && diag.verbose(),
+          key,
+          sha,
+          write: { fd: writeTo.fd, offset: Number(writeTo.offset) || 0, size: Number(writeTo.size) || 0 },
+          idleTimeoutMs: timeoutMs,
+        });
+        const cost = hr() - t0;
+        fetchWorkerFailStreak = 0;
+        wfetchStats.chunks += 1;
+        wfetchStats.bytes += r.len || 0;
+        wfetchStats.evts += (r.net && r.net.evts) || 0;
+        wfetchStats.copyMs += (r.net && r.net.copyMs) || 0;
+        wfetchStats.writeMs += (r.net && r.net.writeMs) || 0;
+        wfetchStats.firstMs += (r.net && r.net.firstMs) || 0;
+        wfetchStats.spanMs += (r.net && r.net.spanMs) || 0;
+        if (r.net && r.net.bench) { wfetchStats.wbench = r.net.bench; benchAsked = true; }
+        // 直连取证：socket 事实由线程带回来，这里按同一套规则拼那一行
+        const f = r.net && r.net.socket;
+        if (f) {
+          noteDirect(host, vhost, /** @type {any} */ ({
+            remoteAddress: f.remoteAddress,
+            localAddress: f.localAddress,
+            remotePort: f.remotePort,
+            getCipher: () => ({ name: f.cipher }),
+            getProtocol: () => f.protocol,
+          }), port);
+        }
+        const ms = r.ms || {};
+        // 主线程占用≈0：整条链都不在这里，只有一次 postMessage 的收发
+        noteDecode(r.len, 0, { offMain: Number(ms.total) || 0, ipc: 0 });
+        // 限速按线程里真正烧掉的 CPU 扣：解密/解压/sha1 + 收包拷贝（都算这台机器的账）
+        await paceDecode((Number(ms.total) || 0) + (Number(ms.net) || 0) * 0.15 + cost * 0.02);
+        return { written: r.written, len: r.len };
+      }
+    } catch (e) {
+      // 数据本身不对（长度/hash 不符）：换回主线程解也一样，直接让上层换节点重试
+      if (e && e.badChunk) throw e;
+      // 线程只认 VZip / VZstd：老 depot 的 ZIP 分块（或任何它解不了的容器）走主线程原路径，
+      // 这不算「线程出问题」，既不记失败次数，也不必刷告警
+      if (e && e.notContainer) {
+        fetchWorkerNotContainer += 1;
+        // 落到下面的主线程路径（它会按原来的方式解容器、落盘）
+      } else {
+        fetchWorkerFailStreak += 1;
+        if (fetchWorkerFailStreak >= FETCH_WORKER_MAX_FAILS && !fetchWorkerOff) {
+          fetchWorkerOff = true;
+          console.log(`  ⚠ 线程取块连续失败 ${fetchWorkerFailStreak} 次，本次运行改由主线程收包（${(e && e.message) || e}）`);
+        } else {
+          warnOnce('fetch.worker', '线程取块失败，本块改在主线程收', e);
+        }
+      }
+      // 落到下面的主线程路径：同一块重收一次，上层不会看到这次失败
+    }
+  }
+
   const enc = await fetchImpl({
     depotID, sha, server: srv, token, idleTimeoutMs: timeoutMs,
   });
@@ -394,12 +750,16 @@ async function fetchAndDecode(client, { appID, depotID, sha, server, timeoutMs =
   // 这段时间里本机 API 一个请求都处理不了 —— 界面切页要等就是这个原因。
   const t0 = hr();
   const timing = {};
-  const out = await decodeImpl(enc, key, sha, timing);
+  const hint = takeDecBuf();
+  // 第 6 个参数：enc 归本函数独占（取块路径），可以零拷贝转移进解码线程
+  const out = await decodeImpl(enc, key, sha, timing, hint, true, writeTo || null);
   const cost = hr() - t0;
+  // 密文缓冲的回收在 defaultDecode 里做（线程解/主线程解两条路各自还各自的），
+  // 这里再还一次就会把同一块 Buffer 放进池子两次，可能被同时借给两个人。
   // 「主线程占用」只该算主线程真正被占住的时间：线程池解的那几十毫秒是等待，不是占用。
   const segMs = (timing.aes || 0) + (timing.zstd || 0) + (timing.sha || 0) + (timing.ipc || 0);
   const mainMs = (timing.offMain || 0) > 0 ? segMs : cost;
-  noteDecode(out.length, mainMs, timing);
+  noteDecode(out.written ? out.len : out.length, mainMs, timing);
   // 限速按「真正烧掉的 CPU」扣：线程里花的（offMain）+ 主线程上花的（解密/解压/sha1）。
   // 不能把主线程的「等线程」墙钟也加上，那样会把吞吐砍半。
   const cpu = (timing.aes || 0) + (timing.zstd || 0) + (timing.sha || 0) + (timing.offMain || 0);
@@ -409,7 +769,7 @@ async function fetchAndDecode(client, { appID, depotID, sha, server, timeoutMs =
 
 // 解码开销统计：每 64 MB 往日志里落一行，诊断包里能直接对比改前改后
 // （用 64 MB 而不是 512 MB：真机上一个 3 GB 的条目卡住时，要能马上看到数）
-const decStats = { bytes: 0, ms: 0, chunks: 0, aesMs: 0, zstdMs: 0, shaMs: 0, offMs: 0 };
+const decStats = { bytes: 0, ms: 0, chunks: 0, aesMs: 0, zstdMs: 0, shaMs: 0, ipcMs: 0, offMs: 0, wallStartAt: 0, cpuMark: null, cpuBill: null };
 // 分块压缩格式分布：VZstd（wasm zstd）与 VZip（LZMA）的耗时差一个数量级，必须分开记
 const fmtStats = { vzstd: 0, vzip: 0, other: 0 };
 // VZip 里到底是谁解的：wasm / 内置 JS / 解码线程（vzip.js 与 decodepool.js 各自记账）
@@ -429,14 +789,31 @@ const DEC_LOG_BYTES = 64 * 1024 * 1024;
  */
 let decodeBudgetMs = 300;
 let paceOn = false; // 只有真正接管下载时才开始限速，测试与打包路径不受影响
-const paceStats = { winStart: 0, used: 0, waitedMs: 0, waits: 0 };
+/**
+ * 预算账本（令牌桶，按 CPU 记账）。
+ *
+ * 上一版是「漏桶 + 已烧掉的墙钟抵扣」：每块只还
+ *   overdue = cost*1000/budget - cost
+ * 这条式子默认「cost 毫秒 CPU 是在这段时间里独占烧掉的」。串行成立，并行就崩：
+ * 3 条解码线程同时各烧 20 ms、墙钟只走了 20 ms，三块都认为「这 20 ms 已经过去了」，
+ * 各自只欠三分之二份预算。真机实测（3.2.29-beta.2 诊断包）：预算 600 ms/s，
+ * 进程总 CPU 长期 180~210%（worker 48% + 21% + 21% + 21% + decode 21%），发热照旧 ——
+ * 每路都守规矩，合起来是三倍。
+ *
+ * 令牌桶没有这个假设：预算 300 ms/s 就是每秒只发 300 ms 令牌，谁烧谁扣，扣成负的按缺口睡回去。
+ * 并发多少路，总量都是同一个上限。桶容量取 1 秒预算：短暂空闲能提速，但攒不过一秒。
+ */
+const paceStats = { allowanceAt: 0, used: 0, waitedMs: 0, waits: 0 };
+const bucket = { tokens: 300, at: 0 };
 
 /** 设解码预算（毫秒 CPU / 秒，0 = 不限速） */
 function setDecodeBudget(ms) {
   const n = Number(ms);
   decodeBudgetMs = Number.isFinite(n) && n >= 0 ? n : decodeBudgetMs;
-  paceStats.winStart = 0;
+  paceStats.allowanceAt = 0;
   paceStats.used = 0;
+  bucket.tokens = decodeBudgetMs;   // 桶容量 = 1 秒预算
+  bucket.at = clock.nowMs();
   return decodeBudgetMs;
 }
 
@@ -444,33 +821,61 @@ function paceSleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
+/** 当前还欠多少毫秒 CPU 的账（只用于日志与测试） */
+function pendingDebtMs() {
+  if (decodeBudgetMs <= 0) return 0;
+  const now = clock.nowMs();
+  const raw = bucket.tokens + ((now - bucket.at) * decodeBudgetMs) / 1000;
+  return raw < 0 ? -raw : 0;
+}
+
 /**
- * 按预算让出时间片：超过本秒预算就睡到下一窗口，把 CPU 让给界面与其它进程。
+ * 纯记账：扣掉这块数据的 CPU，返回「按预算本该等多久」（不做睡眠）。
  *
- * 记账必须是「减法」，不能睡完就清零：
- *   1) 清零等于把这一秒多烧的账一笔勾销，长期实际占空比会高于设定值；
- *   2) 下载是 4 路并发取块，每一路都会走到这里，各自清零会让预算实际放大到 2~3 倍
- *      —— 表现就是「明明设了 300 ms/s，手机还是烫」；
- *   3) 窗口起点也不能改成 now+wait，那样窗口边界会一直往后漂，永远进不了重置分支。
- * 正确做法：睡眠只偿还「这一秒超出的部分」，窗口整体顺延 wait。
+ * 拆出来是为了让并发能被测到：三块数据在同一时刻 `now` 各记账一次，
+ * 谁该等多久一目了然，不用起真线程也能验证总占空比。
+ *
+ * @param {number} costMs 这块真正烧掉的 CPU 毫秒
+ * @param {number} [nowMs] 结算时刻（默认单调时钟现在）
+ * @returns {number} 需要让出的毫秒数（0 = 立刻放行）
+ */
+function bookCpu(costMs, nowMs) {
+  if (!paceOn || decodeBudgetMs <= 0) return 0;
+  const cost = Math.max(0, Number(costMs) || 0);
+  const now = Number.isFinite(nowMs) ? Number(nowMs) : clock.nowMs();
+  const cap = decodeBudgetMs;
+  // 时间戳缺失或倒退（测试用虚拟时刻；线上是单调时钟，不会倒退）就重设，别把账算成负的
+  if (!bucket.at || now < bucket.at) bucket.at = now;
+  // 先把「上次结算到现在」攒的令牌补上（封顶 1 秒预算，避免空闲很久后一口气烧爆）
+  bucket.tokens = Math.min(cap, bucket.tokens + ((now - bucket.at) * decodeBudgetMs) / 1000);
+  bucket.at = now;
+  bucket.tokens -= cost;
+  paceStats.used = bucket.tokens < 0 ? -bucket.tokens : 0;
+  if (bucket.tokens >= 0) {
+    paceStats.allowanceAt = now;
+    return 0;
+  }
+  const wait = (-bucket.tokens * 1000) / decodeBudgetMs;
+  paceStats.allowanceAt = now + wait;
+  return Math.min(1000, Math.ceil(wait));
+}
+
+/**
+ * 按预算让出时间片：把超支的 CPU 用「睡回去」的方式还上。
+ *
+ * 单次最多睡 1 s：更长的欠账留给下一块继续还，避免一块数据被卡住太久。
  */
 async function paceDecode(costMs) {
   if (!paceOn || decodeBudgetMs <= 0) return;
-  const now = Date.now();
-  if (!paceStats.winStart || now - paceStats.winStart >= 1000) {
-    paceStats.winStart = now;
-    paceStats.used = 0;
+  let sleep = bookCpu(costMs, clock.nowMs());
+  let guard = 0;
+  while (sleep > 0 && guard++ < 5) {
+    paceStats.waitedMs += sleep;
+    paceStats.waits += 1;
+    await paceSleep(sleep);
+    sleep = bookCpu(0, clock.nowMs());   // 睡醒再看还有没有欠账（并发时别人也扣过）
   }
-  paceStats.used += costMs || 0;
-  const over = paceStats.used - decodeBudgetMs;
-  if (over <= 0) return;
-  // 欠账按整毫秒还，单次最多睡 1 s（更大的欠账留到下一轮继续还，避免长时间卡住一块）
-  const wait = Math.min(Math.ceil(over), 1000);
-  paceStats.used = over;        // 只扣掉已偿还的部分，欠账保留
-  paceStats.winStart += wait;   // 窗口整体顺延，边界不漂移
-  paceStats.waitedMs += wait;
-  paceStats.waits += 1;
-  await paceSleep(wait);
+  paceStats.used = pendingDebtMs();
 }
 
 /** 解码线程累计解了多少块（日志窗口内用增量） */
@@ -484,13 +889,45 @@ function poolOk() {
   } catch { return 0; }
 }
 
+/**
+ * 主线程开销分项：主线程账只有总额时，优化全靠猜；这里把收包拷贝/线程收发/
+ * 落盘/断点保存/进度推送拆成 ms/MB。没有采样的项不打印（避免一屏全 0.0）。
+ * @param {number} mb 本窗口的 MB 数
+ */
+function mainThreadNote(mb, mainMs = 0) {
+  const m = mstats.snapshot();
+  /** @type {Array<[string, number]>} */
+  const rows = [
+    ['收包拷贝', m.recvCopy], ['线程收发', m.ipc], ['落盘', m.write],
+    ['断点保存', m.save], ['进度', m.progress], ['推送', m.sse],
+  ];
+  const parts = rows.filter(([, v]) => v > 0).map(([k, v]) => `${k} ${(v / mb).toFixed(1)}`);
+  if (!parts.length) return '';
+  // 六项之和与「主线程账单」的差，就是埋点覆盖不到的那部分：TLS 解密、HTTP 解析、
+  // 流对象分发这类都在 Node 内部完成，只能靠差额倒推，否则永远以为「还有别的大头」。
+  const known = rows.reduce((a, [, v]) => a + (v > 0 ? v : 0), 0);
+  const rest = mainMs > 0 ? mainMs / mb - known / mb : 0;
+  const tail = rest > 0.5 ? ` / 其它（TLS/解析等）${rest.toFixed(1)}` : '';
+  return `\n  主线程分项（ms/MB）：${parts.join(' / ')}${tail}`;
+}
+
+let aesPrinted = false;
+let benchAsked = false;
+let aesPrintedThread = false;
+
 function noteDecode(bytes, ms, stages = {}) {
+  if (!decStats.wallStartAt) {
+    decStats.wallStartAt = clock.nowMs();
+    // 只在窗口开始时打一次点：逐块打点会让并发取块把同一段时间重复记账
+    try { decStats.cpuMark = diag.verbose() ? cpuMark() : null; } catch { decStats.cpuMark = null; }
+  }
   decStats.bytes += bytes || 0;
   decStats.ms += ms || 0;
   decStats.chunks += 1;
   decStats.aesMs += stages.aes || 0;
   decStats.zstdMs += stages.zstd || 0;
   decStats.shaMs += stages.sha || 0;
+  decStats.ipcMs += stages.ipc || 0;
   decStats.offMs += stages.offMain || 0;
   if (decStats.bytes < DEC_LOG_BYTES) return;
   // 统计照常累加（/api 与测试要用），但拼字符串+打印只在诊断模式/开发构建下做：
@@ -498,12 +935,46 @@ function noteDecode(bytes, ms, stages = {}) {
   if (!diag.verbose()) { resetDecStats(); return; }
   const mb = decStats.bytes / 1048576;
   const per = (v) => (v / mb).toFixed(1);
+  // 第一屏先报一次本机 AES-GCM 基准：分项里「其它（TLS/解析等）」到底能不能降，
+  // 取决于解密本身是 1 ms/MB 还是 10 ms/MB（见 aesbench.js 里的推导）
+  if (!aesPrinted) {
+    aesPrinted = true;
+    try { console.log(aesbench.report()); } catch (e) {
+      // 不能静默：真机上这一行没打出来时，必须能知道是「基准失败」还是「没跑到」
+      console.log(`  本机 AEAD 解密基准失败：${e && e.message ? e.message : String(e)}`);
+    }
+  }
+  // 解码线程侧的同一种基准：和主线程那行并排看，才知道那 30 ms/MB 是「实现」还是「频率」
+  if (!aesPrintedThread && wfetchStats.wbench) {
+    aesPrintedThread = true;
+    const b = wfetchStats.wbench;
+    if (b.msPerMb > 0) {
+      console.log(`  解码线程 AEAD 解密：${b.fastest || '?'} ${Number(b.msPerMb).toFixed(2)} ms/MB`
+        + `（同一份基准在主线程见上一行；差距大 = 小核/低频，不是实现问题）`);
+    } else if (b.error) {
+      console.log(`  解码线程 AEAD 解密基准失败：${b.error}`);
+    }
+  }
+  try { decStats.cpuBill = decStats.cpuMark ? cpuSince(decStats.cpuMark) : null; } catch { decStats.cpuBill = null; }
+  // 这一屏覆盖了多长的墙钟：只有算得出「MB/s 与占空比」，才看得出限速到底有没有生效
+  const wallSec = decStats.wallStartAt ? Math.max(0.001, (clock.nowMs() - decStats.wallStartAt) / 1000) : 0;
+  const mbps = wallSec ? (mb / wallSec).toFixed(1) : '?';
+  const cpuPerSec = wallSec ? decStats.offMs / wallSec : 0;
   console.log(`  分块解码：${decStats.chunks} 块 / ${mb.toFixed(0)} MB`
     + `（VZstd ${fmtStats.vzstd} / VZip ${fmtStats.vzip} / 其它 ${fmtStats.other}），`
     + `主线程占用 ${(decStats.ms / 1000).toFixed(1)} s（${(decStats.ms / mb).toFixed(1)} ms/MB：`
-    + `解密 ${per(decStats.aesMs)} / 解压 ${per(decStats.zstdMs)} / sha1 ${per(decStats.shaMs)}）`
+    + `解密 ${per(decStats.aesMs)} / 解压 ${per(decStats.zstdMs)} / sha1 ${per(decStats.shaMs)}`
+    + `）`
+    + mainThreadNote(mb, decStats.cpuBill ? decStats.cpuBill.main : 0)
     + (decStats.offMs > 0
       ? `\n  解码线程：${(decStats.offMs / 1000).toFixed(1)} s（${per(decStats.offMs)} ms/MB，不在主线程）`
+      : '')
+    // 线程自己收包这条路：明文从头到尾没进过主线程（也就没有那 1 MB 的跨线程搬运）
+    + (wfetchStats.chunks
+      ? `\n  线程取块：${wfetchStats.chunks} 块 / ${(wfetchStats.bytes / 1048576).toFixed(0)} MB`
+        + `（收包+解密+解压+校验+落盘全在解码线程；主线程只发描述、收凭据；`
+        + `收包事件 ${(wfetchStats.evts / (wfetchStats.bytes / 1048576)).toFixed(1)} 次/MB，拷进缓冲 ${(wfetchStats.copyMs / (wfetchStats.bytes / 1048576)).toFixed(1)} ms/MB，落盘 ${(wfetchStats.writeMs / (wfetchStats.bytes / 1048576)).toFixed(1)} ms/MB，首包均 ${(wfetchStats.firstMs / Math.max(1, wfetchStats.chunks)).toFixed(0)} ms，读水位 ${Math.round(readRecvHwm() / 1024)} KB）`
+        + (fetchWorkerNotContainer ? `；${fetchWorkerNotContainer} 块不是 VZip/VZstd，走主线程` : '')
       : '')
     + (fmtStats.vzip
       ? `\n  VZip 解码：解码线程 ${poolOk()} 块 / 主线程 wasm ${lzmaStats.wasmChunks} 块 / 主线程 JS ${lzmaStats.jsChunks} 块`
@@ -514,6 +985,28 @@ function noteDecode(bytes, ms, stages = {}) {
             return `\n  线程分布：${s2.workers} 条（累计 ${s2.perThread.join(' / ')} 块，各线程近似均分才说明真的在并行）`;
           } catch { return ''; }
         })()
+      : '')
+    + (wallSec
+      ? `\n  吞吐：${mb.toFixed(0)} MB / ${wallSec.toFixed(1)} s = ${mbps} MB/s；`
+        + `解码占用 ${cpuPerSec.toFixed(0)} ms/s（约 ${((cpuPerSec / 1000) * 100).toFixed(0)}% 单核）`
+        + (decStats.cpuBill
+          ? (() => {
+            const b = decStats.cpuBill;
+            const per = (v) => (v / mb).toFixed(1);
+            const share = wallSec ? ((b.nodeMs / 1000) / wallSec * 100).toFixed(0) : '?';
+            return `\n  Node CPU 账单：${(b.nodeMs / 1000).toFixed(1)} s（${per(b.nodeMs)} ms/MB，约 ${share}% 单核）`
+              + ` ＝ 主线程 ${(b.main / 1000).toFixed(1)} ／ 解码 ${(b.decode / 1000).toFixed(1)}`
+              + ` ／ V8 平台 ${(b.platform / 1000).toFixed(1)} ／ worker ${(b.worker / 1000).toFixed(1)}`;
+          })()
+          : '')
+      : '')
+    + (decPool.hits + decPool.misses
+      ? `\n  解码缓冲池：命中 ${decPool.hits}/${decPool.hits + decPool.misses}`
+        + `（池内 ${(decPool.bytes / 1048576).toFixed(0)} MB；命中高说明每块不再新分配 1 MB）`
+      : '')
+    + (recvPool.hits + recvPool.misses
+      ? `\n  收包缓冲池：命中 ${recvPool.hits}/${recvPool.hits + recvPool.misses}`
+        + `（省 ${(recvPool.saved / 1048576).toFixed(0)} MB 分配）`
       : '')
     + (paceOn && decodeBudgetMs > 0
       ? `\n  解码限速：预算 ${decodeBudgetMs} ms/s，本次让出 ${(paceStats.waitedMs / 1000).toFixed(1)} s（${paceStats.waits} 次）`
@@ -529,7 +1022,24 @@ function resetDecStats() {
   decStats.aesMs = 0;
   decStats.zstdMs = 0;
   decStats.shaMs = 0;
+  decStats.ipcMs = 0;
   decStats.offMs = 0;
+  recvStats.events = 0;
+  mstats.reset();
+  decStats.wallStartAt = 0;
+  decStats.cpuMark = null;
+  decStats.cpuBill = null;
+  recvPool.hits = 0;
+  recvPool.misses = 0;
+  wfetchStats.chunks = 0;
+  wfetchStats.bytes = 0;
+  wfetchStats.evts = 0;
+  wfetchStats.copyMs = 0;
+  wfetchStats.writeMs = 0;
+  wfetchStats.firstMs = 0;
+  wfetchStats.spanMs = 0;
+  fetchWorkerNotContainer = 0;
+  recvPool.saved = 0;
   fmtStats.vzstd = 0;
   fmtStats.vzip = 0;
   fmtStats.other = 0;
@@ -537,6 +1047,8 @@ function resetDecStats() {
   lzmaStats.jsChunks = 0;
   paceStats.waitedMs = 0;
   paceStats.waits = 0;
+  decPool.hits = 0;
+  decPool.misses = 0;
 }
 
 /** 解码统计快照（测试与诊断用） */
@@ -575,7 +1087,7 @@ function resetDefaultBudget() {
   try { poolUp = require('./decodepool').available(); } catch { /* 起不来就按主线程算 */ }
   decodeBudgetMs = poolUp ? 600 : 300;
   paceStats.used = 0;
-  paceStats.winStart = 0;
+  paceStats.allowanceAt = 0;
   return decodeBudgetMs;
 }
 
@@ -600,10 +1112,10 @@ function install(client) {
     return client;
   }
   const orig = client.downloadChunk.bind(client);
-  client.downloadChunk = function downloadChunk(appID, depotID, chunkSha, server, callback) {
+  client.downloadChunk = function downloadChunk(appID, depotID, chunkSha, server, callback, writeTo) {
     if (typeof server === 'function') { callback = server; server = null; }
     const sha = String(chunkSha || '').toLowerCase();
-    const run = fetchAndDecode(this, { appID, depotID, sha, server })
+    const run = fetchAndDecode(this, { appID, depotID, sha, server, writeTo })
       .catch(async (e) => {
         if (!shouldFallback(e)) throw e;
         if (!fallbackLogged) {
@@ -631,9 +1143,11 @@ function install(client) {
   const fromEnv = process.env.WE_MPKG_DECODE_BUDGET;
   if (fromEnv !== undefined && fromEnv !== '') setDecodeBudget(fromEnv);
   paceOn = true;
+  // 「预算换算成多少 MB/s」按实测每 MB 的 CPU 成本算：解压成本变了这句提示才不会说谎
+  const perMb = decStats.bytes > 0 ? decStats.offMs / (decStats.bytes / 1048576) : 9;
   console.log('  分块取数：已接管（自建收包，预分配 Buffer + 复用 zstd 解码器）'
     + (decodeBudgetMs > 0
-      ? `；解码限速 ${decodeBudgetMs} ms/s（约 ${(decodeBudgetMs / 70).toFixed(1)} MB/s，${poolUp ? '由解码线程并行解' : '主线程解'}，settings.json 里 decodeBudgetMs: 0 可关掉）`
+      ? `；解码限速 ${decodeBudgetMs} ms/s（按约 ${perMb.toFixed(0)} ms/MB 折算上限约 ${(decodeBudgetMs / Math.max(1, perMb)).toFixed(1)} MB/s，${poolUp ? '由解码线程并行解' : '主线程解'}，settings.json 里 decodeBudgetMs: 0 可关掉）`
       : '；解码不限速'));
   return client;
 }
@@ -662,19 +1176,37 @@ let fallbackLogged = false;
 module.exports = {
   install, fetchAndDecode, fetchEncrypted, depotKey, clearKeyCache, decodeStats,
   // 测试注入：整条解码链（解密 → 解压 → sha1），等价于 client.downloadChunk 的解码部分
-  __decodeForTest: (enc, key, sha, timing) => defaultDecode(enc, key, sha, timing),
+  __decodeForTest: (enc, key, sha, timing, reuseBuf) => defaultDecode(enc, key, sha, timing, reuseBuf),
   // 解容器（VZstd / VZip）单独导出，测试可以直接喂真实容器字节
   unzip, unzipZstd: vzstd.unzipVzstd, unzipVzip: vzip.unzipVzip,
   setDecodeBudget, resetDefaultBudget,
   // 测试注入（生产代码不调用）
   __setFetchImpl: (fn) => { fetchImpl = fn || fetchEncrypted; },
+  __recvPool: () => ({ ...recvPool, list: recvPool.list.length }),
+  // 解码输出缓冲池：写盘完成后还池，任务结束能看出命中率
+  releaseDecoded,
+  decPoolStats: () => ({ hits: decPool.hits, misses: decPool.misses, bytes: decPool.bytes, buckets: decPool.list.size }),
+  __takeDecBuf: () => takeDecBuf(),
+  __resetDecPool: () => { decPool.list.clear(); decPool.bytes = 0; decPool.hits = 0; decPool.misses = 0; decSizeHint = 0; },
+  __takeRecvBuf: (n) => takeRecvBuf(n),
+  __giveRecvBuf: (b) => giveRecvBuf(b),
+  __dropRecvPool: () => { recvPool.list.length = 0; recvPool.bytes = 0; },
+  __bookCpu: (cost, now) => bookCpu(cost, now),
+  __paceState: () => ({ budgetMs: decodeBudgetMs, tokens: bucket.tokens, at: bucket.at }),
   __setDecodeImpl: (fn) => { decodeImpl = fn || defaultDecode; },
   __setLzmaWasm: (on) => { vzip.setLzmaWasm(on); },
   __setPaceOn: (on) => { paceOn = !!on; },
+  __cipherPref: () => CIPHER_PREF,
+  /** 线程取块的窗口统计（测试用） */
+  __wfetch: () => ({ ...wfetchStats, notContainer: fetchWorkerNotContainer, off: fetchWorkerOff }),
+  __inflight: () => ({ now: inflight, max: maxInflight }),
+  __setMaxInflight: setMaxInflight,
   __paceDecode: paceDecode,
   // 测试用：直连取证文案（判断实际对端是本机代理还是公网 CDN）
   __directLine: directLine,
   __localIface: localIface,
   __isTunnelIface: isTunnelIface,
   __resetDirectProbe: () => directProbed.clear(),
+  __mainThreadNote: (mb, mainMs) => mainThreadNote(mb, mainMs),
+  __resetAesPrinted: () => { aesPrinted = false; aesPrintedThread = false; benchAsked = false; },
 };

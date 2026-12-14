@@ -1,0 +1,21 @@
+3.2.29-beta.39
+==============
+
+播放侧复用下载留下的 manifest 缓存（起播少等一秒多）
+
+诊断包（beta.37，Xiaomi 2410DPN6CC）里 `[play] prepare：重新取 manifest` 之后
+`GET /api/play/meta` 花了 1275 ms、首字节 1860 ms：刚下完的条目一点播放，
+还要为「同一份已经下过、本地早就缓存好」的内容清单再走一次网络。
+
+- 下载流程一直按 manifestId 缓存这份清单（不可变，里面就含播放要的
+  filename / size / chunks），但 videoplay 的 fetchManifest 完全没用它。
+  现在先查 readManifestCache，命中就直接用，网络请求整段省掉。
+- 反过来，播放先取到 manifest 时也顺手写一份缓存，之后下载不用再请求。
+- 缓存命中的日志会单独打一行「manifest 命中磁盘缓存」，诊断包里能一眼看出走没走网络。
+
+同时把 steamjs 的 readManifestCache / writeManifestCache 导出，避免播放侧另写一份读盘逻辑。
+
+测试
+- 新增：writeManifestCache 之后 readManifestCache 必须能读到，且播放要用的
+  chunks（offset / size / sha）都在缓存里。
+- 全量：337 通过 / 0 失败 / 1 跳过。

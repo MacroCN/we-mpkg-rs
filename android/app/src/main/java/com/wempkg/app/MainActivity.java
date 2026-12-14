@@ -212,7 +212,8 @@ public class MainActivity extends ComponentActivity {
                         if (parent != null && !parent.exists()) parent.mkdirs();
                         if (!nodeFlag.exists()) nodeFlag.createNewFile();
                         Logx.INSTANCE.setVerbose(true);
-                        PerfSampler.INSTANCE.start(MainActivity.this);
+                        // 采集被关掉时不采样：性能采样属于「非必要采集」
+                        if (Logx.INSTANCE.getCapture()) PerfSampler.INSTANCE.start(MainActivity.this);
                         Logx.INSTANCE.i("diag", "诊断模式开启");
                         return "✔ 诊断模式已开启（网络与性能记录立即生效）";
                     }
@@ -224,6 +225,35 @@ public class MainActivity extends ComponentActivity {
                     return "✔ 诊断模式已关闭";
                 } catch (Throwable t) {
                     Logx.INSTANCE.e("diag", "切换诊断模式失败", t);
+                    return "✘ 切换失败：" + t.getMessage();
+                }
+            }
+
+            @Override public boolean logCapture() {
+                return NodeRunner.capturesLogs(MainActivity.this);
+            }
+
+            @Override public String setLogCapture(boolean on) {
+                try {
+                    getSharedPreferences("diag_prefs", MODE_PRIVATE).edit()
+                            .putBoolean("logCapture", on).apply();
+                    Logx.INSTANCE.setCapture(on);
+                    // 关采集就别采样、别再记 info：性能采样与网络 trace 都属于「非必要采集」。
+                    // 顺手把深度诊断一起收掉：它的开关文件留着，下次打开采集（或下次冷启动）
+                    // 就会悄悄复活，用户会觉得「明明关过」
+                    if (!on) {
+                        Logx.INSTANCE.setVerbose(false);
+                        PerfSampler.INSTANCE.stop();
+                        new File(getFilesDir(), ".diag").delete();
+                        new File(NodeRunner.projectDir(MainActivity.this), ".cache/diag-on").delete();
+                    }
+                    NodeRunner.syncLogCapFlag(MainActivity.this);
+                    Logx.INSTANCE.event("logcap", on ? "日志采集已开启" : "日志采集已关闭");
+                    return on
+                            ? "✔ 日志采集已开启（记录运行日志，便于排查问题）"
+                            : "✔ 日志采集已关闭（只保留错误与崩溃记录）";
+                } catch (Throwable t) {
+                    Logx.INSTANCE.e("logcap", "切换日志采集失败", t);
                     return "✘ 切换失败：" + t.getMessage();
                 }
             }

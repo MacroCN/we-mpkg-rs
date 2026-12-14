@@ -23,6 +23,7 @@ const convertplan = require('./convertplan');
 const { writeJsonAtomic } = require('./atomic-file');
 const { config, ensureDirs, tempDir } = require('./config');
 const { relPath, walkFiles } = require('./fsutil');
+const fsutil = require('./fsutil');
 
 const VIDEO_EXT = new Set(['.mp4', '.webm', '.avi', '.wmv', '.mkv', '.mov', '.m4v']);
 const SCENE_PKG = 'scene.pkg';
@@ -301,6 +302,9 @@ function sceneHasAudioReactive(projectDir, opts = {}) {
         if (sub) return sub;
         continue;
       }
+      // project.json 只描述通用设置，正文能力由调用方按 general.supportsaudioprocessing 单独读，
+      // 混进来会让「标志」和「文本扫描」两路永远同真同假，分歧日志就失去意义。
+      if (depth === 0 && ent.name.toLowerCase() === 'project.json') continue;
       const ext = path.extname(ent.name).toLowerCase();
       if (!SHADER_EXT.has(ext) && !DATA_EXT.has(ext)) continue;
       try {
@@ -776,10 +780,22 @@ function stripAudio(projectDir, opts = {}) {
   if (opts.preserveAudio) return result;
   // 壁纸里有音频交互（频谱/音频响应）时保留音频：删掉监听器就收不到数据，相关层会整层空掉。
   // 其余情况（只有一段 BGM）照旧剥离，官方导出手机版也不带。
-  const audioReactive = opts.autoKeepAudioReactive !== false && sceneHasAudioReactive(projectDir, { onLog });
+  //
+  // 判据两路取并集：
+  //   1) project.json 的 general.supportsaudioprocessing —— 官方文档写明「编辑器每次保存按场景实际用途写入」，
+  //      比我们扫文本权威，但只能证明「场景用了音频处理」，不区分频谱层是否被删；
+  //   2) 扫 schader/JSON 文本找 g_AudioSpectrum 之类 —— 能定位到具体层，但 SceneScript 里读音频就漏了。
+  // 先并集 + 记分歧，跑一版看数据再决定要不要把启发式降级成兜底。
+  const project = readProjectJson(projectDir);
+  const flagAudio = !!(project && project.general && project.general.supportsaudioprocessing === true);
+  const heurAudio = sceneHasAudioReactive(projectDir, { onLog });
+  if (flagAudio !== heurAudio) {
+    onLog(`  音频交互判定: project.json 标志=${flagAudio ? '有' : '无'}，文本扫描=${heurAudio ? '有' : '无'}（取并集，留作后续收敛依据）`);
+  }
+  const audioReactive = opts.autoKeepAudioReactive !== false && (flagAudio || heurAudio);
   if (audioReactive) {
     result.keptForAudioReactive = true;
-    onLog('  音频保留：检测到音频交互（频谱/音频响应），删掉音频后相关效果收不到数据');
+    onLog(`  音频保留：${flagAudio ? 'project.json 标记了音频处理' : '检测到音频交互'}（频谱/音频响应），删掉音频后相关效果收不到数据`);
     return result;
   }
   walkFiles(projectDir, (abs, rel) => {
@@ -818,12 +834,37 @@ function replaceFile(tmp, outFile) {
 
 function writeMpkg(projectDir, outFile, opts = {}) {
   const magic = opts.magic || pkgformat.MAGIC_MOBILE;
-  fs.mkdirSync(path.dirname(outFile), { recursive: true });
+  const outDir = path.dirname(outFile);
+  fs.mkdirSync(outDir, { recursive: true });
+  // 空间预检：手机存储写满时，从 Rust 那边抛上来的只是 ENOSPC / No space left，
+  // 用户看不出「要清多少」。打包一份壁纸至少要有几百 MB 余量（临时文件 + 输出）。
+  const free = fsutil.freeBytes(outDir);
+  const FLOOR = 300 * 1024 * 1024;
+  if (free !== null && free < FLOOR) {
+    const e = new Error(`存储空间不足：输出目录所在分区只剩 ${fsutil.humanBytes(free)}，打包至少需要 ${fsutil.humanBytes(FLOOR)} 余量`);
+    e.code = 'ENOSPC';
+    e.friendly = true;
+    throw e;
+  }
   const tmp = tempOutputPath(outFile);
   try {
     // 3.0.5 起容器写入也走 Rust：目录排序、头部生成、数据流式追加都在引擎里，
     // JS 侧不再整包 Buffer 拼装（几 GB 的包也不炸内存）
-    const res = rusttex.pkgPack(projectDir, tmp, { magic });
+    let res;
+    try {
+      res = rusttex.pkgPack(projectDir, tmp, { magic });
+    } catch (e) {
+      // 写盘途中才写满（预检还有余量或拿不到 statfs）：把底层原文换成能行动的话
+      const hint = fsutil.diskErrorHint(e);
+      if (hint) {
+        const err = new Error(hint);
+        err.code = (e && e.code) || 'ENOSPC';
+        err.friendly = true;
+        err.cause = e;
+        throw err;
+      }
+      throw e;
+    }
     // 只有临时文件完整写完才替换成品，打包失败/超时不会留下半截 .mpkg，
     // 也不会把同名旧成品截断。
     replaceFile(tmp, outFile);

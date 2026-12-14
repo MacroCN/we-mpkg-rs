@@ -19,8 +19,8 @@ const netagent = require('./netagent');
 const securestore = require('./securestore');
 const cdn = require('./cdn');
 const logsafe = require('./logsafe');
-const { writeJsonAtomic } = require('./atomic-file');
 const { warnOnce } = require('./warn');
+const mstats = require('./mstats');
 
 const APP_ID = 431960;
 const DEPOT_ID = 431960;
@@ -499,7 +499,12 @@ async function downloadFileResumable(client, fileManifest, target, opts = {}) {
       savePending = true;
       saveTimer = setTimeout(() => {
         savePending = false;
-        writePart().catch((e) => {
+        const tS = mstats.mark();
+        // 断点状态里有几百个块偏移，400 ms 一次序列化+落盘也要计入主线程账
+        const pWrite = writePart();
+        if (pWrite && typeof pWrite.then === 'function') pWrite.then(() => mstats.add('save', tS), () => mstats.add('save', tS));
+        else mstats.add('save', tS);
+        pWrite.catch((e) => {
           warnOnce('steam.part.save', '下载断点写入失败，进程被杀后可能需要重下', e);
         });
       }, 400);
@@ -535,6 +540,8 @@ async function downloadFileResumable(client, fileManifest, target, opts = {}) {
       if (cancelledProbe()) throw cancelledError();
     };
 
+    // 解压输出的缓冲是借来的（chunkfetch 的池子），写完必须还回去，否则下一块又要新分配 1 MB
+    const giveBack = (buf) => { try { require('./chunkfetch').releaseDecoded(buf); } catch { /* ignore */ } };
     const writeChunk = (c, data) => new Promise((resolve, reject) => {
       const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
       const want = Number(c.size);
@@ -554,13 +561,17 @@ async function downloadFileResumable(client, fileManifest, target, opts = {}) {
       }
       let written = 0;
       const next = () => {
+        const tW = mstats.mark();
         fs.write(fd, buf, written, buf.length - written, Number(c.offset) + written, (err, n) => {
-          if (err) return reject(err);
-          if (!n) return reject(new Error('分块写入 0 字节'));
+          if (err) { giveBack(buf); return reject(err); }
+          if (!n) { giveBack(buf); return reject(new Error('分块写入 0 字节')); }
           written += n;
           if (written < buf.length) return next();
+          giveBack(buf);
           resolve();
         });
+        // 只记「提交写请求」的同步开销：等磁盘的时间不是 CPU，别混进来
+        mstats.add('write', tW);
       };
       next();
     });
@@ -576,11 +587,25 @@ async function downloadFileResumable(client, fileManifest, target, opts = {}) {
         if (!server) break;
         dropIdleIfStale();
         const t0 = Date.now();
+        // 第六个参数：让解码线程解完直接落到这个 fd 的这个偏移上。
+        // 明文不回主线程，主线程就不会每块做一次 1 MB 的外部内存分配
+        // （V8 会按「外部内存压力」触发新生代回收，诊断里正好是一块一次）。
         const res = await new Promise((resolve) => {
-          client.downloadChunk(APP_ID, DEPOT_ID, c.sha, server, (err, data) => resolve({ err, data }));
+          client.downloadChunk(APP_ID, DEPOT_ID, c.sha, server, (err, data) => resolve({ err, data }),
+            { fd, offset: Number(c.offset), size: Number(c.size) });
         });
         const elapsedMs = Date.now() - t0;
         lastChunkAt = Date.now();
+        if (!res.err && res.data && res.data.written) {
+          // 解码线程已经校验过长度和 sha 并写完这块
+          cdn.recordSuccess(server.Host, { bytes: res.data.written, ms: elapsedMs });
+          doneOffsets.add(chunkOffset(c));
+          verifiedOffsets.add(chunkOffset(c));
+          bytesDone += Number(c.size);
+          onProgress({ bytesDownloaded: bytesDone, totalSizeBytes: size });
+          saveState();
+          return;
+        }
         if (!res.err && res.data) {
           // CDN 返回短块/长块时绝不能写进文件：否则会留下空洞或错位，
           // 最终 SHA 能兜底，但没有 sha 的分块只能靠这里拦住。
@@ -638,7 +663,15 @@ async function downloadFileResumable(client, fileManifest, target, opts = {}) {
     const workers = [];
     const parallel = Math.min(4, pending.length);
     for (let i = 0; i < parallel; i++) workers.push(worker());
-    await Promise.all(workers);
+    // 不能用 Promise.all：它一收到第一条拒绝就返回，另外几条 worker 手里那块可能还在
+    // 解码线程里往同一个 fd 写 —— 随后 finally 里的 closeSync(fd) 会把 fd 号放回池子，
+    // 线程再写就是 EBADF，更糟的是这个号可能已经被别的文件/连接复用，数据就写串了。
+    // 取消/失败都要等所有 worker 真正收手，再关 fd。
+    const settledAll = await Promise.allSettled(workers);
+    if (!failure) {
+      const bad = settledAll.find((r) => r.status === 'rejected');
+      if (bad) failure = bad.reason;
+    }
   
     if (saveTimer) clearTimeout(saveTimer);
     try { await writePart(); } catch (e) {
@@ -750,13 +783,78 @@ function readManifestCache(manifestId) {
   }
 }
 
+/**
+ * 缓存只存「下载真正会用到」的字段：filename / size / flags / sha / chunks(offset,size,sha)。
+ * 整份 manifest 里还有大量下载用不到的结构（各种 cb_*、平台标记、重复字段），
+ * 几千条文件的地方光缩进就能堆到几 MB —— 而这份缓存每次下载都要 stringify 一遍。
+ */
+/** 单条文件的瘦身结果（流式写缓存与整体序列化共用） */
+function slimFile(f) {
+  const out = {
+    filename: String(f.filename || ''),
+    size: intOf(f.size),
+    flags: String(f.flags == null ? 0 : f.flags),
+  };
+  const sha = shaHex(f.sha);
+  if (sha) out.sha = sha;
+  const sc = shaHex(f.sha_content != null ? f.sha_content : f.shaContent);
+  if (sc) out.sha_content = sc;
+  const chunks = normalizeChunks(f);
+  if (chunks.length) {
+    // normalizeChunks 已经归一成 { offset, size, sha }，这里只重排字段顺序，不重复计算
+    out.chunks = chunks.map((c) => ({ offset: c.offset, size: c.size, sha: c.sha }));
+  }
+  return out;
+}
+
+/**
+ * 把清单写进缓存文件：**逐文件流式序列化**，不再把整份瘦身结果攒成一个对象再 stringify。
+ * 原因：几千条文件的 manifest 一次性 stringify 是 5~15 ms 的主线程突刺，
+ * 而这里每条文件的 JSON 只有几十到几百字节，边算边写，任何一次 await 都能让出事件循环。
+ * 逐条之间每 200 条主动让一次（写流背压时 await drain），避免把一次下载启动卡住。
+ */
+async function writeManifestCacheAsync(file, manifest) {
+  fs.mkdirSync(MANIFEST_CACHE_DIR, { recursive: true });
+  // 临时名要唯一：同一条目被连着重下两次时，两次写可能落在同一毫秒里，
+  // 同名 tmp 会互相截断，写出来的缓存就可能是半份
+  const tmp = `${file}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}.tmp`;
+  const out = fs.createWriteStream(tmp);
+  // 错误只挂一次监听：逐块写的时候每块都挂 once('error') 会堆出几千个监听器
+  let failed = null;
+  out.on('error', (e) => { failed = failed || e; });
+  const write = (chunk) => new Promise((resolve, reject) => {
+    if (failed) { reject(failed); return; }
+    if (out.write(chunk)) { resolve(); return; }
+    out.once('drain', () => (failed ? reject(failed) : resolve()));
+  });
+  try {
+    await new Promise((resolve, reject) => { out.once('open', resolve); out.once('error', reject); });
+    await write('{"v":2,"files":[');
+    const files = (manifest.files || []);
+    for (let i = 0; i < files.length; i++) {
+      const json = JSON.stringify(slimFile(files[i]));
+      await write((i ? ',' : '') + json);
+      if (i % 200 === 199) await new Promise((r) => setImmediate(r));
+    }
+    await write(']}');
+    await new Promise((resolve, reject) => {
+      out.end((err) => (err ? reject(err) : resolve()));
+    });
+    await fs.promises.rename(tmp, file);
+  } catch (e) {
+    try { out.destroy(); } catch { /* ignore */ }
+    try { await fs.promises.unlink(tmp); } catch { /* ignore */ }
+    throw e;
+  }
+}
+
 function writeManifestCache(manifestId, manifest) {
   const file = manifestCachePath(manifestId);
   if (!file || !manifest || !Array.isArray(manifest.files)) return;
   try {
     ensureDirs();
-    fs.mkdirSync(MANIFEST_CACHE_DIR, { recursive: true });
-    writeJsonAtomic(file, manifest);
+    // 不 await：缓存是纯附加物，写不进去也不能拖住下载启动
+    writeManifestCacheAsync(file, manifest).catch(() => {});
   } catch { /* 缓存失败不影响下载 */ }
 }
 
@@ -949,6 +1047,8 @@ module.exports = {
   createPasswordSession, finishSession,
   getPublishedFileDetails, downloadItem, downloadFileResumable,
   getManifestFrom,
+  // 播放侧复用同一份 manifest 缓存：刚下完的条目再点播放时不必重新走一次网络请求
+  readManifestCache, writeManifestCache,
   printQr,
   // 完整性校验对测试开放：逐块 sha / 块连续性 / verifiedOffsets 跳过这些边界
   // 都在 verifyDownloaded 里，不需要为测试单独开 verifyChunks 的口子

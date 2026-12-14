@@ -190,6 +190,9 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
     // 视频播放器：先只播画面；音轨不行再补一个纯音频播放器。
     // 打开 decoder fallback：部分机型首选 HEVC 硬解初始化失败时，让 ExoPlayer 换备用解码器，
     // 而不是直接把整条视频判死（随后静音切纯音频，用户只看到黑屏有声）。
+    // 起播计时原点：播放器创建那一刻。之后「首帧」「缓冲」都按这个基准报毫秒，
+    // 免得日志里只有一串重复的「画面格式」，看不出到底是等了 200ms 还是 2s。
+    val playT0 = remember { android.os.SystemClock.elapsedRealtime() }
     val video = remember {
         val renderers = DefaultRenderersFactory(context).setEnableDecoderFallback(true)
         ExoPlayer.Builder(context, renderers).build().apply {
@@ -688,16 +691,49 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
     }
 
     DisposableEffect(Unit) {
+        // 起播与缓冲取证：FPS 只能反推得晕，这里直接记「到首帧多久」「卡了几次、每次多久」。
+        var bufCount = 0
+        var bufStart = 0L
+        var bufTotal = 0L
+        var bufMax = 0L
+        var formatLogged = ""
+        var firstFrameAt = -1L
         val listener = object : Player.Listener {
+            override fun onRenderedFirstFrame() {
+                if (firstFrameAt >= 0) return
+                firstFrameAt = android.os.SystemClock.elapsedRealtime() - playT0
+                Logx.i("player", "首帧渲染：打开播放页后 ${firstFrameAt}ms")
+            }
             override fun onPlaybackStateChanged(state: Int) {
                 buffering = state == Player.STATE_BUFFERING
+                if (buffering && bufStart == 0L) bufStart = android.os.SystemClock.elapsedRealtime()
+                if (!buffering && bufStart != 0L) {
+                    val d = android.os.SystemClock.elapsedRealtime() - bufStart
+                    bufStart = 0L
+                    bufCount += 1
+                    bufTotal += d
+                    if (d > bufMax) bufMax = d
+                    // 只有起播那几秒的缓冲值得一模一样地记；一直卡就每 5 次汇总一行
+                    if (bufCount <= 6 || bufCount % 5 == 0) {
+                        Logx.i(
+                            "player",
+                            "缓冲 #$bufCount：${d}ms（播放器创建后 ${android.os.SystemClock.elapsedRealtime() - playT0}ms；"
+                                + "累计 ${bufTotal}ms，最长 ${bufMax}ms）",
+                        )
+                    }
+                }
                 if (state == Player.STATE_READY) {
                     if (video.duration > 0) durationMs = video.duration
                     playing = video.isPlaying
                     // 码率和分辨率决定这台机器要不要吃软解：4K60 / HEVC 10bit / VP9 常没有硬解档位
                     val f = video.videoFormat
                     if (f != null) {
-                        Logx.i("player", "画面格式：${f.sampleMimeType} ${f.width}x${f.height} ${f.frameRate}fps ${f.bitrate}bps")
+                        // 每次 READY 都打在日志里等于噪声：只在格式变了时才记（真换了解码器/码流才有意义）
+                        val sig = "${f.sampleMimeType} ${f.width}x${f.height} ${f.frameRate}fps ${f.bitrate}bps"
+                        if (sig != formatLogged) {
+                            formatLogged = sig
+                            Logx.i("player", "画面格式：$sig")
+                        }
                     }
                 }
             }

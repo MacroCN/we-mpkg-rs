@@ -372,6 +372,8 @@ function writeMetaNow(s) {
     done: Array.from(s.done),
     repairCount: s.repairCount || 0,
     manifestCheckedAt: s.manifestCheckedAt || 0,
+    // 整份 sha 验过的标记（`size:manifestId`）：有它就不必每次开播都把 110 MB 重算一遍
+    verifyStamp: s.verifyStamp || '',
     updatedAt: Date.now(),
   };
   const tmp = metaPath(dir) + '.tmp';
@@ -468,10 +470,23 @@ function needLoginError() {
 
 async function fetchManifest(client, manifestId, servers, s) {
   const steamjs = require('./steamjs');
+  // 下载流程早就按 manifestId 缓存这份内容清单了（不可变，里面就有播放要的
+  // filename / size / chunks）。播放这边原来完全没用它：刚下完的条目再点播放，
+  // 还要为同一份 manifest 走一次网络 —— 真机上就是「点播放先卡 1 秒多」。
+  const cached = steamjs.readManifestCache ? steamjs.readManifestCache(manifestId) : null;
+  if (cached && Array.isArray(cached.files) && cached.files.length) {
+    if (s && s.log) s.log('prepare：manifest 命中磁盘缓存（跳过网络请求）');
+    return cached;
+  }
   let lastErr = null;
   for (const server of servers) {
     try {
-      return await steamjs.getManifestFrom(client, manifestId, server);
+      const m = await steamjs.getManifestFrom(client, manifestId, server);
+      // 播放先到也能顺手替下载把缓存写好；写失败不影响播放（缓存是纯附加物）
+      if (steamjs.writeManifestCache && m && Array.isArray(m.files)) {
+        try { steamjs.writeManifestCache(manifestId, m); } catch { /* ignore */ }
+      }
+      return m;
     } catch (e) {
       lastErr = e;
     }
@@ -518,6 +533,8 @@ async function setupFromFile(s, file, manifestId, servers, client) {
   s.manifestCheckedAt = Date.now();
   s.done = new Set();
   s.verified = new Set();
+  // 换了文件/新 manifest：上一次的「整份已验」结论作废
+  s.verifyStamp = '';
   s.bytesDone = 0;
   s.complete = false;
   // 换了文件，上一份的容器结论作废
@@ -565,6 +582,7 @@ async function hydrateFromMeta(s, meta) {
   s.title = meta.title || s.title;
   s.preview = meta.preview || s.preview;
   s.repairCount = Number(meta.repairCount) || 0;
+  s.verifyStamp = meta.verifyStamp || '';
   s.done = new Set((meta.done || []).map(String));
   // 磁盘上这些块的成色未知（可能是杀进程/断电留下的），播放时再逐个校验
   s.verified = new Set();
@@ -584,6 +602,28 @@ async function hydrateFromMeta(s, meta) {
 function manifestCheckDue(s) {
   const at = Number(s.manifestCheckedAt) || 0;
   return !at || Date.now() - at >= META_REVALIDATE_MS;
+}
+
+/**
+ * 后台核对完整缓存的 manifest。
+ *
+ * 为什么不在 prepare 里 await：这一整轮是「连 CM → 取详情」的网络往返，真机 1~2 s，
+ * 而本地文件其实随时能播。先后台跑，开播完全不等它；并发多次请求也只会有一个在跑。
+ */
+function scheduleRevalidate(s) {
+  if (s.revalidating) return;
+  // 立刻打时间戳：并发的 openSession 不该各自再发起一次核对
+  s.manifestCheckedAt = Date.now();
+  const gen = s.generation;
+  s.revalidating = revalidateCompleteCache(s)
+    .catch((e) => {
+      if (s.log) s.log(`完整缓存：后台核对失败，继续用本地缓存（${(e && e.message) || e}）`);
+      return false;
+    })
+    .finally(() => {
+      s.revalidating = null;
+      if (s.generation === gen) s.manifestCheckedAt = Date.now();
+    });
 }
 
 /**
@@ -614,19 +654,23 @@ async function revalidateCompleteCache(s) {
     if (s.log) s.log(`完整缓存：连接 Steam 失败，先播本地缓存（${e.message}）`);
     return false;
   }
-  let details;
-  try {
-    details = await withTimeout(
-      steamjs.getPublishedFileDetails(client, [s.id]),
-      META_REVALIDATE_TIMEOUT_MS,
-      '核对壁纸 manifest 超时',
-    );
-  } catch (e) {
-    s.manifestCheckedAt = Date.now();
-    if (s.log) s.log(`完整缓存：核对 manifest 失败，先播本地缓存（${e.message}）`);
-    return false;
+  let d = detailsMemoGet(s.id);
+  if (!d) {
+    let details;
+    try {
+      details = await withTimeout(
+        steamjs.getPublishedFileDetails(client, [s.id]),
+        META_REVALIDATE_TIMEOUT_MS,
+        '核对壁纸 manifest 超时',
+      );
+    } catch (e) {
+      s.manifestCheckedAt = Date.now();
+      if (s.log) s.log(`完整缓存：核对 manifest 失败，先播本地缓存（${e.message}）`);
+      return false;
+    }
+    d = details && details[0];
+    if (d) detailsMemoPut(s.id, d);
   }
-  const d = details && details[0];
   const manifestId = d ? String(d.hcontent_file || '') : '';
   if (!manifestId) {
     s.manifestCheckedAt = Date.now();
@@ -638,6 +682,14 @@ async function revalidateCompleteCache(s) {
   s.manifestCheckedAt = Date.now();
   if (manifestId === String(s.manifestId)) {
     writeMetaNow(s);
+    return false;
+  }
+
+  // 有流在跑时绝不能换文件：setupFromFile 会用 'w+' 打开同一个文件并截断，
+  // 正在播的那条流马上就读到半截数据。先记下来，等这条流结束后再刷新。
+  if ((s.streams || 0) > 0 || (s.activeFg || 0) + (s.activeBg || 0) > 0) {
+    s.refreshPending = manifestId;
+    if (s.log) s.log('完整缓存：manifest 已更新，但正在播放，等这条流结束后再刷新');
     return false;
   }
 
@@ -693,6 +745,33 @@ function memoPut(id, manifestId, file, servers) {
   while (manifestMemo.size > MANIFEST_MEMO_MAX) manifestMemo.delete(manifestMemo.keys().next().value);
 }
 
+/**
+ * 条目详情的短时缓存（只给播放用）。
+ *
+ * prepare 第一步要先问 Steam 要 published file details（hcontent_file 在里面），
+ * 真机上这一步 0.6~1.2 s，正好就是「点播放之后黑着屏等一秒」的那段时间。
+ * 同一首壁纸几分钟内反复点开完全没必要每次重问；过期就重新取，作者更新最多晚 5 分钟。
+ * 浏览页的 /api/item 不走这里，那边的「新」比「快」重要。
+ */
+const DETAILS_MEMO_TTL_MS = 5 * 60 * 1000;
+const detailsMemo = new Map(); // id -> { at, d }
+
+function detailsMemoGet(id) {
+  const key = String(id);
+  const m = detailsMemo.get(key);
+  if (!m) return null;
+  if (Date.now() - m.at > DETAILS_MEMO_TTL_MS) { detailsMemo.delete(key); return null; }
+  return m.d;
+}
+
+function detailsMemoPut(id, d) {
+  if (!d) return;
+  const key = String(id);
+  detailsMemo.delete(key);
+  detailsMemo.set(key, { at: Date.now(), d });
+  while (detailsMemo.size > 64) detailsMemo.delete(detailsMemo.keys().next().value);
+}
+
 /** 当前网络的键（cdn 模块按它隔离测速结果）；拿不到就当空串 */
 function netKey() {
   try { return String(require('./cdn').networkInfo().key || ''); } catch { return ''; }
@@ -707,7 +786,10 @@ async function prepare(s) {
     await hydrateFromMeta(s, meta);
     if (s.complete) {
       if (!manifestCheckDue(s)) return; // 刚核对过，完全不需要联网
-      await revalidateCompleteCache(s);
+      // 缓存已经齐了、能离线播：核对 manifest 是一次纯网络往返（真机 1~2 s），
+      // 不能让它卡在「点播放之后黑屏那一段」。先放画面，核对在后台跑；
+      // 真发现作者更新了，也只是把缓存标记成待刷新，等没有流在跑时再换。
+      scheduleRevalidate(s);
       return;
     }
   }
@@ -719,21 +801,30 @@ async function prepare(s) {
   if (!token || !token.refreshToken) throw needLoginError();
 
   const log = () => {};
-  // 用共享连接取详情。这里设一个宽松的 30s 超时：Steam 正常响应远快于这个，
-  // 但手机上切网（Wi-Fi↔5G↔VPN）容易让 CM 连接「半死」——socket 还在、请求却一直不回包，
-  // 之前无超时就会卡死在「正在连接 Steam」。超时就主动断开重连、再试一次。
+  // 详情先查短时缓存：同一首壁纸几分钟内反复点开，不该每次都等一次 CM 往返（真机 0.6~1.2 s）
+  let details = null;
   let client = await packjob.getSharedClient(log);
-  let details;
-  try {
-    details = await withTimeout(steamjs.getPublishedFileDetails(client, [s.id]), DETAIL_TIMEOUT_MS, '取壁纸详情超时');
-  } catch (e) {
-    if (!e.timeout) throw e;
-    try { packjob.resetSharedClient(); } catch { /* ignore */ }
-    client = await packjob.getSharedClient(log);
-    details = await withTimeout(steamjs.getPublishedFileDetails(client, [s.id]), DETAIL_TIMEOUT_MS, '取壁纸详情超时');
+  const cachedDetails = detailsMemoGet(s.id);
+  if (cachedDetails) {
+    details = [cachedDetails];
+    if (s.log) s.log('prepare：条目详情命中 5 分钟缓存（跳过 CM 请求）');
+  }
+  if (!details) {
+    // 用共享连接取详情。这里设一个宽松的 30s 超时：Steam 正常响应远快于这个，
+    // 但手机上切网（Wi-Fi↔5G↔VPN）容易让 CM 连接「半死」——socket 还在、请求却一直不回包，
+    // 之前无超时就会卡死在「正在连接 Steam」。超时就主动断开重连、再试一次。
+    try {
+      details = await withTimeout(steamjs.getPublishedFileDetails(client, [s.id]), DETAIL_TIMEOUT_MS, '取壁纸详情超时');
+    } catch (e) {
+      if (!e.timeout) throw e;
+      try { packjob.resetSharedClient(); } catch { /* ignore */ }
+      client = await packjob.getSharedClient(log);
+      details = await withTimeout(steamjs.getPublishedFileDetails(client, [s.id]), DETAIL_TIMEOUT_MS, '取壁纸详情超时');
+    }
   }
   const d = details && details[0];
   if (!d) throw new Error('条目不存在、不可见，或详情接口异常');
+  if (!cachedDetails) detailsMemoPut(s.id, d);
   s.title = s.title || d.title || '';
   s.preview = s.preview || d.preview_url || '';
 
@@ -898,11 +989,16 @@ async function openSession(id) {
       s.opening = null;
       // 一就绪就开始后台全量缓存：不占前台带宽，但播完这遍文件就齐了
       enqueueFullCache(s);
-      // 已经「整份缓存」的老文件也要过一遍 sha：坏块剔掉重新下，别让花屏留在盘上
+      // 已经「整份缓存」的老文件也要过一遍 sha：坏块剔掉重新下，别让花屏留在盘上。
+      // 但只验一次：验完把 `size:manifestId` 记进 meta，下次开同一个文件不再重算 ——
+      // 否则每点一次播放就把 110 MB sha1 重新过一遍（真机实测 3.7 s CPU），
+      // 手机还没开始播就先热了。
       if (s.complete) {
         // 先做容器自检：样本表不自洽的缓存不能当可播源，顺手触发一次修块
         inspectCache(s).catch(() => {});
-        bgVerify(s);
+        // 校验是后台活，出错绝不能冒到播放链路上（beta.44 就是这里炸了个 ReferenceError，
+        // 变成一条「未处理的 Promise 拒绝」，顺带把记账也跳过了）
+        if (shouldVerifyComplete(s)) bgVerify(s).catch(() => {});
       }
       return s;
     })
@@ -947,12 +1043,28 @@ function settleJob(job, err) {
   for (const w of ws) { if (err) w.reject(err); else w.resolve(); }
 }
 
-/** 同优先级里取 offset 最小的：顺序读盘最省，也让「播一遍」变成「连续缓存」 */
+/**
+ * 同优先级里取「离最近一次请求位置最近」的那块。
+ *
+ * 为什么不是只按 offset 从小到大：播放器打开文件时常先要一小段头部，确认容器后再掉头去要
+ * 文件尾的 moov（moov 在文件尾的 mp4 全都这样）。上一轮 Range 留下的头部预读块还挂在
+ * prio 1 队列里，如果只按 offset 取，这 6 条前台通道会继续啃头部，新请求的尾部块排到最后
+ * —— 实测就是「首字节 6000 ms」（217 KB 的尾巴等了 6 秒）。
+ * 后台补缓存（prio 0）仍按 offset 顺序取：那里没有人在等，顺序读盘最省。
+ */
 function takeJob(s, prio) {
   let best = null;
+  const from = s.fgFrom;
   for (const job of s.pend.values()) {
     if (job.prio !== prio) continue;
-    if (!best || job.chunk.offset < best.chunk.offset) best = job;
+    if (!best) { best = job; continue; }
+    if (prio === 0 || from == null) {
+      if (job.chunk.offset < best.chunk.offset) best = job;
+      continue;
+    }
+    const d = Math.abs(job.chunk.offset - from);
+    const bd = Math.abs(best.chunk.offset - from);
+    if (d < bd || (d === bd && job.chunk.offset < best.chunk.offset)) best = job;
   }
   if (best) s.pend.delete(String(best.chunk.offset));
   return best;
@@ -1335,6 +1447,7 @@ function drain(res) {
 
 /** 把 [start,end] 按分块边下边写出去 */
 async function streamRange(s, res, start, end, isClosed, onFirstByte) {
+  const tStart = Date.now();
   let pos = start;
   let written = 0;
   let first = true;
@@ -1342,6 +1455,8 @@ async function streamRange(s, res, start, end, isClosed, onFirstByte) {
   let idx = chunkIndexAt(s.chunks, start);
   // 这条流还活着：后台整份缓存要让路（见 enqueueFullCache 的安静判定）
   s.lastStreamAt = Date.now();
+  // 记下这次要的位置：取块调度按「离它最近」优先，避免上一轮留下的预读块把新请求饿死
+  s.fgFrom = s.chunks[idx] ? s.chunks[idx].offset : start;
   // 开门就把一批块排上：第一块还在路上时，后面几块已经在并行下载
   prefetch(s, idx, SEEK_AHEAD_CHUNKS, 1);
   while (pos <= end && !isClosed()) {
@@ -1375,8 +1490,9 @@ async function streamRange(s, res, start, end, isClosed, onFirstByte) {
     }
     if (!s.done.has(key)) await ensureChunk(s, c, 1);
     prefetch(s, idx + 1, READAHEAD_CHUNKS, 1);
+    s.fgFrom = c.offset; // 读到哪里，前台的「最近请求位置」就跟到哪里
     const chunkBuf = await readChunkVerified(s, c);
-    if (isClosed()) return;
+    if (isClosed()) return { written, ms: Date.now() - tStart, aborted: true };
     // 在整块里切出这一小段：播放器常按 64KB 一个 Range 来要，但读盘按整块更划算
     const from = Math.max(pos, c.offset) - c.offset;
     const to = Math.min(end, c.offset + c.size - 1) - c.offset;
@@ -1395,6 +1511,7 @@ async function streamRange(s, res, start, end, isClosed, onFirstByte) {
     if (s.log) s.log(msg);
     if (s.diag) s.diag.push(msg);
   }
+  return { written, ms: Date.now() - tStart, aborted: false };
 }
 
 /**
@@ -1543,8 +1660,19 @@ async function serveMedia(id, req, res) {
       }).pipe(res);
       return;
     }
-    await streamRange(s, res, start, end, () => closed, noteFirstByte);
+    const stats = await streamRange(s, res, start, end, () => closed, noteFirstByte);
     if (!closed) res.end();
+    // 这条流到底喂得多快：播放器断开/读完时,一次算清楚「发了多少 MB、用了多久、平均多少 MB/s」，
+    // 起播是不是被喂流卡住,看这一行就够,不用再靠 FPS 反推。
+    if (stats && stats.written > 0 && s.log) {
+      const sec = Math.max(1, stats.ms) / 1000;
+      const mbs = (stats.written / 1048576 / sec).toFixed(2);
+      const pct = Math.round((s.bytesDone / (s.size || 1)) * 100);
+      s.log(
+        `拉流汇总 ${start}-${end}：发 ${(stats.written / 1048576).toFixed(1)} MB / ${stats.ms} ms`
+          + `（平均 ${mbs} MB/s${stats.aborted ? '，客户端提前断开' : ''}，缓存 ${pct}%）`,
+      );
+    }
   } catch (e) {
     s.lastError = e && e.message ? e.message : String(e);
     // 熔断期间播放器会每隔一两秒重试一次，同样的原因只记一遍，别把 node.log 刷满
@@ -1563,6 +1691,14 @@ async function serveMedia(id, req, res) {
   } finally {
     s.streams = Math.max(0, (s.streams || 1) - 1);
     s.lastStreamAt = Date.now();
+    // 后台核对发现作者更新了、但当时正在播：现在流结束了再换，绝不截断正在读的文件
+    if (s.refreshPending && s.streams === 0 && (s.activeFg || 0) + (s.activeBg || 0) === 0) {
+      const want = s.refreshPending;
+      s.refreshPending = null;
+      if (s.log) s.log(`完整缓存：播放已结束，按新 manifest（${want}）刷新缓存`);
+      s.revalidating = null;
+      scheduleRevalidate(s);
+    }
     // 这条流结束（播完、拖走、或客户端断开）：安静 8 秒后接着把整份补齐
     if (!s.complete) scheduleBgCatchup(s);
   }
@@ -1571,29 +1707,61 @@ async function serveMedia(id, req, res) {
 /** 后台重活的全局闸门：校验、自检这类「整文件过一遍 CPU」的事一次只跑一件 */
 const bgGate = new Gate({
   concurrency: 1,
-  holdMs: 90 * 1000,
+  // ffmpeg 重排自带 120 s 超时；闸门持有上限要比它长，否则正常在跑的重排会被判成「卡住」
+  holdMs: 180 * 1000,
   onWarn: (m) => console.warn(`[videoplay] ${m}`),
 });
+
+/**
+ * 后台重活统一入口：容器自检、faststart 重排这类「整文件过一遍」的事都必须走这里。
+ *
+ * 为什么「忙就让路」而不是排队：这些活有的是播放请求顺带触发的（客户端 2 秒轮询一次），
+ * 排队会让请求一直挂着，几轮下来堆一串等待者；让路之后下一次轮询/补块自然重试，
+ * 延迟可控、也不会把会话堆在内存里。
+ *
+ * @param {string} label
+ * @param {() => Promise<any>} fn
+ * @returns {Promise<{skipped:boolean, value?:any}>}
+ */
+async function bgHeavy(label, fn) {
+  if (bgGate.busy) return { skipped: true };
+  return { skipped: false, value: await bgGate.run(label, fn) };
+}
 const bgGateTick = setInterval(() => bgGate.checkStuck(), 30 * 1000);
 if (bgGateTick.unref) bgGateTick.unref();
+
+/** 整份 sha 校验的标记：换了 manifest / 重下了块就要重新验，否则一次就够 */
+function verifyStampOf(s) {
+  return `${s.size}:${s.manifestId || ''}`;
+}
+
+/** 完整缓存是否需要再来一遍整份 sha：只有「这份文件还没整份验过」时才需要 */
+function shouldVerifyComplete(s) {
+  return s.verifyStamp !== verifyStampOf(s);
+}
 
 /** 后台把整份缓存过的文件逐块校验一遍；发现坏块就剔掉重新下 */
 async function bgVerify(s) {
   if (s.verifying) return;
   s.verifying = true;
+  let sawBad = false;
+  let aborted = false;
+  const t0 = Date.now();
+  let bytes = 0;
   try {
     // 走全局闸门：6 个会话同时开 6 份校验，等于把整个文件 sha1 六遍叠在播放上，
     // 手机端就是「后台很忙但界面在等」的那种烫。排队后总时长略长，峰值降到一份。
     await bgGate.run(`verify:${s.id}`, async () => {
       for (const c of s.chunks.slice()) {
-        if (!sessions.has(s.id)) return; // 会话被关了就别继续读盘
+        if (!sessions.has(s.id) || s.aborted) { aborted = true; return; } // 会话被关了就别继续读盘
         // 每块之后让出一次事件循环：sha1 是同步的，连着一整份跑会堵住播放请求的分发
         await new Promise((r) => setImmediate(r));
         const key = String(c.offset);
         if (s.verified.has(key) || !s.done.has(key)) continue;
         let buf;
-        try { buf = await readAt(s, c.offset, c.size); } catch { return; }
-        if (buf.length === c.size && sha1Of(buf) === c.sha) { s.verified.add(key); continue; }
+        try { buf = await readAt(s, c.offset, c.size); } catch { aborted = true; return; }
+        if (buf.length === c.size && sha1Of(buf) === c.sha) { s.verified.add(key); bytes += c.size; continue; }
+        sawBad = true;
         // 坏块：撤销 done，重新排队；这时 complete 也要退回去，UI 才显示「后台缓存中」
         s.done.delete(key);
         s.bytesDone = Math.max(0, s.bytesDone - c.size);
@@ -1604,8 +1772,22 @@ async function bgVerify(s) {
         requestChunk(s, c, 0).catch(() => {});
       }
     });
-  } finally {
+  } catch { /* 闸门异常不该影响播放：没验完就不记账，下次再验 */ } finally {
     s.verifying = false;
+  }
+  // 整份验完、没有坏块：把标记写进 meta，之后开同一个文件不再重算 sha
+  if (!aborted && !sawBad && s.complete) {
+    s.verifyStamp = verifyStampOf(s);
+    writeMetaNow(s);
+  } else if (sawBad) {
+    s.verifyStamp = '';
+    writeMetaNow(s);
+  }
+  // 这条账要能看见：整份 sha 是在主线程上逐块算的，110 MB 大约 1~1.5 s CPU，
+  // 只该出现一次（有 verifyStamp 之后不再跑）。日志里反复出现就说明标记没写住。
+  if (bytes > 0 && s.log) {
+    s.log(`整份校验：${(bytes / 1048576).toFixed(1)} MB / ${Date.now() - t0} ms`
+      + `${sawBad ? '（发现坏块，已重新排队）' : '（已记账，下次不再重算）'}`);
   }
 }
 
@@ -1623,10 +1805,15 @@ async function inspectCache(s) {
   const stamp = `${s.size}:${s.manifestId || ''}`;
   if (s.inspectResult && s.inspectStamp === stamp) return s.inspectResult;
   if (s.inspecting) return s.inspecting;
+  // 多个会话同时「整文件解析 moov」会叠在一起烧 CPU，统一过闸门；忙就先返回 null，
+  // 调用方本来就把 null 当「还没查完」，下一次补块/轮询会再来。
+  if (bgGate.busy) return null;
   s.inspecting = (async () => {
     let r;
     try {
-      r = await mp4check.inspectFile((pos, len) => readAt(s, pos, len), s.size);
+      const res = await bgHeavy(`inspect:${s.id}`, () => mp4check.inspectFile((pos, len) => readAt(s, pos, len), s.size));
+      r = res.skipped ? null : res.value;
+      if (!r) return null; // 闸门被别人占着：下次再来，别把「没查」写成结论
     } catch (e) {
       // 读不出来时不阻断播放：这条路径播放本身也会失败，交给播放器报错
       r = { ok: true, skipped: true, faststart: false, reason: `容器自检读取失败（已放行）：${e && e.message ? e.message : e}`, tracks: [] };
@@ -1803,7 +1990,14 @@ async function prepareFaststart(s, force) {
     if (s.log) s.log(force
       ? `faststart：按播放失败强制重排（moov ${fast ? '在文件头' : '在文件尾'}），让 ffmpeg 重写索引`
       : `faststart：moov 在 mdat 之后（判定=${fast}），开始本地重排`);
-    const r = await runFaststartRemux(s, copy);
+    // 重排会拉起 ffmpeg 子进程：多会话同时重排 + 下载任务解码就是「多核一起烧」。
+    // 闸门忙就先不动手（客户端 2 秒轮询会再来），不要排队等。
+    const heavy = await bgHeavy(`faststart:${s.id}`, () => runFaststartRemux(s, copy));
+    if (heavy.skipped) {
+      if (s.log) s.log('faststart：后台重活正在跑，稍后重试');
+      return false;
+    }
+    const r = heavy.value;
     if (s.aborted || !sessionIsCurrent(s)) return false;
     if (r.ok) {
       s.copyChecked = '';
@@ -2241,6 +2435,13 @@ async function clearCache(id) {
   return true;
 }
 
+/** 有没有正在往外发字节的播放流（启动预热之类的后台活要给它让路） */
+function activeStreams() {
+  let n = 0;
+  for (const s of sessions.values()) n += Math.max(0, s.streams || 0);
+  return n;
+}
+
 module.exports = {
   openSession, getSession, serveMedia, metaOf, closeSession, isForceRaw,
   pickVideoFile, parseRange, playDir, normalizeChunks,
@@ -2251,13 +2452,20 @@ module.exports = {
   prepareFaststart, manifestCheckDue,
   // 播放取流的策略件（测试用）：后台补齐闸门、令牌桶、退避、熔断
   enqueueFullCache, bgBudget, retryDelay, noteChunkFail, noteChunkOk, downloadChunk,
-  evictForCapacity, MAX_PLAY_SESSIONS,
+  __bgHeavy: bgHeavy, __bgGate: bgGate,
+  evictForCapacity, MAX_PLAY_SESSIONS, activeStreams,
   // 测试专用：把假会话挂进 sessions，才能验证「会话还活着才排块」这条闸
   _registerTestSession(s) {
     sessions.set(String(s.id), s);
     return () => { if (sessions.get(String(s.id)) === s) sessions.delete(String(s.id)); };
   },
   CHUNK_RETRY, RETRY_BASE_MS, RETRY_MAX_MS, BG_IDLE_MS, BG_RATE_BPS, NET_COOL_MS,
+  // 测试用：取块调度（「离最近请求位置最近」的排序）
+  _takeJob: takeJob, _makeJob: makeJob,
+  // 测试用：「整份 sha 验过没有」的判定（有标记就别每次开播重算 110 MB）
+  _shouldVerifyComplete: shouldVerifyComplete, _verifyStampOf: verifyStampOf,
+  // 测试用：真跑一遍整份校验（这条后台路径以前只被人眼看过，beta.44 就在里面漏了一个未声明变量）
+  _bgVerify: bgVerify, _sessions: sessions,
   // 测试用：manifest 快照（二次打开省掉「取节点 + 取 manifest」那两个大延迟）
   _memoGet: memoGet, _memoPut: memoPut,
   _clearMemo() { manifestMemo.clear(); },

@@ -24,6 +24,7 @@
 const os = require('os');
 const path = require('path');
 const { warnOnce } = require('./warn');
+const mstats = require('./mstats');
 
 const hr = () => Number(process.hrtime.bigint()) / 1e6;
 
@@ -39,7 +40,7 @@ function defaultWorkers() {
   return Math.max(2, Math.min(3, Math.floor(cores / 2)));
 }
 
-const stats = { ok: 0, fail: 0, timeout: 0, spawnError: null, workers: 0, want: 0 };
+const stats = { ok: 0, fail: 0, timeout: 0, spawnError: null, workers: 0, want: 0, workerHeapMb: 0, workerScav: 0, workerMark: 0 };
 
 let shuttingDown = false; // 主动终止（进程退出/测试清理）时不要报错
 let started = false;      // 是否已经尝试过起线程
@@ -84,35 +85,114 @@ function start() {
   const fromSettings = readThreadsFromSettings();
   if (fromSettings) want = fromSettings;
   stats.want = want;
+  CachedWorker = Worker;
 
+  let created = 0;
   for (let i = 0; i < want; i++) {
-    try {
-      const w = new Worker(WORKER_FILE);
-      const slot = { w, busy: false, job: null, queue: [], done: 0 };
-      w.on('message', (m) => onMessage(slot, m));
-      w.on('error', (e) => {
-        if (!shuttingDown) warnOnce('decodepool.worker', '解码线程出错，这一条线程上的块转主线程解', e);
-        dropWorker(slot, e);
-      });
-      w.on('exit', (code) => {
-        if (code !== 0 && !shuttingDown) warnOnce('decodepool.exit', `解码线程退出（code=${code}），这一条线程上的块转主线程解`);
-        dropWorker(slot, new Error(`解码线程已退出（code=${code}）`));
-      });
-      w.unref(); // 池子不应该拖住进程退出
-      workers.push(slot);
-    } catch (e) {
-      disabled = true;
-      stats.spawnError = (e && e.message) || String(e);
-      console.log(`  ⚠ 解码线程起不来（${stats.spawnError}），解码留在主线程`);
-      break;
-    }
+    if (spawnOne(Worker)) created++;
+    else break; // 起不来就整体禁用，别反复失败
   }
   stats.workers = workers.length;
-  if (workers.length) {
+  if (created) {
     // 先把 wasm 载入每条线程，避免第一块多花时间
     for (const s of workers) { try { s.w.postMessage({ type: 'warm' }); } catch { /* ignore */ } }
-    console.log(`  解码线程：${workers.length} 条就绪（解密 / 解压 / sha1 都不在 Node 主线程上）`);
+    console.log(`  解码线程：${created} 条就绪（解密 / 解压 / sha1 都不在 Node 主线程上）`);
   }
+}
+
+/** 当前进程的所有线程 tid（拿不到返回空集） */
+function taskTids() {
+  try {
+    const fs = require('fs');
+    return new Set(fs.readdirSync('/proc/self/task'));
+  } catch { return new Set(); }
+}
+
+/**
+ * 建一条解码线程。失败返回 false（调用方据此决定是否整体降级）。
+ * @param {any} Worker
+ */
+function spawnOne(Worker) {
+  try {
+    // 建线程前后各看一眼 /proc/self/task：等下真出来了，把新出现的 tid 记成解码线程。
+    // 只靠 worker 自己回执「我是哪个 tid」不够稳 —— 回执丢了、或者线程被重建，
+    // CPU 日志里就会漏标，看起来像「有一堆不明 worker 在烧核」。
+    const before = taskTids();
+    const w = new Worker(WORKER_FILE);
+    const slot = { w, busy: false, job: null, queue: [], done: 0, pending: new Map() };
+    setTimeout(() => {
+      for (const tid of taskTids()) if (!before.has(tid)) decodeTids.add(Number(tid));
+    }, 300).unref?.();
+    w.on('message', (m) => onMessage(slot, m));
+    w.on('error', (e) => {
+      if (!shuttingDown && !slot.dying) warnOnce('decodepool.worker', '解码线程出错，这一条线程上的块转主线程解', e);
+      dropWorker(slot, e);
+    });
+    w.on('exit', (code) => {
+      // 卡死被我们主动 terminate 的线程是自己弃掉的，别再报「线程异常退出」误导排查
+      if (slot.dying) return;
+      if (code !== 0 && !shuttingDown) warnOnce('decodepool.exit', `解码线程退出（code=${code}），这一条线程上的块转主线程解`);
+      dropWorker(slot, new Error(`解码线程已退出（code=${code}）`));
+    });
+    w.unref(); // 池子不应该拖住进程退出
+    workers.push(slot);
+    return true;
+  } catch (e) {
+    disabled = true;
+    stats.spawnError = (e && e.message) || String(e);
+    console.log(`  ⚠ 解码线程起不来（${stats.spawnError}），解码留在主线程`);
+    return false;
+  }
+}
+
+/**
+ * 重建退避：5 s / 15 s / 45 s，之后不再试。
+ * 线程崩一次可能是偶发（内存抖动），但连续崩说明这个运行时撑不住多线程，
+ * 继续重试只会把失败日志刷满、还占着 wasm 初始化的 CPU。
+ */
+const RESPAWN_DELAYS = [5000, 15000, 45000];
+/** 测试用：WE_MPKG_RESPAWN_MS=60 把退避压到毫秒级，否则验证一次自愈要等 5 s */
+function envDelays() {
+  const list = String(process.env.WE_MPKG_RESPAWN_MS || '')
+    .split(',').map(Number).filter((n) => Number.isFinite(n) && n >= 10);
+  return list.length ? list : null;
+}
+function respawnDelay(attempt) {
+  const n = Math.max(1, Math.floor(Number(attempt) || 1));
+  const list = envDelays() || RESPAWN_DELAYS;
+  return list[Math.min(n, list.length) - 1];
+}
+
+let respawnTimer = null;
+let respawnAttempts = 0;
+let CachedWorker = null;
+
+/** 少了一条线程：按退避重试补回来，补不上就一直用剩下的（或主线程）解 */
+function scheduleRespawn() {
+  if (shuttingDown || disabled || respawnTimer) return;
+  if (workers.length >= stats.want) return;
+  const maxAttempts = (envDelays() || RESPAWN_DELAYS).length;
+  if (respawnAttempts >= maxAttempts) {
+    disabled = true;
+    console.log(`  ⚠ 解码线程连续 ${maxAttempts} 次重建失败，本次运行改为在主线程解码`);
+    return;
+  }
+  respawnAttempts += 1;
+  const delay = respawnDelay(respawnAttempts);
+  respawnTimer = setTimeout(() => {
+    respawnTimer = null;
+    if (shuttingDown || disabled || workers.length >= stats.want) return;
+    if (!CachedWorker) { try { ({ Worker: CachedWorker } = require('worker_threads')); } catch { disabled = true; return; } }
+    if (spawnOne(CachedWorker)) {
+      stats.workers = workers.length;
+      const s = workers[workers.length - 1];
+      try { s.w.postMessage({ type: 'warm' }); } catch { /* ignore */ }
+      console.log(`  解码线程：已补回 1 条（现有 ${workers.length} 条，第 ${respawnAttempts} 次重建）`);
+      return; // 补回来了，下一次掉线再从头算退避
+    }
+    scheduleRespawn();
+  }, delay);
+  if (respawnTimer.unref) respawnTimer.unref();
 }
 
 /**
@@ -138,21 +218,58 @@ function dropWorker(slot, err) {
     job.reject(new Error(reason));
   }
   slot.queue = [];
+  // 线程自己收包的任务是并发在途的：线程没了，这些块全部回主线程收
+  if (slot.pending && slot.pending.size) {
+    for (const pj of slot.pending.values()) {
+      clearTimeout(pj.timer);
+      pj.reject(new Error(reason));
+    }
+    slot.pending.clear();
+  }
   slot.busy = false;
+  // 崩溃/超时都要尝试补一条回来，否则跑几小时后并行度会永久退化到 1 条
+  if (!slot.dying || workers.length < stats.want) scheduleRespawn();
 }
 
+/**
+ * 派发：能把大块直接转移给线程就转移（零拷贝），转不了就退回结构化克隆。
+ * 只转独占的 ArrayBuffer（视图覆盖整个 ArrayBuffer），池里的小 buffer 一律不转。
+ */
 function dispatch(slot, job) {
   slot.busy = true;
   slot.job = job;
   // 超时从「真正派发」开始算：排队等待不该算进单块的解码时间
   job.timer = setTimeout(() => {
-    if (slot.job === job) { slot.job = null; slot.busy = false; }
     stats.timeout += 1;
+    // 线程卡住时不能只把 slot 标成空闲：排队等在这条线程上的块会各自再等满 60 s，
+    // 4 路并发取块时表现为「一个坏块让整条下载停几分钟」。直接弃掉这条线程，
+    // 它的队列立刻 reject 回主线程解，其它线程不受影响。
+    if (slot.job === job) { slot.job = null; slot.busy = false; }
     job.reject(new Error('解码线程超时'));
+    slot.dying = true;
+    try { slot.w.terminate(); } catch { /* ignore */ }
+    // 弃掉的线程不再补：池子里少一条不影响正确性（剩下的线程 + 主线程解），
+    // 但卡死意味着这条线程已经不可信，重建它反而可能反复超时。
+    dropWorker(slot, new Error('解码线程超时'));
   }, CHUNK_TIMEOUT_MS);
   const t0 = hr();
   try {
-    slot.w.postMessage(job.msg);
+    const transfer = [];
+    // 只转解码输出缓冲。收包缓冲**不能**转：转移后调用方手里那块就废了，
+    // 一旦有人复用同一块 Buffer 连续解码就会「ArrayBuffer is detached」。
+    // 那 1 MB 的结构化克隆是值得付的（0.3~0.6 ms/MB），线程解完会把它的副本还回来，
+    // 主线程照样能回池，省的是后面每块的分配和 GC。
+    // 解码输出缓冲一律转（池里的块，调用方不再用）；
+    // 密文缓冲只在调用方声明独占时（transferIn）才转，否则会把它手里那块弄成 detached。
+    for (const v of job.msg.transferIn ? [job.msg.out, job.msg.buf] : [job.msg.out]) {
+      if (v && v.buffer && !v.buffer.detached && v.byteOffset === 0 && v.byteLength === v.buffer.byteLength
+        && !transfer.includes(v.buffer)) transfer.push(v.buffer);
+    }
+    // 复用缓冲交出去后主线程这边就是 detached 状态，用不了也不该用（用完由线程还回来）
+    const tSer = mstats.mark();
+    if (transfer.length) slot.w.postMessage(job.msg, transfer);
+    else slot.w.postMessage(job.msg);
+    mstats.add('ipc', tSer);
     // 主线程上真正同步花掉的时间：结构化克隆的拷贝，记在任务的 mainMs 上
     job.ipcMs = (job.ipcMs || 0) + (hr() - t0);
   } catch (e) {
@@ -161,6 +278,13 @@ function dispatch(slot, job) {
     slot.busy = false;
     job.reject(e);
   }
+}
+
+/** 把线程转移回来的 Uint8Array 包成 Buffer 视图（不复制字节） */
+function wrapBuf(v) {
+  if (!v) return null;
+  if (Buffer.isBuffer(v)) return v;
+  try { return Buffer.from(v.buffer, v.byteOffset || 0, v.byteLength); } catch { return Buffer.from(v); }
 }
 
 /**
@@ -172,6 +296,41 @@ function onMessage(slot, m) {
   if (m.type === 'ready') {
     // 预热回执，不占任务位；顺手记下线程 tid，供 CPU 日志区分「解码」与「磁盘池」
     if (m.tid) { slot.tid = Number(m.tid); decodeTids.add(slot.tid); }
+    return;
+  }
+
+  // 线程自己收包的任务：并发在途，按 id 认领
+  const pj = slot.pending && slot.pending.get(m.id);
+  if (pj) {
+    clearTimeout(pj.timer);
+    slot.pending.delete(m.id);
+    if (m.type === 'done') {
+      stats.ok += 1;
+      if (m.wheap) stats.workerHeapMb = Number(m.wheap) || 0;
+      if (m.wgc) {
+        stats.workerScav += Number(m.wgc.scav) || 0;
+        stats.workerMark += Number(m.wgc.step) || 0;
+      }
+      // 统一成主线程好用的形状（线程回执里字段叫 wrote，这里对齐成 written）
+      /** @type {FetchResult} */
+      const res = {
+        written: Number(m.wrote) || 0,
+        len: Number(m.len) || 0,
+        kind: m.kind || '',
+        sha1: m.sha1 || '',
+        ms: m.ms || {},
+        net: m.net || null,
+        heapMb: Number(m.wheap) || 0,
+      };
+      pj.resolve(res);
+    } else {
+      stats.fail += 1;
+      const e = new Error(m.message || '线程取块失败');
+      /** @type {any} */ (e).badChunk = !!m.badChunk;
+      /** @type {any} */ (e).notContainer = !!m.notContainer;
+      if (m.code) /** @type {any} */ (e).code = m.code;
+      pj.reject(e);
+    }
     return;
   }
 
@@ -190,11 +349,35 @@ function onMessage(slot, m) {
 
   if (m.type === 'done') {
     stats.ok += 1;
+    if (m.wheap) stats.workerHeapMb = Number(m.wheap) || 0;
+    if (m.wgc) {
+      stats.workerScav += Number(m.wgc.scav) || 0;
+      stats.workerMark += Number(m.wgc.step) || 0;
+    }
+    if (m.nowrite) {
+      // 线程已经写完了盘：只回一个凭据，不带明文
+      /** @type {any} */
+      const w = {
+        written: m.wrote || 0,
+        recycle: wrapBuf(m.recycle),
+        len: m.len || 0,
+        kind: m.kind || '',
+        sha1: m.sha1 || '',
+        ms: m.ms || {},
+        mainMs: job.ipcMs || 0,
+      };
+      job.resolve(w);
+      pump(slot);
+      return;
+    }
     slot.done += 1;
+    respawnAttempts = 0; // 能正常出结果就算恢复健康，下次掉线重新从 5 s 起算
     // 回传缓冲的拷贝也在主线程上：一起记进 mainMs，日志才对得上
     const tc = hr();
-    const out = m.out ? Buffer.from(m.out) : null;
-    const plain = m.plain ? Buffer.from(m.plain) : null;
+    // 线程那边是转移过来的（零拷贝）：这里再 Buffer.from 一次又变回拷贝，
+    // 1 MB/块 × 每秒几十块就是主线程 GC 的主要来源。只包视图，不复制。
+    const out = wrapBuf(m.out);
+    const plain = wrapBuf(m.plain);
     const cloneMs = hr() - tc;
     // 显式标成 DecodeResult：字段增减、改名都会被 tsc 点出来
     // （3.2.27 就是在这里漏了 kind，导致「VZstd / VZip / 其它」永远显示三个 0）
@@ -205,7 +388,11 @@ function onMessage(slot, m) {
       // 容器类型要一起回传：主线程靠它统计「VZstd / VZip / 其它」分布
       kind: m.kind || (m.isVzip ? 'vzip' : ''),
       isVzip: !!m.isVzip,
+      // 线程复用了我们送进去的缓冲：主线程用完（写盘完毕）要还池
+      pooled: !!m.pooled,
       sha1: m.sha1 || '',
+      // 送进去的收包缓冲，线程用完原样还回来（主线程还池，下一块接着用）
+      recycle: wrapBuf(m.recycle),
       ms: m.ms || {},
       mainMs: (job.ipcMs || 0) + cloneMs,
     };
@@ -281,8 +468,71 @@ function decodeVzip(data) {
  * @param {string} sha 期望的明文 sha1（空字符串表示不校验）
  * @returns {Promise<DecodeResult>}
  */
-function decodeChunk(enc, key, sha) {
-  return new Promise((resolve, reject) => submit({ buf: enc, key: key || null, sha: sha || '' }, resolve, reject));
+function decodeChunk(enc, key, sha, outBuf, transferIn, write) {
+  /** @type {any} */
+  // transferIn：调用方保证这块密文归它独占、解码完就不再用了，直接转移过去（零拷贝）。
+  // 不转的话 postMessage 会在主线程上结构化克隆 1 MB —— 每块一次，等于每块触发一次新生代回收。
+  const msg = { buf: enc, key: key || null, sha: sha || '', out: outBuf || null, transferIn: !!transferIn };
+  // write = {fd, offset, size}：解完在线程里直接落盘，明文不回主线程（省掉每块 1 MB 的外部内存分配）
+  if (write) msg.write = write;
+  return new Promise((resolve, reject) => submit(msg, resolve, reject));
+}
+
+/**
+ * 把「收包 + 解密 + 解压 + 校验 + 写盘」整块交给某条线程，主线程只调度。
+ *
+ * 和 decodeChunk 的区别有两点：
+ *  1) 密文根本不过来 —— 线程自己连 CDN，跨线程的 1 MB 搬运彻底消失；
+ *     （beta.24/25 的 GC 就是这块搬运喂出来的，平台线程因此一直有活干）
+ *  2) 不占 slot 的「单任务位」：网络等待期间这条线程还能起别的块，
+ *     否则两条线程排队等网络，四条连接会退化成两条。
+ *
+ * @param {{req:{hostname:string,port:number,secure:boolean,path:string,vhost:string,hwm?:number}, key:Buffer, sha:string, write:{fd:number,offset:number,size:number}, idleTimeoutMs?:number, bench?:boolean}} job
+ */
+function fetchChunk(job) {
+  return new Promise((resolve, reject) => {
+    if (!available()) { reject(new Error('解码线程池不可用')); return; }
+    /** @type {any} */
+    let best = null;
+    for (const s of workers) {
+      if (!best || s.pending.size < best.pending.size) best = s;
+      if (s.pending.size === 0) break;
+    }
+    if (!best) { reject(new Error('解码线程池不可用')); return; }
+    const id = nextId++;
+    const idle = Math.max(1000, Number(job.idleTimeoutMs) || CHUNK_TIMEOUT_MS / 4);
+    // 超时给足余量：单块超时由线程内的空闲巡检负责，这里只兜「线程彻底不理人」
+    const timeoutMs = idle + 20000;
+    const pj = {
+      id,
+      resolve,
+      reject,
+      timer: setTimeout(() => {
+        best.pending.delete(id);
+        stats.timeout += 1;
+        reject(new Error('线程取块超时'));
+      }, timeoutMs),
+    };
+    best.pending.set(id, pj);
+    try {
+      best.w.postMessage(Object.assign({ type: 'fetch', id }, job));
+    } catch (e) {
+      clearTimeout(pj.timer);
+      best.pending.delete(id);
+      reject(e);
+    }
+  });
+}
+
+/** 解码线程自报的堆占用（MB），0 表示没拿到 */
+function workerHeap() { return stats.workerHeapMb || 0; }
+
+/** 取走解码线程的 GC 计数（取完清零，按窗口统计） */
+function takeWorkerGc() {
+  const r = { scav: stats.workerScav, step: stats.workerMark };
+  stats.workerScav = 0;
+  stats.workerMark = 0;
+  return r;
 }
 
 /** 快照：不触发起线程（GET /api/settings 会调用它） */
@@ -291,6 +541,7 @@ function snapshot() {
     ...stats,
     perThread: workers.map((w) => w.done),
     queued: workers.reduce((n, w) => n + w.queue.length, 0),
+    fetching: workers.reduce((n, w) => n + w.pending.size, 0),
     available: !disabled && workers.length > 0,
   };
 }
@@ -298,6 +549,7 @@ function snapshot() {
 /** 测试用：关掉/重置池子 */
 function shutdown() {
   shuttingDown = true;
+  if (respawnTimer) { clearTimeout(respawnTimer); respawnTimer = null; }
   for (const s of workers) {
     if (s.job) { clearTimeout(s.job.timer); s.job.reject(new Error('解码线程池已关闭')); s.job = null; }
     for (const job of s.queue) { clearTimeout(job.timer); job.reject(new Error('解码线程池已关闭')); }
@@ -307,10 +559,20 @@ function shutdown() {
   workers = [];
   started = false;
   disabled = false;
+  respawnAttempts = 0;
 }
 
 module.exports = {
-  available, decodeVzip, decodeChunk, snapshot, shutdown, WORKER_FILE,
+  available, decodeVzip, decodeChunk, fetchChunk, snapshot, shutdown, workerHeap, takeWorkerGc, WORKER_FILE,
+  __respawnDelay: respawnDelay,
+  /** 测试用：按「崩溃」路径丢掉一条线程（不带 dying 标记），验证自愈 */
+  __testCrashOne() {
+    const s0 = workers[0];
+    if (!s0) return false;
+    try { s0.w.terminate(); } catch { /* ignore */ }
+    dropWorker(s0, new Error('测试模拟线程崩溃'));
+    return true;
+  },
   // 解码线程的 tid（CPU 日志用）：线程 comm 继承主线程，靠名字分不出是谁
   decodeTids: () => Array.from(decodeTids),
 };

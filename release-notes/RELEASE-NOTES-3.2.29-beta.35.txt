@@ -1,0 +1,29 @@
+3.2.29-beta.35
+==============
+
+按评估排序做的四项优化（下载段已经清零，这轮动的是浏览、落盘、导出、转发）
+
+业务请求连接复用
+- 去掉 net.js 默认头里写死的 Connection: close。它让全局 keep-alive agent 永远拿不到
+  可复用 socket —— 一次浏览会话 20~40 个请求就是 20~40 次 TCP+TLS 握手，而握手全在主线程。
+- 全局 agent 补上边界：单 host 最多 8 条、空闲保留 4 条、空闲 15 秒回收、lifo 复用。
+- 失败重试沿用现有的一次重试（弱网下复用 socket 被对端关掉的偶发 ECONNRESET 会被吃掉）。
+
+状态写盘异步化
+- atomic-file 新增 writeJsonAtomicAsync 与 createJsonWriter（同一文件「最后写入者胜」串行）。
+- 清单缓存改异步写，并只存 filename / size / flags / sha / chunks(offset,size,sha)，
+  顺序化字段后体积明显下降（原来存的是整份 manifest）。
+- 任务快照改异步写，快照里的日志从 400 行截到 40 行；进程退出时仍同步落一次，断电语义不变。
+- CDN 健康度与排序文件改异步写。
+
+导出链路搬进 worker
+- 「下载原始资源」不再在主线程跑：packworker 新增 mode:'raw'，直接在线程里调 rawexport。
+- 取消会先发一条 cancel 让线程收尾，500 ms 后强制 terminate。
+- 离线网页包的逐文件写入改成 fs.promises；worker 不可用时仍退回原同步路径。
+
+媒体转发去掉重复连接
+- /api/play/{video,audio} 与 /api/file/* 转发到本机 hub 时复用 keep-alive 连接（空闲 5 秒回收），
+  并用 stream.pipeline 收尾，一端断开两头一起收。
+
+其它
+- http-util 的 json() 支持直接返回已序列化字符串，避免缓存命中后再 stringify 一遍。

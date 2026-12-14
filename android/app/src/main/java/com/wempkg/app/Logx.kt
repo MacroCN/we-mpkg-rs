@@ -29,6 +29,16 @@ object Logx {
     var verbose: Boolean = false
         private set
 
+    /**
+     * 日志采集总开关（设置页可关）。关掉之后：
+     *   - info / event（启动指纹、Node 生命周期）一律不写，也不进环形缓冲；
+     *   - 只剩 error 与崩溃现场（e()、CrashHandler），也就是「只记录错误或者崩溃日志」。
+     * 内存里的环形缓冲跟着一起停：它本来就是给崩溃补上下文的，不给「正常流程」留开销。
+     */
+    @Volatile
+    var capture: Boolean = true
+        private set
+
     private val lock = Any()
     private val fmt = SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US)
 
@@ -40,16 +50,23 @@ object Logx {
     private val ring = ArrayDeque<String>()
     private const val RING_MAX = 200
 
-    fun init(base: File, verboseOn: Boolean) {
+    fun init(base: File, verboseOn: Boolean, captureOn: Boolean = true) {
         val d = File(base, "logs")
         runCatching { d.mkdirs() }
         dirFile = d
-        verbose = verboseOn
+        capture = captureOn
+        verbose = verboseOn && captureOn
         if (verboseOn) i("app", "日志已启动 verbose=true（" + BuildConfig.VERSION_NAME + "）")
     }
 
     fun setVerbose(on: Boolean) {
-        verbose = on
+        verbose = on && capture
+    }
+
+    /** 切换日志采集；关掉时同时关掉 verbose（不然 info 还会往外写） */
+    fun setCapture(on: Boolean) {
+        capture = on
+        if (!on) verbose = false
     }
 
     fun i(tag: String, msg: String) = write('I', tag, msg, null)
@@ -72,6 +89,9 @@ object Logx {
     fun ringDump(): String = synchronized(lock) { ring.joinToString("") }
 
     private fun write(level: Char, tag: String, msg: String, tr: Throwable?) {
+        // 采集关掉：只留 error。先判级别再动手 —— logcat 那几下 Log.x 也是真开销
+        // （每条都要跨进程写日志缓冲区），关采集就该连它一起省掉
+        if (!capture && level != 'E') return
         runCatching {
             when (level) {
                 'I' -> Log.i(tag, msg)
