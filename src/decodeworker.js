@@ -169,6 +169,7 @@ function socketFacts(socket) {
  */
 function fetchRaw(r, idleTimeoutMs) {
   return new Promise((resolve, reject) => {
+    const tReq = hr();
     const secure = !!r.secure;
     const mod = secure ? https : http;
     let settled = false;
@@ -217,6 +218,9 @@ function fetchRaw(r, idleTimeoutMs) {
           return;
         }
         const facts = socketFacts(res.socket);
+        // 首包等待：请求发出到响应头到达（含 TLS 记录解密 + 服务端首字节）。
+        // 这不是 CPU，但能对上「线程 CPU 里那块 native 时间」到底是不是发生在收包阶段
+        const firstMs = hr() - tReq;
         const len = parseInt(res.headers['content-length'] || '0', 10);
         let out = len > 0 ? takeRecv(len) : null;
         let off = 0;
@@ -259,10 +263,10 @@ function fetchRaw(r, idleTimeoutMs) {
               done(new Error(`分块长度不符：期望 ${out.length}，实收 ${off}`));
               return;
             }
-            done(null, { buf: out, socket: facts, evts, copyMs });
+            done(null, { buf: out, socket: facts, evts, copyMs, firstMs });
             return;
           }
-          done(null, { buf: Buffer.concat(parts, off), socket: facts, evts, copyMs });
+          done(null, { buf: Buffer.concat(parts, off), socket: facts, evts, copyMs, firstMs });
         });
       });
     } catch (e) {
@@ -486,7 +490,9 @@ function handleFetch(msg) {
         // 不是 VZip / VZstd 的容器（例如老 depot 的 ZIP 分块）线程解不了：
         // 这不是坏块，交给主线程按原路径（steam-user 的 unzip）解，别把它判成失败。
         if (!r.out) throw Object.assign(new Error('这块不是 VZip / VZstd 容器'), { notContainer: true });
+        const tW = hr();
         const wrote = await writeVerified(wr, r.out, msg.sha || '', r.sha1);
+        const writeMs = hr() - tW;
         giveOut(r.out);
         if (borrowed && borrowed !== r.out) giveOut(borrowed);
         parentPort.postMessage({
@@ -498,7 +504,11 @@ function handleFetch(msg) {
           kind: r.kind,
           sha1: r.sha1,
           wheap: heapMb(),
-          net: { ms: netMs, socket: res.socket || null, evts: res.evts || 0, copyMs: res.copyMs || 0 },
+          net: {
+            ms: netMs, socket: res.socket || null,
+            evts: res.evts || 0, copyMs: res.copyMs || 0,
+            firstMs: res.firstMs || 0, writeMs, spanMs: hr() - t0,
+          },
           ms: Object.assign({}, r.ms, { net: netMs }),
           wgc: gcTake(),
         });
