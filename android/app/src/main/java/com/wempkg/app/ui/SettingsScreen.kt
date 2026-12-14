@@ -1187,15 +1187,22 @@ fun SettingsScreen(
                             activeSheet = null
                             confirmDiagExport = true
                         }
-                        Spacer(Modifier.height(8.dp))
-                        GlassButton(t("清空日志","Clear logs"), modifier = Modifier.fillMaxWidth()) {
-                            val host = Native.get()
-                            logMsg = host?.clearLogs() ?: t("当前环境不支持","Not supported here")
-                            logSize = host?.logStats() ?: logSize
-                        }
                         Spacer(Modifier.height(12.dp))
                         GlassButton(t("问题反馈","Issues"), modifier = Modifier.fillMaxWidth()) {
                             openUrl(context, "https://github.com/MacroCN/we-mpkg-rs/issues")
+                        }
+                        // 清空日志放在反馈下面，并且做成实心红胶囊：这个操作不可撤销，
+                        // 之前和「导出诊断包」混在一起、样子又一样，找起来费劲
+                        Spacer(Modifier.height(8.dp))
+                        GlassButton(
+                            t("清空日志","Clear logs"),
+                            modifier = Modifier.fillMaxWidth(),
+                            danger = true,
+                            solidFill = true,
+                        ) {
+                            val host = Native.get()
+                            logMsg = host?.clearLogs() ?: t("当前环境不支持","Not supported here")
+                            logSize = host?.logStats() ?: logSize
                         }
                         logMsg?.let {
                             Spacer(Modifier.height(8.dp))
