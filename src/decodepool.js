@@ -487,7 +487,7 @@ function decodeChunk(enc, key, sha, outBuf, transferIn, write) {
  *  2) 不占 slot 的「单任务位」：网络等待期间这条线程还能起别的块，
  *     否则两条线程排队等网络，四条连接会退化成两条。
  *
- * @param {{req:{hostname:string,port:number,secure:boolean,path:string,vhost:string}, key:Buffer, sha:string, write:{fd:number,offset:number,size:number}, idleTimeoutMs?:number}} job
+ * @param {{req:{hostname:string,port:number,secure:boolean,path:string,vhost:string,hwm?:number}, key:Buffer, sha:string, write:{fd:number,offset:number,size:number}, idleTimeoutMs?:number}} job
  */
 function fetchChunk(job) {
   return new Promise((resolve, reject) => {

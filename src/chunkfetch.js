@@ -373,9 +373,8 @@ function fetchEncrypted({ depotID, sha, server, token = '', idleTimeoutMs = IDLE
         path,
         method: 'GET',
         agent: secure ? keepAliveHttps : keepAliveHttp,
-        // TLS 记录 16 KB，默认水位下 1 MB 要回调 60 多次、每次都进一次 JS。
-        // 抬高读水位把「多次小回调」合并成「几次大回调」，纯主线程省的。
-        highWaterMark: 256 * 1024,
+        // 读水位见 readRecvHwm()：每次读都会按这个大小分配缓冲，抬大反而更贵
+        highWaterMark: readRecvHwm(),
         // 优先 ChaCha20-Poly1305：这台设备上 OpenSSL 的 AES 没走硬件指令（见 CIPHER_PREF 注释）
         ciphers: CIPHER_PREF,
         headers: {
@@ -578,6 +577,27 @@ let fetchWorkerNotContainer = 0; // 线程解不了的容器块数（ZIP 之类�
 const wfetchStats = { chunks: 0, bytes: 0, evts: 0, copyMs: 0, writeMs: 0, firstMs: 0, spanMs: 0 };
 const FETCH_WORKER_MAX_FAILS = 3;
 
+let recvHwm = null;
+/**
+ * 收包读水位（字节）。默认 64 KB —— 这个值不是越大越好：
+ * Node 的 TCP/TLS 读路径**每读一次就按水位大小分配一块缓冲**，而 TLS 记录只有约 18 KB，
+ * 一次读回来基本就是一条记录。水位抬到 1 MB 时，每 18 KB 数据都要走一次 1 MB 的分配，
+ * 64 MB 下载就是 3600 多次大块分配（页错误 + 内存抖动），实测反而更贵（beta.29 抬到 1 MB 后
+ * 账从 68.6 涨到 76.7 ms/MB）。所以默认回到 64 KB，允许 settings.json 里调。
+ */
+function readRecvHwm() {
+  if (recvHwm !== null) return recvHwm;
+  try {
+    const { config } = require('./config');
+    const fs = require('fs');
+    const path = require('path');
+    const j = JSON.parse(fs.readFileSync(path.join(config.CACHE_DIR, 'settings.json'), 'utf8')) || {};
+    const v = Number(j.recvHighWater);
+    recvHwm = Number.isFinite(v) && v >= 16 * 1024 && v <= 1024 * 1024 ? Math.floor(v) : 64 * 1024;
+  } catch { recvHwm = 64 * 1024; }
+  return recvHwm;
+}
+
 /** settings.json 里的 fetchInWorker !== false 才算开（故障时可一键关掉） */
 function readFetchInWorkerSetting() {
   if (fetchInWorker !== null) return fetchInWorker;
@@ -666,7 +686,7 @@ async function fetchAndDecodeInner(client, { appID, depotID, sha, server, timeou
         const port = Number(srv.Port) || (secure ? 443 : 80);
         const t0 = hr();
         const r = await pool.fetchChunk({
-          req: { hostname: host, port, secure, path: `/depot/${depotID}/chunk/${sha}${token || ''}`, vhost },
+          req: { hostname: host, port, secure, path: `/depot/${depotID}/chunk/${sha}${token || ''}`, vhost, hwm: readRecvHwm() },
           key,
           sha,
           write: { fd: writeTo.fd, offset: Number(writeTo.offset) || 0, size: Number(writeTo.size) || 0 },
@@ -937,7 +957,7 @@ function noteDecode(bytes, ms, stages = {}) {
     + (wfetchStats.chunks
       ? `\n  线程取块：${wfetchStats.chunks} 块 / ${(wfetchStats.bytes / 1048576).toFixed(0)} MB`
         + `（收包+解密+解压+校验+落盘全在解码线程；主线程只发描述、收凭据；`
-        + `收包事件 ${(wfetchStats.evts / (wfetchStats.bytes / 1048576)).toFixed(1)} 次/MB，拷进缓冲 ${(wfetchStats.copyMs / (wfetchStats.bytes / 1048576)).toFixed(1)} ms/MB，落盘 ${(wfetchStats.writeMs / (wfetchStats.bytes / 1048576)).toFixed(1)} ms/MB，首包均 ${(wfetchStats.firstMs / Math.max(1, wfetchStats.chunks)).toFixed(0)} ms）`
+        + `收包事件 ${(wfetchStats.evts / (wfetchStats.bytes / 1048576)).toFixed(1)} 次/MB，拷进缓冲 ${(wfetchStats.copyMs / (wfetchStats.bytes / 1048576)).toFixed(1)} ms/MB，落盘 ${(wfetchStats.writeMs / (wfetchStats.bytes / 1048576)).toFixed(1)} ms/MB，首包均 ${(wfetchStats.firstMs / Math.max(1, wfetchStats.chunks)).toFixed(0)} ms，读水位 ${Math.round(readRecvHwm() / 1024)} KB）`
         + (fetchWorkerNotContainer ? `；${fetchWorkerNotContainer} 块不是 VZip/VZstd，走主线程` : '')
       : '')
     + (fmtStats.vzip

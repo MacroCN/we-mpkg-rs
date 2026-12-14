@@ -201,8 +201,9 @@ function fetchRaw(r, idleTimeoutMs) {
         path: r.path,
         method: 'GET',
         agent: secure ? keepAliveHttps : keepAliveHttp,
-        // TLS 记录 16 KB：抬水位把「多次小回调」合并成几次大回调
-        highWaterMark: 1024 * 1024,
+        // 读水位由主线程按 settings 传下来（默认 64 KB）：Node 每次读都按水位分配缓冲，
+        // TLS 记录本身只有约 18 KB，抬到 1 MB 等于每条记录都付一次 1 MB 分配的代价
+        highWaterMark: Number(r.hwm) >= 16 * 1024 ? Number(r.hwm) : 64 * 1024,
         ciphers: CIPHER_PREF,
         headers: {
           Host: r.vhost,
