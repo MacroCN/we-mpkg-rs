@@ -684,7 +684,6 @@ async function fetchAndDecodeInner(client, { appID, depotID, sha, server, timeou
         const host = srv.Host;
         const vhost = srv.vhost || host;
         const port = Number(srv.Port) || (secure ? 443 : 80);
-        const t0 = hr();
         const r = await pool.fetchChunk({
           req: { hostname: host, port, secure, path: `/depot/${depotID}/chunk/${sha}${token || ''}`, vhost, hwm: readRecvHwm() },
           // 诊断窗口的第一块顺便让解码线程跑一次 AEAD 基准（用来分辨「慢在实现」还是「慢在频率」）
@@ -694,7 +693,6 @@ async function fetchAndDecodeInner(client, { appID, depotID, sha, server, timeou
           write: { fd: writeTo.fd, offset: Number(writeTo.offset) || 0, size: Number(writeTo.size) || 0 },
           idleTimeoutMs: timeoutMs,
         });
-        const cost = hr() - t0;
         fetchWorkerFailStreak = 0;
         wfetchStats.chunks += 1;
         wfetchStats.bytes += r.len || 0;
@@ -718,8 +716,16 @@ async function fetchAndDecodeInner(client, { appID, depotID, sha, server, timeou
         const ms = r.ms || {};
         // 主线程占用≈0：整条链都不在这里，只有一次 postMessage 的收发
         noteDecode(r.len, 0, { offMain: Number(ms.total) || 0, ipc: 0 });
-        // 限速按线程里真正烧掉的 CPU 扣：解密/解压/sha1 + 收包拷贝（都算这台机器的账）
-        await paceDecode((Number(ms.total) || 0) + (Number(ms.net) || 0) * 0.15 + cost * 0.02);
+        // 限速只扣这台机器真正烧掉的 CPU：解密/解压/sha1（ms.total）+ 收包拷贝（copyMs，线程里实测）。
+        //
+        // 这里原本是 `ms.total + ms.net*0.15 + cost*0.02`，两个折算项都拿「含等 CDN 的墙钟」当 CPU：
+        //   - ms.net 是一整块的收包墙钟（首包 86~206 ms 起），乘 0.15 只是猜拷贝成本；
+        //     而真正的拷贝时间线程里已经量过（r.net.copyMs，实测 0.4 ms/MB）。
+        //   - cost 是主线程 await 线程返回的往返墙钟，里面同样全是等待。
+        // 链路一抖、单块卡住 10~30 s，0.15 就变成 1.5~4.5 s 的假 CPU 账，再按预算睡回去 ——
+        // 诊断包里「解码占用 349 ms/s（35% 单核）却让出 19.6 s」就是这么来的：
+        // 等待不烧 CPU，却要按 CPU 还债，链路越慢罚得越狠，吞吐被锁在 3.4~6.7 MB/s。
+        await paceDecode(decodeCpuCost(ms));
         return { written: r.written, len: r.len };
       }
     } catch (e) {
@@ -763,7 +769,9 @@ async function fetchAndDecodeInner(client, { appID, depotID, sha, server, timeou
   // 限速按「真正烧掉的 CPU」扣：线程里花的（offMain）+ 主线程上花的（解密/解压/sha1）。
   // 不能把主线程的「等线程」墙钟也加上，那样会把吞吐砍半。
   const cpu = (timing.aes || 0) + (timing.zstd || 0) + (timing.sha || 0) + (timing.offMain || 0);
-  await paceDecode(cpu || cost);
+  // 只按真 CPU 扣。cpu 为 0（某条路径没量出任何计时字段）时**不扣**，而不是拿墙钟兜底：
+  // cost 里绝大部分是等网络，把它当 CPU 会直接把吞吐砍掉（下载期实测 3.4 MB/s 就是这么来的）。
+  await paceDecode(cpu);
   return out;
 }
 
@@ -803,7 +811,7 @@ let paceOn = false; // 只有真正接管下载时才开始限速，测试与打
  * 令牌桶没有这个假设：预算 300 ms/s 就是每秒只发 300 ms 令牌，谁烧谁扣，扣成负的按缺口睡回去。
  * 并发多少路，总量都是同一个上限。桶容量取 1 秒预算：短暂空闲能提速，但攒不过一秒。
  */
-const paceStats = { allowanceAt: 0, used: 0, waitedMs: 0, waits: 0 };
+const paceStats = { allowanceAt: 0, used: 0, waitedMs: 0, waits: 0, charged: 0, rescued: 0 };
 const bucket = { tokens: 300, at: 0 };
 
 /** 设解码预算（毫秒 CPU / 秒，0 = 不限速） */
@@ -842,6 +850,7 @@ function pendingDebtMs() {
 function bookCpu(costMs, nowMs) {
   if (!paceOn || decodeBudgetMs <= 0) return 0;
   const cost = Math.max(0, Number(costMs) || 0);
+  paceStats.charged += cost;
   const now = Number.isFinite(nowMs) ? Number(nowMs) : clock.nowMs();
   const cap = decodeBudgetMs;
   // 时间戳缺失或倒退（测试用虚拟时刻；线上是单调时钟，不会倒退）就重设，别把账算成负的
@@ -876,6 +885,50 @@ async function paceDecode(costMs) {
     sleep = bookCpu(0, clock.nowMs());   // 睡醒再看还有没有欠账（并发时别人也扣过）
   }
   paceStats.used = pendingDebtMs();
+}
+
+/**
+ * 一块数据该记多少 CPU（限速扣费口径）。
+ *
+ * 只算这台机器真烧掉的部分：解码 CPU（ms.total = 解密+解压+sha1）+ 收包拷贝（r.net.copyMs，线程里实测）。
+ * 收包墙钟（ms.net.ms，含等 CDN）**不参与** —— 等待不烧 CPU，按它扣费会让链路越慢罚得越狠。
+ */
+function decodeCpuCost(ms) {
+  const m = ms || {};
+  const total = Number(m.total) || 0;
+  const copy = (m.net && Number(m.net.copyMs)) || 0;
+  return total + copy;
+}
+
+/**
+ * 限速自检：一个统计窗口里「让出的时间」超过窗口墙钟的一半，说明账算歪了或者预算太紧。
+ *
+ * 限速的用途是削峰（别让一个大核一直满转、手机发烫），不是给下载踩刹车：
+ * 诊断包里出现过「解码占用 349 ms/s（35% 单核）、却让出 19.6 s / 9.5 s 窗口」，
+ * 也就是每两秒睡一秒半 —— 这种量级只可能是把等网络的时间当成了 CPU 账。
+ *
+ * 处理方式：用户显式配了 decodeBudgetMs 就只告警、绝不擅自改配置；
+ * 没配的话按 1.5 倍放宽（封顶 1800 ms/s），保证即使记账再出偏差也不会把吞吐锁死。
+ * @returns {string} 附在「解码限速」日志后面的说明（空串表示没有异常）
+ */
+function paceSelfCheck(wallSec) {
+  if (!paceOn || decodeBudgetMs <= 0 || !(wallSec > 0)) return '';
+  const waived = paceStats.waitedMs / 1000;
+  if (waived <= wallSec / 2) return '';
+  const pct = Math.round((waived / wallSec) * 100);
+  if (readBudgetFromSettings() !== null) {
+    return `｜让出占墙钟 ${pct}%（decodeBudgetMs 是你在 settings.json 里定的，未自动放宽）`;
+  }
+  const before = decodeBudgetMs;
+  const next = Math.min(1800, Math.max(900, Math.round(before * 1.5)));
+  if (next <= before) {
+    return `｜让出占墙钟 ${pct}%（已到自动放宽上限 ${before} ms/s；还嫌慢就把 settings.json 的 decodeBudgetMs 设 0）`;
+  }
+  decodeBudgetMs = next;
+  bucket.tokens = next;               // 桶容量跟着预算走，否则放宽了也要等一秒才生效
+  bucket.at = clock.nowMs();
+  paceStats.rescued += 1;
+  return `｜让出占墙钟 ${pct}%，判定记账偏差，预算自动放宽 ${before}→${next} ms/s`;
 }
 
 /** 解码线程累计解了多少块（日志窗口内用增量） */
@@ -1009,7 +1062,10 @@ function noteDecode(bytes, ms, stages = {}) {
         + `（省 ${(recvPool.saved / 1048576).toFixed(0)} MB 分配）`
       : '')
     + (paceOn && decodeBudgetMs > 0
-      ? `\n  解码限速：预算 ${decodeBudgetMs} ms/s，本次让出 ${(paceStats.waitedMs / 1000).toFixed(1)} s（${paceStats.waits} 次）`
+      // 三个数并排打出来：扣了多少 CPU、让出多久、窗口多长。
+      // 只要「让出」跟「扣费」不是一个量级，就说明记账又歪了 —— 不用再靠推理。
+      ? `\n  解码限速：预算 ${decodeBudgetMs} ms/s，扣费 ${(paceStats.charged / 1000).toFixed(1)} s CPU / 让出 ${(paceStats.waitedMs / 1000).toFixed(1)} s（${paceStats.waits} 次）/ 墙钟 ${wallSec.toFixed(1)} s`
+        + paceSelfCheck(wallSec)
       : ''));
   resetDecStats();
 }
@@ -1047,6 +1103,8 @@ function resetDecStats() {
   lzmaStats.jsChunks = 0;
   paceStats.waitedMs = 0;
   paceStats.waits = 0;
+  paceStats.charged = 0;
+  paceStats.rescued = 0;
   decPool.hits = 0;
   decPool.misses = 0;
 }
@@ -1085,7 +1143,7 @@ function resetDefaultBudget() {
   if (readBudgetFromSettings() !== null) return decodeBudgetMs;
   let poolUp = false;
   try { poolUp = require('./decodepool').available(); } catch { /* 起不来就按主线程算 */ }
-  decodeBudgetMs = poolUp ? 600 : 300;
+  decodeBudgetMs = poolUp ? 900 : 300;
   paceStats.used = 0;
   paceStats.allowanceAt = 0;
   return decodeBudgetMs;
@@ -1139,12 +1197,16 @@ function install(client) {
   const fromSettings = readBudgetFromSettings();
   if (fromSettings !== null) decodeBudgetMs = fromSettings;
   else if (!poolUp) decodeBudgetMs = 300;   // 主线程解：保守一点
-  else decodeBudgetMs = 600;                // 两条解码线程：约 8.5 MB/s，分摊到两个核
+  // 有解码线程时给 900 ms/s：按实测 52 ms/MB（VZstd）折算约 17 MB/s，
+  // 刚好盖住链路能力（单条 Range 实测 12.7 MB/s，最快时段 25 MB/s）。
+  // 以前是 600，但那时扣的是「解码 + 收包墙钟折价」，实际用来解压的只有一半；
+  // 改成只扣真 CPU 后，600 只能到 11.5 MB/s，正好卡在链路边上。
+  else decodeBudgetMs = 900;                // 两条解码线程，分摊到两个核
   const fromEnv = process.env.WE_MPKG_DECODE_BUDGET;
   if (fromEnv !== undefined && fromEnv !== '') setDecodeBudget(fromEnv);
   paceOn = true;
   // 「预算换算成多少 MB/s」按实测每 MB 的 CPU 成本算：解压成本变了这句提示才不会说谎
-  const perMb = decStats.bytes > 0 ? decStats.offMs / (decStats.bytes / 1048576) : 9;
+  const perMb = decStats.bytes > 0 ? decStats.offMs / (decStats.bytes / 1048576) : 52; // 没测过就按真机 VZstd 的 52 ms/MB 估
   console.log('  分块取数：已接管（自建收包，预分配 Buffer + 复用 zstd 解码器）'
     + (decodeBudgetMs > 0
       ? `；解码限速 ${decodeBudgetMs} ms/s（按约 ${perMb.toFixed(0)} ms/MB 折算上限约 ${(decodeBudgetMs / Math.max(1, perMb)).toFixed(1)} MB/s，${poolUp ? '由解码线程并行解' : '主线程解'}，settings.json 里 decodeBudgetMs: 0 可关掉）`
@@ -1192,6 +1254,9 @@ module.exports = {
   __giveRecvBuf: (b) => giveRecvBuf(b),
   __dropRecvPool: () => { recvPool.list.length = 0; recvPool.bytes = 0; },
   __bookCpu: (cost, now) => bookCpu(cost, now),
+  __decodeCpuCost: decodeCpuCost,
+  __paceSelfCheck: paceSelfCheck,
+  __paceStats: paceStats,
   __paceState: () => ({ budgetMs: decodeBudgetMs, tokens: bucket.tokens, at: bucket.at }),
   __setDecodeImpl: (fn) => { decodeImpl = fn || defaultDecode; },
   __setLzmaWasm: (on) => { vzip.setLzmaWasm(on); },
