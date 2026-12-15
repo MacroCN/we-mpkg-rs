@@ -18,7 +18,7 @@ const { URL } = require('url');
 const configMod = require('./config');
 const { config, ensureDirs } = configMod;
 const guard = require('./guard');
-const { nodeCpuMs, cpuMark, cpuSince, childProcCpu } = require('./threadstat');
+const { nodeCpuMs, cpuMark, cpuSince, childCpuTotalMs } = require('./threadstat');
 
 // 诊断采样的最短间隔（毫秒）：进度回调每块一次，逐次全量采样会把「测自己」的成本
 // 记进被测算的账里。见 makeProgressTracker 里的注释。
@@ -493,15 +493,19 @@ function createHub(opts = {}) {
           acc.main += b.main; acc.decode += b.decode; acc.platform += b.platform; acc.worker += b.worker;
           job.phaseMark = cpuMark();
         } catch { job.phaseMark = null; }
-        // 子进程（ffmpeg / rusttex）的 CPU：打包段真正的开销全在这里，而且不计入本进程的账
+        // 子进程（rust-tex / ffmpeg）的 CPU：打包段真正的开销全在这里，而且不计入本进程的账。
+        // 用 cutime 而不是扫 /proc：rust-tex 是 execFileSync 启动的，同步阻塞期间这个回调
+        // 压根不会跑，等它跑起来子进程已被回收 —— 那一栏以前永远是空的。
         try {
-          const c = childProcCpu().ms;
-          const d = c - (job.phaseChildAt || 0);
-          if (d > 0) {
-            job.phaseChild = job.phaseChild || {};
-            job.phaseChild[billPhase] = (job.phaseChild[billPhase] || 0) + d;
+          const c = childCpuTotalMs();
+          if (c != null && job.phaseChildAt != null) {
+            const d = c - job.phaseChildAt;
+            if (d > 0) {
+              job.phaseChild = job.phaseChild || {};
+              job.phaseChild[billPhase] = (job.phaseChild[billPhase] || 0) + d;
+            }
           }
-          job.phaseChildAt = c;
+          if (c != null) job.phaseChildAt = c;
         } catch { /* 读不到就算了 */ }
       }
 
@@ -544,6 +548,8 @@ function createHub(opts = {}) {
     const cpu0 = process.cpuUsage();
     const cpuNode0 = nodeCpuMs();
     const cpuTaskMark = cpuMark();
+    // 子进程 CPU 的基准值：必须在任务开始时取，否则第一次算出来的是「开机以来所有子进程」的总量
+    job.phaseChildAt = childCpuTotalMs();
     // 计时走单调时钟：任务跨越系统校时/用户改时间时，「用时」不能被墙钟跳变污染
     const clock = require('./clock');
     const t0 = clock.nowMs();
@@ -583,15 +589,16 @@ function createHub(opts = {}) {
         if (job.phaseAt && job.phaseLast) {
           job.phaseMs = job.phaseMs || {};
           job.phaseMs[job.phaseLast] = (job.phaseMs[job.phaseLast] || 0) + Math.max(0, Date.now() - job.phaseAt);
-          if (diag.verbose() && job.phaseChildAt) {
+          if (diag.verbose() && job.phaseChildAt != null) {
             try {
-              const c = childProcCpu().ms - job.phaseChildAt;
+              const now = childCpuTotalMs();
+              const c = now == null ? 0 : now - job.phaseChildAt;
               if (c > 0) {
                 job.phaseChild = job.phaseChild || {};
                 job.phaseChild[job.phaseLast] = (job.phaseChild[job.phaseLast] || 0) + c;
               }
             } catch { /* ignore */ }
-            job.phaseChildAt = 0;
+            job.phaseChildAt = null;
           }
           if (diag.verbose() && job.phaseCpuAt) {
             job.phaseCpu = job.phaseCpu || {};

@@ -462,7 +462,36 @@ function childProcCpu() {
   return { ms: list.reduce((a, x) => a + x.ms, 0), list };
 }
 
+/**
+ * 已回收子进程的累计 CPU（毫秒）：/proc/self/stat 的 cutime + cstime。
+ *
+ * 为什么不用 childProcCpu()：那个要遍历 /proc 找 pid，而 rust-tex 是 execFileSync 启动的 ——
+ * 同步阻塞期间事件循环停转，250 ms 的采样回调根本不会跑；等它跑起来，子进程已经被回收，
+ * /proc 里也扫不到了。于是「打包 4 秒里子进程烧了多少」这一栏永远空着（3.2.30/3.2.31
+ * 的诊断包里都没有），归因只能靠猜。
+ *
+ * cutime/cstime 是内核替父进程记的账，子进程 wait 之后立刻累加，跟采样时机无关。
+ * 实测：同步跑一个烧 1.92 s CPU 的子进程，前后差值 1.92 s，误差 <1%。
+ * 代价是一次 readFileSync('/proc/self/stat')，几十微秒。
+ *
+ * 返回 null 表示平台拿不到（Windows），调用方按「没数据」处理，不要当 0。
+ */
+function childCpuTotalMs() {
+  if (process.platform !== 'linux' && process.platform !== 'android') return null;
+  try {
+    const st = fs.readFileSync('/proc/self/stat', 'utf8');
+    const close = st.lastIndexOf(')');
+    if (close < 0) return null;
+    // 去掉 "pid (comm) "，剩下的从 state 开始：0:state 1:ppid … 11:utime 12:stime 13:cutime 14:cstime
+    const f = st.slice(close + 2).split(' ');
+    const ticks = (Number(f[13]) || 0) + (Number(f[14]) || 0);
+    return (ticks / USER_HZ) * 1000;
+  } catch {
+    return null;
+  }
+}
+
 module.exports = {
   formatLag, start, stop, sample, snapshot, siblings, nodeCpuMs,
-  cpuMark, cpuSince, classify, childProcCpu };
+  cpuMark, cpuSince, classify, childProcCpu, childCpuTotalMs };
 

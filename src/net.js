@@ -157,7 +157,9 @@ const tunnelAgents = new Map();
 
 function tunnelAgent(proxy, u, timeout) {
   const port = u.port || 443;
-  const key = `${proxy.hostname}:${proxy.port}|${u.hostname}:${port}|${proxy.auth ? 'a' : '-'}`;
+  // 加协议维度：目前只有 https 会走这里，但万一将来 http over proxy 也复用这个
+  // 函数，缺了协议会把 http/https 的隧道混进同一个 agent（CONNECT 后还硬做 TLS）。
+  const key = `${u.protocol}|${proxy.hostname}:${proxy.port}|${u.hostname}:${port}|${proxy.auth ? 'a' : '-'}`;
   let agent = tunnelAgents.get(key);
   if (agent) return agent;
   agent = new https.Agent({

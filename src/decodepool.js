@@ -45,6 +45,19 @@ const stats = { ok: 0, fail: 0, timeout: 0, spawnError: null, workers: 0, want: 
 let shuttingDown = false; // 主动终止（进程退出/测试清理）时不要报错
 let started = false;      // 是否已经尝试过起线程
 let disabled = false;     // 起不来就永久关掉，不再重试
+
+/** 整体降级到主线程时的通知：chunkfetch 用它把解码预算从 900 收回到 300 */
+let poolDownCb = null;
+function onPoolDown(cb) {
+  poolDownCb = typeof cb === 'function' ? cb : null;
+}
+/** 只在「未降级 → 已降级」的边沿通知一次，避免重复触发回调 */
+function markDisabled(reason) {
+  if (disabled) return;
+  disabled = true;
+  if (reason) stats.spawnError = reason;
+  if (poolDownCb) { try { poolDownCb(); } catch { /* 通知失败不影响降级本身 */ } }
+}
 let workers = [];         // slot 列表
 let nextId = 1;
 
@@ -74,8 +87,7 @@ function start() {
   try {
     ({ Worker } = require('worker_threads'));
   } catch (e) {
-    disabled = true;
-    stats.spawnError = (e && e.message) || String(e);
+    markDisabled((e && e.message) || String(e));
     console.log(`  ⚠ 解码线程不可用（本机 Node 没有 worker_threads），解码留在主线程：${stats.spawnError}`);
     return;
   }
@@ -138,8 +150,7 @@ function spawnOne(Worker) {
     workers.push(slot);
     return true;
   } catch (e) {
-    disabled = true;
-    stats.spawnError = (e && e.message) || String(e);
+    markDisabled((e && e.message) || String(e));
     console.log(`  ⚠ 解码线程起不来（${stats.spawnError}），解码留在主线程`);
     return false;
   }
@@ -173,7 +184,7 @@ function scheduleRespawn() {
   if (workers.length >= stats.want) return;
   const maxAttempts = (envDelays() || RESPAWN_DELAYS).length;
   if (respawnAttempts >= maxAttempts) {
-    disabled = true;
+    markDisabled('连续重建失败');
     console.log(`  ⚠ 解码线程连续 ${maxAttempts} 次重建失败，本次运行改为在主线程解码`);
     return;
   }
@@ -182,7 +193,7 @@ function scheduleRespawn() {
   respawnTimer = setTimeout(() => {
     respawnTimer = null;
     if (shuttingDown || disabled || workers.length >= stats.want) return;
-    if (!CachedWorker) { try { ({ Worker: CachedWorker } = require('worker_threads')); } catch { disabled = true; return; } }
+    if (!CachedWorker) { try { ({ Worker: CachedWorker } = require('worker_threads')); } catch { markDisabled('worker_threads 不可用'); return; } }
     if (spawnOne(CachedWorker)) {
       stats.workers = workers.length;
       const s = workers[workers.length - 1];
@@ -563,7 +574,8 @@ function shutdown() {
 }
 
 module.exports = {
-  available, decodeVzip, decodeChunk, fetchChunk, snapshot, shutdown, workerHeap, takeWorkerGc, WORKER_FILE,
+  available, decodeVzip, decodeChunk, fetchChunk, snapshot, shutdown, workerHeap, takeWorkerGc, WORKER_FILE, onPoolDown,
+  __markDisabled: markDisabled,
   __respawnDelay: respawnDelay,
   /** 测试用：按「崩溃」路径丢掉一条线程（不带 dying 标记），验证自愈 */
   __testCrashOne() {

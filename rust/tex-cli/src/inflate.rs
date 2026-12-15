@@ -131,7 +131,11 @@ const DIST_EXTRA: [u8; 30] = [
     13, 13,
 ];
 
-fn fixed_trees() -> (Huff, Huff) {
+/// 固定 Huffman 表。码长是写死的合法值，Huff::new 正常不会失败；
+/// 但它返回的是 Result，这里顺手用 `?` 传播，而不是 unwrap —— 这个函数处理的是
+/// 网上下来的、可能被截断的压缩块，一个 panic 就会让 rust-tex 以 101 退出，
+/// 把整批纹理连同真正的错误一起带走。
+fn fixed_trees() -> Result<(Huff, Huff), String> {
     let mut lit = [0u8; 288];
     for (i, l) in lit.iter_mut().enumerate() {
         *l = if i < 144 {
@@ -145,7 +149,7 @@ fn fixed_trees() -> (Huff, Huff) {
         };
     }
     let dist = [5u8; 30];
-    (Huff::new(&lit).unwrap(), Huff::new(&dist).unwrap())
+    Ok((Huff::new(&lit)?, Huff::new(&dist)?))
 }
 
 fn build_dynamic(bits: &mut Bits) -> Result<(Huff, Huff), String> {
@@ -279,7 +283,7 @@ pub fn inflate(data: &[u8], max_out: usize) -> Result<Vec<u8>, String> {
                 out.extend_from_slice(chunk);
             }
             1 => {
-                let (lit, dist) = fixed_trees();
+                let (lit, dist) = fixed_trees()?;
                 inflate_block(&mut bits, &lit, &dist, &mut out, max_out)?;
             }
             2 => {

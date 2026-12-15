@@ -792,8 +792,8 @@ const DEC_LOG_BYTES = 64 * 1024 * 1024;
  * 再换解码器也榨不出几倍。所以「网络很快时手机发烫」这件事，只能靠别把
  * 解码预算打满来解 —— 让下载等一等，而不是让一个大核一直 100%。
  *
- * 0 = 不限速（要最快速度就设 0）。默认 300 ms/s ≈ 4 MB/s 的解压吞吐，
- * 下载期 node-main 大约三成，手机不会烫手。
+ * 0 = 不限速（要最快速度就设 0）。初始值 300 ms/s ≈ 4 MB/s（主线程解）；
+ * install() 在解码线程可用时会改成 900 ms/s（两条线程分摊），别只看这里的 300。
  */
 let decodeBudgetMs = 300;
 let paceOn = false; // 只有真正接管下载时才开始限速，测试与打包路径不受影响
@@ -1137,7 +1137,7 @@ function shouldFallback(e) {
 /**
  * 线程池重建后（用户改了 decodeThreads）重算默认预算。
  * 用户显式配了 decodeBudgetMs 就不动；没配时按「有没有池」给新默认值，
- * 否则改完线程数还是按旧池的 600 / 300 在跑。
+ * 否则改完线程数还是按旧池的 900 / 300 在跑。
  */
 function resetDefaultBudget() {
   if (readBudgetFromSettings() !== null) return decodeBudgetMs;
@@ -1205,6 +1205,18 @@ function install(client) {
   const fromEnv = process.env.WE_MPKG_DECODE_BUDGET;
   if (fromEnv !== undefined && fromEnv !== '') setDecodeBudget(fromEnv);
   paceOn = true;
+  // 解码线程整体降级到主线程时，把预算从 900 收回到 300：主线程解不该按两条线程的
+  // 额度烧，否则「线程起不来/连续崩」之后 UI 卡顿和发热会一起回来。
+  try {
+    require('./decodepool').onPoolDown(() => {
+      if (readBudgetFromSettings() !== null) return; // 用户显式配过就不动
+      const before = decodeBudgetMs;
+      resetDefaultBudget();
+      if (before !== decodeBudgetMs) {
+        console.log(`  解码限速：解码线程整体降级到主线程，预算 ${before} → ${decodeBudgetMs} ms/s`);
+      }
+    });
+  } catch { /* 降级通知注册不上也不影响下载 */ }
   // 「预算换算成多少 MB/s」按实测每 MB 的 CPU 成本算：解压成本变了这句提示才不会说谎
   const perMb = decStats.bytes > 0 ? decStats.offMs / (decStats.bytes / 1048576) : 52; // 没测过就按真机 VZstd 的 52 ms/MB 估
   console.log('  分块取数：已接管（自建收包，预分配 Buffer + 复用 zstd 解码器）'
