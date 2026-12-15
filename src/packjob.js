@@ -86,6 +86,16 @@ async function downloadWithEngine(itemId, opts = {}) {
   const token = steamjs.readToken();
   if (!token || !token.refreshToken) throw new Error(noLoginMessage());
   const outDir = path.join(config.DOWNLOAD_DIR, `js-${safeId}`);
+  // 空间预检只告警、不拦：manifest 里的字节数只是下载量，纹理转换后的产物更大，
+  // 拿它去硬性拒绝会误杀本来能成功的条目。这里只在余量明显不够时提前说一声，
+  // 免得用户下到一半才撞上 ENOSPC（那时候已经白下几百 MB）。
+  try {
+    const fsutil = require('./fsutil');
+    const free = fsutil.freeBytes(config.DOWNLOAD_DIR);
+    if (free !== null && free < 1024 * 1024 * 1024) {
+      onLog(`⚠ 存储余量偏低：下载目录只剩 ${fsutil.humanBytes(free)}，较大的条目可能下到一半失败`);
+    }
+  } catch { /* 读不到余量就不提示 */ }
   const client = await getSharedClient(onLog);
   try {
     const r = await steamjs.downloadItem({ id: safeId, outDir, refreshToken: token.refreshToken, client, onLog, onProgress, isCancelled: opts.isCancelled, isPaused: opts.isPaused });

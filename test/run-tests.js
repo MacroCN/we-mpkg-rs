@@ -5288,6 +5288,23 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     cf.__dropRecvPool();
   });
 
+  await testAsync('子进程 CPU：同步跑完的子进程也要记账（cutime，不依赖采样时机）', async () => {
+    // 这条守的是 3.2.30/3.2.31 诊断包里那个空白：rust-tex 走 execFileSync，
+    // 同步阻塞期间采样回调不会执行，等它跑起来子进程已经被回收，扫 /proc 永远扫不到。
+    const { childCpuTotalMs } = require('../src/threadstat');
+    if (process.platform !== 'linux' && process.platform !== 'android') {
+      assert.strictEqual(childCpuTotalMs(), null, '非 Linux 平台应当返回 null 而不是 0');
+      return;
+    }
+    const { execFileSync } = require('child_process');
+    const before = childCpuTotalMs();
+    assert.ok(typeof before === 'number', 'cutime 应当能读到数字');
+    execFileSync(process.execPath, ['-e', 'const t=Date.now(); while(Date.now()-t<250){Math.sqrt(2);}'], { stdio: 'ignore' });
+    const after = childCpuTotalMs();
+    // 250ms 忙等 + node 启动，增量至少 200ms
+    assert.ok(after - before >= 200, `同步子进程没记进账：增量 ${after - before} ms`);
+  });
+
   await testAsync('子进程 CPU：能识别自己的子进程，别人的不算', async () => {
     const { childProcCpu } = require('../src/threadstat');
     const { spawn } = require('child_process');
