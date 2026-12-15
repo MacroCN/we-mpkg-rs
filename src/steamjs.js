@@ -201,6 +201,13 @@ function invoke(obj, method, ...args) {
   });
 }
 
+/** 超时时间展示：整秒报「10 s」，非整秒保留毫秒（与连接日志的「超时 10 s」对齐） */
+function fmtTimeout(ms) {
+  const n = Number(ms);
+  if (Number.isFinite(n) && n >= 1000 && n % 1000 === 0) return `${n / 1000} s`;
+  return `${n} ms`;
+}
+
 function once(emitter, event, { timeoutMs = 30000, label = event } = {}) {
   return new Promise((resolve, reject) => {
     const cleanup = () => {
@@ -210,7 +217,7 @@ function once(emitter, event, { timeoutMs = 30000, label = event } = {}) {
     };
     const timer = setTimeout(() => {
       cleanup();
-      reject(new Error(`${label} 超时（${timeoutMs} ms）`));
+      reject(new Error(`${label} 超时（${fmtTimeout(timeoutMs)}）`));
     }, timeoutMs);
     const onEvent = (...a) => { cleanup(); resolve(a); };
     const onError = (err) => { cleanup(); reject(err); };
@@ -345,10 +352,17 @@ function connectTimeoutMs() {
 }
 
 /** 用 refresh token 连上 Steam */
-async function connect(refreshToken, { onLog = () => {} } = {}) {
+async function connect(refreshToken, { onLog = () => {}, createClient } = {}) {
   if (!refreshToken) throw new Error('还没有登录凭据，先执行: node bin/wempkg.js steamjs login');
-  const SteamUser = require('steam-user');
-  const client = new SteamUser(Object.assign({ autoRelogin: false, renewRefreshTokens: true }, proxyOptions()));
+  // 测试注入口：默认新建 steam-user 实例；用例传一个假 client，断言超时路径的清理行为，
+  // 不必真连 Steam。生产调用方从不传这个参数。
+  let client;
+  if (createClient) {
+    client = createClient();
+  } else {
+    const SteamUser = require('steam-user');
+    client = new SteamUser(Object.assign({ autoRelogin: false, renewRefreshTokens: true }, proxyOptions()));
+  }
   // Steam 会在连接期间轮换 refresh token（renewRefreshTokens: true）：新 token 只存在内存里，
   // 不落盘的话进程重启后还在用旧的，旧 token 被作废就表现为「隔一阵又要重新登录」
   client.on('refreshToken', (t) => {
@@ -359,7 +373,17 @@ async function connect(refreshToken, { onLog = () => {} } = {}) {
   onLog(`连接 Steam（超时 ${(timeoutMs / 1000).toFixed(0)} s）`);
   const loggedOn = once(client, 'loggedOn', { timeoutMs, label: '连接 Steam' });
   client.logOn({ refreshToken });
-  await loggedOn;
+  try {
+    await loggedOn;
+  } catch (e) {
+    // 超时（或握手期报错）时，这条连接还没交给任何调用方 —— packjob 的 sharedClient 尚未赋值，
+    // resetSharedClient() 拿不到它。不就地收掉的话：半开连接仍在后台握手，甚至稍后连上，
+    // 占着一条没人用的 CM 会话；而 once() 已把 'error' 监听摘掉，后续 socket 报错会被
+    // EventEmitter 抛成未捕获异常（crashguard 一分钟 3 次直接退出进程）。
+    try { client.logOff(); } catch { /* 未连上时 logOff 自己也可能抛 */ }
+    client.on('error', () => {}); // 挡住后续报错，直到 GC
+    throw e;
+  }
   try {
     if (typeof client.setPersona === 'function') client.setPersona(1); // 1 = EPersonaState.Online
   } catch { /* 无所谓 */ }
@@ -1083,4 +1107,5 @@ module.exports = {
   // 完整性校验对测试开放：逐块 sha / 块连续性 / verifiedOffsets 跳过这些边界
   // 都在 verifyDownloaded 里，不需要为测试单独开 verifyChunks 的口子
   verifyDownloaded,
+  __fmtTimeout: fmtTimeout,
 };

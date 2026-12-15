@@ -2379,6 +2379,51 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
     else process.env.WEMP_CONNECT_TIMEOUT_MS = keep;
   });
 
+  await testAsync('连接 Steam：超时/握手失败后，就地 logOff 并挡住后续 error', async () => {
+    const { EventEmitter } = require('events');
+    const steamjs = require('../src/steamjs');
+    const keep = process.env.WEMP_CONNECT_TIMEOUT_MS;
+    process.env.WEMP_CONNECT_TIMEOUT_MS = '3000'; // clamp 下限，保证即使走到超时也只要 3 秒
+
+    const calls = { logOn: 0, logOff: 0 };
+    let fake = null;
+    const boom = new Error('CM 握手失败（模拟）');
+    await assert.rejects(
+      steamjs.connect('fake-refresh-token', {
+        createClient: () => {
+          fake = new EventEmitter();
+          fake.steamID = null;
+          fake.logOn = () => { calls.logOn++; setImmediate(() => fake.emit('error', boom)); };
+          fake.logOff = () => { calls.logOff++; };
+          fake.setPersona = () => {};
+          return fake;
+        },
+        onLog: () => {},
+      }),
+      (e) => e === boom,
+    );
+
+    // 半开连接必须就地收掉：packjob.sharedClient 此刻还没赋值，resetSharedClient 拿不到它
+    assert.strictEqual(calls.logOn, 1, '应当恰好调用一次 logOn');
+    assert.strictEqual(calls.logOff, 1, '失败路径应当调用 logOff 释放连接');
+    // once() 已把临时 error 监听摘掉；这里补的空监听要挡住后续 socket 报错，
+    // 否则 EventEmitter 会抛成未捕获异常（crashguard 一分钟 3 次直接退出进程）
+    assert.ok(fake.listenerCount('error') >= 1, '失败后应当留下一个 error 兜底监听');
+
+    if (keep === undefined) delete process.env.WEMP_CONNECT_TIMEOUT_MS;
+    else process.env.WEMP_CONNECT_TIMEOUT_MS = keep;
+  });
+
+  test('连接超时文案：整秒报「10 s」，非整秒保留毫秒（与发版说明对齐）', () => {
+    const steamjs = require('../src/steamjs');
+    assert.strictEqual(steamjs.__fmtTimeout(10000), '10 s');
+    assert.strictEqual(steamjs.__fmtTimeout(30000), '30 s');
+    assert.strictEqual(steamjs.__fmtTimeout(180000), '180 s');
+    assert.strictEqual(steamjs.__fmtTimeout(500), '500 ms');
+    assert.strictEqual(steamjs.__fmtTimeout(1500), '1500 ms');
+    assert.strictEqual(steamjs.__fmtTimeout(0), '0 ms');
+  });
+
   test('activeEngine 固定 steamjs，旧的 WE_MPKG_ENGINE=steamcmd 不再生效', () => {
     const packjob = require('../src/packjob');
     const had = Object.prototype.hasOwnProperty.call(process.env, 'WE_MPKG_ENGINE');
@@ -5832,6 +5877,21 @@ test('saveToken replace：换账号不继承旧账号名', () => {
       assert.strictEqual(pool.snapshot().workers, before, '崩溃的线程应按退避补回来，而不是永久少一条');
     } finally {
       delete process.env.WE_MPKG_RESPAWN_MS;
+    }
+  });
+
+  test('解码线程整体降级只通知一次，重复降级不重复回调', () => {
+    const pool = require('../src/decodepool');
+    let hits = 0;
+    try {
+      pool.onPoolDown(() => { hits += 1; });
+      pool.__markDisabled('测试：第一次降级');
+      assert.strictEqual(hits, 1, '从可用到降级应当恰好通知一次');
+      pool.__markDisabled('测试：重复降级');
+      assert.strictEqual(hits, 1, '已经降级后不应重复通知');
+      pool.onPoolDown(null);
+    } finally {
+      pool.shutdown(); // 别把 disabled=true 留到后续用例
     }
   });
 
