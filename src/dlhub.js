@@ -496,6 +496,9 @@ function createHub(opts = {}) {
         // 子进程（rust-tex / ffmpeg）的 CPU：打包段真正的开销全在这里，而且不计入本进程的账。
         // 用 cutime 而不是扫 /proc：rust-tex 是 execFileSync 启动的，同步阻塞期间这个回调
         // 压根不会跑，等它跑起来子进程已被回收 —— 那一栏以前永远是空的。
+        // 口径提醒：cutime 是「进程级累计」，不按任务归属。MAX_CONCURRENT > 1 时多个并发
+        // 任务会各自拿旧基线减同一份增量，子进程 CPU 会被重复记、还可能记到没烧它的任务头上，
+        // 所以这一栏只作量级参考，不能按任务精确归因。
         try {
           const c = childCpuTotalMs();
           if (c != null && job.phaseChildAt != null) {

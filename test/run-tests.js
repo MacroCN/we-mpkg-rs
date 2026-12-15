@@ -5895,6 +5895,24 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     }
   });
 
+  test('解码线程降级不覆盖 env 显式预算', () => {
+    const chunkfetch = require('../src/chunkfetch');
+    const pool = require('../src/decodepool');
+    const had = Object.prototype.hasOwnProperty.call(process.env, 'WE_MPKG_DECODE_BUDGET');
+    const old = process.env.WE_MPKG_DECODE_BUDGET;
+    process.env.WE_MPKG_DECODE_BUDGET = '1200';
+    try {
+      chunkfetch.install({ downloadChunk() {} });
+      assert.strictEqual(chunkfetch.__paceState().budgetMs, 1200, 'env 预算应当生效');
+      pool.__markDisabled('测试：整体降级');
+      assert.strictEqual(chunkfetch.__paceState().budgetMs, 1200, 'env 显式预算不应被降级收回');
+    } finally {
+      if (had) process.env.WE_MPKG_DECODE_BUDGET = old;
+      else delete process.env.WE_MPKG_DECODE_BUDGET;
+      pool.shutdown();
+    }
+  });
+
   test('解码线程重建退避：5 s / 15 s / 45 s，之后不再重试', () => {
     const pool = require('../src/decodepool');
     assert.strictEqual(pool.__respawnDelay(1), 5000);

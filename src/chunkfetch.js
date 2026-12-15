@@ -1163,6 +1163,16 @@ function readBudgetFromSettings() {
   } catch { return null; }
 }
 
+/** 是否有显式预算配置（settings.json 或 WE_MPKG_DECODE_BUDGET）在管着预算；
+ * 有的话降级时就不自动改，尊重用户定死的值。env 无效（非数字/负数/空串）不算配置。 */
+function explicitBudgetConfigured() {
+  if (readBudgetFromSettings() !== null) return true;
+  const env = process.env.WE_MPKG_DECODE_BUDGET;
+  if (env === undefined || env === '') return false;
+  const n = Number(env);
+  return Number.isFinite(n) && n >= 0;
+}
+
 function install(client) {
   if (!client || client.__fastChunk) return client;
   if (typeof client.downloadChunk !== 'function') {
@@ -1209,7 +1219,7 @@ function install(client) {
   // 额度烧，否则「线程起不来/连续崩」之后 UI 卡顿和发热会一起回来。
   try {
     require('./decodepool').onPoolDown(() => {
-      if (readBudgetFromSettings() !== null) return; // 用户显式配过就不动
+      if (explicitBudgetConfigured()) return; // 用户显式配过（settings 或 env）就不动
       const before = decodeBudgetMs;
       resetDefaultBudget();
       if (before !== decodeBudgetMs) {
