@@ -317,6 +317,33 @@ async function passwordLogin({ user, pass, getCode, onLog = () => {}, onPrompt =
   return { refreshToken, accountName: session.accountName || user };
 }
 
+/**
+ * 连 Steam 的超时（毫秒）：默认 10 秒。
+ *
+ * 以前写死 30 秒。跨境线路卡住时，用户要盯着任务卡满半分钟才看到「连接 Steam 超时」——
+ * 而超时之后上层（packjob / videoplay）本来就会 resetSharedClient()，下一次重试用一条新线路，
+ * 所以早失败并不会让结果更糟，只会让重试提前开始。
+ *
+ * settings.json 的 steamConnectTimeoutMs 或环境变量 WEMP_CONNECT_TIMEOUT_MS 可覆盖（3~60 秒），
+ * 网络确实慢的环境可以自己放宽。
+ */
+function connectTimeoutMs() {
+  const pick = (v) => {
+    const n = Number(v);
+    return Number.isFinite(n) && n >= 3000 && n <= 60000 ? Math.round(n) : null;
+  };
+  const env = pick(process.env.WEMP_CONNECT_TIMEOUT_MS);
+  if (env) return env;
+  try {
+    const { config } = require('./config');
+    const file = require('path').join(config.CACHE_DIR, 'settings.json');
+    const j = JSON.parse(require('fs').readFileSync(file, 'utf8')) || {};
+    const fromSettings = pick(j.steamConnectTimeoutMs);
+    if (fromSettings) return fromSettings;
+  } catch { /* 没配、读不到都按默认走 */ }
+  return 10000;
+}
+
 /** 用 refresh token 连上 Steam */
 async function connect(refreshToken, { onLog = () => {} } = {}) {
   if (!refreshToken) throw new Error('还没有登录凭据，先执行: node bin/wempkg.js steamjs login');
@@ -327,7 +354,10 @@ async function connect(refreshToken, { onLog = () => {} } = {}) {
   client.on('refreshToken', (t) => {
     try { if (t) saveToken({ refreshToken: t }); } catch (e) { onLog(`⚠ 新 refresh token 落盘失败: ${e.message}`); }
   });
-  const loggedOn = once(client, 'loggedOn', { timeoutMs: 30000, label: '连接 Steam' });
+  // 10 秒而不是 30 秒：超时后上层会换一条新线路重试（见 packjob 的 resetSharedClient）
+  const timeoutMs = connectTimeoutMs();
+  onLog(`连接 Steam（超时 ${(timeoutMs / 1000).toFixed(0)} s）`);
+  const loggedOn = once(client, 'loggedOn', { timeoutMs, label: '连接 Steam' });
   client.logOn({ refreshToken });
   await loggedOn;
   try {
@@ -1041,7 +1071,7 @@ module.exports = {
   // depot_id=undefined → Steam 的 GetDepotDecryptionKey 直接回 Fail(EResult=2)，
   // 表现就是「分块重试：xxx 失败（Fail）」/「depot 密钥预热失败」。
   APP_ID, DEPOT_ID, TOKEN_FILE,
-  readToken, saveToken, clearToken,
+  readToken, saveToken, clearToken, connectTimeoutMs,
   qrLogin, passwordLogin, connect,
   createQrSession, awaitQrSession,
   createPasswordSession, finishSession,

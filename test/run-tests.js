@@ -2363,6 +2363,22 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
   });
 
   console.log('\n[17b] 下载引擎：只剩纯 JS（SteamCMD 已移除）');
+  test('连接 Steam：超时默认 10 秒，可覆盖且越界回退（以前写死 30 秒干等）', () => {
+    const steamjs = require('../src/steamjs');
+    const keep = process.env.WEMP_CONNECT_TIMEOUT_MS;
+    delete process.env.WEMP_CONNECT_TIMEOUT_MS;
+    assert.strictEqual(steamjs.connectTimeoutMs(), 10000, '默认应当是 10 秒');
+    process.env.WEMP_CONNECT_TIMEOUT_MS = '7000';
+    assert.strictEqual(steamjs.connectTimeoutMs(), 7000, '环境变量应当生效');
+    // 太短会把慢线路误杀，太长又回到干等，两头都要挡住
+    process.env.WEMP_CONNECT_TIMEOUT_MS = '500';
+    assert.strictEqual(steamjs.connectTimeoutMs(), 10000, '小于 3 秒应当回退默认');
+    process.env.WEMP_CONNECT_TIMEOUT_MS = '90000';
+    assert.strictEqual(steamjs.connectTimeoutMs(), 10000, '大于 60 秒应当回退默认');
+    if (keep === undefined) delete process.env.WEMP_CONNECT_TIMEOUT_MS;
+    else process.env.WEMP_CONNECT_TIMEOUT_MS = keep;
+  });
+
   test('activeEngine 固定 steamjs，旧的 WE_MPKG_ENGINE=steamcmd 不再生效', () => {
     const packjob = require('../src/packjob');
     const had = Object.prototype.hasOwnProperty.call(process.env, 'WE_MPKG_ENGINE');
