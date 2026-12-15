@@ -370,7 +370,7 @@ async function connect(refreshToken, { onLog = () => {}, createClient } = {}) {
   });
   // 10 秒而不是 30 秒：超时后上层会换一条新线路重试（见 packjob 的 resetSharedClient）
   const timeoutMs = connectTimeoutMs();
-  onLog(`连接 Steam（超时 ${(timeoutMs / 1000).toFixed(0)} s）`);
+  onLog(`连接 Steam（超时 ${fmtTimeout(timeoutMs)}）`);
   const loggedOn = once(client, 'loggedOn', { timeoutMs, label: '连接 Steam' });
   client.logOn({ refreshToken });
   try {
