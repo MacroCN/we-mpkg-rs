@@ -5672,6 +5672,58 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     cf.setDecodeBudget(keep);
   });
 
+  await testAsync('解码限速：等网络的墙钟不进 CPU 账（30 s 卡块不再罚睡）', async () => {
+    const cf = require('../src/chunkfetch');
+    // 旧口径是 ms.total + ms.net*0.15：一块卡住 30 s 会记成 52 + 4500 ms CPU，
+    // 然后按 900 ms/s 的预算罚睡 5 s —— 这正是下载吞吐被锁在 3.4~6.7 MB/s 的原因。
+    const cost = cf.__decodeCpuCost({ total: 52.1, net: { ms: 30000, copyMs: 0.4 } });
+    assert.ok(cost < 60, `扣费只该含真 CPU（52.5），实际 ${cost}`);
+    assert.ok(cf.__decodeCpuCost({ total: 52, net: { ms: 600000, copyMs: 0 } }) < 60,
+      '收包墙钟再长也不能进账');
+    // 连续 68 块、每块 52 ms、每块墙钟 275 ms（≈3.6 MB/s）：预算 900 ms/s 下一次都不该睡
+    const keep = cf.decodeStats().pace.budgetMs;
+    cf.__setPaceOn(true);
+    cf.setDecodeBudget(900);
+    let now = 0;
+    let slept = 0;
+    for (let i = 0; i < 68; i += 1) {
+      const w = cf.__bookCpu(cf.__decodeCpuCost({ total: 52, net: { ms: 275, copyMs: 0.4 } }), now);
+      slept += w;
+      now += 275 + w;
+    }
+    assert.strictEqual(slept, 0, `只扣真 CPU 时不该让出，实际 ${slept} ms`);
+    // 正常块其实两边都不睡；真正罚人的是「被网络卡住的块」，旧口径会把它记成 4.5 s 假 CPU。
+    // 诊断包里 15:15 那段（/api/browse 15.5 s、CDN 测速 30 s 超时）就是这种块的来源。
+    cf.setDecodeBudget(900);
+    const waitOld = cf.__bookCpu(52 + 30000 * 0.15, 0);
+    assert.ok(waitOld > 0, '旧口径在 30 s 卡块上必然罚睡（单次最多 1 s，paceDecode 会连睡 5 轮）');
+    cf.setDecodeBudget(900);
+    const waitNew = cf.__bookCpu(cf.__decodeCpuCost({ total: 52, net: { ms: 30000, copyMs: 0.4 } }), 0);
+    assert.strictEqual(waitNew, 0, '新口径在同样的卡块上不该罚睡');
+    cf.__setPaceOn(false);
+    cf.setDecodeBudget(keep);
+  });
+
+  await testAsync('解码限速：让出超过半个窗口时自动放宽预算', async () => {
+    const cf = require('../src/chunkfetch');
+    const keep = cf.decodeStats().pace.budgetMs;
+    cf.__setPaceOn(true);
+    cf.setDecodeBudget(900);
+    const st = cf.__paceStats;
+    st.waitedMs = 2000; st.waits = 2;
+    assert.strictEqual(cf.__paceSelfCheck(10), '', '让出没超过半个窗口时不该动预算');
+    // 诊断包里的原样数字：9.5 s 窗口让出 19.6 s
+    st.waitedMs = 19600; st.waits = 100;
+    const note = cf.__paceSelfCheck(9.5);
+    assert.ok(note.includes('1350'), `应当放宽到 1350，实际提示：${note}`);
+    assert.strictEqual(cf.decodeStats().pace.budgetMs, 1350, '预算要真的被放宽');
+    cf.setDecodeBudget(1800);
+    assert.ok(cf.__paceSelfCheck(9.5).includes('上限'), '到上限后只告警不再放大');
+    st.waitedMs = 0; st.waits = 0;
+    cf.__setPaceOn(false);
+    cf.setDecodeBudget(keep);
+  });
+
   await testAsync('线程归因：启动时就有的线程记作 v8，新建的才算自己的线程', async () => {
     const ts = require('../src/threadstat');
     ts.stop();
