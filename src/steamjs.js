@@ -436,25 +436,97 @@ function probeCmEndpoint(endpoint, timeoutMs) {
 }
 
 /**
- * 并发探测一批 CM 端点，按实测握手耗时升序返回可达列表，同时给出不可达端点。
- * steam-user 自己只在按负载排序的前 5 个里随机挑一个，单次连接超时 1s→2s 翻倍；
- * 慢线路或多数节点不通时，往往只来得及试 2 个就把总预算耗完了（3.2.34-beta.1 真机日志）。
- * 先在这一层并发测一遍：可达的留用并放宽握手超时，不可达的拉黑，不让 steam-user 随机抽中。
+ * 经 HTTP 代理探测单个 CM 端点：与 steam-user 走同一条 CONNECT + TLS 路径
+ * （@doctormckay/stdlib 的 getProxyAgent），成功返回耗时 ms，失败/超时返回 null。
+ * 配了代理（手动代理 / 安卓系统代理）时不能拿直连探测结果当依据，必须走代理测。
  */
-async function probeCmEndpoints(endpoints, { timeoutMs = 3000, probe } = {}) {
-  const list = Array.from(new Set((endpoints || []).map((e) => String(e || '')).filter(Boolean)));
-  const fn = typeof probe === 'function' ? probe : ((ep) => probeCmEndpoint(ep, timeoutMs));
-  const results = await Promise.all(list.map(async (ep) => {
-    let ms = null;
+function probeCmEndpointViaProxy(endpoint, proxyUrl, timeoutMs) {
+  return new Promise((resolve) => {
+    const ep = String(endpoint || '');
+    const idx = ep.lastIndexOf(':');
+    const host = idx > 0 ? ep.slice(0, idx) : ep;
+    const port = idx > 0 ? Number(ep.slice(idx + 1)) || 443 : 443;
+    let done = false;
+    let req = null;
+    let agent = null;
+    const t0 = Date.now();
+    const finish = (ms) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      try { if (req) req.destroy(); } catch { /* ignore */ }
+      try { if (agent) agent.destroy(); } catch { /* ignore */ }
+      resolve(ms);
+    };
+    // 定时器不能 unref：正在等这个 Promise，提前退出进程会把结果变成假成功
+    const timer = setTimeout(() => finish(null), timeoutMs);
     try {
-      const v = await fn(ep);
-      ms = Number.isFinite(v) ? v : null;
-    } catch { ms = null; }
-    return { endpoint: ep, ms };
-  }));
-  const ok = results.filter((r) => r.ms !== null).sort((a, b) => a.ms - b.ms);
-  const failed = results.filter((r) => r.ms === null).map((r) => r.endpoint);
-  return { ok, failed };
+      const { getProxyAgent } = require('@doctormckay/stdlib/http');
+      const https = require('https');
+      agent = getProxyAgent(true, proxyUrl, timeoutMs);
+      req = https.request({
+        host,
+        port,
+        path: '/',
+        method: 'GET',
+        agent,
+        servername: host,
+        rejectUnauthorized: false,
+        headers: { Connection: 'close' },
+      });
+      req.on('socket', (sock) => {
+        if (!sock) return;
+        if (sock.connecting === false) { finish(Date.now() - t0); return; }
+        if (typeof sock.once === 'function') {
+          sock.once('secureConnect', () => finish(Date.now() - t0));
+          sock.once('error', () => finish(null));
+        }
+      });
+      req.on('response', () => finish(Date.now() - t0));
+      req.on('error', () => finish(null));
+      req.end();
+    } catch { finish(null); }
+  });
+}
+
+/**
+ * 并发探测一批 CM 端点：只要有一个握手成功就立刻返回（其余端点一并拉黑，让 steam-user
+ * 只能用这个可达节点）；全部失败/超时返回 best=null。
+ *
+ * 为什么不等全部：总连接预算只有 10 秒，而 steam-user 自己只在按负载排序的前 5 个里随机
+ * 挑一个、单次连接超时 1s→2s 翻倍，慢线路/多数节点不通时往往只来得及试 2 个就耗完预算
+ * （3.2.34-beta.1 真机日志）。这里并发测一遍，首个可达的就能直接交给它，并按实测耗时放宽
+ * 单次握手超时。配了代理时走代理测（3.2.34-beta.2 真机日志：有代理时跳过了探测，又退回到
+ * steam-user 随机试错，1s/2s 超时下连不上）。
+ * @returns {Promise<{best: {endpoint: string, ms: number}|null, total: number, failed: string[]}>}
+ */
+async function probeCmEndpoints(endpoints, { timeoutMs = 3000, probe, proxy } = {}) {
+  const list = Array.from(new Set((endpoints || []).map((e) => String(e || '')).filter(Boolean)));
+  if (!list.length) return { best: null, total: 0, failed: [] };
+  const fn = typeof probe === 'function' ? probe
+    : (proxy
+      ? ((ep) => probeCmEndpointViaProxy(ep, proxy, timeoutMs))
+      : ((ep) => probeCmEndpoint(ep, timeoutMs)));
+  return new Promise((resolve) => {
+    let settled = false;
+    let pending = list.length;
+    const finish = (best) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      // 除了选中的那个，其余端点（含还没探完的）一律算作不可达，避免 steam-user 再随机抽中
+      const failed = best ? list.filter((ep) => ep !== best.endpoint) : list.slice();
+      resolve({ best, total: list.length, failed });
+    };
+    const timer = setTimeout(() => finish(null), timeoutMs);
+    for (const ep of list) {
+      Promise.resolve().then(() => fn(ep)).then((ms) => {
+        const v = Number.isFinite(ms) ? ms : null;
+        if (v !== null) finish({ endpoint: ep, ms: v });
+        else if (--pending === 0) finish(null);
+      }, () => { if (--pending === 0) finish(null); });
+    }
+  });
 }
 
 /** 用给定 client 完成一次 logOn 并等 loggedOn；失败就地清理，不留半开连接 */
@@ -502,8 +574,8 @@ async function logOnOnce(client, refreshToken, { timeoutMs, onLog }) {
  *
  * 先探一次 CM 列表，有 :443 的 websocket 节点就先只连这些（很多加速器只接管 443，
  * 默认的 27017–27025 端口会一直连不上）；443 阶段失败再退回全部节点。
- * 直连场景下（没配 HTTP 代理）会先并发探测一遍 443 节点：只把可达的留给 steam-user，
- * 不可达的拉黑，并按实测耗时放宽单次握手超时 —— 避免它随机抽中不通的节点、被 1s/2s
+ * 拿到 443 候选后会先并发探测一遍（配了 HTTP 代理就走代理测）：首个可达节点留给 steam-user，
+ * 其余拉黑，并按实测耗时放宽单次握手超时 —— 避免它随机抽中不通的节点、被 1s/2s
  * 的默认超时早早判死。全部不可达时直接跳过 443 阶段，日志写明原因。
  * 两段共用同一个总超时预算；都失败时报的仍是总超时，不把分段数字露给用户。
  */
@@ -525,32 +597,38 @@ async function connect(refreshToken, { onLog = () => {}, createClient, probeCm }
   if (n443 > 0) {
     onLog(`Steam CM 优先走 443 端口（候选 ${n443} 个）`);
     const endpoints = Array.isArray(first._wempkg443) ? first._wempkg443 : [];
-    // 配了 HTTP 代理时不走直连探测（流量经代理，直连测出来不准），保持原来的两段策略
     const canProbe = endpoints.length > 0
-      && !!(first._ttlCache && typeof first._ttlCache.add === 'function')
-      && !proxyOptions().httpProxy;
+      && !!(first._ttlCache && typeof first._ttlCache.add === 'function');
     if (canProbe) {
-      const probe = typeof probeCm === 'function' ? probeCm : probeCmEndpoints;
-      let res = { ok: [], failed: endpoints };
-      try { res = await probe(endpoints); } catch { res = { ok: [], failed: endpoints }; }
-      if (res && Array.isArray(res.ok) && res.ok.length) {
-        const best = res.ok[0];
-        onLog(`443 端口探测：${res.ok.length}/${endpoints.length} 个可达，最快 ${best.endpoint}（${best.ms} ms）`);
-        // 把不可达的写进 steam-user 的 CM 黑名单（键名与它内部 _ttlCache 的黑名单一致），
-        // 这样它按负载排序后只会在可达节点里挑
+      // 配了 HTTP 代理时经代理探测（与 steam-user 同一条 CONNECT + TLS 路径）；
+      // 不能像 beta.2 那样直接跳过探测，否则又退回 steam-user 默认 1s/2s 超时的随机试错。
+      const proxy = proxyOptions().httpProxy || '';
+      const via = proxy ? '（经代理）' : '';
+      const probe = typeof probeCm === 'function'
+        ? probeCm
+        : ((eps) => probeCmEndpoints(eps, proxy ? { proxy, timeoutMs: 3500 } : { timeoutMs: 3000 }));
+      let res = { best: null, total: endpoints.length, failed: endpoints };
+      try { res = await probe(endpoints); } catch { res = { best: null, total: endpoints.length, failed: endpoints }; }
+      if (res && res.best) {
+        const best = res.best;
+        onLog(`443 端口探测${via}：可达 ${best.endpoint}（${best.ms} ms），共 ${res.total || endpoints.length} 个候选`);
+        // 把其余端点写进 steam-user 的 CM 黑名单（键名与它内部 _ttlCache 的黑名单一致），
+        // 这样它按负载排序后只会挑中这个可达节点
         for (const ep of (res.failed || [])) {
           try { first._ttlCache.add(`CM_DQ_websockets_${ep}`, 1, 1000 * 60 * 2); } catch { /* ignore */ }
         }
-        // 单次握手超时按实测延迟放宽（steam-user 默认 1s 起步，慢线路会误杀可达节点）
+        // 单次握手超时按实测延迟放宽（steam-user 默认 1s 起步，慢线路/代理会误杀可达节点）
         try {
           first._connectTimeout = Math.min(6000, Math.max(2000, Math.round(best.ms * 2 + 500)));
         } catch { /* ignore */ }
         const remain = Math.max(1000, deadline - Date.now());
         phase1Budget = Math.max(1000, remain - 1000); // 留 1 秒给退回阶段
       } else {
-        onLog(`443 端口探测：${endpoints.length} 个节点全部不可达（加速器可能未接管 Steam CM 流量）`);
+        onLog(`443 端口探测${via}：${res.total || endpoints.length} 个节点全部不可达（加速器/代理可能未接管 Steam CM 流量）`);
         try443 = false;
       }
+    } else {
+      onLog('443 端口探测跳过：客户端不支持探测，按原分段策略尝试');
     }
   }
   if (try443) {
