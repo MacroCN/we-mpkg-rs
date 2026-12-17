@@ -2734,7 +2734,7 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
     }
   });
 
-  await testAsync('CM 443 探测：logOn 重建缓存后，_doConnection 前补回 DQ 黑名单与 CM 列表缓存', async () => {
+  await testAsync('CM 443 探测：logOn 重建缓存后，_doConnection 前补回 DQ 黑名单与 CM 列表缓存；重试仍钉在可达节点', async () => {
     const { EventEmitter } = require('events');
     const steamjs = require('../src/steamjs');
     const cfg = require('../src/config');
@@ -2756,16 +2756,26 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
           map: m,
           add(k, v, ttl) { m.set(k, { v, ttl }); },
           get(k) { return m.has(k) ? m.get(k).v : null; },
+          delete(k) { m.delete(k); },
         };
       };
       f._ttlCache = mkCache();
       f._apiRequest = async () => rawResp;
-      let seenKeys = null;
-      // 模拟真实 steam-user：_doConnection 先于 logOn 投递的 loggedOn，且 logOn 会先重建 _ttlCache
-      f._doConnection = () => { seenKeys = Array.from(f._ttlCache.map.keys()); };
+      const seen = [];
+      // 模拟真实 steam-user：_doConnection 先于 logOn 投递的 loggedOn；选点失败后它会把
+      // 抽中的节点写进 CM_DQ 黑名单，下一轮 _doConnection 再选一次
+      f._doConnection = () => {
+        seen.push({
+          keys: Array.from(f._ttlCache.map.keys()),
+          bestDq: f._ttlCache.get('CM_DQ_websockets_cmp2-b.steamserver.net:443'),
+        });
+      };
       f.logOn = () => {
         setImmediate(() => {
           f._ttlCache = mkCache(); // 等同 _initProperties(true)：黑名单和列表缓存全被清空
+          f._doConnection();
+          // 模拟首轮选中 cmp2-b 握手失败，steam-user 自己把它拉黑后再来一轮
+          f._ttlCache.add('CM_DQ_websockets_cmp2-b.steamserver.net:443', 1, 60 * 1000);
           f._doConnection();
           f.emit('loggedOn');
         });
@@ -2778,9 +2788,58 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
         probeCm: async () => ({ best: { endpoint: 'cmp2-b.steamserver.net:443', ms: 90 }, total: 2, failed: ['cmp1-a.steamserver.net:443'] }),
       });
       assert.strictEqual(out, f);
-      assert.ok(seenKeys && seenKeys.includes('CM_DQ_websockets_cmp1-a.steamserver.net:443'), '_doConnection 前要补回不可达节点的黑名单');
-      assert.ok(seenKeys.includes('API_GET_https://api.steampowered.com/ISteamDirectory/GetCMListForConnect/v0001/'), '_doConnection 前要补回 CM 列表缓存');
+      assert.strictEqual(seen.length, 2, '模拟了两轮选点');
+      assert.ok(seen[0].keys.includes('CM_DQ_websockets_cmp1-a.steamserver.net:443'), '_doConnection 前要补回不可达节点的黑名单');
+      assert.ok(seen[0].keys.includes('API_GET_https://api.steampowered.com/ISteamDirectory/GetCMListForConnect/v0001/'), '_doConnection 前要补回 CM 列表缓存');
+      assert.strictEqual(seen[1].bestDq, null, '可达节点上轮失败被拉黑后，下一轮选点前要摘掉，否则会触发全量重置退回随机抽');
+      assert.ok(seen[1].keys.includes('CM_DQ_websockets_cmp1-a.steamserver.net:443'), '其他节点仍保持拉黑');
+      assert.ok(seen[1].keys.includes('API_GET_https://api.steampowered.com/ISteamDirectory/GetCMListForConnect/v0001/'), '每轮选点前都补回列表缓存');
       assert.strictEqual(f._ttlCache.get('API_GET_https://api.steampowered.com/ISteamDirectory/GetCMListForConnect/v0001/'), rawResp, '缓存值要与探测拿到的原始响应一致');
+    } finally {
+      cfg.config.PROXY = oldProxy;
+      if (keep === undefined) delete process.env.WEMP_CONNECT_TIMEOUT_MS;
+      else process.env.WEMP_CONNECT_TIMEOUT_MS = keep;
+    }
+  });
+
+  await testAsync('CM 443 阶段用满预算后不再白跑回退阶段（总耗时不超过总超时）', async () => {
+    const { EventEmitter } = require('events');
+    const steamjs = require('../src/steamjs');
+    const cfg = require('../src/config');
+    const oldProxy = cfg.config.PROXY;
+    const keep = process.env.WEMP_CONNECT_TIMEOUT_MS;
+    cfg.config.PROXY = '';
+    process.env.WEMP_CONNECT_TIMEOUT_MS = '3000';
+    try {
+      const made = [];
+      const mkFake = () => {
+        const f = new EventEmitter();
+        f.steamID = null;
+        f.options = {};
+        f.logOnCount = 0;
+        f._ttlCache = { add: () => {}, get: () => null };
+        f._apiRequest = async () => ({ response: { serverlist: [
+          { endpoint: 'cmp1-a.steamserver.net:443', realm: 'steamglobal', type: 'websockets' },
+        ] } });
+        f.logOn = () => { f.logOnCount++; }; // 永不 loggedOn，等超时
+        f.logOff = () => {};
+        f.setPersona = () => {};
+        made.push(f);
+        return f;
+      };
+      const t0 = Date.now();
+      await assert.rejects(
+        steamjs.connect('fake-refresh-token', {
+          createClient: () => mkFake(),
+          onLog: () => {},
+          probeCm: async () => ({ best: { endpoint: 'cmp1-a.steamserver.net:443', ms: 100 }, total: 1, failed: [] }),
+        }),
+        (e) => e.message === '连接 Steam 超时（3 s）',
+      );
+      const elapsed = Date.now() - t0;
+      assert.strictEqual(made.length, 1, '预算已用尽就不该再创建回退连接');
+      assert.strictEqual(made[0].logOnCount, 1, '只尝试 443 阶段一次');
+      assert.ok(elapsed < 3400, `总耗时应贴近总超时（实际 ${elapsed} ms）`);
     } finally {
       cfg.config.PROXY = oldProxy;
       if (keep === undefined) delete process.env.WEMP_CONNECT_TIMEOUT_MS;

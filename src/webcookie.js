@@ -75,7 +75,7 @@ function clear() {
 }
 
 /** 建一条临时 CM 连接，只为了换 web cookie，拿到就断开 */
-async function fetchCookies(refreshToken) {
+async function fetchCookies(refreshToken, onLog = () => {}) {
   const SteamUser = require('steam-user');
   const steamjs = require('./steamjs');
   const TOTAL_MS = 30000;
@@ -110,20 +110,24 @@ async function fetchCookies(refreshToken) {
     renewRefreshTokens: false, // 不要轮换 refresh token，免得把下载用的凭据换掉
   }, proxyOptions()));
 
-  // 和下载连接同一套策略：有 :443 的 CM 节点就先走 443（很多加速器只接管 443），失败再退回
+  // 和下载连接同一套策略：有 :443 的 CM 节点就先走 443（很多加速器只接管 443），
+  // 经代理探测可达性并把其余节点拉黑；失败再退回全部节点
   const first = make();
-  let n443 = 0;
-  try { n443 = await steamjs.preferCmOn443(first); } catch { n443 = 0; }
-  if (n443 > 0) {
+  const proxy = proxyOptions().httpProxy || '';
+  let plan = { n443: 0, try443: false, budget: 0 };
+  try { plan = await steamjs.prepareCm443(first, { deadline, proxy, onLog }); } catch { plan = { n443: 0, try443: false, budget: 0 }; }
+  if (plan.try443) {
     const remain = Math.max(1000, deadline - Date.now());
-    const phase1 = Math.max(1000, Math.min(15000, Math.floor(remain * 0.5)));
+    const phase1 = plan.budget || Math.max(1000, Math.min(15000, Math.floor(remain * 0.5)));
     try {
       return await attempt(first, phase1);
     } catch (e) {
       if (Date.now() >= deadline - 1000) throw e;
     }
   }
-  return await attempt(n443 > 0 ? make() : first, Math.max(1000, deadline - Date.now()));
+  const fallbackMs = deadline - Date.now();
+  if (fallbackMs < 200) throw new Error('等待 webSession 超时（请检查加速器/代理）');
+  return await attempt(plan.n443 > 0 ? make() : first, Math.max(1000, fallbackMs));
 }
 
 let inflight = null;
@@ -195,7 +199,7 @@ async function getLoginCookie({ force = false, onLog = () => {}, allowFetch = tr
       // 等锁期间别的进程可能刚刷新完，再读一次缓存，避免重复 logOn
       const again = freshCache();
       if (again && !force) return again;
-      const r = await fetchCookies(token.refreshToken);
+      const r = await fetchCookies(token.refreshToken, onLog);
       const data = { cookie: r.cookie, steamId: r.steamId, accountName: token.accountName || null, at: Date.now() };
       writeCache(data);
       onLog(`✔ 已启用社区站登录态（${logsafe.account(data.accountName || data.steamId)}），内容范围跟随账号`);
