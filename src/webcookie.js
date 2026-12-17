@@ -30,23 +30,17 @@ const TOKEN_FILE = path.join(config.CACHE_DIR, 'steam-token.json');
 const LOCK_FILE = path.join(config.CACHE_DIR, 'webcookie.lock');
 const TTL_MS = Number(process.env.WE_MPKG_WEBSESSION_TTL_MS || 12 * 60 * 60 * 1000);
 const LOCK_STALE_MS = 120 * 1000;
-const LOCK_WAIT_MS = 20000;
+// 社区 cookie 刷新总超时 30 秒，下载建连等锁要能覆盖它一轮（以前 20 秒会在对方刷新到一半时提前失败）
+const LOCK_WAIT_MS = 35000;
 
 function proxyOptions() {
   // 手动代理优先；没填时跟随系统（安卓从 net.json 读，见 config.effectiveProxy）。
-  const raw = effectiveProxy();
-  if (!raw) return {};
-  try {
-    const u = new URL(/^\w+:\/\//.test(raw) ? raw : `http://${raw}`);
-    const opt = { proxy: `${u.protocol}//${u.host}` };
-    if (u.username) {
-      opt.proxyUsername = decodeURIComponent(u.username);
-      opt.proxyPassword = decodeURIComponent(u.password || '');
-    }
-    return opt;
-  } catch {
-    return {};
-  }
+  // SteamUser 只认 httpProxy（URL 字符串，带凭据时写在 URL 里，由它内部的 CONNECT agent 解析）。
+  // 这里以前写的是 steam-session 的字段名 proxy/proxyUsername/proxyPassword，steam-user 会
+  // 静默忽略，导致填了手动代理或跟随系统代理时，换社区站登录态的这条 CM 连接绕过代理直连。
+  // 与 steamjs.js 的 proxyOptions() 保持同一写法。
+  const proxy = effectiveProxy();
+  return proxy ? { httpProxy: proxy } : {};
 }
 
 function readToken() {
@@ -82,15 +76,14 @@ function clear() {
 }
 
 /** 建一条临时 CM 连接，只为了换 web cookie，拿到就断开 */
-function fetchCookies(refreshToken) {
+async function fetchCookies(refreshToken, onLog = () => {}) {
   const SteamUser = require('steam-user');
-  return new Promise((resolve, reject) => {
-    let settled = false;
-    const client = new SteamUser(Object.assign({
-      autoRelogin: false,
-      renewRefreshTokens: false, // 不要轮换 refresh token，免得把下载用的凭据换掉
-    }, proxyOptions()));
+  const steamjs = require('./steamjs');
+  const TOTAL_MS = 30000;
+  const deadline = Date.now() + TOTAL_MS;
 
+  const attempt = (client, timeoutMs) => new Promise((resolve, reject) => {
+    let settled = false;
     const finish = (err, data) => {
       if (settled) return;
       settled = true;
@@ -98,7 +91,7 @@ function fetchCookies(refreshToken) {
       try { client.logOff(); } catch { /* ignore */ }
       if (err) reject(err); else resolve(data);
     };
-    const timer = setTimeout(() => finish(new Error('等待 webSession 超时（请检查加速器/代理）')), 30000);
+    const timer = setTimeout(() => finish(new Error('等待 webSession 超时（请检查加速器/代理）')), timeoutMs);
 
     client.on('loggedOn', () => {
       try { client.webLogOn(); } catch (e) { finish(e); }
@@ -112,6 +105,30 @@ function fetchCookies(refreshToken) {
     client.on('error', (e) => finish(e));
     client.logOn({ refreshToken });
   });
+
+  const make = () => new SteamUser(Object.assign({
+    autoRelogin: false,
+    renewRefreshTokens: false, // 不要轮换 refresh token，免得把下载用的凭据换掉
+  }, proxyOptions()));
+
+  // 和下载连接同一套策略：有 :443 的 CM 节点就先走 443（很多加速器只接管 443），
+  // 经代理探测可达性并把其余节点拉黑；失败再退回全部节点
+  const first = make();
+  const proxy = proxyOptions().httpProxy || '';
+  let plan = { n443: 0, try443: false, budget: 0 };
+  try { plan = await steamjs.prepareCm443(first, { deadline, proxy, onLog }); } catch { plan = { n443: 0, try443: false, budget: 0 }; }
+  if (plan.try443) {
+    const remain = Math.max(1000, deadline - Date.now());
+    const phase1 = plan.budget || Math.max(1000, Math.min(15000, Math.floor(remain * 0.5)));
+    try {
+      return await attempt(first, phase1);
+    } catch (e) {
+      if (Date.now() >= deadline - 1000) throw e;
+    }
+  }
+  const fallbackMs = deadline - Date.now();
+  if (fallbackMs < 200) throw new Error('等待 webSession 超时（请检查加速器/代理）');
+  return await attempt(plan.n443 > 0 ? make() : first, Math.max(1000, fallbackMs));
 }
 
 let inflight = null;
@@ -125,9 +142,19 @@ function sleep(ms) {
  * 两边同时用同一个 refresh token logOn 会触发 LogonSessionReplaced，下载中心的
  * CM 连接随后收到 403。锁文件放在共享的 .cache 下，拿不到就等，超时则退回缓存/匿名。
  */
-async function acquireLoginLock(onLog) {
+/** 锁文件内容格式：<pid>-<时间戳>-<随机串>；旧版本也是同样前缀，缺 pid 返回 0 */
+function lockOwnerPid(raw) {
+  const m = String(raw || '').trim().match(/^(\d+)-/);
+  return m ? Number(m[1]) : 0;
+}
+
+function pidAlive(pid) {
+  try { process.kill(pid, 0); return true; } catch (e) { return !(e && e.code === 'ESRCH'); }
+}
+
+async function acquireLoginLock(onLog, { waitMs = LOCK_WAIT_MS } = {}) {
   const token = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-  const deadline = Date.now() + LOCK_WAIT_MS;
+  const deadline = Date.now() + waitMs;
   for (;;) {
     try {
       const fd = fs.openSync(LOCK_FILE, 'wx');
@@ -140,9 +167,18 @@ async function acquireLoginLock(onLog) {
       }
       try {
         const st = fs.statSync(LOCK_FILE);
-        if (Date.now() - st.mtimeMs > LOCK_STALE_MS) {
-          // 上次进程被杀留下的锁：超过 2 分钟直接清掉重试
-          fs.rmSync(LOCK_FILE, { force: true });
+        let ownerDead = false;
+        try {
+          const ownerPid = lockOwnerPid(fs.readFileSync(LOCK_FILE, 'utf8'));
+          // 上次进程被系统杀掉时锁文件会留在盘上：以前只看 mtime 要等 2 分钟，
+          // 这期间新进程的下载/预览建连都会等锁 20 秒后失败（诊断包 d2 任务）。
+          if (ownerPid && ownerPid !== process.pid && !pidAlive(ownerPid)) ownerDead = true;
+        } catch (re) {
+          if (re && re.code === 'ENOENT') continue; // 锁文件刚好被删，下一轮重试
+        }
+        if (ownerDead || Date.now() - st.mtimeMs > LOCK_STALE_MS) {
+          // 持有者进程已经不存在，或锁文件超过 2 分钟：清掉重试
+          try { fs.rmSync(LOCK_FILE, { force: true }); } catch { /* ignore */ }
           continue;
         }
       } catch { /* 文件刚好被删除，下一轮重试 */ }
@@ -183,7 +219,7 @@ async function getLoginCookie({ force = false, onLog = () => {}, allowFetch = tr
       // 等锁期间别的进程可能刚刷新完，再读一次缓存，避免重复 logOn
       const again = freshCache();
       if (again && !force) return again;
-      const r = await fetchCookies(token.refreshToken);
+      const r = await fetchCookies(token.refreshToken, onLog);
       const data = { cookie: r.cookie, steamId: r.steamId, accountName: token.accountName || null, at: Date.now() };
       writeCache(data);
       onLog(`✔ 已启用社区站登录态（${logsafe.account(data.accountName || data.steamId)}），内容范围跟随账号`);
@@ -226,6 +262,9 @@ module.exports = {
   steamIdFromCookie,
   acquireLoginLock,
   releaseLoginLock,
+  lockOwnerPid,
+  LOCK_FILE,
   COOKIE_FILE,
   TTL_MS,
+  __proxyOptions: proxyOptions,
 };
