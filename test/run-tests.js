@@ -2384,18 +2384,18 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
   });
 
   console.log('\n[17b] 下载引擎：只剩纯 JS（SteamCMD 已移除）');
-  test('连接 Steam：超时默认 10 秒，可覆盖且越界回退（以前写死 30 秒干等）', () => {
+  test('连接 Steam：超时默认 15 秒，可覆盖且越界回退（beta.5 起从 10 秒放宽）', () => {
     const steamjs = require('../src/steamjs');
     const keep = process.env.WEMP_CONNECT_TIMEOUT_MS;
     delete process.env.WEMP_CONNECT_TIMEOUT_MS;
-    assert.strictEqual(steamjs.connectTimeoutMs(), 10000, '默认应当是 10 秒');
+    assert.strictEqual(steamjs.connectTimeoutMs(), 15000, '默认应当是 15 秒');
     process.env.WEMP_CONNECT_TIMEOUT_MS = '7000';
     assert.strictEqual(steamjs.connectTimeoutMs(), 7000, '环境变量应当生效');
     // 太短会把慢线路误杀，太长又回到干等，两头都要挡住
     process.env.WEMP_CONNECT_TIMEOUT_MS = '500';
-    assert.strictEqual(steamjs.connectTimeoutMs(), 10000, '小于 3 秒应当回退默认');
+    assert.strictEqual(steamjs.connectTimeoutMs(), 15000, '小于 3 秒应当回退默认');
     process.env.WEMP_CONNECT_TIMEOUT_MS = '90000';
-    assert.strictEqual(steamjs.connectTimeoutMs(), 10000, '大于 60 秒应当回退默认');
+    assert.strictEqual(steamjs.connectTimeoutMs(), 15000, '大于 60 秒应当回退默认');
     if (keep === undefined) delete process.env.WEMP_CONNECT_TIMEOUT_MS;
     else process.env.WEMP_CONNECT_TIMEOUT_MS = keep;
   });
@@ -2727,6 +2727,60 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
       assert.ok(dq.includes('CM_DQ_websockets_cmp2-b.steamserver.net:443'), '经代理探测出的其余端点也要拉黑');
       assert.ok(logs.some((m) => m.includes('443 端口探测（经代理）：可达 cmp1-a.steamserver.net:443（60 ms）')), '日志要说明是经代理探测');
       assert.ok(!logs.some((m) => m.includes('探测跳过')), '配了代理也不能跳过探测');
+    } finally {
+      cfg.config.PROXY = oldProxy;
+      if (keep === undefined) delete process.env.WEMP_CONNECT_TIMEOUT_MS;
+      else process.env.WEMP_CONNECT_TIMEOUT_MS = keep;
+    }
+  });
+
+  await testAsync('CM 443 探测：logOn 重建缓存后，_doConnection 前补回 DQ 黑名单与 CM 列表缓存', async () => {
+    const { EventEmitter } = require('events');
+    const steamjs = require('../src/steamjs');
+    const cfg = require('../src/config');
+    const oldProxy = cfg.config.PROXY;
+    const keep = process.env.WEMP_CONNECT_TIMEOUT_MS;
+    cfg.config.PROXY = '';
+    process.env.WEMP_CONNECT_TIMEOUT_MS = '3000';
+    try {
+      const rawResp = { response: { serverlist: [
+        { endpoint: 'cmp1-a.steamserver.net:443', realm: 'steamglobal', type: 'websockets' },
+        { endpoint: 'cmp2-b.steamserver.net:443', realm: 'steamglobal', type: 'websockets' },
+      ] } };
+      const f = new EventEmitter();
+      f.steamID = null;
+      f.options = {};
+      const mkCache = () => {
+        const m = new Map();
+        return {
+          map: m,
+          add(k, v, ttl) { m.set(k, { v, ttl }); },
+          get(k) { return m.has(k) ? m.get(k).v : null; },
+        };
+      };
+      f._ttlCache = mkCache();
+      f._apiRequest = async () => rawResp;
+      let seenKeys = null;
+      // 模拟真实 steam-user：_doConnection 先于 logOn 投递的 loggedOn，且 logOn 会先重建 _ttlCache
+      f._doConnection = () => { seenKeys = Array.from(f._ttlCache.map.keys()); };
+      f.logOn = () => {
+        setImmediate(() => {
+          f._ttlCache = mkCache(); // 等同 _initProperties(true)：黑名单和列表缓存全被清空
+          f._doConnection();
+          f.emit('loggedOn');
+        });
+      };
+      f.logOff = () => {};
+      f.setPersona = () => {};
+      const out = await steamjs.connect('fake-refresh-token', {
+        createClient: () => f,
+        onLog: () => {},
+        probeCm: async () => ({ best: { endpoint: 'cmp2-b.steamserver.net:443', ms: 90 }, total: 2, failed: ['cmp1-a.steamserver.net:443'] }),
+      });
+      assert.strictEqual(out, f);
+      assert.ok(seenKeys && seenKeys.includes('CM_DQ_websockets_cmp1-a.steamserver.net:443'), '_doConnection 前要补回不可达节点的黑名单');
+      assert.ok(seenKeys.includes('API_GET_https://api.steampowered.com/ISteamDirectory/GetCMListForConnect/v0001/'), '_doConnection 前要补回 CM 列表缓存');
+      assert.strictEqual(f._ttlCache.get('API_GET_https://api.steampowered.com/ISteamDirectory/GetCMListForConnect/v0001/'), rawResp, '缓存值要与探测拿到的原始响应一致');
     } finally {
       cfg.config.PROXY = oldProxy;
       if (keep === undefined) delete process.env.WEMP_CONNECT_TIMEOUT_MS;
