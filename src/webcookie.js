@@ -30,7 +30,8 @@ const TOKEN_FILE = path.join(config.CACHE_DIR, 'steam-token.json');
 const LOCK_FILE = path.join(config.CACHE_DIR, 'webcookie.lock');
 const TTL_MS = Number(process.env.WE_MPKG_WEBSESSION_TTL_MS || 12 * 60 * 60 * 1000);
 const LOCK_STALE_MS = 120 * 1000;
-const LOCK_WAIT_MS = 20000;
+// 社区 cookie 刷新总超时 30 秒，下载建连等锁要能覆盖它一轮（以前 20 秒会在对方刷新到一半时提前失败）
+const LOCK_WAIT_MS = 35000;
 
 function proxyOptions() {
   // 手动代理优先；没填时跟随系统（安卓从 net.json 读，见 config.effectiveProxy）。
@@ -141,9 +142,19 @@ function sleep(ms) {
  * 两边同时用同一个 refresh token logOn 会触发 LogonSessionReplaced，下载中心的
  * CM 连接随后收到 403。锁文件放在共享的 .cache 下，拿不到就等，超时则退回缓存/匿名。
  */
-async function acquireLoginLock(onLog) {
+/** 锁文件内容格式：<pid>-<时间戳>-<随机串>；旧版本也是同样前缀，缺 pid 返回 0 */
+function lockOwnerPid(raw) {
+  const m = String(raw || '').trim().match(/^(\d+)-/);
+  return m ? Number(m[1]) : 0;
+}
+
+function pidAlive(pid) {
+  try { process.kill(pid, 0); return true; } catch (e) { return !(e && e.code === 'ESRCH'); }
+}
+
+async function acquireLoginLock(onLog, { waitMs = LOCK_WAIT_MS } = {}) {
   const token = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-  const deadline = Date.now() + LOCK_WAIT_MS;
+  const deadline = Date.now() + waitMs;
   for (;;) {
     try {
       const fd = fs.openSync(LOCK_FILE, 'wx');
@@ -156,9 +167,18 @@ async function acquireLoginLock(onLog) {
       }
       try {
         const st = fs.statSync(LOCK_FILE);
-        if (Date.now() - st.mtimeMs > LOCK_STALE_MS) {
-          // 上次进程被杀留下的锁：超过 2 分钟直接清掉重试
-          fs.rmSync(LOCK_FILE, { force: true });
+        let ownerDead = false;
+        try {
+          const ownerPid = lockOwnerPid(fs.readFileSync(LOCK_FILE, 'utf8'));
+          // 上次进程被系统杀掉时锁文件会留在盘上：以前只看 mtime 要等 2 分钟，
+          // 这期间新进程的下载/预览建连都会等锁 20 秒后失败（诊断包 d2 任务）。
+          if (ownerPid && ownerPid !== process.pid && !pidAlive(ownerPid)) ownerDead = true;
+        } catch (re) {
+          if (re && re.code === 'ENOENT') continue; // 锁文件刚好被删，下一轮重试
+        }
+        if (ownerDead || Date.now() - st.mtimeMs > LOCK_STALE_MS) {
+          // 持有者进程已经不存在，或锁文件超过 2 分钟：清掉重试
+          try { fs.rmSync(LOCK_FILE, { force: true }); } catch { /* ignore */ }
           continue;
         }
       } catch { /* 文件刚好被删除，下一轮重试 */ }
@@ -242,6 +262,8 @@ module.exports = {
   steamIdFromCookie,
   acquireLoginLock,
   releaseLoginLock,
+  lockOwnerPid,
+  LOCK_FILE,
   COOKIE_FILE,
   TTL_MS,
   __proxyOptions: proxyOptions,

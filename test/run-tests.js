@@ -2802,6 +2802,32 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
     }
   });
 
+  await testAsync('登录锁：持有者进程已死（应用被杀重启）时立刻清掉旧锁，不再等 2 分钟/20 秒', async () => {
+    const fs = require('fs');
+    const { spawnSync } = require('child_process');
+    const wc = require('../src/webcookie');
+    assert.strictEqual(wc.lockOwnerPid('12345-1700000000-abcd'), 12345);
+    assert.strictEqual(wc.lockOwnerPid(''), 0);
+    const lockPath = wc.LOCK_FILE;
+    let backup = null;
+    try { backup = fs.readFileSync(lockPath, 'utf8'); } catch { /* 没有旧锁 */ }
+    try {
+      const r = spawnSync(process.execPath, ['-e', '']);
+      const deadPid = r && r.pid ? r.pid : 99999999;
+      fs.mkdirSync(require('path').dirname(lockPath), { recursive: true });
+      fs.writeFileSync(lockPath, `${deadPid}-${Date.now()}-dead`);
+      const t0 = Date.now();
+      const tok = await wc.acquireLoginLock(() => {}, { waitMs: 400 });
+      const elapsed = Date.now() - t0;
+      assert.ok(tok, '应立刻清掉死进程留下的锁并拿到新锁');
+      assert.ok(elapsed < 400, `不应等到 waitMs 超时（实际 ${elapsed} ms）`);
+      wc.releaseLoginLock(tok);
+    } finally {
+      try { fs.rmSync(lockPath, { force: true }); } catch { /* ignore */ }
+      if (backup !== null) { try { fs.writeFileSync(lockPath, backup); } catch { /* ignore */ } }
+    }
+  });
+
   await testAsync('CM 443 阶段用满预算后不再白跑回退阶段（总耗时不超过总超时）', async () => {
     const { EventEmitter } = require('events');
     const steamjs = require('../src/steamjs');
