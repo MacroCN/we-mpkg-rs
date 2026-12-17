@@ -511,6 +511,27 @@ test('缓存状态与账号一致性', () => {
   }
 });
 
+test('社区站登录态连接：代理选项必须用 SteamUser 认的 httpProxy 字段', () => {
+  const wc = require('../src/webcookie');
+  const cfg = require('../src/config');
+  const old = cfg.config.PROXY;
+  try {
+    cfg.config.PROXY = 'http://user:pass@127.0.0.1:7890';
+    const opt = wc.__proxyOptions();
+    assert.deepStrictEqual(opt, { httpProxy: 'http://user:pass@127.0.0.1:7890' },
+      '凭据留在 URL 里，由 SteamUser 内部的 CONNECT agent 解析');
+    assert.strictEqual(opt.proxy, undefined, '不能再用 steam-session 的字段名（steam-user 会静默忽略）');
+    assert.strictEqual(opt.proxyUsername, undefined);
+    assert.strictEqual(opt.proxyPassword, undefined);
+
+    cfg.config.PROXY = '127.0.0.1:7891';
+    assert.deepStrictEqual(wc.__proxyOptions(), { httpProxy: '127.0.0.1:7891' },
+      '不带协议的地址原样传给 SteamUser，它会自己补 http://');
+  } finally {
+    cfg.config.PROXY = old;
+  }
+});
+
 // ---- 官方筛选语义：组内「或」、组间「与」、空组不过滤 ----
 test('筛选分组：空组 = 不过滤', () => {
   const r = workshop.expandTagGroups([]);

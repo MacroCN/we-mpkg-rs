@@ -34,19 +34,12 @@ const LOCK_WAIT_MS = 20000;
 
 function proxyOptions() {
   // 手动代理优先；没填时跟随系统（安卓从 net.json 读，见 config.effectiveProxy）。
-  const raw = effectiveProxy();
-  if (!raw) return {};
-  try {
-    const u = new URL(/^\w+:\/\//.test(raw) ? raw : `http://${raw}`);
-    const opt = { proxy: `${u.protocol}//${u.host}` };
-    if (u.username) {
-      opt.proxyUsername = decodeURIComponent(u.username);
-      opt.proxyPassword = decodeURIComponent(u.password || '');
-    }
-    return opt;
-  } catch {
-    return {};
-  }
+  // SteamUser 只认 httpProxy（URL 字符串，带凭据时写在 URL 里，由它内部的 CONNECT agent 解析）。
+  // 这里以前写的是 steam-session 的字段名 proxy/proxyUsername/proxyPassword，steam-user 会
+  // 静默忽略，导致填了手动代理或跟随系统代理时，换社区站登录态的这条 CM 连接绕过代理直连。
+  // 与 steamjs.js 的 proxyOptions() 保持同一写法。
+  const proxy = effectiveProxy();
+  return proxy ? { httpProxy: proxy } : {};
 }
 
 function readToken() {
@@ -247,4 +240,5 @@ module.exports = {
   releaseLoginLock,
   COOKIE_FILE,
   TTL_MS,
+  __proxyOptions: proxyOptions,
 };

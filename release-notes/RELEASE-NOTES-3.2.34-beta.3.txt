@@ -1,0 +1,20 @@
+we-mpkg-rs 3.2.34-beta.3（测试版）
+
+在 3.2.34-beta.2 基础上补修一处代理配置不生效的问题。
+
+修复：社区站登录态的 CM 连接在配置代理时绕过代理
+- 换取社区站登录 cookie 的临时 SteamUser 连接，代理参数以前按 steam-session 的字段名传
+  （proxy / proxyUsername / proxyPassword），而 SteamUser 只认 httpProxy，未知字段会被
+  静默忽略，等于没传。
+- 影响范围：仅「手动填写了代理」或安卓「跟随系统代理」时触发。登录、下载的 CM 连接走的是
+  另一处正确的 httpProxy 选项，所以不受影响；唯独换取社区站登录态的这条连接直连。
+  直连 Steam 不通时，首次进工坊会先等最长 30 秒再退回匿名范围，且之后每次浏览都会再试；
+  直连能通时也会绕过代理。加速器的 VPN 模式（不走 HTTP 代理）不受此改动影响。
+- 修复：与 steamjs.js 保持一致，返回 { httpProxy: 代理 URL }；带凭据时凭据留在 URL 里，
+  由 SteamUser 内部的 CONNECT agent 解析。
+
+验证
+- 回归 357 通过 / 0 失败 / 1 跳过；tsc --noEmit 0 错。
+- 新增用例：webcookie 代理选项必须是 httpProxy、带凭据时不拆字段、不带协议的地址原样透传。
+
+这一版是测试版，供应用内 Beta 通道升级验证。
