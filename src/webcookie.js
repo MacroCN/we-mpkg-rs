@@ -82,15 +82,14 @@ function clear() {
 }
 
 /** 建一条临时 CM 连接，只为了换 web cookie，拿到就断开 */
-function fetchCookies(refreshToken) {
+async function fetchCookies(refreshToken) {
   const SteamUser = require('steam-user');
-  return new Promise((resolve, reject) => {
-    let settled = false;
-    const client = new SteamUser(Object.assign({
-      autoRelogin: false,
-      renewRefreshTokens: false, // 不要轮换 refresh token，免得把下载用的凭据换掉
-    }, proxyOptions()));
+  const steamjs = require('./steamjs');
+  const TOTAL_MS = 30000;
+  const deadline = Date.now() + TOTAL_MS;
 
+  const attempt = (client, timeoutMs) => new Promise((resolve, reject) => {
+    let settled = false;
     const finish = (err, data) => {
       if (settled) return;
       settled = true;
@@ -98,7 +97,7 @@ function fetchCookies(refreshToken) {
       try { client.logOff(); } catch { /* ignore */ }
       if (err) reject(err); else resolve(data);
     };
-    const timer = setTimeout(() => finish(new Error('等待 webSession 超时（请检查加速器/代理）')), 30000);
+    const timer = setTimeout(() => finish(new Error('等待 webSession 超时（请检查加速器/代理）')), timeoutMs);
 
     client.on('loggedOn', () => {
       try { client.webLogOn(); } catch (e) { finish(e); }
@@ -112,6 +111,26 @@ function fetchCookies(refreshToken) {
     client.on('error', (e) => finish(e));
     client.logOn({ refreshToken });
   });
+
+  const make = () => new SteamUser(Object.assign({
+    autoRelogin: false,
+    renewRefreshTokens: false, // 不要轮换 refresh token，免得把下载用的凭据换掉
+  }, proxyOptions()));
+
+  // 和下载连接同一套策略：有 :443 的 CM 节点就先走 443（很多加速器只接管 443），失败再退回
+  const first = make();
+  let n443 = 0;
+  try { n443 = await steamjs.preferCmOn443(first); } catch { n443 = 0; }
+  if (n443 > 0) {
+    const remain = Math.max(1000, deadline - Date.now());
+    const phase1 = Math.max(1000, Math.min(15000, Math.floor(remain * 0.5)));
+    try {
+      return await attempt(first, phase1);
+    } catch (e) {
+      if (Date.now() >= deadline - 1000) throw e;
+    }
+  }
+  return await attempt(n443 > 0 ? make() : first, Math.max(1000, deadline - Date.now()));
 }
 
 let inflight = null;

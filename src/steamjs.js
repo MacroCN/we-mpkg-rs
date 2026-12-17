@@ -351,26 +351,60 @@ function connectTimeoutMs() {
   return 10000;
 }
 
-/** 用 refresh token 连上 Steam */
-async function connect(refreshToken, { onLog = () => {}, createClient } = {}) {
-  if (!refreshToken) throw new Error('还没有登录凭据，先执行: node bin/wempkg.js steamjs login');
-  // 测试注入口：默认新建 steam-user 实例；用例传一个假 client，断言超时路径的清理行为，
-  // 不必真连 Steam。生产调用方从不传这个参数。
-  let client;
-  if (createClient) {
-    client = createClient();
-  } else {
-    const SteamUser = require('steam-user');
-    client = new SteamUser(Object.assign({ autoRelogin: false, renewRefreshTokens: true }, proxyOptions()));
+/** 建一个 steam-user 实例；prefer443 时打开 webCompatibilityMode（CM 只挑 websockets 且端口 :443） */
+function createSteamClient(prefer443) {
+  const SteamUser = require('steam-user');
+  const opts = Object.assign({ autoRelogin: false, renewRefreshTokens: true }, proxyOptions());
+  if (prefer443) opts.webCompatibilityMode = true;
+  return new SteamUser(opts);
+}
+
+/**
+ * 取一次 websocket 类型的 CM 列表（steamglobal）。
+ * 走 steam-user 自己的 _apiRequest，查询串与它 _doConnection 里的一致：结果会进它 5 分钟的
+ * TTL 缓存，紧接着的 logOn 直接复用，不多一次网络请求。
+ */
+async function listWebsocketCm(client) {
+  try {
+    if (!client || typeof client._apiRequest !== 'function') return [];
+    const res = await client._apiRequest('GET', 'ISteamDirectory', 'GetCMListForConnect', 1,
+      { format: 'vdf', cellid: '0', cmtype: 'websockets' }, 300);
+    const raw = (res && res.response && res.response.serverlist) || [];
+    const arr = Array.isArray(raw) ? raw : Object.keys(raw).map((k) => raw[k]);
+    return arr.filter((s) => s && s.realm === 'steamglobal' && s.type === 'websockets');
+  } catch { return []; }
+}
+
+/**
+ * 有 :443 的 websocket CM 节点时，给 client 打开 webCompatibilityMode，让登录走 443。
+ * 不少加速器只接管 443（商店/社区那类），而 steam-user 默认挑的 CM 在 27017–27025 端口，
+ * 那些端口不被加速就会一直超时（表现：扫码登录正常，下载报「连接 Steam 超时」）。
+ * 探测本身限时（默认 2.5 秒）：拿不到列表、超时都按「没开」处理，不能把连接预算耗在探测上。
+ * @returns {Promise<number>} 443 候选数量（0 = 未开启）
+ */
+async function preferCmOn443(client, { timeoutMs = 2500 } = {}) {
+  let timer = null;
+  const list = await Promise.race([
+    listWebsocketCm(client),
+    new Promise((resolve) => { timer = setTimeout(() => resolve(null), timeoutMs); }),
+  ]);
+  if (timer) clearTimeout(timer);
+  if (!list || !list.length) return 0;
+  const n = list.filter((s) => String(s.endpoint || '').endsWith(':443')).length;
+  if (n > 0) {
+    // 直接改 options：这里值一定合法，也不需要 setOption 的其它联动
+    client.options.webCompatibilityMode = true;
   }
+  return n;
+}
+
+/** 用给定 client 完成一次 logOn 并等 loggedOn；失败就地清理，不留半开连接 */
+async function logOnOnce(client, refreshToken, { timeoutMs, onLog }) {
   // Steam 会在连接期间轮换 refresh token（renewRefreshTokens: true）：新 token 只存在内存里，
   // 不落盘的话进程重启后还在用旧的，旧 token 被作废就表现为「隔一阵又要重新登录」
   client.on('refreshToken', (t) => {
     try { if (t) saveToken({ refreshToken: t }); } catch (e) { onLog(`⚠ 新 refresh token 落盘失败: ${e.message}`); }
   });
-  // 10 秒而不是 30 秒：超时后上层会换一条新线路重试（见 packjob 的 resetSharedClient）
-  const timeoutMs = connectTimeoutMs();
-  onLog(`连接 Steam（超时 ${fmtTimeout(timeoutMs)}）`);
   const loggedOn = once(client, 'loggedOn', { timeoutMs, label: '连接 Steam' });
   client.logOn({ refreshToken });
   try {
@@ -392,6 +426,50 @@ async function connect(refreshToken, { onLog = () => {}, createClient } = {}) {
   // 真机上一个大文件就能把一个核钉满（见 src/chunkfetch.js 头注释）
   require('./chunkfetch').install(client);
   return client;
+}
+
+/**
+ * 用 refresh token 连上 Steam。
+ *
+ * 分两段：先探一次 CM 列表，有 :443 的 websocket 节点就先只连这些（很多加速器只接管 443，
+ * 默认的 27017–27025 端口会一直连不上）；443 阶段失败再退回全部节点。
+ * 两段共用同一个总超时预算；都失败时报的仍是总超时，不把分段数字露给用户。
+ */
+async function connect(refreshToken, { onLog = () => {}, createClient } = {}) {
+  if (!refreshToken) throw new Error('还没有登录凭据，先执行: node bin/wempkg.js steamjs login');
+  // 10 秒而不是 30 秒：超时后上层会换一条新线路重试（见 packjob 的 resetSharedClient）
+  const timeoutMs = connectTimeoutMs();
+  onLog(`连接 Steam（超时 ${fmtTimeout(timeoutMs)}）`);
+  // 测试注入口：用例传一个假 client 工厂（443 那轮一次、退回那轮再要一个），不必真连 Steam。
+  // 生产调用方从不传这个参数。
+  const make = (prefer443) => (createClient ? createClient(prefer443) : createSteamClient(prefer443));
+
+  const deadline = Date.now() + timeoutMs;
+  let lastErr = null;
+  const first = make(false);
+  const n443 = await preferCmOn443(first);
+  if (n443 > 0) {
+    const remain = Math.max(1000, deadline - Date.now());
+    const phase1 = Math.max(1000, Math.min(6000, Math.floor(remain * 0.6)));
+    onLog(`Steam CM 优先走 443 端口（候选 ${n443} 个）`);
+    try {
+      return await logOnOnce(first, refreshToken, { timeoutMs: phase1, onLog });
+    } catch (e) {
+      lastErr = e;
+      onLog(`443 端口连接失败（${e.message}），退回全部 CM 节点`);
+    }
+  }
+  const client = n443 > 0 ? make(false) : first;
+  try {
+    return await logOnOnce(client, refreshToken, { timeoutMs: Math.max(1000, deadline - Date.now()), onLog });
+  } catch (e) {
+    lastErr = e;
+  }
+  // 分段超时统一折回总预算的文案
+  if (lastErr && /^连接 Steam 超时/.test(String(lastErr.message || ''))) {
+    throw new Error(`连接 Steam 超时（${fmtTimeout(timeoutMs)}）`);
+  }
+  throw lastErr || new Error(`连接 Steam 超时（${fmtTimeout(timeoutMs)}）`);
 }
 
 /** 拉取创意工坊条目详情（steam-user 返回的是按 id 索引的对象，不是数组） */
@@ -1096,7 +1174,7 @@ module.exports = {
   // 表现就是「分块重试：xxx 失败（Fail）」/「depot 密钥预热失败」。
   APP_ID, DEPOT_ID, TOKEN_FILE,
   readToken, saveToken, clearToken, connectTimeoutMs,
-  qrLogin, passwordLogin, connect,
+  qrLogin, passwordLogin, connect, preferCmOn443,
   createQrSession, awaitQrSession,
   createPasswordSession, finishSession,
   getPublishedFileDetails, downloadItem, downloadFileResumable,
