@@ -390,16 +390,85 @@ async function preferCmOn443(client, { timeoutMs = 2500 } = {}) {
   ]);
   if (timer) clearTimeout(timer);
   if (!list || !list.length) return 0;
-  const n = list.filter((s) => String(s.endpoint || '').endsWith(':443')).length;
-  if (n > 0) {
+  const endpoints = [];
+  for (const s of list) {
+    const ep = String((s && s.endpoint) || '');
+    if (ep.endsWith(':443') && !endpoints.includes(ep)) endpoints.push(ep);
+  }
+  if (endpoints.length > 0) {
     // 直接改 options：这里值一定合法，也不需要 setOption 的其它联动
     client.options.webCompatibilityMode = true;
+    // connect() 接着要对这批端点做并发可达性探测，记在实例上，省得再取一次列表
+    try { client._wempkg443 = endpoints; } catch { /* ignore */ }
   }
-  return n;
+  return endpoints.length;
+}
+
+/**
+ * 单个 CM 端点可达性探测：只做 TCP + TLS 握手（不校验证书，只为判断通不通），
+ * 成功返回耗时 ms，失败/超时返回 null。
+ */
+function probeCmEndpoint(endpoint, timeoutMs) {
+  return new Promise((resolve) => {
+    const ep = String(endpoint || '');
+    const idx = ep.lastIndexOf(':');
+    const host = idx > 0 ? ep.slice(0, idx) : ep;
+    const port = idx > 0 ? Number(ep.slice(idx + 1)) || 443 : 443;
+    let done = false;
+    let sock = null;
+    const t0 = Date.now();
+    const finish = (ms) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      try { if (sock) sock.destroy(); } catch { /* ignore */ }
+      resolve(ms);
+    };
+    // 定时器不能 unref：正等在这个 Promise 上，提前退出进程会把结果变成假成功
+    const timer = setTimeout(() => finish(null), timeoutMs);
+    try {
+      const tls = require('tls');
+      sock = tls.connect({ host, port, servername: host, rejectUnauthorized: false });
+      sock.once('secureConnect', () => finish(Date.now() - t0));
+      sock.once('error', () => finish(null));
+    } catch { finish(null); }
+  });
+}
+
+/**
+ * 并发探测一批 CM 端点，按实测握手耗时升序返回可达列表，同时给出不可达端点。
+ * steam-user 自己只在按负载排序的前 5 个里随机挑一个，单次连接超时 1s→2s 翻倍；
+ * 慢线路或多数节点不通时，往往只来得及试 2 个就把总预算耗完了（3.2.34-beta.1 真机日志）。
+ * 先在这一层并发测一遍：可达的留用并放宽握手超时，不可达的拉黑，不让 steam-user 随机抽中。
+ */
+async function probeCmEndpoints(endpoints, { timeoutMs = 3000, probe } = {}) {
+  const list = Array.from(new Set((endpoints || []).map((e) => String(e || '')).filter(Boolean)));
+  const fn = typeof probe === 'function' ? probe : ((ep) => probeCmEndpoint(ep, timeoutMs));
+  const results = await Promise.all(list.map(async (ep) => {
+    let ms = null;
+    try {
+      const v = await fn(ep);
+      ms = Number.isFinite(v) ? v : null;
+    } catch { ms = null; }
+    return { endpoint: ep, ms };
+  }));
+  const ok = results.filter((r) => r.ms !== null).sort((a, b) => a.ms - b.ms);
+  const failed = results.filter((r) => r.ms === null).map((r) => r.endpoint);
+  return { ok, failed };
 }
 
 /** 用给定 client 完成一次 logOn 并等 loggedOn；失败就地清理，不留半开连接 */
 async function logOnOnce(client, refreshToken, { timeoutMs, onLog }) {
+  // 把 steam-user 选点/连接失败的关键 debug 透到任务日志：真机排查时能直接看到抽中了哪个 CM、
+  // 是握手超时还是被断开。只转发这几类，避免把内部 debug 全量刷进任务卡。
+  try {
+    client.on('debug', (m) => {
+      const s = String(m || '');
+      if (/Randomly chose|Connecting to WebSocket CM|WS connection timed out|WebSocket disconnected with error/.test(s)) {
+        onLog(`[steam] ${s}`);
+      }
+    });
+  } catch { /* 假 client 不一定实现了 debug 事件，忽略 */ }
   // Steam 会在连接期间轮换 refresh token（renewRefreshTokens: true）：新 token 只存在内存里，
   // 不落盘的话进程重启后还在用旧的，旧 token 被作废就表现为「隔一阵又要重新登录」
   client.on('refreshToken', (t) => {
@@ -431,11 +500,14 @@ async function logOnOnce(client, refreshToken, { timeoutMs, onLog }) {
 /**
  * 用 refresh token 连上 Steam。
  *
- * 分两段：先探一次 CM 列表，有 :443 的 websocket 节点就先只连这些（很多加速器只接管 443，
+ * 先探一次 CM 列表，有 :443 的 websocket 节点就先只连这些（很多加速器只接管 443，
  * 默认的 27017–27025 端口会一直连不上）；443 阶段失败再退回全部节点。
+ * 直连场景下（没配 HTTP 代理）会先并发探测一遍 443 节点：只把可达的留给 steam-user，
+ * 不可达的拉黑，并按实测耗时放宽单次握手超时 —— 避免它随机抽中不通的节点、被 1s/2s
+ * 的默认超时早早判死。全部不可达时直接跳过 443 阶段，日志写明原因。
  * 两段共用同一个总超时预算；都失败时报的仍是总超时，不把分段数字露给用户。
  */
-async function connect(refreshToken, { onLog = () => {}, createClient } = {}) {
+async function connect(refreshToken, { onLog = () => {}, createClient, probeCm } = {}) {
   if (!refreshToken) throw new Error('还没有登录凭据，先执行: node bin/wempkg.js steamjs login');
   // 10 秒而不是 30 秒：超时后上层会换一条新线路重试（见 packjob 的 resetSharedClient）
   const timeoutMs = connectTimeoutMs();
@@ -448,10 +520,42 @@ async function connect(refreshToken, { onLog = () => {}, createClient } = {}) {
   let lastErr = null;
   const first = make(false);
   const n443 = await preferCmOn443(first);
+  let try443 = n443 > 0;
+  let phase1Budget = 0; // 0 = 走默认的 60% 分段
   if (n443 > 0) {
-    const remain = Math.max(1000, deadline - Date.now());
-    const phase1 = Math.max(1000, Math.min(6000, Math.floor(remain * 0.6)));
     onLog(`Steam CM 优先走 443 端口（候选 ${n443} 个）`);
+    const endpoints = Array.isArray(first._wempkg443) ? first._wempkg443 : [];
+    // 配了 HTTP 代理时不走直连探测（流量经代理，直连测出来不准），保持原来的两段策略
+    const canProbe = endpoints.length > 0
+      && !!(first._ttlCache && typeof first._ttlCache.add === 'function')
+      && !proxyOptions().httpProxy;
+    if (canProbe) {
+      const probe = typeof probeCm === 'function' ? probeCm : probeCmEndpoints;
+      let res = { ok: [], failed: endpoints };
+      try { res = await probe(endpoints); } catch { res = { ok: [], failed: endpoints }; }
+      if (res && Array.isArray(res.ok) && res.ok.length) {
+        const best = res.ok[0];
+        onLog(`443 端口探测：${res.ok.length}/${endpoints.length} 个可达，最快 ${best.endpoint}（${best.ms} ms）`);
+        // 把不可达的写进 steam-user 的 CM 黑名单（键名与它内部 _ttlCache 的黑名单一致），
+        // 这样它按负载排序后只会在可达节点里挑
+        for (const ep of (res.failed || [])) {
+          try { first._ttlCache.add(`CM_DQ_websockets_${ep}`, 1, 1000 * 60 * 2); } catch { /* ignore */ }
+        }
+        // 单次握手超时按实测延迟放宽（steam-user 默认 1s 起步，慢线路会误杀可达节点）
+        try {
+          first._connectTimeout = Math.min(6000, Math.max(2000, Math.round(best.ms * 2 + 500)));
+        } catch { /* ignore */ }
+        const remain = Math.max(1000, deadline - Date.now());
+        phase1Budget = Math.max(1000, remain - 1000); // 留 1 秒给退回阶段
+      } else {
+        onLog(`443 端口探测：${endpoints.length} 个节点全部不可达（加速器可能未接管 Steam CM 流量）`);
+        try443 = false;
+      }
+    }
+  }
+  if (try443) {
+    const remain = Math.max(1000, deadline - Date.now());
+    const phase1 = phase1Budget || Math.max(1000, Math.min(6000, Math.floor(remain * 0.6)));
     try {
       return await logOnOnce(first, refreshToken, { timeoutMs: phase1, onLog });
     } catch (e) {
@@ -1174,7 +1278,7 @@ module.exports = {
   // 表现就是「分块重试：xxx 失败（Fail）」/「depot 密钥预热失败」。
   APP_ID, DEPOT_ID, TOKEN_FILE,
   readToken, saveToken, clearToken, connectTimeoutMs,
-  qrLogin, passwordLogin, connect, preferCmOn443,
+  qrLogin, passwordLogin, connect, preferCmOn443, probeCmEndpoints,
   createQrSession, awaitQrSession,
   createPasswordSession, finishSession,
   getPublishedFileDetails, downloadItem, downloadFileResumable,

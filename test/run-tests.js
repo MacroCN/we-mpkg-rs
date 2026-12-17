@@ -2519,6 +2519,129 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
     }
   });
 
+  await testAsync('CM 443 探测：并发测速、去重、按耗时排序并分出不可达', async () => {
+    const steamjs = require('../src/steamjs');
+    const seen = [];
+    const res = await steamjs.probeCmEndpoints(
+      ['b.steamserver.net:443', 'a.steamserver.net:443', 'c.steamserver.net:443', 'a.steamserver.net:443'],
+      {
+        probe: async (ep) => {
+          seen.push(ep);
+          if (ep.startsWith('a.')) return 80;
+          if (ep.startsWith('c.')) return 300;
+          return null;
+        },
+      },
+    );
+    assert.strictEqual(seen.length, 3, '重复端点只探一次');
+    assert.deepStrictEqual(res.ok.map((x) => x.endpoint), ['a.steamserver.net:443', 'c.steamserver.net:443'], '可达节点按耗时升序');
+    assert.deepStrictEqual(res.failed, ['b.steamserver.net:443']);
+    assert.deepStrictEqual(await steamjs.probeCmEndpoints([]), { ok: [], failed: [] });
+  });
+
+  await testAsync('CM 443 探测：单个 TLS 探测超时能自己收住，不会卡死', async () => {
+    const net = require('net');
+    const steamjs = require('../src/steamjs');
+    // 只建立 TCP、不做 TLS 握手的服务端：探测必须在 timeoutMs 内放弃并销毁 socket
+    const socks = new Set();
+    const srv = net.createServer((s) => { socks.add(s); s.on('error', () => {}); s.on('close', () => socks.delete(s)); });
+    await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+    const port = srv.address().port;
+    try {
+      const t0 = Date.now();
+      const res = await steamjs.probeCmEndpoints([`127.0.0.1:${port}`], { timeoutMs: 250 });
+      const elapsed = Date.now() - t0;
+      assert.deepStrictEqual(res.ok, []);
+      assert.deepStrictEqual(res.failed, [`127.0.0.1:${port}`]);
+      assert.ok(elapsed >= 180 && elapsed < 2000, `探测应当受 timeoutMs 限制（实际 ${elapsed} ms）`);
+    } finally {
+      for (const s of socks) { try { s.destroy(); } catch { /* ignore */ } }
+      await new Promise((r) => srv.close(r));
+    }
+  });
+
+  await testAsync('CM 443 探测：可达节点留用、不可达拉黑、按实测延迟放宽握手超时', async () => {
+    const { EventEmitter } = require('events');
+    const steamjs = require('../src/steamjs');
+    const cfg = require('../src/config');
+    const oldProxy = cfg.config.PROXY;
+    const keep = process.env.WEMP_CONNECT_TIMEOUT_MS;
+    cfg.config.PROXY = '';
+    process.env.WEMP_CONNECT_TIMEOUT_MS = '3000';
+    try {
+      const dq = [];
+      const logs = [];
+      const f = new EventEmitter();
+      f.steamID = null;
+      f.options = {};
+      f._ttlCache = { add: (k) => dq.push(k), get: () => null };
+      f._apiRequest = async () => ({ response: { serverlist: [
+        { endpoint: 'cmp1-a.steamserver.net:443', realm: 'steamglobal', type: 'websockets' },
+        { endpoint: 'cmp2-b.steamserver.net:443', realm: 'steamglobal', type: 'websockets' },
+        { endpoint: 'cmp3-c.steamserver.net:27017', realm: 'steamglobal', type: 'websockets' },
+      ] } });
+      f.logOn = () => { setImmediate(() => f.emit('loggedOn')); };
+      f.logOff = () => {};
+      f.setPersona = () => {};
+      const out = await steamjs.connect('fake-refresh-token', {
+        createClient: () => f,
+        onLog: (m) => logs.push(m),
+        probeCm: async () => ({ ok: [{ endpoint: 'cmp2-b.steamserver.net:443', ms: 120 }], failed: ['cmp1-a.steamserver.net:443'] }),
+      });
+      assert.strictEqual(out, f);
+      assert.strictEqual(f.options.webCompatibilityMode, true, '仍要走 443 过滤');
+      assert.ok(dq.includes('CM_DQ_websockets_cmp1-a.steamserver.net:443'), '不可达节点要写进 steam-user 的 CM 黑名单');
+      assert.strictEqual(f._connectTimeout, 2000, '慢线路按实测延迟放宽握手超时（120ms → 下限 2s）');
+      assert.ok(logs.some((m) => m.includes('443 端口探测：1/2 个可达')), '日志要给出探测结果');
+    } finally {
+      cfg.config.PROXY = oldProxy;
+      if (keep === undefined) delete process.env.WEMP_CONNECT_TIMEOUT_MS;
+      else process.env.WEMP_CONNECT_TIMEOUT_MS = keep;
+    }
+  });
+
+  await testAsync('CM 443 探测：全部不可达时跳过 443 阶段，日志写明原因', async () => {
+    const { EventEmitter } = require('events');
+    const steamjs = require('../src/steamjs');
+    const cfg = require('../src/config');
+    const oldProxy = cfg.config.PROXY;
+    const keep = process.env.WEMP_CONNECT_TIMEOUT_MS;
+    cfg.config.PROXY = '';
+    process.env.WEMP_CONNECT_TIMEOUT_MS = '3000';
+    try {
+      const made = [];
+      const logs = [];
+      const mkFake = (succeed) => {
+        const f = new EventEmitter();
+        f.steamID = null;
+        f.options = {};
+        f.logOnCount = 0;
+        f._ttlCache = { add: () => {}, get: () => null };
+        f._apiRequest = async () => ({ response: { serverlist: [
+          { endpoint: 'cmp1-a.steamserver.net:443', realm: 'steamglobal', type: 'websockets' },
+        ] } });
+        f.logOn = () => { f.logOnCount++; if (succeed) setImmediate(() => f.emit('loggedOn')); };
+        f.logOff = () => {};
+        f.setPersona = () => {};
+        made.push(f);
+        return f;
+      };
+      const out = await steamjs.connect('fake-refresh-token', {
+        createClient: () => mkFake(made.length >= 1),
+        onLog: (m) => logs.push(m),
+        probeCm: async () => ({ ok: [], failed: ['cmp1-a.steamserver.net:443'] }),
+      });
+      assert.strictEqual(out, made[1], '443 全部不可达时应直接用普通连接');
+      assert.strictEqual(made[0].logOnCount, 0, '全部不可达时不要拿 443 节点白等一轮');
+      assert.ok(logs.some((m) => m.includes('全部不可达')), '日志要写明是 443 节点全部不可达');
+      assert.ok(!logs.some((m) => m.includes('443 端口连接失败')), '没尝试 443 就不该报 443 连接失败');
+    } finally {
+      cfg.config.PROXY = oldProxy;
+      if (keep === undefined) delete process.env.WEMP_CONNECT_TIMEOUT_MS;
+      else process.env.WEMP_CONNECT_TIMEOUT_MS = keep;
+    }
+  });
+
   test('连接超时文案：整秒报「10 s」，非整秒保留毫秒（与发版说明对齐）', () => {
     const steamjs = require('../src/steamjs');
     assert.strictEqual(steamjs.__fmtTimeout(10000), '10 s');
