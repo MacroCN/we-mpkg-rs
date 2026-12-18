@@ -2649,7 +2649,7 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
     }
   });
 
-  await testAsync('CM 443 探测：全部不可达时复用已取回的客户端与列表，不再新建连接/重复取列表', async () => {
+  await testAsync('CM 443 探测：全部不可达时复用已取回的客户端与列表，不新建连接/不拉黑 443', async () => {
     const { EventEmitter } = require('events');
     const steamjs = require('../src/steamjs');
     const cfg = require('../src/config');
@@ -2708,7 +2708,8 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
       assert.strictEqual(made[0].options.webCompatibilityMode, false, '回退前要把 443 限定关掉');
       assert.strictEqual(seen.length, 1);
       assert.ok(seen[0].includes('API_GET_https://api.steampowered.com/ISteamDirectory/GetCMListForConnect/v0001/'), 'logOn 重建缓存后要补回列表缓存');
-      assert.ok(seen[0].includes('CM_DQ_websockets_cmp1-a.steamserver.net:443'), '探测失败的 443 端点要拉黑');
+      assert.ok(!seen[0].includes('CM_DQ_websockets_cmp1-a.steamserver.net:443'), '全不可达回退不能拉黑 443 端点（探测超时可能误判，443-only 加速器会彻底连不上）');
+      assert.ok(!seen[0].some((k) => k.startsWith('CM_DQ_')), '全不可达回退不应写入任何 CM_DQ 黑名单');
       assert.ok(!seen[0].includes('CM_DQ_websockets_cmp2-b.steamserver.net:27018'), '非 443 节点不能被误拉黑');
       assert.ok(logs.some((m) => m.includes('全部不可达')), '日志要写明是 443 节点全部不可达');
       assert.ok(!logs.some((m) => m.includes('443 端口连接失败')), '没尝试 443 就不该报 443 连接失败');

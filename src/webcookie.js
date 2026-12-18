@@ -119,7 +119,11 @@ async function fetchCookies(refreshToken, onLog = () => {}) {
   const first = make();
   const proxy = proxyOptions().httpProxy || '';
   let plan = { n443: 0, try443: false, budget: 0 };
-  try { plan = await steamjs.prepareCm443(first, { deadline, proxy, onLog }); } catch { plan = { n443: 0, try443: false, budget: 0 }; }
+  try { plan = await steamjs.prepareCm443(first, { deadline, proxy, onLog }); } catch {
+    // prepareCm443 可能已把 client 切到 443 限定模式后才抛错，回退前必须复位
+    try { first.options.webCompatibilityMode = false; } catch { /* ignore */ }
+    plan = { n443: 0, try443: false, budget: 0 };
+  }
   if (plan.try443) {
     const remain = Math.max(1000, deadline - Date.now());
     const phase1 = plan.budget || Math.max(1000, Math.min(15000, Math.floor(remain * 0.5)));

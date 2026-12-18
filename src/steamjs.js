@@ -617,16 +617,15 @@ async function prepareCm443(client, { deadline, proxy = '', probeCm, onLog = () 
   let res = { best: null, total: endpoints.length, failed: endpoints };
   try { res = await probe(endpoints); } catch { res = { best: null, total: endpoints.length, failed: endpoints }; }
   if (!res || !res.best) {
-    const failed = (res && Array.isArray(res.failed) && res.failed.length) ? res.failed : endpoints;
     onLog(`443 端口探测${via}：${(res && res.total) || endpoints.length} 个节点全部不可达（加速器/代理可能未接管 Steam CM 流量）`);
     // 443 全不可达：回退普通端口时继续复用客户端里已经取到的 websockets 列表
     // （线上实测 74 个 websockets 节点里只有 14 个是 443，其余 27018/27019 等可直接回退），
-    // 不再新建 client 重新请求一次列表；同时把刚探测失败的 443 端点拉黑，避免回退又抽中。
+    // 不再新建 client 重新请求一次列表。
+    // 注意不要把探测失败的 443 端点写进 CM_DQ：探测只有 3~4 秒超时，经加速器/TUN 时可能误判；
+    // 若加速器实际只接管 443，全拉黑后回退只能抽中 27018/27028 等非 443 节点，反而必然超时。
+    // 这里只补回列表缓存（logOn 重建 _ttlCache 后会丢），让 steam-user 在完整列表里自行选点。
     try { client.options.webCompatibilityMode = false; } catch { /* ignore */ }
-    for (const ep of failed) {
-      try { client._ttlCache.add(`CM_DQ_websockets_${ep}`, 1, 1000 * 60 * 2); } catch { /* ignore */ }
-    }
-    patchCmSelection(client, null, failed);
+    patchCmSelection(client, null, []);
     return { n443, try443: false, budget: 0 };
   }
   const best = res.best;
