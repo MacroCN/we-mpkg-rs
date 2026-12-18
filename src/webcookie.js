@@ -27,7 +27,10 @@ const { warnOnce } = require('./warn');
 
 const COOKIE_FILE = path.join(config.CACHE_DIR, 'webcookies.json');
 const TOKEN_FILE = path.join(config.CACHE_DIR, 'steam-token.json');
-const LOCK_FILE = path.join(config.CACHE_DIR, 'webcookie.lock');
+/** 每次按当前 config.CACHE_DIR 取路径，测试可切临时目录避免碰真实锁文件 */
+function lockFilePath() {
+  return path.join(config.CACHE_DIR, 'webcookie.lock');
+}
 const TTL_MS = Number(process.env.WE_MPKG_WEBSESSION_TTL_MS || 12 * 60 * 60 * 1000);
 const LOCK_STALE_MS = 120 * 1000;
 // 社区 cookie 刷新总超时 30 秒，下载建连等锁要能覆盖它一轮（以前 20 秒会在对方刷新到一半时提前失败）
@@ -116,19 +119,27 @@ async function fetchCookies(refreshToken, onLog = () => {}) {
   const first = make();
   const proxy = proxyOptions().httpProxy || '';
   let plan = { n443: 0, try443: false, budget: 0 };
-  try { plan = await steamjs.prepareCm443(first, { deadline, proxy, onLog }); } catch { plan = { n443: 0, try443: false, budget: 0 }; }
+  try { plan = await steamjs.prepareCm443(first, { deadline, proxy, onLog }); } catch {
+    // prepareCm443 可能已把 client 切到 443 限定模式后才抛错，回退前必须复位
+    try { first.options.webCompatibilityMode = false; } catch { /* ignore */ }
+    plan = { n443: 0, try443: false, budget: 0 };
+  }
   if (plan.try443) {
     const remain = Math.max(1000, deadline - Date.now());
     const phase1 = plan.budget || Math.max(1000, Math.min(15000, Math.floor(remain * 0.5)));
     try {
       return await attempt(first, phase1);
     } catch (e) {
+      if (!steamjs.isRetryableLogonError(e)) throw e;
       if (Date.now() >= deadline - 1000) throw e;
     }
   }
   const fallbackMs = deadline - Date.now();
   if (fallbackMs < 200) throw new Error('等待 webSession 超时（请检查加速器/代理）');
-  return await attempt(plan.n443 > 0 ? make() : first, Math.max(1000, fallbackMs));
+  // 443 全不可达时 first 已被 prepareCm443 切回普通模式且保留列表缓存，直接复用；
+  // 只有真正走过 443 阶段并失败时才新建普通客户端。
+  const fallbackClient = (plan.try443 && plan.n443 > 0) ? make() : first;
+  return await attempt(fallbackClient, Math.max(1000, fallbackMs));
 }
 
 let inflight = null;
@@ -152,48 +163,104 @@ function pidAlive(pid) {
   try { process.kill(pid, 0); return true; } catch (e) { return !(e && e.code === 'ESRCH'); }
 }
 
+/**
+ * 原子创建锁：先把 token 写进临时文件，再用 linkSync 硬链接到 LOCK_FILE。
+ * 这样 LOCK_FILE 一旦可见就已有完整内容，不会出现「进程死在 open 与 write 之间」
+ * 留下空锁、然后所有进程白等 2 分钟的情况。文件系统不支持硬链接时退回 wx 创建，
+ * 写入失败会立刻删掉自己刚创建的空文件。
+ * @returns {{acquired: boolean, exists: boolean}}
+ */
+function createLoginLockFile(token) {
+  const lock = lockFilePath();
+  const tmp = `${lock}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  try {
+    fs.writeFileSync(tmp, token, { flag: 'wx', mode: 0o600 });
+    try {
+      fs.linkSync(tmp, lock);
+      return { acquired: true, exists: false };
+    } catch (e) {
+      if (e && e.code === 'EEXIST') return { acquired: false, exists: true };
+      // 某些文件系统不支持硬链接：退回原来的 open('wx') 方式
+      let fd = null;
+      try {
+        fd = fs.openSync(lock, 'wx');
+      } catch (oe) {
+        if (oe && oe.code === 'EEXIST') return { acquired: false, exists: true };
+        throw oe;
+      }
+      try {
+        fs.writeFileSync(fd, token);
+      } catch (we) {
+        try { fs.closeSync(fd); } catch { /* ignore */ }
+        fd = null;
+        try { fs.unlinkSync(lock); } catch { /* ignore */ }
+        throw we;
+      }
+      try { if (fd !== null) fs.closeSync(fd); } catch { /* ignore */ }
+      return { acquired: true, exists: false };
+    }
+  } finally {
+    try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+  }
+}
+
+function lockIsStale(st, raw) {
+  const age = Date.now() - st.mtimeMs;
+  if (age > LOCK_STALE_MS) return true;
+  const ownerPid = lockOwnerPid(raw);
+  // 上次进程被系统杀掉时锁文件会留在盘上：以前只看 mtime 要等 2 分钟，
+  // 这期间新进程的下载/预览建连都会等锁 35 秒后失败（诊断包 d2 任务）。
+  if (ownerPid && ownerPid !== process.pid && !pidAlive(ownerPid)) return true;
+  // 兜底：极老的锁文件若内容为空（旧版本写到一半崩溃），不再让它卡满 2 分钟
+  if (!String(raw || '').trim() && age > 10 * 1000) return true;
+  return false;
+}
+
 async function acquireLoginLock(onLog, { waitMs = LOCK_WAIT_MS } = {}) {
   const token = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  const lock = lockFilePath();
   const deadline = Date.now() + waitMs;
   for (;;) {
     try {
-      const fd = fs.openSync(LOCK_FILE, 'wx');
-      try { fs.writeFileSync(fd, token); } finally { fs.closeSync(fd); }
-      return token;
+      const r = createLoginLockFile(token);
+      if (r.acquired) return token;
     } catch (e) {
-      if (!e || e.code !== 'EEXIST') {
-        onLog(`⚠ 创建登录锁失败（${e && e.message ? e.message : e}），本次不预热`);
-        return null;
-      }
-      try {
-        const st = fs.statSync(LOCK_FILE);
-        let ownerDead = false;
-        try {
-          const ownerPid = lockOwnerPid(fs.readFileSync(LOCK_FILE, 'utf8'));
-          // 上次进程被系统杀掉时锁文件会留在盘上：以前只看 mtime 要等 2 分钟，
-          // 这期间新进程的下载/预览建连都会等锁 20 秒后失败（诊断包 d2 任务）。
-          if (ownerPid && ownerPid !== process.pid && !pidAlive(ownerPid)) ownerDead = true;
-        } catch (re) {
-          if (re && re.code === 'ENOENT') continue; // 锁文件刚好被删，下一轮重试
-        }
-        if (ownerDead || Date.now() - st.mtimeMs > LOCK_STALE_MS) {
-          // 持有者进程已经不存在，或锁文件超过 2 分钟：清掉重试
-          try { fs.rmSync(LOCK_FILE, { force: true }); } catch { /* ignore */ }
-          continue;
-        }
-      } catch { /* 文件刚好被删除，下一轮重试 */ }
-      if (Date.now() >= deadline) {
-        onLog('⚠ 另一个进程正在刷新社区站登录态，本次先用现有缓存');
-        return null;
-      }
-      await sleep(200);
+      onLog(`⚠ 创建登录锁失败（${e && e.message ? e.message : e}），本次不预热`);
+      return null;
     }
+    try {
+      const st = fs.statSync(lock);
+      let raw = '';
+      try {
+        raw = fs.readFileSync(lock, 'utf8');
+      } catch (re) {
+        if (re && re.code === 'ENOENT') continue; // 锁文件刚好被删，下一轮重试
+      }
+      if (lockIsStale(st, raw)) {
+        // 删前复核：确认还是刚才那份陈旧内容再删。否则 A 判死锁后、B 已建好新锁，
+        // A 的无条件 rm 会把 B 的新锁误删，导致两边同时 logOn 再次顶号。
+        try {
+          const st2 = fs.statSync(lock);
+          const raw2 = fs.readFileSync(lock, 'utf8');
+          if (raw2 === raw && st2.mtimeMs === st.mtimeMs && lockIsStale(st2, raw2)) {
+            try { fs.rmSync(lock, { force: true }); } catch { /* ignore */ }
+          }
+        } catch { /* 文件刚好变化/被删除，下一轮重试 */ }
+        continue;
+      }
+    } catch { /* 文件刚好被删除，下一轮重试 */ }
+    if (Date.now() >= deadline) {
+      onLog('⚠ 另一个进程正在刷新社区站登录态，本次先用现有缓存');
+      return null;
+    }
+    await sleep(200);
   }
 }
 
 function releaseLoginLock(token) {
+  const lock = lockFilePath();
   try {
-    if (fs.readFileSync(LOCK_FILE, 'utf8') === token) fs.rmSync(LOCK_FILE, { force: true });
+    if (fs.readFileSync(lock, 'utf8') === token) fs.rmSync(lock, { force: true });
   } catch { /* 没有或已被清理 */ }
 }
 
@@ -214,7 +281,7 @@ async function getLoginCookie({ force = false, onLog = () => {}, allowFetch = tr
 
   inflight = (async () => {
     const lock = await acquireLoginLock(onLog);
-    if (!lock) return cached || null;
+    if (!lock) return freshCache() || cached || null;
     try {
       // 等锁期间别的进程可能刚刷新完，再读一次缓存，避免重复 logOn
       const again = freshCache();
@@ -263,7 +330,7 @@ module.exports = {
   acquireLoginLock,
   releaseLoginLock,
   lockOwnerPid,
-  LOCK_FILE,
+  get LOCK_FILE() { return lockFilePath(); },
   COOKIE_FILE,
   TTL_MS,
   __proxyOptions: proxyOptions,
