@@ -671,9 +671,13 @@ public class MainActivity extends ComponentActivity {
             com.wempkg.app.ui.GlassBridge.gotoSettings();
             return;
         }
-        // Android 16 起「本地网络保护」逐步收紧，连 192.168.x.x 属于本地网络访问；
-        // 先按需申请附近设备权限，拒绝也不拦着（当前版本未强制，连不上时再提示）
-        requestNearbyIfNeeded();
+        // Android 17（targetSdk 37）起访问 192.168.x.x 等局域网地址必须持有
+        // ACCESS_LOCAL_NETWORK 运行时权限；未授权时先申请，结果回来后再继续连接
+        if (!ensureLocalNetworkPermission(raw, tokenText)) return;
+        startRemoteNow(raw, tokenText);
+    }
+
+    private void startRemoteNow(String raw, String tokenText) {
         // 补协议/补端口/path/query 全部交给 NetUrl（与设置页提示、Api.apiBaseOf 同一份实现）：
         // 没写端口按电脑端默认端口（AppPorts.REMOTE）补，但 https 不补（443 才是对的）。
         // 这里直接拿规范化后的完整 URL 解析，query 原样保留，不再有「解码后再当 encoded 塞回去」
@@ -837,18 +841,48 @@ public class MainActivity extends ComponentActivity {
         if (com.wempkg.app.ui.GlassBridge.onBack()) return;
         moveTaskToBack(true);
     }
+    private static final int REQ_LOCAL_NETWORK = 1002;
+    private String pendingRemoteRaw;
+    private String pendingRemoteToken;
+
     /**
-     * 远程模式要访问 192.168.x.x 这类地址，属于「本地网络」。Android 16 的本地网络保护
-     * 目前是 opt-in（后续版本会强制），届时需要附近设备权限；这里先按需申请，拒绝不阻塞。
+     * 远程模式要访问 192.168.x.x 这类地址，属于「本地网络」。按 Android 17 文档，
+     * targetSdk 37 起必须声明并在访问前申请 ACCESS_LOCAL_NETWORK；未授权时返回 false，
+     * 真正的连接等 onRequestPermissionsResult 拿到结果后再继续。
      */
-    private void requestNearbyIfNeeded() {
-        if (android.os.Build.VERSION.SDK_INT < 33) return;
+    private boolean ensureLocalNetworkPermission(String raw, String token) {
+        if (android.os.Build.VERSION.SDK_INT < 37) return true;
         try {
-            String perm = "android.permission.NEARBY_WIFI_DEVICES";
-            if (checkSelfPermission(perm) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
-                requestPermissions(new String[]{perm}, 1002);
-            }
-        } catch (Throwable ignored) { }
+            String perm = "android.permission.ACCESS_LOCAL_NETWORK";
+            if (checkSelfPermission(perm) == android.content.pm.PackageManager.PERMISSION_GRANTED) return true;
+            pendingRemoteRaw = raw;
+            pendingRemoteToken = token;
+            requestPermissions(new String[]{perm}, REQ_LOCAL_NETWORK);
+            return false;
+        } catch (Throwable ignored) {
+            return true;
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode != REQ_LOCAL_NETWORK) return;
+        String raw = pendingRemoteRaw;
+        String token = pendingRemoteToken;
+        pendingRemoteRaw = null;
+        pendingRemoteToken = null;
+        if (raw == null) return;
+        boolean granted = grantResults.length > 0
+                && grantResults[0] == android.content.pm.PackageManager.PERMISSION_GRANTED;
+        if (!granted) {
+            // 拒绝后仍允许尝试（公网地址不受本地网络权限限制）；局域网地址会连接失败，
+            // 这里给出明确提示，用户可去系统设置里为「附近的设备」重新授权。
+            // 直接走 startRemoteNow，避免再次申请权限形成循环。
+            android.widget.Toast.makeText(this,
+                    "未授予本地网络权限，可能无法连接局域网电脑", android.widget.Toast.LENGTH_LONG).show();
+        }
+        startRemoteNow(raw, token);
     }
 
     /** Android 13+ 前台服务通知需要运行时授权；拒绝也不影响下载，只是通知不显示 */
