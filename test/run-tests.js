@@ -2649,7 +2649,7 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
     }
   });
 
-  await testAsync('CM 443 探测：全部不可达时跳过 443 阶段，日志写明原因', async () => {
+  await testAsync('CM 443 探测：全部不可达时复用已取回的客户端与列表，不再新建连接/重复取列表', async () => {
     const { EventEmitter } = require('events');
     const steamjs = require('../src/steamjs');
     const cfg = require('../src/config');
@@ -2658,30 +2658,58 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
     cfg.config.PROXY = '';
     process.env.WEMP_CONNECT_TIMEOUT_MS = '3000';
     try {
+      const rawResp = { response: { serverlist: [
+        { endpoint: 'cmp1-a.steamserver.net:443', realm: 'steamglobal', type: 'websockets' },
+        { endpoint: 'cmp2-b.steamserver.net:27018', realm: 'steamglobal', type: 'websockets' },
+      ] } };
       const made = [];
       const logs = [];
-      const mkFake = (succeed) => {
+      const seen = [];
+      const mkCache = () => {
+        const m = new Map();
+        return {
+          map: m,
+          add(k, v, ttl) { m.set(k, { v, ttl }); },
+          get(k) { return m.has(k) ? m.get(k).v : null; },
+          delete(k) { m.delete(k); },
+        };
+      };
+      const mkFake = () => {
         const f = new EventEmitter();
         f.steamID = null;
         f.options = {};
         f.logOnCount = 0;
-        f._ttlCache = { add: () => {}, get: () => null };
-        f._apiRequest = async () => ({ response: { serverlist: [
-          { endpoint: 'cmp1-a.steamserver.net:443', realm: 'steamglobal', type: 'websockets' },
-        ] } });
-        f.logOn = () => { f.logOnCount++; if (succeed) setImmediate(() => f.emit('loggedOn')); };
+        f.apiCalls = 0;
+        f._ttlCache = mkCache();
+        f._apiRequest = async () => { f.apiCalls++; return rawResp; };
+        f._doConnection = () => { seen.push(Array.from(f._ttlCache.map.keys())); };
+        f.logOn = () => {
+          f.logOnCount++;
+          setImmediate(() => {
+            f._ttlCache = mkCache(); // 等同 _initProperties(true)
+            f._doConnection();
+            f.emit('loggedOn');
+          });
+        };
         f.logOff = () => {};
         f.setPersona = () => {};
         made.push(f);
         return f;
       };
       const out = await steamjs.connect('fake-refresh-token', {
-        createClient: () => mkFake(made.length >= 1),
+        createClient: () => mkFake(),
         onLog: (m) => logs.push(m),
         probeCm: async () => ({ best: null, total: 1, failed: ['cmp1-a.steamserver.net:443'] }),
       });
-      assert.strictEqual(out, made[1], '443 全部不可达时应直接用普通连接');
-      assert.strictEqual(made[0].logOnCount, 0, '全部不可达时不要拿 443 节点白等一轮');
+      assert.strictEqual(made.length, 1, '443 全部不可达时不要新建第二个 client');
+      assert.strictEqual(out, made[0], '应复用已经取到列表的 first');
+      assert.strictEqual(made[0].logOnCount, 1, '直接回退普通连接，不拿 443 节点白等一轮');
+      assert.strictEqual(made[0].apiCalls, 1, '全不可达回退不应再次请求 CM 列表');
+      assert.strictEqual(made[0].options.webCompatibilityMode, false, '回退前要把 443 限定关掉');
+      assert.strictEqual(seen.length, 1);
+      assert.ok(seen[0].includes('API_GET_https://api.steampowered.com/ISteamDirectory/GetCMListForConnect/v0001/'), 'logOn 重建缓存后要补回列表缓存');
+      assert.ok(seen[0].includes('CM_DQ_websockets_cmp1-a.steamserver.net:443'), '探测失败的 443 端点要拉黑');
+      assert.ok(!seen[0].includes('CM_DQ_websockets_cmp2-b.steamserver.net:27018'), '非 443 节点不能被误拉黑');
       assert.ok(logs.some((m) => m.includes('全部不可达')), '日志要写明是 443 节点全部不可达');
       assert.ok(!logs.some((m) => m.includes('443 端口连接失败')), '没尝试 443 就不该报 443 连接失败');
     } finally {
@@ -2689,6 +2717,66 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
       if (keep === undefined) delete process.env.WEMP_CONNECT_TIMEOUT_MS;
       else process.env.WEMP_CONNECT_TIMEOUT_MS = keep;
     }
+  });
+
+  await testAsync('连接 Steam：认证/顶号类错误立刻失败，不换端口重试', async () => {
+    const { EventEmitter } = require('events');
+    const steamjs = require('../src/steamjs');
+    const keep = process.env.WEMP_CONNECT_TIMEOUT_MS;
+    process.env.WEMP_CONNECT_TIMEOUT_MS = '3000';
+    assert.strictEqual(steamjs.isRetryableLogonError(Object.assign(new Error('InvalidPassword'), { eresult: 5 })), false);
+    assert.strictEqual(steamjs.isRetryableLogonError(Object.assign(new Error('LogonSessionReplaced'), { eresult: 34 })), false);
+    assert.strictEqual(steamjs.isRetryableLogonError(Object.assign(new Error('NoConnection'), { eresult: 3 })), true);
+    assert.strictEqual(steamjs.isRetryableLogonError(new Error('连接 Steam 超时（3 s）')), true);
+    try {
+      const made = [];
+      const logs = [];
+      const mkFake = () => {
+        const f = new EventEmitter();
+        f.steamID = null;
+        f.options = {};
+        f.logOnCount = 0;
+        f._ttlCache = { add() {}, get() { return null; } };
+        f._apiRequest = async () => ({ response: { serverlist: [
+          { endpoint: 'cmp1-a.steamserver.net:443', realm: 'steamglobal', type: 'websockets' },
+        ] } });
+        f.logOn = () => {
+          f.logOnCount++;
+          setImmediate(() => f.emit('error', Object.assign(new Error('InvalidPassword'), { eresult: 5 })));
+        };
+        f.logOff = () => {};
+        f.setPersona = () => {};
+        made.push(f);
+        return f;
+      };
+      await assert.rejects(
+        steamjs.connect('fake-refresh-token', {
+          createClient: () => mkFake(),
+          onLog: (m) => logs.push(m),
+          probeCm: async () => ({ best: { endpoint: 'cmp1-a.steamserver.net:443', ms: 80 }, total: 1, failed: [] }),
+        }),
+        (e) => e && e.eresult === 5,
+      );
+      assert.strictEqual(made.length, 1, '认证失败后不能新建回退连接');
+      assert.strictEqual(made[0].logOnCount, 1, '认证失败后不能再次 logOn');
+      assert.ok(!logs.some((m) => m.includes('443 端口连接失败')), '认证错误不能写成 443 连接失败');
+    } finally {
+      if (keep === undefined) delete process.env.WEMP_CONNECT_TIMEOUT_MS;
+      else process.env.WEMP_CONNECT_TIMEOUT_MS = keep;
+    }
+  });
+
+  test('steam-user 内部选点/缓存结构自检：升级依赖后私有键变化要立刻报错', () => {
+    const SteamUser = require('steam-user');
+    const steamjs = require('../src/steamjs');
+    const u = new SteamUser({ dataDirectory: null, autoRelogin: false });
+    assert.strictEqual(typeof u._doConnection, 'function');
+    assert.ok(u._ttlCache && typeof u._ttlCache.get === 'function' && typeof u._ttlCache.add === 'function' && typeof u._ttlCache.delete === 'function');
+    assert.strictEqual(typeof u._connectTimeout, 'number');
+    const oldCache = u._ttlCache;
+    u._initProperties(true);
+    assert.notStrictEqual(u._ttlCache, oldCache, 'logOn 必须重建 _ttlCache（patchCmSelection 依赖这一点）');
+    assert.strictEqual(steamjs.__CM_LIST_CACHE_KEY, 'API_GET_https://api.steampowered.com/ISteamDirectory/GetCMListForConnect/v0001/');
   });
 
   await testAsync('CM 443 探测：配了 HTTP 代理也要探测（经代理，不能跳过）', async () => {
@@ -2802,19 +2890,24 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
     }
   });
 
-  await testAsync('登录锁：持有者进程已死（应用被杀重启）时立刻清掉旧锁，不再等 2 分钟/20 秒', async () => {
+  await testAsync('登录锁：持有者进程已死或空锁时立刻清掉旧锁，且不碰真实缓存目录', async () => {
     const fs = require('fs');
     const { spawnSync } = require('child_process');
     const wc = require('../src/webcookie');
+    const { config } = require('../src/config');
     assert.strictEqual(wc.lockOwnerPid('12345-1700000000-abcd'), 12345);
     assert.strictEqual(wc.lockOwnerPid(''), 0);
+    const oldCacheDir = config.CACHE_DIR;
+    const tmpCache = tmp('login-lock');
+    config.CACHE_DIR = tmpCache;
     const lockPath = wc.LOCK_FILE;
-    let backup = null;
-    try { backup = fs.readFileSync(lockPath, 'utf8'); } catch { /* 没有旧锁 */ }
     try {
+      assert.ok(lockPath.startsWith(tmpCache), '测试必须用临时缓存目录隔离真实锁文件');
+      fs.mkdirSync(require('path').dirname(lockPath), { recursive: true });
+
+      // 1) 死进程留下的锁：立刻清掉
       const r = spawnSync(process.execPath, ['-e', '']);
       const deadPid = r && r.pid ? r.pid : 99999999;
-      fs.mkdirSync(require('path').dirname(lockPath), { recursive: true });
       fs.writeFileSync(lockPath, `${deadPid}-${Date.now()}-dead`);
       const t0 = Date.now();
       const tok = await wc.acquireLoginLock(() => {}, { waitMs: 400 });
@@ -2822,9 +2915,20 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
       assert.ok(tok, '应立刻清掉死进程留下的锁并拿到新锁');
       assert.ok(elapsed < 400, `不应等到 waitMs 超时（实际 ${elapsed} ms）`);
       wc.releaseLoginLock(tok);
+      assert.ok(!fs.existsSync(lockPath), 'releaseLoginLock 要删掉自己的锁');
+
+      // 2) 旧版本写到一半的空锁：超过 10 秒视为陈旧，不再卡满 2 分钟
+      fs.writeFileSync(lockPath, '');
+      const oldTime = new Date(Date.now() - 15000);
+      fs.utimesSync(lockPath, oldTime, oldTime);
+      const t1 = Date.now();
+      const tok2 = await wc.acquireLoginLock(() => {}, { waitMs: 400 });
+      assert.ok(tok2, '空锁超过 10 秒也应立刻清掉');
+      assert.ok(Date.now() - t1 < 400, '清理空锁不应等到 waitMs 超时');
+      wc.releaseLoginLock(tok2);
     } finally {
-      try { fs.rmSync(lockPath, { force: true }); } catch { /* ignore */ }
-      if (backup !== null) { try { fs.writeFileSync(lockPath, backup); } catch { /* ignore */ } }
+      config.CACHE_DIR = oldCacheDir;
+      try { fs.rmSync(tmpCache, { recursive: true, force: true }); } catch { /* ignore */ }
     }
   });
 

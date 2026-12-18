@@ -325,7 +325,7 @@ async function passwordLogin({ user, pass, getCode, onLog = () => {}, onPrompt =
 }
 
 /**
- * 连 Steam 的超时（毫秒）：默认 10 秒。
+ * 连 Steam 的超时（毫秒）：默认 15 秒。
  *
  * 以前写死 30 秒。跨境线路卡住时，用户要盯着任务卡满半分钟才看到「连接 Steam 超时」——
  * 而超时之后上层（packjob / videoplay）本来就会 resetSharedClient()，下一次重试用一条新线路，
@@ -350,6 +350,31 @@ function connectTimeoutMs() {
     if (fromSettings) return fromSettings;
   } catch { /* 没配、读不到都按默认走 */ }
   return 15000;
+}
+
+/**
+ * Steam 的 EResult 里这些属于连接/临时故障，可以换节点再试；认证错误、风控、
+ * LogonSessionReplaced 等重试只会再次失败甚至二次顶号，必须立刻抛给用户。
+ */
+const RETRYABLE_LOGON_ERESULTS = new Set([
+  2,  // Fail
+  3,  // NoConnection
+  10, // Busy
+  16, // Timeout
+  20, // ServiceUnavailable
+  35, // ConnectFailed
+  36, // HandshakeFailed
+  37, // IOFailure
+  38, // RemoteDisconnect
+  48, // TryAnotherCM
+]);
+
+function isRetryableLogonError(e) {
+  if (!e) return false;
+  const msg = String(e.message || '');
+  if (/^连接 Steam 超时/.test(msg)) return true;
+  if (e.eresult === undefined || e.eresult === null || e.eresult === '') return true;
+  return RETRYABLE_LOGON_ERESULTS.has(Number(e.eresult));
 }
 
 /** 建一个 steam-user 实例；prefer443 时打开 webCompatibilityMode（CM 只挑 websockets 且端口 :443） */
@@ -592,7 +617,16 @@ async function prepareCm443(client, { deadline, proxy = '', probeCm, onLog = () 
   let res = { best: null, total: endpoints.length, failed: endpoints };
   try { res = await probe(endpoints); } catch { res = { best: null, total: endpoints.length, failed: endpoints }; }
   if (!res || !res.best) {
+    const failed = (res && Array.isArray(res.failed) && res.failed.length) ? res.failed : endpoints;
     onLog(`443 端口探测${via}：${(res && res.total) || endpoints.length} 个节点全部不可达（加速器/代理可能未接管 Steam CM 流量）`);
+    // 443 全不可达：回退普通端口时继续复用客户端里已经取到的 websockets 列表
+    // （线上实测 74 个 websockets 节点里只有 14 个是 443，其余 27018/27019 等可直接回退），
+    // 不再新建 client 重新请求一次列表；同时把刚探测失败的 443 端点拉黑，避免回退又抽中。
+    try { client.options.webCompatibilityMode = false; } catch { /* ignore */ }
+    for (const ep of failed) {
+      try { client._ttlCache.add(`CM_DQ_websockets_${ep}`, 1, 1000 * 60 * 2); } catch { /* ignore */ }
+    }
+    patchCmSelection(client, null, failed);
     return { n443, try443: false, budget: 0 };
   }
   const best = res.best;
@@ -685,13 +719,16 @@ async function connect(refreshToken, { onLog = () => {}, createClient, probeCm }
       return await logOnOnce(first, refreshToken, { timeoutMs: phase1, onLog });
     } catch (e) {
       lastErr = e;
+      if (!isRetryableLogonError(e)) throw e;
       onLog(`443 端口连接失败（${e.message}），退回全部 CM 节点`);
     }
   }
   // 443 阶段用满预算（探测到可达节点时）后不会再留保底时间：过期就不要再白试一轮
   const fallbackMs = deadline - Date.now();
   if (fallbackMs >= 200) {
-    const client = n443 > 0 ? make(false) : first;
+    // 全不可达时 prepareCm443 已把 first 切回普通模式并保留了列表缓存，直接复用；
+    // 只有真正尝试过 443 且失败时，才需要新建一个普通客户端（first 已 opt-in 443 并带黑名单）。
+    const client = (try443 && n443 > 0) ? make(false) : first;
     try {
       return await logOnOnce(client, refreshToken, { timeoutMs: Math.max(200, fallbackMs), onLog });
     } catch (e) {
@@ -1406,8 +1443,9 @@ module.exports = {
   // depot_id=undefined → Steam 的 GetDepotDecryptionKey 直接回 Fail(EResult=2)，
   // 表现就是「分块重试：xxx 失败（Fail）」/「depot 密钥预热失败」。
   APP_ID, DEPOT_ID, TOKEN_FILE,
-  readToken, saveToken, clearToken, connectTimeoutMs,
+  readToken, saveToken, clearToken, connectTimeoutMs, isRetryableLogonError,
   qrLogin, passwordLogin, connect, preferCmOn443, probeCmEndpoints, prepareCm443,
+  __CM_LIST_CACHE_KEY: CM_LIST_CACHE_KEY,
   createQrSession, awaitQrSession,
   createPasswordSession, finishSession,
   getPublishedFileDetails, downloadItem, downloadFileResumable,
