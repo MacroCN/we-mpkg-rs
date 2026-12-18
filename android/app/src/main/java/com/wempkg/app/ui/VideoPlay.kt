@@ -1,6 +1,8 @@
 package com.wempkg.app.ui
 
 import android.app.Activity
+import android.database.ContentObserver
+import android.media.AudioManager
 import android.app.PictureInPictureParams
 import android.app.PendingIntent
 import android.app.RemoteAction
@@ -15,6 +17,8 @@ import android.graphics.drawable.Icon
 import android.net.Uri
 import android.provider.Settings
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.util.Rational
 import android.view.View
 import android.view.ViewGroup
@@ -98,6 +102,7 @@ import kotlinx.coroutines.withContext
 import java.net.URLEncoder
 import kotlin.math.abs
 import kotlin.math.hypot
+import kotlin.math.roundToInt
 
 /** 网页端 player.js 的倍速档位，循环切换 */
 private val SPEEDS = listOf(1.0f, 1.5f, 2.0f, 3.0f)
@@ -126,8 +131,8 @@ private tailrec fun Context.findActivity(): Activity? = when (this) {
  *
  * 控制条和手势按网页端 player.html 的手感自绘，不用 ExoPlayer 原生那套：
  *   - 单击画面切控件、双击左/右半边 ∓/+10 秒并闪提示；
- *   - 上下滑：左半屏调亮度、右半屏调音量（和网页端一致），带 HUD 百分比；
- *   - 倍速按 1.0/1.5/2.0/3.0 循环、音量滑块；
+ *   - 上下滑：左半屏调亮度、右半屏调系统媒体音量（和网页端一致），带 HUD 百分比；
+ *   - 倍速按 1.0/1.5/2.0/3.0 循环、音量滑块直接联动系统媒体音量；
  *   - 进页面即沉浸全屏，可切出全屏、可切横竖屏；
  *   - 播放中 3 秒不动自动收起控件。
  */
@@ -162,7 +167,22 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
     var dragging by remember { mutableStateOf(false) }
     var dragMs by remember { mutableStateOf(0L) }
     var speed by remember { mutableStateOf(prefs.getFloat("player_speed", 1.0f)) }
-    var volume by remember { mutableStateOf(prefs.getFloat("player_volume", 1.0f)) }
+    // 音量直接联动系统媒体音量（STREAM_MUSIC），不再维护独立的播放器音量；
+    // ExoPlayer 自身保持 1.0，实际响度由系统音量流决定，小窗和硬件音量键也能一致。
+    val audioManager = remember(context) { context.getSystemService(Context.AUDIO_SERVICE) as AudioManager }
+    val mediaVolMin = remember(audioManager) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            runCatching { audioManager.getStreamMinVolume(AudioManager.STREAM_MUSIC) }.getOrDefault(0)
+        } else 0
+    }
+    val mediaVolMax = remember(audioManager) {
+        runCatching { audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC) }.getOrDefault(1).coerceAtLeast(mediaVolMin + 1)
+    }
+    fun currentSystemVolumeFraction(): Float {
+        val cur = runCatching { audioManager.getStreamVolume(AudioManager.STREAM_MUSIC) }.getOrDefault(mediaVolMin)
+        return ((cur - mediaVolMin).toFloat() / (mediaVolMax - mediaVolMin)).coerceIn(0f, 1f)
+    }
+    var volume by remember { mutableStateOf(currentSystemVolumeFraction()) }
     // 画面亮度：直接改本窗口的 screenBrightness（真降背光，不是盖一层黑），1 = 系统亮度
     var brightness by remember { mutableStateOf(prefs.getFloat("player_bright", 1.0f)) }
     // 双击快进 / 调音量亮度的临时提示（"+10s"、"音量 60%"），闪一下就没
@@ -269,18 +289,26 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
         prefs.edit().putFloat("player_speed", s).apply()
     }
 
-    /** 拖动手势里实时改音量：每帧都写 prefs 太贵，松手时再落盘 */
+    /** 拖动/滑块实时改系统媒体音量：ExoPlayer 自身保持 1.0，跟随系统媒体音量流 */
     fun setVolumeLive(v: Float) {
-        val nv = v.coerceIn(0f, 1f)
-        volume = nv
-        val a = audioPlayer
-        if (a != null) {
-            a.volume = nv
-            video.volume = 0f
-        } else {
-            video.volume = nv
+        val span = (mediaVolMax - mediaVolMin).coerceAtLeast(1)
+        val idx = (mediaVolMin + (v.coerceIn(0f, 1f) * span).roundToInt()).coerceIn(mediaVolMin, mediaVolMax)
+        runCatching { audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, idx, 0) }
+        val actual = ((idx - mediaVolMin).toFloat() / span).coerceIn(0f, 1f)
+        volume = actual
+        hud = t("音量", "Volume") + " ${(actual * 100).roundToInt()}%"
+    }
+
+    // 硬件音量键、控制中心或其他应用改了系统音量时，同步刷新播放器滑块
+    DisposableEffect(audioManager) {
+        val observer = object : ContentObserver(Handler(Looper.getMainLooper())) {
+            override fun onChange(selfChange: Boolean) {
+                val cur = currentSystemVolumeFraction()
+                if (abs(cur - volume) > 0.0001f) volume = cur
+            }
         }
-        hud = t("音量", "Volume") + " ${(nv * 100).toInt()}%"
+        runCatching { context.contentResolver.registerContentObserver(Settings.System.CONTENT_URI, true, observer) }
+        onDispose { runCatching { context.contentResolver.unregisterContentObserver(observer) } }
     }
 
     fun setBrightnessLive(v: Float) {
@@ -548,7 +576,6 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
     fun startAudioAttempt(reason: String, text: String, showError: Boolean) {
         runCatching {
             Logx.w("player", "切换到纯音频兜底：$reason（第 ${audioRetries + 1} 次）")
-            val vol = volume
             video.volume = 0f
             val a = ExoPlayer.Builder(context).build()
             a.addListener(object : Player.Listener {
@@ -576,7 +603,7 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
             a.setMediaItem(MediaItem.Builder().setUri(playUrl("audio")).build())
             a.prepare()
             a.playWhenReady = true
-            a.volume = vol
+            a.volume = 1f
             audioPlayer = a
             if (showError) error = text
         }.onFailure { error = text }
@@ -832,11 +859,12 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
         }
     }
 
-    // 初始音量/倍速（记住上次用的，和网页端存 localStorage 一个意思）
+    // 初始倍速；音量由系统媒体音量决定，ExoPlayer 固定 1.0 交给系统流控制
     LaunchedEffect(Unit) {
         // 诊断模式下补一段 30 秒采样：启动那 10 秒里播放器还没起，抖帧全在窗口外
         if (Logx.verbose) PerfSampler.start(context, PerfSampler.PLAY_SAMPLE_MS)
-        video.volume = volume
+        video.volume = 1f
+        volume = currentSystemVolumeFraction()
         video.setPlaybackParameters(PlaybackParameters(speed))
     }
 
@@ -950,8 +978,7 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
                         }
                         // 松手：竖向手势收尾（落盘 + 提示自动消失）
                         if (mode != 0) {
-                            if (mode == 1) prefs.edit().putFloat("player_volume", volume).apply()
-                            else prefs.edit().putFloat("player_bright", brightness).apply()
+                            if (mode == 2) prefs.edit().putFloat("player_bright", brightness).apply()
                             hudSeq += 1
                             return@awaitEachGesture
                         }
@@ -1129,8 +1156,9 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
                         Slider(
                             value = volume,
                             onValueChange = { setVolumeLive(it) },
-                            onValueChangeFinished = { prefs.edit().putFloat("player_volume", volume).apply(); hudSeq += 1 },
+                            onValueChangeFinished = { hudSeq += 1 },
                             valueRange = 0f..1f,
+                            steps = (mediaVolMax - mediaVolMin - 1).coerceAtLeast(0),
                             modifier = Modifier.width(100.dp).height(26.dp),
                             colors = SliderDefaults.colors(
                                 thumbColor = Color(0xFFFFFFFF),
