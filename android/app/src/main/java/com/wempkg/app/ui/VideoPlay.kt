@@ -137,7 +137,8 @@ private tailrec fun Context.findActivity(): Activity? = when (this) {
  *
  * 控制条和手势按网页端 player.html 的手感自绘，不用 ExoPlayer 原生那套：
  *   - 单击画面切控件、双击左/右半边 ∓/+10 秒并闪提示；
- *   - 上下滑：左半屏调亮度、右半屏调系统媒体音量（和网页端一致），带 HUD 百分比；
+ *   - 左右滑动拖动进度，步长 1 秒；
+ *   - 亮度和音量只在屏幕两侧的悬浮按钮上按住滑动调节，画面上不再响应上下滑动；
  *   - 倍速按 1.0/1.5/2.0/3.0 循环、音量滑块直接联动系统媒体音量；
  *   - 进页面即沉浸全屏，可切出全屏、可切横竖屏；
  *   - 播放中 3 秒不动自动收起控件。
@@ -968,8 +969,8 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
             modifier = Modifier.fillMaxSize(),
         )
 
-        // 手势层：单击切控件、双击左/右半边 ∓/+10s、左右滑动拖进度（步长 1 秒）、
-        // 左右半边上下滑分别调亮度和音量
+        // 手势层：单击切控件、双击左/右半边 ∓/+10s、左右滑动拖进度（步长 1 秒）；
+        // 上下滑动不再调节亮度/音量，亮度和音量只由两侧悬浮按钮按住滑动控制
         Box(
             Modifier
                 .fillMaxSize()
@@ -981,12 +982,10 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
                         val down = awaitFirstDown(requireUnconsumed = false)
                         val leftHalf = down.position.x < size.width / 2f
                         val t0 = System.currentTimeMillis()
-                        val v0 = volume
-                        val b0 = brightness
                         val startPos = video.currentPosition.coerceAtLeast(0L)
                         val durMs = video.duration.takeIf { it > 0 } ?: durationMs
                         var moved = 0f
-                        var mode = 0 // 0 未定，1 音量，2 亮度，3 横向拖进度，-1 忽略
+                        var mode = 0 // 0 未定，3 横向拖进度，-1 忽略
                         var upAt = t0
                         while (true) {
                             val ev = awaitPointerEvent()
@@ -1001,23 +1000,15 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
                             if (mode == 0 && moved > slop) {
                                 singleTapJob?.cancel()
                                 singleTapJob = null
-                                when {
-                                    abs(dx) > abs(dy) -> {
-                                        if (durMs > 0) {
-                                            mode = 3
-                                            controlsVisible = true
-                                            controlsHold = true
-                                            dragging = true
-                                            dragMs = startPos
-                                            hud = fmt(startPos) + " / " + fmt(durMs)
-                                        } else {
-                                            mode = -1
-                                        }
-                                    }
-                                    else -> {
-                                        mode = if (leftHalf) 2 else 1
-                                        controlsVisible = true
-                                    }
+                                mode = if (abs(dx) > abs(dy) && durMs > 0) {
+                                    controlsVisible = true
+                                    controlsHold = true
+                                    dragging = true
+                                    dragMs = startPos
+                                    hud = fmt(startPos) + " / " + fmt(durMs)
+                                    3
+                                } else {
+                                    -1
                                 }
                             }
                             if (mode == 3) {
@@ -1030,11 +1021,6 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
                                     val sign = if (steps >= 0) "+" else "−"
                                     hud = fmt(target) + " / " + fmt(durMs) + "  " + sign + abs(steps) + "s"
                                 }
-                            } else if (mode == 1 || mode == 2) {
-                                ch.consume()
-                                // 半屏多一点走完整个量程，跟网页端 -dy / (h*0.55) 一致
-                                val ratio = -dy / (size.height * 0.55f)
-                                if (mode == 1) setVolumeLive(v0 + ratio) else setBrightnessLive(b0 + ratio)
                             }
                         }
                         // 松手：横向拖动落定到目标进度
@@ -1044,12 +1030,6 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
                             positionMs = target
                             dragging = false
                             controlsHold = false
-                            hudSeq += 1
-                            return@awaitEachGesture
-                        }
-                        // 松手：竖向手势收尾（落盘 + 提示自动消失）
-                        if (mode == 1 || mode == 2) {
-                            if (mode == 2) prefs.edit().putFloat("player_bright", brightness).apply()
                             hudSeq += 1
                             return@awaitEachGesture
                         }
