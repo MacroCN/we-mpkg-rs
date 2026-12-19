@@ -58,7 +58,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -71,7 +70,6 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
@@ -175,10 +173,8 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
     var dragMs by remember { mutableStateOf(0L) }
     // 正在按住侧边亮度/音量按钮或横向拖动进度时，先不自动收起控件
     var controlsHold by remember { mutableStateOf(false) }
-    // 根布局高度：侧边按钮按屏幕高度比例换算亮度/音量滑动的量程
-    var rootHeightPx by remember { mutableStateOf(1f) }
-    var sideVolumeStart by remember { mutableStateOf(0f) }
-    var sideBrightStart by remember { mutableStateOf(0f) }
+    // 当前正在按住拖动的侧边按钮（只用于高亮反馈）
+    var activeSide by remember { mutableStateOf<SideAdjustIcon?>(null) }
     var speed by remember { mutableStateOf(prefs.getFloat("player_speed", 1.0f)) }
     // 音量直接联动系统媒体音量（STREAM_MUSIC），不再维护独立的播放器音量；
     // ExoPlayer 自身保持 1.0，实际响度由系统音量流决定，小窗和硬件音量键也能一致。
@@ -946,12 +942,7 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
         }
     }
 
-    Box(
-        Modifier
-            .fillMaxSize()
-            .background(Color(0xFF000000))
-            .onSizeChanged { rootHeightPx = it.height.toFloat().coerceAtLeast(1f) },
-    ) {
+    Box(Modifier.fillMaxSize().background(Color(0xFF000000))) {
         AndroidView(
             factory = { ctx ->
                 PlayerView(ctx).apply {
@@ -978,14 +969,44 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
                     val slop = 14.dp.toPx()
                     // 横向每滑过约 12dp 走 1 秒，和「拖动进度条步长 1 秒」对应
                     val seekStepPx = 12.dp.toPx()
+                    // 侧边按钮 46dp + 距边 14dp -> 圆心距边 37dp，命中区半径放大到 30dp
+                    val sideCenterInset = 37.dp.toPx()
+                    val sideHitRadius = 30.dp.toPx()
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
                         val leftHalf = down.position.x < size.width / 2f
                         val t0 = System.currentTimeMillis()
                         val startPos = video.currentPosition.coerceAtLeast(0L)
                         val durMs = video.duration.takeIf { it > 0 } ?: durationMs
+                        val centerY = size.height / 2f
+                        val hitSide: SideAdjustIcon? = if (controlsVisible && !pipMode &&
+                            abs(down.position.y - centerY) <= sideHitRadius
+                        ) {
+                            when {
+                                abs(down.position.x - sideCenterInset) <= sideHitRadius -> SideAdjustIcon.BRIGHTNESS
+                                abs(down.position.x - (size.width - sideCenterInset)) <= sideHitRadius -> SideAdjustIcon.VOLUME
+                                else -> null
+                            }
+                        } else null
+                        // 侧边按钮：按下就保持控件显示，但没滑过阈值（轻点）不改变任何值
+                        var mode = when (hitSide) {
+                            SideAdjustIcon.BRIGHTNESS -> 4
+                            SideAdjustIcon.VOLUME -> 5
+                            null -> 0
+                        } // 0 未定，3 横向拖进度，4 亮度按钮，5 音量按钮，-1 忽略
+                        val sideStart = when (hitSide) {
+                            SideAdjustIcon.BRIGHTNESS -> brightness
+                            SideAdjustIcon.VOLUME -> volume
+                            null -> 0f
+                        }
+                        var sideStarted = false
+                        if (hitSide != null) {
+                            singleTapJob?.cancel()
+                            singleTapJob = null
+                            activeSide = hitSide
+                            controlsHold = true
+                        }
                         var moved = 0f
-                        var mode = 0 // 0 未定，3 横向拖进度，-1 忽略
                         var upAt = t0
                         while (true) {
                             val ev = awaitPointerEvent()
@@ -997,6 +1018,14 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
                             val dx = ch.position.x - down.position.x
                             val dy = ch.position.y - down.position.y
                             moved = maxOf(moved, hypot(dx, dy))
+                            if ((mode == 4 || mode == 5) && moved > slop) {
+                                ch.consume()
+                                sideStarted = true
+                                // 半屏多一点走完整个量程，向上滑增大
+                                val ratio = -dy / (size.height * 0.55f)
+                                if (mode == 4) setBrightnessLive(sideStart + ratio) else setVolumeLive(sideStart + ratio)
+                                continue
+                            }
                             if (mode == 0 && moved > slop) {
                                 singleTapJob?.cancel()
                                 singleTapJob = null
@@ -1022,6 +1051,16 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
                                     hud = fmt(target) + " / " + fmt(durMs) + "  " + sign + abs(steps) + "s"
                                 }
                             }
+                        }
+                        // 松手：侧边按钮收尾（只有真的拖动过才落盘/闪提示）
+                        if (mode == 4 || mode == 5) {
+                            if (sideStarted) {
+                                if (mode == 4) prefs.edit().putFloat("player_bright", brightness).apply()
+                                hudSeq += 1
+                            }
+                            controlsHold = false
+                            activeSide = null
+                            return@awaitEachGesture
                         }
                         // 松手：横向拖动落定到目标进度
                         if (mode == 3) {
@@ -1058,38 +1097,18 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
                 },
         )
 
-        // 左右两侧居中的亮度 / 音量按钮：必须按住按钮再上下滑才生效，避免在画面上乱滑误触
+        // 左右两侧居中的亮度 / 音量按钮：必须按住按钮再上下滑才生效，避免在画面上乱滑误触；
+        // 触摸由整屏手势层按按钮命中区统一接管，按钮本身只负责显示，避免叠加层抢事件
         if (controlsVisible && !pipMode) {
             SideAdjustButton(
                 icon = SideAdjustIcon.BRIGHTNESS,
+                active = activeSide == SideAdjustIcon.BRIGHTNESS,
                 modifier = Modifier.align(Alignment.CenterStart).padding(start = 14.dp),
-                onDragStart = {
-                    sideBrightStart = brightness
-                    controlsHold = true
-                },
-                onDragDelta = { deltaPx ->
-                    setBrightnessLive(sideBrightStart + deltaPx / (rootHeightPx * 0.55f))
-                },
-                onDragEnd = {
-                    prefs.edit().putFloat("player_bright", brightness).apply()
-                    controlsHold = false
-                    hudSeq += 1
-                },
             )
             SideAdjustButton(
                 icon = SideAdjustIcon.VOLUME,
+                active = activeSide == SideAdjustIcon.VOLUME,
                 modifier = Modifier.align(Alignment.CenterEnd).padding(end = 14.dp),
-                onDragStart = {
-                    sideVolumeStart = volume
-                    controlsHold = true
-                },
-                onDragDelta = { deltaPx ->
-                    setVolumeLive(sideVolumeStart + deltaPx / (rootHeightPx * 0.55f))
-                },
-                onDragEnd = {
-                    controlsHold = false
-                    hudSeq += 1
-                },
             )
         }
 
@@ -1284,64 +1303,19 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
 /** 屏幕左右两侧的亮度 / 音量悬浮按钮图标 */
 private enum class SideAdjustIcon { BRIGHTNESS, VOLUME }
 
-/**
- * 侧边调节按钮：只有按住按钮并纵向拖动超过阈值才开始调节，轻点不改变任何状态；
- * 滑动过程中指针可以移出按钮范围，松手才结束。这样不会和画面上左右滑动拖进度互相误触。
- */
+/** 侧边调节按钮的视觉外观（触摸由播放器整屏手势层按命中区接管） */
 @Composable
 private fun SideAdjustButton(
     icon: SideAdjustIcon,
+    active: Boolean,
     modifier: Modifier = Modifier,
-    onDragStart: () -> Unit,
-    onDragDelta: (Float) -> Unit,
-    onDragEnd: () -> Unit,
 ) {
-    var pressed by remember { mutableStateOf(false) }
-    val startRef by rememberUpdatedState(onDragStart)
-    val deltaRef by rememberUpdatedState(onDragDelta)
-    val endRef by rememberUpdatedState(onDragEnd)
     Box(
         modifier
             .size(46.dp)
             .clip(CircleShape)
-            .background(if (pressed) Color(0x99000000) else Color(0x66000000))
-            .border(1.dp, if (pressed) Color(0x88FFFFFF) else Color(0x33FFFFFF), CircleShape)
-            .pointerInput(icon) {
-                val slop = 10.dp.toPx()
-                awaitEachGesture {
-                    val down = awaitFirstDown(requireUnconsumed = false)
-                    down.consume()
-                    pressed = true
-                    var lastY = down.position.y
-                    var accY = 0f
-                    var dragging = false
-                    try {
-                        while (true) {
-                            val ev = awaitPointerEvent()
-                            val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
-                            if (!ch.pressed) break
-                            val dy = ch.position.y - lastY
-                            lastY = ch.position.y
-                            if (!dragging) {
-                                accY += dy
-                                if (abs(accY) > slop) {
-                                    dragging = true
-                                    startRef()
-                                    deltaRef(-accY)
-                                    ch.consume()
-                                }
-                            } else {
-                                // 手指向上滑为正：增大亮度/音量
-                                deltaRef(-dy)
-                                ch.consume()
-                            }
-                        }
-                    } finally {
-                        if (dragging) endRef()
-                        pressed = false
-                    }
-                }
-            },
+            .background(if (active) Color(0xAA000000) else Color(0x66000000))
+            .border(1.dp, if (active) Color(0x99FFFFFF) else Color(0x33FFFFFF), CircleShape),
         contentAlignment = Alignment.Center,
     ) {
         Canvas(Modifier.size(24.dp)) { drawSideAdjustIcon(icon) }
