@@ -1013,12 +1013,12 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
                         var mode = when (hitSide) {
                             PlayerIcon.BRIGHTNESS -> 4
                             PlayerIcon.VOLUME -> 5
-                            null -> 0
+                            else -> 0
                         } // 0 未定，3 横向拖进度，4 亮度按钮，5 音量按钮，-1 忽略
                         val sideStart = when (hitSide) {
                             PlayerIcon.BRIGHTNESS -> brightness
                             PlayerIcon.VOLUME -> volume
-                            null -> 0f
+                            else -> 0f
                         }
                         var sideStarted = false
                         if (hitSide != null) {
