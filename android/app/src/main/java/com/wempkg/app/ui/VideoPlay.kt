@@ -63,11 +63,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
@@ -178,7 +180,7 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
     // 正在按住侧边亮度/音量按钮或横向拖动进度时，先不自动收起控件
     var controlsHold by remember { mutableStateOf(false) }
     // 当前正在按住拖动的侧边按钮（只用于高亮反馈）
-    var activeSide by remember { mutableStateOf<SideAdjustIcon?>(null) }
+    var activeSide by remember { mutableStateOf<PlayerIcon?>(null) }
     var speed by remember { mutableStateOf(prefs.getFloat("player_speed", 1.0f)) }
     // 音量直接联动系统媒体音量（STREAM_MUSIC），不再维护独立的播放器音量；
     // ExoPlayer 自身保持 1.0，实际响度由系统音量流决定，小窗和硬件音量键也能一致。
@@ -998,24 +1000,24 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
                         val startPos = video.currentPosition.coerceAtLeast(0L)
                         val durMs = video.duration.takeIf { it > 0 } ?: durationMs
                         val centerY = size.height / 2f
-                        val hitSide: SideAdjustIcon? = if (controlsVisible && !pipMode &&
+                        val hitSide: PlayerIcon? = if (controlsVisible && !pipMode &&
                             abs(down.position.y - centerY) <= sideHitRadius
                         ) {
                             when {
-                                abs(down.position.x - sideCenterLeft) <= sideHitRadius -> SideAdjustIcon.BRIGHTNESS
-                                abs(down.position.x - sideCenterRight) <= sideHitRadius -> SideAdjustIcon.VOLUME
+                                abs(down.position.x - sideCenterLeft) <= sideHitRadius -> PlayerIcon.BRIGHTNESS
+                                abs(down.position.x - sideCenterRight) <= sideHitRadius -> PlayerIcon.VOLUME
                                 else -> null
                             }
                         } else null
                         // 侧边按钮：按下就保持控件显示，但没滑过阈值（轻点）不改变任何值
                         var mode = when (hitSide) {
-                            SideAdjustIcon.BRIGHTNESS -> 4
-                            SideAdjustIcon.VOLUME -> 5
+                            PlayerIcon.BRIGHTNESS -> 4
+                            PlayerIcon.VOLUME -> 5
                             null -> 0
                         } // 0 未定，3 横向拖进度，4 亮度按钮，5 音量按钮，-1 忽略
                         val sideStart = when (hitSide) {
-                            SideAdjustIcon.BRIGHTNESS -> brightness
-                            SideAdjustIcon.VOLUME -> volume
+                            PlayerIcon.BRIGHTNESS -> brightness
+                            PlayerIcon.VOLUME -> volume
                             null -> 0f
                         }
                         var sideStarted = false
@@ -1120,13 +1122,13 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
         // 触摸由整屏手势层按按钮命中区统一接管，按钮本身只负责显示，避免叠加层抢事件
         if (controlsVisible && !pipMode) {
             SideAdjustButton(
-                icon = SideAdjustIcon.BRIGHTNESS,
-                active = activeSide == SideAdjustIcon.BRIGHTNESS,
+                icon = PlayerIcon.BRIGHTNESS,
+                active = activeSide == PlayerIcon.BRIGHTNESS,
                 modifier = Modifier.align(Alignment.CenterStart).padding(start = 14.dp + cutoutLeftDp),
             )
             SideAdjustButton(
-                icon = SideAdjustIcon.VOLUME,
-                active = activeSide == SideAdjustIcon.VOLUME,
+                icon = if (volume <= 0.001f) PlayerIcon.VOLUME_MUTE else PlayerIcon.VOLUME,
+                active = activeSide == PlayerIcon.VOLUME,
                 modifier = Modifier.align(Alignment.CenterEnd).padding(end = 14.dp + cutoutRightDp),
             )
         }
@@ -1144,7 +1146,7 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
                     .then(topBarInset)
                     .padding(start = 12.dp + cutoutLeftDp, top = 12.dp + cutoutTopDp),
             ) {
-                PlayerPill(t("关闭", "Close")) { onClose() }
+                PlayerIconButton(PlayerIcon.CLOSE) { onClose() }
             }
         }
 
@@ -1218,12 +1220,9 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
                     },
                 contentAlignment = Alignment.Center,
             ) {
-                Text(
-                    if (playing) "❚❚" else "▶",
-                    color = Color(0xFFFFFFFF),
-                    fontSize = 22.sp,
-                    fontWeight = FontWeight.Bold,
-                )
+                Canvas(Modifier.size(30.dp)) {
+                    drawPlayerIcon(if (playing) PlayerIcon.PAUSE else PlayerIcon.PLAY)
+                }
             }
         }
 
@@ -1287,7 +1286,9 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
                             bump(t("倍速", "Speed") + " " + String.format("%.1f×", speed))
                         }
                         Spacer(Modifier.width(10.dp))
-                        Text(if (volume <= 0.001f) "🔇" else "🔊", color = Color(0xFFFFFFFF), fontSize = 13.sp)
+                        Canvas(Modifier.size(18.dp)) {
+                            drawPlayerIcon(if (volume <= 0.001f) PlayerIcon.VOLUME_MUTE else PlayerIcon.VOLUME)
+                        }
                         Spacer(Modifier.width(6.dp))
                         Slider(
                             value = volume,
@@ -1324,13 +1325,10 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
     }
 }
 
-/** 屏幕左右两侧的亮度 / 音量悬浮按钮图标 */
-private enum class SideAdjustIcon { BRIGHTNESS, VOLUME }
-
-/** 侧边调节按钮的视觉外观（触摸由播放器整屏手势层按命中区接管） */
+/** 屏幕左右两侧的亮度 / 音量悬浮按钮视觉（触摸由整屏手势层按命中区接管） */
 @Composable
 private fun SideAdjustButton(
-    icon: SideAdjustIcon,
+    icon: PlayerIcon,
     active: Boolean,
     modifier: Modifier = Modifier,
 ) {
@@ -1338,61 +1336,16 @@ private fun SideAdjustButton(
         modifier
             .size(46.dp)
             .clip(CircleShape)
-            .background(if (active) Color(0xAA000000) else Color(0x66000000))
-            .border(1.dp, if (active) Color(0x99FFFFFF) else Color(0x33FFFFFF), CircleShape),
+            .background(if (active) Color(0xAA000000) else Color(0x7A000000))
+            .border(1.dp, if (active) Color(0x99FFFFFF) else Color(0x30FFFFFF), CircleShape),
         contentAlignment = Alignment.Center,
     ) {
-        Canvas(Modifier.size(24.dp)) { drawSideAdjustIcon(icon) }
-    }
-}
-
-private fun DrawScope.drawSideAdjustIcon(icon: SideAdjustIcon) {
-    val s = size.minDimension
-    val w = s * 0.085f
-    val c = Offset(size.width / 2f, size.height / 2f)
-    when (icon) {
-        SideAdjustIcon.BRIGHTNESS -> {
-            drawCircle(Color.White, radius = s * 0.16f, center = c, style = Stroke(width = w))
-            for (i in 0 until 8) {
-                val a = Math.toRadians(i * 45.0)
-                val ca = cos(a).toFloat()
-                val sa = sin(a).toFloat()
-                drawLine(
-                    Color.White,
-                    Offset(c.x + ca * s * 0.27f, c.y + sa * s * 0.27f),
-                    Offset(c.x + ca * s * 0.42f, c.y + sa * s * 0.42f),
-                    strokeWidth = w,
-                    cap = StrokeCap.Round,
-                )
-            }
-        }
-        SideAdjustIcon.VOLUME -> {
-            val speaker = Path().apply {
-                moveTo(s * 0.10f, s * 0.40f)
-                lineTo(s * 0.27f, s * 0.40f)
-                lineTo(s * 0.50f, s * 0.22f)
-                lineTo(s * 0.50f, s * 0.78f)
-                lineTo(s * 0.27f, s * 0.60f)
-                lineTo(s * 0.10f, s * 0.60f)
-                close()
-            }
-            drawPath(speaker, Color.White)
-            drawArc(
-                Color.White, startAngle = -48f, sweepAngle = 96f, useCenter = false,
-                topLeft = Offset(s * 0.46f, s * 0.34f), size = Size(s * 0.24f, s * 0.32f),
-                style = Stroke(width = w, cap = StrokeCap.Round),
-            )
-            drawArc(
-                Color.White, startAngle = -45f, sweepAngle = 90f, useCenter = false,
-                topLeft = Offset(s * 0.42f, s * 0.22f), size = Size(s * 0.40f, s * 0.56f),
-                style = Stroke(width = w, cap = StrokeCap.Round),
-            )
-        }
+        Canvas(Modifier.size(24.dp)) { drawPlayerIcon(icon) }
     }
 }
 
 /**
- * 播放页专用药丸按钮：黑底 + 白字 + 白描边。
+ * 播放页专用药丸按钮：黑底 + 白字 + 浅描边。
  * 画面底色可能很亮也可能很黑，透明玻璃按钮会「融进去」看不见，所以用固定的高对比配色。
  */
 @Composable
@@ -1404,15 +1357,15 @@ private fun PlayerPill(text: String, onClick: () -> Unit) {
         fontWeight = FontWeight.Medium,
         modifier = Modifier
             .clip(RoundedCornerShape(50))
-            .background(Color(0xB0000000))
-            .border(1.dp, Color(0x40FFFFFF), RoundedCornerShape(50))
+            .background(Color(0xA8000000))
+            .border(1.dp, Color(0x38FFFFFF), RoundedCornerShape(50))
             .pointerInput(text) { detectTapGestures { onClick() } }
             .padding(horizontal = 12.dp, vertical = 7.dp),
     )
 }
 
-/** 右上角三个控件的图标：手绘，保证在按钮正中且大小一致（字符图标各机型差异太大） */
-private enum class PlayerIcon { EXPAND, COLLAPSE, ROTATE, PIP }
+/** 播放器全部控件图标：统一 24 网格、圆头圆角描边，按 MIUIX 线性图标风格绘制 */
+private enum class PlayerIcon { CLOSE, EXPAND, COLLAPSE, ROTATE, PIP, PLAY, PAUSE, BRIGHTNESS, VOLUME, VOLUME_MUTE }
 
 @Composable
 private fun PlayerIconButton(kind: PlayerIcon, onClick: () -> Unit) {
@@ -1420,82 +1373,178 @@ private fun PlayerIconButton(kind: PlayerIcon, onClick: () -> Unit) {
         Modifier
             .size(42.dp)
             .clip(CircleShape)
-            .background(Color(0xB0000000))
-            .border(1.dp, Color(0x40FFFFFF), CircleShape)
+            .background(Color(0xA8000000))
+            .border(1.dp, Color(0x38FFFFFF), CircleShape)
             .pointerInput(kind) { detectTapGestures { onClick() } },
         contentAlignment = Alignment.Center,
     ) {
-        Canvas(Modifier.size(22.dp)) { drawPlayerIcon(kind) }
+        Canvas(Modifier.size(24.dp)) { drawPlayerIcon(kind) }
     }
 }
 
 private fun DrawScope.drawPlayerIcon(kind: PlayerIcon) {
-    val s = size.minDimension
-    val w = s * 0.11f
-    val c = Offset(size.width / 2f, size.height / 2f)
+    val unit = size.minDimension / 24f
+    val ink = Color.White
+    val strokeWidth = 1.9f * unit
+    val lineStyle = Stroke(width = strokeWidth, cap = StrokeCap.Round, join = StrokeJoin.Round)
+    fun pt(x: Float, y: Float) = Offset(x * unit, y * unit)
+    fun roundPath(build: Path.() -> Unit): Path = Path().apply(build)
+
     when (kind) {
+        PlayerIcon.CLOSE -> {
+            drawLine(ink, pt(6.8f, 6.8f), pt(17.2f, 17.2f), strokeWidth, StrokeCap.Round)
+            drawLine(ink, pt(17.2f, 6.8f), pt(6.8f, 17.2f), strokeWidth, StrokeCap.Round)
+        }
+
         // 四角括号朝外：进全屏
         PlayerIcon.EXPAND -> {
-            val m = s * 0.10f
-            val l = s * 0.32f
-            drawLine(Color.White, Offset(m, m), Offset(m + l, m), strokeWidth = w)
-            drawLine(Color.White, Offset(m, m), Offset(m, m + l), strokeWidth = w)
-            drawLine(Color.White, Offset(s - m, m), Offset(s - m - l, m), strokeWidth = w)
-            drawLine(Color.White, Offset(s - m, m), Offset(s - m, m + l), strokeWidth = w)
-            drawLine(Color.White, Offset(m, s - m), Offset(m + l, s - m), strokeWidth = w)
-            drawLine(Color.White, Offset(m, s - m), Offset(m, s - m - l), strokeWidth = w)
-            drawLine(Color.White, Offset(s - m, s - m), Offset(s - m - l, s - m), strokeWidth = w)
-            drawLine(Color.White, Offset(s - m, s - m), Offset(s - m, s - m - l), strokeWidth = w)
+            val p = roundPath {
+                moveTo(4.8f * unit, 9.2f * unit); lineTo(4.8f * unit, 4.8f * unit); lineTo(9.2f * unit, 4.8f * unit)
+                moveTo(14.8f * unit, 4.8f * unit); lineTo(19.2f * unit, 4.8f * unit); lineTo(19.2f * unit, 9.2f * unit)
+                moveTo(4.8f * unit, 14.8f * unit); lineTo(4.8f * unit, 19.2f * unit); lineTo(9.2f * unit, 19.2f * unit)
+                moveTo(14.8f * unit, 19.2f * unit); lineTo(19.2f * unit, 19.2f * unit); lineTo(19.2f * unit, 14.8f * unit)
+            }
+            drawPath(p, ink, style = lineStyle)
         }
+
         // 四角括号朝内：退出全屏
         PlayerIcon.COLLAPSE -> {
-            val o = s * 0.30f
-            val l = s * 0.26f
-            drawLine(Color.White, Offset(o, o), Offset(o + l, o), strokeWidth = w)
-            drawLine(Color.White, Offset(o, o), Offset(o, o + l), strokeWidth = w)
-            drawLine(Color.White, Offset(s - o, o), Offset(s - o - l, o), strokeWidth = w)
-            drawLine(Color.White, Offset(s - o, o), Offset(s - o, o + l), strokeWidth = w)
-            drawLine(Color.White, Offset(o, s - o), Offset(o + l, s - o), strokeWidth = w)
-            drawLine(Color.White, Offset(o, s - o), Offset(o, s - o - l), strokeWidth = w)
-            drawLine(Color.White, Offset(s - o, s - o), Offset(s - o - l, s - o), strokeWidth = w)
-            drawLine(Color.White, Offset(s - o, s - o), Offset(s - o, s - o - l), strokeWidth = w)
+            val p = roundPath {
+                moveTo(8.8f * unit, 8.8f * unit); lineTo(12.6f * unit, 8.8f * unit)
+                moveTo(8.8f * unit, 8.8f * unit); lineTo(8.8f * unit, 12.6f * unit)
+                moveTo(15.2f * unit, 8.8f * unit); lineTo(11.4f * unit, 8.8f * unit)
+                moveTo(15.2f * unit, 8.8f * unit); lineTo(15.2f * unit, 12.6f * unit)
+                moveTo(8.8f * unit, 15.2f * unit); lineTo(12.6f * unit, 15.2f * unit)
+                moveTo(8.8f * unit, 15.2f * unit); lineTo(8.8f * unit, 11.4f * unit)
+                moveTo(15.2f * unit, 15.2f * unit); lineTo(11.4f * unit, 15.2f * unit)
+                moveTo(15.2f * unit, 15.2f * unit); lineTo(15.2f * unit, 11.4f * unit)
+            }
+            drawPath(p, ink, style = lineStyle)
         }
-        // 旋转箭头：一圈弧 + 箭头
+
+        // 旋转箭头：圆角弧线 + 圆角箭头
         PlayerIcon.ROTATE -> {
-            val r = s * 0.30f
+            val c = pt(12f, 12f)
+            val r = 7.1f * unit
+            val startDeg = -48f
+            val sweepDeg = 286f
             drawArc(
-                color = Color.White,
-                startAngle = 200f,
-                sweepAngle = 260f,
+                color = ink,
+                startAngle = startDeg,
+                sweepAngle = sweepDeg,
                 useCenter = false,
                 topLeft = Offset(c.x - r, c.y - r),
                 size = Size(r * 2f, r * 2f),
-                style = Stroke(width = w),
+                style = lineStyle,
             )
-            val a = Math.toRadians(100.0)
-            val tip = Offset(c.x + r * cos(a).toFloat(), c.y + r * sin(a).toFloat())
-            val path = Path().apply {
-                moveTo(tip.x - s * 0.10f, tip.y - s * 0.13f)
-                lineTo(tip.x + s * 0.15f, tip.y - s * 0.02f)
-                lineTo(tip.x - s * 0.06f, tip.y + s * 0.12f)
+            val endRad = Math.toRadians((startDeg + sweepDeg).toDouble())
+            val end = Offset(c.x + r * cos(endRad).toFloat(), c.y + r * sin(endRad).toFloat())
+            // 在弧线末端画一个沿切线方向的圆角三角箭头
+            val tangent = Math.toRadians((startDeg + sweepDeg + 90.0))
+            val dir = Offset(cos(tangent).toFloat(), sin(tangent).toFloat())
+            val perp = Offset(-dir.y, dir.x)
+            val tip = end + dir * (3.0f * unit)
+            val base = end - dir * (1.6f * unit)
+            val head = roundPath {
+                moveTo(tip.x, tip.y)
+                lineTo((base.x + perp.x * 2.3f * unit), (base.y + perp.y * 2.3f * unit))
+                lineTo((base.x - perp.x * 2.3f * unit), (base.y - perp.y * 2.3f * unit))
                 close()
             }
-            drawPath(path, Color.White)
+            drawPath(head, ink)
+            drawPath(head, ink, style = Stroke(width = 1.1f * unit, cap = StrokeCap.Round, join = StrokeJoin.Round))
         }
-        // 画中画：大框 + 右下小框
+
+        // 画中画：圆角大屏 + 右下角实心小屏
         PlayerIcon.PIP -> {
-            val m = s * 0.10f
-            drawRect(
-                color = Color.White,
-                topLeft = Offset(m, m),
-                size = Size(s - m * 2f, s - m * 2f),
-                style = Stroke(width = w),
+            drawRoundRect(
+                color = ink,
+                topLeft = pt(4.2f, 5.2f),
+                size = Size(15.6f * unit, 13.6f * unit),
+                cornerRadius = CornerRadius(2.8f * unit, 2.8f * unit),
+                style = lineStyle,
             )
-            drawRect(
-                color = Color.White,
-                topLeft = Offset(c.x + s * 0.02f, c.y + s * 0.06f),
-                size = Size(s * 0.26f, s * 0.16f),
+            drawRoundRect(
+                color = ink,
+                topLeft = pt(12.2f, 12.2f),
+                size = Size(5.8f * unit, 4.0f * unit),
+                cornerRadius = CornerRadius(1.2f * unit, 1.2f * unit),
             )
+        }
+
+        // 播放：圆角实心三角
+        PlayerIcon.PLAY -> {
+            val tri = roundPath {
+                moveTo(8.2f * unit, 5.8f * unit)
+                lineTo(18.7f * unit, 12.0f * unit)
+                lineTo(8.2f * unit, 18.2f * unit)
+                close()
+            }
+            drawPath(tri, ink)
+            drawPath(
+                tri, ink,
+                style = Stroke(width = 1.5f * unit, cap = StrokeCap.Round, join = StrokeJoin.Round),
+            )
+        }
+
+        // 暂停：两条圆角竖条
+        PlayerIcon.PAUSE -> {
+            val barW = 3.4f * unit
+            val barH = 14.0f * unit
+            val rad = CornerRadius(1.5f * unit, 1.5f * unit)
+            drawRoundRect(ink, topLeft = pt(7.0f, 5.0f), size = Size(barW, barH), cornerRadius = rad)
+            drawRoundRect(ink, topLeft = pt(13.6f, 5.0f), size = Size(barW, barH), cornerRadius = rad)
+        }
+
+        // 亮度：圆角太阳
+        PlayerIcon.BRIGHTNESS -> {
+            val c = pt(12f, 12f)
+            drawCircle(ink, radius = 3.4f * unit, center = c, style = Stroke(width = strokeWidth))
+            for (i in 0 until 8) {
+                val a = Math.toRadians(i * 45.0)
+                val ca = cos(a).toFloat()
+                val sa = sin(a).toFloat()
+                drawLine(
+                    ink,
+                    Offset(c.x + ca * 6.2f * unit, c.y + sa * 6.2f * unit),
+                    Offset(c.x + ca * 8.3f * unit, c.y + sa * 8.3f * unit),
+                    strokeWidth = strokeWidth,
+                    cap = StrokeCap.Round,
+                )
+            }
+        }
+
+        // 音量 / 静音：圆角喇叭 + 圆角声波 / 叉
+        PlayerIcon.VOLUME, PlayerIcon.VOLUME_MUTE -> {
+            val speaker = roundPath {
+                moveTo(3.6f * unit, 9.4f * unit)
+                lineTo(7.0f * unit, 9.4f * unit)
+                lineTo(11.4f * unit, 5.6f * unit)
+                lineTo(11.4f * unit, 18.4f * unit)
+                lineTo(7.0f * unit, 14.6f * unit)
+                lineTo(3.6f * unit, 14.6f * unit)
+                close()
+            }
+            drawPath(speaker, ink)
+            drawPath(
+                speaker, ink,
+                style = Stroke(width = 1.2f * unit, cap = StrokeCap.Round, join = StrokeJoin.Round),
+            )
+            if (kind == PlayerIcon.VOLUME) {
+                drawArc(
+                    color = ink, startAngle = -48f, sweepAngle = 96f, useCenter = false,
+                    topLeft = pt(11.2f, 8.6f), size = Size(5.0f * unit, 6.8f * unit),
+                    style = Stroke(width = 1.8f * unit, cap = StrokeCap.Round),
+                )
+                drawArc(
+                    color = ink, startAngle = -45f, sweepAngle = 90f, useCenter = false,
+                    topLeft = pt(10.8f, 5.9f), size = Size(9.4f * unit, 12.2f * unit),
+                    style = Stroke(width = 1.8f * unit, cap = StrokeCap.Round),
+                )
+            } else {
+                drawLine(ink, pt(15.2f, 9.6f), pt(19.8f, 14.4f), 1.8f * unit, StrokeCap.Round)
+                drawLine(ink, pt(19.8f, 9.6f), pt(15.2f, 14.4f), 1.8f * unit, StrokeCap.Round)
+            }
         }
     }
 }
