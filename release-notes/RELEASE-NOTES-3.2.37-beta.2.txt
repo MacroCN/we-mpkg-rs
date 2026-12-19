@@ -1,0 +1,11 @@
+we-mpkg-rs 3.2.37-beta.2（测试版）
+
+修复「打开 Steam 确认」按钮误报未安装 Steam 手机应用。
+
+本版改动
+- AndroidManifest 的 queries 中声明 Steam 手机应用包名
+  com.valvesoftware.android.steam.community，满足 Android 11+ 包可见性要求，
+  避免 getLaunchIntentForPackage 在已安装 Steam 时仍返回 null。
+- 包含 beta.1 的登录二次确认提示、「打开 Steam 确认」与「打开邮箱」按钮。
+
+这一版是测试版，供应用内 Beta 通道升级验证。
