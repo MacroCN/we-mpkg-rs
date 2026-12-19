@@ -37,6 +37,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -71,6 +72,8 @@ import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -942,6 +945,18 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
         }
     }
 
+    // 横屏时前置摄像头会变成侧边挖孔：按系统 displayCutout 动态取左右/顶部安全边距，
+    // 只有挖孔所在的一侧是非零值，按钮和命中区都往内让开，没有挖孔的一侧保持原位。
+    val density = LocalDensity.current
+    val layoutDirection = LocalLayoutDirection.current
+    val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
+    val cutoutLeftPx = if (landscape) WindowInsets.displayCutout.getLeft(density, layoutDirection).toFloat() else 0f
+    val cutoutRightPx = if (landscape) WindowInsets.displayCutout.getRight(density, layoutDirection).toFloat() else 0f
+    val cutoutTopPx = if (landscape) WindowInsets.displayCutout.getTop(density).toFloat() else 0f
+    val cutoutLeftDp = with(density) { cutoutLeftPx.toDp() }
+    val cutoutRightDp = with(density) { cutoutRightPx.toDp() }
+    val cutoutTopDp = with(density) { cutoutTopPx.toDp() }
+
     Box(Modifier.fillMaxSize().background(Color(0xFF000000))) {
         AndroidView(
             factory = { ctx ->
@@ -965,12 +980,15 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
         Box(
             Modifier
                 .fillMaxSize()
-                .pointerInput(item.id) {
+                .pointerInput(item.id, cutoutLeftPx, cutoutRightPx) {
                     val slop = 14.dp.toPx()
                     // 横向每滑过约 12dp 走 1 秒，和「拖动进度条步长 1 秒」对应
                     val seekStepPx = 12.dp.toPx()
-                    // 侧边按钮 46dp + 距边 14dp -> 圆心距边 37dp，命中区半径放大到 30dp
+                    // 侧边按钮 46dp + 距边 14dp -> 圆心距边 37dp，命中区半径放大到 30dp；
+                    // 横屏挖孔侧再额外加上 cutout 安全边距，和按钮实际位置保持一致
                     val sideCenterInset = 37.dp.toPx()
+                    val sideCenterLeft = sideCenterInset + cutoutLeftPx
+                    val sideCenterRight = size.width - sideCenterInset - cutoutRightPx
                     val sideHitRadius = 30.dp.toPx()
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
@@ -983,8 +1001,8 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
                             abs(down.position.y - centerY) <= sideHitRadius
                         ) {
                             when {
-                                abs(down.position.x - sideCenterInset) <= sideHitRadius -> SideAdjustIcon.BRIGHTNESS
-                                abs(down.position.x - (size.width - sideCenterInset)) <= sideHitRadius -> SideAdjustIcon.VOLUME
+                                abs(down.position.x - sideCenterLeft) <= sideHitRadius -> SideAdjustIcon.BRIGHTNESS
+                                abs(down.position.x - sideCenterRight) <= sideHitRadius -> SideAdjustIcon.VOLUME
                                 else -> null
                             }
                         } else null
@@ -1103,12 +1121,12 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
             SideAdjustButton(
                 icon = SideAdjustIcon.BRIGHTNESS,
                 active = activeSide == SideAdjustIcon.BRIGHTNESS,
-                modifier = Modifier.align(Alignment.CenterStart).padding(start = 14.dp),
+                modifier = Modifier.align(Alignment.CenterStart).padding(start = 14.dp + cutoutLeftDp),
             )
             SideAdjustButton(
                 icon = SideAdjustIcon.VOLUME,
                 active = activeSide == SideAdjustIcon.VOLUME,
-                modifier = Modifier.align(Alignment.CenterEnd).padding(end = 14.dp),
+                modifier = Modifier.align(Alignment.CenterEnd).padding(end = 14.dp + cutoutRightDp),
             )
         }
 
@@ -1119,7 +1137,12 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
 
         // 左上：关闭；右上：全屏 / 横竖屏 / 小窗（按播放器习惯放右上角，拇指够得到）
         if (controlsVisible) {
-            Box(Modifier.align(Alignment.TopStart).then(topBarInset).padding(12.dp)) {
+            Box(
+                Modifier
+                    .align(Alignment.TopStart)
+                    .then(topBarInset)
+                    .padding(start = 12.dp + cutoutLeftDp, top = 12.dp + cutoutTopDp),
+            ) {
                 PlayerPill(t("关闭", "Close")) { onClose() }
             }
         }
@@ -1128,7 +1151,7 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
             Modifier
                 .align(Alignment.TopEnd)
                 .then(topBarInset)
-                .padding(12.dp),
+                .padding(end = 12.dp + cutoutRightDp, top = 12.dp + cutoutTopDp),
             horizontalAlignment = Alignment.End,
         ) {
             if (controlsVisible) {
