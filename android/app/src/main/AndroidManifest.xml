@@ -6,6 +6,7 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <!-- 播放页调亮度：改整机亮度是特殊权限，用户需在系统设置页手动允许 -->
     <uses-permission android:name="android.permission.WRITE_SETTINGS" />
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <!-- 后台下载/打包保活：前台服务 + 通知（Android 13+ 通知需运行时授权，拒绝也能跑，只是看不到通知） -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
@@ -19,13 +20,10 @@
         tools:ignore="ScopedStorage" />
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29" />
-    <!-- 远程模式要连电脑的 192.168.x.x，属于本地网络。Android 16 的本地网络保护当前是
-         opt-in、后续版本会强制，提前声明并做运行时申请，避免将来直接连不出去。
-         没有用 Wi-Fi 扫描定位，所以标 neverForLocation。 -->
-    <uses-permission
-        android:name="android.permission.NEARBY_WIFI_DEVICES"
-        android:usesPermissionFlags="neverForLocation"
-        tools:targetApi="33" />
+    <!-- Android 17（API 37）本地网络保护：targetSdk 37 起访问 192.168.x.x 等局域网地址
+         必须声明并在运行时申请 ACCESS_LOCAL_NETWORK（属于 NEARBY_DEVICES 权限组）；
+         仅本机 127.0.0.1 回环访问不受影响。旧的 NEARBY_WIFI_DEVICES 方案已在 Android 17 废弃。 -->
+    <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
 
     <!-- Android 11+ 包可见性：要能查询/拉起壁纸引擎（安卓官方客户端） -->
     <queries>

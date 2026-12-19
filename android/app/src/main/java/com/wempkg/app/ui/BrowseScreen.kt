@@ -98,7 +98,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -568,7 +570,7 @@ fun BrowseScreen() {
         // 真正重新拉（下拉刷新/翻页/切筛选）就回顶部，别把旧位置恢复出来
         BrowseStore.scrollIndex = 0
         // 登录态每次刷新都重算：设置页里登录/退出后回到工坊，横幅必须跟着变
-        runCatching {
+        runCatchingCancellable {
             val cfg = Api.get("/api/config")
             needLogin = !cfg.optBoolean("loggedIn", false)
         }
@@ -630,6 +632,9 @@ fun BrowseScreen() {
                 val h = res.str("hint")
                 error = if (h.isEmpty()) resError else "$resError\n\n$h"
             }
+        } catch (c: CancellationException) {
+            // 筛选就绪/刷新会重启这个 LaunchedEffect；取消不是网络错误，不能把取消文案显示到界面
+            throw c
         } catch (e: Exception) {
             val msg = e.message ?: t("无法连接本地服务","Can't reach the local service")
             // 手里已经有列表（磁盘缓存/上一轮结果）时不要把红字盖在页面上：能看的内容比报错重要
@@ -641,7 +646,8 @@ fun BrowseScreen() {
             // 端口都还没开：冷启动刚打开 App 就是这个样子，别把 connection refused 甩给用户
             warming = items.isEmpty() && isPortClosed(e)
         } finally {
-            loading = false
+            // 被新 effect 取消时 loading 已由新一轮接管，别把它的加载态清掉
+            if (isActive) loading = false
         }
     }
 
@@ -675,10 +681,12 @@ fun BrowseScreen() {
             store.page = nextPage
             if (added.size < fresh.size || merged.size >= LoadMoreCap) limitReached = true
             if (fresh.isEmpty() || merged.size >= total) endReached = true
+        } catch (c: CancellationException) {
+            throw c
         } catch (e: Exception) {
             // 续页失败不弹错误卡片：已加载的内容照样能看，再滑一次还会重试
         } finally {
-            loadingMore = false
+            if (kotlinx.coroutines.currentCoroutineContext().isActive) loadingMore = false
         }
     }
 
@@ -689,7 +697,7 @@ fun BrowseScreen() {
         while (warming && tries < 150) {
             delay(400)
             tries++
-            val up = runCatching { Api.get("/api/config") }.isSuccess
+            val up = runCatchingCancellable { Api.get("/api/config") }.isSuccess
             if (up) {
                 warming = false
                 store.page = 1
@@ -703,7 +711,7 @@ fun BrowseScreen() {
     // 底栏双击本页：回到顶部
     // 这里 key 是自增计数：动画过程中 key 不会再变，Rolling 动画不会被重组打断
     LaunchedEffect(GlassBridge.scrollTopTick) {
-        if (GlassBridge.scrollTopTick > 0) runCatching { gridState.animateScrollToItem(0) }
+        if (GlassBridge.scrollTopTick > 0) runCatchingCancellable { gridState.animateScrollToItem(0) }
     }
 
     // 上滑隐藏底栏，下滑再出现。
@@ -1137,7 +1145,7 @@ internal fun WorkshopFloatBar() {
         idSearchBusy = true
         scope.launch {
             try {
-                val res = runCatching { Api.get("/api/item?id=$itemId&strict=1") }.getOrNull()
+                val res = runCatchingCancellable { Api.get("/api/item?id=$itemId&strict=1") }.getOrNull()
                 val err = res?.str("error").orEmpty()
                 val item = res?.takeIf { err.isEmpty() && it.str("id").isNotBlank() }?.toShopItem()
                 if (item != null) {
@@ -1168,7 +1176,7 @@ internal fun WorkshopFloatBar() {
                     ).show()
                 }
             } finally {
-                idSearchBusy = false
+                if (isActive) idSearchBusy = false
             }
         }
     }
@@ -1997,6 +2005,8 @@ private suspend fun queueJob(item: ShopItem, raw: Boolean, preset: String): Stri
             .put("preserveAudio", raw)
         val r = Api.post("/api/jobs", body)
         if (r.has("jobId")) "" else r.str("error").ifEmpty { t("提交失败","Submit failed") }
+    } catch (c: CancellationException) {
+        throw c
     } catch (e: Exception) {
         e.message ?: t("提交失败","Submit failed")
     }
@@ -2021,7 +2031,7 @@ fun ShopDetail(card: ShopItem, onClose: () -> Unit) {
         // 先用手里已有的摘要落一条浏览记录；后台补全详情后再更新一次预览/标题
         BrowseHistory.addViewed(context, card)
         if (detailCache[card.id] == null) {
-            val fetched = runCatching { Api.get("/api/item?id=${card.id}") }
+            val fetched = runCatchingCancellable { Api.get("/api/item?id=${card.id}") }
                 .getOrNull()
                 ?.takeIf { it.str("error").isEmpty() && it.str("id").isNotBlank() }
                 ?.toShopItem()
@@ -2038,7 +2048,7 @@ fun ShopDetail(card: ShopItem, onClose: () -> Unit) {
             }
         }
         // 关掉详情只是停轮询，任务还在跑：重开时按 itemId 把进度接回来（网页版 restoreItemJob）
-        val arr = runCatching { Api.get("/api/jobs").arrOf("jobs") }.getOrNull() ?: return@LaunchedEffect
+        val arr = runCatchingCancellable { Api.get("/api/jobs").arrOf("jobs") }.getOrNull() ?: return@LaunchedEffect
         val mine = (0 until arr.length())
             .mapNotNull { arr.optJSONObject(it) }
             .filter { it.str("itemId") == card.id }
@@ -2055,7 +2065,7 @@ fun ShopDetail(card: ShopItem, onClose: () -> Unit) {
     LaunchedEffect(jobId) {
         val id = jobId ?: return@LaunchedEffect
         while (true) {
-            val r = runCatching { Api.get("/api/jobs/$id") }.getOrNull()
+            val r = runCatchingCancellable { Api.get("/api/jobs/$id") }.getOrNull()
             if (r != null && r.has("state")) {
                 job = r.toDJob()
                 val st = r.str("state")
@@ -2169,10 +2179,12 @@ fun ShopDetail(card: ShopItem, onClose: () -> Unit) {
                                         Toast.LENGTH_SHORT,
                                     ).show()
                                 }
+                            } catch (c: CancellationException) {
+                                throw c
                             } catch (e: Exception) {
                                 Toast.makeText(context, e.message ?: t("提交失败","Submit failed"), Toast.LENGTH_SHORT).show()
                             } finally {
-                                busy = false
+                                if (isActive) busy = false
                             }
                         }
                     }
@@ -2185,7 +2197,7 @@ fun ShopDetail(card: ShopItem, onClose: () -> Unit) {
                         job = j,
                         onCancel = {
                             scope.launch {
-                                runCatching { Api.post("/api/jobs/${j.id}/cancel") }
+                                runCatchingCancellable { Api.post("/api/jobs/${j.id}/cancel") }
                             }
                         },
                         onOpen = { mode, path ->
@@ -2197,10 +2209,10 @@ fun ShopDetail(card: ShopItem, onClose: () -> Unit) {
                             Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                         },
                         onRetry = {
-                            scope.launch { runCatching { Api.post("/api/jobs/${j.id}/retry") } }
+                            scope.launch { runCatchingCancellable { Api.post("/api/jobs/${j.id}/retry") } }
                         },
                         onResume = {
-                            scope.launch { runCatching { Api.post("/api/jobs/${j.id}/resume") } }
+                            scope.launch { runCatchingCancellable { Api.post("/api/jobs/${j.id}/resume") } }
                         },
                     )
                 }

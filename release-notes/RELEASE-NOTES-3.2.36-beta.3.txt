@@ -1,0 +1,14 @@
+we-mpkg-rs 3.2.36-beta.3（测试版）
+
+按 Android 17（API 37）文档升级目标版本并调整权限申请。
+
+本版改动
+- compileSdk / targetSdk 升级到 37，构建工具升级到 37.0.0。
+- 移除 Android 16 过渡期的 NEARBY_WIFI_DEVICES 权限，按 Android 17 文档改为声明
+  ACCESS_LOCAL_NETWORK（属于 NEARBY_DEVICES 权限组）。
+- 远程模式连接电脑前，在 Android 17 上检查并申请 ACCESS_LOCAL_NETWORK；未授权时
+  等待系统授权结果后再继续连接，拒绝时提示可能无法访问局域网电脑。
+- 本地模式的 127.0.0.1 回环访问不受本地网络权限影响，不需要申请。
+- 包含 beta.1 协程取消修复与 beta.2 播放器系统音量联动。
+
+这一版是测试版，供应用内 Beta 通道升级验证。

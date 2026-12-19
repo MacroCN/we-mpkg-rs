@@ -37,6 +37,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
@@ -72,10 +73,12 @@ fun OutputsScreen() {
                 OutputFile(o.str("name"), o.optLong("size", 0L), o.optLong("mtime", 0L))
             }
             sel = sel.filter { n -> files.any { it.name == n } }.toSet()
+        } catch (c: kotlinx.coroutines.CancellationException) {
+            throw c
         } catch (e: Exception) {
             error = e.message ?: t("成品目录读取失败","Failed to read the output folder")
         } finally {
-            loading = false
+            if (isActive) loading = false
         }
     }
 
@@ -212,11 +215,15 @@ fun OutputsScreen() {
                                 sel = emptySet()
                                 selectMode = false
                                 tick++
+                            } catch (c: kotlinx.coroutines.CancellationException) {
+                                throw c
                             } catch (e: Exception) {
                                 Toast.makeText(context, e.message ?: t("删除失败","Delete failed"), Toast.LENGTH_SHORT).show()
                             } finally {
-                                busy = false
-                                confirmDelete = false
+                                if (isActive) {
+                                    busy = false
+                                    confirmDelete = false
+                                }
                             }
                         }
                     },

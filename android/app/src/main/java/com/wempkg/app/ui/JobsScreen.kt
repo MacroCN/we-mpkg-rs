@@ -57,7 +57,7 @@ fun JobsScreen() {
 
     // SSE 断线就重连；首次连接前先用一次普通查询垫底，避免空白
     LaunchedEffect(Unit) {
-        runCatching {
+        runCatchingCancellable {
             val arr = Api.get("/api/jobs").arrOf("jobs")
             jobs = if (arr == null) emptyList() else (0 until arr.length()).mapNotNull { arr.optJSONObject(it)?.toJob() }
         }
@@ -72,6 +72,8 @@ fun JobsScreen() {
                         jobs = (0 until arr.length()).mapNotNull { arr.optJSONObject(it)?.toJob() }
                     }
                 }
+            } catch (c: kotlinx.coroutines.CancellationException) {
+                throw c
             } catch (e: Exception) {
                 error = e.message
             }
@@ -93,7 +95,7 @@ fun JobsScreen() {
                 GlassButton(t("全部暂停","Pause all")) {
                     scope.launch {
                         jobs.filter { it.state == "downloading" || it.state == "packing" || it.state == "queued" }
-                            .forEach { runCatching { Api.post("/api/jobs/${it.id}/pause") } }
+                            .forEach { runCatchingCancellable { Api.post("/api/jobs/${it.id}/pause") } }
                     }
                 }
                 Spacer(Modifier.width(8.dp))
@@ -101,7 +103,7 @@ fun JobsScreen() {
             GlassButton(t("清空","Clear")) {
                 scope.launch {
                     jobs.filter { it.state == "done" || it.state == "failed" || it.state == "cancelled" }
-                        .forEach { runCatching { Api.post("/api/jobs/${it.id}/forget") } }
+                        .forEach { runCatchingCancellable { Api.post("/api/jobs/${it.id}/forget") } }
                 }
             }
         }
@@ -131,7 +133,7 @@ fun JobsScreen() {
                                     Toast.makeText(context, t("该任务没有工坊 ID","This job has no Workshop ID"), Toast.LENGTH_SHORT).show()
                                 } else {
                                     scope.launch {
-                                        val res = runCatching {
+                                        val res = runCatchingCancellable {
                                             Api.get("/api/item?id=${job.itemId}")
                                         }.getOrNull()
                                         val err = res?.str("error").orEmpty()
@@ -160,7 +162,7 @@ fun JobsScreen() {
                             },
                             onAction = { action ->
                                 scope.launch {
-                                    runCatching { Api.post("/api/jobs/${job.id}/$action") }
+                                    runCatchingCancellable { Api.post("/api/jobs/${job.id}/$action") }
                                         .onFailure { error = it.message }
                                 }
                             },

@@ -45,7 +45,7 @@ env:
   ABI: armeabi-v7a
   # 26.3 是 armv7 shim 与 libc++_shared 已经验证过的 NDK；arm64 流水线用的是 26.1，两条互不影响
   ANDROID_NDK_VERSION: '26.3.11579264'
-  ANDROID_BUILD_TOOLS: '35.0.0'
+  ANDROID_BUILD_TOOLS: '37.0.0'
   PREBUILT_TAG: android-armv7-prebuilt-v1
   PREBUILT_FILE: android-armv7-prebuilt-v1.tar.gz
   PREBUILT_SHA256: 6c858f8accb5a05baf037a125e0d8d8fb7b34fcb26945bf27341640221c6579d
@@ -102,7 +102,7 @@ jobs:
         run: |
           SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f | head -1)
           yes | "$SDKMANAGER" --licenses > /dev/null || true
-          "$SDKMANAGER" "ndk;${ANDROID_NDK_VERSION}" "build-tools;${ANDROID_BUILD_TOOLS}" "platforms;android-36"
+          "$SDKMANAGER" "ndk;${ANDROID_NDK_VERSION}" "build-tools;${ANDROID_BUILD_TOOLS}" "platforms;android-37.0"
 
       - name: Install dependencies
         run: npm ci

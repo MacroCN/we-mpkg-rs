@@ -126,9 +126,22 @@ public final class NodeRunner {
     public static String downloadDir(Context ctx) {
         File ext = ctx.getExternalFilesDir(null);
         File base = ext != null ? ext : ctx.getCacheDir();
+        // 下载缓存里有原始 mp4 等媒体文件：在专属目录根和 downloads 里都放 .nomedia，
+        // 防止部分 ROM 的媒体库把这些缓存视频扫进相册/视频列表
+        hideFromMediaScanner(base);
         File dir = new File(base, "downloads");
-        if (!dir.exists()) dir.mkdirs();
+        hideFromMediaScanner(dir);
         return dir.getAbsolutePath();
+    }
+
+    private static void hideFromMediaScanner(File dir) {
+        try {
+            if (!dir.exists()) dir.mkdirs();
+            File marker = new File(dir, ".nomedia");
+            if (!marker.exists()) marker.createNewFile();
+        } catch (Exception e) {
+            Log.w(TAG, "write .nomedia failed: " + dir + " (" + e.getMessage() + ")");
+        }
     }
 
     /** 启动前把 downloadDir 写进项目 .cache/settings.json（保留其它已有设置） */

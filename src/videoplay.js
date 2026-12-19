@@ -129,7 +129,15 @@ function withTimeout(p, ms, msg) {
  * 换输出目录时缓存也跟着走（OUTPUT_DIR 是运行时读的，不是启动时算死的）。
  */
 function playDir(id) {
-  return path.join(config.OUTPUT_DIR, 'play', String(id));
+  const root = path.join(config.OUTPUT_DIR, 'play');
+  // 播放缓存里有 video.mp4 / video-play.mp4 / audio.m4a，而 play 又在公共下载目录下；
+  // 放一个 .nomedia 让系统媒体库跳过整个子树，避免缓存视频出现在相册/视频列表里。
+  try {
+    fs.mkdirSync(root, { recursive: true });
+    const marker = path.join(root, '.nomedia');
+    if (!fs.existsSync(marker)) fs.writeFileSync(marker, '');
+  } catch { /* 标记写不进去不影响播放，只影响媒体库隐藏 */ }
+  return path.join(root, String(id));
 }
 
 /** 2.5.0/2.5.1 的缓存在 .cache/play，首次访问时挪过去；跨盘 rename 失败就放弃（重新拉） */

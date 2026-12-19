@@ -36,13 +36,13 @@ def versionCodeOf = { String name ->
 
 android {
     namespace 'com.wempkg.app'
-    compileSdk 36
-    buildToolsVersion '35.0.0'
+    compileSdk 37
+    buildToolsVersion '37.0.0'
 
     defaultConfig {
         applicationId "com.wempkg.rs.app"
         minSdk 24
-        targetSdk 36
+        targetSdk 37
         // beta tag 必须原样进 versionName（带 -beta.N），否则应用内检查更新只看到 "3.2.8"，
         // 会被判成「比同核心的 beta 更高」，永远查不到更新
         versionName(buildVersionName)
