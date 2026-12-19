@@ -261,19 +261,40 @@ async function awaitQrSession(session, { timeoutMs = 180000 } = {}) {
 }
 
 /**
- * 账号密码登录（网页/手机端用）。返回 { session, codeType, needsCode }，
+ * 从 startWithCredentials 的返回里识别是否需要二次确认。
+ * steam-session 在 startWithCredentials 返回 { actionRequired, validActions }，
+ * DeviceConfirmation(4) 表示要在 Steam 手机应用里确认登录，
+ * EmailConfirmation(5) 表示要去邮箱点确认链接；老代码监听的 'deviceConfirmation'
+ * 事件在当前库版本里根本不会触发，所以必须以返回的 validActions 为准。
+ */
+function confirmTypeFromStart(res, guardTypes) {
+  const actions = res && Array.isArray(res.validActions) ? res.validActions : [];
+  const has = (t) => actions.some((a) => a && a.type === t);
+  if (has(guardTypes.DeviceConfirmation)) return 'device';
+  if (has(guardTypes.EmailConfirmation)) return 'email';
+  return null;
+}
+
+/**
+ * 账号密码登录（网页/手机端用）。返回 { session, codeType, needsCode, needsConfirm, confirmType }，
  * 调用方按需 submitSteamGuardCode，然后 await once(session,'authenticated')。
  * 有 Steam App 的账号会收到「确认登录」推送，直接在手机上点确认即可。
  */
 async function createPasswordSession({ user, pass } = {}) {
   if (!user || !pass) throw new Error('需要账号与密码');
-  const { LoginSession, EAuthTokenPlatformType } = require('steam-session');
+  const { LoginSession, EAuthTokenPlatformType, EAuthSessionGuardType } = require('steam-session');
   const session = new LoginSession(EAuthTokenPlatformType.SteamClient, proxyOptions());
-  let deviceConfirm = false;
-  session.on('deviceConfirmation', () => { deviceConfirm = true; });
-  await session.startWithCredentials({ accountName: user, password: pass });
+  const started = await session.startWithCredentials({ accountName: user, password: pass });
   const codeType = session.steamGuardCodeType || null;
-  return { session, codeType, deviceConfirm, needsCode: !!codeType };
+  const confirmType = confirmTypeFromStart(started, EAuthSessionGuardType);
+  return {
+    session,
+    codeType,
+    confirmType,
+    deviceConfirm: confirmType === 'device',
+    needsConfirm: !!confirmType,
+    needsCode: !!codeType,
+  };
 }
 
 /** 登录成功后的收尾：校验 token 并落盘 */
@@ -1456,4 +1477,5 @@ module.exports = {
   // 都在 verifyDownloaded 里，不需要为测试单独开 verifyChunks 的口子
   verifyDownloaded,
   __fmtTimeout: fmtTimeout,
+  __confirmTypeFromStart: confirmTypeFromStart,
 };

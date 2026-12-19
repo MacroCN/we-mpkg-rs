@@ -2384,6 +2384,18 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
   });
 
   console.log('\n[17b] 下载引擎：只剩纯 JS（SteamCMD 已移除）');
+  test('密码登录二次确认：从 validActions 区分设备确认与邮箱确认', () => {
+    const steamjs = require('../src/steamjs');
+    const G = { DeviceConfirmation: 4, EmailConfirmation: 5 };
+    assert.strictEqual(steamjs.__confirmTypeFromStart({ validActions: [{ type: 4 }] }, G), 'device');
+    assert.strictEqual(steamjs.__confirmTypeFromStart({ validActions: [{ type: 5 }] }, G), 'email');
+    // 同时允许验证码和设备确认时，设备确认优先（界面会按提示提供直达 Steam 的入口）
+    assert.strictEqual(steamjs.__confirmTypeFromStart({ validActions: [{ type: 3 }, { type: 4 }] }, G), 'device');
+    assert.strictEqual(steamjs.__confirmTypeFromStart({ validActions: [{ type: 3 }] }, G), null);
+    assert.strictEqual(steamjs.__confirmTypeFromStart({}, G), null);
+    assert.strictEqual(steamjs.__confirmTypeFromStart(null, G), null);
+  });
+
   test('连接 Steam：超时默认 15 秒，可覆盖且越界回退（beta.5 起从 10 秒放宽）', () => {
     const steamjs = require('../src/steamjs');
     const keep = process.env.WEMP_CONNECT_TIMEOUT_MS;
