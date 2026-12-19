@@ -28,6 +28,8 @@
     <!-- Android 11+ 包可见性：要能查询/拉起壁纸引擎（安卓官方客户端） -->
     <queries>
         <package android:name="io.wallpaperengine.weclient" />
+        <!-- Android 11+ 包可见性：查询并拉起 Steam 手机应用完成登录二次确认 -->
+        <package android:name="com.valvesoftware.android.steam.community" />
     </queries>
 
     <application

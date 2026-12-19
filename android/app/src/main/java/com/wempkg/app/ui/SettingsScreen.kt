@@ -787,10 +787,21 @@ fun SettingsScreen(
                                                 if (r == null) {
                                                     hint = t("✘ 请求失败","✘ Request failed")
                                                 } else {
+                                                    val ok = r.optBoolean("ok", false)
+                                                    val confirmType = r.str("confirmType")
+                                                    val needsConfirm = ok && r.optBoolean("needsConfirm", false) && confirmType.isNotEmpty()
                                                     login = JSONObject()
-                                                        .put("state", r.str("state").ifEmpty { if (r.optBoolean("ok", false)) "pending" else "failed" })
+                                                        .put("state", r.str("state").ifEmpty { if (ok) "pending" else "failed" })
                                                         .put("error", r.str("error"))
-                                                    hint = if (r.optBoolean("ok", false)) t("已提交，按提示确认","Submitted — confirm on your phone") else "✘ " + r.str("error")
+                                                        .put("needsConfirm", needsConfirm)
+                                                        .put("confirmType", confirmType)
+                                                    hint = if (ok) {
+                                                        when (confirmType) {
+                                                            "device" -> t("已提交，请在 Steam 手机应用中确认登录", "Submitted — approve the sign-in in the Steam app")
+                                                            "email" -> t("已提交，请到注册邮箱点击 Steam 确认链接", "Submitted — open the Steam confirmation email")
+                                                            else -> t("已提交，正在完成登录…", "Submitted — finishing sign-in…")
+                                                        }
+                                                    } else "✘ " + r.str("error")
                                                 }
                                             }
                                         }
@@ -835,6 +846,23 @@ fun SettingsScreen(
                         hint?.let {
                             Spacer(Modifier.height(10.dp))
                             Text(it, color = if (it.startsWith("✘")) Glass.Danger else Glass.InkDim, fontSize = 11.sp)
+                        }
+                        // 密码登录需要二次确认时，给一个手动入口：直接拉起 Steam 手机应用（或邮箱）
+                        if (!loggedIn && state == "pending" && login?.optBoolean("needsConfirm", false) == true) {
+                            Spacer(Modifier.height(8.dp))
+                            if (login?.str("confirmType") == "email") {
+                                GlassButton(
+                                    t("打开邮箱","Open email"),
+                                    modifier = Modifier.fillMaxWidth(),
+                                    primary = true,
+                                ) { openEmailApp(context) }
+                            } else {
+                                GlassButton(
+                                    t("打开 Steam 确认","Open Steam to confirm"),
+                                    modifier = Modifier.fillMaxWidth(),
+                                    primary = true,
+                                ) { openSteamConfirm(context) }
+                            }
                         }
                         SheetFooter { activeSheet = null }
                     }
@@ -1534,6 +1562,40 @@ private fun openUrl(context: android.content.Context, url: String) {
     }
 }
 
+private const val STEAM_ANDROID_PACKAGE = "com.valvesoftware.android.steam.community"
+
+/**
+ * 密码登录需要二次确认时手动跳转到 Steam 手机应用：Steam 登录确认只在其
+ * 手机应用内完成，没有可用的公开网页确认地址，所以直接拉起 Steam App。
+ */
+private fun openSteamConfirm(context: android.content.Context) {
+    val launch = context.packageManager.getLaunchIntentForPackage(STEAM_ANDROID_PACKAGE)
+    if (launch != null) {
+        launch.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+        if (runCatching { context.startActivity(launch) }.isSuccess) return
+    }
+    Toast.makeText(
+        context,
+        t("未安装 Steam 手机应用，请先安装并登录", "Steam app is not installed — install and sign in first"),
+        Toast.LENGTH_LONG,
+    ).show()
+}
+
+/** 邮箱确认时打开系统邮件应用 */
+private fun openEmailApp(context: android.content.Context) {
+    val mail = android.content.Intent.makeMainSelectorActivity(
+        android.content.Intent.ACTION_MAIN,
+        android.content.Intent.CATEGORY_APP_EMAIL,
+    ).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+    if (runCatching { context.startActivity(mail) }.isSuccess) return
+    val mailto = android.content.Intent(
+        android.content.Intent.ACTION_VIEW,
+        android.net.Uri.parse("mailto:"),
+    ).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+    if (runCatching { context.startActivity(mailto) }.isSuccess) return
+    Toast.makeText(context, t("没有可用的邮件应用","No email app available"), Toast.LENGTH_LONG).show()
+}
+
 @Composable
 private fun QrImage(content: String, modifier: Modifier = Modifier) {
     val bitmap = remember(content) { runCatching { qrBitmap(content, 512) }.getOrNull() }
@@ -1558,7 +1620,11 @@ private fun qrBitmap(content: String, size: Int): Bitmap {
 }
 
 private fun stateText(login: JSONObject?): String = when (login?.str("state")) {
-    "pending" -> t("等待手机确认…","Waiting for phone approval…")
+    "pending" -> when (login?.str("confirmType")) {
+        "device" -> t("等待在 Steam 手机应用确认登录…","Waiting for approval in the Steam app…")
+        "email" -> t("等待在注册邮箱确认登录…","Waiting for approval via email…")
+        else -> t("等待手机确认…","Waiting for phone approval…")
+    }
     "needCode" -> t("需要在下方填 Steam Guard 验证码","Enter the Steam Guard code below")
     "failed" -> "✘ " + (login?.str("error").orEmpty())
     else -> ""

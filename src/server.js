@@ -500,12 +500,12 @@ const server = http.createServer(async (req, res) => {
       const steamjs = require('./steamjs');
       try {
         const { session, url } = await steamjs.createQrSession();
-        pendingLogin = { state: 'pending', url, error: null, accountName: null };
+        pendingLogin = { state: 'pending', url, error: null, accountName: null, needsConfirm: false, confirmType: null };
         steamjs.awaitQrSession(session).then((r) => {
-          pendingLogin = { state: 'done', url, error: null, accountName: r.accountName };
+          pendingLogin = { state: 'done', url, error: null, accountName: r.accountName, needsConfirm: false, confirmType: null };
           refreshWebLogin();
         }).catch((e) => {
-          pendingLogin = { state: 'failed', url, error: require('./errors').humanizeMessage(e), accountName: null };
+          pendingLogin = { state: 'failed', url, error: require('./errors').humanizeMessage(e), accountName: null, needsConfirm: false, confirmType: null };
         });
         return json(res, 200, { ok: true, url });
       } catch (e) {
@@ -518,38 +518,49 @@ const server = http.createServer(async (req, res) => {
       let body;
       body = await readJsonBody(req);
       try {
-        const { session, needsCode, codeType } = await steamjs.createPasswordSession({
+        const { session, needsCode, codeType, needsConfirm, confirmType } = await steamjs.createPasswordSession({
           user: String(body.accountName || '').trim(),
           pass: String(body.password || ''),
         });
         pendingSession = session;
+        // 需要验证码时先填验证码；否则若 Steam 要求二次确认，把确认方式一并带给界面，
+        // 让界面能显示明确的提示和「打开 Steam 确认」按钮
+        const confirm = !needsCode && needsConfirm ? (confirmType || null) : null;
         pendingLogin = {
           state: needsCode ? 'needCode' : 'pending',
           error: null,
           accountName: body.accountName || null,
           codeType: codeType || null,
+          needsConfirm: !!confirm,
+          confirmType: confirm,
         };
         session.on('authenticated', () => {
           try {
             const r = steamjs.finishSession(session, body.accountName);
-            pendingLogin = { state: 'done', error: null, accountName: r.accountName, codeType: null };
+            pendingLogin = { state: 'done', error: null, accountName: r.accountName, codeType: null, needsConfirm: false, confirmType: null };
             refreshWebLogin();
           } catch (e) {
-            pendingLogin = { state: 'failed', error: require('./errors').humanizeMessage(e), accountName: null, codeType: null };
+            pendingLogin = { state: 'failed', error: require('./errors').humanizeMessage(e), accountName: null, codeType: null, needsConfirm: false, confirmType: null };
           }
           pendingSession = null;
         });
         session.on('error', (e) => {
-          pendingLogin = { state: 'failed', error: require('./errors').humanizeMessage(e), accountName: null, codeType: null };
+          pendingLogin = { state: 'failed', error: require('./errors').humanizeMessage(e), accountName: null, codeType: null, needsConfirm: false, confirmType: null };
           pendingSession = null;
         });
         session.on('timeout', () => {
-          pendingLogin = { state: 'failed', error: '登录超时，请重试', accountName: null, codeType: null };
+          pendingLogin = { state: 'failed', error: '登录超时，请重试', accountName: null, codeType: null, needsConfirm: false, confirmType: null };
           pendingSession = null;
         });
-        return json(res, 200, { ok: true, state: pendingLogin.state, codeType: codeType || null });
+        return json(res, 200, {
+          ok: true,
+          state: pendingLogin.state,
+          codeType: codeType || null,
+          needsConfirm: pendingLogin.needsConfirm,
+          confirmType: pendingLogin.confirmType,
+        });
       } catch (e) {
-        pendingLogin = { state: 'failed', error: require('./errors').humanizeMessage(e), accountName: null, codeType: null };
+        pendingLogin = { state: 'failed', error: require('./errors').humanizeMessage(e), accountName: null, codeType: null, needsConfirm: false, confirmType: null };
         return json(res, 200, { ok: false, error: require('./errors').humanizeMessage(e) });
       }
     }
@@ -559,7 +570,7 @@ const server = http.createServer(async (req, res) => {
       if (!pendingSession) return json(res, 400, { ok: false, error: '没有进行中的登录' });
       try {
         await pendingSession.submitSteamGuardCode(String(body.code || '').trim());
-        pendingLogin = { state: 'pending', error: null, accountName: pendingLogin && pendingLogin.accountName, codeType: null };
+        pendingLogin = { state: 'pending', error: null, accountName: pendingLogin && pendingLogin.accountName, codeType: null, needsConfirm: false, confirmType: null };
         return json(res, 200, { ok: true });
       } catch (e) {
         return json(res, 200, { ok: false, error: require('./errors').humanizeMessage(e) });

@@ -1,0 +1,15 @@
+we-mpkg-rs 3.2.37
+
+Steam 密码登录需要二次确认时，新增明确提示与手动打开 Steam 手机应用的入口。
+
+本版改动
+- 密码登录后识别 Steam 返回的二次确认方式（设备确认或邮箱确认），不再只显示含糊的「已提交，按提示确认」。
+- 需要设备确认时提示「请在 Steam 手机应用中确认登录」，并显示「打开 Steam 确认」按钮，点击直接拉起 Steam 手机应用完成确认。
+- 需要邮箱确认时提示到注册邮箱点击 Steam 确认链接，并提供「打开邮箱」按钮。
+- 无需二次确认时提示「已提交，正在完成登录…」；登录状态接口同步携带确认方式，重新打开设置页仍能显示对应入口。
+- Manifest 的 queries 声明 Steam 手机应用包名 com.valvesoftware.android.steam.community，适配 Android 11+ 包可见性限制，避免已安装 Steam 时误报未安装。
+- 修复旧代码监听的 deviceConfirmation 事件在当前 steam-session 中不触发的问题，改为读取 startWithCredentials 返回的 validActions 判断确认类型，并补充回归测试。
+
+验证
+- 回归 365 通过 / 0 失败 / 1 跳过；tsc --noEmit 0 错。
+- 3.2.37-beta.2 Release 构建成功并出包；真机验证「打开 Steam 确认」可拉起 Steam 手机应用。
