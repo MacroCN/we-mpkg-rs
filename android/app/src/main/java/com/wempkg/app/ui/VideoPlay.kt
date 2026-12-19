@@ -1041,13 +1041,14 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
                     // 横向每滑过约 12dp 走 1 秒，和「拖动进度条步长 1 秒」对应
                     val seekStepPx = 12.dp.toPx()
                     // 侧边按钮 46dp + 距边 14dp -> 圆心距边 37dp，命中区半径放大到 30dp；
-                    // 横屏挖孔侧再额外加上 cutout 安全边距，和按钮实际位置保持一致
+                    // 横屏挖孔侧再额外加上 cutout 安全边距，和按钮实际位置保持一致。
+                    // 圆心位置每次按下时按当前布局尺寸重算，旋转/分屏改变宽高后也不会用到旧值
                     val sideCenterInset = 37.dp.toPx()
-                    val sideCenterLeft = sideCenterInset + cutoutLeftPx
-                    val sideCenterRight = size.width - sideCenterInset - cutoutRightPx
                     val sideHitRadius = 30.dp.toPx()
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
+                        val sideCenterLeft = sideCenterInset + cutoutLeftPx
+                        val sideCenterRight = size.width - sideCenterInset - cutoutRightPx
                         val leftHalf = down.position.x < size.width / 2f
                         val t0 = System.currentTimeMillis()
                         val startPos = video.currentPosition.coerceAtLeast(0L)
