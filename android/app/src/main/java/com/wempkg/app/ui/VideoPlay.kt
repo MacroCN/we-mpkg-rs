@@ -251,6 +251,11 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
     var rawRetries by remember { mutableStateOf(0) }
     // 已经通知过后端停补块：同一会话不重复发，重新开播时复位
     var playClosed by remember { mutableStateOf(false) }
+    // 退后台时主动停过播放器：ExoPlayer 的 stop() 会回到 IDLE，回前台必须重新 prepare 才能出画面
+    var stoppedInBackground by remember { mutableStateOf(false) }
+    var resumePosMs by remember { mutableStateOf(0L) }
+    var resumeAudioPosMs by remember { mutableStateOf(0L) }
+    var resumeShouldPlay by remember { mutableStateOf(false) }
 
 
     /**
@@ -268,6 +273,17 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
 
     /** 彻底停播（退到后台 / 关掉小窗时用）：停 ExoPlayer，音频兜底也停，并让后端停补块 */
     fun stopAllPlayback() {
+        // 记下停播位置：stop() 后回前台要从这里接着放，而不是回到 0 或停在黑屏。
+        // 同一轮退后台可能被 ON_STOP 和退出小窗各触发一次，第二次别用已归零的位置覆盖第一次
+        if (!stoppedInBackground) {
+            resumePosMs = runCatching { video.currentPosition }.getOrDefault(0L).coerceAtLeast(0L)
+            resumeAudioPosMs = runCatching { audioPlayer?.currentPosition ?: 0L }.getOrDefault(0L).coerceAtLeast(0L)
+            // 退后台前是暂停状态就只恢复画面，不擅自自动开播
+            resumeShouldPlay = runCatching { video.playWhenReady }.getOrDefault(false) ||
+                audioPlayer?.playWhenReady == true
+        }
+        stoppedInBackground = true
+        Logx.i("player", "退到后台停播：位置 ${resumePosMs}ms，之前${if (resumeShouldPlay) "在播" else "暂停"}")
         faststartJob?.cancel()
         faststartJob = null
         audioRetryJob?.cancel()
@@ -280,6 +296,40 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
         buffering = false
         // 播放器已经停了，再通知后端收手：否则 700ms 判定之后它还在后台按 chunk 补完整个文件
         notifyPlayClose()
+    }
+
+    /** 回到前台后续播：上次退后台被 stop() 置成了 IDLE，必须重新 prepare 才会重新绑定画面 */
+    fun resumeAfterBackground() {
+        if (!stoppedInBackground) return
+        stoppedInBackground = false
+        Logx.i("player", "回到前台续播：位置 ${resumePosMs}ms，${if (resumeShouldPlay) "继续播放" else "保持暂停"}")
+        // 重新开播会重新向后端要流，下次退后台要再通知一次 close
+        playClosed = false
+        val a = audioPlayer
+        if (a != null) {
+            // 纯音频兜底会话还活着：只恢复音频，画面本来就修不了
+            runCatching {
+                a.seekTo(resumeAudioPosMs)
+                a.prepare()
+                a.playWhenReady = resumeShouldPlay
+                a.volume = 1f
+            }
+            audioRetryJob?.cancel()
+            audioRetryJob = null
+            return
+        }
+        if (error != null || video.playerError != null) {
+            // 之前已经判定失败：保持错误提示，交给用户点重试，避免回前台自动重试刷屏
+            return
+        }
+        buffering = true
+        val applied = runCatching {
+            video.prepare()
+            if (resumePosMs > 0L) video.seekTo(resumePosMs)
+            video.playWhenReady = resumeShouldPlay
+            video.volume = 1f
+        }.isSuccess
+        if (!applied) buffering = false
     }
 
     fun bump(text: String) {
@@ -553,6 +603,9 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
                         ?.currentState?.isAtLeast(Lifecycle.State.RESUMED) == true
                     if (!inPip && !resumed) stopAllPlayback()
                 }
+            } else if (event == Lifecycle.Event.ON_RESUME) {
+                // 退后台时 stop() 过，回前台重新 prepare 续播
+                resumeAfterBackground()
             }
         }
         owner?.lifecycle?.addObserver(obs)
