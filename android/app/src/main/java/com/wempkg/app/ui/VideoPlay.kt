@@ -37,12 +37,17 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Slider
@@ -55,6 +60,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -63,9 +69,11 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
@@ -166,6 +174,12 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
     var durationMs by remember { mutableStateOf(0L) }
     var dragging by remember { mutableStateOf(false) }
     var dragMs by remember { mutableStateOf(0L) }
+    // 正在按住侧边亮度/音量按钮或横向拖动进度时，先不自动收起控件
+    var controlsHold by remember { mutableStateOf(false) }
+    // 根布局高度：侧边按钮按屏幕高度比例换算亮度/音量滑动的量程
+    var rootHeightPx by remember { mutableStateOf(1f) }
+    var sideVolumeStart by remember { mutableStateOf(0f) }
+    var sideBrightStart by remember { mutableStateOf(0f) }
     var speed by remember { mutableStateOf(prefs.getFloat("player_speed", 1.0f)) }
     // 音量直接联动系统媒体音量（STREAM_MUSIC），不再维护独立的播放器音量；
     // ExoPlayer 自身保持 1.0，实际响度由系统音量流决定，小窗和硬件音量键也能一致。
@@ -367,6 +381,10 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
         val w = act.window
         WindowCompat.setDecorFitsSystemWindows(w, false)
         val c = WindowCompat.getInsetsController(w, w.decorView)
+        // 播放器是深色画面，系统栏图标必须保持浅色；部分 ROM 在 show() 后会把
+        // 图标恢复成主题默认的深色，导致黑图标融进深色画面里看不见，所以每次显式指定。
+        c.isAppearanceLightStatusBars = false
+        c.isAppearanceLightNavigationBars = false
         if (on) {
             // FLAG_FULLSCREEN 兜底：有些 ROM 上单靠 hide() 会被后续的布局/焦点刷新顶回来
             w.addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
@@ -381,6 +399,10 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
 
     DisposableEffect(Unit) {
         val originalOrientation = activity?.requestedOrientation ?: ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        val barWindow = activity?.window
+        val barController = barWindow?.let { WindowCompat.getInsetsController(it, it.decorView) }
+        val originalLightStatusBars = barController?.isAppearanceLightStatusBars
+        val originalLightNavBars = barController?.isAppearanceLightNavigationBars
         applyImmersive(true)
         // 进播放页先接管亮度：能改系统就用系统亮度，不能就先用窗口亮度顶着
         val canWrite = Settings.System.canWrite(context)
@@ -402,6 +424,9 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
         onDispose {
             view.onFocusChangeListener = null
             applyImmersive(false)
+            // 还原进播放页前的系统栏图标明暗设置，避免影响主界面的浅色背景
+            originalLightStatusBars?.let { barController?.isAppearanceLightStatusBars = it }
+            originalLightNavBars?.let { barController?.isAppearanceLightNavigationBars = it }
             // 退出播放必须转回原来的方向，否则列表页会横着
             activity?.requestedOrientation = originalOrientation
             // 亮度还原：系统亮度写回进页面时的值，窗口亮度交回系统（-1）
@@ -908,8 +933,8 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
     }
 
     // 控件自动收起：播放中 3 秒不动就藏起来，免得挡住画面
-    LaunchedEffect(controlsVisible, playing) {
-        if (controlsVisible && playing) {
+    LaunchedEffect(controlsVisible, playing, controlsHold, dragging) {
+        if (controlsVisible && playing && !controlsHold && !dragging) {
             delay(3000)
             controlsVisible = false
         }
@@ -922,7 +947,12 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
         }
     }
 
-    Box(Modifier.fillMaxSize().background(Color(0xFF000000))) {
+    Box(
+        Modifier
+            .fillMaxSize()
+            .background(Color(0xFF000000))
+            .onSizeChanged { rootHeightPx = it.height.toFloat().coerceAtLeast(1f) },
+    ) {
         AndroidView(
             factory = { ctx ->
                 PlayerView(ctx).apply {
@@ -940,20 +970,25 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
             modifier = Modifier.fillMaxSize(),
         )
 
-        // 手势层：单击切控件、双击左/右半边 ∓/+10s、左右半边上下滑分别调亮度和音量
+        // 手势层：单击切控件、双击左/右半边 ∓/+10s、左右滑动拖进度（步长 1 秒）、
+        // 左右半边上下滑分别调亮度和音量
         Box(
             Modifier
                 .fillMaxSize()
                 .pointerInput(item.id) {
                     val slop = 14.dp.toPx()
+                    // 横向每滑过约 12dp 走 1 秒，和「拖动进度条步长 1 秒」对应
+                    val seekStepPx = 12.dp.toPx()
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
                         val leftHalf = down.position.x < size.width / 2f
                         val t0 = System.currentTimeMillis()
                         val v0 = volume
                         val b0 = brightness
+                        val startPos = video.currentPosition.coerceAtLeast(0L)
+                        val durMs = video.duration.takeIf { it > 0 } ?: durationMs
                         var moved = 0f
-                        var mode = 0 // 0 未定，1 音量，2 亮度
+                        var mode = 0 // 0 未定，1 音量，2 亮度，3 横向拖进度，-1 忽略
                         var upAt = t0
                         while (true) {
                             val ev = awaitPointerEvent()
@@ -965,24 +1000,63 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
                             val dx = ch.position.x - down.position.x
                             val dy = ch.position.y - down.position.y
                             moved = maxOf(moved, hypot(dx, dy))
-                            if (mode == 0 && moved > slop && abs(dy) > abs(dx)) {
-                                mode = if (leftHalf) 2 else 1
-                                controlsVisible = true
+                            if (mode == 0 && moved > slop) {
+                                singleTapJob?.cancel()
+                                singleTapJob = null
+                                when {
+                                    abs(dx) > abs(dy) -> {
+                                        if (durMs > 0) {
+                                            mode = 3
+                                            controlsVisible = true
+                                            controlsHold = true
+                                            dragging = true
+                                            dragMs = startPos
+                                            hud = fmt(startPos) + " / " + fmt(durMs)
+                                        } else {
+                                            mode = -1
+                                        }
+                                    }
+                                    else -> {
+                                        mode = if (leftHalf) 2 else 1
+                                        controlsVisible = true
+                                    }
+                                }
                             }
-                            if (mode != 0) {
+                            if (mode == 3) {
+                                ch.consume()
+                                val steps = (dx / seekStepPx).roundToInt()
+                                val maxPos = (durMs - 150L).coerceAtLeast(0L)
+                                val target = (startPos + steps * 1000L).coerceIn(0L, maxPos)
+                                if (target != dragMs) {
+                                    dragMs = target
+                                    val sign = if (steps >= 0) "+" else "−"
+                                    hud = fmt(target) + " / " + fmt(durMs) + "  " + sign + abs(steps) + "s"
+                                }
+                            } else if (mode == 1 || mode == 2) {
                                 ch.consume()
                                 // 半屏多一点走完整个量程，跟网页端 -dy / (h*0.55) 一致
                                 val ratio = -dy / (size.height * 0.55f)
                                 if (mode == 1) setVolumeLive(v0 + ratio) else setBrightnessLive(b0 + ratio)
                             }
                         }
+                        // 松手：横向拖动落定到目标进度
+                        if (mode == 3) {
+                            val target = dragMs
+                            video.seekTo(target)
+                            positionMs = target
+                            dragging = false
+                            controlsHold = false
+                            hudSeq += 1
+                            return@awaitEachGesture
+                        }
                         // 松手：竖向手势收尾（落盘 + 提示自动消失）
-                        if (mode != 0) {
+                        if (mode == 1 || mode == 2) {
                             if (mode == 2) prefs.edit().putFloat("player_bright", brightness).apply()
                             hudSeq += 1
                             return@awaitEachGesture
                         }
-                        // 拖动过但没走竖向：当滑动忽略，不做点击
+                        if (mode == -1) return@awaitEachGesture
+                        // 拖动过但没走有效手势：当滑动忽略，不做点击
                         if (moved > slop || upAt - t0 > 700) return@awaitEachGesture
 
                         val now = System.currentTimeMillis()
@@ -1006,9 +1080,49 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
                 },
         )
 
+        // 左右两侧居中的亮度 / 音量按钮：必须按住按钮再上下滑才生效，避免在画面上乱滑误触
+        if (controlsVisible && !pipMode) {
+            SideAdjustButton(
+                icon = SideAdjustIcon.BRIGHTNESS,
+                modifier = Modifier.align(Alignment.CenterStart).padding(start = 14.dp),
+                onDragStart = {
+                    sideBrightStart = brightness
+                    controlsHold = true
+                },
+                onDragDelta = { deltaPx ->
+                    setBrightnessLive(sideBrightStart + deltaPx / (rootHeightPx * 0.55f))
+                },
+                onDragEnd = {
+                    prefs.edit().putFloat("player_bright", brightness).apply()
+                    controlsHold = false
+                    hudSeq += 1
+                },
+            )
+            SideAdjustButton(
+                icon = SideAdjustIcon.VOLUME,
+                modifier = Modifier.align(Alignment.CenterEnd).padding(end = 14.dp),
+                onDragStart = {
+                    sideVolumeStart = volume
+                    controlsHold = true
+                },
+                onDragDelta = { deltaPx ->
+                    setVolumeLive(sideVolumeStart + deltaPx / (rootHeightPx * 0.55f))
+                },
+                onDragEnd = {
+                    controlsHold = false
+                    hudSeq += 1
+                },
+            )
+        }
+
+        // 显示系统栏时，顶部按钮整体让开状态栏高度，避免和系统时间/图标叠在一起
+        val topBarInset = if (immersive) Modifier else Modifier.windowInsetsPadding(
+            WindowInsets.statusBars.only(WindowInsetsSides.Top),
+        )
+
         // 左上：关闭；右上：全屏 / 横竖屏 / 小窗（按播放器习惯放右上角，拇指够得到）
         if (controlsVisible) {
-            Box(Modifier.align(Alignment.TopStart).padding(12.dp)) {
+            Box(Modifier.align(Alignment.TopStart).then(topBarInset).padding(12.dp)) {
                 PlayerPill(t("关闭", "Close")) { onClose() }
             }
         }
@@ -1016,6 +1130,7 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
         Column(
             Modifier
                 .align(Alignment.TopEnd)
+                .then(topBarInset)
                 .padding(12.dp),
             horizontalAlignment = Alignment.End,
         ) {
@@ -1184,6 +1299,118 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
                 Spacer(Modifier.height(12.dp))
                 PlayerPill(t("返回详情", "Back")) { onClose() }
             }
+        }
+    }
+}
+
+/** 屏幕左右两侧的亮度 / 音量悬浮按钮图标 */
+private enum class SideAdjustIcon { BRIGHTNESS, VOLUME }
+
+/**
+ * 侧边调节按钮：只有按住按钮并纵向拖动超过阈值才开始调节，轻点不改变任何状态；
+ * 滑动过程中指针可以移出按钮范围，松手才结束。这样不会和画面上左右滑动拖进度互相误触。
+ */
+@Composable
+private fun SideAdjustButton(
+    icon: SideAdjustIcon,
+    modifier: Modifier = Modifier,
+    onDragStart: () -> Unit,
+    onDragDelta: (Float) -> Unit,
+    onDragEnd: () -> Unit,
+) {
+    var pressed by remember { mutableStateOf(false) }
+    val startRef by rememberUpdatedState(onDragStart)
+    val deltaRef by rememberUpdatedState(onDragDelta)
+    val endRef by rememberUpdatedState(onDragEnd)
+    Box(
+        modifier
+            .size(46.dp)
+            .clip(CircleShape)
+            .background(if (pressed) Color(0x99000000) else Color(0x66000000))
+            .border(1.dp, if (pressed) Color(0x88FFFFFF) else Color(0x33FFFFFF), CircleShape)
+            .pointerInput(icon) {
+                val slop = 10.dp.toPx()
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    down.consume()
+                    pressed = true
+                    var lastY = down.position.y
+                    var accY = 0f
+                    var dragging = false
+                    try {
+                        while (true) {
+                            val ev = awaitPointerEvent()
+                            val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
+                            if (!ch.pressed) break
+                            val dy = ch.position.y - lastY
+                            lastY = ch.position.y
+                            if (!dragging) {
+                                accY += dy
+                                if (abs(accY) > slop) {
+                                    dragging = true
+                                    startRef()
+                                    deltaRef(-accY)
+                                    ch.consume()
+                                }
+                            } else {
+                                // 手指向上滑为正：增大亮度/音量
+                                deltaRef(-dy)
+                                ch.consume()
+                            }
+                        }
+                    } finally {
+                        if (dragging) endRef()
+                        pressed = false
+                    }
+                }
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        Canvas(Modifier.size(24.dp)) { drawSideAdjustIcon(icon) }
+    }
+}
+
+private fun DrawScope.drawSideAdjustIcon(icon: SideAdjustIcon) {
+    val s = size.minDimension
+    val w = s * 0.085f
+    val c = Offset(size.width / 2f, size.height / 2f)
+    when (icon) {
+        SideAdjustIcon.BRIGHTNESS -> {
+            drawCircle(Color.White, radius = s * 0.16f, center = c, style = Stroke(width = w))
+            for (i in 0 until 8) {
+                val a = Math.toRadians(i * 45.0)
+                val ca = cos(a).toFloat()
+                val sa = sin(a).toFloat()
+                drawLine(
+                    Color.White,
+                    Offset(c.x + ca * s * 0.27f, c.y + sa * s * 0.27f),
+                    Offset(c.x + ca * s * 0.42f, c.y + sa * s * 0.42f),
+                    strokeWidth = w,
+                    cap = StrokeCap.Round,
+                )
+            }
+        }
+        SideAdjustIcon.VOLUME -> {
+            val speaker = Path().apply {
+                moveTo(s * 0.10f, s * 0.40f)
+                lineTo(s * 0.27f, s * 0.40f)
+                lineTo(s * 0.50f, s * 0.22f)
+                lineTo(s * 0.50f, s * 0.78f)
+                lineTo(s * 0.27f, s * 0.60f)
+                lineTo(s * 0.10f, s * 0.60f)
+                close()
+            }
+            drawPath(speaker, Color.White)
+            drawArc(
+                Color.White, startAngle = -48f, sweepAngle = 96f, useCenter = false,
+                topLeft = Offset(s * 0.46f, s * 0.34f), size = Size(s * 0.24f, s * 0.32f),
+                style = Stroke(width = w, cap = StrokeCap.Round),
+            )
+            drawArc(
+                Color.White, startAngle = -45f, sweepAngle = 90f, useCenter = false,
+                topLeft = Offset(s * 0.42f, s * 0.22f), size = Size(s * 0.40f, s * 0.56f),
+                style = Stroke(width = w, cap = StrokeCap.Round),
+            )
         }
     }
 }
