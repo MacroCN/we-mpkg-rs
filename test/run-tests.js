@@ -6358,22 +6358,68 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     cf.setDecodeBudget(keep);
   });
 
-  await testAsync('解码限速：让出超过半个窗口时自动放宽预算', async () => {
+  await testAsync('解码限速：并发等待按墙钟并集统计，跨窗口不重复记账', async () => {
+    const cf = require('../src/chunkfetch');
+    const probe = cf.__paceWaitProbe;
+    probe.reset(0);
+    probe.start(100);
+    probe.start(100);
+    probe.end(300);
+    assert.strictEqual(cf.__paceStats.waitedMs, 0, '还有一路在等时不能提前结算');
+    assert.strictEqual(probe.snapshot(300), 200, '进行中的等待可以按当前时刻读取，不能等到结束才计入');
+    probe.end(400);
+    assert.strictEqual(probe.snapshot(500), 300, '两路重叠等待应只算 100→400 共 300 ms');
+    probe.reset(1000);
+    probe.start(1100);
+    probe.reset(1200);
+    assert.strictEqual(probe.snapshot(1400), 200, '跨窗口等待在新窗口只能从边界开始算');
+    probe.end(1500);
+    assert.strictEqual(probe.snapshot(1500), 300, '跨窗口等待在新窗口应结算 1200→1500');
+    probe.end(1600);
+    assert.strictEqual(probe.snapshot(1600), 300, '没有活跃等待时再次结束不能重复累加');
+    probe.reset(0);
+  });
+
+  await testAsync('解码限速：并发真实睡眠的重叠部分只记一次墙钟', async () => {
+    const cf = require('../src/chunkfetch');
+    const keep = cf.decodeStats().pace.budgetMs;
+    cf.__setPaceOn(true);
+    cf.setDecodeBudget(600);
+    cf.__paceWaitProbe.reset(0);
+    cf.__bookCpu(750);                 // 花超 150 ms，制造约 250 ms 欠账
+    const t0 = Date.now();
+    await Promise.all([cf.__paceDecode(0), cf.__paceDecode(0), cf.__paceDecode(0)]);
+    const wall = Date.now() - t0;
+    const waited = cf.decodeStats().pace.waitedMs;
+    assert.ok(waited >= 100, `应记录等待墙钟，实际 ${waited} ms`);
+    assert.ok(waited < wall * 2.2, `三路重叠等待不能按 3 倍相加：waited=${waited} ms，wall=${wall} ms`);
+    cf.__paceWaitProbe.reset(0);
+    cf.__setPaceOn(false);
+    cf.setDecodeBudget(keep);
+  });
+
+  await testAsync('解码限速：让出超过半个窗口且窗口足够长时才自动放宽预算', async () => {
     const cf = require('../src/chunkfetch');
     const keep = cf.decodeStats().pace.budgetMs;
     cf.__setPaceOn(true);
     cf.setDecodeBudget(900);
     const st = cf.__paceStats;
+    cf.__paceWaitProbe.reset(0);
     st.waitedMs = 2000; st.waits = 2;
     assert.strictEqual(cf.__paceSelfCheck(10), '', '让出没超过半个窗口时不该动预算');
-    // 诊断包里的原样数字：9.5 s 窗口让出 19.6 s
-    st.waitedMs = 19600; st.waits = 100;
+    st.waitedMs = 1500; st.waits = 5;
+    const shortNote = cf.__paceSelfCheck(2);
+    assert.ok(shortNote.includes('不足'), `短窗口应提示样本不足，实际：${shortNote}`);
+    assert.strictEqual(cf.decodeStats().pace.budgetMs, 900, '短窗口不能自动放宽预算');
+    // 窗口足够长的情况下才沿用原来的 1.5 倍放宽
+    st.waitedMs = 6000; st.waits = 100;
     const note = cf.__paceSelfCheck(9.5);
     assert.ok(note.includes('1350'), `应当放宽到 1350，实际提示：${note}`);
     assert.strictEqual(cf.decodeStats().pace.budgetMs, 1350, '预算要真的被放宽');
     cf.setDecodeBudget(1800);
     assert.ok(cf.__paceSelfCheck(9.5).includes('上限'), '到上限后只告警不再放大');
     st.waitedMs = 0; st.waits = 0;
+    cf.__paceWaitProbe.reset(0);
     cf.__setPaceOn(false);
     cf.setDecodeBudget(keep);
   });

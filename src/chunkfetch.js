@@ -783,6 +783,9 @@ const fmtStats = { vzstd: 0, vzip: 0, other: 0 };
 // VZip 里到底是谁解的：wasm / 内置 JS / 解码线程（vzip.js 与 decodepool.js 各自记账）
 const lzmaStats = vzip.lzmaStats;
 const DEC_LOG_BYTES = 64 * 1024 * 1024;
+// 自检至少要观察这么久墙钟：网络快时 64 MB 窗口可能只有两三秒，突发并发很容易
+// 让短窗口超过一半，样本太短时只记录不自动放宽。
+const PACE_SELF_CHECK_MIN_WALL_SEC = 3;
 
 /*
  * 解码预算（每秒最多花多少毫秒 CPU 在解密+解压+校验上）。
@@ -811,7 +814,11 @@ let paceOn = false; // 只有真正接管下载时才开始限速，测试与打
  * 令牌桶没有这个假设：预算 300 ms/s 就是每秒只发 300 ms 令牌，谁烧谁扣，扣成负的按缺口睡回去。
  * 并发多少路，总量都是同一个上限。桶容量取 1 秒预算：短暂空闲能提速，但攒不过一秒。
  */
-const paceStats = { allowanceAt: 0, used: 0, waitedMs: 0, waits: 0, charged: 0, rescued: 0 };
+const paceStats = {
+  allowanceAt: 0, used: 0, waitedMs: 0, waits: 0, charged: 0, rescued: 0,
+  // 并发睡眠并集用：waitedMs 记“至少有一路被限速拖住”的墙钟，不是各路 sleep 相加
+  activeWaits: 0, waitStartAt: -1,
+};
 const bucket = { tokens: 300, at: 0 };
 
 /** 设解码预算（毫秒 CPU / 秒，0 = 不限速） */
@@ -827,6 +834,49 @@ function setDecodeBudget(ms) {
 
 function paceSleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
+}
+
+/**
+ * 并发等待并集：给“开始/结束一次限速睡眠”打点。
+ *
+ * 多路取块会同时触发 paceDecode，各自 sleep 的时长相加会超过实际墙钟（4 路各睡
+ * 250 ms，账面就是 1 s，而现实只过了 250 ms）。这里只在从 0 路变 1 路时开始计时，
+ * 最后一路醒来时才把这段墙钟计入 waitedMs，重叠的等待只算一次。
+ */
+function paceWaitStart(nowMs) {
+  const now = Number.isFinite(nowMs) ? nowMs : clock.nowMs();
+  if (paceStats.activeWaits === 0) paceStats.waitStartAt = now;
+  paceStats.activeWaits += 1;
+  paceStats.waits += 1;
+}
+
+/** 结束一次限速睡眠；最后一路结束后才把「至少一路在等」的墙钟并入 waitedMs */
+function paceWaitEnd(nowMs) {
+  const now = Number.isFinite(nowMs) ? nowMs : clock.nowMs();
+  if (paceStats.activeWaits > 0) paceStats.activeWaits -= 1;
+  if (paceStats.activeWaits === 0 && paceStats.waitStartAt >= 0) {
+    paceStats.waitedMs += Math.max(0, now - paceStats.waitStartAt);
+    paceStats.waitStartAt = -1;
+  }
+}
+
+/** 当前窗口截至 nowMs 的等待并集（包含仍在进行中的睡眠） */
+function paceWaitedMsAt(nowMs) {
+  const now = Number.isFinite(nowMs) ? nowMs : clock.nowMs();
+  const active = paceStats.activeWaits > 0 && paceStats.waitStartAt >= 0
+    ? Math.max(0, now - paceStats.waitStartAt)
+    : 0;
+  return paceStats.waitedMs + active;
+}
+
+/** 窗口结算：清零本窗口统计；仍在进行的等待从边界时刻重新归属到新窗口 */
+function resetPaceWindow(nowMs) {
+  const now = Number.isFinite(nowMs) ? nowMs : clock.nowMs();
+  paceStats.waitedMs = 0;
+  paceStats.waits = 0;
+  paceStats.charged = 0;
+  paceStats.rescued = 0;
+  paceStats.waitStartAt = paceStats.activeWaits > 0 ? now : -1;
 }
 
 /** 当前还欠多少毫秒 CPU 的账（只用于日志与测试） */
@@ -879,9 +929,12 @@ async function paceDecode(costMs) {
   let sleep = bookCpu(costMs, clock.nowMs());
   let guard = 0;
   while (sleep > 0 && guard++ < 5) {
-    paceStats.waitedMs += sleep;
-    paceStats.waits += 1;
-    await paceSleep(sleep);
+    paceWaitStart(clock.nowMs());
+    try {
+      await paceSleep(sleep);
+    } finally {
+      paceWaitEnd(clock.nowMs());
+    }
     sleep = bookCpu(0, clock.nowMs());   // 睡醒再看还有没有欠账（并发时别人也扣过）
   }
   paceStats.used = pendingDebtMs();
@@ -901,23 +954,29 @@ function decodeCpuCost(ms) {
 }
 
 /**
- * 限速自检：一个统计窗口里「让出的时间」超过窗口墙钟的一半，说明账算歪了或者预算太紧。
+ * 限速自检：一个统计窗口里「至少一路被限速拖住」的墙钟超过窗口一半，说明账算歪了或者预算太紧。
  *
  * 限速的用途是削峰（别让一个大核一直满转、手机发烫），不是给下载踩刹车：
- * 诊断包里出现过「解码占用 349 ms/s（35% 单核）、却让出 19.6 s / 9.5 s 窗口」，
- * 也就是每两秒睡一秒半 —— 这种量级只可能是把等网络的时间当成了 CPU 账。
+ * 以前诊断包里出现过「解码占用 349 ms/s（35% 单核）、却让出 19.6 s / 9.5 s 窗口」——
+ * 旧统计把并发任务的 sleep 相加，这个数本身并不能证明记账偏差；现在等待按墙钟并集
+ * 统计，只有真实被拖住的时间超过半个窗口、且窗口本身足够长时才考虑放宽。
  *
  * 处理方式：用户显式配了 decodeBudgetMs 就只告警、绝不擅自改配置；
- * 没配的话按 1.5 倍放宽（封顶 1800 ms/s），保证即使记账再出偏差也不会把吞吐锁死。
+ * 窗口不足最低墙钟时只观察不动作；没配且窗口足够长时按 1.5 倍放宽
+ * （封顶 1800 ms/s），保证即使记账再出偏差也不会把吞吐锁死。
  * @returns {string} 附在「解码限速」日志后面的说明（空串表示没有异常）
  */
-function paceSelfCheck(wallSec) {
+function paceSelfCheck(wallSec, nowMs) {
   if (!paceOn || decodeBudgetMs <= 0 || !(wallSec > 0)) return '';
-  const waived = paceStats.waitedMs / 1000;
+  const now = Number.isFinite(nowMs) ? nowMs : clock.nowMs();
+  const waived = paceWaitedMsAt(now) / 1000;
   if (waived <= wallSec / 2) return '';
   const pct = Math.round((waived / wallSec) * 100);
   if (readBudgetFromSettings() !== null) {
     return `｜让出占墙钟 ${pct}%（decodeBudgetMs 是你在 settings.json 里定的，未自动放宽）`;
+  }
+  if (wallSec < PACE_SELF_CHECK_MIN_WALL_SEC) {
+    return `｜让出占墙钟 ${pct}%（窗口 ${wallSec.toFixed(1)} s 不足 ${PACE_SELF_CHECK_MIN_WALL_SEC} s，先观察不自动放宽）`;
   }
   const before = decodeBudgetMs;
   const next = Math.min(1800, Math.max(900, Math.round(before * 1.5)));
@@ -983,9 +1042,10 @@ function noteDecode(bytes, ms, stages = {}) {
   decStats.ipcMs += stages.ipc || 0;
   decStats.offMs += stages.offMain || 0;
   if (decStats.bytes < DEC_LOG_BYTES) return;
+  const winEndAt = clock.nowMs();
   // 统计照常累加（/api 与测试要用），但拼字符串+打印只在诊断模式/开发构建下做：
   // 正式版每 64 MB 刷一屏日志毫无意义，纯粹是给日志和 CPU 添负担
-  if (!diag.verbose()) { resetDecStats(); return; }
+  if (!diag.verbose()) { resetDecStats(winEndAt); return; }
   const mb = decStats.bytes / 1048576;
   const per = (v) => (v / mb).toFixed(1);
   // 第一屏先报一次本机 AES-GCM 基准：分项里「其它（TLS/解析等）」到底能不能降，
@@ -1010,7 +1070,7 @@ function noteDecode(bytes, ms, stages = {}) {
   }
   try { decStats.cpuBill = decStats.cpuMark ? cpuSince(decStats.cpuMark) : null; } catch { decStats.cpuBill = null; }
   // 这一屏覆盖了多长的墙钟：只有算得出「MB/s 与占空比」，才看得出限速到底有没有生效
-  const wallSec = decStats.wallStartAt ? Math.max(0.001, (clock.nowMs() - decStats.wallStartAt) / 1000) : 0;
+  const wallSec = decStats.wallStartAt ? Math.max(0.001, (winEndAt - decStats.wallStartAt) / 1000) : 0;
   const mbps = wallSec ? (mb / wallSec).toFixed(1) : '?';
   const cpuPerSec = wallSec ? decStats.offMs / wallSec : 0;
   console.log(`  分块解码：${decStats.chunks} 块 / ${mb.toFixed(0)} MB`
@@ -1064,14 +1124,15 @@ function noteDecode(bytes, ms, stages = {}) {
     + (paceOn && decodeBudgetMs > 0
       // 三个数并排打出来：扣了多少 CPU、让出多久、窗口多长。
       // 只要「让出」跟「扣费」不是一个量级，就说明记账又歪了 —— 不用再靠推理。
-      ? `\n  解码限速：预算 ${decodeBudgetMs} ms/s，扣费 ${(paceStats.charged / 1000).toFixed(1)} s CPU / 让出 ${(paceStats.waitedMs / 1000).toFixed(1)} s（${paceStats.waits} 次）/ 墙钟 ${wallSec.toFixed(1)} s`
-        + paceSelfCheck(wallSec)
+      ? `\n  解码限速：预算 ${decodeBudgetMs} ms/s，扣费 ${(paceStats.charged / 1000).toFixed(1)} s CPU / 让出 ${(paceWaitedMsAt(winEndAt) / 1000).toFixed(1)} s（${paceStats.waits} 次）/ 墙钟 ${wallSec.toFixed(1)} s`
+        + paceSelfCheck(wallSec, winEndAt)
       : ''));
-  resetDecStats();
+  resetDecStats(winEndAt);
 }
 
-/** 清零一屏统计（打印与否都要清，否则下一次会立刻再打一遍） */
-function resetDecStats() {
+/** 清零一屏统计（打印与否都要清，否则下一次会立刻再打一遍）；新窗口从 atMs 无缝开始 */
+function resetDecStats(atMs) {
+  const now = Number.isFinite(atMs) ? atMs : clock.nowMs();
   decStats.bytes = 0;
   decStats.ms = 0;
   decStats.chunks = 0;
@@ -1082,8 +1143,9 @@ function resetDecStats() {
   decStats.offMs = 0;
   recvStats.events = 0;
   mstats.reset();
-  decStats.wallStartAt = 0;
-  decStats.cpuMark = null;
+  // 窗口对齐：旧窗口结算的同一时刻就是新窗口的起点，紧跟着触发的 paceDecode 不会再落到没有墙钟的窗口里
+  decStats.wallStartAt = now;
+  try { decStats.cpuMark = diag.verbose() ? cpuMark() : null; } catch { decStats.cpuMark = null; }
   decStats.cpuBill = null;
   recvPool.hits = 0;
   recvPool.misses = 0;
@@ -1101,10 +1163,7 @@ function resetDecStats() {
   fmtStats.other = 0;
   lzmaStats.wasmChunks = 0;
   lzmaStats.jsChunks = 0;
-  paceStats.waitedMs = 0;
-  paceStats.waits = 0;
-  paceStats.charged = 0;
-  paceStats.rescued = 0;
+  resetPaceWindow(now);
   decPool.hits = 0;
   decPool.misses = 0;
 }
@@ -1279,6 +1338,7 @@ module.exports = {
   __decodeCpuCost: decodeCpuCost,
   __paceSelfCheck: paceSelfCheck,
   __paceStats: paceStats,
+  __paceWaitProbe: { start: paceWaitStart, end: paceWaitEnd, reset: resetPaceWindow, snapshot: paceWaitedMsAt },
   __paceState: () => ({ budgetMs: decodeBudgetMs, tokens: bucket.tokens, at: bucket.at }),
   __setDecodeImpl: (fn) => { decodeImpl = fn || defaultDecode; },
   __setLzmaWasm: (on) => { vzip.setLzmaWasm(on); },
