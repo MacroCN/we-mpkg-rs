@@ -890,6 +890,9 @@ function createHub(opts = {}) {
     stats: () => ({
       total: jobs.size, running,
       queued: [...jobs.values()].filter((j) => j.state === 'queued').length,
+      // 真正在推进的工作：暂停中的任务不算，避免 Android 保活服务被暂停任务一直吊着耗电
+      active: [...jobs.values()].filter((j) => !j.paused
+        && (j.state === 'queued' || j.state === 'downloading' || j.state === 'packing')).length,
       done: [...jobs.values()].filter((j) => j.state === 'done').length,
       failed: [...jobs.values()].filter((j) => j.state === 'failed').length,
       restored,

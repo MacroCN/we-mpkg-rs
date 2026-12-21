@@ -1321,12 +1321,23 @@ await testAsync('并发上限 3：第 4 条任务排队，前一条结束后自�
   await waitUntil(() => hub.stats().running === 3 && hub.stats().queued === 2, 15000);
   assert.strictEqual(hub.stats().running, 3, '只应有 3 条在跑');
   assert.strictEqual(hub.stats().queued, 2);
+  assert.strictEqual(hub.stats().active, 5, 'running + queued 都应算作保活活跃工作');
   d.calls[0].resolve({ result: { outFile: '/tmp/a.mpkg', size: 1, type: 'scene' } });
   await waitUntil(() => d.calls.length >= 4 && hub.stats().running === 3, 15000);
   assert.strictEqual(hub.stats().running, 3, '空出一个位置应立刻补上第 4 条');
   assert.strictEqual(hub.get(ids[0]).state, 'done');
-  for (const c of d.calls) c.resolve({ result: {} });
-  await sleepMs(30);
+  // 第 4 条完成后第 5 条才开始，要把后续启动的任务也逐个放行，确认最终全部结束才回归空闲
+  for (let round = 0; round < 30 && hub.stats().done < 5; round++) {
+    for (const c of d.calls) {
+      if (!c.done) {
+        c.done = true;
+        c.resolve({ result: {} });
+      }
+    }
+    await sleepMs(20);
+  }
+  assert.strictEqual(hub.stats().done, 5, '5 条任务都应结束');
+  assert.strictEqual(hub.stats().active, 0, '全部完成后应回到空闲，保活服务才能释放唤醒锁');
   hub.stop();
 });
 
@@ -1570,10 +1581,12 @@ await testAsync('暂停 / 继续：只在下载中生效，暂停可被取消打
   assert.strictEqual(job.state, 'downloading');
   assert.strictEqual(hub.pause(job.id), true);
   assert.strictEqual(job.paused, true);
+  assert.strictEqual(hub.stats().active, 0, '暂停中的任务不算活跃，不能一直吊着保活');
   assert.strictEqual(hub.view(job).paused, true, '接口返回要带 paused');
   assert.strictEqual(d.calls[0].hooks.isPaused(), true, 'runner 应能看到暂停标记');
   assert.strictEqual(hub.resume(job.id), true);
   assert.strictEqual(job.paused, false);
+  assert.strictEqual(hub.stats().active, 1, '继续后应重新计入活跃');
   assert.strictEqual(d.calls[0].hooks.isPaused(), false);
   assert.strictEqual(hub.pause(job.id), true, '再次暂停');
   assert.strictEqual(hub.cancel(job.id), true);
@@ -6800,6 +6813,17 @@ test('saveToken replace：换账号不继承旧账号名', () => {
         assert.strictEqual((await r3.json()).proof, j2.proof, '同一 nonce 的 proof 必须稳定');
       });
 
+      await testAsync('HTTP：/api/activity 返回任务/测速/检查的活跃汇总', async () => {
+        const r = await req('/api/activity', {}, UI_TOKEN);
+        assert.strictEqual(r.status, 200);
+        const j = await r.json();
+        assert.strictEqual(j.ok, true);
+        assert.strictEqual(typeof j.active, 'boolean');
+        assert.ok(j.jobs && typeof j.jobs.active === 'number' && typeof j.jobs.running === 'number' && typeof j.jobs.queued === 'number');
+        assert.strictEqual(typeof j.cdn, 'boolean');
+        assert.strictEqual(typeof j.updateCheck, 'boolean');
+      });
+
       await testAsync('HTTP：开了本机鉴权后，其它接口没带口令一律 401', async () => {
         const r = await req('/api/settings');
         assert.strictEqual(r.status, 401, `期望 401，实际 ${r.status}`);
@@ -8535,6 +8559,31 @@ test('本机服务身份与下载登录锁：Android/Node 两侧都走 challenge
   assert.ok(server.includes("require('./ping-auth').proof"), 'Node /api/ping 必须返回 HMAC proof');
   assert.ok(pack.includes('acquireLoginLock') && pack.includes('releaseLoginLock'), '下载中心建连必须复用 webcookie 登录锁');
   assert.ok(update.includes('if (!sha256)') && /apk\.sha256/.test(update), '无可信 sha 时不能降级到只校验长度');
+});
+
+test('任务级保活：只在下载/打包/检测活跃时持前台服务与唤醒锁，空闲释放', () => {
+  const root = path.join(__dirname, '..');
+  const read = (p) => fs.readFileSync(path.join(root, p), 'utf8');
+  const keep = read('android/app/src/main/java/com/wempkg/app/KeepAliveService.java');
+  const manifest = read('android/app/src/main/AndroidManifest.xml');
+  const main = read('android/app/src/main/java/com/wempkg/app/MainActivity.java');
+  const dl = read('android/app/src/main/java/com/wempkg/app/ui/UpdateDownloader.kt');
+  const settings = read('android/app/src/main/java/com/wempkg/app/ui/SettingsScreen.kt');
+  const api = read('android/app/src/main/java/com/wempkg/app/ui/Api.kt');
+  const glass = read('android/app/src/main/java/com/wempkg/app/ui/GlassApp.kt');
+  assert.ok(manifest.includes('android.permission.WAKE_LOCK'), '必须声明 WAKE_LOCK 权限');
+  assert.ok(keep.includes('PARTIAL_WAKE_LOCK') && keep.includes('wakeLock.acquire(') && keep.includes('wakeLock.release()'),
+    '保活服务要使用并在空闲/销毁时释放 PARTIAL_WAKE_LOCK');
+  assert.ok(keep.includes('/api/activity') && keep.includes('stopForeground(STOP_FOREGROUND_REMOVE)') && keep.includes('stopSelf()'),
+    '服务必须轮询 Node 活跃状态并在空闲时撤通知、停止自身');
+  assert.ok(keep.includes('LEASES') && keep.includes('hold(') && keep.includes('release('), 'Java 侧长任务要用独立租约控制保活');
+  assert.ok(!main.includes('KeepAliveService.start(getApplicationContext())'), 'App 启动不能再无条件常驻前台服务');
+  assert.ok(main.includes('KeepAliveService.syncNode(getApplicationContext())'), '启动后按 Node 活跃状态按需补拉保活');
+  assert.ok(dl.includes('KeepAliveService.hold(') && dl.includes('KeepAliveService.release('), '应用内更新包下载期间必须保活');
+  assert.ok(settings.includes('KeepAliveService.hold(context.applicationContext, "update-check")'), '检查更新期间要保活');
+  assert.ok(settings.includes('KeepAliveService.hold(context.applicationContext, "cdn-test")'), 'CDN 测速期间要保活');
+  assert.ok(api.includes('KeepAliveService.hold(') && api.includes('KeepAliveService.syncNode('), '任务提交/继续/重试与任务状态变化要触达保活服务');
+  assert.ok(glass.includes('Api.appContext = appCtx'), 'Api 需要应用 Context 才能触达保活服务');
 });
 
 test('脚本里不留开发机绝对路径：node / 工具链 / 调试脚本都自动探测', () => {

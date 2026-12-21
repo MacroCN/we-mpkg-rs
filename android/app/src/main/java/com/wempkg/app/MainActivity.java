@@ -259,8 +259,11 @@ public class MainActivity extends ComponentActivity {
             }
 
             @Override public String exportDiagnostics() {
+                final android.content.Context appCtx = getApplicationContext();
                 new Thread(new Runnable() {
                     @Override public void run() {
+                        // 诊断打包会读日志/设备信息，属于「检测」类持续工作：期间保活，结束立刻释放
+                        String lease = KeepAliveService.hold(appCtx, "diag-export");
                         try {
                             final File zip = DiagExport.INSTANCE.build(MainActivity.this);
                             runOnUiThread(new Runnable() {
@@ -274,6 +277,8 @@ public class MainActivity extends ComponentActivity {
                                             "导出失败：" + t.getMessage(), android.widget.Toast.LENGTH_LONG).show();
                                 }
                             });
+                        } finally {
+                            KeepAliveService.release(lease);
                         }
                     }
                 }, "diag-export").start();
@@ -354,6 +359,8 @@ public class MainActivity extends ComponentActivity {
         int existing = pingLocal(1000);
         if (existing == PING_OK) {
             getPreferences(MODE_PRIVATE).edit().putString("mode", "local").apply();
+            // Node 已在跑（例如 Activity 重建）：只在确实有任务时补拉保活前台服务
+            KeepAliveService.syncNode(getApplicationContext());
             showGlass("http://127.0.0.1:" + PORT + "/", false);
             return;
         }
@@ -363,8 +370,7 @@ public class MainActivity extends ComponentActivity {
             return;
         }
         status("正在启动本地 Node…（首次安装要解压资源，之后秒开）");
-        KeepAliveService.start(getApplicationContext());
-        BootTrace.mark("KeepAliveService 已请求（前台服务 + 通知）");
+        // 不再一启动就常驻前台服务：等 Node 就绪后按 /api/activity 判断是否真有任务在跑
         NodeRunner.start(getApplicationContext());
         new Thread(new Runnable() {
             @Override
@@ -377,6 +383,7 @@ public class MainActivity extends ComponentActivity {
                     if (r == PING_OK) {
                         BootTrace.mark("Node 端口可连（第 " + i + " 次探测）");
                         getPreferences(MODE_PRIVATE).edit().putString("mode", "local").apply();
+                        KeepAliveService.syncNode(getApplicationContext());
                         showGlass("http://127.0.0.1:" + PORT + "/", false);
                         return;
                     }

@@ -151,6 +151,9 @@ function guardRequest(req, res, u, pn) {
 /** CDN 测速状态（页面轮询用） */
 let cdnTestState = { state: 'idle', startedAt: 0, finishedAt: 0, error: null, progress: null, network: null };
 
+/** 正在进行的更新检查数（/api/activity 给 Android 保活服务判断是否还有活要干） */
+let activeUpdateChecks = 0;
+
 /**
  * 启动时预热社区站登录的任务。
  *
@@ -376,6 +379,26 @@ const server = http.createServer(async (req, res) => {
         });
       }
       return json(res, 200, { ok: true });
+    }
+    // Android 保活服务轮询：只读本机状态，绝不在这里启动下载中心或做网络请求。
+    // 只有真正有任务在推进（排队/下载/打包、CDN 测速、检查更新）才返回 active=true。
+    if (pn === '/api/activity' && req.method === 'GET') {
+      let st = null;
+      try { st = await dlhub.pingHub(HUB_PORT, 600); } catch { /* 没起下载中心就是空闲 */ }
+      const activeJobs = st ? Number(st.active) || 0 : 0;
+      const cdnRunning = cdnTestState.state === 'running';
+      const updateChecking = activeUpdateChecks > 0;
+      return json(res, 200, {
+        ok: true,
+        active: activeJobs > 0 || cdnRunning || updateChecking,
+        jobs: {
+          active: activeJobs,
+          running: st ? Number(st.running) || 0 : 0,
+          queued: st ? Number(st.queued) || 0 : 0,
+        },
+        cdn: cdnRunning,
+        updateCheck: updateChecking,
+      });
     }
     if (pn === '/api/filters') {
       try {
@@ -681,6 +704,7 @@ const server = http.createServer(async (req, res) => {
     }
     // 自动更新：查 GitHub 最新 Release（默认 6 小时缓存，?force=1 强制刷新）
     if (pn === '/api/update/check') {
+      activeUpdateChecks++;
       try {
         const data = await require('./update').check({
           force: u.searchParams.get('force') === '1',
@@ -690,6 +714,8 @@ const server = http.createServer(async (req, res) => {
         return json(res, 200, data);
       } catch (e) {
         return json(res, 500, { error: e.message });
+      } finally {
+        activeUpdateChecks = Math.max(0, activeUpdateChecks - 1);
       }
     }
     if (pn === '/api/cdn/nodes') {

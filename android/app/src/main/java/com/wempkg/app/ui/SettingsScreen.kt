@@ -1,5 +1,6 @@
 package com.wempkg.app.ui
 
+import com.wempkg.app.KeepAliveService
 import com.wempkg.app.Logx
 import android.graphics.Bitmap
 import android.widget.Toast
@@ -449,7 +450,13 @@ fun SettingsScreen(
                         // 不能用 runCatching：它会把「离开页面导致协程被取消」抛的 CancellationException 一起吞掉，
                         // 于是用户切走页面被记成「本地服务不可达」（beta.8 诊断包 13:03 那条就是这么来的）
                         val res = try {
-                            Result.success(Api.get("/api/update/check?force=1&channel=" + channel + "&current=" + cur))
+                            // 服务端要联网查 GitHub，弱网下可能耗时几十秒：这段持续检测期间保活
+                            val lease = KeepAliveService.hold(context.applicationContext, "update-check")
+                            try {
+                                Result.success(Api.get("/api/update/check?force=1&channel=" + channel + "&current=" + cur))
+                            } finally {
+                                KeepAliveService.release(lease)
+                            }
                         } catch (c: kotlinx.coroutines.CancellationException) {
                             throw c
                         } catch (e: Exception) {
@@ -1059,6 +1066,8 @@ fun SettingsScreen(
                             cdnTesting = true
                             cdnMsg = t("正在测速，可能要点时间…","Testing — this can take a while…")
                             scope.launch {
+                                // 测速可能要轮询 90 秒（含等待上一次测速结束）：全程保活，离开页面取消时也会 finally 释放
+                                val lease = KeepAliveService.hold(context.applicationContext, "cdn-test")
                                 try {
                                     val r = runCatching { Api.post("/api/cdn/test", JSONObject()) }.getOrNull()
                                     if (r == null) {
@@ -1095,6 +1104,7 @@ fun SettingsScreen(
                                     }
                                 } finally {
                                     cdnTesting = false
+                                    KeepAliveService.release(lease)
                                 }
                             }
                         }

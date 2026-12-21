@@ -9,16 +9,41 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
 import android.os.Build;
+import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
+import android.os.PowerManager;
+import android.os.SystemClock;
 import android.util.Log;
 
+import org.json.JSONObject;
+
+import java.io.BufferedReader;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.util.Iterator;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
 /**
- * 前台服务：让系统知道「这个 App 正在后台干活」，降低切后台后被 LMK 杀掉的概率。
+ * 任务级前台服务 + PARTIAL_WAKE_LOCK。
  *
- * 实际干活的 libnode 仍然跑在本进程的 native 线程里（见 NodeRunner），
- * 所以这里不做任何下载逻辑，只负责挂通知 + 常驻优先级。
+ * 以前这个服务一启动就常驻通知，但既没有唤醒锁，空闲时也一直占着 dataSync 前台服务
+ * （Android 15+ 还会累计 6 小时额度）。现在改成「有活才干、没活就退」：
  *
- * 通知上的「停止」= 调 Node 的 /api/shutdown 再结束进程，等同于界面里的「退出」。
+ *  • 界面发起下载/打包/继续/重试任务、CDN 测速、检查更新、导出诊断包、下载更新包时，
+ *    会先通过 {@link #hold} 或 {@link #syncNode} 拉起本服务；
+ *  • 服务运行期间每 2.5 秒轮询 /api/activity（Node 的排队/下载/打包/测速/检查更新状态），
+ *    只有任务仍活跃或还有 Java 侧租约时才保持前台服务并持有 PARTIAL_WAKE_LOCK；
+ *  • 任务暂停、完成、失败、取消，或租约全部释放后，连续确认空闲两次就撤通知、
+ *    释放唤醒锁并 stopSelf()，不再耗电也不再占前台服务额度；
+ *  • 进程被杀后不自动拉起（START_NOT_STICKY）；没有 Node 进程时保活没有意义。
+ *
+ * 通知上的「停止」仍是退出整个应用（关闭 Node 并结束进程），与界面里的「退出」一致。
  */
 public class KeepAliveService extends Service {
 
@@ -28,61 +53,348 @@ public class KeepAliveService extends Service {
     private static final String ACTION_STOP = "com.wempkg.app.STOP_KEEPALIVE";
     private static final int PORT = AppPorts.WEB;
 
+    /** 活跃期间轮询 Node 状态的间隔 */
+    private static final long POLL_ACTIVE_MS = 2500L;
+    /** 首次看到空闲后的二次确认间隔（防止任务切换瞬间误停） */
+    private static final long POLL_IDLE_MS = 800L;
+    /** /api/activity 临时读不到时再试的间隔与次数 */
+    private static final long POLL_UNKNOWN_MS = 1500L;
+    private static final int UNKNOWN_CONFIRM_POLLS = 3;
+    private static final int IDLE_CONFIRM_POLLS = 2;
+    /** 唤醒锁硬上限：避免任何异常路径导致永久持锁；正常停止都会主动释放 */
+    private static final long WAKE_MAX_MS = 6 * 60 * 60 * 1000L;
+    /** Java 侧租约默认上限（更新包下载等长任务）：防止调用方异常漏释放导致一直耗电 */
+    private static final long LEASE_MAX_MS = 2 * 60 * 60 * 1000L;
+
+    /** 当前前台服务实例；只有它存在时才说明系统里真有通知/唤醒锁 */
+    private static volatile KeepAliveService INSTANCE;
+    /** token -> 过期时刻（elapsedRealtime）。用独立 token 释放，避免旧任务收尾误释放新任务的锁 */
+    private static final Map<String, Long> LEASES = new ConcurrentHashMap<String, Long>();
+
+    private Handler handler;
+    private ExecutorService queryExecutor;
+    private boolean queryInFlight = false;
+    private PowerManager.WakeLock wakeLock;
+    private String uiToken = "";
+    private boolean foregroundStarted = false;
+    private int idlePolls = 0;
+    private int unknownPolls = 0;
+
+    private final Runnable pollRunnable = new Runnable() {
+        @Override
+        public void run() {
+            evaluate();
+        }
+    };
+
+    /**
+     * 请求开始监听 Node 任务状态。调用方应确保此刻确实有活要干（或马上有），
+     * 否则服务会在首次空闲确认后自行停止。
+     */
     public static void start(Context ctx) {
-        Intent i = new Intent(ctx, KeepAliveService.class);
+        if (ctx == null) return;
+        Context app = ctx.getApplicationContext();
+        Intent i = new Intent(app, KeepAliveService.class);
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                ctx.startForegroundService(i);
+                app.startForegroundService(i);
             } else {
-                ctx.startService(i);
+                app.startService(i);
             }
         } catch (Throwable t) {
             Log.w(TAG, "keepalive start failed: " + t.getMessage());
         }
     }
 
-    @Override
-    public void onCreate() {
-        super.onCreate();
-        createChannel();
-        Notification n = buildNotification();
-        try {
-            if (Build.VERSION.SDK_INT >= 29) {
-                startForeground(NOTIFICATION_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
-            } else {
-                startForeground(NOTIFICATION_ID, n);
-            }
-        } catch (Throwable t) {
-            Log.w(TAG, "startForeground failed: " + t.getMessage());
-        }
-        Log.i(TAG, "keepalive service started");
+    /**
+     * 给 Java 侧长任务（更新包下载、CDN 测速轮询、检查更新、诊断导出等）加一份保活租约。
+     * 返回的 token 必须在 finally 里交给 {@link #release(String)}。
+     */
+    public static String hold(Context ctx, String tag) {
+        String name = (tag == null || tag.trim().isEmpty()) ? "work" : tag.trim();
+        String token = name + "#" + System.nanoTime();
+        LEASES.put(token, SystemClock.elapsedRealtime() + LEASE_MAX_MS);
+        start(ctx);
+        return token;
+    }
+
+    /** 释放一份租约；服务若正在运行会立即重新评估是否还有任务，没有就尽快停止。 */
+    public static void release(String token) {
+        if (token == null) return;
+        LEASES.remove(token);
+        KeepAliveService svc = INSTANCE;
+        if (svc != null) svc.requestEvaluate();
     }
 
     /**
-     * Android 15（API 35）起，dataSync 类型的前台服务在 24 小时内累计最多跑 6 小时；
-     * 超时后系统会调用这里并自己把 FGS 停掉。必须在这里收尾：如果超时后还继续
-     * startForeground，会抛 ForegroundServiceStartNotAllowedException 把进程带走。
-     * 这里只撤通知，不动 Node（native 线程还在跑，下载/打包尽量做完）。
+     * 任务接口调用后同步一次：服务已在运行就立刻重新评估；否则后台查一次 /api/activity，
+     * 确认 Node 确实在下载/打包/测速/检查更新才启动前台服务。空闲打开任务页不会常驻通知。
      */
+    public static void syncNode(final Context ctx) {
+        if (ctx == null) return;
+        final Context app = ctx.getApplicationContext();
+        KeepAliveService svc = INSTANCE;
+        if (svc != null) {
+            svc.requestEvaluate();
+            return;
+        }
+        Thread t = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    String token = NodeRunner.uiToken(app);
+                    int r = fetchActivity(app, token);
+                    if (r == -2) {
+                        String fresh = NodeRunner.uiToken(app);
+                        if (fresh != null && !fresh.isEmpty() && !fresh.equals(token)) {
+                            r = fetchActivity(app, fresh);
+                        }
+                    }
+                    if (r == 1 && INSTANCE == null) start(app);
+                } catch (Throwable ignored) { /* 检查失败就保持现状，下次任务触达再试 */ }
+            }
+        }, "wempkg-keepalive-sync");
+        t.setDaemon(true);
+        t.start();
+    }
+
     @Override
-    public void onTimeout(int startId) {
-        Log.w(TAG, "dataSync foreground service timeout (Android 15+ 6h limit), stop foreground");
+    public void onCreate() {
+        super.onCreate();
+        INSTANCE = this;
+        handler = new Handler(Looper.getMainLooper());
+        queryExecutor = Executors.newSingleThreadExecutor();
+        createChannel();
+        uiToken = NodeRunner.uiToken(this);
+    }
+
+    private void ensureForegroundAndLock() {
+        if (!foregroundStarted) {
+            Notification n = buildNotification();
+            try {
+                if (Build.VERSION.SDK_INT >= 29) {
+                    startForeground(NOTIFICATION_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
+                } else {
+                    startForeground(NOTIFICATION_ID, n);
+                }
+                foregroundStarted = true;
+            } catch (Throwable t) {
+                Log.w(TAG, "startForeground failed: " + t.getMessage());
+            }
+        }
+        if (!foregroundStarted) return;
         try {
-            stopForeground(STOP_FOREGROUND_REMOVE);
+            if (wakeLock == null) {
+                PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+                if (pm != null) {
+                    wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "wempkg:task");
+                    wakeLock.setReferenceCounted(false);
+                }
+            }
+            if (wakeLock != null && !wakeLock.isHeld()) {
+                wakeLock.acquire(WAKE_MAX_MS);
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "wake lock acquire failed: " + t.getMessage());
+        }
+    }
+
+    private void releaseWakeLock() {
+        try {
+            if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
         } catch (Throwable ignored) { }
-        stopSelf(startId);
     }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent != null && ACTION_STOP.equals(intent.getAction())) {
             Log.i(TAG, "stop requested from notification");
+            LEASES.clear();
+            cancelPoll();
+            releaseWakeLock();
+            try {
+                stopForeground(STOP_FOREGROUND_REMOVE);
+            } catch (Throwable ignored) { }
             NodeRunner.shutdownAndExit(getApplicationContext(), PORT);
-            stopForeground(true);
             stopSelf();
             return START_NOT_STICKY;
         }
+        ensureForegroundAndLock();
+        if (!foregroundStarted) {
+            releaseWakeLock();
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+        idlePolls = 0;
+        unknownPolls = 0;
+        cancelPoll();
+        evaluate();
         return START_NOT_STICKY; // 进程被杀后不自动拉起：没有 Node 时服务没有意义
+    }
+
+    private void cancelPoll() {
+        if (handler != null) handler.removeCallbacks(pollRunnable);
+    }
+
+    private void schedule(long delayMs) {
+        if (handler == null) return;
+        handler.removeCallbacks(pollRunnable);
+        handler.postDelayed(pollRunnable, delayMs);
+    }
+
+    /** 由 hold/release/syncNode 触发：立刻重评一次（切回主线程） */
+    private void requestEvaluate() {
+        if (handler == null) return;
+        handler.post(new Runnable() {
+            @Override
+            public void run() {
+                if (!foregroundStarted) return;
+                idlePolls = 0;
+                unknownPolls = 0;
+                cancelPoll();
+                evaluate();
+            }
+        });
+    }
+
+    private boolean hasActiveLease() {
+        long now = SystemClock.elapsedRealtime();
+        boolean any = false;
+        Iterator<Map.Entry<String, Long>> it = LEASES.entrySet().iterator();
+        while (it.hasNext()) {
+            Map.Entry<String, Long> e = it.next();
+            if (e.getValue() == null || e.getValue() <= now) {
+                it.remove();
+            } else {
+                any = true;
+            }
+        }
+        return any;
+    }
+
+    /** 查询 /api/activity，返回 TRUE / FALSE；网络或服务异常返回 null（不确定，先续一小段） */
+    private Boolean queryNodeActivity() {
+        if (uiToken == null || uiToken.isEmpty()) uiToken = NodeRunner.uiToken(this);
+        int r = fetchActivity(this, uiToken);
+        if (r == -2) {
+            String fresh = NodeRunner.uiToken(this);
+            if (fresh != null && !fresh.isEmpty() && !fresh.equals(uiToken)) {
+                uiToken = fresh;
+                r = fetchActivity(this, uiToken);
+            }
+        }
+        if (r == 1) return Boolean.TRUE;
+        if (r == 0) return Boolean.FALSE;
+        return null;
+    }
+
+    private void evaluate() {
+        if (!foregroundStarted || handler == null) return;
+        if (hasActiveLease()) {
+            idlePolls = 0;
+            unknownPolls = 0;
+            schedule(POLL_ACTIVE_MS);
+            return;
+        }
+        if (queryInFlight) return;
+        queryInFlight = true;
+        try {
+            queryExecutor.execute(new Runnable() {
+                @Override
+                public void run() {
+                    final Boolean active = queryNodeActivity();
+                    Handler h = handler;
+                    if (h != null) {
+                        h.post(new Runnable() {
+                            @Override
+                            public void run() {
+                                queryInFlight = false;
+                                applyActivity(active);
+                            }
+                        });
+                    }
+                }
+            });
+        } catch (Throwable t) {
+            queryInFlight = false;
+            // 线程池已关闭（服务正在销毁）或提交失败：直接按空闲收尾
+            stopIdle("query executor unavailable");
+        }
+    }
+
+    /** 网络查询回到主线程后结算；查询期间租约可能变化，要再检查一遍 */
+    private void applyActivity(Boolean nodeActive) {
+        if (!foregroundStarted || handler == null) return;
+        if (hasActiveLease()) {
+            idlePolls = 0;
+            unknownPolls = 0;
+            schedule(POLL_ACTIVE_MS);
+            return;
+        }
+        if (Boolean.TRUE.equals(nodeActive)) {
+            idlePolls = 0;
+            unknownPolls = 0;
+            schedule(POLL_ACTIVE_MS);
+        } else if (Boolean.FALSE.equals(nodeActive)) {
+            unknownPolls = 0;
+            idlePolls++;
+            if (idlePolls >= IDLE_CONFIRM_POLLS) {
+                stopIdle("no active node work");
+            } else {
+                schedule(POLL_IDLE_MS);
+            }
+        } else {
+            // Node 正在忙/重启/端口暂时读不到：不立刻放锁，给几次确认时间，避免打包高峰期误停
+            unknownPolls++;
+            if (unknownPolls >= UNKNOWN_CONFIRM_POLLS) {
+                stopIdle("node activity unavailable");
+            } else {
+                schedule(POLL_UNKNOWN_MS);
+            }
+        }
+    }
+
+    private void stopIdle(String reason) {
+        Log.i(TAG, "keepalive stop: " + reason);
+        cancelPoll();
+        releaseWakeLock();
+        try {
+            stopForeground(STOP_FOREGROUND_REMOVE);
+        } catch (Throwable ignored) { }
+        foregroundStarted = false;
+        stopSelf();
+    }
+
+    /**
+     * Android 15（API 35）起，dataSync 类型的前台服务在 24 小时内累计最多跑 6 小时；
+     * 超时后系统会调用这里并自己把 FGS 停掉。必须在这里收尾：如果超时后还继续
+     * startForeground，会抛 ForegroundServiceStartNotAllowedException 把进程带走。
+     * 这里撤通知并释放唤醒锁，不动 Node（native 线程还在跑，下载/打包尽量做完）。
+     */
+    @Override
+    public void onTimeout(int startId) {
+        Log.w(TAG, "dataSync foreground service timeout (Android 15+ 6h limit), stop foreground");
+        cancelPoll();
+        releaseWakeLock();
+        try {
+            stopForeground(STOP_FOREGROUND_REMOVE);
+        } catch (Throwable ignored) { }
+        foregroundStarted = false;
+        stopSelf(startId);
+    }
+
+    @Override
+    public void onDestroy() {
+        cancelPoll();
+        releaseWakeLock();
+        foregroundStarted = false;
+        queryInFlight = false;
+        if (queryExecutor != null) {
+            try { queryExecutor.shutdownNow(); } catch (Throwable ignored) { }
+            queryExecutor = null;
+        }
+        if (INSTANCE == this) INSTANCE = null;
+        super.onDestroy();
     }
 
     @Override
@@ -94,8 +406,8 @@ public class KeepAliveService extends Service {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return;
         NotificationManager nm = getSystemService(NotificationManager.class);
         if (nm == null || nm.getNotificationChannel(CHANNEL_ID) != null) return;
-        NotificationChannel ch = new NotificationChannel(CHANNEL_ID, "后台运行", NotificationManager.IMPORTANCE_LOW);
-        ch.setDescription("下载 / 打包任务进行中，保持应用不被系统清理");
+        NotificationChannel ch = new NotificationChannel(CHANNEL_ID, "后台任务运行中", NotificationManager.IMPORTANCE_LOW);
+        ch.setDescription("仅在有下载、打包或检测任务时显示，空闲自动消失");
         ch.setShowBadge(false);
         nm.createNotificationChannel(ch);
     }
@@ -113,12 +425,54 @@ public class KeepAliveService extends Service {
         Notification.Builder b = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
                 ? new Notification.Builder(this, CHANNEL_ID)
                 : new Notification.Builder(this);
-        b.setContentTitle("we-mpkg 后台运行中")
-                .setContentText("下载 / 打包任务进行中，别在系统里清理后台")
+        b.setContentTitle("we-mpkg 任务运行中")
+                .setContentText("下载 / 打包 / 检测进行中，别在系统里清理后台；空闲会自动停止")
                 .setSmallIcon(android.R.drawable.stat_sys_download)
                 .setContentIntent(pi)
                 .setOngoing(true)
                 .addAction(android.R.drawable.ic_menu_close_clear_cancel, "停止", spi);
         return b.build();
+    }
+
+    /** 返回 1=活跃，0=空闲，-2=需要重读 ui-token，-1=暂时不可用 */
+    private static int fetchActivity(Context ctx, String token) {
+        HttpURLConnection conn = null;
+        try {
+            URL u = new URL("http://127.0.0.1:" + PORT + "/api/activity");
+            conn = (HttpURLConnection) u.openConnection();
+            conn.setConnectTimeout(1000);
+            conn.setReadTimeout(1200);
+            conn.setRequestMethod("GET");
+            conn.setRequestProperty("Accept", "application/json");
+            if (token != null && !token.isEmpty()) conn.setRequestProperty("X-Wempkg-Ui", token);
+            int code = conn.getResponseCode();
+            if (code == 401) return -2;
+            if (code != 200) return -1;
+            String body = readSmall(conn.getInputStream());
+            JSONObject o = new JSONObject(body);
+            if (!o.optBoolean("ok", false)) return -1;
+            return o.optBoolean("active", false) ? 1 : 0;
+        } catch (Throwable t) {
+            return -1;
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    private static String readSmall(InputStream in) throws Exception {
+        if (in == null) return "";
+        StringBuilder sb = new StringBuilder();
+        BufferedReader br = new BufferedReader(new InputStreamReader(in, "UTF-8"));
+        try {
+            char[] buf = new char[512];
+            int n;
+            while ((n = br.read(buf)) > 0) {
+                sb.append(buf, 0, n);
+                if (sb.length() >= 8192) break;
+            }
+        } finally {
+            try { br.close(); } catch (Throwable ignored) { }
+        }
+        return sb.toString();
     }
 }

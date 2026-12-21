@@ -9,6 +9,8 @@
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <!-- 后台下载/打包保活：前台服务 + 通知（Android 13+ 通知需运行时授权，拒绝也能跑，只是看不到通知） -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <!-- 仅在下载/打包/检测等任务活跃时持有 PARTIAL_WAKE_LOCK，空闲立即释放 -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- 应用内更新：下载完直接拉起系统安装器（首次要用户在系统里允许「安装未知应用」） -->

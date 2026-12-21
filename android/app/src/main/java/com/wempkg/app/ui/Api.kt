@@ -36,6 +36,10 @@ object Api {
     @Volatile
     var uiTokenProvider: (() -> String)? = null
 
+    /** 应用 Context，由 GlassApp 注入：本机任务变化时用来按需拉起/释放保活服务 */
+    @Volatile
+    var appContext: android.content.Context? = null
+
     /**
      * 把 "http://ip:3092/?token=abc" 拆成界面拼接口用的基址（token 单独存）。
      *
@@ -131,16 +135,43 @@ object Api {
 
     suspend fun post(path: String, body: JSONObject? = null): JSONObject = call("POST", path, body)
 
-    private suspend fun call(method: String, path: String, body: JSONObject?): JSONObject =
-        withContext(Dispatchers.IO) {
-            val first = callOnce(method, path, body)
-            // 本机 token 过期/重建：重读一次再试；远程 token 由 refreshUiToken 内部排除
-            if (first.optInt("_code") == 401 && refreshUiToken()) {
-                callOnce(method, path, body)
-            } else {
-                first
+    /** 会新启动/恢复 Node 任务的请求：在调用线程（通常是界面主线程）先拿短租约拉起保活 */
+    private fun isJobStartPath(method: String, path: String): Boolean {
+        if (method != "POST") return false
+        val p = path.substringBefore('?')
+        if (p == "/api/jobs") return true
+        return p.startsWith("/api/jobs/") && (p.endsWith("/resume") || p.endsWith("/retry"))
+    }
+
+    /** 任务状态可能变化的接口：成功后让保活服务重新判断一次（暂停/取消后也能尽快释放） */
+    private fun isNodeWorkPath(path: String): Boolean {
+        val p = path.substringBefore('?')
+        if (p == "/api/jobs" || p == "/api/cdn/test") return true
+        return p.startsWith("/api/jobs/") &&
+            (p.endsWith("/pause") || p.endsWith("/resume") || p.endsWith("/retry") ||
+                p.endsWith("/cancel") || p.endsWith("/forget"))
+    }
+
+    private suspend fun call(method: String, path: String, body: JSONObject?): JSONObject {
+        val app = appContext
+        // 抢在请求发出前、界面还在前台时就拉起前台服务，避免响应回来时已切后台被 Android 12+ 拦住
+        val launchLease = if (!remote && isLoopback(base) && isJobStartPath(method, path) && app != null) {
+            com.wempkg.app.KeepAliveService.hold(app, "job-launch")
+        } else null
+        try {
+            return withContext(Dispatchers.IO) {
+                val first = callOnce(method, path, body)
+                // 本机 token 过期/重建：重读一次再试；远程 token 由 refreshUiToken 内部排除
+                if (first.optInt("_code") == 401 && refreshUiToken()) {
+                    callOnce(method, path, body)
+                } else {
+                    first
+                }
             }
+        } finally {
+            if (launchLease != null) com.wempkg.app.KeepAliveService.release(launchLease)
         }
+    }
 
     private fun callOnce(method: String, path: String, body: JSONObject?): JSONObject {
         // 远程（非本机）请求必须带令牌，否则服务端直接 401
@@ -176,6 +207,10 @@ object Api {
             }
             if (code !in 200..299 && !obj.has("error")) obj.put("error", "HTTP $code")
             obj.put("_code", code)
+            // 本机任务状态有变化：确认还在跑就拉起保活，暂停/取消/空闲则让服务尽快停掉
+            if (code in 200..299 && !remote && isLoopback(base) && isNodeWorkPath(path)) {
+                appContext?.let { com.wempkg.app.KeepAliveService.syncNode(it) }
+            }
             return obj
         } finally {
             conn.disconnect()
