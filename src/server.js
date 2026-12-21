@@ -1222,6 +1222,14 @@ function start(port = config.PORT, opts = {}) {
       }
       // 端口已就绪后再同步设置 webLoginTask；这样手动测速也不会和预热并发建 CM 会话。
       if (opts.warmup !== false) startWarmup();
+      // 安卓（--ui-auth）进程内模式：启动即拉起下载中心。上次进程被杀前未完成的任务
+      // 会在这里 load() 重新排队并 tick 恢复，不依赖用户再点开任务页。桌面走独立的
+      // cmdDlHub 进程，不传这个选项；测试也不传，避免在 CI 里占 3091 端口。
+      if (opts.autoResumeHub === true) {
+        setImmediate(() => {
+          hub().catch((e) => console.log(`  ⚠ 下载中心拉起失败（启动恢复）: ${e.message}`));
+        });
+      }
       if (!guard.isLoopbackHost(host)) {
         console.log(`  网络监听地址: ${host}（已启用访问令牌，请用带 ?token= 的地址打开）`);
       }
@@ -1232,7 +1240,7 @@ function start(port = config.PORT, opts = {}) {
   });
 }
 
-module.exports = { start, server, redactProxy, readJsonBody };
+module.exports = { start, server, redactProxy, readJsonBody, __warmHub: () => hub() };
 
 if (require.main === module) {
   start().catch((e) => { console.error('启动失败:', e.message); process.exit(1); });

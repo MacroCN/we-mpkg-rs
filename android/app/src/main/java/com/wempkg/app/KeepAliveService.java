@@ -57,9 +57,10 @@ public class KeepAliveService extends Service {
     private static final long POLL_ACTIVE_MS = 2500L;
     /** 首次看到空闲后的二次确认间隔（防止任务切换瞬间误停） */
     private static final long POLL_IDLE_MS = 800L;
-    /** /api/activity 临时读不到时再试的间隔与次数 */
-    private static final long POLL_UNKNOWN_MS = 1500L;
-    private static final int UNKNOWN_CONFIRM_POLLS = 3;
+    /** /api/activity 读超时（可能只是正忙）时再试的间隔 */
+    private static final long POLL_UNKNOWN_MS = 4000L;
+    /** 读超时后的宽限期：这段时间内不因「可能正忙」就放锁，避免打包高峰误停 */
+    private static final long UNKNOWN_GRACE_MS = 60000L;
     private static final int IDLE_CONFIRM_POLLS = 2;
     /** 唤醒锁硬上限：避免任何异常路径导致永久持锁；正常停止都会主动释放 */
     private static final long WAKE_MAX_MS = 6 * 60 * 60 * 1000L;
@@ -78,7 +79,7 @@ public class KeepAliveService extends Service {
     private String uiToken = "";
     private boolean foregroundStarted = false;
     private int idlePolls = 0;
-    private int unknownPolls = 0;
+    private long unknownSince = 0L;
 
     private final Runnable pollRunnable = new Runnable() {
         @Override
@@ -102,7 +103,12 @@ public class KeepAliveService extends Service {
                 app.startService(i);
             }
         } catch (Throwable t) {
-            Log.w(TAG, "keepalive start failed: " + t.getMessage());
+            if (Build.VERSION.SDK_INT >= 31 && t instanceof android.app.ForegroundServiceStartNotAllowedException) {
+                // App 已进后台时系统禁止再启动前台服务：不崩溃，等下次前台触达再拉起
+                Log.w(TAG, "keepalive start blocked (app in background): " + t.getMessage());
+            } else {
+                Log.w(TAG, "keepalive start failed: " + t.getMessage());
+            }
         }
     }
 
@@ -226,7 +232,7 @@ public class KeepAliveService extends Service {
             return START_NOT_STICKY;
         }
         idlePolls = 0;
-        unknownPolls = 0;
+        unknownSince = 0L;
         cancelPoll();
         evaluate();
         return START_NOT_STICKY; // 进程被杀后不自动拉起：没有 Node 时服务没有意义
@@ -250,7 +256,7 @@ public class KeepAliveService extends Service {
             public void run() {
                 if (!foregroundStarted) return;
                 idlePolls = 0;
-                unknownPolls = 0;
+                unknownSince = 0L;
                 cancelPoll();
                 evaluate();
             }
@@ -272,8 +278,11 @@ public class KeepAliveService extends Service {
         return any;
     }
 
-    /** 查询 /api/activity，返回 TRUE / FALSE；网络或服务异常返回 null（不确定，先续一小段） */
-    private Boolean queryNodeActivity() {
+    /**
+     * 查询 /api/activity。返回 1=活跃、0=空闲、-3=Node 已不在监听（连接被拒）、
+     * -1=读超时/其它（可能只是正忙，不能据此放锁）。
+     */
+    private int queryNodeActivity() {
         if (uiToken == null || uiToken.isEmpty()) uiToken = NodeRunner.uiToken(this);
         int r = fetchActivity(this, uiToken);
         if (r == -2) {
@@ -283,16 +292,14 @@ public class KeepAliveService extends Service {
                 r = fetchActivity(this, uiToken);
             }
         }
-        if (r == 1) return Boolean.TRUE;
-        if (r == 0) return Boolean.FALSE;
-        return null;
+        return r;
     }
 
     private void evaluate() {
         if (!foregroundStarted || handler == null) return;
         if (hasActiveLease()) {
             idlePolls = 0;
-            unknownPolls = 0;
+            unknownSince = 0L;
             schedule(POLL_ACTIVE_MS);
             return;
         }
@@ -302,7 +309,7 @@ public class KeepAliveService extends Service {
             queryExecutor.execute(new Runnable() {
                 @Override
                 public void run() {
-                    final Boolean active = queryNodeActivity();
+                    final int active = queryNodeActivity();
                     Handler h = handler;
                     if (h != null) {
                         h.post(new Runnable() {
@@ -323,31 +330,33 @@ public class KeepAliveService extends Service {
     }
 
     /** 网络查询回到主线程后结算；查询期间租约可能变化，要再检查一遍 */
-    private void applyActivity(Boolean nodeActive) {
+    private void applyActivity(int nodeActive) {
         if (!foregroundStarted || handler == null) return;
         if (hasActiveLease()) {
             idlePolls = 0;
-            unknownPolls = 0;
+            unknownSince = 0L;
             schedule(POLL_ACTIVE_MS);
             return;
         }
-        if (Boolean.TRUE.equals(nodeActive)) {
+        if (nodeActive == 1) {
             idlePolls = 0;
-            unknownPolls = 0;
+            unknownSince = 0L;
             schedule(POLL_ACTIVE_MS);
-        } else if (Boolean.FALSE.equals(nodeActive)) {
-            unknownPolls = 0;
+        } else if (nodeActive == 0 || nodeActive == -3) {
+            // 空闲，或 Node 已不在监听（连接被拒 = 没有任务在跑）：按空闲连续确认后收尾
+            unknownSince = 0L;
             idlePolls++;
             if (idlePolls >= IDLE_CONFIRM_POLLS) {
-                stopIdle("no active node work");
+                stopIdle(nodeActive == -3 ? "node not listening" : "no active node work");
             } else {
                 schedule(POLL_IDLE_MS);
             }
         } else {
-            // Node 正在忙/重启/端口暂时读不到：不立刻放锁，给几次确认时间，避免打包高峰期误停
-            unknownPolls++;
-            if (unknownPolls >= UNKNOWN_CONFIRM_POLLS) {
-                stopIdle("node activity unavailable");
+            // 读超时/其它：可能是主循环正忙（同步打包等），不立刻放锁；宽限期内持续重试
+            long now = SystemClock.elapsedRealtime();
+            if (unknownSince == 0L) unknownSince = now;
+            if (now - unknownSince >= UNKNOWN_GRACE_MS) {
+                stopIdle("node activity unavailable for too long");
             } else {
                 schedule(POLL_UNKNOWN_MS);
             }
@@ -434,7 +443,7 @@ public class KeepAliveService extends Service {
         return b.build();
     }
 
-    /** 返回 1=活跃，0=空闲，-2=需要重读 ui-token，-1=暂时不可用 */
+    /** 返回 1=活跃，0=空闲，-2=需要重读 ui-token，-3=连接被拒(Node 不在监听)，-1=读超时/其它 */
     private static int fetchActivity(Context ctx, String token) {
         HttpURLConnection conn = null;
         try {
@@ -452,6 +461,9 @@ public class KeepAliveService extends Service {
             JSONObject o = new JSONObject(body);
             if (!o.optBoolean("ok", false)) return -1;
             return o.optBoolean("active", false) ? 1 : 0;
+        } catch (java.net.ConnectException t) {
+            // 127.0.0.1 连接被拒 = Node 没在监听：没有下载中心/主服务，一定没有任务在跑
+            return -3;
         } catch (Throwable t) {
             return -1;
         } finally {

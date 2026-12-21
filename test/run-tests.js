@@ -6824,6 +6824,25 @@ test('saveToken replace：换账号不继承旧账号名', () => {
         assert.strictEqual(typeof j.updateCheck, 'boolean');
       });
 
+      await testAsync('HTTP：autoResumeHub 走 warmHub 拉起下载中心（安卓恢复中断任务）', async () => {
+        const dlhubMod = require('../src/dlhub');
+        const origPing = dlhubMod.pingHub;
+        const origEnsure = dlhubMod.ensureHub;
+        let ensured = 0;
+        try {
+          dlhubMod.pingHub = async () => null; // 模拟下载中心还没起
+          dlhubMod.ensureHub = async (o) => {
+            ensured++;
+            return { port: o.port, url: `http://127.0.0.1:${o.port}`, embedded: true };
+          };
+          await srvMod.__warmHub();
+          assert.strictEqual(ensured, 1, 'warmHub 应拉起一次下载中心');
+        } finally {
+          dlhubMod.pingHub = origPing;
+          dlhubMod.ensureHub = origEnsure;
+        }
+      });
+
       await testAsync('HTTP：开了本机鉴权后，其它接口没带口令一律 401', async () => {
         const r = await req('/api/settings');
         assert.strictEqual(r.status, 401, `期望 401，实际 ${r.status}`);
@@ -8584,6 +8603,17 @@ test('任务级保活：只在下载/打包/检测活跃时持前台服务与唤
   assert.ok(settings.includes('KeepAliveService.hold(context.applicationContext, "cdn-test")'), 'CDN 测速期间要保活');
   assert.ok(api.includes('KeepAliveService.hold(') && api.includes('KeepAliveService.syncNode('), '任务提交/继续/重试与任务状态变化要触达保活服务');
   assert.ok(glass.includes('Api.appContext = appCtx'), 'Api 需要应用 Context 才能触达保活服务');
+  // 空闲判定：连接被拒（Node 已挂）按空闲收尾，读超时（可能正忙）要有宽限期而不是立刻放锁
+  assert.ok(keep.includes('java.net.ConnectException') && keep.includes('UNKNOWN_GRACE_MS'),
+    '要区分连接被拒与读超时：连接被拒才算空闲，读超时给宽限期');
+  assert.ok(keep.includes('ForegroundServiceStartNotAllowedException'),
+    '后台禁止启动前台服务要单独识别记录，不能和普通失败混在一起');
+  // 安卓启动即恢复中断任务：bin 传 autoResumeHub，server 启动后拉起下载中心
+  const binjs = read('bin/wempkg.js');
+  const serverSrc = read('src/server.js');
+  assert.ok(binjs.includes('autoResumeHub: uiAuth'), '安卓壳(ui-auth)要传 autoResumeHub');
+  assert.ok(serverSrc.includes('opts.autoResumeHub === true') && serverSrc.includes('hub()'),
+    'server 启动时 autoResumeHub 要异步拉起下载中心');
 });
 
 test('脚本里不留开发机绝对路径：node / 工具链 / 调试脚本都自动探测', () => {

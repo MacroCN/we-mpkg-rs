@@ -262,7 +262,8 @@ async function cmdServe(args) {
   require('../src/crashguard').install({ logDir: require('../src/config').LOG_DIR });
   // --ui-auth 只由安卓壳传入：本机接口要求 X-Wempkg-Ui / ?token=，桌面 npm start 不传。
   const uiAuth = args['ui-auth'] === true || args['ui-auth'] === '1';
-  await server.start(args.port ? parseInt(args.port, 10) : config.PORT, { uiAuth });
+  // 安卓壳带 --ui-auth：进程内模式要启动即恢复上次中断的任务；桌面 serve 不传。
+  await server.start(args.port ? parseInt(args.port, 10) : config.PORT, { uiAuth, autoResumeHub: uiAuth });
   process.stdin.resume();
 }
 
