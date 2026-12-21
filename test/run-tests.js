@@ -6905,6 +6905,58 @@ test('saveToken replace：换账号不继承旧账号名', () => {
         assert.ok(/不存在/.test(reasons), `未命中的文件要报不存在：${reasons}`);
       });
 
+      await testAsync('HTTP：验证码 + 二次确认组合，初始与提交验证码后都保留确认方式', async () => {
+        const steamjs = require('../src/steamjs');
+        const { EventEmitter } = require('events');
+        const orig = steamjs.createPasswordSession;
+        const fake = new EventEmitter();
+        fake.steamGuardCodeType = 'device';
+        let submitted = null;
+        fake.submitSteamGuardCode = async (code) => { submitted = code; };
+        steamjs.createPasswordSession = async () => ({
+          session: fake,
+          needsCode: true,
+          codeType: 'device',
+          needsConfirm: true,
+          confirmType: 'device',
+        });
+        try {
+          const r1 = await req('/api/login/credentials', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ accountName: 'tester', password: 'pw' }),
+          }, UI_TOKEN);
+          assert.strictEqual(r1.status, 200);
+          const j1 = await r1.json();
+          assert.strictEqual(j1.ok, true);
+          assert.strictEqual(j1.state, 'needCode');
+          assert.strictEqual(j1.needsConfirm, true, '初始响应就要保留二次确认方式');
+          assert.strictEqual(j1.confirmType, 'device');
+          const s1 = await (await req('/api/login/status', {}, UI_TOKEN)).json();
+          assert.strictEqual(s1.state, 'needCode');
+          assert.strictEqual(s1.needsConfirm, true);
+          assert.strictEqual(s1.confirmType, 'device');
+
+          const r2 = await req('/api/login/code', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ code: '12345' }),
+          }, UI_TOKEN);
+          assert.strictEqual(r2.status, 200);
+          assert.strictEqual(submitted, '12345');
+          const j2 = await r2.json();
+          assert.strictEqual(j2.ok, true);
+          assert.strictEqual(j2.needsConfirm, true, '提交验证码后的响应仍要带确认方式');
+          assert.strictEqual(j2.confirmType, 'device');
+          const s2 = await (await req('/api/login/status', {}, UI_TOKEN)).json();
+          assert.strictEqual(s2.state, 'pending');
+          assert.strictEqual(s2.needsConfirm, true, '状态轮询也要保留确认方式');
+          assert.strictEqual(s2.confirmType, 'device');
+        } finally {
+          steamjs.createPasswordSession = orig;
+        }
+      });
+
       srv.close();
       // close() 不关 keep-alive 连接，销毁一下免得测试进程挂着不退
       srv.closeAllConnections && srv.closeAllConnections();
