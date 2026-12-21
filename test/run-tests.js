@@ -1321,12 +1321,23 @@ await testAsync('并发上限 3：第 4 条任务排队，前一条结束后自�
   await waitUntil(() => hub.stats().running === 3 && hub.stats().queued === 2, 15000);
   assert.strictEqual(hub.stats().running, 3, '只应有 3 条在跑');
   assert.strictEqual(hub.stats().queued, 2);
+  assert.strictEqual(hub.stats().active, 5, 'running + queued 都应算作保活活跃工作');
   d.calls[0].resolve({ result: { outFile: '/tmp/a.mpkg', size: 1, type: 'scene' } });
   await waitUntil(() => d.calls.length >= 4 && hub.stats().running === 3, 15000);
   assert.strictEqual(hub.stats().running, 3, '空出一个位置应立刻补上第 4 条');
   assert.strictEqual(hub.get(ids[0]).state, 'done');
-  for (const c of d.calls) c.resolve({ result: {} });
-  await sleepMs(30);
+  // 第 4 条完成后第 5 条才开始，要把后续启动的任务也逐个放行，确认最终全部结束才回归空闲
+  for (let round = 0; round < 30 && hub.stats().done < 5; round++) {
+    for (const c of d.calls) {
+      if (!c.done) {
+        c.done = true;
+        c.resolve({ result: {} });
+      }
+    }
+    await sleepMs(20);
+  }
+  assert.strictEqual(hub.stats().done, 5, '5 条任务都应结束');
+  assert.strictEqual(hub.stats().active, 0, '全部完成后应回到空闲，保活服务才能释放唤醒锁');
   hub.stop();
 });
 
@@ -1570,10 +1581,12 @@ await testAsync('暂停 / 继续：只在下载中生效，暂停可被取消打
   assert.strictEqual(job.state, 'downloading');
   assert.strictEqual(hub.pause(job.id), true);
   assert.strictEqual(job.paused, true);
+  assert.strictEqual(hub.stats().active, 0, '暂停中的任务不算活跃，不能一直吊着保活');
   assert.strictEqual(hub.view(job).paused, true, '接口返回要带 paused');
   assert.strictEqual(d.calls[0].hooks.isPaused(), true, 'runner 应能看到暂停标记');
   assert.strictEqual(hub.resume(job.id), true);
   assert.strictEqual(job.paused, false);
+  assert.strictEqual(hub.stats().active, 1, '继续后应重新计入活跃');
   assert.strictEqual(d.calls[0].hooks.isPaused(), false);
   assert.strictEqual(hub.pause(job.id), true, '再次暂停');
   assert.strictEqual(hub.cancel(job.id), true);
@@ -6358,22 +6371,68 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     cf.setDecodeBudget(keep);
   });
 
-  await testAsync('解码限速：让出超过半个窗口时自动放宽预算', async () => {
+  await testAsync('解码限速：并发等待按墙钟并集统计，跨窗口不重复记账', async () => {
+    const cf = require('../src/chunkfetch');
+    const probe = cf.__paceWaitProbe;
+    probe.reset(0);
+    probe.start(100);
+    probe.start(100);
+    probe.end(300);
+    assert.strictEqual(cf.__paceStats.waitedMs, 0, '还有一路在等时不能提前结算');
+    assert.strictEqual(probe.snapshot(300), 200, '进行中的等待可以按当前时刻读取，不能等到结束才计入');
+    probe.end(400);
+    assert.strictEqual(probe.snapshot(500), 300, '两路重叠等待应只算 100→400 共 300 ms');
+    probe.reset(1000);
+    probe.start(1100);
+    probe.reset(1200);
+    assert.strictEqual(probe.snapshot(1400), 200, '跨窗口等待在新窗口只能从边界开始算');
+    probe.end(1500);
+    assert.strictEqual(probe.snapshot(1500), 300, '跨窗口等待在新窗口应结算 1200→1500');
+    probe.end(1600);
+    assert.strictEqual(probe.snapshot(1600), 300, '没有活跃等待时再次结束不能重复累加');
+    probe.reset(0);
+  });
+
+  await testAsync('解码限速：并发真实睡眠的重叠部分只记一次墙钟', async () => {
+    const cf = require('../src/chunkfetch');
+    const keep = cf.decodeStats().pace.budgetMs;
+    cf.__setPaceOn(true);
+    cf.setDecodeBudget(600);
+    cf.__paceWaitProbe.reset(0);
+    cf.__bookCpu(750);                 // 花超 150 ms，制造约 250 ms 欠账
+    const t0 = Date.now();
+    await Promise.all([cf.__paceDecode(0), cf.__paceDecode(0), cf.__paceDecode(0)]);
+    const wall = Date.now() - t0;
+    const waited = cf.decodeStats().pace.waitedMs;
+    assert.ok(waited >= 100, `应记录等待墙钟，实际 ${waited} ms`);
+    assert.ok(waited < wall * 2.2, `三路重叠等待不能按 3 倍相加：waited=${waited} ms，wall=${wall} ms`);
+    cf.__paceWaitProbe.reset(0);
+    cf.__setPaceOn(false);
+    cf.setDecodeBudget(keep);
+  });
+
+  await testAsync('解码限速：让出超过半个窗口且窗口足够长时才自动放宽预算', async () => {
     const cf = require('../src/chunkfetch');
     const keep = cf.decodeStats().pace.budgetMs;
     cf.__setPaceOn(true);
     cf.setDecodeBudget(900);
     const st = cf.__paceStats;
+    cf.__paceWaitProbe.reset(0);
     st.waitedMs = 2000; st.waits = 2;
     assert.strictEqual(cf.__paceSelfCheck(10), '', '让出没超过半个窗口时不该动预算');
-    // 诊断包里的原样数字：9.5 s 窗口让出 19.6 s
-    st.waitedMs = 19600; st.waits = 100;
+    st.waitedMs = 1500; st.waits = 5;
+    const shortNote = cf.__paceSelfCheck(2);
+    assert.ok(shortNote.includes('不足'), `短窗口应提示样本不足，实际：${shortNote}`);
+    assert.strictEqual(cf.decodeStats().pace.budgetMs, 900, '短窗口不能自动放宽预算');
+    // 窗口足够长的情况下才沿用原来的 1.5 倍放宽
+    st.waitedMs = 6000; st.waits = 100;
     const note = cf.__paceSelfCheck(9.5);
     assert.ok(note.includes('1350'), `应当放宽到 1350，实际提示：${note}`);
     assert.strictEqual(cf.decodeStats().pace.budgetMs, 1350, '预算要真的被放宽');
     cf.setDecodeBudget(1800);
     assert.ok(cf.__paceSelfCheck(9.5).includes('上限'), '到上限后只告警不再放大');
     st.waitedMs = 0; st.waits = 0;
+    cf.__paceWaitProbe.reset(0);
     cf.__setPaceOn(false);
     cf.setDecodeBudget(keep);
   });
@@ -6754,6 +6813,36 @@ test('saveToken replace：换账号不继承旧账号名', () => {
         assert.strictEqual((await r3.json()).proof, j2.proof, '同一 nonce 的 proof 必须稳定');
       });
 
+      await testAsync('HTTP：/api/activity 返回任务/测速/检查的活跃汇总', async () => {
+        const r = await req('/api/activity', {}, UI_TOKEN);
+        assert.strictEqual(r.status, 200);
+        const j = await r.json();
+        assert.strictEqual(j.ok, true);
+        assert.strictEqual(typeof j.active, 'boolean');
+        assert.ok(j.jobs && typeof j.jobs.active === 'number' && typeof j.jobs.running === 'number' && typeof j.jobs.queued === 'number');
+        assert.strictEqual(typeof j.cdn, 'boolean');
+        assert.strictEqual(typeof j.updateCheck, 'boolean');
+      });
+
+      await testAsync('HTTP：autoResumeHub 走 warmHub 拉起下载中心（安卓恢复中断任务）', async () => {
+        const dlhubMod = require('../src/dlhub');
+        const origPing = dlhubMod.pingHub;
+        const origEnsure = dlhubMod.ensureHub;
+        let ensured = 0;
+        try {
+          dlhubMod.pingHub = async () => null; // 模拟下载中心还没起
+          dlhubMod.ensureHub = async (o) => {
+            ensured++;
+            return { port: o.port, url: `http://127.0.0.1:${o.port}`, embedded: true };
+          };
+          await srvMod.__warmHub();
+          assert.strictEqual(ensured, 1, 'warmHub 应拉起一次下载中心');
+        } finally {
+          dlhubMod.pingHub = origPing;
+          dlhubMod.ensureHub = origEnsure;
+        }
+      });
+
       await testAsync('HTTP：开了本机鉴权后，其它接口没带口令一律 401', async () => {
         const r = await req('/api/settings');
         assert.strictEqual(r.status, 401, `期望 401，实际 ${r.status}`);
@@ -6903,6 +6992,58 @@ test('saveToken replace：换账号不继承旧账号名', () => {
         const reasons = j.failed.map((f) => f.error).join('｜');
         assert.ok(/只能删除 mpkg 成品/.test(reasons), `非 mpkg 要单独说明：${reasons}`);
         assert.ok(/不存在/.test(reasons), `未命中的文件要报不存在：${reasons}`);
+      });
+
+      await testAsync('HTTP：验证码 + 二次确认组合，初始与提交验证码后都保留确认方式', async () => {
+        const steamjs = require('../src/steamjs');
+        const { EventEmitter } = require('events');
+        const orig = steamjs.createPasswordSession;
+        const fake = new EventEmitter();
+        fake.steamGuardCodeType = 'device';
+        let submitted = null;
+        fake.submitSteamGuardCode = async (code) => { submitted = code; };
+        steamjs.createPasswordSession = async () => ({
+          session: fake,
+          needsCode: true,
+          codeType: 'device',
+          needsConfirm: true,
+          confirmType: 'device',
+        });
+        try {
+          const r1 = await req('/api/login/credentials', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ accountName: 'tester', password: 'pw' }),
+          }, UI_TOKEN);
+          assert.strictEqual(r1.status, 200);
+          const j1 = await r1.json();
+          assert.strictEqual(j1.ok, true);
+          assert.strictEqual(j1.state, 'needCode');
+          assert.strictEqual(j1.needsConfirm, true, '初始响应就要保留二次确认方式');
+          assert.strictEqual(j1.confirmType, 'device');
+          const s1 = await (await req('/api/login/status', {}, UI_TOKEN)).json();
+          assert.strictEqual(s1.state, 'needCode');
+          assert.strictEqual(s1.needsConfirm, true);
+          assert.strictEqual(s1.confirmType, 'device');
+
+          const r2 = await req('/api/login/code', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ code: '12345' }),
+          }, UI_TOKEN);
+          assert.strictEqual(r2.status, 200);
+          assert.strictEqual(submitted, '12345');
+          const j2 = await r2.json();
+          assert.strictEqual(j2.ok, true);
+          assert.strictEqual(j2.needsConfirm, true, '提交验证码后的响应仍要带确认方式');
+          assert.strictEqual(j2.confirmType, 'device');
+          const s2 = await (await req('/api/login/status', {}, UI_TOKEN)).json();
+          assert.strictEqual(s2.state, 'pending');
+          assert.strictEqual(s2.needsConfirm, true, '状态轮询也要保留确认方式');
+          assert.strictEqual(s2.confirmType, 'device');
+        } finally {
+          steamjs.createPasswordSession = orig;
+        }
       });
 
       srv.close();
@@ -8437,6 +8578,42 @@ test('本机服务身份与下载登录锁：Android/Node 两侧都走 challenge
   assert.ok(server.includes("require('./ping-auth').proof"), 'Node /api/ping 必须返回 HMAC proof');
   assert.ok(pack.includes('acquireLoginLock') && pack.includes('releaseLoginLock'), '下载中心建连必须复用 webcookie 登录锁');
   assert.ok(update.includes('if (!sha256)') && /apk\.sha256/.test(update), '无可信 sha 时不能降级到只校验长度');
+});
+
+test('任务级保活：只在下载/打包/检测活跃时持前台服务与唤醒锁，空闲释放', () => {
+  const root = path.join(__dirname, '..');
+  const read = (p) => fs.readFileSync(path.join(root, p), 'utf8');
+  const keep = read('android/app/src/main/java/com/wempkg/app/KeepAliveService.java');
+  const manifest = read('android/app/src/main/AndroidManifest.xml');
+  const main = read('android/app/src/main/java/com/wempkg/app/MainActivity.java');
+  const dl = read('android/app/src/main/java/com/wempkg/app/ui/UpdateDownloader.kt');
+  const settings = read('android/app/src/main/java/com/wempkg/app/ui/SettingsScreen.kt');
+  const api = read('android/app/src/main/java/com/wempkg/app/ui/Api.kt');
+  const glass = read('android/app/src/main/java/com/wempkg/app/ui/GlassApp.kt');
+  assert.ok(manifest.includes('android.permission.WAKE_LOCK'), '必须声明 WAKE_LOCK 权限');
+  assert.ok(keep.includes('PARTIAL_WAKE_LOCK') && keep.includes('wakeLock.acquire(') && keep.includes('wakeLock.release()'),
+    '保活服务要使用并在空闲/销毁时释放 PARTIAL_WAKE_LOCK');
+  assert.ok(keep.includes('/api/activity') && keep.includes('stopForeground(STOP_FOREGROUND_REMOVE)') && keep.includes('stopSelf()'),
+    '服务必须轮询 Node 活跃状态并在空闲时撤通知、停止自身');
+  assert.ok(keep.includes('LEASES') && keep.includes('hold(') && keep.includes('release('), 'Java 侧长任务要用独立租约控制保活');
+  assert.ok(!main.includes('KeepAliveService.start(getApplicationContext())'), 'App 启动不能再无条件常驻前台服务');
+  assert.ok(main.includes('KeepAliveService.syncNode(getApplicationContext())'), '启动后按 Node 活跃状态按需补拉保活');
+  assert.ok(dl.includes('KeepAliveService.hold(') && dl.includes('KeepAliveService.release('), '应用内更新包下载期间必须保活');
+  assert.ok(settings.includes('KeepAliveService.hold(context.applicationContext, "update-check")'), '检查更新期间要保活');
+  assert.ok(settings.includes('KeepAliveService.hold(context.applicationContext, "cdn-test")'), 'CDN 测速期间要保活');
+  assert.ok(api.includes('KeepAliveService.hold(') && api.includes('KeepAliveService.syncNode('), '任务提交/继续/重试与任务状态变化要触达保活服务');
+  assert.ok(glass.includes('Api.appContext = appCtx'), 'Api 需要应用 Context 才能触达保活服务');
+  // 空闲判定：连接被拒（Node 已挂）按空闲收尾，读超时（可能正忙）要有宽限期而不是立刻放锁
+  assert.ok(keep.includes('java.net.ConnectException') && keep.includes('UNKNOWN_GRACE_MS'),
+    '要区分连接被拒与读超时：连接被拒才算空闲，读超时给宽限期');
+  assert.ok(keep.includes('ForegroundServiceStartNotAllowedException'),
+    '后台禁止启动前台服务要单独识别记录，不能和普通失败混在一起');
+  // 安卓启动即恢复中断任务：bin 传 autoResumeHub，server 启动后拉起下载中心
+  const binjs = read('bin/wempkg.js');
+  const serverSrc = read('src/server.js');
+  assert.ok(binjs.includes('autoResumeHub: uiAuth'), '安卓壳(ui-auth)要传 autoResumeHub');
+  assert.ok(serverSrc.includes('opts.autoResumeHub === true') && serverSrc.includes('hub()'),
+    'server 启动时 autoResumeHub 要异步拉起下载中心');
 });
 
 test('脚本里不留开发机绝对路径：node / 工具链 / 调试脚本都自动探测', () => {

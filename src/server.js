@@ -151,6 +151,9 @@ function guardRequest(req, res, u, pn) {
 /** CDN 测速状态（页面轮询用） */
 let cdnTestState = { state: 'idle', startedAt: 0, finishedAt: 0, error: null, progress: null, network: null };
 
+/** 正在进行的更新检查数（/api/activity 给 Android 保活服务判断是否还有活要干） */
+let activeUpdateChecks = 0;
+
 /**
  * 启动时预热社区站登录的任务。
  *
@@ -377,6 +380,26 @@ const server = http.createServer(async (req, res) => {
       }
       return json(res, 200, { ok: true });
     }
+    // Android 保活服务轮询：只读本机状态，绝不在这里启动下载中心或做网络请求。
+    // 只有真正有任务在推进（排队/下载/打包、CDN 测速、检查更新）才返回 active=true。
+    if (pn === '/api/activity' && req.method === 'GET') {
+      let st = null;
+      try { st = await dlhub.pingHub(HUB_PORT, 600); } catch { /* 没起下载中心就是空闲 */ }
+      const activeJobs = st ? Number(st.active) || 0 : 0;
+      const cdnRunning = cdnTestState.state === 'running';
+      const updateChecking = activeUpdateChecks > 0;
+      return json(res, 200, {
+        ok: true,
+        active: activeJobs > 0 || cdnRunning || updateChecking,
+        jobs: {
+          active: activeJobs,
+          running: st ? Number(st.running) || 0 : 0,
+          queued: st ? Number(st.queued) || 0 : 0,
+        },
+        cdn: cdnRunning,
+        updateCheck: updateChecking,
+      });
+    }
     if (pn === '/api/filters') {
       try {
         // 有磁盘/内存缓存就先给旧的（stale=1），后台自己刷新；前端稍后再拉一次即可拿新分组
@@ -523,9 +546,9 @@ const server = http.createServer(async (req, res) => {
           pass: String(body.password || ''),
         });
         pendingSession = session;
-        // 需要验证码时先填验证码；否则若 Steam 要求二次确认，把确认方式一并带给界面，
-        // 让界面能显示明确的提示和「打开 Steam 确认」按钮
-        const confirm = !needsCode && needsConfirm ? (confirmType || null) : null;
+        // 即便当前先要求填验证码，也保留 Steam 可能同时给出的二次确认方式：
+        // 提交验证码后若仍未立即 authenticated，界面会进入 pending 并显示「打开 Steam 确认」按钮
+        const confirm = needsConfirm ? (confirmType || null) : null;
         pendingLogin = {
           state: needsCode ? 'needCode' : 'pending',
           error: null,
@@ -570,8 +593,9 @@ const server = http.createServer(async (req, res) => {
       if (!pendingSession) return json(res, 400, { ok: false, error: '没有进行中的登录' });
       try {
         await pendingSession.submitSteamGuardCode(String(body.code || '').trim());
-        pendingLogin = { state: 'pending', error: null, accountName: pendingLogin && pendingLogin.accountName, codeType: null, needsConfirm: false, confirmType: null };
-        return json(res, 200, { ok: true });
+        const confirm = pendingLogin && pendingLogin.confirmType;
+        pendingLogin = { state: 'pending', error: null, accountName: pendingLogin && pendingLogin.accountName, codeType: null, needsConfirm: !!confirm, confirmType: confirm || null };
+        return json(res, 200, { ok: true, needsConfirm: !!confirm, confirmType: confirm || null });
       } catch (e) {
         return json(res, 200, { ok: false, error: require('./errors').humanizeMessage(e) });
       }
@@ -680,6 +704,7 @@ const server = http.createServer(async (req, res) => {
     }
     // 自动更新：查 GitHub 最新 Release（默认 6 小时缓存，?force=1 强制刷新）
     if (pn === '/api/update/check') {
+      activeUpdateChecks++;
       try {
         const data = await require('./update').check({
           force: u.searchParams.get('force') === '1',
@@ -689,6 +714,8 @@ const server = http.createServer(async (req, res) => {
         return json(res, 200, data);
       } catch (e) {
         return json(res, 500, { error: e.message });
+      } finally {
+        activeUpdateChecks = Math.max(0, activeUpdateChecks - 1);
       }
     }
     if (pn === '/api/cdn/nodes') {
@@ -1195,6 +1222,14 @@ function start(port = config.PORT, opts = {}) {
       }
       // 端口已就绪后再同步设置 webLoginTask；这样手动测速也不会和预热并发建 CM 会话。
       if (opts.warmup !== false) startWarmup();
+      // 安卓（--ui-auth）进程内模式：启动即拉起下载中心。上次进程被杀前未完成的任务
+      // 会在这里 load() 重新排队并 tick 恢复，不依赖用户再点开任务页。桌面走独立的
+      // cmdDlHub 进程，不传这个选项；测试也不传，避免在 CI 里占 3091 端口。
+      if (opts.autoResumeHub === true) {
+        setImmediate(() => {
+          hub().catch((e) => console.log(`  ⚠ 下载中心拉起失败（启动恢复）: ${e.message}`));
+        });
+      }
       if (!guard.isLoopbackHost(host)) {
         console.log(`  网络监听地址: ${host}（已启用访问令牌，请用带 ?token= 的地址打开）`);
       }
@@ -1205,7 +1240,7 @@ function start(port = config.PORT, opts = {}) {
   });
 }
 
-module.exports = { start, server, redactProxy, readJsonBody };
+module.exports = { start, server, redactProxy, readJsonBody, __warmHub: () => hub() };
 
 if (require.main === module) {
   start().catch((e) => { console.error('启动失败:', e.message); process.exit(1); });

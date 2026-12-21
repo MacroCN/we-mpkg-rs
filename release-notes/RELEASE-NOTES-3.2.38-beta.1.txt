@@ -1,0 +1,19 @@
+we-mpkg-rs 3.2.38-beta.1（测试版）
+
+按 3.2.37 审核报告处理低风险提示项。
+
+本版改动
+- 锁定 steam-user 5.3.0 与 steam-session 1.9.4 版本，避免依赖自动升级导致
+  依赖其内部 API 的 CM 443 策略静默失效；后续升级需重新跑 443 相关测试。
+- 修正 listWebsocketCm 注释：明确缓存 key 不含查询串，预热后 fallback 也只从
+  websocket CM 中选点属于有意行为。
+- CLI 密码登录（steamjs login）同步改为读取 startWithCredentials 返回的
+  validActions，设备确认/邮箱确认时主动给出对应提示。
+- 修复「Steam Guard 验证码 + 二次确认」组合场景：提交验证码后保留 Steam 给出的
+  确认方式，若未立即完成登录，界面会进入等待确认并显示「打开 Steam 确认」或
+  「打开邮箱」按钮。
+
+验证
+- 回归 365 通过 / 0 失败 / 1 跳过；tsc --noEmit 0 错。
+
+这一版是测试版，供应用内 Beta 通道升级验证。

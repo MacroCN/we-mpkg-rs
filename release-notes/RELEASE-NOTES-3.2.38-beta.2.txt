@@ -1,0 +1,14 @@
+we-mpkg-rs 3.2.38-beta.2（测试版）
+
+补充登录接口级回归测试。
+
+本版改动
+- 新增 HTTP 接口测试覆盖「Steam Guard 验证码 + 二次确认」组合：验证
+  /api/login/credentials 初始响应、/api/login/status 轮询以及提交验证码后的
+  /api/login/code 响应都保留 needsConfirm / confirmType。
+- 运行行为与 beta.1 相同，仅增加测试保障。
+
+验证
+- 回归 366 通过 / 0 失败 / 1 跳过。
+
+这一版是测试版，供应用内 Beta 通道升级验证。

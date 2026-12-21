@@ -259,6 +259,8 @@ fun GlassApp(baseUrl: String, remoteMode: Boolean) {
         Api.uiToken = com.wempkg.app.NodeRunner.uiToken(appCtx)
         // 403 时允许 Api 重读一次：token 文件刚重建/首次组合读早了都能自愈
         Api.uiTokenProvider = { com.wempkg.app.NodeRunner.uiToken(appCtx) }
+        // 任务接口触发按需保活服务（只在下载/打包/检测期间持有唤醒锁）
+        Api.appContext = appCtx
         true
     }
 

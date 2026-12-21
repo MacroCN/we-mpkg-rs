@@ -13,6 +13,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.wempkg.app.ApkProvider
+import com.wempkg.app.KeepAliveService
 import com.wempkg.app.Logx
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -75,6 +76,8 @@ object UpdateDownloader {
     /** 进程级作用域：页面来去都不影响它 */
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var job: Job? = null
+    /** 本次下载持有的保活租约；取消/完成/失败都要释放，空闲期不能一直占着唤醒锁 */
+    private var activeLease: String? = null
 
     /** Compose 可观察状态，设置页直接读 */
     var state by mutableStateOf(State())
@@ -156,29 +159,40 @@ object UpdateDownloader {
         val app = context.applicationContext
         val part = File(ApkProvider.updateDir(app), "$fileName.part")
         val resumeFrom = if (part.isFile) part.length() else 0L
+        val lease = KeepAliveService.hold(app, "update-download")
+        activeLease = lease
         state = State(running = true, percent = 0, version = version, fileName = fileName, resumedFrom = resumeFrom)
         notifyProgress(app, version, 0, 0, 0)
         job = scope.launch {
-            val result = runCatching { fetch(app, candidates, fileName, version, sha256) }
-            result.fold(
-                onSuccess = { file ->
-                    Logx.event("update", "APK 下载完成 v" + version + " " + (file.length() / 1048576) + "MB")
-                    state = state.copy(running = false, percent = 100, file = file, done = file.length(), total = file.length())
-                    cancelProgress(app)
-                    notifyDone(app, version, file)
-                },
-                onFailure = { e ->
-                    Logx.e("update", "APK 下载失败 v" + version + ": " + describe(e), e)
-                    // 网络抖动/用户中途取消都保留 .part：下次点下载就是断点续传
-                    val kept = if (part.isFile && part.length() > 0) part.length() else 0L
-                    state = state.copy(running = false, error = describe(e), resumedFrom = kept)
-                    cancelProgress(app)
-                },
-            )
+            try {
+                val result = runCatching { fetch(app, candidates, fileName, version, sha256) }
+                result.fold(
+                    onSuccess = { file ->
+                        Logx.event("update", "APK 下载完成 v" + version + " " + (file.length() / 1048576) + "MB")
+                        state = state.copy(running = false, percent = 100, file = file, done = file.length(), total = file.length())
+                        cancelProgress(app)
+                        notifyDone(app, version, file)
+                    },
+                    onFailure = { e ->
+                        Logx.e("update", "APK 下载失败 v" + version + ": " + describe(e), e)
+                        // 网络抖动/用户中途取消都保留 .part：下次点下载就是断点续传
+                        val kept = if (part.isFile && part.length() > 0) part.length() else 0L
+                        state = state.copy(running = false, error = describe(e), resumedFrom = kept)
+                        cancelProgress(app)
+                    },
+                )
+            } finally {
+                if (activeLease == lease) activeLease = null
+                KeepAliveService.release(lease)
+            }
         }
     }
 
     fun cancel(context: Context) {
+        // 先释放租约，别等阻塞中的读 socket 超时，让唤醒锁/前台服务尽快收尾
+        val lease = activeLease
+        activeLease = null
+        if (lease != null) KeepAliveService.release(lease)
         job?.cancel()
         job = null
         state = state.copy(running = false, error = "已取消")
