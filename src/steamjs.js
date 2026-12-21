@@ -323,18 +323,26 @@ async function qrLogin({ onLog = () => {}, onQr = printQr, timeoutMs = 180000 } 
  */
 async function passwordLogin({ user, pass, getCode, onLog = () => {}, onPrompt = () => {} } = {}) {
   if (!user || !pass) throw new Error('需要账号与密码');
-  const { LoginSession, EAuthTokenPlatformType } = require('steam-session');
+  const { LoginSession, EAuthTokenPlatformType, EAuthSessionGuardType } = require('steam-session');
   const session = new LoginSession(EAuthTokenPlatformType.SteamClient, proxyOptions());
 
   session.on('steamGuard', () => { onPrompt('需要 Steam Guard 验证码'); });
-  session.on('deviceConfirmation', () => { onPrompt('请在手机 Steam App 上点“确认登录”'); });
 
-  await session.startWithCredentials({ accountName: user, password: pass });
+  const started = await session.startWithCredentials({ accountName: user, password: pass });
+  const confirmType = confirmTypeFromStart(started, EAuthSessionGuardType);
 
   // 需要验证码时，startWithCredentials 已完成但 authenticated 还没触发
   if (session.steamGuardCodeType) {
     const code = await getCode(session.steamGuardCodeType);
     await session.submitSteamGuardCode(code);
+  }
+  // 设备确认/邮箱确认的事件在当前 steam-session 里不会触发，按 validActions 主动提示
+  if (confirmType === 'device') {
+    onPrompt('请在手机 Steam App 上点“确认登录”');
+    onLog('等待在 Steam 手机应用确认登录…');
+  } else if (confirmType === 'email') {
+    onPrompt('请在注册邮箱点击 Steam 确认链接');
+    onLog('等待在注册邮箱确认登录…');
   }
 
   await once(session, 'authenticated', { timeoutMs: 180000, label: '密码登录' });
@@ -408,8 +416,9 @@ function createSteamClient(prefer443) {
 
 /**
  * 取一次 websocket 类型的 CM 列表（steamglobal）。
- * 走 steam-user 自己的 _apiRequest，查询串与它 _doConnection 里的一致：结果会进它 5 分钟的
- * TTL 缓存，紧接着的 logOn 直接复用，不多一次网络请求。
+ * 走 steam-user 自己的 _apiRequest，结果会进它 5 分钟的 TTL 缓存（缓存 key 不含 query string，
+ * 因此后续 _doConnection——包括 fallback 阶段——命中的都是这份 websockets 列表，这是有意行为：
+ * 443 策略开启后统一只从 websocket CM 里选点）。紧接着的 logOn 直接复用，不多一次网络请求。
  */
 async function listWebsocketCm(client) {
   try {

@@ -523,9 +523,9 @@ const server = http.createServer(async (req, res) => {
           pass: String(body.password || ''),
         });
         pendingSession = session;
-        // 需要验证码时先填验证码；否则若 Steam 要求二次确认，把确认方式一并带给界面，
-        // 让界面能显示明确的提示和「打开 Steam 确认」按钮
-        const confirm = !needsCode && needsConfirm ? (confirmType || null) : null;
+        // 即便当前先要求填验证码，也保留 Steam 可能同时给出的二次确认方式：
+        // 提交验证码后若仍未立即 authenticated，界面会进入 pending 并显示「打开 Steam 确认」按钮
+        const confirm = needsConfirm ? (confirmType || null) : null;
         pendingLogin = {
           state: needsCode ? 'needCode' : 'pending',
           error: null,
@@ -570,8 +570,9 @@ const server = http.createServer(async (req, res) => {
       if (!pendingSession) return json(res, 400, { ok: false, error: '没有进行中的登录' });
       try {
         await pendingSession.submitSteamGuardCode(String(body.code || '').trim());
-        pendingLogin = { state: 'pending', error: null, accountName: pendingLogin && pendingLogin.accountName, codeType: null, needsConfirm: false, confirmType: null };
-        return json(res, 200, { ok: true });
+        const confirm = pendingLogin && pendingLogin.confirmType;
+        pendingLogin = { state: 'pending', error: null, accountName: pendingLogin && pendingLogin.accountName, codeType: null, needsConfirm: !!confirm, confirmType: confirm || null };
+        return json(res, 200, { ok: true, needsConfirm: !!confirm, confirmType: confirm || null });
       } catch (e) {
         return json(res, 200, { ok: false, error: require('./errors').humanizeMessage(e) });
       }
