@@ -15,11 +15,12 @@
  */
 
 const { warnOnce } = require('./warn');
+const nativedecode = require('./nativedecode');
 // 解码线程各自 require 一份本模块：凡是「启动就绪」类的日志都只让主线程打，避免刷屏
 const IN_MAIN_THREAD = (() => { try { return require('worker_threads').isMainThread; } catch { return true; } })();
 
 /** VZip 里到底是谁解的：光看 ms/MB 只能猜，这里直接记账 */
-const lzmaStats = { wasmChunks: 0, jsChunks: 0 };
+const lzmaStats = { nativeChunks: 0, wasmChunks: 0, jsChunks: 0 };
 
 let lzmaWasmState = 0; // 0=未探测 1=可用 -1=不可用
 let lzmaWasmMod = null;
@@ -81,8 +82,20 @@ function lzmaWasm() {
   return lzmaWasmMod;
 }
 
-/** LZMA 解压：优先 wasm，退回内置 JS 实现（两者输出逐字节一致） */
+/** LZMA 解压：优先 native（Rust addon），退回 wasm，再退回内置 JS 实现（三者输出逐字节一致） */
 function decodeLzma(alone, size, into) {
+  // native：省 wasm 边界拷贝，也绕开无 ICU 环境 lzma-wasm 的 TextDecoder 加载坑
+  const nativeOut = nativedecode.lzmaDecompress(alone, size);
+  if (nativeOut) {
+    lzmaStats.nativeChunks += 1;
+    const view = Buffer.from(
+      nativeOut.buffer ? nativeOut.buffer : nativeOut,
+      nativeOut.byteOffset || 0,
+      nativeOut.length);
+    // 有复用缓冲就拷进去：省掉每块一次 1 MB 的新分配
+    if (into && into.length === view.length) { view.copy(into); return into; }
+    return view;
+  }
   const mod = lzmaWasm();
   if (mod) {
     try {

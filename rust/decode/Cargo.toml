@@ -1,0 +1,27 @@
+[package]
+name = "wempkg-decode"
+version = "1.0.0"
+edition = "2021"
+description = "we-mpkg 下载解码 native addon（VZip LZMA / VZstd zstd），与 JS/wasm 实现逐字节对齐"
+license = "MIT"
+
+[lib]
+# cdylib 给 Node 加载（librustdecode.so）；rlib 让 cargo test 能链接单元测试
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# N-API 绑定：napi4 是 Node 10+ 都支持的最低稳定 ABI，nodejs-mobile 18 兼容。
+# 默认 feature 带 dyn-symbols，Android 上 addon 不链接 libnode、运行时动态解析符号，正是所需。
+napi = "2"
+napi-derive = "2"
+# 纯 Rust LZMA，lzma-wasm 的底层就是它（hasenbanck/lzma-rust2）。
+# 只开 std（解码），不开 encoder/lzip/xz/optimization：第一版走 100% safe Rust，交叉编译最稳。
+lzma-rust2 = { version = "0.27", default-features = false, features = ["std"] }
+# 纯 Rust zstd 解码，避免 C 依赖（zstd-sys）在 Android 交叉编译时的 cmake/cc 复杂度。
+ruzstd = "0.7"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true

@@ -1,0 +1,125 @@
+/*
+ * SPDX-License-Identifier: MIT
+ * Copyright (c) 2026 MacroCN
+ */
+'use strict';
+/**
+ * Rust 解码 addon 桥（librustdecode.so，N-API）。
+ *
+ * 把 VZip(LZMA) / VZstd(zstd) 分块解码从 wasm 换成 native。addon 是「增强」而非「必需」：
+ * 加载失败、找不到文件、或单块解码抛错，都返回 null，由调用方回退 wasm / 内置 JS 实现，
+ * 绝不让「想省 CPU」这件事把下载搞挂。
+ *
+ * 探测顺序（第一个能用的胜出）：
+ *   1. 环境变量 WEM_NATIVE_LIB_DIR（JNI 传入的原生库目录）
+ *   2. 从 /proc/self/maps 反查 libnode.so 的加载目录（预编译 libwempkg-node.so 可能没设环境变量）
+ *   3. LD_LIBRARY_PATH 里的每个目录
+ *
+ * 每个目录里先找 librustdecode.so，再找 librustdecode.node。
+ * 加载方式：先试 require（对 .node 扩展名），再试 process.dlopen（对 .so 扩展名）。
+ */
+
+const fs = require('fs');
+const path = require('path');
+
+const IN_MAIN_THREAD = (() => {
+  try { return require('worker_threads').isMainThread; } catch { return true; }
+})();
+
+let probe; // undefined = 未探测；null = 不可用；object = addon 模块
+let lastError = null;
+
+/** 安卓原生库目录候选（与 rusttex.js 同一套逻辑） */
+function androidNativeDirs() {
+  const dirs = [];
+  const add = (d) => { if (d && dirs.indexOf(d) === -1) dirs.push(d); };
+  if (process.env.WEM_NATIVE_LIB_DIR) add(process.env.WEM_NATIVE_LIB_DIR);
+  if (process.platform === 'android') {
+    try {
+      const maps = fs.readFileSync('/proc/self/maps', 'utf8');
+      for (const line of maps.split('\n')) {
+        const m = line.match(/(\/\S*\/lib\/[^/]+\/libnode\.so)/);
+        if (m) add(path.dirname(m[1]));
+      }
+    } catch { /* ignore */ }
+  }
+  for (const d of String(process.env.LD_LIBRARY_PATH || '').split(':')) add(d);
+  return dirs;
+}
+
+/** 逐个候选路径试加载；返回可用的 addon 模块，否则 null */
+function tryLoad(p) {
+  // 方式 1：require（对 .node 扩展名有效；标准 Node 也认 .node 是 native addon）
+  try {
+    const m = require(p);
+    if (m && (typeof m.lzmaDecompress === 'function' || typeof m.zstdDecompress === 'function')) {
+      return m;
+    }
+  } catch (e) {
+    lastError = e;
+  }
+  // 方式 2：process.dlopen（对 .so 扩展名有效；require 会因扩展名拒绝 .so）
+  try {
+    const m = { exports: {} };
+    process.dlopen(m, p);
+    if (m.exports && (typeof m.exports.lzmaDecompress === 'function' || typeof m.exports.zstdDecompress === 'function')) {
+      return m.exports;
+    }
+  } catch (e) {
+    lastError = e;
+  }
+  return null;
+}
+
+function load() {
+  if (probe !== undefined) return probe;
+  probe = null;
+  try {
+    for (const dir of androidNativeDirs()) {
+      for (const name of ['librustdecode.so', 'librustdecode.node']) {
+        const p = path.join(dir, name);
+        let exists = false;
+        try { exists = fs.existsSync(p); } catch { /* ignore */ }
+        if (!exists) continue;
+        const m = tryLoad(p);
+        if (m) {
+          probe = m;
+          if (IN_MAIN_THREAD) {
+            console.log('  解码加速：librustdecode（Rust native）就绪 @ ' + p);
+          }
+          return probe;
+        }
+      }
+    }
+    if (IN_MAIN_THREAD && lastError) {
+      console.log('  解码加速：librustdecode 不可用，回退 wasm/JS（' + (lastError.message || lastError) + '）');
+    }
+  } catch (e) {
+    lastError = e;
+  }
+  return null;
+}
+
+/** VZip 单块 LZMA 解码；不可用或失败返回 null */
+function lzmaDecompress(alone, size) {
+  const m = load();
+  if (!m || typeof m.lzmaDecompress !== 'function') return null;
+  try {
+    return m.lzmaDecompress(alone, size);
+  } catch (e) {
+    return null;
+  }
+}
+
+/** VZstd 单块 zstd 解码；不可用或失败返回 null */
+function zstdDecompress(compressed, size) {
+  const m = load();
+  if (!m || typeof m.zstdDecompress !== 'function') return null;
+  try {
+    return m.zstdDecompress(compressed, size);
+  } catch (e) {
+    return null;
+  }
+}
+
+module.exports = { load, lzmaDecompress, zstdDecompress };

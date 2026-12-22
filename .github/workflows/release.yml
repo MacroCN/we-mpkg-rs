@@ -181,6 +181,12 @@ jobs:
           workspaces: rust/tex-cli
           shared-key: tex-cli-android-arm64
 
+      - name: Cache cargo (rust-decode)
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust/decode
+          shared-key: rust-decode-android-arm64
+
       - name: Build rust-tex (android arm64)
         run: |
           rustup target add aarch64-linux-android
@@ -199,8 +205,26 @@ jobs:
           file bin/rust-tex
           ls -lh bin/rust-tex
 
+      - name: Build rust-decode addon (android arm64)
+        run: |
+          TOOLCHAIN="$ANDROID_HOME/ndk/${ANDROID_NDK_VERSION}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TOOLCHAIN/aarch64-linux-android24-clang"
+          export CC_aarch64_linux_android="$TOOLCHAIN/aarch64-linux-android24-clang"
+          export AR_aarch64_linux_android="$TOOLCHAIN/llvm-ar"
+          # 与 librusttex.so 同样的 16 KB 页对齐要求（Android 16 arm64）
+          export RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-z,common-page-size=16384"
+          cargo build --release --target aarch64-linux-android --manifest-path rust/decode/Cargo.toml
+          mkdir -p android/app/src/main/jniLibs/arm64-v8a
+          cp rust/decode/target/aarch64-linux-android/release/libwempkg_decode.so \
+            android/app/src/main/jniLibs/arm64-v8a/librustdecode.so
+          file android/app/src/main/jniLibs/arm64-v8a/librustdecode.so
+          ls -lh android/app/src/main/jniLibs/arm64-v8a/librustdecode.so
+
       - name: Rust unit tests
         run: cargo test --manifest-path rust/tex-cli/Cargo.toml
+
+      - name: Rust unit tests (decode)
+        run: cargo test --manifest-path rust/decode/Cargo.toml
 
       # 上面的 bin/rust-tex 是 Android arm64 产物，不能在 ubuntu runner 上执行；
       # 而 npm test 的纹理/容器用例需要宿主编译的同一版引擎。这里补编宿主编译，

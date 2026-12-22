@@ -15,6 +15,7 @@
  * 实例化 wasm，按块创建等于每 MB 白烧一次；复用后设备上约 1.2~2.5 ms/MB。
  */
 const ByteBuffer = require('bytebuffer');
+const nativedecode = require('./nativedecode');
 
 let decoderPromise = null;
 
@@ -60,6 +61,16 @@ async function unzipVzstd(data, into) {
   if (buffer.readUTF8String(3) !== 'zsv') throw new Error('Zstd: 尾部不符');
   // 上限防的是「容器头被写坏 → 申请几十 GB」；真正的块大小由 manifest 决定，不会到 64 MB
   if (!(size > 0) || size > 64 * 1024 * 1024) throw new Error(`Zstd: 解压长度异常（${size}）`);
+  // 优先 native（Rust addon）：省 wasm 边界拷贝；失败回退 zstddec wasm
+  const nativeOut = nativedecode.zstdDecompress(compressed.toBuffer(), size);
+  if (nativeOut) {
+    if (into && into.length === size) {
+      Buffer.from(into.buffer, into.byteOffset, into.length)
+        .set(Buffer.from(nativeOut.buffer || nativeOut, nativeOut.byteOffset || 0, nativeOut.length));
+      return into;
+    }
+    return Buffer.from(nativeOut.buffer || nativeOut, nativeOut.byteOffset || 0, nativeOut.length);
+  }
   const dec = await decoder();
   const out = dec.decode(compressed.toBuffer(), size);
   if (out.length !== size) throw new Error(`Zstd: 解压长度不符（期望 ${size}，实际 ${out.length}）`);
