@@ -23,6 +23,12 @@ aes = "0.8"
 cbc = { version = "0.1", features = ["alloc", "block-padding"] }
 # sha1 校验同样换成 RustCrypto：OpenSSL 的软实现设备上 3.8~4.1 ms/MB
 sha1 = "0.10"
+# ZIP 导出 CRC32（增量更新走 crc32fast）
+crc32fast = "1"
+# TLS 收包层：rustls + ring（aarch64 上走硬件 AES-GCM），根证书内置 Mozilla 集合
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+webpki-roots = "0.26"
+rustls-pemfile = "2"
 
 # N-API 绑定分平台选符号解析方式（见 src/lib.rs 顶部与 build.rs）：
 #
@@ -34,10 +40,10 @@ sha1 = "0.10"
 #   改成 DT_NEEDED libnode.so（build.rs 传 -lnode），由动态链接器在加载时直接解析 napi_*。
 # - 宿主编译（cargo test / 桌面）开 dyn-symbols：测试机上没有 libnode，也能链接并跑单测。
 [target.'cfg(target_os = "android")'.dependencies]
-napi = { version = "2", default-features = false, features = ["napi3", "compat-mode"] }
+napi = { version = "2", default-features = false, features = ["napi4", "compat-mode"] }
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
-napi = { version = "2", features = ["dyn-symbols"] }
+napi = { version = "2", features = ["dyn-symbols", "napi4"] }
 
 [profile.release]
 opt-level = 3

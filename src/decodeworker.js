@@ -32,7 +32,7 @@ const vzip = require('./vzip');
 const vzstd = require('./vzstd');
 const nativedecode = require('./nativedecode');
 const { CIPHER_PREF } = require('./ciphers');
-const { withFamily } = require('./netpref');
+const { withFamily, family } = require('./netpref');
 const { decryptChunk, decryptStats } = require('./steamdecrypt');
 
 const hr = () => Number(process.hrtime.bigint()) / 1e6;
@@ -204,6 +204,27 @@ function socketFacts(socket) {
  * content-length 预分配、边收边拷、空闲 1 s 巡检超时、非 200 直接失败。
  */
 function fetchRaw(r, idleTimeoutMs) {
+  // 首选：Rust 原生 TLS 收包（rustls + ring，aarch64 走硬件 AES-GCM）。
+  // 只在直连 HTTPS 路径生效；失败照常抛给上层（线程连续失败会整场回退主线程/代理）。
+  if (r && r.secure && nativedecode.fetchAvailable()) {
+    return nativedecode.fetchHttpsAsync(Object.assign({}, r, { family: family() }), idleTimeoutMs)
+      .then((res) => ({
+        buf: res.buf,
+        socket: res.socket || null,
+        evts: Number(res.evts) || 0,
+        copyMs: Number(res.copyMs) || 0,
+        firstMs: Number(res.firstMs) || 0,
+        engine: 'rust',
+      }), (e) => {
+        const err = new Error((e && e.message) || String(e));
+        const msg = err.message || '';
+        if (/^HTTP \d{3}/.test(msg)) {
+          const code = Number(msg.slice(5)) || 0;
+          err.statusCode = code;
+        }
+        throw err;
+      });
+  }
   return new Promise((resolve, reject) => {
     const tReq = hr();
     const secure = !!r.secure;
@@ -348,17 +369,29 @@ function threadCpuMs() {
 async function runNetBench(b) {
   const req = (b && b.req) || {};
   const idle = Math.max(1000, Number(b && b.idleTimeoutMs) || 10000);
+  const nativeTls = !!req.secure && nativedecode.fetchAvailable();
   const one = async () => {
     const c0 = threadCpuMs();
     const t0 = hr();
-    const res = await fetchRaw(req, idle);
+    let res;
+    if (nativeTls) {
+      // 同步调用：Rust 收包跑在「这条基准线程」上，schedstat 量到的才是纯收包 CPU
+      const r = nativedecode.fetchHttpsSync(Object.assign({}, req, { family: family() }), idle);
+      res = {
+        buf: r.buf, socket: r.socket || null,
+        evts: Number(r.evts) || 0, copyMs: Number(r.copyMs) || 0, firstMs: Number(r.firstMs) || 0,
+        engine: 'rust',
+      };
+    } else {
+      res = await fetchRaw(req, idle);
+    }
     const wallMs = hr() - t0;
     const c1 = threadCpuMs();
     const bytes = res.buf.length;
     const out = {
       bytes, wallMs, cpuMs: c0 >= 0 && c1 >= 0 ? Math.max(0, c1 - c0) : -1,
       evts: res.evts || 0, copyMs: res.copyMs || 0, firstMs: res.firstMs || 0,
-      socket: res.socket || null,
+      socket: res.socket || null, engine: res.engine || 'node',
     };
     giveRecv(res.buf);
     return out;
@@ -368,6 +401,7 @@ async function runNetBench(b) {
   const sock = reuse.socket || warm.socket || null;
   return {
     warm, reuse,
+    engine: reuse.engine || 'node',
     cipher: (sock && sock.cipher) || '',
     protocol: (sock && sock.protocol) || '',
   };
@@ -659,6 +693,7 @@ function handleFetch(msg) {
             ms: netMs, socket: res.socket || null,
             evts: res.evts || 0, copyMs: res.copyMs || 0,
             firstMs: res.firstMs || 0, writeMs, spanMs: hr() - t0,
+            engine: res.engine || 'node',
             bench,
           },
           ms: Object.assign({}, r.ms, { net: netMs }),

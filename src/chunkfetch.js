@@ -581,7 +581,7 @@ let fetchInWorker = null;      // null = 还没读过设置
 let fetchWorkerFailStreak = 0; // 连续失败次数：到阈值就整场回退主线程收包
 let fetchWorkerOff = false;
 let fetchWorkerNotContainer = 0; // 线程解不了的容器块数（ZIP 之类，走主线程原路径）
-const wfetchStats = { chunks: 0, bytes: 0, evts: 0, copyMs: 0, writeMs: 0, firstMs: 0, spanMs: 0 };
+const wfetchStats = { chunks: 0, bytes: 0, evts: 0, copyMs: 0, writeMs: 0, firstMs: 0, spanMs: 0, rust: 0, node: 0 };
 const FETCH_WORKER_MAX_FAILS = 3;
 
 let recvHwm = null;
@@ -714,6 +714,8 @@ async function fetchAndDecodeInner(client, { appID, depotID, sha, server, timeou
         wfetchStats.writeMs += (r.net && r.net.writeMs) || 0;
         wfetchStats.firstMs += (r.net && r.net.firstMs) || 0;
         wfetchStats.spanMs += (r.net && r.net.spanMs) || 0;
+        if (r.net && r.net.engine === 'rust') wfetchStats.rust += 1;
+        else wfetchStats.node += 1;
         if (r.net && r.net.bench) { wfetchStats.wbench = r.net.bench; benchAsked = true; }
         // 直连取证：socket 事实由线程带回来，这里按同一套规则拼那一行
         const f = r.net && r.net.socket;
@@ -1126,7 +1128,10 @@ function noteDecode(bytes, ms, stages = {}) {
   decStats.wUnzipMs += stages.wUnzip || 0;
   decStats.wShaMs += stages.wSha || 0;
   if (decStats.bytes < DEC_LOG_BYTES) return;
-  const winEndAt = clock.nowMs();
+  emitDecodeWindow(clock.nowMs(), '');
+}
+
+function emitDecodeWindow(winEndAt, tag = '') {
   // 统计照常累加（/api 与测试要用），但拼字符串+打印只在诊断模式/开发构建下做：
   // 正式版每 64 MB 刷一屏日志毫无意义，纯粹是给日志和 CPU 添负担
   if (!diag.verbose()) { resetDecStats(winEndAt); return; }
@@ -1179,7 +1184,7 @@ function noteDecode(bytes, ms, stages = {}) {
         const mb = nb.reuse.bytes / 1048576;
         const w = nb.warm || {};
         const per = (v, m) => (Number(v) >= 0 ? `${(Number(v) / m).toFixed(1)} ms/MB` : '?');
-        console.log(`  单请求收包（TLS）：${mb.toFixed(2)} MB，复用连接 CPU ${per(nb.reuse.cpuMs, mb)}`
+        console.log(`  单请求收包（TLS${nb.engine === 'rust' ? '，Rust/rustls+ring' : '，Node'}）：${mb.toFixed(2)} MB，复用连接 CPU ${per(nb.reuse.cpuMs, mb)}`
           + `（墙钟 ${Number(nb.reuse.wallMs).toFixed(0)} ms，首包 ${Number(nb.reuse.firstMs).toFixed(0)} ms，`
           + `事件 ${nb.reuse.evts} 次，拷入 ${Number(nb.reuse.copyMs).toFixed(1)} ms）`
           + `；含建连首遍 ${per(w.cpuMs, mb)}（墙钟 ${Number(w.wallMs || 0).toFixed(0)} ms）`
@@ -1193,7 +1198,7 @@ function noteDecode(bytes, ms, stages = {}) {
   const wallSec = decStats.wallStartAt ? Math.max(0.001, (winEndAt - decStats.wallStartAt) / 1000) : 0;
   const mbps = wallSec ? (mb / wallSec).toFixed(1) : '?';
   const cpuPerSec = wallSec ? decStats.offMs / wallSec : 0;
-  console.log(`  分块解码：${decStats.chunks} 块 / ${mb.toFixed(0)} MB`
+  console.log(`  分块解码${tag ? `（${tag}）` : ''}：${decStats.chunks} 块 / ${mb.toFixed(0)} MB`
     + `（VZstd ${fmtStats.vzstd} / VZip ${fmtStats.vzip} / 其它 ${fmtStats.other}），`
     + `主线程占用 ${(decStats.ms / 1000).toFixed(1)} s（${(decStats.ms / mb).toFixed(1)} ms/MB：`
     + `解密 ${per(decStats.aesMs)} / 解压 ${per(decStats.zstdMs)} / sha1 ${per(decStats.shaMs)}`
@@ -1206,7 +1211,7 @@ function noteDecode(bytes, ms, stages = {}) {
     // 线程自己收包这条路：明文从头到尾没进过主线程（也就没有那 1 MB 的跨线程搬运）
     + (wfetchStats.chunks
       ? `\n  线程取块：${wfetchStats.chunks} 块 / ${(wfetchStats.bytes / 1048576).toFixed(0)} MB`
-        + `（收包+解密+解压+校验+落盘全在解码线程；主线程只发描述、收凭据；`
+        + `（TLS 收包 Rust ${wfetchStats.rust} 块 / Node ${wfetchStats.node} 块；收包+解密+解压+校验+落盘全在解码线程；主线程只发描述、收凭据；`
         + `收包事件 ${(wfetchStats.evts / (wfetchStats.bytes / 1048576)).toFixed(1)} 次/MB，拷进缓冲 ${(wfetchStats.copyMs / (wfetchStats.bytes / 1048576)).toFixed(1)} ms/MB，落盘 ${(wfetchStats.writeMs / (wfetchStats.bytes / 1048576)).toFixed(1)} ms/MB，首包均 ${(wfetchStats.firstMs / Math.max(1, wfetchStats.chunks)).toFixed(0)} ms，读水位 ${Math.round(readRecvHwm() / 1024)} KB）`
         + (fetchWorkerNotContainer ? `；${fetchWorkerNotContainer} 块不是 VZip/VZstd，走主线程` : '')
       : '')
@@ -1262,6 +1267,13 @@ function noteDecode(bytes, ms, stages = {}) {
   resetDecStats(winEndAt);
 }
 
+
+function flushDecodeStats(reason = '') {
+  if (decStats.bytes <= 0) return false;
+  emitDecodeWindow(clock.nowMs(), reason || '任务结束补打');
+  return true;
+}
+
 /** 清零一屏统计（打印与否都要清，否则下一次会立刻再打一遍）；新窗口从 atMs 无缝开始 */
 function resetDecStats(atMs) {
   const now = Number.isFinite(atMs) ? atMs : clock.nowMs();
@@ -1291,6 +1303,8 @@ function resetDecStats(atMs) {
   wfetchStats.writeMs = 0;
   wfetchStats.firstMs = 0;
   wfetchStats.spanMs = 0;
+  wfetchStats.rust = 0;
+  wfetchStats.node = 0;
   fetchWorkerNotContainer = 0;
   recvPool.saved = 0;
   fmtStats.vzstd = 0;
@@ -1456,7 +1470,7 @@ function callOriginal(orig, appID, depotID, sha, server) {
 let fallbackLogged = false;
 
 module.exports = {
-  install, fetchAndDecode, fetchEncrypted, depotKey, clearKeyCache, decodeStats,
+  install, fetchAndDecode, fetchEncrypted, depotKey, clearKeyCache, decodeStats, flushDecodeStats,
   // 测试注入：整条解码链（解密 → 解压 → sha1），等价于 client.downloadChunk 的解码部分
   __decodeForTest: (enc, key, sha, timing, reuseBuf) => defaultDecode(enc, key, sha, timing, reuseBuf),
   // 解容器（VZstd / VZip）单独导出，测试可以直接喂真实容器字节
@@ -1494,5 +1508,6 @@ module.exports = {
   __isTunnelIface: isTunnelIface,
   __resetDirectProbe: () => directProbed.clear(),
   __mainThreadNote: (mb, mainMs) => mainThreadNote(mb, mainMs),
+  __noteDecode: (bytes, ms, stages) => noteDecode(bytes, ms, stages || {}),
   __resetAesPrinted: () => { aesPrinted = false; aesPrintedThread = false; benchAsked = false; netBenchAsked = false; netBenchPrinted = false; },
 };

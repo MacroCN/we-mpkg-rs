@@ -1,0 +1,16 @@
+we-mpkg-rs 3.2.39-beta.7（测试版）
+
+本版把下载/打包链路上的四块热点继续交给 Rust，并补上小任务的诊断收尾。
+
+本版改动
+- 任务结束补打诊断：小任务（< 64 MB）等不到 64 MB 周期窗口，收尾时也会把最后一段解码统计补打一屏，含 native 解密/sha1 分路计数、TLS 收包基准与线程取块引擎计数（仅诊断模式/开发构建）。
+- rust-tex 迁为 N-API addon（librusttex.so）：优先 dlopen 直接调用 Rust 纹理/容器函数，省掉每次 spawn 进程与临时文件；addon 不可用时仍保留 CLI 兜底。CI 同步打包 librusttex.so。
+- HTTPS 收包层迁 Rust（rustls + ring）：解码线程直连 CDN 走原生 TLS（独立线程 + 全局连接池，aarch64 走硬件 AES-GCM），失败回退原有 Node 路径；单请求收包基准也同步走原生同步调用。日志新增 Rust/Node 收包分路计数。
+- ZIP 导出 CRC32 改 native（crc32fast）：增量与整块校验都优先走 Rust，addon 不可用时回退 JS 查表。
+
+验证
+- 回归 374 通过 / 0 失败 / 1 跳过，TypeScript 类型检查通过，Rust 单测（decode）8/8 通过。
+- 本地自签 HTTPS 服务验证：rustls 收包、连接复用、chunked 响应、404/断连错误、worker 线程内异步回调与中途退出均正常；native CRC32 与 JS/标准解包器一致。
+- 宿主 rust-tex addon 加载与全部纹理/容器用例通过，CLI 兜底路径保留并验证。
+
+这一版是测试版，供应用内 Beta 通道升级验证。

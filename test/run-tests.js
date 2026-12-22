@@ -8818,7 +8818,12 @@ test('Rust LZ4 压缩走 stdin/stdout，结果可原样还原', () => {
 test('tex-batch 默认线程数按内存预算收窄（大图单线程）', () => {
   const rt = require('../src/rusttex');
   if (!rt.available()) return;
-  const bin = rt.info().path;
+  const info = rt.info();
+  // addon 模式下 info().path 是 librusttex.so，这里要验证的是 CLI 的线程预算逻辑
+  const exe = process.platform === 'win32' ? 'rust-tex.exe' : 'rust-tex';
+  const cliCandidates = [process.env.WE_RUST_TEX, path.join(__dirname, '..', 'rust', 'tex-cli', 'target', 'release', exe)];
+  const bin = info.mode === 'addon' ? (cliCandidates.find((p) => p && fs.existsSync(p)) || '') : info.path;
+  if (!bin) return;
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'we-batchmem-'));
   try {
     const huge = path.join(dir, 'huge.tex');

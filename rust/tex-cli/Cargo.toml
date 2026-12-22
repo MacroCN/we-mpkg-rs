@@ -9,6 +9,20 @@ license = "MIT"
 name = "rust-tex"
 path = "src/main.rs"
 
+[lib]
+# cdylib 给 Node 直接 dlopen（librusttex.so，N-API addon）；rlib 给测试/复用
+name = "rusttex"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+napi-derive = "2"
+
+[target.'cfg(target_os = "android")'.dependencies]
+napi = { version = "2", default-features = false, features = ["napi3", "compat-mode"] }
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+napi = { version = "2", features = ["dyn-symbols"] }
+
 [profile.release]
 opt-level = 3
 lto = true

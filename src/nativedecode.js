@@ -169,4 +169,65 @@ function sha1Hex(data) {
   }
 }
 
-module.exports = { load, lzmaDecompress, zstdDecompress, decryptChunk, sha1Hex };
+
+/** 增量 CRC32（与 zip.js crc32Update 同语义）；不可用返回 null */
+function crc32Update(crc, data) {
+  const m = load();
+  if (!m || typeof m.crc32Update !== 'function') return null;
+  try {
+    return m.crc32Update(crc >>> 0, data) >>> 0;
+  } catch (e) {
+    return null;
+  }
+}
+
+/** 整块 CRC32（标准 IEEE）；不可用返回 null */
+function crc32(data) {
+  const m = load();
+  if (!m || typeof m.crc32 !== 'function') return null;
+  try {
+    return m.crc32(data) >>> 0;
+  } catch (e) {
+    return null;
+  }
+}
+
+/** HTTPS 直连收包（rustls + ring）是否可用 */
+function fetchAvailable() {
+  const m = load();
+  return !!(m && typeof m.fetchHttpsStart === 'function' && typeof m.fetchHttpsSync === 'function');
+}
+
+/** 同步 HTTPS GET（只在一次性收包基准线程里用：量的是当前线程 CPU）；失败抛错 */
+function fetchHttpsSync(req, idleTimeoutMs) {
+  const m = load();
+  if (!m || typeof m.fetchHttpsSync !== 'function') throw new Error('native TLS fetch 不可用');
+  return m.fetchHttpsSync(String(req.hostname || ''), Number(req.port) || 443, String(req.path || '/'),
+    String(req.vhost || req.hostname || ''), Math.max(1000, Number(idleTimeoutMs) || 10000),
+    Number(req.family) === 0 ? 0 : 4);
+}
+
+/** 异步 HTTPS GET（独立 Rust 线程 + TSFN 回调，返回 Promise）；失败 reject */
+function fetchHttpsAsync(req, idleTimeoutMs) {
+  const m = load();
+  if (!m || typeof m.fetchHttpsStart !== 'function') {
+    return Promise.reject(new Error('native TLS fetch 不可用'));
+  }
+  return new Promise((resolve, reject) => {
+    try {
+      m.fetchHttpsStart(String(req.hostname || ''), Number(req.port) || 443, String(req.path || '/'),
+        String(req.vhost || req.hostname || ''), Math.max(1000, Number(idleTimeoutMs) || 10000),
+        Number(req.family) === 0 ? 0 : 4, (ev) => {
+          if (ev && ev.ok) resolve(ev);
+          else reject(new Error((ev && ev.error) || 'native TLS fetch 失败'));
+        });
+    } catch (e) {
+      reject(e);
+    }
+  });
+}
+
+module.exports = {
+  load, lzmaDecompress, zstdDecompress, decryptChunk, sha1Hex,
+  crc32Update, crc32, fetchAvailable, fetchHttpsSync, fetchHttpsAsync,
+};

@@ -6,11 +6,15 @@
 //!
 //! JS 侧加载失败会自动回退 wasm / 内置 JS 实现，本 addon 是「增强」而非「必需」。
 
+mod tlsfetch;
+
 use std::io::Read;
 
 use aes::cipher::{block_padding::Pkcs7, BlockDecrypt, BlockDecryptMut, KeyInit, KeyIvInit};
 use aes::Aes256;
 use napi::bindgen_prelude::Buffer;
+use napi::threadsafe_function::{ErrorStrategy, ThreadSafeCallContext, ThreadsafeFunction, ThreadsafeFunctionCallMode};
+use napi::{Env, JsFunction, JsObject};
 use napi_derive::napi;
 
 /// 单块解压长度上限（与 src/vzip.js / src/vzstd.js 一致）
@@ -151,6 +155,120 @@ pub fn sha1_hex(data: Buffer) -> String {
     sha1_hex_impl(data.as_ref())
 }
 
+
+/// ZIP 导出用的增量 CRC32：语义与 src/zip.js 的 crc32Update 完全一致
+/// （crc 是未取反的寄存器值，初值 0xffffffff；返回新的寄存器值）。
+/// crc32fast 的 state 是标准 CRC（已取反）形态，所以进出一律异或 0xffffffff。
+fn crc32_update_impl(crc: u32, data: &[u8]) -> u32 {
+    let mut h = crc32fast::Hasher::new_with_initial(crc ^ 0xffff_ffff);
+    h.update(data);
+    h.finalize() ^ 0xffff_ffff
+}
+
+#[napi]
+pub fn crc32_update(crc: u32, data: Buffer) -> u32 {
+    crc32_update_impl(crc, data.as_ref())
+}
+
+/// 与 zip.js 的 crc32(buf) 等价（整块标准 CRC32）。
+#[napi]
+pub fn crc32(data: Buffer) -> u32 {
+    crc32_update_impl(0xffff_ffff, data.as_ref()) ^ 0xffff_ffff
+}
+
+fn fetch_out_to_js(env: &Env, out: tlsfetch::FetchOut) -> napi::Result<JsObject> {
+    let mut o = env.create_object()?;
+    o.set_named_property("buf", Buffer::from(out.buf))?;
+    let mut sock = env.create_object()?;
+    sock.set_named_property("remoteAddress", out.remote_address)?;
+    sock.set_named_property("localAddress", out.local_address)?;
+    sock.set_named_property("remotePort", out.remote_port as u32)?;
+    sock.set_named_property("cipher", out.cipher)?;
+    sock.set_named_property("protocol", out.protocol)?;
+    o.set_named_property("socket", sock)?;
+    o.set_named_property("firstMs", out.first_ms)?;
+    o.set_named_property("evts", out.evts)?;
+    o.set_named_property("copyMs", out.copy_ms)?;
+    Ok(o)
+}
+
+/// 同步 HTTPS GET（直连）：给一次性收包基准线程用，量的是「当前线程」的 CPU。
+#[napi]
+pub fn fetch_https_sync(
+    env: Env,
+    hostname: String,
+    port: u32,
+    path: String,
+    vhost: String,
+    timeout_ms: u32,
+    family: u32,
+) -> napi::Result<JsObject> {
+    let out = tlsfetch::fetch_https(
+        &hostname,
+        port as u16,
+        &path,
+        &vhost,
+        timeout_ms as u64,
+        family,
+    )
+    .map_err(napi::Error::from_reason)?;
+    fetch_out_to_js(&env, out)
+}
+
+enum FetchEvent {
+    Done(tlsfetch::FetchOut),
+    Err(String),
+}
+
+/// 异步 HTTPS GET（独立 Rust 线程 + TSFN 回调，由 JS 侧包成 Promise）。
+///
+/// 不走 N-API AsyncTask：那会占用 libuv 线程池（默认 4 条，全进程 worker 共用），
+/// 并发收包一多连 fs.write 都要排在后面。这里每次收包起一条独立 OS 线程，
+/// TLS 配置与连接池全局共享。
+#[napi]
+pub fn fetch_https_start(
+    hostname: String,
+    port: u32,
+    path: String,
+    vhost: String,
+    timeout_ms: u32,
+    family: u32,
+    callback: JsFunction,
+) -> napi::Result<()> {
+    let tsfn: ThreadsafeFunction<FetchEvent, ErrorStrategy::Fatal> = callback
+        .create_threadsafe_function(0, |ctx: ThreadSafeCallContext<FetchEvent>| {
+            let env = ctx.env;
+            match ctx.value {
+                FetchEvent::Done(out) => {
+                    let mut obj = fetch_out_to_js(&env, out)?;
+                    obj.set_named_property("ok", true)?;
+                    Ok(vec![obj.into_unknown()])
+                }
+                FetchEvent::Err(msg) => {
+                    let mut obj = env.create_object()?;
+                    obj.set_named_property("ok", false)?;
+                    obj.set_named_property("error", msg)?;
+                    Ok(vec![obj.into_unknown()])
+                }
+            }
+        })?;
+    std::thread::spawn(move || {
+        let ev = match tlsfetch::fetch_https(
+            &hostname,
+            port as u16,
+            &path,
+            &vhost,
+            timeout_ms as u64,
+            family,
+        ) {
+            Ok(out) => FetchEvent::Done(out),
+            Err(e) => FetchEvent::Err(e),
+        };
+        let _ = tsfn.call(ev, ThreadsafeFunctionCallMode::NonBlocking);
+    });
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -224,5 +342,18 @@ mod tests {
         assert_eq!(sha1_hex_impl(b"abc"), "a9993e364706816aba3e25717850c26c9cd0d89d");
         let want = hex("48656c6c6f2c20737465616d206368756e6b204145532d3235362d4342432120e4bda0e5a5bdefbc8ce58886e59d97");
         assert_eq!(sha1_hex_impl(&want), "3e22b07d22920bd2efcd10dc571fdd14ebe84bbf");
+    }
+
+    #[test]
+    fn crc32_matches_standard_vector() {
+        // "123456789" 的标准 CRC32 = 0xCBF43926；增量喂入必须与整块一致
+        let data = b"123456789";
+        let raw = crc32_update_impl(0xffff_ffff, data);
+        assert_eq!(raw ^ 0xffff_ffff, 0xcbf4_3926);
+        let mut raw2 = 0xffff_ffff;
+        raw2 = crc32_update_impl(raw2, &data[..4]);
+        raw2 = crc32_update_impl(raw2, &data[4..]);
+        assert_eq!(raw2, raw);
+        assert_eq!(crc32_update_impl(0xffff_ffff, b"") ^ 0xffff_ffff, 0);
     }
 }

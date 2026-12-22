@@ -18,7 +18,7 @@ name: Android armv7
 #   android-armv7-prebuilt-v1.tar.gz 挂在 release 的 android-armv7-prebuilt-v1 tag 下，
 #   与 arm64 的 android-node-prebuilt-v1 一个套路，下载后校验 sha256。
 #   libwempkg-node.so 每次用仓库里的 src/main/jni/shim.cpp 现场编译；
-#   librusttex.so 每次用 rust/tex-cli 现场编（armv7-linux-androideabi），保证跟主线一致。
+#   librusttex.so 每次用 rust/tex-cli 现场编（cargo cdylib，armv7-linux-androideabi），保证跟主线一致。
 #
 # 重新生成预编译包：bash tools/pack-armv7-prebuilt.sh <三个 .so 所在目录> <node 头文件目录>
 on:
@@ -170,7 +170,8 @@ jobs:
           export CC_armv7_linux_androideabi="$TOOLCHAIN/armv7a-linux-androideabi24-clang"
           export AR_armv7_linux_androideabi="$TOOLCHAIN/llvm-ar"
           cargo build --release --target armv7-linux-androideabi --manifest-path rust/tex-cli/Cargo.toml
-          cp rust/tex-cli/target/armv7-linux-androideabi/release/rust-tex \
+          # N-API addon：真共享库（dlopen），不是改名的可执行文件
+          cp rust/tex-cli/target/armv7-linux-androideabi/release/librusttex.so \
             "android/app/src/main/jniLibs/${ABI}/librusttex.so"
           file "android/app/src/main/jniLibs/${ABI}/librusttex.so"
           ls -lh "android/app/src/main/jniLibs/${ABI}/librusttex.so"

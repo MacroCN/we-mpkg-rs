@@ -200,11 +200,12 @@ jobs:
           export RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-z,common-page-size=16384"
           cargo build --release --target aarch64-linux-android --manifest-path rust/tex-cli/Cargo.toml
           cp rust/tex-cli/target/aarch64-linux-android/release/rust-tex bin/rust-tex
-          # 安卓禁止 exec 应用数据目录里的文件：可执行文件必须以 .so 形态进 nativeLibraryDir
+          # 纹理引擎现在是 N-API addon（librusttex.so 真共享库，dlopen 加载），
+          # 不再是「可执行文件改名 .so」：进 nativeLibraryDir，与 librustdecode 同一条加载路径
           mkdir -p android/app/src/main/jniLibs/arm64-v8a
-          cp rust/tex-cli/target/aarch64-linux-android/release/rust-tex android/app/src/main/jniLibs/arm64-v8a/librusttex.so
-          file bin/rust-tex
-          ls -lh bin/rust-tex
+          cp rust/tex-cli/target/aarch64-linux-android/release/librusttex.so android/app/src/main/jniLibs/arm64-v8a/librusttex.so
+          file bin/rust-tex android/app/src/main/jniLibs/arm64-v8a/librusttex.so
+          ls -lh bin/rust-tex android/app/src/main/jniLibs/arm64-v8a/librusttex.so
 
       - name: Build rust-decode addon (android arm64)
         run: |
@@ -237,6 +238,7 @@ jobs:
         run: |
           cargo build --release --manifest-path rust/tex-cli/Cargo.toml
           test -x rust/tex-cli/target/release/rust-tex
+          test -f rust/tex-cli/target/release/librusttex.so
           echo "WE_RUST_TEX=$GITHUB_WORKSPACE/rust/tex-cli/target/release/rust-tex" >> "$GITHUB_ENV"
           rust/tex-cli/target/release/rust-tex version
 
