@@ -405,14 +405,15 @@ function fetchEncrypted({ depotID, sha, server, token = '', idleTimeoutMs = IDLE
           const rawLen = String(res.headers['content-length'] || '').trim();
           if (rawLen) {
             if (!/^\d+$/.test(rawLen)) {
-              res.resume();
               done(new Error('分块 Content-Length 非法：' + rawLen));
+              try { res.destroy(); } catch { /* ignore */ }
               return;
             }
             len = Number(rawLen);
             if (!Number.isSafeInteger(len) || len > MAX_CHUNK_BYTES) {
-              res.resume();
               done(new Error(`分块响应过大（Content-Length=${rawLen}，上限 ${MAX_CHUNK_BYTES}）`));
+              // 直接断开，别让畸形响应继续占着连接吐数据
+              try { res.destroy(); } catch { /* ignore */ }
               return;
             }
           }

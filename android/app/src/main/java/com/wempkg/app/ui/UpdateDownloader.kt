@@ -169,7 +169,6 @@ object UpdateDownloader {
         val app = context.applicationContext
         val part = File(ApkProvider.updateDir(app), "$fileName.part")
         val lease = KeepAliveService.hold(app, "update-download")
-        var launched: Job? = null
         synchronized(lock) {
             if (state.running) {
                 KeepAliveService.release(lease)
@@ -218,10 +217,11 @@ object UpdateDownloader {
             }
             job = j
             inFlight = j
-            launched = j
+            // 在锁内发首帧并启动：否则 cancel() 可能插在解锁与 start()/通知之间，
+            // 取消后又被旧任务重新挂出进度通知
+            notifyProgress(app, version, 0, 0, 0)
+            j.start()
         }
-        notifyProgress(app, version, 0, 0, 0)
-        launched?.start()
     }
 
     fun cancel(context: Context) {
@@ -267,6 +267,13 @@ object UpdateDownloader {
 
     private fun checkActive(gen: Long) {
         if (!isCurrent(gen)) throw CancellationException("已取消")
+    }
+
+    /** 通知栏更新与 cancel() 的取消通知互斥：过期任务不能再把进度通知挂回来 */
+    private fun notifyProgressIfCurrent(gen: Long, context: Context, version: String, pct: Int, done: Long, total: Long) {
+        synchronized(lock) {
+            if (gen == generation) notifyProgress(context, version, pct, done, total)
+        }
     }
 
     private fun fetch(app: Context, urls: List<String>, fileName: String, version: String, sha256: String?, gen: Long): File {
@@ -320,11 +327,16 @@ object UpdateDownloader {
         if (startAt > 0 && code == HttpURLConnection.HTTP_OK) {
             startAt = 0L
             if (part.exists()) part.delete()
-        } else if (code == 416) {
-            // 已经下全了（Range 越界）：先用完再核摘要，坏包同样不能留
+        } else if (code == 416 && startAt > 0) {
+            // 已经下全了（Range 越界）：先用完再核摘要，坏包同样不能留。
+            // startAt==0 时我们没有发 Range，416 只能是服务端/代理报错，按普通 HTTP 错误处理。
             if (part.length() > MAX_APK_BYTES) {
                 runCatching { part.delete() }
                 throw IllegalStateException("缓存更新包过大，已删除，请重新下载")
+            }
+            if (part.length() <= 0) {
+                runCatching { part.delete() }
+                throw IllegalStateException("本地缓存为空却返回 416，请重新下载")
             }
             if (!sha256.isNullOrBlank() && !matches(part, sha256)) {
                 runCatching { part.delete() }
@@ -370,7 +382,7 @@ object UpdateDownloader {
         if (total > MAX_APK_BYTES) throw IllegalStateException("更新包超过大小上限（$MAX_APK_BYTES 字节）")
         var done = startAt
         updateState(gen) { it.copy(done = done, total = total, resumedFrom = startAt) }
-        notifyProgress(app, version, if (total > 0) ((done * 100) / total).toInt() else -1, done, total)
+        notifyProgressIfCurrent(gen, app, version, if (total > 0) ((done * 100) / total).toInt() else -1, done, total)
 
         var lastNotify = 0L
         var lastPct = -2
@@ -392,7 +404,7 @@ object UpdateDownloader {
                     if (pct != lastPct && now - lastNotify > 1000) {
                         lastPct = pct
                         lastNotify = now
-                        if (isCurrent(gen)) notifyProgress(app, version, pct, done, total)
+                        notifyProgressIfCurrent(gen, app, version, pct, done, total)
                     }
                 }
             }
