@@ -8,7 +8,7 @@
 
 use std::io::Read;
 
-use napi::bindgen_prelude::*;
+use napi::bindgen_prelude::Buffer;
 use napi_derive::napi;
 
 /// 单块解压长度上限（与 src/vzip.js / src/vzstd.js 一致）
@@ -49,7 +49,7 @@ fn zstd_decode_impl(data: &[u8], expected_size: usize) -> Result<Vec<u8>, String
     if !(expected_size > 0) || expected_size > MAX_CHUNK {
         return Err(format!("Zstd: 解压长度异常（{expected_size}）"));
     }
-    let mut decoder = ruzstd::decoding::StreamingDecoder::new(data)
+    let mut decoder = ruzstd::streaming_decoder::StreamingDecoder::new(data)
         .map_err(|e| format!("Zstd: 初始化失败: {e}"))?;
     let mut out = Vec::with_capacity(expected_size);
     decoder
@@ -66,7 +66,7 @@ fn zstd_decode_impl(data: &[u8], expected_size: usize) -> Result<Vec<u8>, String
 
 /// VZip 单块 LZMA 解码（N-API 入口）。
 #[napi]
-pub fn lzma_decompress(alone: Buffer, expected_size: u32) -> Result<Buffer> {
+pub fn lzma_decompress(alone: Buffer, expected_size: u32) -> napi::Result<Buffer> {
     let out = lzma_decode_impl(alone.as_ref(), expected_size as usize)
         .map_err(napi::Error::from_reason)?;
     Ok(Buffer::from(out))
@@ -74,7 +74,7 @@ pub fn lzma_decompress(alone: Buffer, expected_size: u32) -> Result<Buffer> {
 
 /// VZstd 单块 zstd 解码（N-API 入口）。
 #[napi]
-pub fn zstd_decompress(compressed: Buffer, expected_size: u32) -> Result<Buffer> {
+pub fn zstd_decompress(compressed: Buffer, expected_size: u32) -> napi::Result<Buffer> {
     let out = zstd_decode_impl(compressed.as_ref(), expected_size as usize)
         .map_err(napi::Error::from_reason)?;
     Ok(Buffer::from(out))
