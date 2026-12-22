@@ -1061,6 +1061,14 @@ function noteDecode(bytes, ms, stages = {}) {
   if (!diag.verbose()) { resetDecStats(winEndAt); return; }
   const mb = decStats.bytes / 1048576;
   const per = (v) => (v / mb).toFixed(1);
+  // 解码线程侧 VZip 计数（native/wasm/JS）与已解块数：worker 取块路径不经过主线程的
+  // fmtStats.vzip，以前拿它当门控，纯线程取块时「VZip 解码」整行都不打 ——
+  // beta.2 诊断日志就是因此看不出 native 到底生效没有。每个窗口无条件取一次增量再决定打不打。
+  const wlLz = poolLz();
+  const wlOk = poolOk();
+  const lzActive = fmtStats.vzip > 0 || wlOk > 0
+    || (wlLz.native + wlLz.wasm + wlLz.js) > 0
+    || (lzmaStats.nativeChunks + lzmaStats.wasmChunks + lzmaStats.jsChunks) > 0;
   // 第一屏先报一次本机 AES-GCM 基准：分项里「其它（TLS/解析等）」到底能不能降，
   // 取决于解密本身是 1 ms/MB 还是 10 ms/MB（见 aesbench.js 里的推导）
   if (!aesPrinted) {
@@ -1102,12 +1110,9 @@ function noteDecode(bytes, ms, stages = {}) {
         + `收包事件 ${(wfetchStats.evts / (wfetchStats.bytes / 1048576)).toFixed(1)} 次/MB，拷进缓冲 ${(wfetchStats.copyMs / (wfetchStats.bytes / 1048576)).toFixed(1)} ms/MB，落盘 ${(wfetchStats.writeMs / (wfetchStats.bytes / 1048576)).toFixed(1)} ms/MB，首包均 ${(wfetchStats.firstMs / Math.max(1, wfetchStats.chunks)).toFixed(0)} ms，读水位 ${Math.round(readRecvHwm() / 1024)} KB）`
         + (fetchWorkerNotContainer ? `；${fetchWorkerNotContainer} 块不是 VZip/VZstd，走主线程` : '')
       : '')
-    + (fmtStats.vzip
-      ? (() => {
-        const wl = poolLz();
-        return `\n  VZip 解码：解码线程 ${poolOk()} 块（native ${wl.native} / wasm ${wl.wasm} / JS ${wl.js}）`
-          + ` / 主线程 native ${lzmaStats.nativeChunks} 块 / wasm ${lzmaStats.wasmChunks} 块 / JS ${lzmaStats.jsChunks} 块`;
-      })()
+    + (lzActive
+      ? `\n  VZip 解码：解码线程 ${wlOk} 块（native ${wlLz.native} / wasm ${wlLz.wasm} / JS ${wlLz.js}）`
+        + ` / 主线程 native ${lzmaStats.nativeChunks} 块 / wasm ${lzmaStats.wasmChunks} 块 / JS ${lzmaStats.jsChunks} 块`
         + (() => {
           try {
             const s2 = require('./decodepool').snapshot();

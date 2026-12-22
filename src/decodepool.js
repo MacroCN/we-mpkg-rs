@@ -101,6 +101,13 @@ function start() {
   stats.want = want;
   CachedWorker = Worker;
 
+  // 关键顺序：native 解码 addon 必须先在主线程 dlopen（注册第一个 N-API env），
+  // 之后才能起 worker。napi-rs 2.x 的多 env 机制在「第一个 env 是 worker」时，
+  // 该 worker 退出/销毁会让整个进程 SIGSEGV（无任何 panic 文本，beta.2 真机闪退的候选根因之一，
+  // 宿主上单 worker dlopen 后一退出即可复现）；主线程先注册后，worker 再加载只是登记自己的 env，
+  // 反复建/停都干净。加载失败也没关系：worker 里会被门控拦住，回退 wasm。
+  try { require('./nativedecode').load(); } catch { /* 增强项失败不影响解码 */ }
+
   let created = 0;
   for (let i = 0; i < want; i++) {
     if (spawnOne(Worker)) created++;

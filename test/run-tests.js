@@ -6202,6 +6202,10 @@ test('saveToken replace：换账号不继承旧账号名', () => {
       assert.ok(pool.snapshot().spawnError, '线程池不可用时应当记录原因，而不是静默');
       return; // nodejs-mobile 某些构建没有 worker_threads：这条用例按跳过处理
     }
+    // native addon 必须由主线程先 dlopen（第一个 N-API env 落在 worker 上的话，该 worker
+    // 一退出/销毁整个进程就段错误）。线程池起来之后主线程侧的加载标记必须已经落定。
+    assert.ok(process.env.WEM_NATIVE_MAIN_READY === '0' || process.env.WEM_NATIVE_MAIN_READY === '1',
+      '解码线程池起来之前，主线程应当先尝试加载 native addon（并写下标记）');
     const raw = Buffer.concat([Buffer.from(Array.from({ length: 150000 }, (_, i) => (i * 91) % 253)),
       Buffer.alloc(50000, 5)]);
     const frame = vzipBlock(raw);
@@ -6221,6 +6225,24 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     const lzAfter = pool.snapshot().lzma;
     const gained = (lzAfter.native - lzBefore.native) + (lzAfter.wasm - lzBefore.wasm) + (lzAfter.js - lzBefore.js);
     assert.strictEqual(gained, 2, `两块 VZip 应当恰好记 2 次解码（native+wasm+JS），实际 ${gained}`);
+  });
+
+  await testAsync('native 解码：主线程没加载过时，worker 不许抢先 dlopen（napi-rs 多 env 段错误防护）', async () => {
+    const { Worker } = require('worker_threads');
+    const src = path.join(__dirname, '..', 'src', 'nativedecode.js');
+    const code = `
+      const { parentPort } = require('worker_threads');
+      const nd = require(${JSON.stringify(src)});
+      parentPort.postMessage(nd.load() ? 'loaded' : 'blocked');
+    `;
+    const env = Object.assign({}, process.env, { WEM_NATIVE_MAIN_READY: '' });
+    const msg = await new Promise((resolve, reject) => {
+      const w = new Worker(code, { eval: true, env });
+      w.once('message', (m) => resolve(m));
+      w.once('error', reject);
+      w.once('exit', (c) => { if (c !== 0) reject(new Error('worker exit ' + c)); });
+    });
+    assert.strictEqual(msg, 'blocked', '主线程未加载时 worker 必须被门控拦住（回退 wasm），不能抢先注册 N-API env');
   });
 
   await testAsync('解码线程会把 tid 报上来：CPU 日志能把它标成 decode（与磁盘池区分）', async () => {

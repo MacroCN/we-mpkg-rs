@@ -30,6 +30,7 @@ const https = require('https');
 const crypto = require('crypto');
 const vzip = require('./vzip');
 const vzstd = require('./vzstd');
+const nativedecode = require('./nativedecode');
 const { CIPHER_PREF } = require('./ciphers');
 const { withFamily } = require('./netpref');
 const { decryptChunk } = require('./steamdecrypt');
@@ -360,9 +361,18 @@ async function writeVerified(write, out, sha, sha1) {
   return writeAll(write.fd, out, Number(write.offset) || 0);
 }
 
-/** 预热：把 wasm 模块在第一条任务之前就载好，避免第一块多花几十毫秒 */
-vzip.lzmaWasm();
-vzstd.warm();
+/**
+ * native addon 是否就绪：主线程在起线程池之前已经 dlopen 过（见 nativedecode.load / decodepool.start），
+ * 这里只是给本 worker 的 env 再登记一次。就绪时不必再预热 wasm：白占一份 wasm 内存和初始化时间；
+ * 万一同一个块 native 解失败，decodeLzma / unzipVzstd 也会在那一刻懒加载 wasm 顶上。
+ */
+const nativeReady = !!nativedecode.load();
+
+/** 预热：把 wasm 模块在第一条任务之前就载好，避免第一块多花几十毫秒（仅 native 不可用时） */
+if (!nativeReady) {
+  vzip.lzmaWasm();
+  vzstd.warm();
+}
 
 /**
  * 任务串行化：CPU 那一段（解密 / 解压 / sha1）一个 worker 同时只处理一块，
@@ -404,8 +414,10 @@ function gcTake() {
 
 async function handle(msg) {
   if (msg.type === 'warm') {
-    vzip.lzmaWasm();
-    vzstd.warm();
+    if (!nativeReady) {
+      vzip.lzmaWasm();
+      vzstd.warm();
+    }
     parentPort.postMessage({ type: 'ready', tid: selfTid() });
     return;
   }

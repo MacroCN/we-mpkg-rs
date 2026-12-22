@@ -31,6 +31,17 @@ const IN_MAIN_THREAD = (() => {
 let probe; // undefined = 未探测；null = 不可用；object = addon 模块
 let lastError = null;
 
+/**
+ * 主线程是否已经尝试过加载 native addon（无论成败）—— 用环境变量把这件事传给 worker。
+ * 为什么必须主线程先加载：napi-rs 2.x 的 N-API 多 env 机制有个确定的段错误 ——
+ * 「第一个注册的 env」如果是 worker 线程，该 worker 退出/销毁时整个进程直接 SIGSEGV，
+ * 没有任何 Rust panic / JS 报错文本（宿主 Node 22 上单个 worker dlopen 后一退出就能复现；
+ * 主线程先 dlopen 后，worker 反复建/停/退出都干净）。
+ * 第一个 env 由主线程（长生命周期）注册后，worker 再 dlopen 只是给它自己的 env 登记，不会崩。
+ * 模块变量不跨线程共享，所以走 process.env（worker 创建时继承父线程当时的 env 副本）。
+ */
+const MAIN_READY_ENV = 'WEM_NATIVE_MAIN_READY';
+
 /** 安卓原生库目录候选（与 rusttex.js 同一套逻辑） */
 function androidNativeDirs() {
   const dirs = [];
@@ -80,6 +91,12 @@ function tryLoad(p) {
 function load() {
   if (probe !== undefined) return probe;
   probe = null;
+  // worker 不许抢在主线程前面 dlopen：否则它就成了「第一个注册的 env」，
+  // 这条线程一退出进程就段错误（详见 MAIN_READY_ENV 的注释）。回退 wasm 即可。
+  if (!IN_MAIN_THREAD && process.env[MAIN_READY_ENV] !== '1') {
+    lastError = new Error('主线程尚未加载 native 解码（worker 不抢先注册 N-API env）');
+    return probe;
+  }
   try {
     for (const dir of androidNativeDirs()) {
       for (const name of ['librustdecode.so', 'librustdecode.node']) {
@@ -91,6 +108,7 @@ function load() {
         if (m) {
           probe = m;
           if (IN_MAIN_THREAD) {
+            process.env[MAIN_READY_ENV] = '1';
             console.log('  解码加速：librustdecode（Rust native）就绪 @ ' + p);
           }
           return probe;
@@ -103,6 +121,7 @@ function load() {
   } catch (e) {
     lastError = e;
   }
+  if (IN_MAIN_THREAD) process.env[MAIN_READY_ENV] = '0';
   return null;
 }
 
