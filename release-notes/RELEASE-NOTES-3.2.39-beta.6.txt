@@ -1,0 +1,13 @@
+we-mpkg-rs 3.2.39-beta.6（测试版）
+
+构建工具链升级：Android NDK 统一到 R29。
+
+本版改动
+- release.yml 与 android-armv7.yml 的 NDK 从 26.1 / 26.3 统一升级到 r29（29.0.14206865，stable 通道最新一版）。
+- 只影响 CI 的交叉编译工具链（rust-tex、rust-decode 与 armv7 JNI shim 的链接器/sysroot）；JS 与 Rust 代码无改动。预编译的 libnode / ffmpeg / libc++_shared 不受影响（NDK libc++ 保持 ABI 稳定）。
+
+验证
+- 回归 374 通过 / 0 失败 / 1 跳过，TypeScript 类型检查通过，Rust 单测 7/7 通过。
+- 本版由 NDK r29 的 release 流水线实际构建产出（arm64）；armv7 流水线同步改用 r29。
+
+这一版是测试版，供应用内 Beta 通道升级验证。

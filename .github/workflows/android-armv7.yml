@@ -7,7 +7,7 @@ name: Android armv7
 # 为什么单开一条流水线而不并进 release.yml：
 #   - armv7 是兜底包（老设备 / 32 位设备），不该让 release.yml 的正式版发布多等一轮 32 位构建；
 #     两条流水线并行跑，arm64 正式版不会被 armv7 拖慢。
-#   - 两个包的构建环境不同（NDK 26.3 vs 26.1、rust 目标不同），分开更好排错。
+#   - 两个包的构建环境不同（rust 目标不同，NDK 已统一到 r29），分开更好排错。
 #   - 同一条 Release 里靠附件名区分 ABI（-arm64- / -armv7-），应用内更新按本机 arch 挑包。
 #
 # 与 release.yml 的对齐点：keystore 用同一套 secrets，assets 同步与打包方式一致，
@@ -43,8 +43,9 @@ concurrency:
 
 env:
   ABI: armeabi-v7a
-  # 26.3 是 armv7 shim 与 libc++_shared 已经验证过的 NDK；arm64 流水线用的是 26.1，两条互不影响
-  ANDROID_NDK_VERSION: '26.3.11579264'
+  # NDK r29（29.0.14206865，stable 通道最新一版）：与 release.yml 统一
+  # 预编译包里的 libc++_shared 虽来自 r26d，但 NDK 的 libc++ 保持 ABI 稳定（std::__ndk1），可混用
+  ANDROID_NDK_VERSION: '29.0.14206865'
   ANDROID_BUILD_TOOLS: '37.0.0'
   PREBUILT_TAG: android-armv7-prebuilt-v1
   PREBUILT_FILE: android-armv7-prebuilt-v1.tar.gz

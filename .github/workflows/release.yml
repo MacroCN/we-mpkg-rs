@@ -30,7 +30,8 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  ANDROID_NDK_VERSION: '26.1.10909125'
+  # NDK r29（29.0.14206865，stable 通道最新一版）：与 android-armv7.yml 统一
+  ANDROID_NDK_VERSION: '29.0.14206865'
   ANDROID_BUILD_TOOLS: '37.0.0'
 
 jobs:
