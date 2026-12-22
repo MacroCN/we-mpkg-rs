@@ -224,7 +224,7 @@ function packInWorkerOnce(itemDir, opts, hooks, mode = 'pack') {
     } catch (e) {
       // 个别 Android Node 运行时没有 worker_threads 实现：退回同步打包
       onLog(`⚠ ${mode === 'raw' ? '导出' : '打包'}线程不可用，退回主线程: ${e.message}`);
-      resolve(fallbackSync());
+      try { resolve(fallbackSync()); } catch (err) { reject(err); }
       return;
     }
     let settled = false;
@@ -241,7 +241,9 @@ function packInWorkerOnce(itemDir, opts, hooks, mode = 'pack') {
         clearCancel();
         try { worker.terminate(); } catch { /* ignore */ }
         onLog(`⚠ ${mode === 'raw' ? '导出' : '打包'}线程初始化失败，退回主线程: ${e.message}`);
-        resolve(fallbackSync());
+        // 这是异步 'error' / 'exit' 回调：fallbackSync 抛错若不接住会变成
+        // uncaughtException，而 Promise 永不 settle，任务卡死并占着并发槽。
+        try { resolve(fallbackSync()); } catch (err) { reject(err); }
         return;
       }
       settled = true;

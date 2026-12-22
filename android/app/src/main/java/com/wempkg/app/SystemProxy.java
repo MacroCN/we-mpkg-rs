@@ -28,7 +28,12 @@ public final class SystemProxy {
     private static final String TAG = "wempkg";
     private static final String FILE_NAME = "net.json";
     private static volatile boolean watching = false;
-    private static volatile String lastJson = "";
+    private static final Object WRITE_LOCK = new Object();
+    private static boolean hasWritten = false;
+    private static boolean lastVpn = false;
+    private static int lastVer = -1;
+    private static String lastProxy = "";
+    private static String lastTransport = "";
 
     private SystemProxy() {}
 
@@ -99,45 +104,80 @@ public final class SystemProxy {
         write(app, proxy, vpn, transport);
     }
 
-    /** ProxyInfo → "http://host:port"；PAC 脚本没法在 Node 里执行，只记类型 */
+    /** ProxyInfo → "http://host:port"；PAC 脚本没法在 Node 里执行，按「无代理」处理 */
     private static String httpProxyOf(ProxyInfo pi) {
         if (pi == null) return "";
         try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP && pi.isPacProxy()) return "";
             String host = pi.getHost();
             int port = pi.getPort();
             if (host != null && !host.isEmpty()) {
                 if (port <= 0) port = 80;
+                // IPv6 字面量放进 URL 必须带方括号，否则 new URL("http://fe80::1:7890") 直接抛
+                if (host.indexOf(':') >= 0 && !host.startsWith("[")) host = "[" + host + "]";
                 return "http://" + host + ":" + port;
             }
         } catch (Throwable ignored) { /* 老系统上 getHost 可能抛，按「无代理」处理 */ }
         return "";
     }
 
+    /** 手写 JSON 字符串转义：主机名/字段里出现引号或反斜杠不能把 net.json 写坏 */
+    private static String jsonEscape(String s) {
+        if (s == null) return "";
+        StringBuilder sb = new StringBuilder(s.length() + 8);
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            switch (c) {
+                case '"': sb.append("\\\""); break;
+                case '\\': sb.append("\\\\"); break;
+                case '\b': sb.append("\\b"); break;
+                case '\f': sb.append("\\f"); break;
+                case '\n': sb.append("\\n"); break;
+                case '\r': sb.append("\\r"); break;
+                case '\t': sb.append("\\t"); break;
+                default:
+                    if (c < 0x20) sb.append(String.format("\\u%04x", (int) c));
+                    else sb.append(c);
+            }
+        }
+        return sb.toString();
+    }
+
     private static void write(Context app, String proxy, boolean vpn, String transport) {
-        String json = "{\"at\":" + System.currentTimeMillis()
-                + ",\"proxy\":\"" + proxy + "\""
-                + ",\"vpn\":" + (vpn ? "true" : "false")
-                + ",\"transport\":\"" + transport + "\""
-                + ",\"ver\":" + Build.VERSION.SDK_INT + "}";
-        if (json.equals(lastJson)) return; // 没变化不重复写盘
-        try {
-            File dir = new File(NodeRunner.projectDir(app), ".cache");
-            if (!dir.exists() && !dir.mkdirs()) return;
-            File f = new File(dir, FILE_NAME);
-            File tmp = new File(f.getAbsolutePath() + ".tmp");
-            try (FileOutputStream out = new FileOutputStream(tmp)) {
-                out.write(json.getBytes(Charset.forName("UTF-8")));
+        // NetworkCallback 会并发回调：写盘 + 去重判定放在同一把锁里，避免两个线程同时写 .tmp
+        synchronized (WRITE_LOCK) {
+            int ver = Build.VERSION.SDK_INT;
+            // 只按「有语义的字段」去重；at 每次都变，不能参与比较，否则永远判成有变化
+            if (hasWritten && vpn == lastVpn && ver == lastVer
+                    && proxy.equals(lastProxy) && transport.equals(lastTransport)) return;
+            String json = "{\"at\":" + System.currentTimeMillis()
+                    + ",\"proxy\":\"" + jsonEscape(proxy) + "\""
+                    + ",\"vpn\":" + (vpn ? "true" : "false")
+                    + ",\"transport\":\"" + jsonEscape(transport) + "\""
+                    + ",\"ver\":" + ver + "}";
+            try {
+                File dir = new File(NodeRunner.projectDir(app), ".cache");
+                if (!dir.exists() && !dir.mkdirs()) return;
+                File f = new File(dir, FILE_NAME);
+                File tmp = new File(f.getAbsolutePath() + ".tmp");
+                try (FileOutputStream out = new FileOutputStream(tmp)) {
+                    out.write(json.getBytes(Charset.forName("UTF-8")));
+                }
+                if (!tmp.renameTo(f)) {
+                    //noinspection ResultOfMethodCallIgnored
+                    f.delete();
+                    if (!tmp.renameTo(f)) return;
+                }
+                hasWritten = true;
+                lastVpn = vpn;
+                lastVer = ver;
+                lastProxy = proxy;
+                lastTransport = transport;
+                Log.i(TAG, "system proxy: proxy='" + (proxy.isEmpty() ? "-" : proxy)
+                        + "' vpn=" + vpn + " transport=" + (transport.isEmpty() ? "?" : transport));
+            } catch (Throwable t) {
+                Log.w(TAG, "write net.json failed: " + t.getMessage());
             }
-            if (!tmp.renameTo(f)) {
-                //noinspection ResultOfMethodCallIgnored
-                f.delete();
-                if (!tmp.renameTo(f)) return;
-            }
-            lastJson = json;
-            Log.i(TAG, "system proxy: proxy='" + (proxy.isEmpty() ? "-" : proxy)
-                    + "' vpn=" + vpn + " transport=" + (transport.isEmpty() ? "?" : transport));
-        } catch (Throwable t) {
-            Log.w(TAG, "write net.json failed: " + t.getMessage());
         }
     }
 }

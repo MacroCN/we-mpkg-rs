@@ -212,7 +212,8 @@ function scheduleRespawn() {
       const s = workers[workers.length - 1];
       try { s.w.postMessage({ type: 'warm' }); } catch { /* ignore */ }
       console.log(`  解码线程：已补回 1 条（现有 ${workers.length} 条，第 ${respawnAttempts} 次重建）`);
-      return; // 补回来了，下一次掉线再从头算退避
+      // 退避计数等这条线程真正完成一块再归零：刚补回就崩的线程不能无限重建。
+      return;
     }
     scheduleRespawn();
   }, delay);
@@ -251,8 +252,9 @@ function dropWorker(slot, err) {
     slot.pending.clear();
   }
   slot.busy = false;
-  // 崩溃/超时都要尝试补一条回来，否则跑几小时后并行度会永久退化到 1 条
-  if (!slot.dying || workers.length < stats.want) scheduleRespawn();
+  // 崩溃要补一条回来（否则跑几小时后并行度会永久退化到 1 条）；
+  // 超时被主动弃掉的线程不补，与 dispatch() 的约定保持一致。
+  if (!slot.dying) scheduleRespawn();
 }
 
 /**
@@ -426,6 +428,7 @@ function onMessage(slot, m) {
       stats.workerScav += Number(m.wgc.scav) || 0;
       stats.workerMark += Number(m.wgc.step) || 0;
     }
+    respawnAttempts = 0; // 能正常出结果就算恢复健康，下次掉线重新从 5 s 起算（直写盘路径也算）
     if (m.nowrite) {
       // 线程已经写完了盘：只回一个凭据，不带明文
       /** @type {any} */
@@ -442,7 +445,6 @@ function onMessage(slot, m) {
       pump(slot);
       return;
     }
-    respawnAttempts = 0; // 能正常出结果就算恢复健康，下次掉线重新从 5 s 起算
     // 回传缓冲的拷贝也在主线程上：一起记进 mainMs，日志才对得上
     const tc = hr();
     // 线程那边是转移过来的（零拷贝）：这里再 Buffer.from 一次又变回拷贝，

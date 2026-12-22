@@ -22,6 +22,8 @@ pub const MAGIC_MOBILE: &str = "PKGM0020";
 const MAX_STRING: i32 = 8192;
 /// 条目数上限，与 JS 侧一致
 const MAX_ENTRIES: i32 = 200_000;
+/// 目录里所有路径的字节总和上限（防构造包用 20 万条 × 8KB 路径把内存撑到 GB 级）
+const MAX_TOTAL_PATH_BYTES: u64 = 32 * 1024 * 1024;
 
 pub struct Entry {
     pub path: String,
@@ -52,7 +54,7 @@ pub fn normalize_path(p: &str) -> String {
 }
 
 /// 顺序读出「长度 + 字符串」，返回 (字符串, 读到哪里)
-fn read_sized_string(f: &mut File, buf: &mut Vec<u8>, at: u64) -> Result<(String, u64), String> {
+fn read_sized_string(f: &mut File, at: u64) -> Result<(String, u64), String> {
     let len_bytes = read_range(f, at, 4)?;
     let len = i32::from_le_bytes([len_bytes[0], len_bytes[1], len_bytes[2], len_bytes[3]]);
     if !(0..=MAX_STRING).contains(&len) {
@@ -63,9 +65,21 @@ fn read_sized_string(f: &mut File, buf: &mut Vec<u8>, at: u64) -> Result<(String
     }
     let start = at + 4;
     let bytes = read_range(f, start, len as u64)?;
-    buf.extend_from_slice(&bytes);
     let s = String::from_utf8(bytes).map_err(|e| format!("路径不是合法 UTF-8（offset={}）: {}", start, e))?;
     Ok((s, start + len as u64))
+}
+
+fn checked_path_bytes(total: u64, add: usize) -> Result<u64, String> {
+    let next = total
+        .checked_add(add as u64)
+        .ok_or_else(|| "容器目录路径总大小溢出".to_string())?;
+    if next > MAX_TOTAL_PATH_BYTES {
+        return Err(format!(
+            "容器目录路径总大小超过上限（{} 字节）",
+            MAX_TOTAL_PATH_BYTES
+        ));
+    }
+    Ok(next)
 }
 
 fn read_range(f: &mut File, at: u64, len: u64) -> Result<Vec<u8>, String> {
@@ -77,8 +91,7 @@ fn read_range(f: &mut File, at: u64, len: u64) -> Result<Vec<u8>, String> {
 
 /// 只解析目录（不读条目数据），内存只跟目录大小有关
 pub fn parse_header(f: &mut File) -> Result<Pkg, String> {
-    let mut scratch = Vec::new();
-    let (magic, mut at) = read_sized_string(f, &mut scratch, 0)?;
+    let (magic, mut at) = read_sized_string(f, 0)?;
     if !valid_magic(&magic) {
         return Err(format!("不认识的容器 magic: \"{}\"", magic));
     }
@@ -89,8 +102,10 @@ pub fn parse_header(f: &mut File) -> Result<Pkg, String> {
         return Err(format!("条目数异常: {}", count));
     }
     let mut entries = Vec::with_capacity(count as usize);
+    let mut path_bytes = 0u64;
     for _ in 0..count {
-        let (path, next) = read_sized_string(f, &mut scratch, at)?;
+        let (path, next) = read_sized_string(f, at)?;
+        path_bytes = checked_path_bytes(path_bytes, path.len())?;
         at = next;
         let tail = read_range(f, at, 8)?;
         let off = i32::from_le_bytes([tail[0], tail[1], tail[2], tail[3]]);
@@ -266,4 +281,37 @@ pub fn safe_join(base: &std::path::Path, rel: &str) -> Result<std::path::PathBuf
         out.push(seg);
     }
     Ok(out)
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path_budget_blocks_crafted_header() {
+        assert_eq!(checked_path_bytes(0, 10).unwrap(), 10);
+        assert!(checked_path_bytes(MAX_TOTAL_PATH_BYTES, 1).is_err());
+        assert!(checked_path_bytes(0, usize::MAX).is_err());
+    }
+
+    #[test]
+    fn parse_header_roundtrip_without_scratch_accumulation() {
+        let dir = std::env::temp_dir();
+        let name = format!("wempkg-pkg-test-{}.pkg", std::process::id());
+        let path = dir.join(name);
+        let paths = vec!["scene.json".to_string(), "materials/a.json".to_string()];
+        let mut w = Writer::create(path.to_str().unwrap(), MAGIC_MOBILE, &paths).unwrap();
+        for p in &paths {
+            w.append(p.as_bytes()).unwrap();
+        }
+        w.finish(&[paths[0].len() as u64, paths[1].len() as u64]).unwrap();
+        let mut f = File::open(&path).unwrap();
+        let pkg = parse_header(&mut f).unwrap();
+        assert_eq!(pkg.magic, MAGIC_MOBILE);
+        assert_eq!(pkg.entries.len(), 2);
+        assert_eq!(pkg.entries[0].path, paths[0]);
+        assert_eq!(pkg.entries[1].path, paths[1]);
+        let _ = std::fs::remove_file(&path);
+    }
 }

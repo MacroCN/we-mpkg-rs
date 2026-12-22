@@ -1655,6 +1655,29 @@ await testAsync('移除运行中任务：立刻从列表消失，但记录等停
   hub.stop();
 });
 
+await testAsync('同条目互斥：hidden 未停稳不能重试/重下，打包中也不能再开', async () => {
+  const d = deferredRunner();
+  const hub = dlhub.createHub({ runner: d.runner, file: path.join(tmp('hub6f'), 'state.json'), maxConcurrent: 3 });
+  const job = hub.add({ id: '8101' });
+  await sleepMs(10);
+  assert.throws(() => hub.add({ id: '8101' }), (e) => e.code === 'ITEM_BUSY', '运行中同条目不能再开');
+  hub.forget(job.id);
+  assert.throws(() => hub.retry(job.id), (e) => e.code === 'ITEM_BUSY', 'hidden 未停稳时不能重试');
+  d.calls[0].reject(new (require('../src/packjob').CancelledError)());
+  await waitUntil(() => hub.get(job.id) === null, 2000);
+  assert.strictEqual(hub.get(job.id), null);
+  // 打包阶段同样占着下载/输出目录：直到真正完成前都不能再开同条目任务
+  const job2 = hub.add({ id: '8102' });
+  await sleepMs(10);
+  job2.state = 'packing';
+  assert.throws(() => hub.add({ id: '8102' }), (e) => e.code === 'ITEM_BUSY', '打包中同条目不能再开');
+  d.calls[1].resolve({ result: { outFile: '/tmp/p.mpkg', size: 1, type: 'scene' } });
+  await waitUntil(() => job2.state === 'done', 2000);
+  const job3 = hub.add({ id: '8102' });
+  assert.ok(job3.id, '打包完成后才允许重新下');
+  hub.stop();
+});
+
 await testAsync('HTTP 接口：创建 / 列表 / 取消 / 文件', async () => {
   const http = require('http');
   const d = deferredRunner();
@@ -3475,6 +3498,37 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
     assert.throws(() => u.parseStableHtml(page('android-armv7-prebuilt-v1')), /不是应用版本/);
     // 页面结构变了（没有 og:url）也要明确报错，而不是拿空 tag 往下走
     assert.throws(() => u.parseStableHtml('<html></html>'), /没解析到版本号/);
+    // 加速镜像伪造/被替换成别的仓库的发布页时不能拿来当更新来源
+    const spoof = (content) => `<meta property="og:url" content="${content}">`;
+    for (const bad of [
+      'https://evil.example/MacroCN/we-mpkg-rs/releases/tag/v9.9.9',
+      'http://github.com/MacroCN/we-mpkg-rs/releases/tag/v9.9.9',
+      'https://github.com/other/we-mpkg-rs/releases/tag/v9.9.9',
+      'https://github.com/MacroCN/we-mpkg-rs/releases/tag/v9.9.9?x=1',
+      'https://github.com/MacroCN/we-mpkg-rs/releases/tag/v9.9.9#x',
+    ]) {
+      assert.throws(() => u.parseStableHtml(spoof(bad)), /不属于本仓库/, `必须拒绝：${bad}`);
+    }
+  });
+
+  test('releases.atom 解析：只认本仓库 ID、版本 tag 且链接落回本仓库发布页', () => {
+    const u = require('../src/update');
+    const entry = (id, href) => `<entry><id>tag:github.com,2008:Repository/${id}/v3.2.40</id>`
+      + `<link rel="alternate" href="${href}"/><updated>2026-12-24T00:00:00Z</updated></entry>`;
+    const ok = `https://github.com/MacroCN/we-mpkg-rs/releases/tag/v3.2.40`;
+    assert.strictEqual(u.parseFeedEntries(entry(u.REPO_ID, ok)).length, 1);
+    assert.strictEqual(u.parseFeedEntries(entry(u.REPO_ID, ok))[0].version, '3.2.40');
+    // 别的仓库 ID：哪怕链接/版本号装得一模一样也不能收
+    assert.throws(() => u.parseFeedEntries(entry('12345', ok)), /没有解析到版本/);
+    // 仓库 ID 对，但链接指向站外或同站别的仓库 / 带 query 的，也不收
+    for (const href of [
+      'https://evil.example/MacroCN/we-mpkg-rs/releases/tag/v3.2.40',
+      'https://github.com/other/we-mpkg-rs/releases/tag/v3.2.40',
+      'https://github.com/MacroCN/we-mpkg-rs/releases/tag/v3.2.40?x=1',
+      'https://github.com/MacroCN/we-mpkg-rs/releases/tag/android-node-prebuilt-v2',
+    ]) {
+      assert.throws(() => u.parseFeedEntries(entry(u.REPO_ID, href)), /没有解析到版本/, `必须拒绝：${href}`);
+    }
   });
 
   await testAsync('更新通道：beta 包选稳定通道只查正式版，不检测/不串用 beta 更新', async () => {
@@ -3482,8 +3536,8 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
     const u = require('../src/update');
     const orig = net.getText;
     const FEED_XML = `<?xml version="1.0" encoding="utf-8"?><feed xmlns="http://www.w3.org/2005/Atom">
-      <entry><id>tag:github.com,2008:Repository/1/v3.2.39-beta.10</id><link rel="alternate" href="https://github.com/MacroCN/we-mpkg-rs/releases/tag/v3.2.39-beta.10"/><updated>2026-12-22T00:00:00Z</updated><content type="html">beta notes</content></entry>
-      <entry><id>tag:github.com,2008:Repository/1/v3.2.38</id><link rel="alternate" href="https://github.com/MacroCN/we-mpkg-rs/releases/tag/v3.2.38"/><updated>2026-12-20T00:00:00Z</updated><content type="html">stable notes</content></entry>
+      <entry><id>tag:github.com,2008:Repository/${u.REPO_ID}/v3.2.39-beta.10</id><link rel="alternate" href="https://github.com/MacroCN/we-mpkg-rs/releases/tag/v3.2.39-beta.10"/><updated>2026-12-22T00:00:00Z</updated><content type="html">beta notes</content></entry>
+      <entry><id>tag:github.com,2008:Repository/${u.REPO_ID}/v3.2.38</id><link rel="alternate" href="https://github.com/MacroCN/we-mpkg-rs/releases/tag/v3.2.38"/><updated>2026-12-20T00:00:00Z</updated><content type="html">stable notes</content></entry>
     </feed>`;
     let feedCalls = 0;
     net.getText = async (url) => {
@@ -5811,6 +5865,7 @@ test('saveToken replace：换账号不继承旧账号名', () => {
       const mode = sha.slice(0, 2);
       if (mode === 'bb') { res.writeHead(404); res.end('nope'); return; }
       if (mode === 'dd') { res.writeHead(200, { 'Content-Length': 1024 }); return; }
+      if (mode === 'ee') { res.writeHead(200, { 'Content-Length': String(1024 * 1024 * 1024) }); res.end(); return; }
       if (mode === 'cc') {
         res.writeHead(200, { 'Content-Length': body.length });
         res.write(body.slice(0, 4096));
@@ -5853,6 +5908,12 @@ test('saveToken replace：换账号不继承旧账号名', () => {
       await assert.rejects(
         () => chunkfetch.fetchEncrypted({ depotID: 7, sha: 'dd'.repeat(20), server, idleTimeoutMs: 300 }),
         (e) => /Request timed out/.test(e.message),
+      );
+
+      // 畸形超大 Content-Length：绝不能按它预分配 Buffer，直接拒绝
+      await assert.rejects(
+        () => chunkfetch.fetchEncrypted({ depotID: 7, sha: 'ee'.repeat(20), server }),
+        (e) => /分块响应过大/.test(e.message),
       );
     } finally {
       srv.close();
@@ -7303,6 +7364,20 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     assert.notStrictEqual(visibleSignature(base), visibleSignature(snap({ progress: { percent: 13, speed: 3210000, eta: 300 } })));
     assert.notStrictEqual(visibleSignature(base), visibleSignature(snap({ state: 'packing', progress: { percent: 12, speed: 0, eta: 0 } })));
     assert.notStrictEqual(visibleSignature(base), visibleSignature(snap({ progress: { percent: 12, speed: 3210000, eta: 300 }, log: ['a', 'b'] })));
+    // 日志只保留最近 120 行：满 120 行后内容继续更新（条数不变）也必须触发推送
+    const full = Array.from({ length: 120 }, (_, i) => `line-${i}`);
+    const full2 = full.slice(0, 119).concat(['line-new']);
+    assert.notStrictEqual(
+      visibleSignature(snap({ progress: { percent: 12, speed: 3210000, eta: 300 }, log: full })),
+      visibleSignature(snap({ progress: { percent: 12, speed: 3210000, eta: 300 }, log: full2 })),
+      '日志满 120 行后内容变化也要推送',
+    );
+    // 暂停状态在顶层字段上
+    assert.notStrictEqual(
+      visibleSignature(snap({ paused: true, log: ['a'] })),
+      visibleSignature(snap({ paused: false, log: ['a'] })),
+      '暂停状态变化必须推送',
+    );
   });
 
   await testAsync('解码线程直写磁盘：校验长度/sha 后自己写，明文不回主线程', async () => {

@@ -123,6 +123,11 @@ public class MpkgProvider extends ContentProvider {
             } catch (java.io.IOException ignored) { }
         }
         if (!inside) throw new FileNotFoundException("不在允许的目录内: " + f);
+        // 即便目录在允许范围内，也只开放导出产物的扩展名白名单；目录里别的文件不归 provider 暴露
+        String name = f.getName().toLowerCase(java.util.Locale.ROOT);
+        if (!name.endsWith(".mpkg") && !name.endsWith(".zip") && !name.endsWith(".txt")) {
+            throw new FileNotFoundException("不支持的文件类型: " + f.getName());
+        }
         if (!f.isFile()) throw new FileNotFoundException(uri.toString());
         return f;
     }
