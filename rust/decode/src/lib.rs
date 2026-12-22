@@ -27,10 +27,16 @@ fn lzma_decode_impl(data: &[u8], expected_size: usize) -> Result<Vec<u8>, String
     }
     let mut reader = lzma_rust2::LzmaReader::new_mem_limit(data, LZMA_MEM_LIMIT_KIB, None)
         .map_err(|e| format!("LZMA: 初始化失败: {e}"))?;
+    // 最多读到 expected_size + 1：多出来的那一个字节专门用来发现「解压炸弹」（实际比声明长），
+    // 不给恶意块把内存撑爆的机会。
     let mut out = Vec::with_capacity(expected_size);
-    reader
+    (&mut reader)
+        .take(expected_size as u64 + 1)
         .read_to_end(&mut out)
         .map_err(|e| format!("LZMA: 解码失败: {e}"))?;
+    if out.len() > expected_size {
+        return Err(format!("LZMA: 解压长度超限（声明 {expected_size}）"));
+    }
     if out.len() != expected_size {
         return Err(format!(
             "LZMA: 解压长度不符（期望 {expected_size}，实际 {}）",
@@ -52,9 +58,13 @@ fn zstd_decode_impl(data: &[u8], expected_size: usize) -> Result<Vec<u8>, String
     let mut decoder = ruzstd::streaming_decoder::StreamingDecoder::new(data)
         .map_err(|e| format!("Zstd: 初始化失败: {e}"))?;
     let mut out = Vec::with_capacity(expected_size);
-    decoder
+    (&mut decoder)
+        .take(expected_size as u64 + 1)
         .read_to_end(&mut out)
         .map_err(|e| format!("Zstd: 解码失败: {e}"))?;
+    if out.len() > expected_size {
+        return Err(format!("Zstd: 解压长度超限（声明 {expected_size}）"));
+    }
     if out.len() != expected_size {
         return Err(format!(
             "Zstd: 解压长度不符（期望 {expected_size}，实际 {}）",

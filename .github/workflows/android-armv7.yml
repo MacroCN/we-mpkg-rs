@@ -239,7 +239,7 @@ jobs:
             --out "dist/we-mpkg-rs-android-armv7-${VERSION}.apk" "$APK"
           # 装机前先把 ABI 和原生库点名一遍，少一个都在这报错
           unzip -l "dist/we-mpkg-rs-android-armv7-${VERSION}.apk" | grep -E "lib/${ABI}/" 
-          for lib in libnode.so libc++_shared.so libffmpeg.so librusttex.so libwempkg-node.so; do
+          for lib in libnode.so libc++_shared.so libffmpeg.so librusttex.so librustdecode.so libwempkg-node.so; do
             unzip -l "dist/we-mpkg-rs-android-armv7-${VERSION}.apk" | grep -q "lib/${ABI}/${lib}" \
               || { echo "::error::APK 缺少 lib/${ABI}/${lib}"; exit 1; }
           done

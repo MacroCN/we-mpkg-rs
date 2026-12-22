@@ -6212,6 +6212,15 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     const out = await require('../src/vzip').unzipVzipAsync(frame);
     assert.strictEqual(Buffer.compare(out, raw), 0, '线程池解出来的内容不一致');
     assert.ok(pool.snapshot().ok > before, '这一块应当由线程池解（没有走线程池说明线程白起了）');
+    // VZip 各路解码次数（native / wasm / JS）必须从线程回传到主线程：线程里那本账主线程看不到，
+    // 不回传的话周期日志永远显示不出 native 有没有生效（上一版就漏了这条链路）。
+    // 注意上面 unzipVzipAsync 也在线程里解一块，所以从下一次解码之前重新取基准。
+    const lzBefore = pool.snapshot().lzma;
+    await pool.decodeChunk(frame, null, '');
+    await pool.decodeChunk(frame, null, '');
+    const lzAfter = pool.snapshot().lzma;
+    const gained = (lzAfter.native - lzBefore.native) + (lzAfter.wasm - lzBefore.wasm) + (lzAfter.js - lzBefore.js);
+    assert.strictEqual(gained, 2, `两块 VZip 应当恰好记 2 次解码（native+wasm+JS），实际 ${gained}`);
   });
 
   await testAsync('解码线程会把 tid 报上来：CPU 日志能把它标成 decode（与磁盘池区分）', async () => {

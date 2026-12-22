@@ -40,7 +40,9 @@ function defaultWorkers() {
   return Math.max(2, Math.min(3, Math.floor(cores / 2)));
 }
 
-const stats = { ok: 0, fail: 0, timeout: 0, spawnError: null, workers: 0, want: 0, workerHeapMb: 0, workerScav: 0, workerMark: 0 };
+const stats = { ok: 0, fail: 0, timeout: 0, spawnError: null, workers: 0, want: 0, workerHeapMb: 0, workerScav: 0, workerMark: 0,
+  // VZip 各路解码次数（native Rust addon / wasm / 内置 JS）：线程回执里带的是线程内累计值，这里按线程求增量汇总
+  lzma: { native: 0, wasm: 0, js: 0 } };
 
 let shuttingDown = false; // 主动终止（进程退出/测试清理）时不要报错
 let started = false;      // 是否已经尝试过起线程
@@ -131,7 +133,7 @@ function spawnOne(Worker) {
     // CPU 日志里就会漏标，看起来像「有一堆不明 worker 在烧核」。
     const before = taskTids();
     const w = new Worker(WORKER_FILE);
-    const slot = { w, busy: false, job: null, queue: [], done: 0, pending: new Map() };
+    const slot = { w, busy: false, job: null, queue: [], done: 0, pending: new Map(), lzSeen: { native: 0, wasm: 0, js: 0 } };
     setTimeout(() => {
       for (const tid of taskTids()) if (!before.has(tid)) decodeTids.add(Number(tid));
     }, 300).unref?.();
@@ -298,6 +300,17 @@ function wrapBuf(v) {
   try { return Buffer.from(v.buffer, v.byteOffset || 0, v.byteLength); } catch { return Buffer.from(v); }
 }
 
+/** 线程回执里的 VZip 解码计数是线程内累计值：按线程与上一条回执求差，累加进全局 */
+function addLz(slot, lz) {
+  if (!lz || typeof lz !== 'object') return;
+  const prev = slot.lzSeen || { native: 0, wasm: 0, js: 0 };
+  const cur = { native: Number(lz.native) || 0, wasm: Number(lz.wasm) || 0, js: Number(lz.js) || 0 };
+  if (cur.native > prev.native) stats.lzma.native += cur.native - prev.native;
+  if (cur.wasm > prev.wasm) stats.lzma.wasm += cur.wasm - prev.wasm;
+  if (cur.js > prev.js) stats.lzma.js += cur.js - prev.js;
+  slot.lzSeen = cur;
+}
+
 /**
  * @param {any} slot
  * @param {WorkerReply} m
@@ -317,6 +330,7 @@ function onMessage(slot, m) {
     slot.pending.delete(m.id);
     if (m.type === 'done') {
       stats.ok += 1;
+      addLz(slot, m.lz);
       if (m.wheap) stats.workerHeapMb = Number(m.wheap) || 0;
       if (m.wgc) {
         stats.workerScav += Number(m.wgc.scav) || 0;
@@ -360,6 +374,7 @@ function onMessage(slot, m) {
 
   if (m.type === 'done') {
     stats.ok += 1;
+    addLz(slot, m.lz);
     if (m.wheap) stats.workerHeapMb = Number(m.wheap) || 0;
     if (m.wgc) {
       stats.workerScav += Number(m.wgc.scav) || 0;
@@ -550,6 +565,7 @@ function takeWorkerGc() {
 function snapshot() {
   return {
     ...stats,
+    lzma: { ...stats.lzma },
     perThread: workers.map((w) => w.done),
     queued: workers.reduce((n, w) => n + w.queue.length, 0),
     fetching: workers.reduce((n, w) => n + w.pending.size, 0),

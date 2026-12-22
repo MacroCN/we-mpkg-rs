@@ -1001,6 +1001,19 @@ function poolOk() {
   } catch { return 0; }
 }
 
+/** 解码线程的 VZip 各路解码次数（native / wasm / JS），同样是窗口内增量 */
+let poolLzSeen = { native: 0, wasm: 0, js: 0 };
+function poolLz() {
+  try {
+    /** @type {any} */
+    const l = require('./decodepool').snapshot().lzma;
+    const cur = { native: Number(l && l.native) || 0, wasm: Number(l && l.wasm) || 0, js: Number(l && l.js) || 0 };
+    const d = { native: cur.native - poolLzSeen.native, wasm: cur.wasm - poolLzSeen.wasm, js: cur.js - poolLzSeen.js };
+    poolLzSeen = cur;
+    return { native: Math.max(0, d.native), wasm: Math.max(0, d.wasm), js: Math.max(0, d.js) };
+  } catch { return { native: 0, wasm: 0, js: 0 }; }
+}
+
 /**
  * 主线程开销分项：主线程账只有总额时，优化全靠猜；这里把收包拷贝/线程收发/
  * 落盘/断点保存/进度推送拆成 ms/MB。没有采样的项不打印（避免一屏全 0.0）。
@@ -1090,7 +1103,11 @@ function noteDecode(bytes, ms, stages = {}) {
         + (fetchWorkerNotContainer ? `；${fetchWorkerNotContainer} 块不是 VZip/VZstd，走主线程` : '')
       : '')
     + (fmtStats.vzip
-      ? `\n  VZip 解码：解码线程 ${poolOk()} 块 / 主线程 wasm ${lzmaStats.wasmChunks} 块 / 主线程 JS ${lzmaStats.jsChunks} 块`
+      ? (() => {
+        const wl = poolLz();
+        return `\n  VZip 解码：解码线程 ${poolOk()} 块（native ${wl.native} / wasm ${wl.wasm} / JS ${wl.js}）`
+          + ` / 主线程 native ${lzmaStats.nativeChunks} 块 / wasm ${lzmaStats.wasmChunks} 块 / JS ${lzmaStats.jsChunks} 块`;
+      })()
         + (() => {
           try {
             const s2 = require('./decodepool').snapshot();
@@ -1161,6 +1178,7 @@ function resetDecStats(atMs) {
   fmtStats.vzstd = 0;
   fmtStats.vzip = 0;
   fmtStats.other = 0;
+  lzmaStats.nativeChunks = 0;
   lzmaStats.wasmChunks = 0;
   lzmaStats.jsChunks = 0;
   resetPaceWindow(now);

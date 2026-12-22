@@ -16,7 +16,9 @@
  *   3. LD_LIBRARY_PATH 里的每个目录
  *
  * 每个目录里先找 librustdecode.so，再找 librustdecode.node。
- * 加载方式：先试 require（对 .node 扩展名），再试 process.dlopen（对 .so 扩展名）。
+ * 加载方式按扩展名分派：.node 走 require；.so 走 process.dlopen。
+ * 不能对 .so 先 require：require 不认 .so 扩展名，会把它当 JS 源码读一遍再抛 SyntaxError
+ *（4 MB 的 ELF 白读一遍，还把 lastError 污染成看不懂的语法错误）。
  */
 
 const fs = require('fs');
@@ -47,24 +49,28 @@ function androidNativeDirs() {
   return dirs;
 }
 
-/** 逐个候选路径试加载；返回可用的 addon 模块，否则 null */
+/** addon 模块形状（含有解压函数才算加载成功） */
+function usable(m) {
+  return !!(m && (typeof m.lzmaDecompress === 'function' || typeof m.zstdDecompress === 'function'));
+}
+
+/** 单个候选路径试加载；返回可用的 addon 模块，否则 null（lastError 留作诊断） */
 function tryLoad(p) {
-  // 方式 1：require（对 .node 扩展名有效；标准 Node 也认 .node 是 native addon）
-  try {
-    const m = require(p);
-    if (m && (typeof m.lzmaDecompress === 'function' || typeof m.zstdDecompress === 'function')) {
-      return m;
+  if (/\.node$/i.test(p)) {
+    // .node：标准 Node 原生扩展，require 即可
+    try {
+      const m = require(p);
+      if (usable(m)) return m;
+    } catch (e) {
+      lastError = e;
     }
-  } catch (e) {
-    lastError = e;
+    return null;
   }
-  // 方式 2：process.dlopen（对 .so 扩展名有效；require 会因扩展名拒绝 .so）
+  // .so：require 会把 ELF 当 JS 读（抛 SyntaxError），直接走 process.dlopen
   try {
     const m = { exports: {} };
     process.dlopen(m, p);
-    if (m.exports && (typeof m.exports.lzmaDecompress === 'function' || typeof m.exports.zstdDecompress === 'function')) {
-      return m.exports;
-    }
+    if (usable(m.exports)) return m.exports;
   } catch (e) {
     lastError = e;
   }

@@ -10,16 +10,27 @@ license = "MIT"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-# N-API 绑定：napi4 是 Node 10+ 都支持的最低稳定 ABI，nodejs-mobile 18 兼容。
-# dyn-symbols：Android 上 addon 不链接 libnode、运行时动态解析符号，正是所需；
-# 宿主上同样合法（只是把符号解析从链接期挪到运行时）。
-napi = { version = "2", features = ["dyn-symbols"] }
 napi-derive = "2"
 # 纯 Rust LZMA，lzma-wasm 的底层就是它（hasenbanck/lzma-rust2）。
 # 只开 std（解码），不开 encoder/lzip/xz/optimization：第一版走 100% safe Rust，交叉编译最稳。
 lzma-rust2 = { version = "0.27", default-features = false, features = ["std"] }
 # 纯 Rust zstd 解码，避免 C 依赖（zstd-sys）在 Android 交叉编译时的 cmake/cc 复杂度。
 ruzstd = "0.7"
+
+# N-API 绑定分平台选符号解析方式（见 src/lib.rs 顶部与 build.rs）：
+#
+# - Android 不能开 dyn-symbols。napi-sys 的 dyn-symbols 用 dlopen(NULL) 取符号，
+#   而 bionic 的 dlopen(NULL) 得到的句柄只搜 default namespace、还跳过 RTLD_LOCAL 库；
+#   libnode.so 是 System.loadLibrary 加载在 classloader namespace 里的 RTLD_LOCAL 库，
+#   符号一个都找不到（实测：napi_register_module_v1 里 panic「Node-API symbol has not
+#   been loaded」→ panic in a function that cannot unwind → 进程 abort，下载一开就闪退）。
+#   改成 DT_NEEDED libnode.so（build.rs 传 -lnode），由动态链接器在加载时直接解析 napi_*。
+# - 宿主编译（cargo test / 桌面）开 dyn-symbols：测试机上没有 libnode，也能链接并跑单测。
+[target.'cfg(target_os = "android")'.dependencies]
+napi = { version = "2", default-features = false, features = ["napi3", "compat-mode"] }
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+napi = { version = "2", features = ["dyn-symbols"] }
 
 [profile.release]
 opt-level = 3
