@@ -30,7 +30,8 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  ANDROID_NDK_VERSION: '26.1.10909125'
+  # NDK r29（29.0.14206865，stable 通道最新一版）：与 android-armv7.yml 统一
+  ANDROID_NDK_VERSION: '29.0.14206865'
   ANDROID_BUILD_TOOLS: '37.0.0'
 
 jobs:
@@ -181,6 +182,12 @@ jobs:
           workspaces: rust/tex-cli
           shared-key: tex-cli-android-arm64
 
+      - name: Cache cargo (rust-decode)
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust/decode
+          shared-key: rust-decode-android-arm64
+
       - name: Build rust-tex (android arm64)
         run: |
           rustup target add aarch64-linux-android
@@ -193,14 +200,36 @@ jobs:
           export RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-z,common-page-size=16384"
           cargo build --release --target aarch64-linux-android --manifest-path rust/tex-cli/Cargo.toml
           cp rust/tex-cli/target/aarch64-linux-android/release/rust-tex bin/rust-tex
-          # 安卓禁止 exec 应用数据目录里的文件：可执行文件必须以 .so 形态进 nativeLibraryDir
+          # 纹理引擎现在是 N-API addon（librusttex.so 真共享库，dlopen 加载），
+          # 不再是「可执行文件改名 .so」：进 nativeLibraryDir，与 librustdecode 同一条加载路径
           mkdir -p android/app/src/main/jniLibs/arm64-v8a
-          cp rust/tex-cli/target/aarch64-linux-android/release/rust-tex android/app/src/main/jniLibs/arm64-v8a/librusttex.so
-          file bin/rust-tex
-          ls -lh bin/rust-tex
+          cp rust/tex-cli/target/aarch64-linux-android/release/librusttex.so android/app/src/main/jniLibs/arm64-v8a/librusttex.so
+          file bin/rust-tex android/app/src/main/jniLibs/arm64-v8a/librusttex.so
+          ls -lh bin/rust-tex android/app/src/main/jniLibs/arm64-v8a/librusttex.so
+
+      - name: Build rust-decode addon (android arm64)
+        run: |
+          TOOLCHAIN="$ANDROID_HOME/ndk/${ANDROID_NDK_VERSION}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TOOLCHAIN/aarch64-linux-android24-clang"
+          export CC_aarch64_linux_android="$TOOLCHAIN/aarch64-linux-android24-clang"
+          export AR_aarch64_linux_android="$TOOLCHAIN/llvm-ar"
+          # 与 librusttex.so 同样的 16 KB 页对齐要求（Android 16 arm64）
+          # --cfg aes_armv8：aes crate 0.8 在 aarch64 上默认走纯软实现，只有显式开这个 cfg
+          # 才会编入 ARMv8 AES intrinsics（运行时用 getauxval 检测 aes，没有就回落软实现）。
+          # 不能改用 .cargo/config.toml 的 target rustflags：那会覆盖这里的 RUSTFLAGS 丢掉页对齐。
+          export RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-z,common-page-size=16384 --cfg aes_armv8"
+          cargo build --release --target aarch64-linux-android --manifest-path rust/decode/Cargo.toml
+          mkdir -p android/app/src/main/jniLibs/arm64-v8a
+          cp rust/decode/target/aarch64-linux-android/release/libwempkg_decode.so \
+            android/app/src/main/jniLibs/arm64-v8a/librustdecode.so
+          file android/app/src/main/jniLibs/arm64-v8a/librustdecode.so
+          ls -lh android/app/src/main/jniLibs/arm64-v8a/librustdecode.so
 
       - name: Rust unit tests
         run: cargo test --manifest-path rust/tex-cli/Cargo.toml
+
+      - name: Rust unit tests (decode)
+        run: cargo test --manifest-path rust/decode/Cargo.toml
 
       # 上面的 bin/rust-tex 是 Android arm64 产物，不能在 ubuntu runner 上执行；
       # 而 npm test 的纹理/容器用例需要宿主编译的同一版引擎。这里补编宿主编译，
@@ -209,6 +238,7 @@ jobs:
         run: |
           cargo build --release --manifest-path rust/tex-cli/Cargo.toml
           test -x rust/tex-cli/target/release/rust-tex
+          test -f rust/tex-cli/target/release/librusttex.so
           echo "WE_RUST_TEX=$GITHUB_WORKSPACE/rust/tex-cli/target/release/rust-tex" >> "$GITHUB_ENV"
           rust/tex-cli/target/release/rust-tex version
 

@@ -39,6 +39,12 @@ type WorkerReply = {
   kind?: 'vzip' | 'vzstd' | 'zip' | '';
   isVzip?: boolean;
   sha1?: string;
+  /** VZip 各路解码次数（线程内累计快照：native Rust addon / wasm / JS） */
+  lz?: { native?: number; wasm?: number; js?: number } | null;
+  /** VZstd 各路解码次数（线程内累计快照：native Rust addon / zstddec wasm） */
+  zs?: { native?: number; wasm?: number } | null;
+  /** 分块解密与 sha1 的 native / JS 计数（线程内累计快照） */
+  cs?: { dNative?: number; dJs?: number; sNative?: number; sJs?: number } | null;
   /** 密文那块缓冲的副本（线程用完还回来，主线程还收包池） */
   recycle?: any;
   /** 线程里已经写完盘：只回凭据，不带明文 */

@@ -26,12 +26,75 @@ const { execFileSync, execFile } = require('child_process');
 const EXE = process.platform === 'win32' ? 'rust-tex.exe' : 'rust-tex';
 const MIN_VERSION = 3;
 
-let probe; // undefined = 未探测；null = 没有；string = 路径
+let probe; // undefined = 未探测；null = 没有；string = 路径（addon 或 CLI）
 /** 本次运行实际走 Rust 的次数（给「纹理加速引擎」状态显示用） */
 const stats = { dxt: 0, lz4: 0, tex: 0, png: 0, jpeg: 0, pkg: 0 };
 let binVersion = null;
 let lastError = null;
 let attempts = [];
+
+// ---- N-API addon（librusttex.so）：首选路径 ----
+// 直接 dlopen 调 Rust 函数，省掉每次 spawn + 临时文件；探测顺序与 librustdecode 一致
+// （WEM_NATIVE_LIB_DIR → /proc/self/maps 反查 libnode 目录 → LD_LIBRARY_PATH）。
+// 必须主线程先 dlopen：napi-rs 2.x 第一个注册的 env 若是 worker，worker 退出会段错误。
+const IN_MAIN_THREAD = (() => {
+  try { return require('worker_threads').isMainThread; } catch { return true; }
+})();
+const MAIN_READY_ENV = 'WEM_TEX_MAIN_READY';
+let addonMod = null;
+let addonPath = null;
+let addonTried = false;
+let addonLastError = null;
+
+function addonFile() {
+  if (process.platform === 'win32') return 'rusttex.dll';
+  if (process.platform === 'darwin') return 'librusttex.dylib';
+  return 'librusttex.so';
+}
+
+function addonCandidates() {
+  const out = [];
+  for (const dir of androidNativeDirs()) out.push(path.join(dir, 'librusttex.so'));
+  out.push(path.join(__dirname, '..', 'rust', 'tex-cli', 'target', 'release', addonFile()));
+  out.push(path.join(__dirname, '..', '.cache', 'toolchain', 'lib', addonFile()));
+  return out;
+}
+
+function usableAddon(m) {
+  return !!(m && typeof m.dxtDecode === 'function' && typeof m.texConvert === 'function'
+    && typeof m.pkgList === 'function' && typeof m.lz4Compress === 'function');
+}
+
+/** 返回已加载的 addon 模块；不可用返回 null（结果缓存，主线程先加载并写 env 给 worker） */
+function ensureAddon() {
+  if (addonMod) return addonMod;
+  if (addonTried) return null;
+  if (!IN_MAIN_THREAD && process.env[MAIN_READY_ENV] !== '1') {
+    addonLastError = new Error('主线程尚未加载 rusttex addon（worker 不抢先注册 N-API env）');
+    return null;
+  }
+  addonTried = true;
+  for (const p of addonCandidates()) {
+    let exists = false;
+    try { exists = fs.existsSync(p); } catch { /* ignore */ }
+    if (!exists) continue;
+    try {
+      const m = { exports: {} };
+      process.dlopen(m, p);
+      if (usableAddon(m.exports)) {
+        addonMod = m.exports;
+        addonPath = p;
+        if (IN_MAIN_THREAD) process.env[MAIN_READY_ENV] = '1';
+        return addonMod;
+      }
+      addonLastError = new Error(`addon 导出不完整: ${p}`);
+    } catch (e) {
+      addonLastError = e;
+    }
+  }
+  if (IN_MAIN_THREAD) process.env[MAIN_READY_ENV] = '0';
+  return null;
+}
 
 /**
  * 安卓的原生库目录：优先用 JNI 传的 WEM_NATIVE_LIB_DIR，没有就从 /proc/self/maps 里
@@ -104,11 +167,17 @@ function usable(file) {
   }
 }
 
-/** 返回可用的 rust-tex 路径，没有就 null（结果缓存） */
+/** 返回可用的 rust-tex 路径（addon 优先，其次 CLI），没有就 null（结果缓存） */
 function locate() {
   if (probe !== undefined) return probe;
   probe = null;
   attempts = [];
+  const a = ensureAddon();
+  if (a) {
+    probe = addonPath;
+    try { binVersion = a.addonVersion ? a.addonVersion() : '3.0.0'; } catch { binVersion = '3.0.0'; }
+    return probe;
+  }
   for (const file of candidates()) {
     if (usable(file)) { probe = file; break; }
   }
@@ -142,6 +211,7 @@ function info() {
   return {
     enabled: !!bin,
     engine: bin ? 'Rust' : 'JS',
+    mode: bin ? (addonMod ? 'addon' : 'cli') : null,
     path: bin || null,
     version: bin ? binVersion : null,
     error: bin ? null : lastError,
@@ -266,6 +336,14 @@ function scratch(name) {
  * 目录表在 Rust 侧解析/生成，条目数据按需 seek，不整包读进内存。
  */
 function pkgList(file) {
+  const a = ensureAddon();
+  if (a) {
+    try {
+      const info = a.pkgList(file);
+      stats.pkg++;
+      return { magic: info.magic, entryCount: info.entryCount, dataStart: info.dataStart, entries: info.entries };
+    } catch (e) { throw engineError('pkg-list', e); }
+  }
   const bin = requireEngine();
   // 大工程的 --entries 目录表可能有几十万条，1MB 的默认 stdout 上限会直接
   // 让 pkg-list / pkg-pack 以 "maxBuffer exceeded" 失败。这里按元数据留足空间。
@@ -276,6 +354,14 @@ function pkgList(file) {
 
 /** 目录 -> 容器文件（流式写；返回写入的条目表） */
 function pkgPack(dir, outFile, opts = {}) {
+  const a = ensureAddon();
+  if (a) {
+    try {
+      const info = a.pkgPack(dir, outFile, opts.magic || 'PKGM0020');
+      stats.pkg++;
+      return { magic: info.magic, entries: info.list || [], size: fs.statSync(outFile).size, dataBytes: info.dataBytes };
+    } catch (e) { throw engineError('pkg-pack', e); }
+  }
   const bin = requireEngine();
   const args = ['pkg-pack', dir, outFile, '--magic', opts.magic || 'PKGM0020', '--entries'];
   const info = run(bin, args, opts.timeout || 300000, opts.maxBuffer || 128 * 1024 * 1024);
@@ -285,6 +371,20 @@ function pkgPack(dir, outFile, opts = {}) {
 
 /** 容器文件 -> 目录（逐条落盘，路径做 .. 校验） */
 function pkgExtract(file, outDir) {
+  const a = ensureAddon();
+  if (a) {
+    try {
+      const list = pkgList(file); // 与 CLI 路径一致：pkg 计数 +1
+      const info = a.pkgExtract(file, outDir);
+      stats.pkg++;
+      return {
+        magic: info.magic,
+        entryCount: list.entryCount,
+        outDir,
+        files: list.entries.map((e) => ({ path: e.path, dest: path.join(outDir, e.path), size: e.length })),
+      };
+    } catch (e) { throw engineError('pkg-extract', e); }
+  }
   const bin = requireEngine();
   const list = pkgList(file);
   const info = run(bin, ['pkg-extract', file, outDir], 300000, 16 * 1024 * 1024);
@@ -308,6 +408,20 @@ function pkgExtract(file, outDir) {
  * 计数与同步版一致：pkg-list 与 pkg-extract 各 +1。
  */
 async function pkgExtractAsync(file, outDir) {
+  const a = ensureAddon();
+  if (a) {
+    try {
+      // libuv 线程池里跑，不阻塞主线程事件循环
+      const info = await a.pkgExtractAsync(file, outDir);
+      stats.pkg += 2; // 与 CLI 路径的 pkg-list + pkg-extract 计数口径一致
+      return {
+        magic: info.magic,
+        entryCount: info.entryCount,
+        outDir,
+        files: (info.entries || []).map((e) => ({ path: e.path, dest: path.join(outDir, e.path), size: e.length })),
+      };
+    } catch (e) { throw engineError('pkg-extract', e); }
+  }
   const bin = requireEngine();
   const list = await runAsync(bin, ['pkg-list', file], 120000, 128 * 1024 * 1024);
   stats.pkg++;
@@ -323,6 +437,14 @@ async function pkgExtractAsync(file, outDir) {
 
 /** 读容器里的一条数据（按索引或路径），返回 Buffer */
 function pkgRead(file, ref) {
+  const a = ensureAddon();
+  if (a) {
+    try {
+      const out = typeof ref === 'number' ? a.pkgReadIndex(file, ref) : a.pkgReadPath(file, String(ref));
+      stats.pkg++;
+      return Buffer.from(out);
+    } catch (e) { throw engineError('读取容器条目', e); }
+  }
   const bin = requireEngine();
   const outFile = scratch('pkg-read.bin');
   if (!outFile) throw new Error('临时目录创建失败（无法启动 rust-tex 容器读取）');
@@ -342,6 +464,15 @@ function pkgRead(file, ref) {
 
 /** 整包转换：逐条 tex 走 Rust 转换，其余原样，输出新容器（magic 可换） */
 function pkgConvert(inFile, outFile, opts = {}) {
+  const a = ensureAddon();
+  if (a) {
+    try {
+      const info = a.pkgConvert(inFile, outFile, opts.magic || 'PKGM0020',
+        Number(opts.scale) || 1, !!(opts.framesTail), !!opts.keepOnTexError);
+      stats.pkg++;
+      return info;
+    } catch (e) { throw engineError('pkg-convert', e); }
+  }
   const bin = requireEngine();
   const args = ['pkg-convert', inFile, outFile, '--magic', opts.magic || 'PKGM0020'];
   if (opts.scale && opts.scale !== 1) args.push('--scale', String(opts.scale));
@@ -354,6 +485,14 @@ function pkgConvert(inFile, outFile, opts = {}) {
 
 /** DXT 块解码 -> RGBA8；失败返回 null（调用方转成明确错误） */
 function dxtDecode(buf, fmtName, width, height) {
+  const a = ensureAddon();
+  if (a) {
+    try {
+      const out = a.dxtDecode(buf, fmtName, width, height);
+      stats.dxt++;
+      return Buffer.from(out);
+    } catch (e) { throw engineError('调用', e); }
+  }
   const bin = requireEngine();
   const inFile = scratch('dxt.bin');
   const outFile = scratch('dxt.rgba');
@@ -371,6 +510,14 @@ function dxtDecode(buf, fmtName, width, height) {
 }
 
 function lz4Compress(buf) {
+  const a = ensureAddon();
+  if (a) {
+    try {
+      const out = a.lz4Compress(buf);
+      stats.lz4++;
+      return Buffer.from(out);
+    } catch (e) { throw engineError('lz4-compress', e); }
+  }
   const bin = requireEngine();
   // 流式：stdin 传原始数据、stdout 收压缩结果，省掉一次写盘 + 一次读盘
   const r = require('child_process').spawnSync(bin, ['lz4-compress', '-', '-'], {
@@ -393,6 +540,14 @@ function lz4Compress(buf) {
 }
 
 function lz4Decompress(buf, expectedSize) {
+  const a = ensureAddon();
+  if (a) {
+    try {
+      const out = a.lz4Decompress(buf, expectedSize);
+      stats.lz4++;
+      return Buffer.from(out);
+    } catch (e) { throw engineError('调用', e); }
+  }
   const bin = requireEngine();
   const inFile = scratch('lz4-c.bin');
   const outFile = scratch('lz4-d.bin');
@@ -415,6 +570,20 @@ function lz4Decompress(buf, expectedSize) {
  * 尺寸由调用方从 IHDR 读出后传进来，只用来校验输出长度。
  */
 function pngDecode(buf, width, height) {
+  const need0 = width * height * 4;
+  if (!(need0 > 0) || need0 > 512 * 1024 * 1024) return null;
+  const a = ensureAddon();
+  if (a) {
+    try {
+      const out = a.pngDecode(buf, width, height);
+      if (out.length !== need0) throw engineError('png-decode', `输出长度 ${out.length} != 期望 ${need0}`);
+      stats.png++;
+      return Buffer.from(out);
+    } catch (e) {
+      if (e && e.message && e.message.startsWith('rust-tex')) throw e;
+      throw engineError('png-decode', e);
+    }
+  }
   const bin = requireEngine();
   const need = width * height * 4;
   if (!(need > 0) || need > 512 * 1024 * 1024) return null;
@@ -445,6 +614,22 @@ function pngDecode(buf, width, height) {
  * 尺寸在 Rust 侧算，JSON 从 stderr 取（stdout 只放像素）。
  */
 function jpegDecode(buf) {
+  const a = ensureAddon();
+  if (a) {
+    try {
+      const r = a.jpegDecode(buf);
+      if (!(r && r.width > 0 && r.height > 0)) throw engineError('jpeg-decode', '缺少尺寸信息');
+      const data = Buffer.from(r.data);
+      if (data.length !== r.width * r.height * 4) {
+        throw engineError('jpeg-decode', `输出长度 ${data.length} != 期望 ${r.width * r.height * 4}`);
+      }
+      stats.jpeg++;
+      return { width: r.width, height: r.height, data };
+    } catch (e) {
+      if (e && e.message && e.message.startsWith('rust-tex')) throw e;
+      throw engineError('jpeg-decode', e);
+    }
+  }
   const bin = requireEngine();
   try {
     const r = require('child_process').spawnSync(bin, ['jpeg-decode', '-', '-'], {
@@ -481,6 +666,20 @@ function jpegDecode(buf) {
  * scale 由调用方按整包统一倍率算好传进来，保持 JS 侧单一事实来源。
  */
 function texConvert(buf, scale, framesTail) {
+  const a = ensureAddon();
+  if (a) {
+    try {
+      const r = a.texConvert(buf, Number(scale), !!framesTail);
+      stats.tex++;
+      return {
+        bytes: Buffer.from(r.bytes),
+        width: r.width,
+        height: r.height,
+        downsampled: r.downsampled === true,
+        verified: r.verified === true,
+      };
+    } catch (e) { throw engineError('调用', e); }
+  }
   const bin = requireEngine();
   const inFile = scratch('tex-in.tex');
   const outFile = scratch('tex-out.tex');
@@ -496,6 +695,7 @@ function texConvert(buf, scale, framesTail) {
       width: r.width,
       height: r.height,
       downsampled: r.downsampled === true,
+      verified: r.verified === true,
     };
   } catch (e) {
     throw engineError('调用', e);
@@ -511,8 +711,23 @@ function texConvert(buf, scale, framesTail) {
  * 返回与 jobs 等长的数组，每项 {ok, width, height, downsampled, error}。
  */
 function texConvertBatch(jobs, opts = {}) {
-  const bin = requireEngine();
   if (!jobs || !jobs.length) return [];
+  const a = ensureAddon();
+  if (a) {
+    try {
+      const scales = jobs.map((j) => Number(j.scale));
+      const frames = jobs.map((j) => !!j.framesTail);
+      const ins = jobs.map((j) => String(j.inPath));
+      const outs = jobs.map((j) => String(j.outPath));
+      const arr = a.texConvertBatch(scales, frames, ins, outs, opts.threads ? Number(opts.threads) : 0);
+      stats.tex += jobs.length;
+      return arr.map((rec) => (rec && rec.ok === true
+        ? { ok: true, verified: rec.verified === true, width: rec.width, height: rec.height,
+          downsampled: rec.downsampled === true, outBytes: rec.outBytes }
+        : { ok: false, error: (rec && rec.error) || '无输出' }));
+    } catch (e) { throw engineError('tex-batch', e); }
+  }
+  const bin = requireEngine();
   const jobFile = scratch('tex-batch.job');
   if (!jobFile) throw engineError('tex-batch', '无法创建临时目录');
   const chunks = [];
@@ -560,6 +775,9 @@ function cleanup() {
   tmpRoot = null;
 }
 process.on('exit', cleanup);
+
+// 主线程在模块加载时先登记 N-API env（worker 才能安全 dlopen）；找不到 addon 就走 CLI
+try { ensureAddon(); } catch { /* ignore */ }
 
 module.exports = {
   available,

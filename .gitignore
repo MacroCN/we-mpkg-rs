@@ -27,6 +27,7 @@ android/app/src/main/assets/nodejs-project/
 
 # Rust 编译产物（CI 构建时临时放进 bin/ 打包，不进仓库）
 rust/tex-cli/target/
+rust/decode/target/
 bin/rust-tex
 
 # ---- 系统与编辑器 ----

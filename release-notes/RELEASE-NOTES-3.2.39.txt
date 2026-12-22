@@ -1,0 +1,29 @@
+we-mpkg-rs 3.2.39
+
+本版把下载与打包链路的热点迁移到 Rust native（VZip/VZstd 解码、分块解密与 SHA-1、HTTPS 收包、纹理转换、ZIP CRC32），修复下载闪退与更新通道失效，补齐诊断统计，并将 Android NDK 升级到 r29。
+
+本版改动
+
+解码与打包加速
+- 新增 librustdecode native addon：VZip / VZstd 解压、分块 AES-256-CBC 解密与 SHA-1 移入 Rust；aarch64 开启 ARMv8 AES 指令加速（运行时检测，不支持自动回落），addon 不可用或遇到坏填充时回退 JS 路径，坏块仍按 badChunk 处理。
+- 修复 Android 上 librustdecode 的 DT_NEEDED 链接与 N-API 多 env 加载问题，解决下载闪退。
+- HTTPS 收包层迁移到 Rust（rustls + ring）：独立线程与全局连接池，aarch64 走硬件 AES-GCM，失败自动回退原有 Node 收包路径。
+- rust-tex 迁为 N-API addon（librusttex.so），纹理 / 容器转换直接调用，不再每次 spawn 进程；保留 CLI 兜底路径。
+- ZIP 导出 CRC32 改走 Rust native（crc32fast），addon 不可用时回落 JS 查表。
+- 构建工具链统一升级到 Android NDK r29（29.0.14206865）。
+
+更新与下载
+- 修复更新通道不生效：当前版本带 “-” 时不再强制改成 beta 通道，严格按用户选择的稳定版 / Beta 通道检查更新。
+- 稳定版通道只比较正式版 Release，不会提示或下发 beta 更新；Beta 通道在预发布清空时仍回落正式版。
+- 更新通道缓存按实际通道区分，连续切换通道不会串用旧结果。
+- 下载结束（进入打包前）立即补打最后一屏解码统计，仅提前失败/取消时由任务收尾兜底；打包阶段不再混入下载窗口统计。
+
+诊断与稳定性
+- 诊断日志补齐 native / JS 分路计数：VZstd 解码分路、解密 / 解压 / sha1 分项、线程取块与写盘 per-thread 累计；新增单请求 TLS 收包 CPU 基准。
+- Rust TLS 收包加固：连接池 key 纳入 vhost；chunked 长度行与块偏移做边界/溢出检查；Content-Length 不再按声明长度一次性预分配；请求路径与 Host 头拒绝 CR/LF 控制字符；端口范围校验；仅传输层失败重试一次，HTTP 4xx/5xx 不重试。
+- tex addon 所有 N-API 导出与后台线程任务增加 panic 防护，取消 cdylib 的 panic=abort；CLI 兜底路径补齐 texConvert verified 字段。
+
+验证
+- 回归 376 通过 / 0 失败 / 1 跳过；TypeScript 类型检查通过；cargo test（decode 11 项 / tex-cli）通过。
+- 本地自签 HTTPS 实测 native TLS：keep-alive 复用、404 不重试、不同 vhost 连接隔离、chunked 正常/畸形响应、4 并发异步收包、非法路径/Host/端口拒绝均通过；texConvert 的 addon 与 CLI 路径均返回 verified=true。
+- Release 流水线构建产出 Android arm64 APK。

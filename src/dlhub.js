@@ -583,6 +583,9 @@ function createHub(opts = {}) {
     } finally {
       job.paused = false; // 无论完成/失败/取消都不该再把「已暂停」留在卡片上
       job.finishedAt = Date.now();
+      // 小任务（< 64 MB）等不到周期窗口，任务收尾时把最后一段解码统计补打出来：
+      // native 解密/sha1 分路、TLS 收包基准、线程取块引擎计数都靠这一屏留痕
+      try { require('./chunkfetch').flushDecodeStats('任务结束'); } catch { /* 诊断失败不影响任务收尾 */ }
       running--;
       // 任务级开销：一个条目的总 CPU 到底花在哪一段，诊断包里能直接对比改前改后。
       // 正式版只留「用时」（排障要知道一个条目多久跑完），CPU 明细属于采样日志，仅在诊断模式打。

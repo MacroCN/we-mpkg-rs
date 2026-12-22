@@ -42,6 +42,11 @@ jobs:
         with:
           workspaces: rust/tex-cli
 
+      - name: Cache cargo (rust-decode)
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust/decode
+
       - name: Build rust-tex
         run: |
           cargo build --release --manifest-path rust/tex-cli/Cargo.toml
@@ -50,6 +55,9 @@ jobs:
 
       - name: Rust unit tests
         run: cargo test --manifest-path rust/tex-cli/Cargo.toml
+
+      - name: Rust unit tests (decode)
+        run: cargo test --manifest-path rust/decode/Cargo.toml
 
       - name: Install dependencies
         run: npm ci

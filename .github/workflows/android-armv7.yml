@@ -7,7 +7,7 @@ name: Android armv7
 # 为什么单开一条流水线而不并进 release.yml：
 #   - armv7 是兜底包（老设备 / 32 位设备），不该让 release.yml 的正式版发布多等一轮 32 位构建；
 #     两条流水线并行跑，arm64 正式版不会被 armv7 拖慢。
-#   - 两个包的构建环境不同（NDK 26.3 vs 26.1、rust 目标不同），分开更好排错。
+#   - 两个包的构建环境不同（rust 目标不同，NDK 已统一到 r29），分开更好排错。
 #   - 同一条 Release 里靠附件名区分 ABI（-arm64- / -armv7-），应用内更新按本机 arch 挑包。
 #
 # 与 release.yml 的对齐点：keystore 用同一套 secrets，assets 同步与打包方式一致，
@@ -18,7 +18,7 @@ name: Android armv7
 #   android-armv7-prebuilt-v1.tar.gz 挂在 release 的 android-armv7-prebuilt-v1 tag 下，
 #   与 arm64 的 android-node-prebuilt-v1 一个套路，下载后校验 sha256。
 #   libwempkg-node.so 每次用仓库里的 src/main/jni/shim.cpp 现场编译；
-#   librusttex.so 每次用 rust/tex-cli 现场编（armv7-linux-androideabi），保证跟主线一致。
+#   librusttex.so 每次用 rust/tex-cli 现场编（cargo cdylib，armv7-linux-androideabi），保证跟主线一致。
 #
 # 重新生成预编译包：bash tools/pack-armv7-prebuilt.sh <三个 .so 所在目录> <node 头文件目录>
 on:
@@ -43,8 +43,9 @@ concurrency:
 
 env:
   ABI: armeabi-v7a
-  # 26.3 是 armv7 shim 与 libc++_shared 已经验证过的 NDK；arm64 流水线用的是 26.1，两条互不影响
-  ANDROID_NDK_VERSION: '26.3.11579264'
+  # NDK r29（29.0.14206865，stable 通道最新一版）：与 release.yml 统一
+  # 预编译包里的 libc++_shared 虽来自 r26d，但 NDK 的 libc++ 保持 ABI 稳定（std::__ndk1），可混用
+  ANDROID_NDK_VERSION: '29.0.14206865'
   ANDROID_BUILD_TOOLS: '37.0.0'
   PREBUILT_TAG: android-armv7-prebuilt-v1
   PREBUILT_FILE: android-armv7-prebuilt-v1.tar.gz
@@ -154,6 +155,12 @@ jobs:
           workspaces: rust/tex-cli
           shared-key: tex-cli-android-armv7
 
+      - name: Cache cargo (rust-decode)
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust/decode
+          shared-key: rust-decode-android-armv7
+
       - name: Build rust-tex (android armv7)
         run: |
           set -e
@@ -163,10 +170,24 @@ jobs:
           export CC_armv7_linux_androideabi="$TOOLCHAIN/armv7a-linux-androideabi24-clang"
           export AR_armv7_linux_androideabi="$TOOLCHAIN/llvm-ar"
           cargo build --release --target armv7-linux-androideabi --manifest-path rust/tex-cli/Cargo.toml
-          cp rust/tex-cli/target/armv7-linux-androideabi/release/rust-tex \
+          # N-API addon：真共享库（dlopen），不是改名的可执行文件
+          cp rust/tex-cli/target/armv7-linux-androideabi/release/librusttex.so \
             "android/app/src/main/jniLibs/${ABI}/librusttex.so"
           file "android/app/src/main/jniLibs/${ABI}/librusttex.so"
           ls -lh "android/app/src/main/jniLibs/${ABI}/librusttex.so"
+
+      - name: Build rust-decode addon (android armv7)
+        run: |
+          set -e
+          TOOLCHAIN="$ANDROID_HOME/ndk/${ANDROID_NDK_VERSION}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER="$TOOLCHAIN/armv7a-linux-androideabi24-clang"
+          export CC_armv7_linux_androideabi="$TOOLCHAIN/armv7a-linux-androideabi24-clang"
+          export AR_armv7_linux_androideabi="$TOOLCHAIN/llvm-ar"
+          cargo build --release --target armv7-linux-androideabi --manifest-path rust/decode/Cargo.toml
+          cp rust/decode/target/armv7-linux-androideabi/release/libwempkg_decode.so \
+            "android/app/src/main/jniLibs/${ABI}/librustdecode.so"
+          file "android/app/src/main/jniLibs/${ABI}/librustdecode.so"
+          ls -lh "android/app/src/main/jniLibs/${ABI}/librustdecode.so"
 
       # 打包前把 tag 版本写进 package.json：assets 里那份会被 pack.js / update.js 读到，
       # 必须是本次发版的号；放在 npm ci 之后、Sync 之前，不干扰依赖安装。
@@ -220,7 +241,7 @@ jobs:
             --out "dist/we-mpkg-rs-android-armv7-${VERSION}.apk" "$APK"
           # 装机前先把 ABI 和原生库点名一遍，少一个都在这报错
           unzip -l "dist/we-mpkg-rs-android-armv7-${VERSION}.apk" | grep -E "lib/${ABI}/" 
-          for lib in libnode.so libc++_shared.so libffmpeg.so librusttex.so libwempkg-node.so; do
+          for lib in libnode.so libc++_shared.so libffmpeg.so librusttex.so librustdecode.so libwempkg-node.so; do
             unzip -l "dist/we-mpkg-rs-android-armv7-${VERSION}.apk" | grep -q "lib/${ABI}/${lib}" \
               || { echo "::error::APK 缺少 lib/${ABI}/${lib}"; exit 1; }
           done

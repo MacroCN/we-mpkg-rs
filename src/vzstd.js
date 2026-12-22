@@ -15,6 +15,14 @@
  * 实例化 wasm，按块创建等于每 MB 白烧一次；复用后设备上约 1.2~2.5 ms/MB。
  */
 const ByteBuffer = require('bytebuffer');
+const nativedecode = require('./nativedecode');
+
+/**
+ * VZstd 到底是谁解的：光看 ms/MB 只能猜，这里直接记账（与 vzip 的 lzmaStats 同一套口径）。
+ * native addon 失败会静默回退 zstddec wasm —— 不记这一笔，日志里永远看不出 native 有没有生效。
+ * 每个线程各有一份本模块实例：解码线程回传的是线程内累计快照，由 decodepool 按线程求增量汇总。
+ */
+const zstdStats = { nativeChunks: 0, wasmChunks: 0 };
 
 let decoderPromise = null;
 
@@ -60,9 +68,21 @@ async function unzipVzstd(data, into) {
   if (buffer.readUTF8String(3) !== 'zsv') throw new Error('Zstd: 尾部不符');
   // 上限防的是「容器头被写坏 → 申请几十 GB」；真正的块大小由 manifest 决定，不会到 64 MB
   if (!(size > 0) || size > 64 * 1024 * 1024) throw new Error(`Zstd: 解压长度异常（${size}）`);
+  // 优先 native（Rust addon）：省 wasm 边界拷贝；失败回退 zstddec wasm
+  const nativeOut = nativedecode.zstdDecompress(compressed.toBuffer(), size);
+  if (nativeOut) {
+    zstdStats.nativeChunks += 1;
+    if (into && into.length === size) {
+      Buffer.from(into.buffer, into.byteOffset, into.length)
+        .set(Buffer.from(nativeOut.buffer || nativeOut, nativeOut.byteOffset || 0, nativeOut.length));
+      return into;
+    }
+    return Buffer.from(nativeOut.buffer || nativeOut, nativeOut.byteOffset || 0, nativeOut.length);
+  }
   const dec = await decoder();
   const out = dec.decode(compressed.toBuffer(), size);
   if (out.length !== size) throw new Error(`Zstd: 解压长度不符（期望 ${size}，实际 ${out.length}）`);
+  zstdStats.wasmChunks += 1;
   // decode 返回的是 wasm 堆里的视图，下次解码会被覆盖，必须拷出来。
   // 有复用缓冲就直接拷进它（少一次 1 MB 的新分配）。
   if (into && into.length === size) {
@@ -72,4 +92,4 @@ async function unzipVzstd(data, into) {
   return Buffer.from(out);
 }
 
-module.exports = { isVzstd, unzipVzstd, warm, decoder: () => decoder() };
+module.exports = { isVzstd, unzipVzstd, warm, zstdStats, decoder: () => decoder() };

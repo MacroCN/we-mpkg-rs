@@ -40,7 +40,13 @@ function defaultWorkers() {
   return Math.max(2, Math.min(3, Math.floor(cores / 2)));
 }
 
-const stats = { ok: 0, fail: 0, timeout: 0, spawnError: null, workers: 0, want: 0, workerHeapMb: 0, workerScav: 0, workerMark: 0 };
+const stats = { ok: 0, fail: 0, timeout: 0, spawnError: null, workers: 0, want: 0, workerHeapMb: 0, workerScav: 0, workerMark: 0,
+  // VZip 各路解码次数（native Rust addon / wasm / 内置 JS）：线程回执里带的是线程内累计值，这里按线程求增量汇总
+  lzma: { native: 0, wasm: 0, js: 0 },
+  // VZstd 各路解码次数（native Rust addon / wasm）：口径同 lzma
+  zstd: { native: 0, wasm: 0 },
+  // 分块解密与 sha1 走的是 native 还是 JS 回退：口径同 lzma（线程回执按线程求增量）
+  crypto: { decryptNative: 0, decryptJs: 0, shaNative: 0, shaJs: 0 } };
 
 let shuttingDown = false; // 主动终止（进程退出/测试清理）时不要报错
 let started = false;      // 是否已经尝试过起线程
@@ -99,6 +105,13 @@ function start() {
   stats.want = want;
   CachedWorker = Worker;
 
+  // 关键顺序：native 解码 addon 必须先在主线程 dlopen（注册第一个 N-API env），
+  // 之后才能起 worker。napi-rs 2.x 的多 env 机制在「第一个 env 是 worker」时，
+  // 该 worker 退出/销毁会让整个进程 SIGSEGV（无任何 panic 文本，beta.2 真机闪退的候选根因之一，
+  // 宿主上单 worker dlopen 后一退出即可复现）；主线程先注册后，worker 再加载只是登记自己的 env，
+  // 反复建/停都干净。加载失败也没关系：worker 里会被门控拦住，回退 wasm。
+  try { require('./nativedecode').load(); } catch { /* 增强项失败不影响解码 */ }
+
   let created = 0;
   for (let i = 0; i < want; i++) {
     if (spawnOne(Worker)) created++;
@@ -131,7 +144,7 @@ function spawnOne(Worker) {
     // CPU 日志里就会漏标，看起来像「有一堆不明 worker 在烧核」。
     const before = taskTids();
     const w = new Worker(WORKER_FILE);
-    const slot = { w, busy: false, job: null, queue: [], done: 0, pending: new Map() };
+    const slot = { w, busy: false, job: null, queue: [], done: 0, pending: new Map(), lzSeen: { native: 0, wasm: 0, js: 0 }, zsSeen: { native: 0, wasm: 0 }, csSeen: { dNative: 0, dJs: 0, sNative: 0, sJs: 0 } };
     setTimeout(() => {
       for (const tid of taskTids()) if (!before.has(tid)) decodeTids.add(Number(tid));
     }, 300).unref?.();
@@ -298,6 +311,42 @@ function wrapBuf(v) {
   try { return Buffer.from(v.buffer, v.byteOffset || 0, v.byteLength); } catch { return Buffer.from(v); }
 }
 
+/** 线程回执里的 VZip 解码计数是线程内累计值：按线程与上一条回执求差，累加进全局 */
+function addLz(slot, lz) {
+  if (!lz || typeof lz !== 'object') return;
+  const prev = slot.lzSeen || { native: 0, wasm: 0, js: 0 };
+  const cur = { native: Number(lz.native) || 0, wasm: Number(lz.wasm) || 0, js: Number(lz.js) || 0 };
+  if (cur.native > prev.native) stats.lzma.native += cur.native - prev.native;
+  if (cur.wasm > prev.wasm) stats.lzma.wasm += cur.wasm - prev.wasm;
+  if (cur.js > prev.js) stats.lzma.js += cur.js - prev.js;
+  slot.lzSeen = cur;
+}
+
+/** VZstd 计数同 addLz：线程回执带的是线程内累计值，按线程求差后累加进全局 */
+function addZs(slot, zs) {
+  if (!zs || typeof zs !== 'object') return;
+  const prev = slot.zsSeen || { native: 0, wasm: 0 };
+  const cur = { native: Number(zs.native) || 0, wasm: Number(zs.wasm) || 0 };
+  if (cur.native > prev.native) stats.zstd.native += cur.native - prev.native;
+  if (cur.wasm > prev.wasm) stats.zstd.wasm += cur.wasm - prev.wasm;
+  slot.zsSeen = cur;
+}
+
+/** 分块解密 / sha1 的 native vs JS 计数：线程内累计快照，按线程求差累加 */
+function addCs(slot, cs) {
+  if (!cs || typeof cs !== 'object') return;
+  const prev = slot.csSeen || { dNative: 0, dJs: 0, sNative: 0, sJs: 0 };
+  const cur = {
+    dNative: Number(cs.dNative) || 0, dJs: Number(cs.dJs) || 0,
+    sNative: Number(cs.sNative) || 0, sJs: Number(cs.sJs) || 0,
+  };
+  if (cur.dNative > prev.dNative) stats.crypto.decryptNative += cur.dNative - prev.dNative;
+  if (cur.dJs > prev.dJs) stats.crypto.decryptJs += cur.dJs - prev.dJs;
+  if (cur.sNative > prev.sNative) stats.crypto.shaNative += cur.sNative - prev.sNative;
+  if (cur.sJs > prev.sJs) stats.crypto.shaJs += cur.sJs - prev.sJs;
+  slot.csSeen = cur;
+}
+
 /**
  * @param {any} slot
  * @param {WorkerReply} m
@@ -317,6 +366,12 @@ function onMessage(slot, m) {
     slot.pending.delete(m.id);
     if (m.type === 'done') {
       stats.ok += 1;
+      // 线程自己收包这条路径以前没记 per-thread 累计，日志里永远是「累计 0 / 0 块」，
+      // 看不出两条线程是不是真在均分 —— 和 decode 路径一样记到 slot.done 上
+      slot.done += 1;
+      addLz(slot, m.lz);
+      addZs(slot, m.zs);
+      addCs(slot, m.cs);
       if (m.wheap) stats.workerHeapMb = Number(m.wheap) || 0;
       if (m.wgc) {
         stats.workerScav += Number(m.wgc.scav) || 0;
@@ -360,6 +415,12 @@ function onMessage(slot, m) {
 
   if (m.type === 'done') {
     stats.ok += 1;
+    // 成功解完一块就记到这条线程头上（含线程写盘的 nowrite 分支），
+    // 否则「线程分布」只统计了不带写盘的那条路
+    slot.done += 1;
+    addLz(slot, m.lz);
+    addZs(slot, m.zs);
+    addCs(slot, m.cs);
     if (m.wheap) stats.workerHeapMb = Number(m.wheap) || 0;
     if (m.wgc) {
       stats.workerScav += Number(m.wgc.scav) || 0;
@@ -381,7 +442,6 @@ function onMessage(slot, m) {
       pump(slot);
       return;
     }
-    slot.done += 1;
     respawnAttempts = 0; // 能正常出结果就算恢复健康，下次掉线重新从 5 s 起算
     // 回传缓冲的拷贝也在主线程上：一起记进 mainMs，日志才对得上
     const tc = hr();
@@ -538,6 +598,54 @@ function fetchChunk(job) {
 /** 解码线程自报的堆占用（MB），0 表示没拿到 */
 function workerHeap() { return stats.workerHeapMb || 0; }
 
+/**
+ * 诊断：单请求整块 TLS 收包的线程 CPU 基准（结果在进程内缓存一次）。
+ * 单独起一条一次性 worker 跑（不占池子槽位，也不与在途取块抢连接），
+ * 跑完即 terminate。返回 { warm, reuse, cipher, protocol } 或 { error }；池子不可用时返回 null。
+ * @param {{hostname:string,port:number,secure:boolean,path:string,vhost:string,hwm?:number}} req
+ * @param {number} idleTimeoutMs
+ */
+let netBench = null;
+let netBenchPending = null;
+function benchNet(req, idleTimeoutMs) {
+  if (netBench) return Promise.resolve(netBench);
+  if (netBenchPending) return netBenchPending;
+  if (disabled || !available()) return Promise.resolve(null);
+  let W;
+  try { ({ Worker: W } = require('worker_threads')); } catch { return Promise.resolve(null); }
+  netBenchPending = new Promise((resolve) => {
+    let done = false;
+    let w = null;
+    const finish = (val) => {
+      if (done) return;
+      done = true;
+      // 只缓存成功结果：一次超时/断网不该让整轮诊断都缺这行
+      if (val && !val.error) netBench = val;
+      netBenchPending = null;
+      try { if (w) w.terminate(); } catch { /* ignore */ }
+      resolve(val);
+    };
+    try {
+      w = new W(WORKER_FILE, { workerData: { netbench: { req, idleTimeoutMs } } });
+    } catch (e) {
+      finish({ error: (e && e.message) || String(e) });
+      return;
+    }
+    w.on('message', (m) => {
+      if (!m || m.type !== 'netbench') return;
+      if (m.ok && m.r && m.r.reuse) finish(m.r);
+      else finish({ error: m.error || '收包基准没有返回数据' });
+    });
+    w.on('error', (e) => finish({ error: (e && e.message) || String(e) }));
+    w.on('exit', (code) => { if (!done) finish({ error: `收包基准线程退出（code=${code}）` }); });
+    if (w.unref) w.unref();
+  });
+  return netBenchPending;
+}
+
+/** 取已完成的收包基准结果（还没跑完/没跑返回 null） */
+function getNetBench() { return netBench; }
+
 /** 取走解码线程的 GC 计数（取完清零，按窗口统计） */
 function takeWorkerGc() {
   const r = { scav: stats.workerScav, step: stats.workerMark };
@@ -550,6 +658,9 @@ function takeWorkerGc() {
 function snapshot() {
   return {
     ...stats,
+    lzma: { ...stats.lzma },
+    zstd: { ...stats.zstd },
+    crypto: { ...stats.crypto },
     perThread: workers.map((w) => w.done),
     queued: workers.reduce((n, w) => n + w.queue.length, 0),
     fetching: workers.reduce((n, w) => n + w.pending.size, 0),
@@ -571,10 +682,15 @@ function shutdown() {
   started = false;
   disabled = false;
   respawnAttempts = 0;
+  netBench = null;
+  netBenchPending = null;
 }
 
 module.exports = {
   available, decodeVzip, decodeChunk, fetchChunk, snapshot, shutdown, workerHeap, takeWorkerGc, WORKER_FILE, onPoolDown,
+  benchNet, getNetBench,
+  /** 测试用：清掉缓存的收包基准结果 */
+  __resetNetBench: () => { netBench = null; netBenchPending = null; },
   __markDisabled: markDisabled,
   __respawnDelay: respawnDelay,
   /** 测试用：按「崩溃」路径丢掉一条线程（不带 dying 标记），验证自愈 */

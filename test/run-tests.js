@@ -3430,7 +3430,7 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
     assert.strictEqual(u.compare('2.4.0-beta.1', '2.4.0'), -1);
     assert.strictEqual(u.compare('2.4.0-beta.2', '2.4.0-beta.1'), 1);
     assert.strictEqual(u.compare('2.4.0-beta.1', '2.3.3'), 1);
-    // beta 包在预发布清空后必须能升到正式版：channel 会被强制成 beta，
+    // beta 包在预发布清空后必须能升到正式版：beta 通道查不到预发布时会回落正式版，
     // 旧实现只在 beta 里找，找不到就回「已最新」，人就被困在 beta 上（3.2.14-beta.8 实测）
     assert.strictEqual(u.isNewer('3.2.14', '3.2.14-beta.8', 'beta'), true);
     assert.strictEqual(u.isNewer('3.2.15', '3.2.14', 'stable'), true);
@@ -3475,6 +3475,46 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
     assert.throws(() => u.parseStableHtml(page('android-armv7-prebuilt-v1')), /不是应用版本/);
     // 页面结构变了（没有 og:url）也要明确报错，而不是拿空 tag 往下走
     assert.throws(() => u.parseStableHtml('<html></html>'), /没解析到版本号/);
+  });
+
+  await testAsync('更新通道：beta 包选稳定通道只查正式版，不检测/不串用 beta 更新', async () => {
+    const net = require('../src/net');
+    const u = require('../src/update');
+    const orig = net.getText;
+    const FEED_XML = `<?xml version="1.0" encoding="utf-8"?><feed xmlns="http://www.w3.org/2005/Atom">
+      <entry><id>tag:github.com,2008:Repository/1/v3.2.39-beta.10</id><link rel="alternate" href="https://github.com/MacroCN/we-mpkg-rs/releases/tag/v3.2.39-beta.10"/><updated>2026-12-22T00:00:00Z</updated><content type="html">beta notes</content></entry>
+      <entry><id>tag:github.com,2008:Repository/1/v3.2.38</id><link rel="alternate" href="https://github.com/MacroCN/we-mpkg-rs/releases/tag/v3.2.38"/><updated>2026-12-20T00:00:00Z</updated><content type="html">stable notes</content></entry>
+    </feed>`;
+    let feedCalls = 0;
+    net.getText = async (url) => {
+      if (String(url).includes('releases.atom')) { feedCalls++; return FEED_XML; }
+      throw new Error('unexpected request: ' + url);
+    };
+    try {
+      u.clearCache();
+      // 当前装着 beta 包，但用户明确选了稳定版通道
+      const st = await u.check({ channel: 'stable', current: '3.2.39-beta.9' });
+      assert.strictEqual(st.channel, 'stable', '请求稳定通道不能被强制改回 beta');
+      assert.strictEqual(st.latest, '3.2.38', '稳定通道只能拿正式版，不能拿 beta.10');
+      assert.strictEqual(st.hasUpdate, false, '没有新正式版时不能提示有更新');
+      assert.strictEqual(st.stableLatest, '3.2.38');
+      assert.strictEqual(st.betaLatest, '3.2.39-beta.10', '另一通道提示仍要给出 beta 版本号');
+
+      // 不清缓存直接切到 Beta 通道：必须重新查，不能复用稳定通道缓存
+      const bt = await u.check({ channel: 'beta', current: '3.2.39-beta.9' });
+      assert.strictEqual(bt.channel, 'beta');
+      assert.strictEqual(bt.latest, '3.2.39-beta.10');
+      assert.strictEqual(bt.hasUpdate, true);
+      assert.ok(feedCalls >= 2, '切换通道不能命中旧通道的缓存');
+
+      // 再切回稳定通道同样不能串用 beta 缓存
+      const st2 = await u.check({ channel: 'stable', current: '3.2.39-beta.9' });
+      assert.strictEqual(st2.latest, '3.2.38');
+      assert.strictEqual(st2.hasUpdate, false);
+    } finally {
+      net.getText = orig;
+      u.clearCache();
+    }
   });
 
   await testAsync('更新检查：latest 指向预编译库时不能推出假版本，两条通道都要给出原因', async () => {
@@ -5901,6 +5941,13 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     for (const k of ['aesMs', 'zstdMs', 'shaMs']) {
       assert.ok(k in before, `decodeStats 缺少 ${k}`);
     }
+    // 解码线程口径的三段分项也要有（只记 total 时 15.6 ms/MB 的构成说不清）
+    for (const k of ['wAesMs', 'wUnzipMs', 'wShaMs']) {
+      assert.ok(k in before, `decodeStats 缺少 ${k}`);
+    }
+    // VZstd 的 native/wasm 记账（native 失败会静默回退 wasm，不记账看不出走没走成）
+    assert.ok(before.zstd && typeof before.zstd.nativeChunks === 'number' && typeof before.zstd.wasmChunks === 'number',
+      'decodeStats 缺少 VZstd 的 native/wasm 计数');
     // 压缩格式分布也要有（VZstd / VZip 的耗时差一个数量级）
     assert.ok(before.fmt && typeof before.fmt.vzstd === 'number' && typeof before.fmt.vzip === 'number');
   });
@@ -6168,7 +6215,11 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     const container = Buffer.concat([head, frame, tail]);
 
     assert.ok(vzstd.isVzstd(container), 'VSZa 头必须被识别为 VZstd');
+    const zMain0 = chunkfetch.decodeStats().zstd;
     assert.strictEqual(Buffer.compare(await vzstd.unzipVzstd(container), raw), 0, 'VZstd 解出来的内容不一致');
+    const zMain1 = chunkfetch.decodeStats().zstd;
+    assert.ok((zMain1.nativeChunks - zMain0.nativeChunks) + (zMain1.wasmChunks - zMain0.wasmChunks) >= 1,
+      '主线程解一块 VZstd 应当记一笔 native/wasm 账');
 
     // 尾部标记是 3 字节 'zsv'：按 2 字节读会永远对不上，导致每块都静默退回 steam-user
     const broken = Buffer.from(container);
@@ -6184,10 +6235,16 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     const key = crypto.randomBytes(32);
     const sha = crypto.createHash('sha1').update(raw).digest('hex');
     const before = pool.snapshot().ok;
+    const zBefore = pool.snapshot().zstd;
     const timing = {};
     const out = await chunkfetch.__decodeForTest(SteamCrypto.symmetricEncrypt(container, key), key, sha, timing);
     assert.strictEqual(Buffer.compare(out, raw), 0, 'VZstd 线程解出来的内容不一致');
     assert.ok(pool.snapshot().ok > before, 'VZstd 应当由解码线程解（没有走线程说明又退回主线程了）');
+    // 线程里那本 VZstd 账（native/wasm）必须回传主线程：线程实例和主线程不是一份内存
+    const zAfter = pool.snapshot().zstd;
+    assert.ok((zAfter.native - zBefore.native) + (zAfter.wasm - zBefore.wasm) >= 1,
+      '线程解 VZstd 的 native/wasm 计数必须回传到池子快照');
+    assert.ok(timing.offMain > 0, '线程内耗时（aes/unzip/sha/total）应记在 offMain 上');
     assert.ok(timing.offMain > 0 && !timing.aes, '解密/解压都该记在 offMain 上');
     // 坏块仍要拦住
     let bad = null;
@@ -6202,6 +6259,10 @@ test('saveToken replace：换账号不继承旧账号名', () => {
       assert.ok(pool.snapshot().spawnError, '线程池不可用时应当记录原因，而不是静默');
       return; // nodejs-mobile 某些构建没有 worker_threads：这条用例按跳过处理
     }
+    // native addon 必须由主线程先 dlopen（第一个 N-API env 落在 worker 上的话，该 worker
+    // 一退出/销毁整个进程就段错误）。线程池起来之后主线程侧的加载标记必须已经落定。
+    assert.ok(process.env.WEM_NATIVE_MAIN_READY === '0' || process.env.WEM_NATIVE_MAIN_READY === '1',
+      '解码线程池起来之前，主线程应当先尝试加载 native addon（并写下标记）');
     const raw = Buffer.concat([Buffer.from(Array.from({ length: 150000 }, (_, i) => (i * 91) % 253)),
       Buffer.alloc(50000, 5)]);
     const frame = vzipBlock(raw);
@@ -6212,6 +6273,33 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     const out = await require('../src/vzip').unzipVzipAsync(frame);
     assert.strictEqual(Buffer.compare(out, raw), 0, '线程池解出来的内容不一致');
     assert.ok(pool.snapshot().ok > before, '这一块应当由线程池解（没有走线程池说明线程白起了）');
+    // VZip 各路解码次数（native / wasm / JS）必须从线程回传到主线程：线程里那本账主线程看不到，
+    // 不回传的话周期日志永远显示不出 native 有没有生效（上一版就漏了这条链路）。
+    // 注意上面 unzipVzipAsync 也在线程里解一块，所以从下一次解码之前重新取基准。
+    const lzBefore = pool.snapshot().lzma;
+    await pool.decodeChunk(frame, null, '');
+    await pool.decodeChunk(frame, null, '');
+    const lzAfter = pool.snapshot().lzma;
+    const gained = (lzAfter.native - lzBefore.native) + (lzAfter.wasm - lzBefore.wasm) + (lzAfter.js - lzBefore.js);
+    assert.strictEqual(gained, 2, `两块 VZip 应当恰好记 2 次解码（native+wasm+JS），实际 ${gained}`);
+  });
+
+  await testAsync('native 解码：主线程没加载过时，worker 不许抢先 dlopen（napi-rs 多 env 段错误防护）', async () => {
+    const { Worker } = require('worker_threads');
+    const src = path.join(__dirname, '..', 'src', 'nativedecode.js');
+    const code = `
+      const { parentPort } = require('worker_threads');
+      const nd = require(${JSON.stringify(src)});
+      parentPort.postMessage(nd.load() ? 'loaded' : 'blocked');
+    `;
+    const env = Object.assign({}, process.env, { WEM_NATIVE_MAIN_READY: '' });
+    const msg = await new Promise((resolve, reject) => {
+      const w = new Worker(code, { eval: true, env });
+      w.once('message', (m) => resolve(m));
+      w.once('error', reject);
+      w.once('exit', (c) => { if (c !== 0) reject(new Error('worker exit ' + c)); });
+    });
+    assert.strictEqual(msg, 'blocked', '主线程未加载时 worker 必须被门控拦住（回退 wasm），不能抢先注册 N-API env');
   });
 
   await testAsync('解码线程会把 tid 报上来：CPU 日志能把它标成 decode（与磁盘池区分）', async () => {
@@ -6229,6 +6317,40 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     const s2 = threadstat.snapshot();
     const named = (s2.rows || []).filter((r) => tids.map(String).includes(String(r.tid)));
     for (const r of named) assert.strictEqual(r.name, 'decode', `tid ${r.tid} 应标成 decode，实际 ${r.name}`);
+  });
+
+  await testAsync('收包基准：独立线程连取两遍同一 URL，量出整块收包 CPU（连接复用）', async () => {
+    const http = require('http');
+    const pool = require('../src/decodepool');
+    let poolUp = pool.available();
+    if (!poolUp) {
+      try { await pool.decodeChunk(Buffer.from('warm'), null, ''); } catch { /* 只为把线程池起起来 */ }
+      poolUp = pool.available();
+    }
+    if (!poolUp) return; // 没有 worker_threads 的构建按跳过处理
+    const body = Buffer.alloc(1024 * 1024, 7);
+    const srv = http.createServer((req, res) => {
+      res.writeHead(200, { 'content-length': String(body.length) });
+      res.end(body);
+    });
+    await new Promise((r) => srv.listen(0, r));
+    try {
+      pool.__resetNetBench();
+      const r = await pool.benchNet({
+        hostname: '127.0.0.1', port: srv.address().port, secure: false,
+        path: '/depot/1/chunk/' + 'a'.repeat(40), vhost: '127.0.0.1',
+      }, 5000);
+      assert.ok(r && !r.error, `基准应当成功：${r && r.error}`);
+      assert.strictEqual(r.warm.bytes, body.length, '第一遍应收到整块');
+      assert.strictEqual(r.reuse.bytes, body.length, '第二遍应收到整块');
+      assert.ok(r.warm.wallMs > 0 && r.reuse.wallMs > 0, '两遍都要有墙钟');
+      assert.ok(r.reuse.cpuMs >= 0, `线程 CPU 应当读得到（-1 = /proc 不可用）：${r.reuse.cpuMs}`);
+      assert.ok(r.reuse.evts > 0, '应记录收包事件数');
+      assert.strictEqual(pool.getNetBench(), r, '成功结果应缓存，供窗口日志打印');
+    } finally {
+      srv.close();
+      pool.shutdown();
+    }
   });
 
   await testAsync('分块取数：连续取块复用同一条连接（不再每块握手一次）', async () => {
@@ -7802,6 +7924,10 @@ test('saveToken replace：换账号不继承旧账号名', () => {
       cf.__setFetchImpl(() => { mainFetchCalled += 1; return Promise.resolve(enc); });
       cf.clearKeyCache();
       const before = cf.__wfetch().chunks;
+      const d0 = cf.decodeStats();
+      let poolForPt = null;
+      let pt0 = 0;
+      try { poolForPt = require('../src/decodepool'); pt0 = poolForPt.snapshot().perThread.reduce((a, b) => a + b, 0); } catch { /* 没池子就不断言 */ }
 
       await withChunkServer(enc, async ({ port }) => {
         const file = path.join(tmp('we2e'), 'chunk.bin');
@@ -7823,6 +7949,14 @@ test('saveToken replace：换账号不继承旧账号名', () => {
         assert.strictEqual(Buffer.compare(got.subarray(3, 3 + plain.length), plain), 0);
       });
       assert.strictEqual(cf.__wfetch().chunks, before + 1, '统计要记到「线程取块」上');
+      // 解码线程的三段分项（aes/unzip/sha1）要随线程回执累计到主线程窗口统计里
+      const d1 = cf.decodeStats();
+      assert.ok(d1.wAesMs > d0.wAesMs, '线程取块的解密分项应累计到 wAesMs');
+      assert.ok((d1.wUnzipMs - d0.wUnzipMs) > 0 || (d1.wShaMs - d0.wShaMs) > 0, '线程取块的解压/sha1 分项应累计');
+      if (poolForPt && poolForPt.snapshot().available) {
+        const pt1 = poolForPt.snapshot().perThread.reduce((a, b) => a + b, 0);
+        assert.strictEqual(pt1, pt0 + 1, '线程取块的成功块数也要计入 per-thread 累计');
+      }
       cf.__setFetchImpl(null);
   });
 
@@ -8093,6 +8227,39 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     }
     assert.strictEqual(bad, 3);
     assert.strictEqual(pool.snapshot().workers, beforeWorkers, '三条坏密文之后线程必须一条不少');
+  });
+
+  await testAsync('分块解密：native 与 JS 回退结果一致，分路计数可对账', async () => {
+    const crypto = require('crypto');
+    const SteamCrypto = require('@doctormckay/steam-crypto');
+    const nativedecode = require('../src/nativedecode');
+    const { decryptChunk, decryptStats } = require('../src/steamdecrypt');
+    const key = Buffer.alloc(32, 7);
+    const plain = crypto.randomBytes(4096);
+    const enc = SteamCrypto.symmetricEncrypt(plain, key);
+    const before = { ...decryptStats };
+    const out = decryptChunk(enc, key);
+    assert.strictEqual(Buffer.compare(out, plain), 0, '解出来必须与原文一致');
+    const after = { ...decryptStats };
+    const deltaNative = after.nativeChunks - before.nativeChunks;
+    const deltaJs = after.jsChunks - before.jsChunks;
+    assert.strictEqual(deltaNative + deltaJs, 1, `每次解密必须恰好记一次（native ${deltaNative} / JS ${deltaJs}）`);
+
+    const nativeOut = nativedecode.decryptChunk(enc, key);
+    if (nativeOut) {
+      assert.strictEqual(Buffer.compare(nativeOut, plain), 0, 'native 解密结果必须与原文一致');
+      assert.strictEqual(deltaNative, 1, 'native 可用时 decryptChunk 必须走 native');
+      const badPad = Buffer.from(enc);
+      badPad[badPad.length - 1] ^= 0xff;
+      assert.strictEqual(nativedecode.decryptChunk(badPad, key), null, '坏填充时 native 包装必须回 null，交给 JS 回退报坏块');
+      let err = null;
+      try { decryptChunk(badPad, key); } catch (e) { err = e; }
+      assert.ok(err && err.badChunk, '坏填充最终仍要报 badChunk');
+      const digest = crypto.createHash('sha1').update(plain).digest('hex');
+      assert.strictEqual(nativedecode.sha1Hex(plain), digest, 'native sha1 必须与 crypto 一致');
+    } else {
+      assert.ok(deltaJs >= 1, '没有 native 时必须走 JS 回退');
+    }
   });
 
   await testAsync('原子写：异步版与串行写入器各自落到自己的文件（多 hub 不串写）', async () => {
@@ -8691,7 +8858,12 @@ test('Rust LZ4 压缩走 stdin/stdout，结果可原样还原', () => {
 test('tex-batch 默认线程数按内存预算收窄（大图单线程）', () => {
   const rt = require('../src/rusttex');
   if (!rt.available()) return;
-  const bin = rt.info().path;
+  const info = rt.info();
+  // addon 模式下 info().path 是 librusttex.so，这里要验证的是 CLI 的线程预算逻辑
+  const exe = process.platform === 'win32' ? 'rust-tex.exe' : 'rust-tex';
+  const cliCandidates = [process.env.WE_RUST_TEX, path.join(__dirname, '..', 'rust', 'tex-cli', 'target', 'release', exe)];
+  const bin = info.mode === 'addon' ? (cliCandidates.find((p) => p && fs.existsSync(p)) || '') : info.path;
+  if (!bin) return;
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'we-batchmem-'));
   try {
     const huge = path.join(dir, 'huge.tex');
@@ -8711,6 +8883,15 @@ test('tex-batch 默认线程数按内存预算收窄（大图单线程）', () =
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('texConvert 单张接口返回 verified 字段', () => {
+  const rt = require('../src/rusttex');
+  if (!rt.available()) return;
+  const src = fs.readFileSync(path.join(__dirname, 'golden', 'format', 'tex-convert-dxt1-4x4', 'in.bin'));
+  const r = rt.texConvert(src, 1, false);
+  assert.ok(r && r.bytes && r.bytes.length > 0, '转换应返回产物');
+  assert.strictEqual(r.verified, true, 'addon / CLI 两条路径都要带 verified');
 });
 
 test('tex-batch 并行与单线程产物一致', () => {

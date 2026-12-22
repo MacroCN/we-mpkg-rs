@@ -336,6 +336,11 @@ async function runJob(job, hooks = {}) {
   const dlDir = dl.dir || null;
   if (!dl.reused) markDownloadComplete(itemId, dlDir);
 
+  // 下载阶段到此结束：趁打包还没开始把下载窗口的解码统计结掉。
+  // 否则这屏会拖到任务收尾才打，把打包阶段的墙钟和 worker/线程池 CPU 全算进
+  // 「吞吐 / Node CPU 账单」，小任务看上去像下载被拖慢（诊断包 d2 曾出现 3.8 MB/s）。
+  try { require('./chunkfetch').flushDecodeStats('下载结束'); } catch { /* 诊断失败不影响任务 */ }
+
   // 「下载原始资源」：不产出 mpkg，把原始资源打成 zip（scene 先解包 pkg，web 走离线网页包）
   if (job.raw) {
     onLog('导出模式：下载原始资源（打包 zip）');

@@ -24,6 +24,14 @@
  */
 
 const crypto = require('crypto');
+const nativedecode = require('./nativedecode');
+
+/**
+ * 谁解的这一块（native Rust addon / 回退 OpenSSL）：解码线程回传线程内累计快照，
+ * 由 decodepool 求增量；不记的话真机日志里看不出 native 到底生效没有。
+ * @type {{ nativeChunks: number, jsChunks: number }}
+ */
+const decryptStats = { nativeChunks: 0, jsChunks: 0 };
 
 /** 解密失败时抛出的错误一律带 badChunk：让上层「换节点重试这一块」，而不是把整份文件判死 */
 function badKeyOrData(msg) {
@@ -41,6 +49,13 @@ function decryptChunk(input, key) {
   if (input.length < 32 || (input.length - 16) % 16 !== 0) {
     throw badKeyOrData(`密文长度不对（${input.length} 字节）`);
   }
+  // 优先 Rust native：libnode 自带的 OpenSSL 没有编进 ARMv8 汇编，同一块密文实测
+  // 12~14 ms/MB；native 走硬件 AES 指令。失败（含坏块）一律返回 null 落到下面回退。
+  const nativeOut = nativedecode.decryptChunk(input, key);
+  if (nativeOut) {
+    decryptStats.nativeChunks += 1;
+    return nativeOut;
+  }
   try {
     // 第一段：用 ECB 解出 IV（Steam 的老规矩，与 steam-crypto 一致）
     const ivCipher = crypto.createDecipheriv('aes-256-ecb', key, Buffer.alloc(0));
@@ -50,10 +65,12 @@ function decryptChunk(input, key) {
     // 主体必须保留自动去填充：steam-crypto 加密侧用的是默认 autoPadding(true)，
     // 关掉的话会在明文尾部多出 1~16 字节的填充块（实测 64 字节明文解出 80 字节）。
     const body = crypto.createDecipheriv('aes-256-cbc', key, iv);
-    return Buffer.concat([body.update(input.subarray(16)), body.final()]);
+    const out = Buffer.concat([body.update(input.subarray(16)), body.final()]);
+    decryptStats.jsChunks += 1;
+    return out;
   } catch (e) {
     throw badKeyOrData(`分块解密失败：${(e && e.message) || e}`);
   }
 }
 
-module.exports = { decryptChunk };
+module.exports = { decryptChunk, decryptStats };

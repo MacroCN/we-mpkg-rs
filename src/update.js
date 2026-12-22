@@ -565,10 +565,10 @@ function isNewer(latest, current, channel) {
 
 async function check({ force = false, channel = 'stable', current: clientVersion = null } = {}) {
   const current = String(clientVersion || currentVersion());
-  const declared = channel === 'beta' ? 'beta' : 'stable';
-  // 自己就是测试版时一律按 beta 查：正式版不可能比同核心的 beta 新，
-  // 否则装着 beta.N 的人停在稳定通道，只会看到「已是最新」，实际新 beta 一直在发
-  const ch = /-/.test(current) ? 'beta' : declared;
+  // 用户选了什么通道就查什么通道：不能因为当前装的是 beta 包就强行改成 beta。
+  // beta 包在稳定通道只和正式版比（同核心的正式版高于 beta，会正常提示升级）；
+  // 如果正式版没有新版本，就回「已最新」并附带 betaLatest 提示，由用户自己决定是否切到 Beta。
+  const ch = channel === 'beta' ? 'beta' : 'stable';
   if (!force && cached && cached.channel === ch && cached.current === current && Date.now() - cached.at < TTL_MS) {
     return cached.data;
   }
@@ -617,10 +617,10 @@ async function check({ force = false, channel = 'stable', current: clientVersion
         error = require('./errors').humanizeMessage(e2) || require('./errors').humanizeMessage(e1);
       }
     }
-    // 预发布被清空（beta 收尾后只留正式版）时不能把装着 beta 的人晾在旧包上：
-    // 他们的 versionName 带 "-"，channel 上面已被强制成 beta，永远走不到 stable 分支，
-    // 于是稳稳地回一句「已最新」——诊断包里 3.2.14-beta.8 就是这么卡住的。
+    // beta 通道下预发布被清空（beta 收尾后只留正式版）时不能把装着 beta 的人晾在旧包上：
+    // 只查预发布会稳稳地回一句「已最新」——诊断包里 3.2.14-beta.8 就是这么卡住的。
     // 回落到正式版即可：compare('3.2.14', '3.2.14-beta.8') > 0，isNewer 会判成有更新。
+    // （稳定通道不会走到这里：它本来就只查正式版，beta 版本只能作为「另一通道」提示。）
     if (!release) {
       const st = feedCache ? newest(feedCache.filter((r) => !r.prerelease)) : null;
       if (st) {

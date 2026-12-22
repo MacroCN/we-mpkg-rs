@@ -9,10 +9,24 @@ license = "MIT"
 name = "rust-tex"
 path = "src/main.rs"
 
+[lib]
+# cdylib 给 Node 直接 dlopen（librusttex.so，N-API addon）；rlib 给测试/复用
+name = "rusttex"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+napi-derive = "2"
+
+[target.'cfg(target_os = "android")'.dependencies]
+napi = { version = "2", default-features = false, features = ["napi3", "compat-mode"] }
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+napi = { version = "2", features = ["dyn-symbols"] }
+
 [profile.release]
 opt-level = 3
 lto = true
 codegen-units = 1
-panic = "abort"
-# 手机端体积优先：strip + 不用 unwinding
+# 这是加载进宿主进程的 cdylib：必须保留 unwind，配合 #[napi(catch_unwind)] 把 Rust panic
+# 转成 JS 异常；panic = "abort" 会让一块坏纹理/坏容器直接带走整个应用进程
 strip = true

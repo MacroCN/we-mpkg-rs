@@ -12,6 +12,7 @@ const fs = require('fs');
 const path = require('path');
 const zlib = require('zlib');
 const crypto = require('crypto');
+const nativedecode = require('./nativedecode');
 
 // Buffer 路径的内存上限：zipDirToBuffer 用于小包/测试，超过直接拒绝；
 // zipDirToFile 已改为异步流式写入，不再把几 GB 原始资源读进内存。
@@ -39,12 +40,17 @@ const CRC_TABLE = (() => {
  * crc32(buf) 用同一套表，确保流式与整块计算结果一致。
  */
 function crc32Update(crc, buf) {
+  // 首选 Rust native（crc32fast，aarch64 走 CRC32/PMULL 指令）；addon 不可用时回退下面的 JS 表
+  const n = nativedecode.crc32Update(crc >>> 0, buf);
+  if (n !== null && n !== undefined) return n >>> 0;
   let c = crc >>> 0;
   for (let i = 0; i < buf.length; i++) c = (c >>> 8) ^ CRC_TABLE[(c ^ buf[i]) & 0xff];
   return c >>> 0;
 }
 
 function crc32(buf) {
+  const n = nativedecode.crc32(buf);
+  if (n !== null && n !== undefined) return n >>> 0;
   return (crc32Update(0xffffffff, buf) ^ 0xffffffff) >>> 0;
 }
 
