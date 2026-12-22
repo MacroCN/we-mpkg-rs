@@ -3430,7 +3430,7 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
     assert.strictEqual(u.compare('2.4.0-beta.1', '2.4.0'), -1);
     assert.strictEqual(u.compare('2.4.0-beta.2', '2.4.0-beta.1'), 1);
     assert.strictEqual(u.compare('2.4.0-beta.1', '2.3.3'), 1);
-    // beta 包在预发布清空后必须能升到正式版：channel 会被强制成 beta，
+    // beta 包在预发布清空后必须能升到正式版：beta 通道查不到预发布时会回落正式版，
     // 旧实现只在 beta 里找，找不到就回「已最新」，人就被困在 beta 上（3.2.14-beta.8 实测）
     assert.strictEqual(u.isNewer('3.2.14', '3.2.14-beta.8', 'beta'), true);
     assert.strictEqual(u.isNewer('3.2.15', '3.2.14', 'stable'), true);
@@ -3475,6 +3475,46 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
     assert.throws(() => u.parseStableHtml(page('android-armv7-prebuilt-v1')), /不是应用版本/);
     // 页面结构变了（没有 og:url）也要明确报错，而不是拿空 tag 往下走
     assert.throws(() => u.parseStableHtml('<html></html>'), /没解析到版本号/);
+  });
+
+  await testAsync('更新通道：beta 包选稳定通道只查正式版，不检测/不串用 beta 更新', async () => {
+    const net = require('../src/net');
+    const u = require('../src/update');
+    const orig = net.getText;
+    const FEED_XML = `<?xml version="1.0" encoding="utf-8"?><feed xmlns="http://www.w3.org/2005/Atom">
+      <entry><id>tag:github.com,2008:Repository/1/v3.2.39-beta.10</id><link rel="alternate" href="https://github.com/MacroCN/we-mpkg-rs/releases/tag/v3.2.39-beta.10"/><updated>2026-12-22T00:00:00Z</updated><content type="html">beta notes</content></entry>
+      <entry><id>tag:github.com,2008:Repository/1/v3.2.38</id><link rel="alternate" href="https://github.com/MacroCN/we-mpkg-rs/releases/tag/v3.2.38"/><updated>2026-12-20T00:00:00Z</updated><content type="html">stable notes</content></entry>
+    </feed>`;
+    let feedCalls = 0;
+    net.getText = async (url) => {
+      if (String(url).includes('releases.atom')) { feedCalls++; return FEED_XML; }
+      throw new Error('unexpected request: ' + url);
+    };
+    try {
+      u.clearCache();
+      // 当前装着 beta 包，但用户明确选了稳定版通道
+      const st = await u.check({ channel: 'stable', current: '3.2.39-beta.9' });
+      assert.strictEqual(st.channel, 'stable', '请求稳定通道不能被强制改回 beta');
+      assert.strictEqual(st.latest, '3.2.38', '稳定通道只能拿正式版，不能拿 beta.10');
+      assert.strictEqual(st.hasUpdate, false, '没有新正式版时不能提示有更新');
+      assert.strictEqual(st.stableLatest, '3.2.38');
+      assert.strictEqual(st.betaLatest, '3.2.39-beta.10', '另一通道提示仍要给出 beta 版本号');
+
+      // 不清缓存直接切到 Beta 通道：必须重新查，不能复用稳定通道缓存
+      const bt = await u.check({ channel: 'beta', current: '3.2.39-beta.9' });
+      assert.strictEqual(bt.channel, 'beta');
+      assert.strictEqual(bt.latest, '3.2.39-beta.10');
+      assert.strictEqual(bt.hasUpdate, true);
+      assert.ok(feedCalls >= 2, '切换通道不能命中旧通道的缓存');
+
+      // 再切回稳定通道同样不能串用 beta 缓存
+      const st2 = await u.check({ channel: 'stable', current: '3.2.39-beta.9' });
+      assert.strictEqual(st2.latest, '3.2.38');
+      assert.strictEqual(st2.hasUpdate, false);
+    } finally {
+      net.getText = orig;
+      u.clearCache();
+    }
   });
 
   await testAsync('更新检查：latest 指向预编译库时不能推出假版本，两条通道都要给出原因', async () => {
