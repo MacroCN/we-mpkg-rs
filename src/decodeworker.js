@@ -341,13 +341,17 @@ async function unpackChunk(enc, key, sha, pick) {
   // 这里算出来的值和 manifest 的 sha 不是一个东西 —— 留空，由主线程解完再算
   // （否则每一块 ZIP 都会被误判成坏块）。
   const sha1 = out && sha ? crypto.createHash('sha1').update(out).digest('hex') : '';
-  // VZip 各路解码次数（线程内累计快照）：线程的 vzip.lzmaStats 跟主线程不是一份内存，
-  // 不回传的话主线程的周期日志永远看不到 native 有没有生效 —— 随结果一并带回去，主线程按增量汇总。
+  // VZip / VZstd 各路解码次数（线程内累计快照）：线程里的 lzmaStats / zstdStats 跟主线程不是
+  // 一份内存，不回传的话主线程的周期日志永远看不到 native 有没有生效 —— 随结果一并带回去，
+  // 主线程按线程求增量汇总（decodepool 的 addLz / addZs）。
   const lz = kind === 'vzip'
     ? { native: vzip.lzmaStats.nativeChunks, wasm: vzip.lzmaStats.wasmChunks, js: vzip.lzmaStats.jsChunks }
     : null;
+  const zs = kind === 'vzstd'
+    ? { native: vzstd.zstdStats.nativeChunks, wasm: vzstd.zstdStats.wasmChunks }
+    : null;
   const t3 = hr();
-  return { plain, out, kind, sha1, lz, ms: { aes: t1 - t0, unzip: t2 - t1, sha: t3 - t2, total: t3 - t0 } };
+  return { plain, out, kind, sha1, lz, zs, ms: { aes: t1 - t0, unzip: t2 - t1, sha: t3 - t2, total: t3 - t0 } };
 }
 
 /** 写盘前先校验：坏块绝不能写进文件（长度 / sha 任一对不上都算坏块） */
@@ -466,6 +470,7 @@ async function handle(msg) {
         kind: r.kind,
         isVzip: r.kind === 'vzip',
         lz: r.lz,
+        zs: r.zs,
         sha1: r.sha1,
         pooled: reused,
         wheap: heapMb(),
@@ -487,6 +492,7 @@ async function handle(msg) {
       kind: r.kind,
       isVzip: r.kind === 'vzip',
       lz: r.lz,
+      zs: r.zs,
       sha1: r.sha1,
       pooled: reused,
       wheap: heapMb(),
@@ -547,6 +553,7 @@ function handleFetch(msg) {
           len: r.out.length,
           kind: r.kind,
           lz: r.lz,
+          zs: r.zs,
           sha1: r.sha1,
           wheap: heapMb(),
           net: {

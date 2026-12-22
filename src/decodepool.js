@@ -42,7 +42,9 @@ function defaultWorkers() {
 
 const stats = { ok: 0, fail: 0, timeout: 0, spawnError: null, workers: 0, want: 0, workerHeapMb: 0, workerScav: 0, workerMark: 0,
   // VZip 各路解码次数（native Rust addon / wasm / 内置 JS）：线程回执里带的是线程内累计值，这里按线程求增量汇总
-  lzma: { native: 0, wasm: 0, js: 0 } };
+  lzma: { native: 0, wasm: 0, js: 0 },
+  // VZstd 各路解码次数（native Rust addon / wasm）：口径同 lzma
+  zstd: { native: 0, wasm: 0 } };
 
 let shuttingDown = false; // 主动终止（进程退出/测试清理）时不要报错
 let started = false;      // 是否已经尝试过起线程
@@ -140,7 +142,7 @@ function spawnOne(Worker) {
     // CPU 日志里就会漏标，看起来像「有一堆不明 worker 在烧核」。
     const before = taskTids();
     const w = new Worker(WORKER_FILE);
-    const slot = { w, busy: false, job: null, queue: [], done: 0, pending: new Map(), lzSeen: { native: 0, wasm: 0, js: 0 } };
+    const slot = { w, busy: false, job: null, queue: [], done: 0, pending: new Map(), lzSeen: { native: 0, wasm: 0, js: 0 }, zsSeen: { native: 0, wasm: 0 } };
     setTimeout(() => {
       for (const tid of taskTids()) if (!before.has(tid)) decodeTids.add(Number(tid));
     }, 300).unref?.();
@@ -318,6 +320,16 @@ function addLz(slot, lz) {
   slot.lzSeen = cur;
 }
 
+/** VZstd 计数同 addLz：线程回执带的是线程内累计值，按线程求差后累加进全局 */
+function addZs(slot, zs) {
+  if (!zs || typeof zs !== 'object') return;
+  const prev = slot.zsSeen || { native: 0, wasm: 0 };
+  const cur = { native: Number(zs.native) || 0, wasm: Number(zs.wasm) || 0 };
+  if (cur.native > prev.native) stats.zstd.native += cur.native - prev.native;
+  if (cur.wasm > prev.wasm) stats.zstd.wasm += cur.wasm - prev.wasm;
+  slot.zsSeen = cur;
+}
+
 /**
  * @param {any} slot
  * @param {WorkerReply} m
@@ -337,7 +349,11 @@ function onMessage(slot, m) {
     slot.pending.delete(m.id);
     if (m.type === 'done') {
       stats.ok += 1;
+      // 线程自己收包这条路径以前没记 per-thread 累计，日志里永远是「累计 0 / 0 块」，
+      // 看不出两条线程是不是真在均分 —— 和 decode 路径一样记到 slot.done 上
+      slot.done += 1;
       addLz(slot, m.lz);
+      addZs(slot, m.zs);
       if (m.wheap) stats.workerHeapMb = Number(m.wheap) || 0;
       if (m.wgc) {
         stats.workerScav += Number(m.wgc.scav) || 0;
@@ -381,7 +397,11 @@ function onMessage(slot, m) {
 
   if (m.type === 'done') {
     stats.ok += 1;
+    // 成功解完一块就记到这条线程头上（含线程写盘的 nowrite 分支），
+    // 否则「线程分布」只统计了不带写盘的那条路
+    slot.done += 1;
     addLz(slot, m.lz);
+    addZs(slot, m.zs);
     if (m.wheap) stats.workerHeapMb = Number(m.wheap) || 0;
     if (m.wgc) {
       stats.workerScav += Number(m.wgc.scav) || 0;
@@ -403,7 +423,6 @@ function onMessage(slot, m) {
       pump(slot);
       return;
     }
-    slot.done += 1;
     respawnAttempts = 0; // 能正常出结果就算恢复健康，下次掉线重新从 5 s 起算
     // 回传缓冲的拷贝也在主线程上：一起记进 mainMs，日志才对得上
     const tc = hr();
@@ -573,6 +592,7 @@ function snapshot() {
   return {
     ...stats,
     lzma: { ...stats.lzma },
+    zstd: { ...stats.zstd },
     perThread: workers.map((w) => w.done),
     queued: workers.reduce((n, w) => n + w.queue.length, 0),
     fetching: workers.reduce((n, w) => n + w.pending.size, 0),

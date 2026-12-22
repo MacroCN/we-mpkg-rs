@@ -478,6 +478,10 @@ async function defaultDecode(enc, key, sha, timing, reuseBuf, transferIn, writeT
         const ms = r.ms || {};
         t.offMain = (t.offMain || 0) + (Number(ms.total) || 0);
         t.ipc = (t.ipc || 0) + (Number(r.mainMs) || 0);
+        // 解码线程的分项（解密/解压/sha1）一并累计：只记 total 时，哪一段贵只能靠猜
+        t.wAes = (t.wAes || 0) + (Number(ms.aes) || 0);
+        t.wUnzip = (t.wUnzip || 0) + (Number(ms.unzip) || 0);
+        t.wSha = (t.wSha || 0) + (Number(ms.sha) || 0);
         t.threadWrite = (t.threadWrite || 0) + 1;
         if (r.kind === 'vzstd') fmtStats.vzstd++;
         else if (r.kind === 'vzip') fmtStats.vzip++;
@@ -492,6 +496,9 @@ async function defaultDecode(enc, key, sha, timing, reuseBuf, transferIn, writeT
       t.offMain = (t.offMain || 0) + (Number(ms.total) || 0);
       // 主线程上确实做过的事：结构化克隆的收发拷贝（几百微秒级）
       t.ipc = (t.ipc || 0) + (Number(r.mainMs) || 0);
+      t.wAes = (t.wAes || 0) + (Number(ms.aes) || 0);
+      t.wUnzip = (t.wUnzip || 0) + (Number(ms.unzip) || 0);
+      t.wSha = (t.wSha || 0) + (Number(ms.sha) || 0);
       if (r.out) {
         // VZip / VZstd：线程里已解到最终明文并算过 sha1，这里只比对。
         // 格式计数必须在主线程这里加：线程里解完的块不会再走 unzip()，
@@ -714,8 +721,18 @@ async function fetchAndDecodeInner(client, { appID, depotID, sha, server, timeou
           }), port);
         }
         const ms = r.ms || {};
-        // 主线程占用≈0：整条链都不在这里，只有一次 postMessage 的收发
-        noteDecode(r.len, 0, { offMain: Number(ms.total) || 0, ipc: 0 });
+        // 线程里解完的块不走 unzip()，容器分布只能在这里记；不记的话「VZstd / VZip / 其它」永远是 0
+        if (r.kind === 'vzstd') fmtStats.vzstd++;
+        else if (r.kind === 'vzip') fmtStats.vzip++;
+        // 主线程占用≈0：整条链都不在这里，只有一次 postMessage 的收发。
+        // 线程侧的 aes/unzip/sha1 分项一起记账：只留 total 时 15.6 ms/MB 里的构成说不清
+        noteDecode(r.len, 0, {
+          offMain: Number(ms.total) || 0,
+          ipc: 0,
+          wAes: Number(ms.aes) || 0,
+          wUnzip: Number(ms.unzip) || 0,
+          wSha: Number(ms.sha) || 0,
+        });
         // 限速只扣这台机器真正烧掉的 CPU：解密/解压/sha1（ms.total）+ 收包拷贝（copyMs，线程里实测）。
         //
         // 这里原本是 `ms.total + ms.net*0.15 + cost*0.02`，两个折算项都拿「含等 CDN 的墙钟」当 CPU：
@@ -777,11 +794,15 @@ async function fetchAndDecodeInner(client, { appID, depotID, sha, server, timeou
 
 // 解码开销统计：每 64 MB 往日志里落一行，诊断包里能直接对比改前改后
 // （用 64 MB 而不是 512 MB：真机上一个 3 GB 的条目卡住时，要能马上看到数）
-const decStats = { bytes: 0, ms: 0, chunks: 0, aesMs: 0, zstdMs: 0, shaMs: 0, ipcMs: 0, offMs: 0, wallStartAt: 0, cpuMark: null, cpuBill: null };
+const decStats = { bytes: 0, ms: 0, chunks: 0, aesMs: 0, zstdMs: 0, shaMs: 0, ipcMs: 0, offMs: 0,
+  // 解码线程口径的 aes / 解压 / sha1 分项（与 offMs 同一窗口，进「解码线程：…」那一行）
+  wAesMs: 0, wUnzipMs: 0, wShaMs: 0, wallStartAt: 0, cpuMark: null, cpuBill: null };
 // 分块压缩格式分布：VZstd（wasm zstd）与 VZip（LZMA）的耗时差一个数量级，必须分开记
 const fmtStats = { vzstd: 0, vzip: 0, other: 0 };
 // VZip 里到底是谁解的：wasm / 内置 JS / 解码线程（vzip.js 与 decodepool.js 各自记账）
 const lzmaStats = vzip.lzmaStats;
+// VZstd 里到底是谁解的（native / wasm）：主线程这一份直接读；解码线程各自那份经 decodepool 汇总
+const zstdStats = vzstd.zstdStats;
 const DEC_LOG_BYTES = 64 * 1024 * 1024;
 // 自检至少要观察这么久墙钟：网络快时 64 MB 窗口可能只有两三秒，突发并发很容易
 // 让短窗口超过一半，样本太短时只记录不自动放宽。
@@ -1014,6 +1035,19 @@ function poolLz() {
   } catch { return { native: 0, wasm: 0, js: 0 }; }
 }
 
+/** 解码线程的 VZstd 各路解码次数（native / wasm），同样是窗口内增量 */
+let poolZsSeen = { native: 0, wasm: 0 };
+function poolZs() {
+  try {
+    /** @type {any} */
+    const z = require('./decodepool').snapshot().zstd;
+    const cur = { native: Number(z && z.native) || 0, wasm: Number(z && z.wasm) || 0 };
+    const d = { native: cur.native - poolZsSeen.native, wasm: cur.wasm - poolZsSeen.wasm };
+    poolZsSeen = cur;
+    return { native: Math.max(0, d.native), wasm: Math.max(0, d.wasm) };
+  } catch { return { native: 0, wasm: 0 }; }
+}
+
 /**
  * 主线程开销分项：主线程账只有总额时，优化全靠猜；这里把收包拷贝/线程收发/
  * 落盘/断点保存/进度推送拆成 ms/MB。没有采样的项不打印（避免一屏全 0.0）。
@@ -1054,6 +1088,9 @@ function noteDecode(bytes, ms, stages = {}) {
   decStats.shaMs += stages.sha || 0;
   decStats.ipcMs += stages.ipc || 0;
   decStats.offMs += stages.offMain || 0;
+  decStats.wAesMs += stages.wAes || 0;
+  decStats.wUnzipMs += stages.wUnzip || 0;
+  decStats.wShaMs += stages.wSha || 0;
   if (decStats.bytes < DEC_LOG_BYTES) return;
   const winEndAt = clock.nowMs();
   // 统计照常累加（/api 与测试要用），但拼字符串+打印只在诊断模式/开发构建下做：
@@ -1065,10 +1102,14 @@ function noteDecode(bytes, ms, stages = {}) {
   // fmtStats.vzip，以前拿它当门控，纯线程取块时「VZip 解码」整行都不打 ——
   // beta.2 诊断日志就是因此看不出 native 到底生效没有。每个窗口无条件取一次增量再决定打不打。
   const wlLz = poolLz();
+  const wlZs = poolZs();
   const wlOk = poolOk();
-  const lzActive = fmtStats.vzip > 0 || wlOk > 0
-    || (wlLz.native + wlLz.wasm + wlLz.js) > 0
+  const wlLzChunks = wlLz.native + wlLz.wasm + wlLz.js;
+  const wlZsChunks = wlZs.native + wlZs.wasm;
+  const vzipActive = fmtStats.vzip > 0 || wlLzChunks > 0
     || (lzmaStats.nativeChunks + lzmaStats.wasmChunks + lzmaStats.jsChunks) > 0;
+  const zstdActive = fmtStats.vzstd > 0 || wlZsChunks > 0
+    || (zstdStats.nativeChunks + zstdStats.wasmChunks) > 0;
   // 第一屏先报一次本机 AES-GCM 基准：分项里「其它（TLS/解析等）」到底能不能降，
   // 取决于解密本身是 1 ms/MB 还是 10 ms/MB（见 aesbench.js 里的推导）
   if (!aesPrinted) {
@@ -1101,7 +1142,8 @@ function noteDecode(bytes, ms, stages = {}) {
     + `）`
     + mainThreadNote(mb, decStats.cpuBill ? decStats.cpuBill.main : 0)
     + (decStats.offMs > 0
-      ? `\n  解码线程：${(decStats.offMs / 1000).toFixed(1)} s（${per(decStats.offMs)} ms/MB，不在主线程）`
+      ? `\n  解码线程：${(decStats.offMs / 1000).toFixed(1)} s（${per(decStats.offMs)} ms/MB，不在主线程`
+        + `；解密 ${per(decStats.wAesMs)} / 解压 ${per(decStats.wUnzipMs)} / sha1 ${per(decStats.wShaMs)}）`
       : '')
     // 线程自己收包这条路：明文从头到尾没进过主线程（也就没有那 1 MB 的跨线程搬运）
     + (wfetchStats.chunks
@@ -1110,16 +1152,22 @@ function noteDecode(bytes, ms, stages = {}) {
         + `收包事件 ${(wfetchStats.evts / (wfetchStats.bytes / 1048576)).toFixed(1)} 次/MB，拷进缓冲 ${(wfetchStats.copyMs / (wfetchStats.bytes / 1048576)).toFixed(1)} ms/MB，落盘 ${(wfetchStats.writeMs / (wfetchStats.bytes / 1048576)).toFixed(1)} ms/MB，首包均 ${(wfetchStats.firstMs / Math.max(1, wfetchStats.chunks)).toFixed(0)} ms，读水位 ${Math.round(readRecvHwm() / 1024)} KB）`
         + (fetchWorkerNotContainer ? `；${fetchWorkerNotContainer} 块不是 VZip/VZstd，走主线程` : '')
       : '')
-    + (lzActive
-      ? `\n  VZip 解码：解码线程 ${wlOk} 块（native ${wlLz.native} / wasm ${wlLz.wasm} / JS ${wlLz.js}）`
+    + (vzipActive
+      ? `\n  VZip 解码：解码线程 ${wlLzChunks} 块（native ${wlLz.native} / wasm ${wlLz.wasm} / JS ${wlLz.js}）`
         + ` / 主线程 native ${lzmaStats.nativeChunks} 块 / wasm ${lzmaStats.wasmChunks} 块 / JS ${lzmaStats.jsChunks} 块`
-        + (() => {
-          try {
-            const s2 = require('./decodepool').snapshot();
-            if (!s2.workers) return '';
-            return `\n  线程分布：${s2.workers} 条（累计 ${s2.perThread.join(' / ')} 块，各线程近似均分才说明真的在并行）`;
-          } catch { return ''; }
-        })()
+      : '')
+    + (zstdActive
+      ? `\n  VZstd 解码：解码线程 ${wlZsChunks} 块（native ${wlZs.native} / wasm ${wlZs.wasm}）`
+        + ` / 主线程 native ${zstdStats.nativeChunks} 块 / wasm ${zstdStats.wasmChunks} 块`
+      : '')
+    + ((vzipActive || zstdActive || fmtStats.other > 0 || wlOk > 0)
+      ? (() => {
+        try {
+          const s2 = require('./decodepool').snapshot();
+          if (!s2.workers) return '';
+          return `\n  线程分布：${s2.workers} 条（累计 ${s2.perThread.join(' / ')} 块，各线程近似均分才说明真的在并行）`;
+        } catch { return ''; }
+      })()
       : '')
     + (wallSec
       ? `\n  吞吐：${mb.toFixed(0)} MB / ${wallSec.toFixed(1)} s = ${mbps} MB/s；`
@@ -1163,6 +1211,9 @@ function resetDecStats(atMs) {
   decStats.shaMs = 0;
   decStats.ipcMs = 0;
   decStats.offMs = 0;
+  decStats.wAesMs = 0;
+  decStats.wUnzipMs = 0;
+  decStats.wShaMs = 0;
   recvStats.events = 0;
   mstats.reset();
   // 窗口对齐：旧窗口结算的同一时刻就是新窗口的起点，紧跟着触发的 paceDecode 不会再落到没有墙钟的窗口里
@@ -1186,6 +1237,8 @@ function resetDecStats(atMs) {
   lzmaStats.nativeChunks = 0;
   lzmaStats.wasmChunks = 0;
   lzmaStats.jsChunks = 0;
+  zstdStats.nativeChunks = 0;
+  zstdStats.wasmChunks = 0;
   resetPaceWindow(now);
   decPool.hits = 0;
   decPool.misses = 0;
@@ -1197,6 +1250,7 @@ function decodeStats() {
     ...decStats,
     fmt: { ...fmtStats },
     lzma: { ...lzmaStats },
+    zstd: { ...zstdStats },
     pace: { budgetMs: decodeBudgetMs, on: paceOn, ...paceStats },
   };
 }

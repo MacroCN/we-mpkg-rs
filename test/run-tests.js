@@ -5901,6 +5901,13 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     for (const k of ['aesMs', 'zstdMs', 'shaMs']) {
       assert.ok(k in before, `decodeStats 缺少 ${k}`);
     }
+    // 解码线程口径的三段分项也要有（只记 total 时 15.6 ms/MB 的构成说不清）
+    for (const k of ['wAesMs', 'wUnzipMs', 'wShaMs']) {
+      assert.ok(k in before, `decodeStats 缺少 ${k}`);
+    }
+    // VZstd 的 native/wasm 记账（native 失败会静默回退 wasm，不记账看不出走没走成）
+    assert.ok(before.zstd && typeof before.zstd.nativeChunks === 'number' && typeof before.zstd.wasmChunks === 'number',
+      'decodeStats 缺少 VZstd 的 native/wasm 计数');
     // 压缩格式分布也要有（VZstd / VZip 的耗时差一个数量级）
     assert.ok(before.fmt && typeof before.fmt.vzstd === 'number' && typeof before.fmt.vzip === 'number');
   });
@@ -6168,7 +6175,11 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     const container = Buffer.concat([head, frame, tail]);
 
     assert.ok(vzstd.isVzstd(container), 'VSZa 头必须被识别为 VZstd');
+    const zMain0 = chunkfetch.decodeStats().zstd;
     assert.strictEqual(Buffer.compare(await vzstd.unzipVzstd(container), raw), 0, 'VZstd 解出来的内容不一致');
+    const zMain1 = chunkfetch.decodeStats().zstd;
+    assert.ok((zMain1.nativeChunks - zMain0.nativeChunks) + (zMain1.wasmChunks - zMain0.wasmChunks) >= 1,
+      '主线程解一块 VZstd 应当记一笔 native/wasm 账');
 
     // 尾部标记是 3 字节 'zsv'：按 2 字节读会永远对不上，导致每块都静默退回 steam-user
     const broken = Buffer.from(container);
@@ -6184,10 +6195,16 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     const key = crypto.randomBytes(32);
     const sha = crypto.createHash('sha1').update(raw).digest('hex');
     const before = pool.snapshot().ok;
+    const zBefore = pool.snapshot().zstd;
     const timing = {};
     const out = await chunkfetch.__decodeForTest(SteamCrypto.symmetricEncrypt(container, key), key, sha, timing);
     assert.strictEqual(Buffer.compare(out, raw), 0, 'VZstd 线程解出来的内容不一致');
     assert.ok(pool.snapshot().ok > before, 'VZstd 应当由解码线程解（没有走线程说明又退回主线程了）');
+    // 线程里那本 VZstd 账（native/wasm）必须回传主线程：线程实例和主线程不是一份内存
+    const zAfter = pool.snapshot().zstd;
+    assert.ok((zAfter.native - zBefore.native) + (zAfter.wasm - zBefore.wasm) >= 1,
+      '线程解 VZstd 的 native/wasm 计数必须回传到池子快照');
+    assert.ok(timing.offMain > 0, '线程内耗时（aes/unzip/sha/total）应记在 offMain 上');
     assert.ok(timing.offMain > 0 && !timing.aes, '解密/解压都该记在 offMain 上');
     // 坏块仍要拦住
     let bad = null;
@@ -7833,6 +7850,10 @@ test('saveToken replace：换账号不继承旧账号名', () => {
       cf.__setFetchImpl(() => { mainFetchCalled += 1; return Promise.resolve(enc); });
       cf.clearKeyCache();
       const before = cf.__wfetch().chunks;
+      const d0 = cf.decodeStats();
+      let poolForPt = null;
+      let pt0 = 0;
+      try { poolForPt = require('../src/decodepool'); pt0 = poolForPt.snapshot().perThread.reduce((a, b) => a + b, 0); } catch { /* 没池子就不断言 */ }
 
       await withChunkServer(enc, async ({ port }) => {
         const file = path.join(tmp('we2e'), 'chunk.bin');
@@ -7854,6 +7875,14 @@ test('saveToken replace：换账号不继承旧账号名', () => {
         assert.strictEqual(Buffer.compare(got.subarray(3, 3 + plain.length), plain), 0);
       });
       assert.strictEqual(cf.__wfetch().chunks, before + 1, '统计要记到「线程取块」上');
+      // 解码线程的三段分项（aes/unzip/sha1）要随线程回执累计到主线程窗口统计里
+      const d1 = cf.decodeStats();
+      assert.ok(d1.wAesMs > d0.wAesMs, '线程取块的解密分项应累计到 wAesMs');
+      assert.ok((d1.wUnzipMs - d0.wUnzipMs) > 0 || (d1.wShaMs - d0.wShaMs) > 0, '线程取块的解压/sha1 分项应累计');
+      if (poolForPt && poolForPt.snapshot().available) {
+        const pt1 = poolForPt.snapshot().perThread.reduce((a, b) => a + b, 0);
+        assert.strictEqual(pt1, pt0 + 1, '线程取块的成功块数也要计入 per-thread 累计');
+      }
       cf.__setFetchImpl(null);
   });
 
