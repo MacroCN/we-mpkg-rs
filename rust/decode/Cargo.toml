@@ -11,8 +11,9 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 # N-API 绑定：napi4 是 Node 10+ 都支持的最低稳定 ABI，nodejs-mobile 18 兼容。
-# 默认 feature 带 dyn-symbols，Android 上 addon 不链接 libnode、运行时动态解析符号，正是所需。
-napi = "2"
+# dyn-symbols：Android 上 addon 不链接 libnode、运行时动态解析符号，正是所需；
+# 宿主上同样合法（只是把符号解析从链接期挪到运行时）。
+napi = { version = "2", features = ["dyn-symbols"] }
 napi-derive = "2"
 # 纯 Rust LZMA，lzma-wasm 的底层就是它（hasenbanck/lzma-rust2）。
 # 只开 std（解码），不开 encoder/lzip/xz/optimization：第一版走 100% safe Rust，交叉编译最稳。
