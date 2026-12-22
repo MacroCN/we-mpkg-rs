@@ -81,7 +81,7 @@ fn zstd_decode_impl(data: &[u8], expected_size: usize) -> Result<Vec<u8>, String
 }
 
 /// VZip 单块 LZMA 解码（N-API 入口）。
-#[napi]
+#[napi(catch_unwind)]
 pub fn lzma_decompress(alone: Buffer, expected_size: u32) -> napi::Result<Buffer> {
     let out = lzma_decode_impl(alone.as_ref(), expected_size as usize)
         .map_err(napi::Error::from_reason)?;
@@ -89,7 +89,7 @@ pub fn lzma_decompress(alone: Buffer, expected_size: u32) -> napi::Result<Buffer
 }
 
 /// VZstd 单块 zstd 解码（N-API 入口）。
-#[napi]
+#[napi(catch_unwind)]
 pub fn zstd_decompress(compressed: Buffer, expected_size: u32) -> napi::Result<Buffer> {
     let out = zstd_decode_impl(compressed.as_ref(), expected_size as usize)
         .map_err(napi::Error::from_reason)?;
@@ -142,7 +142,7 @@ fn sha1_hex_impl(data: &[u8]) -> String {
 }
 
 /// Steam 分块解密（N-API 入口）。
-#[napi]
+#[napi(catch_unwind)]
 pub fn decrypt_chunk(input: Buffer, key: Buffer) -> napi::Result<Buffer> {
     let out = decrypt_chunk_impl(input.as_ref(), key.as_ref())
         .map_err(napi::Error::from_reason)?;
@@ -150,7 +150,7 @@ pub fn decrypt_chunk(input: Buffer, key: Buffer) -> napi::Result<Buffer> {
 }
 
 /// SHA-1 摘要（N-API 入口，返回小写 hex）。
-#[napi]
+#[napi(catch_unwind)]
 pub fn sha1_hex(data: Buffer) -> String {
     sha1_hex_impl(data.as_ref())
 }
@@ -165,13 +165,13 @@ fn crc32_update_impl(crc: u32, data: &[u8]) -> u32 {
     h.finalize() ^ 0xffff_ffff
 }
 
-#[napi]
+#[napi(catch_unwind)]
 pub fn crc32_update(crc: u32, data: Buffer) -> u32 {
     crc32_update_impl(crc, data.as_ref())
 }
 
 /// 与 zip.js 的 crc32(buf) 等价（整块标准 CRC32）。
-#[napi]
+#[napi(catch_unwind)]
 pub fn crc32(data: Buffer) -> u32 {
     crc32_update_impl(0xffff_ffff, data.as_ref()) ^ 0xffff_ffff
 }
@@ -192,8 +192,15 @@ fn fetch_out_to_js(env: &Env, out: tlsfetch::FetchOut) -> napi::Result<JsObject>
     Ok(o)
 }
 
+fn port_to_u16(port: u32) -> napi::Result<u16> {
+    if port == 0 || port > u16::MAX as u32 {
+        return Err(napi::Error::from_reason(format!("端口非法: {}", port)));
+    }
+    Ok(port as u16)
+}
+
 /// 同步 HTTPS GET（直连）：给一次性收包基准线程用，量的是「当前线程」的 CPU。
-#[napi]
+#[napi(catch_unwind)]
 pub fn fetch_https_sync(
     env: Env,
     hostname: String,
@@ -203,9 +210,10 @@ pub fn fetch_https_sync(
     timeout_ms: u32,
     family: u32,
 ) -> napi::Result<JsObject> {
+    let port = port_to_u16(port)?;
     let out = tlsfetch::fetch_https(
         &hostname,
-        port as u16,
+        port,
         &path,
         &vhost,
         timeout_ms as u64,
@@ -225,7 +233,7 @@ enum FetchEvent {
 /// 不走 N-API AsyncTask：那会占用 libuv 线程池（默认 4 条，全进程 worker 共用），
 /// 并发收包一多连 fs.write 都要排在后面。这里每次收包起一条独立 OS 线程，
 /// TLS 配置与连接池全局共享。
-#[napi]
+#[napi(catch_unwind)]
 pub fn fetch_https_start(
     hostname: String,
     port: u32,
@@ -235,6 +243,7 @@ pub fn fetch_https_start(
     family: u32,
     callback: JsFunction,
 ) -> napi::Result<()> {
+    let port = port_to_u16(port)?;
     let tsfn: ThreadsafeFunction<FetchEvent, ErrorStrategy::Fatal> = callback
         .create_threadsafe_function(0, |ctx: ThreadSafeCallContext<FetchEvent>| {
             let env = ctx.env;
@@ -252,20 +261,29 @@ pub fn fetch_https_start(
                 }
             }
         })?;
-    std::thread::spawn(move || {
-        let ev = match tlsfetch::fetch_https(
-            &hostname,
-            port as u16,
-            &path,
-            &vhost,
-            timeout_ms as u64,
-            family,
-        ) {
-            Ok(out) => FetchEvent::Done(out),
-            Err(e) => FetchEvent::Err(e),
-        };
-        let _ = tsfn.call(ev, ThreadsafeFunctionCallMode::NonBlocking);
-    });
+    // 用 Builder 而不是 spawn：线程创建失败要返回 JS 错误，不能直接 panic 穿过 FFI
+    let spawned = std::thread::Builder::new()
+        .name("wempkg-tls".to_string())
+        .spawn(move || {
+            let ev = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                tlsfetch::fetch_https(
+                    &hostname,
+                    port,
+                    &path,
+                    &vhost,
+                    timeout_ms as u64,
+                    family,
+                )
+            })) {
+                Ok(Ok(out)) => FetchEvent::Done(out),
+                Ok(Err(e)) => FetchEvent::Err(e),
+                Err(_) => FetchEvent::Err("native TLS 收包内部错误".to_string()),
+            };
+            let _ = tsfn.call(ev, ThreadsafeFunctionCallMode::NonBlocking);
+        });
+    if let Err(e) = spawned {
+        return Err(napi::Error::from_reason(format!("启动 TLS 收包线程失败: {}", e)));
+    }
     Ok(())
 }
 

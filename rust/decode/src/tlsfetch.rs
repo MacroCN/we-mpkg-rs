@@ -22,6 +22,42 @@ const POOL_MAX_PER_HOST: usize = 4;
 const POOL_MAX_TOTAL: usize = 16;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 256 * 1024 * 1024;
+const MAX_CHUNK_LINE: usize = 1024;
+/// Content-Length 响应的首轮预分配上限：避免恶意/异常的超大 Content-Length 直接锁死几百 MB
+const MAX_PREALLOC: usize = 1024 * 1024;
+
+/// 校验回环到 HTTP 请求行/Host 头的输入：禁止 CR/LF/NUL 等控制字符，防请求头注入。
+fn valid_host_token(s: &str) -> bool {
+    !s.is_empty() && !s.bytes().any(|b| b <= 0x20 || b == 0x7f)
+}
+
+fn valid_request_path(s: &str) -> bool {
+    s.starts_with('/') && !s.bytes().any(|b| b <= 0x20 || b == 0x7f)
+}
+
+fn parse_chunk_size(line: &[u8]) -> Result<usize, String> {
+    let size_txt = String::from_utf8_lossy(line);
+    let size_hex = size_txt.split(';').next().unwrap_or("").trim();
+    usize::from_str_radix(size_hex, 16)
+        .map_err(|_| format!("chunked 长度非法: {}", size_hex))
+}
+
+/// 计算一个 chunk 的数据结束位置，同时做溢出与总长度上限检查。
+/// 返回 `pos + size + 2`（含结尾 CRLF）。
+fn checked_chunk_end(decoded_len: usize, size: usize, pos: usize) -> Result<usize, String> {
+    if size > MAX_BODY_BYTES {
+        return Err("响应体过大".to_string());
+    }
+    if decoded_len
+        .checked_add(size)
+        .map_or(true, |v| v > MAX_BODY_BYTES)
+    {
+        return Err("响应体过大".to_string());
+    }
+    pos.checked_add(size)
+        .and_then(|v| v.checked_add(2))
+        .ok_or_else(|| "chunked 长度溢出".to_string())
+}
 
 pub struct FetchOut {
     pub buf: Vec<u8>,
@@ -40,7 +76,8 @@ struct Pooled {
     at: Instant,
 }
 
-type Pool = Mutex<HashMap<String, Vec<Pooled>>>;
+type PoolKey = (String, u16, String);
+type Pool = Mutex<HashMap<PoolKey, Vec<Pooled>>>;
 
 fn pool() -> &'static Pool {
     static POOL: OnceLock<Pool> = OnceLock::new();
@@ -176,34 +213,32 @@ fn exchange(
     vhost: &str,
     timeout: Duration,
     started: Instant,
-) -> Result<(FetchOut, bool), String> {
+) -> Result<(FetchOut, bool), (String, bool)> {
+    let timeout_txt = |e: &std::io::Error| (timeout_err(e, timeout.as_millis() as u64), true);
     let req = format!(
         "GET {} HTTP/1.1\r\nHost: {}\r\nAccept: text/html,*/*;q=0.9\r\nAccept-Encoding: identity\r\nAccept-Charset: ISO-8859-1,utf-8,*;q=0.7\r\nUser-Agent: Valve/Steam HTTP Client 1.0\r\nConnection: keep-alive\r\n\r\n",
         path, vhost
     );
-    stream
-        .write_all(req.as_bytes())
-        .map_err(|e| timeout_err(&e, timeout.as_millis() as u64))?;
-    stream
-        .flush()
-        .map_err(|e| timeout_err(&e, timeout.as_millis() as u64))?;
+    stream.write_all(req.as_bytes()).map_err(|e| timeout_txt(&e))?;
+    stream.flush().map_err(|e| timeout_txt(&e))?;
 
     let mut head: Vec<u8> = Vec::with_capacity(4096);
     let mut tmp = [0u8; 16 * 1024];
     let head_end;
     loop {
         if let Some(p) = find_header_end(&head) {
+            if p > MAX_HEADER_BYTES {
+                return Err(("HTTP 响应头过长".to_string(), false));
+            }
             head_end = p;
             break;
         }
         if head.len() >= MAX_HEADER_BYTES {
-            return Err("HTTP 响应头过长".to_string());
+            return Err(("HTTP 响应头过长".to_string(), false));
         }
-        let n = stream
-            .read(&mut tmp)
-            .map_err(|e| timeout_err(&e, timeout.as_millis() as u64))?;
+        let n = stream.read(&mut tmp).map_err(|e| timeout_txt(&e))?;
         if n == 0 {
-            return Err("socket hang up".to_string());
+            return Err(("socket hang up".to_string(), true));
         }
         head.extend_from_slice(&tmp[..n]);
     }
@@ -216,9 +251,9 @@ fn exchange(
     let code: u32 = sp
         .next()
         .and_then(|s| s.parse().ok())
-        .ok_or_else(|| "HTTP 响应状态行无法解析".to_string())?;
+        .ok_or_else(|| ("HTTP 响应状态行无法解析".to_string(), false))?;
     if code != 200 {
-        return Err(format!("HTTP {}", code));
+        return Err((format!("HTTP {}", code), false));
     }
     let mut content_length: Option<usize> = None;
     let mut chunked = false;
@@ -256,61 +291,57 @@ fn exchange(
         let mut decoded: Vec<u8> = Vec::new();
         let mut pos = 0usize;
         loop {
-            // 读够一行 chunk size
+            // 读够一行 chunk size：单行长度也要设上限，否则无 CRLF 的响应能把内存撑爆
             let line_end = loop {
                 if let Some(p) = raw[pos..].windows(2).position(|w| w == b"\r\n") {
                     break pos + p;
                 }
-                let n = stream
-                    .read(&mut tmp)
-                    .map_err(|e| timeout_err(&e, timeout.as_millis() as u64))?;
+                if raw.len().saturating_sub(pos) > MAX_CHUNK_LINE {
+                    return Err(("chunked 长度行过长".to_string(), false));
+                }
+                let n = stream.read(&mut tmp).map_err(|e| timeout_txt(&e))?;
                 if n == 0 {
-                    return Err("socket hang up".to_string());
+                    return Err(("socket hang up".to_string(), true));
                 }
                 evts += 1;
                 raw.extend_from_slice(&tmp[..n]);
             };
-            let size_txt = String::from_utf8_lossy(&raw[pos..line_end]);
-            let size_hex = size_txt.split(';').next().unwrap_or("").trim();
-            let size = usize::from_str_radix(size_hex, 16)
-                .map_err(|_| format!("chunked 长度非法: {}", size_hex))?;
+            let size = parse_chunk_size(&raw[pos..line_end])
+                .map_err(|e| (e, false))?;
             pos = line_end + 2;
             if size == 0 {
                 break;
             }
-            if decoded.len() + size > MAX_BODY_BYTES {
-                return Err("响应体过大".to_string());
-            }
-            while raw.len() < pos + size + 2 {
-                let n = stream
-                    .read(&mut tmp)
-                    .map_err(|e| timeout_err(&e, timeout.as_millis() as u64))?;
+            // 溢出 / 超过总长度上限都在这里拦下（大数相加在 release 会回绕）
+            let need = checked_chunk_end(decoded.len(), size, pos)
+                .map_err(|e| (e, false))?;
+            while raw.len() < need {
+                let n = stream.read(&mut tmp).map_err(|e| timeout_txt(&e))?;
                 if n == 0 {
-                    return Err("socket hang up".to_string());
+                    return Err(("socket hang up".to_string(), true));
                 }
                 evts += 1;
                 raw.extend_from_slice(&tmp[..n]);
             }
             decoded.extend_from_slice(&raw[pos..pos + size]);
-            pos += size + 2;
+            pos = need;
         }
         buf = decoded;
     } else if let Some(len) = content_length {
         if len > MAX_BODY_BYTES {
-            return Err(format!("响应体过大（{} 字节）", len));
+            return Err((format!("响应体过大（{} 字节）", len), false));
         }
         if body_prefix.len() > len {
             prefix_clean = false;
         }
-        buf = Vec::with_capacity(len);
+        // 按实际收到的量渐进扩容：合法的 200 MB Content-Length 不该在首包前就预分配 200 MB
+        buf = Vec::with_capacity(len.min(MAX_PREALLOC));
         buf.extend_from_slice(&body_prefix[..body_prefix.len().min(len)]);
         while buf.len() < len {
             let want = (len - buf.len()).min(tmp.len());
-            let n = stream
-                .read(&mut tmp[..want])
-                .map_err(|e| timeout_err(&e, timeout.as_millis() as u64))?;
+            let n = stream.read(&mut tmp[..want]).map_err(|e| timeout_txt(&e))?;
             if n == 0 {
-                return Err("socket hang up".to_string());
+                return Err(("socket hang up".to_string(), true));
             }
             evts += 1;
             buf.extend_from_slice(&tmp[..n]);
@@ -319,15 +350,13 @@ fn exchange(
     } else {
         buf = body_prefix.to_vec();
         loop {
-            let n = stream
-                .read(&mut tmp)
-                .map_err(|e| timeout_err(&e, timeout.as_millis() as u64))?;
+            let n = stream.read(&mut tmp).map_err(|e| timeout_txt(&e))?;
             if n == 0 {
                 break;
             }
             evts += 1;
-            if buf.len() + n > MAX_BODY_BYTES {
-                return Err("响应体过大".to_string());
+            if buf.len().checked_add(n).map_or(true, |v| v > MAX_BODY_BYTES) {
+                return Err(("响应体过大".to_string(), false));
             }
             buf.extend_from_slice(&tmp[..n]);
         }
@@ -363,7 +392,7 @@ fn exchange(
     Ok((out, reusable))
 }
 
-fn put_pool(key: String, item: Pooled) {
+fn put_pool(key: PoolKey, item: Pooled) {
     let Ok(mut map) = pool().lock() else { return };
     let now = Instant::now();
     // 清掉过期连接，顺便把全局总量压到上限
@@ -381,7 +410,7 @@ fn put_pool(key: String, item: Pooled) {
     }
     if total >= POOL_MAX_TOTAL {
         // 丢掉最久未用的一条（从各 host 的队首找最老）
-        let mut oldest: Option<(String, Instant)> = None;
+        let mut oldest: Option<(PoolKey, Instant)> = None;
         for (k, v) in map.iter() {
             if let Some(first) = v.first() {
                 let older = match &oldest {
@@ -408,16 +437,24 @@ fn put_pool(key: String, item: Pooled) {
     e.push(item);
 }
 
-fn take_pooled(key: &str) -> Option<Pooled> {
+fn take_pooled(key: &PoolKey) -> Option<Pooled> {
     let mut map = pool().lock().ok()?;
-    let v = map.get_mut(key)?;
     let now = Instant::now();
-    while let Some(p) = v.pop() {
-        if now.duration_since(p.at) < Duration::from_millis(POOL_IDLE_MS) {
-            return Some(p);
+    let mut found = None;
+    let mut empty = false;
+    if let Some(v) = map.get_mut(key) {
+        while let Some(p) = v.pop() {
+            if now.duration_since(p.at) < Duration::from_millis(POOL_IDLE_MS) {
+                found = Some(p);
+                break;
+            }
         }
+        empty = v.is_empty();
     }
-    None
+    if empty {
+        map.remove(key);
+    }
+    found
 }
 
 pub fn fetch_https(
@@ -428,15 +465,26 @@ pub fn fetch_https(
     timeout_ms: u64,
     family: u32,
 ) -> Result<FetchOut, String> {
+    if !valid_host_token(hostname) {
+        return Err(format!("TLS 主机名非法: {}", hostname));
+    }
+    if !valid_host_token(vhost) {
+        return Err(format!("Host 头非法: {}", vhost));
+    }
+    if !valid_request_path(path) {
+        return Err(format!("HTTP 请求路径非法: {}", path));
+    }
     let timeout_ms = timeout_ms.max(1000);
     let timeout = Duration::from_millis(timeout_ms);
     let cfg = tls_config()?;
-    let key = format!("{}:{}", hostname, port);
+    // 池 key 要带 vhost：同一 IP:port 上不同 Host 头的虚拟主机不能串连接
+    let key: PoolKey = (hostname.to_string(), port, vhost.to_string());
     let started = Instant::now();
 
-    // 第一轮：优先复用池里的连接；失败（对端已关闭/半开）就新建一条重试
+    // 第一轮：优先复用池里的连接；只有传输层失败（对端已关闭/半开）才新建一条重试。
+    // HTTP 4xx/5xx 或协议解析失败是确定性结果，重试只会白白多发一次请求。
     let mut pooled = take_pooled(&key);
-    let mut last_err: Option<String> = None;
+    let mut retried = false;
     loop {
         let using_pool = pooled.is_some();
         let mut stream = match pooled.take() {
@@ -457,14 +505,58 @@ pub fn fetch_https(
                 }
                 return Ok(out);
             }
-            Err(e) => {
-                if using_pool && last_err.is_none() {
-                    // 复用连接失败：重试一次新连接（GET 幂等，安全）
-                    last_err = Some(e);
+            Err((msg, retryable)) => {
+                if using_pool && retryable && !retried {
+                    retried = true;
                     continue;
                 }
-                return Err(e);
+                return Err(msg);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_request_tokens_against_injection() {
+        assert!(valid_request_path("/depot/123/chunk/abc"));
+        assert!(!valid_request_path("/depot/123\r\nX: y"));
+        assert!(!valid_request_path("/depot/123\n"));
+        assert!(!valid_request_path("no-slash"));
+        assert!(!valid_request_path("/has space"));
+        assert!(valid_host_token("cdn.steamcontent.com"));
+        assert!(valid_host_token("127.0.0.1:443"));
+        assert!(!valid_host_token(""));
+        assert!(!valid_host_token("cdn.steamcontent.com\r\nX: y"));
+    }
+
+    #[test]
+    fn chunk_size_and_overflow_are_rejected() {
+        assert_eq!(parse_chunk_size(b"1a;ext=1").unwrap(), 0x1a);
+        assert!(parse_chunk_size(b"xyz").is_err());
+        assert_eq!(checked_chunk_end(0, 5, 10).unwrap(), 17);
+        assert!(checked_chunk_end(MAX_BODY_BYTES, 1, 0).is_err());
+        assert!(checked_chunk_end(0, usize::MAX, 0).is_err());
+        assert!(checked_chunk_end(0, 4, usize::MAX - 1).is_err());
+    }
+
+    fn fetch_err(hostname: &str, path: &str, vhost: &str) -> String {
+        match fetch_https(hostname, 443, path, vhost, 1000, 4) {
+            Err(e) => e,
+            Ok(_) => panic!("非法输入不应发起网络请求"),
+        }
+    }
+
+    #[test]
+    fn fetch_rejects_injected_inputs_before_network() {
+        let err = fetch_err("127.0.0.1", "/x\r\nHost: evil", "cdn.example.com");
+        assert!(err.contains("路径非法"), "{err}");
+        let err = fetch_err("127.0.0.1", "/x", "cdn.example.com\r\nX: y");
+        assert!(err.contains("Host 头非法"), "{err}");
+        let err = fetch_err("bad host", "/x", "cdn.example.com");
+        assert!(err.contains("主机名非法"), "{err}");
     }
 }

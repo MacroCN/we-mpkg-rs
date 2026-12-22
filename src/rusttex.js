@@ -695,6 +695,7 @@ function texConvert(buf, scale, framesTail) {
       width: r.width,
       height: r.height,
       downsampled: r.downsampled === true,
+      verified: r.verified === true,
     };
   } catch (e) {
     throw engineError('调用', e);

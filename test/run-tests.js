@@ -8845,6 +8845,15 @@ test('tex-batch 默认线程数按内存预算收窄（大图单线程）', () =
   }
 });
 
+test('texConvert 单张接口返回 verified 字段', () => {
+  const rt = require('../src/rusttex');
+  if (!rt.available()) return;
+  const src = fs.readFileSync(path.join(__dirname, 'golden', 'format', 'tex-convert-dxt1-4x4', 'in.bin'));
+  const r = rt.texConvert(src, 1, false);
+  assert.ok(r && r.bytes && r.bytes.length > 0, '转换应返回产物');
+  assert.strictEqual(r.verified, true, 'addon / CLI 两条路径都要带 verified');
+});
+
 test('tex-batch 并行与单线程产物一致', () => {
   const rt = require('../src/rusttex');
   if (!rt.available()) return;

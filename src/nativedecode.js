@@ -198,12 +198,19 @@ function fetchAvailable() {
   return !!(m && typeof m.fetchHttpsStart === 'function' && typeof m.fetchHttpsSync === 'function');
 }
 
+/** N-API 的 timeout 参数是 u32；超时上限夹紧并取整，避免非法值在绑定层抛类型错误 */
+function fetchTimeoutMs(idleTimeoutMs) {
+  const n = Number(idleTimeoutMs);
+  const ms = Number.isFinite(n) && n > 0 ? Math.round(n) : 10000;
+  return Math.max(1000, Math.min(0xffffffff, ms));
+}
+
 /** 同步 HTTPS GET（只在一次性收包基准线程里用：量的是当前线程 CPU）；失败抛错 */
 function fetchHttpsSync(req, idleTimeoutMs) {
   const m = load();
   if (!m || typeof m.fetchHttpsSync !== 'function') throw new Error('native TLS fetch 不可用');
   return m.fetchHttpsSync(String(req.hostname || ''), Number(req.port) || 443, String(req.path || '/'),
-    String(req.vhost || req.hostname || ''), Math.max(1000, Number(idleTimeoutMs) || 10000),
+    String(req.vhost || req.hostname || ''), fetchTimeoutMs(idleTimeoutMs),
     Number(req.family) === 0 ? 0 : 4);
 }
 
@@ -216,7 +223,7 @@ function fetchHttpsAsync(req, idleTimeoutMs) {
   return new Promise((resolve, reject) => {
     try {
       m.fetchHttpsStart(String(req.hostname || ''), Number(req.port) || 443, String(req.path || '/'),
-        String(req.vhost || req.hostname || ''), Math.max(1000, Number(idleTimeoutMs) || 10000),
+        String(req.vhost || req.hostname || ''), fetchTimeoutMs(idleTimeoutMs),
         Number(req.family) === 0 ? 0 : 4, (ev) => {
           if (ev && ev.ok) resolve(ev);
           else reject(new Error((ev && ev.error) || 'native TLS fetch 失败'));

@@ -24,12 +24,12 @@ fn err<T>(msg: impl Into<String>) -> napi::Result<T> {
     Err(napi::Error::from_reason(msg.into()))
 }
 
-#[napi]
+#[napi(catch_unwind)]
 pub fn addon_version() -> String {
     env!("CARGO_PKG_VERSION").to_string()
 }
 
-#[napi]
+#[napi(catch_unwind)]
 pub fn dxt_decode(data: Buffer, fmt_name: String, width: u32, height: u32) -> napi::Result<Buffer> {
     let fmt = match dxt::Format::parse(&fmt_name) {
         Some(f) => f,
@@ -41,12 +41,12 @@ pub fn dxt_decode(data: Buffer, fmt_name: String, width: u32, height: u32) -> na
     }
 }
 
-#[napi]
+#[napi(catch_unwind)]
 pub fn lz4_compress(data: Buffer) -> Buffer {
     Buffer::from(lz4::compress(data.as_ref()))
 }
 
-#[napi]
+#[napi(catch_unwind)]
 pub fn lz4_decompress(data: Buffer, expected_size: u32) -> napi::Result<Buffer> {
     match lz4::decompress(data.as_ref(), expected_size as usize) {
         Ok(v) => Ok(Buffer::from(v)),
@@ -54,7 +54,7 @@ pub fn lz4_decompress(data: Buffer, expected_size: u32) -> napi::Result<Buffer> 
     }
 }
 
-#[napi]
+#[napi(catch_unwind)]
 pub fn png_decode(data: Buffer, width: u32, height: u32) -> napi::Result<Buffer> {
     let need = (width as usize).saturating_mul(height as usize).saturating_mul(4);
     if need == 0 || need > 512 * 1024 * 1024 {
@@ -62,7 +62,7 @@ pub fn png_decode(data: Buffer, width: u32, height: u32) -> napi::Result<Buffer>
     }
     match png::decode(data.as_ref(), 512 * 1024 * 1024) {
         Ok(p) => {
-            if p.width * p.height * 4 != need || p.data.len() != need {
+            if p.width.saturating_mul(p.height).saturating_mul(4) != need || p.data.len() != need {
                 return err(format!(
                     "png-decode 输出长度 {} != 期望 {}",
                     p.data.len(),
@@ -75,7 +75,7 @@ pub fn png_decode(data: Buffer, width: u32, height: u32) -> napi::Result<Buffer>
     }
 }
 
-#[napi]
+#[napi(catch_unwind)]
 pub fn jpeg_decode(env: Env, data: Buffer) -> napi::Result<JsObject> {
     let p = jpeg::decode(data.as_ref()).map_err(napi::Error::from_reason)?;
     let mut o = env.create_object()?;
@@ -85,7 +85,7 @@ pub fn jpeg_decode(env: Env, data: Buffer) -> napi::Result<JsObject> {
     Ok(o)
 }
 
-#[napi]
+#[napi(catch_unwind)]
 pub fn tex_convert(env: Env, data: Buffer, scale: f64, frames_tail: bool) -> napi::Result<JsObject> {
     if !(scale > 0.0) {
         return err(format!("--scale 非法: {}", scale));
@@ -120,7 +120,7 @@ enum BatchOutcome {
 }
 
 /// 批量纹理转换（与 CLI 的 tex-batch 同一实现；输入/输出走路径，不再需要 job 文件与子进程）
-#[napi]
+#[napi(catch_unwind)]
 #[allow(clippy::too_many_arguments)]
 pub fn tex_convert_batch(
     env: Env,
@@ -231,7 +231,7 @@ pub fn tex_convert_batch(
     Ok(arr)
 }
 
-#[napi]
+#[napi(catch_unwind)]
 pub fn pkg_list(env: Env, file: String) -> napi::Result<JsObject> {
     let mut f = fs::File::open(&file).map_err(|e| napi::Error::from_reason(format!("读文件失败 {}: {}", file, e)))?;
     let parsed = pkg::parse_header(&mut f).map_err(napi::Error::from_reason)?;
@@ -251,7 +251,7 @@ pub fn pkg_list(env: Env, file: String) -> napi::Result<JsObject> {
     Ok(out)
 }
 
-#[napi]
+#[napi(catch_unwind)]
 pub fn pkg_pack(env: Env, dir: String, output: String, magic: String) -> napi::Result<JsObject> {
     let root = Path::new(&dir);
     let paths = pkg::walk_dir(root).map_err(napi::Error::from_reason)?;
@@ -282,7 +282,7 @@ pub fn pkg_pack(env: Env, dir: String, output: String, magic: String) -> napi::R
     Ok(out)
 }
 
-#[napi]
+#[napi(catch_unwind)]
 pub fn pkg_extract(env: Env, file: String, out_dir: String) -> napi::Result<JsObject> {
     let mut input = fs::File::open(&file).map_err(|e| napi::Error::from_reason(format!("读文件失败 {}: {}", file, e)))?;
     let parsed = pkg::parse_header(&mut input).map_err(napi::Error::from_reason)?;
@@ -354,13 +354,21 @@ impl Task for PkgExtractTask {
     type JsValue = JsObject;
 
     fn compute(&mut self) -> napi::Result<Self::Output> {
-        let (parsed, bytes) = pkg_extract_impl(&self.file, &self.out_dir).map_err(napi::Error::from_reason)?;
-        Ok(ExtractOut {
-            magic: parsed.magic,
-            entries: parsed.entries.iter().map(|e| (e.path.clone(), e.length)).collect(),
-            bytes,
-            out_dir: self.out_dir.clone(),
-        })
+        // AsyncTask 的 compute 跑在 libuv 线程池的 C 回调里：panic 必须在这里转成 JS 错误，
+        // 不能让 unwind 穿过 FFI 变成进程 abort
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            pkg_extract_impl(&self.file, &self.out_dir)
+        }));
+        match res {
+            Ok(Ok((parsed, bytes))) => Ok(ExtractOut {
+                magic: parsed.magic,
+                entries: parsed.entries.iter().map(|e| (e.path.clone(), e.length)).collect(),
+                bytes,
+                out_dir: self.out_dir.clone(),
+            }),
+            Ok(Err(e)) => Err(napi::Error::from_reason(e)),
+            Err(_) => Err(napi::Error::from_reason("容器解包内部错误")),
+        }
     }
 
     fn resolve(&mut self, env: Env, output: Self::Output) -> napi::Result<Self::JsValue> {
@@ -382,17 +390,17 @@ impl Task for PkgExtractTask {
 }
 
 /// 异步容器解包（libuv 线程池）：供主线程 raw 导出用，避免阻塞事件循环
-#[napi]
+#[napi(catch_unwind)]
 pub fn pkg_extract_async(file: String, out_dir: String) -> AsyncTask<PkgExtractTask> {
     AsyncTask::new(PkgExtractTask { file, out_dir })
 }
 
-#[napi]
+#[napi(catch_unwind)]
 pub fn pkg_read_index(file: String, index: u32) -> napi::Result<Buffer> {
     pkg_read_impl(&file, index)
 }
 
-#[napi]
+#[napi(catch_unwind)]
 pub fn pkg_read_path(file: String, rel_path: String) -> napi::Result<Buffer> {
     let mut input = fs::File::open(&file).map_err(|e| napi::Error::from_reason(format!("读文件失败 {}: {}", file, e)))?;
     let parsed = pkg::parse_header(&mut input).map_err(napi::Error::from_reason)?;
@@ -406,7 +414,7 @@ pub fn pkg_read_path(file: String, rel_path: String) -> napi::Result<Buffer> {
     Ok(Buffer::from(data))
 }
 
-#[napi]
+#[napi(catch_unwind)]
 pub fn pkg_convert(
     env: Env,
     in_file: String,
