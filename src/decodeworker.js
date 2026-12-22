@@ -23,7 +23,7 @@
  * 依赖刻意保持很轻：steam-crypto、./vzip、./vzstd，加 http/https/netpref。
  */
 
-const { parentPort } = require('worker_threads');
+const { parentPort, workerData } = require('worker_threads');
 const fs = require('fs');
 const http = require('http');
 const https = require('https');
@@ -33,7 +33,7 @@ const vzstd = require('./vzstd');
 const nativedecode = require('./nativedecode');
 const { CIPHER_PREF } = require('./ciphers');
 const { withFamily } = require('./netpref');
-const { decryptChunk } = require('./steamdecrypt');
+const { decryptChunk, decryptStats } = require('./steamdecrypt');
 
 const hr = () => Number(process.hrtime.bigint()) / 1e6;
 
@@ -57,6 +57,19 @@ function benchOnce() {
     benchCache = { msPerMb: 0, fastest: '', cpuAes: null, error: String((e && e.message) || e) };
   }
   return benchCache;
+}
+
+/** 线程内 sha1 的 native/JS 分路计数（解密那份在 steamdecrypt.decryptStats，同一个线程内） */
+const shaStats = { nativeChunks: 0, jsChunks: 0 };
+
+/** 线程内 native/JS 分路计数快照：线程内存跟主线程不是一份，随回执带回去按线程求增量 */
+function cryptoSnapshot() {
+  return {
+    dNative: decryptStats.nativeChunks,
+    dJs: decryptStats.jsChunks,
+    sNative: shaStats.nativeChunks,
+    sJs: shaStats.jsChunks,
+  };
 }
 
 // 线程自己那个 isolate 的 GC 计数：V8 平台线程是跨 isolate 共享的，
@@ -303,6 +316,63 @@ function fetchRaw(r, idleTimeoutMs) {
   });
 }
 
+/**
+ * 当前线程自己烧掉的 CPU（毫秒），读不到返回 -1。
+ *
+ * 首选 /proc/thread-self/schedstat 第一列（纳秒级：在 CPU 上实际运行的时间）——
+ * stat 的 utime+stime 是 10 ms 一格，单块 1 MB 收包的 CPU 只有十几毫秒，
+ * 用 10 ms 粒度平均出来误差太大；schedstat 不可用时再回落到 stat（USER_HZ 恒为 100）。
+ */
+function threadCpuMs() {
+  try {
+    const f = fs.readFileSync('/proc/thread-self/schedstat', 'utf8').trim().split(/\s+/);
+    const ns = Number(f[0]);
+    if (Number.isFinite(ns)) return ns / 1e6;
+  } catch { /* 回落 stat */ }
+  try {
+    const s = fs.readFileSync('/proc/thread-self/stat', 'utf8');
+    const rp = s.lastIndexOf(')');
+    // ')' 之后依次是 field3(state)…：utime=field14 → 下标 11，stime=field15 → 下标 12
+    const f = s.slice(rp + 2).split(' ');
+    return ((Number(f[11]) || 0) + (Number(f[12]) || 0)) * 10;
+  } catch { return -1; }
+}
+
+/**
+ * 诊断基准：在这条一次性线程里对同一 URL 连做两遍 fetchRaw，只量「收包」本身。
+ *
+ * 为什么单独开一条线程：池里在途块会和它抢 CPU/连接，"解码线程每 MB 的 CPU 里
+ * TLS 收包占多少" 必须是干净样本。第一遍含 TCP 建连 + TLS 握手（只做热身），
+ * 第二遍复用刚建好的 keep-alive 连接 —— 那才是稳态收一块密文的 TLS 收包 CPU。
+ */
+async function runNetBench(b) {
+  const req = (b && b.req) || {};
+  const idle = Math.max(1000, Number(b && b.idleTimeoutMs) || 10000);
+  const one = async () => {
+    const c0 = threadCpuMs();
+    const t0 = hr();
+    const res = await fetchRaw(req, idle);
+    const wallMs = hr() - t0;
+    const c1 = threadCpuMs();
+    const bytes = res.buf.length;
+    const out = {
+      bytes, wallMs, cpuMs: c0 >= 0 && c1 >= 0 ? Math.max(0, c1 - c0) : -1,
+      evts: res.evts || 0, copyMs: res.copyMs || 0, firstMs: res.firstMs || 0,
+      socket: res.socket || null,
+    };
+    giveRecv(res.buf);
+    return out;
+  };
+  const warm = await one();
+  const reuse = await one();
+  const sock = reuse.socket || warm.socket || null;
+  return {
+    warm, reuse,
+    cipher: (sock && sock.cipher) || '',
+    protocol: (sock && sock.protocol) || '',
+  };
+}
+
 function badErr(msg) {
   return Object.assign(new Error(msg), { badChunk: true });
 }
@@ -340,7 +410,18 @@ async function unpackChunk(enc, key, sha, pick) {
   // 只有解到「最终明文」的容器才有可校验的 sha；ZIP 分支拿到的还是压缩字节，
   // 这里算出来的值和 manifest 的 sha 不是一个东西 —— 留空，由主线程解完再算
   // （否则每一块 ZIP 都会被误判成坏块）。
-  const sha1 = out && sha ? crypto.createHash('sha1').update(out).digest('hex') : '';
+  let sha1 = '';
+  if (out && sha) {
+    // 优先 Rust native（同样躲开没编进 ARMv8 汇编的 OpenSSL 软实现），失败回退 Node crypto
+    const nativeSha = nativedecode.sha1Hex(out);
+    if (nativeSha) {
+      shaStats.nativeChunks += 1;
+      sha1 = nativeSha;
+    } else {
+      shaStats.jsChunks += 1;
+      sha1 = crypto.createHash('sha1').update(out).digest('hex');
+    }
+  }
   // VZip / VZstd 各路解码次数（线程内累计快照）：线程里的 lzmaStats / zstdStats 跟主线程不是
   // 一份内存，不回传的话主线程的周期日志永远看不到 native 有没有生效 —— 随结果一并带回去，
   // 主线程按线程求增量汇总（decodepool 的 addLz / addZs）。
@@ -373,7 +454,9 @@ async function writeVerified(write, out, sha, sha1) {
 const nativeReady = !!nativedecode.load();
 
 /** 预热：把 wasm 模块在第一条任务之前就载好，避免第一块多花几十毫秒（仅 native 不可用时） */
-if (!nativeReady) {
+// 收包基准线程只跑一次 fetch，不预热 wasm：别把初始化 CPU 记到被测线程头上
+const isNetBenchWorker = !!(workerData && workerData.netbench);
+if (!nativeReady && !isNetBenchWorker) {
   vzip.lzmaWasm();
   vzstd.warm();
 }
@@ -391,11 +474,24 @@ function serial(fn) {
   return p;
 }
 
-parentPort.on('message', (msg) => {
-  if (!msg || typeof msg !== 'object') return;
-  if (msg.type === 'fetch') { handleFetch(msg); return; }
-  serial(() => handle(msg)).catch(() => { /* 上报已在 handle 里做过 */ });
-});
+if (isNetBenchWorker) {
+  // 一次性收包基准线程：跑完两遍 fetch 就回结果，由主线程 terminate，不注册 fetch 消息入口
+  runNetBench(workerData.netbench).then((r) => {
+    parentPort.postMessage({ type: 'netbench', ok: true, r });
+  }, (e) => {
+    parentPort.postMessage({
+      type: 'netbench', ok: false,
+      error: (e && e.message) || String(e),
+      code: (e && e.code) || '',
+    });
+  });
+} else {
+  parentPort.on('message', (msg) => {
+    if (!msg || typeof msg !== 'object') return;
+    if (msg.type === 'fetch') { handleFetch(msg); return; }
+    serial(() => handle(msg)).catch(() => { /* 上报已在 handle 里做过 */ });
+  });
+}
 
 /**
  * 本线程的 tid（Linux 的 /proc/thread-self 指向「当前线程」，不是进程）。
@@ -471,6 +567,7 @@ async function handle(msg) {
         isVzip: r.kind === 'vzip',
         lz: r.lz,
         zs: r.zs,
+        cs: cryptoSnapshot(),
         sha1: r.sha1,
         pooled: reused,
         wheap: heapMb(),
@@ -493,6 +590,7 @@ async function handle(msg) {
       isVzip: r.kind === 'vzip',
       lz: r.lz,
       zs: r.zs,
+      cs: cryptoSnapshot(),
       sha1: r.sha1,
       pooled: reused,
       wheap: heapMb(),
@@ -554,6 +652,7 @@ function handleFetch(msg) {
           kind: r.kind,
           lz: r.lz,
           zs: r.zs,
+          cs: cryptoSnapshot(),
           sha1: r.sha1,
           wheap: heapMb(),
           net: {

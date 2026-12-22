@@ -1,0 +1,16 @@
+we-mpkg-rs 3.2.39-beta.5（测试版）
+
+把「分块解密 + sha1」也搬进 Rust native addon，并新增一项 TLS 收包 CPU 基准，继续把解码线程的 CPU 账拆细。
+
+本版改动
+- 分块 AES-256-CBC 解密（含前 16 字节 IV 解出、PKCS#7 去填充）与 SHA-1 并入 librustdecode（Rust native addon）；aarch64 构建开启 ARMv8 AES intrinsics（--cfg aes_armv8，运行时 getauxval 检测 AES 支持，没有则自动回落软实现）。
+  - libnode 自带的 OpenSSL 没编入 ARMv8 AES 汇编，这台机器上分块解密实测要 12~14 ms/MB；换到 native 后走硬件 AES 指令，宿主基准 2.0 ms/MB（原 4.8 ms/MB）。
+  - 失败（含坏填充）或旧版 addon 没有新函数时自动回退 Node crypto，坏块仍报 badChunk，不影响正确性。
+- 周期日志新增「分块解密：解码线程 native X 块 / JS Y 块；sha1 native A 块 / JS B 块」，确认 native 是否真正生效。
+- 诊断模式首块新增「单请求收包（TLS）」基准：独立一次性线程对同一块 URL 连取两遍（第一遍含建连+TLS 握手，第二遍复用连接），报告复用连接 CPU ms/MB、墙钟、首包、收包事件数、拷入耗时，以及含建连首遍的 CPU，用来拆开解码线程 CPU 里 TLS 收包的占比（其余部分即解密/解压/sha1 之外无法归属的余量）。
+- 说明：libnode / OpenSSL 本身未重编（仍需单独的 NDK 工具链工作），本版先把应用层能搬的硬件 AES 路径补齐。
+
+验证
+- 回归 374 通过 / 0 失败 / 1 跳过；TypeScript 类型检查通过；Rust 单测 7/7 通过；安卓 assets 已重打（1290 个文件）。
+
+这一版是测试版，供应用内 Beta 通道升级验证。

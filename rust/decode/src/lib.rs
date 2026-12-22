@@ -8,6 +8,8 @@
 
 use std::io::Read;
 
+use aes::cipher::{block_padding::Pkcs7, BlockDecrypt, BlockDecryptMut, KeyInit, KeyIvInit};
+use aes::Aes256;
 use napi::bindgen_prelude::Buffer;
 use napi_derive::napi;
 
@@ -90,6 +92,65 @@ pub fn zstd_decompress(compressed: Buffer, expected_size: u32) -> napi::Result<B
     Ok(Buffer::from(out))
 }
 
+/// Steam 分块解密核心（纯 Rust，可单测）。
+///
+/// 与 JS 侧 src/steamdecrypt.js 逐字节一致：
+///   - 前 16 字节是 IV，用 AES-256-ECB（无填充）解出来；
+///   - 主体是 AES-256-CBC + PKCS#7 填充，解完去填充。
+fn decrypt_chunk_impl(input: &[u8], key: &[u8]) -> Result<Vec<u8>, String> {
+    if input.is_empty() {
+        return Err("密文为空".to_string());
+    }
+    if key.len() != 32 {
+        return Err(format!("depot 密钥长度不对（{} 字节）", key.len()));
+    }
+    if input.len() < 32 || (input.len() - 16) % 16 != 0 {
+        return Err(format!("密文长度不对（{} 字节）", input.len()));
+    }
+    let cipher = Aes256::new_from_slice(key).map_err(|e| format!("分块解密失败：{e}"))?;
+    // 第一段：ECB 解出 IV（Steam 的老规矩，与 steam-crypto 一致）
+    let mut iv = aes::Block::default();
+    iv.copy_from_slice(&input[..16]);
+    cipher.decrypt_block(&mut iv);
+    // 主体：CBC + 自动去 PKCS#7 填充
+    let mut out = input[16..].to_vec();
+    let dec = cbc::Decryptor::<Aes256>::new_from_slices(key, &iv)
+        .map_err(|e| format!("分块解密失败：{e}"))?;
+    let n = dec
+        .decrypt_padded_mut::<Pkcs7>(&mut out)
+        .map_err(|e| format!("分块解密失败：{e}"))?
+        .len();
+    out.truncate(n);
+    Ok(out)
+}
+
+/// SHA-1 十六进制摘要（小写 40 字符）。
+fn sha1_hex_impl(data: &[u8]) -> String {
+    use sha1::{Digest, Sha1};
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let digest = Sha1::digest(data);
+    let mut s = String::with_capacity(40);
+    for b in digest {
+        s.push(HEX[(b >> 4) as usize] as char);
+        s.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    s
+}
+
+/// Steam 分块解密（N-API 入口）。
+#[napi]
+pub fn decrypt_chunk(input: Buffer, key: Buffer) -> napi::Result<Buffer> {
+    let out = decrypt_chunk_impl(input.as_ref(), key.as_ref())
+        .map_err(napi::Error::from_reason)?;
+    Ok(Buffer::from(out))
+}
+
+/// SHA-1 摘要（N-API 入口，返回小写 hex）。
+#[napi]
+pub fn sha1_hex(data: Buffer) -> String {
+    sha1_hex_impl(data.as_ref())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -117,5 +178,51 @@ mod tests {
     #[test]
     fn lzma_short_input_rejected() {
         assert!(lzma_decode_impl(b"short", 13).is_err());
+    }
+
+    fn hex(s: &str) -> Vec<u8> {
+        let b = s.as_bytes();
+        let mut out = Vec::with_capacity(b.len() / 2);
+        for i in (0..b.len()).step_by(2) {
+            out.push(u8::from_str_radix(std::str::from_utf8(&b[i..i + 2]).unwrap(), 16).unwrap());
+        }
+        out
+    }
+
+    /// 向量由 Node 的 crypto（aes-256-ecb 解 IV + aes-256-cbc/PKCS#7）生成：
+    /// iv = 1032547698badcfe0123456789abcdef
+    #[test]
+    fn decrypt_matches_node_crypto_vector() {
+        let key = hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
+        let ct = hex("578361bdd0b4b66095f9e987fe5b5a45dcee4daeada3b8e051a51c96552cb9c91f2a6ee9e14e2d14b7c3bc6305170c544e7f1ef08e3a49d54a956aa8e0cdd705");
+        let want = hex("48656c6c6f2c20737465616d206368756e6b204145532d3235362d4342432120e4bda0e5a5bdefbc8ce58886e59d97");
+        let got = decrypt_chunk_impl(&ct, &key).unwrap();
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn decrypt_bad_padding_rejected() {
+        let key = hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
+        let mut ct = hex("578361bdd0b4b66095f9e987fe5b5a45dcee4daeada3b8e051a51c96552cb9c91f2a6ee9e14e2d14b7c3bc6305170c544e7f1ef08e3a49d54a956aa8e0cdd705");
+        let n = ct.len();
+        ct[n - 1] ^= 0xff; // 破坏最后一段密文 → PKCS#7 去填充必定失败
+        assert!(decrypt_chunk_impl(&ct, &key).is_err());
+    }
+
+    #[test]
+    fn decrypt_bad_shape_rejected() {
+        let key = hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
+        assert!(decrypt_chunk_impl(&[], &key).is_err());
+        assert!(decrypt_chunk_impl(&[0u8; 64], &key[..31]).is_err());
+        assert!(decrypt_chunk_impl(&[0u8; 47], &key).is_err());
+        assert!(decrypt_chunk_impl(&[0u8; 16], &key).is_err());
+    }
+
+    #[test]
+    fn sha1_known_vectors() {
+        assert_eq!(sha1_hex_impl(b""), "da39a3ee5e6b4b0d3255bfef95601890afd80709");
+        assert_eq!(sha1_hex_impl(b"abc"), "a9993e364706816aba3e25717850c26c9cd0d89d");
+        let want = hex("48656c6c6f2c20737465616d206368756e6b204145532d3235362d4342432120e4bda0e5a5bdefbc8ce58886e59d97");
+        assert_eq!(sha1_hex_impl(&want), "3e22b07d22920bd2efcd10dc571fdd14ebe84bbf");
     }
 }

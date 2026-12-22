@@ -6279,6 +6279,40 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     for (const r of named) assert.strictEqual(r.name, 'decode', `tid ${r.tid} 应标成 decode，实际 ${r.name}`);
   });
 
+  await testAsync('收包基准：独立线程连取两遍同一 URL，量出整块收包 CPU（连接复用）', async () => {
+    const http = require('http');
+    const pool = require('../src/decodepool');
+    let poolUp = pool.available();
+    if (!poolUp) {
+      try { await pool.decodeChunk(Buffer.from('warm'), null, ''); } catch { /* 只为把线程池起起来 */ }
+      poolUp = pool.available();
+    }
+    if (!poolUp) return; // 没有 worker_threads 的构建按跳过处理
+    const body = Buffer.alloc(1024 * 1024, 7);
+    const srv = http.createServer((req, res) => {
+      res.writeHead(200, { 'content-length': String(body.length) });
+      res.end(body);
+    });
+    await new Promise((r) => srv.listen(0, r));
+    try {
+      pool.__resetNetBench();
+      const r = await pool.benchNet({
+        hostname: '127.0.0.1', port: srv.address().port, secure: false,
+        path: '/depot/1/chunk/' + 'a'.repeat(40), vhost: '127.0.0.1',
+      }, 5000);
+      assert.ok(r && !r.error, `基准应当成功：${r && r.error}`);
+      assert.strictEqual(r.warm.bytes, body.length, '第一遍应收到整块');
+      assert.strictEqual(r.reuse.bytes, body.length, '第二遍应收到整块');
+      assert.ok(r.warm.wallMs > 0 && r.reuse.wallMs > 0, '两遍都要有墙钟');
+      assert.ok(r.reuse.cpuMs >= 0, `线程 CPU 应当读得到（-1 = /proc 不可用）：${r.reuse.cpuMs}`);
+      assert.ok(r.reuse.evts > 0, '应记录收包事件数');
+      assert.strictEqual(pool.getNetBench(), r, '成功结果应缓存，供窗口日志打印');
+    } finally {
+      srv.close();
+      pool.shutdown();
+    }
+  });
+
   await testAsync('分块取数：连续取块复用同一条连接（不再每块握手一次）', async () => {
     const http = require('http');
     const cf = require('../src/chunkfetch');
@@ -8153,6 +8187,39 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     }
     assert.strictEqual(bad, 3);
     assert.strictEqual(pool.snapshot().workers, beforeWorkers, '三条坏密文之后线程必须一条不少');
+  });
+
+  await testAsync('分块解密：native 与 JS 回退结果一致，分路计数可对账', async () => {
+    const crypto = require('crypto');
+    const SteamCrypto = require('@doctormckay/steam-crypto');
+    const nativedecode = require('../src/nativedecode');
+    const { decryptChunk, decryptStats } = require('../src/steamdecrypt');
+    const key = Buffer.alloc(32, 7);
+    const plain = crypto.randomBytes(4096);
+    const enc = SteamCrypto.symmetricEncrypt(plain, key);
+    const before = { ...decryptStats };
+    const out = decryptChunk(enc, key);
+    assert.strictEqual(Buffer.compare(out, plain), 0, '解出来必须与原文一致');
+    const after = { ...decryptStats };
+    const deltaNative = after.nativeChunks - before.nativeChunks;
+    const deltaJs = after.jsChunks - before.jsChunks;
+    assert.strictEqual(deltaNative + deltaJs, 1, `每次解密必须恰好记一次（native ${deltaNative} / JS ${deltaJs}）`);
+
+    const nativeOut = nativedecode.decryptChunk(enc, key);
+    if (nativeOut) {
+      assert.strictEqual(Buffer.compare(nativeOut, plain), 0, 'native 解密结果必须与原文一致');
+      assert.strictEqual(deltaNative, 1, 'native 可用时 decryptChunk 必须走 native');
+      const badPad = Buffer.from(enc);
+      badPad[badPad.length - 1] ^= 0xff;
+      assert.strictEqual(nativedecode.decryptChunk(badPad, key), null, '坏填充时 native 包装必须回 null，交给 JS 回退报坏块');
+      let err = null;
+      try { decryptChunk(badPad, key); } catch (e) { err = e; }
+      assert.ok(err && err.badChunk, '坏填充最终仍要报 badChunk');
+      const digest = crypto.createHash('sha1').update(plain).digest('hex');
+      assert.strictEqual(nativedecode.sha1Hex(plain), digest, 'native sha1 必须与 crypto 一致');
+    } else {
+      assert.ok(deltaJs >= 1, '没有 native 时必须走 JS 回退');
+    }
   });
 
   await testAsync('原子写：异步版与串行写入器各自落到自己的文件（多 hub 不串写）', async () => {

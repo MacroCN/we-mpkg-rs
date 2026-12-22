@@ -212,7 +212,10 @@ jobs:
           export CC_aarch64_linux_android="$TOOLCHAIN/aarch64-linux-android24-clang"
           export AR_aarch64_linux_android="$TOOLCHAIN/llvm-ar"
           # 与 librusttex.so 同样的 16 KB 页对齐要求（Android 16 arm64）
-          export RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-z,common-page-size=16384"
+          # --cfg aes_armv8：aes crate 0.8 在 aarch64 上默认走纯软实现，只有显式开这个 cfg
+          # 才会编入 ARMv8 AES intrinsics（运行时用 getauxval 检测 aes，没有就回落软实现）。
+          # 不能改用 .cargo/config.toml 的 target rustflags：那会覆盖这里的 RUSTFLAGS 丢掉页对齐。
+          export RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-z,common-page-size=16384 --cfg aes_armv8"
           cargo build --release --target aarch64-linux-android --manifest-path rust/decode/Cargo.toml
           mkdir -p android/app/src/main/jniLibs/arm64-v8a
           cp rust/decode/target/aarch64-linux-android/release/libwempkg_decode.so \

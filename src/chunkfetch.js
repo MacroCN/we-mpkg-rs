@@ -691,8 +691,14 @@ async function fetchAndDecodeInner(client, { appID, depotID, sha, server, timeou
         const host = srv.Host;
         const vhost = srv.vhost || host;
         const port = Number(srv.Port) || (secure ? 443 : 80);
+        const req = { hostname: host, port, secure, path: `/depot/${depotID}/chunk/${sha}${token || ''}`, vhost, hwm: readRecvHwm() };
+        // 诊断模式下第一块顺便起一条一次性线程量「单请求整块 TLS 收包」的 CPU（只跑一次、不占池子槽位）
+        if (!benchAsked && !netBenchAsked && diag.verbose()) {
+          netBenchAsked = true;
+          try { Promise.resolve(pool.benchNet(req, timeoutMs)).catch(() => {}); } catch { /* 基准失败不影响下载 */ }
+        }
         const r = await pool.fetchChunk({
-          req: { hostname: host, port, secure, path: `/depot/${depotID}/chunk/${sha}${token || ''}`, vhost, hwm: readRecvHwm() },
+          req,
           // 诊断窗口的第一块顺便让解码线程跑一次 AEAD 基准（用来分辨「慢在实现」还是「慢在频率」）
           bench: !benchAsked && diag.verbose(),
           key,
@@ -1048,6 +1054,32 @@ function poolZs() {
   } catch { return { native: 0, wasm: 0 }; }
 }
 
+/** 解码线程的分块解密 / sha1 走的是 native 还是 JS 回退（窗口内增量） */
+let poolCsSeen = { decryptNative: 0, decryptJs: 0, shaNative: 0, shaJs: 0 };
+function poolCs() {
+  try {
+    /** @type {any} */
+    const c = require('./decodepool').snapshot().crypto;
+    const cur = {
+      decryptNative: Number(c && c.decryptNative) || 0,
+      decryptJs: Number(c && c.decryptJs) || 0,
+      shaNative: Number(c && c.shaNative) || 0,
+      shaJs: Number(c && c.shaJs) || 0,
+    };
+    const d = {
+      decryptNative: cur.decryptNative - poolCsSeen.decryptNative,
+      decryptJs: cur.decryptJs - poolCsSeen.decryptJs,
+      shaNative: cur.shaNative - poolCsSeen.shaNative,
+      shaJs: cur.shaJs - poolCsSeen.shaJs,
+    };
+    poolCsSeen = cur;
+    return {
+      decryptNative: Math.max(0, d.decryptNative), decryptJs: Math.max(0, d.decryptJs),
+      shaNative: Math.max(0, d.shaNative), shaJs: Math.max(0, d.shaJs),
+    };
+  } catch { return { decryptNative: 0, decryptJs: 0, shaNative: 0, shaJs: 0 }; }
+}
+
 /**
  * 主线程开销分项：主线程账只有总额时，优化全靠猜；这里把收包拷贝/线程收发/
  * 落盘/断点保存/进度推送拆成 ms/MB。没有采样的项不打印（避免一屏全 0.0）。
@@ -1073,6 +1105,8 @@ function mainThreadNote(mb, mainMs = 0) {
 let aesPrinted = false;
 let benchAsked = false;
 let aesPrintedThread = false;
+let netBenchAsked = false;
+let netBenchPrinted = false;
 
 function noteDecode(bytes, ms, stages = {}) {
   if (!decStats.wallStartAt) {
@@ -1103,6 +1137,7 @@ function noteDecode(bytes, ms, stages = {}) {
   // beta.2 诊断日志就是因此看不出 native 到底生效没有。每个窗口无条件取一次增量再决定打不打。
   const wlLz = poolLz();
   const wlZs = poolZs();
+  const wlCs = poolCs();
   const wlOk = poolOk();
   const wlLzChunks = wlLz.native + wlLz.wasm + wlLz.js;
   const wlZsChunks = wlZs.native + wlZs.wasm;
@@ -1128,6 +1163,29 @@ function noteDecode(bytes, ms, stages = {}) {
         + `（同一份基准在主线程见上一行；差距大 = 小核/低频，不是实现问题）`);
     } else if (b.error) {
       console.log(`  解码线程 AEAD 解密基准失败：${b.error}`);
+    }
+  }
+  // 单请求整块 TLS 收包 CPU：独立线程里同一 URL 连取两遍（第二遍复用连接），
+  // 把「解码线程每 MB 的 CPU」里 TLS 收包那部分从解码/解压/sha1 之外单独拆出来
+  if (!netBenchPrinted) {
+    let nb = null;
+    try { nb = require('./decodepool').getNetBench(); } catch { nb = null; }
+    if (nb) {
+      netBenchPrinted = true;
+      const fmt = (v) => (Number(v) >= 0 ? Number(v).toFixed(1) : '?');
+      if (nb.error) {
+        console.log(`  单请求收包基准失败：${nb.error}`);
+      } else if (nb.reuse && nb.reuse.bytes > 0) {
+        const mb = nb.reuse.bytes / 1048576;
+        const w = nb.warm || {};
+        const per = (v, m) => (Number(v) >= 0 ? `${(Number(v) / m).toFixed(1)} ms/MB` : '?');
+        console.log(`  单请求收包（TLS）：${mb.toFixed(2)} MB，复用连接 CPU ${per(nb.reuse.cpuMs, mb)}`
+          + `（墙钟 ${Number(nb.reuse.wallMs).toFixed(0)} ms，首包 ${Number(nb.reuse.firstMs).toFixed(0)} ms，`
+          + `事件 ${nb.reuse.evts} 次，拷入 ${Number(nb.reuse.copyMs).toFixed(1)} ms）`
+          + `；含建连首遍 ${per(w.cpuMs, mb)}（墙钟 ${Number(w.wallMs || 0).toFixed(0)} ms）`
+          + (nb.cipher ? `；${nb.cipher}${nb.protocol ? '/' + nb.protocol : ''}` : '')
+          + (fmt(nb.reuse.cpuMs) === '?' ? '；线程 CPU 读不到（/proc 不可用）' : ''));
+      }
     }
   }
   try { decStats.cpuBill = decStats.cpuMark ? cpuSince(decStats.cpuMark) : null; } catch { decStats.cpuBill = null; }
@@ -1159,6 +1217,10 @@ function noteDecode(bytes, ms, stages = {}) {
     + (zstdActive
       ? `\n  VZstd 解码：解码线程 ${wlZsChunks} 块（native ${wlZs.native} / wasm ${wlZs.wasm}）`
         + ` / 主线程 native ${zstdStats.nativeChunks} 块 / wasm ${zstdStats.wasmChunks} 块`
+      : '')
+    + ((wlCs.decryptNative + wlCs.decryptJs + wlCs.shaNative + wlCs.shaJs) > 0
+      ? `\n  分块解密：解码线程 native ${wlCs.decryptNative} 块 / JS ${wlCs.decryptJs} 块`
+        + `；sha1 native ${wlCs.shaNative} 块 / JS ${wlCs.shaJs} 块`
       : '')
     + ((vzipActive || zstdActive || fmtStats.other > 0 || wlOk > 0)
       ? (() => {
@@ -1432,5 +1494,5 @@ module.exports = {
   __isTunnelIface: isTunnelIface,
   __resetDirectProbe: () => directProbed.clear(),
   __mainThreadNote: (mb, mainMs) => mainThreadNote(mb, mainMs),
-  __resetAesPrinted: () => { aesPrinted = false; aesPrintedThread = false; benchAsked = false; },
+  __resetAesPrinted: () => { aesPrinted = false; aesPrintedThread = false; benchAsked = false; netBenchAsked = false; netBenchPrinted = false; },
 };

@@ -147,4 +147,26 @@ function zstdDecompress(compressed, size) {
   }
 }
 
-module.exports = { load, lzmaDecompress, zstdDecompress };
+/** Steam 分块 AES-256-CBC 解密（前 16 字节 ECB 解 IV）；不可用或失败返回 null */
+function decryptChunk(input, key) {
+  const m = load();
+  if (!m || typeof m.decryptChunk !== 'function') return null;
+  try {
+    return m.decryptChunk(input, key);
+  } catch (e) {
+    return null;
+  }
+}
+
+/** SHA-1（小写 hex）；不可用或失败返回 null */
+function sha1Hex(data) {
+  const m = load();
+  if (!m || typeof m.sha1Hex !== 'function') return null;
+  try {
+    return m.sha1Hex(data);
+  } catch (e) {
+    return null;
+  }
+}
+
+module.exports = { load, lzmaDecompress, zstdDecompress, decryptChunk, sha1Hex };

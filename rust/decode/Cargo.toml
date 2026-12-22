@@ -16,6 +16,13 @@ napi-derive = "2"
 lzma-rust2 = { version = "0.27", default-features = false, features = ["std"] }
 # 纯 Rust zstd 解码，避免 C 依赖（zstd-sys）在 Android 交叉编译时的 cmake/cc 复杂度。
 ruzstd = "0.7"
+# 分块 AES-256-CBC 解密（Steam depot 分块）：纯 Rust 实现，aarch64 上走 ARMv8 AES 指令
+# （运行时探测，见 aes crate 的 cpufeatures 路径）—— libnode 自带的 OpenSSL 没编进
+# ARMv8 汇编，同样一块密文它要 12~14 ms/MB，这里换成硬件指令能降一个量级。
+aes = "0.8"
+cbc = { version = "0.1", features = ["alloc", "block-padding"] }
+# sha1 校验同样换成 RustCrypto：OpenSSL 的软实现设备上 3.8~4.1 ms/MB
+sha1 = "0.10"
 
 # N-API 绑定分平台选符号解析方式（见 src/lib.rs 顶部与 build.rs）：
 #
