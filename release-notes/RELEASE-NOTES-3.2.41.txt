@@ -1,0 +1,16 @@
+we-mpkg-rs 3.2.41
+
+修复账号密码登录在需要 Steam Guard 验证码时卡在「已提交，正在完成登录…」、无法继续登录的问题。
+
+本版改动
+
+- 修复 steam-session 1.9.x 的 LoginSession 不存在 steamGuardCodeType 属性，导致需要手机令牌或邮箱验证码的账号被误判为无需验证码、界面不显示验证码输入框且状态永久停在 pending 的问题。
+- 改为从 startWithCredentials 返回的 validActions 识别 DeviceCode / EmailCode，与设备确认、邮箱确认的识别方式保持一致。
+- 同步修复命令行密码登录的 Steam Guard 验证码识别。
+- 需要验证码时界面提示改为「需要 Steam Guard 验证码」；提交验证码后若仍需设备确认，会继续保留「打开 Steam 确认」入口。
+- 重打 nodejs-project.zip 资源包，并补充回归测试。
+
+验证
+- TypeScript 类型检查通过。
+- JS 回归 379 通过 / 0 失败 / 1 跳过。
+- assets（nodejs-project.zip）已按源码重新打包并校验一致。
