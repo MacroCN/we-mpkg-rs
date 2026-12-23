@@ -138,12 +138,18 @@ function normalizeNetError(e) {
 // 16 MB 是这两条曲线之间的点：够 4 路周转，外部内存也只有 30 MB 出头。
 const recvPool = { list: [], bytes: 0, cap: 16 * 1024 * 1024, hits: 0, misses: 0, saved: 0 };
 const RECV_POOL_MAX = 8 * 1024 * 1024;   // 单块上限：再大就别留着占内存
+// 单个分块响应体的硬上限：正常 Steam 分块约 1 MB，64 MB 足够容纳异常大块，
+// 同时挡住畸形/恶意 Content-Length 或无限流导致的内存暴涨。
+const MAX_CHUNK_BYTES = 64 * 1024 * 1024;
 
 const RECV_ALIGN = 64 * 1024;            // 容量按 64 KB 对齐，块长略有出入也能复用同一块
 const RECV_SLACK = 512 * 1024;           // 用不完的余量：大块降级给小块用，别浪费
 
 function takeRecvBuf(size) {
   const n = Number(size) || 0;
+  if (!Number.isFinite(n) || n > MAX_CHUNK_BYTES) {
+    throw new RangeError(`分块接收缓冲过大：${size}`);
+  }
   if (n > 0) {
     const want = Math.ceil(n / RECV_ALIGN) * RECV_ALIGN;
     // 先找同容量的；找不到就找「比它大、但别大太多」的最小一块，切个视图出去。
@@ -394,35 +400,66 @@ function fetchEncrypted({ depotID, sha, server, token = '', idleTimeoutMs = IDLE
         noteDirect(host, vhost, res.socket, port);
         const gz = String(res.headers['content-encoding'] || '').toLowerCase() === 'gzip';
         const stream = gz ? res.pipe(zlib.createGunzip()) : res;
-        const len = gz ? 0 : parseInt(res.headers['content-length'] || '0', 10);
-        // 绝大多数节点都给 content-length：直接预分配，边收边拷，不再有任何拼接
-        let out = len > 0 ? takeRecvBuf(len) : null;
+        let len = 0;
+        if (!gz) {
+          const rawLen = String(res.headers['content-length'] || '').trim();
+          if (rawLen) {
+            if (!/^\d+$/.test(rawLen)) {
+              done(new Error('分块 Content-Length 非法：' + rawLen));
+              try { res.destroy(); } catch { /* ignore */ }
+              return;
+            }
+            len = Number(rawLen);
+            if (!Number.isSafeInteger(len) || len > MAX_CHUNK_BYTES) {
+              done(new Error(`分块响应过大（Content-Length=${rawLen}，上限 ${MAX_CHUNK_BYTES}）`));
+              // 直接断开，别让畸形响应继续占着连接吐数据
+              try { res.destroy(); } catch { /* ignore */ }
+              return;
+            }
+          }
+        }
+        // 绝大多数节点都给 content-length：小块直接预分配，边收边拷，不再有任何拼接；
+        // 超过缓冲池上限的大块不预分配，走 parts 累积（仍受 MAX_CHUNK_BYTES 约束）。
+        let out = len > 0 && len <= RECV_POOL_MAX ? takeRecvBuf(len) : null;
         let off = 0;
         let parts = null;
         arm();
         stream.on('data', (c) => {
           arm();
-          const tIn = mstats.mark();
-          let buf = c;
-          if (typeof c === 'string') buf = Buffer.from(c, 'binary'); // 正常不会走到：没有 setEncoding
-          if (out && off + buf.length <= out.length) {
-            buf.copy(out, off);
+          try {
+            const tIn = mstats.mark();
+            let buf = c;
+            if (typeof c === 'string') buf = Buffer.from(c, 'binary'); // 正常不会走到：没有 setEncoding
+            if (off + buf.length > MAX_CHUNK_BYTES) {
+              if (out) { giveRecvBuf(out); out = null; }
+              done(new Error(`分块响应过大（超过 ${MAX_CHUNK_BYTES} 字节）`));
+              try { if (gz) stream.destroy(); else res.destroy(); } catch { /* ignore */ }
+              return;
+            }
+            if (out && off + buf.length <= out.length) {
+              buf.copy(out, off);
+              off += buf.length;
+              if (tIn) { mstats.add('recvCopy', tIn); recvStats.events += 1; }
+              return;
+            }
+            if (out) {
+              // content-length 与实测不符（少数节点会这么干）：扩一次，别直接失败
+              const next = Buffer.allocUnsafe(off + buf.length);
+              out.copy(next, 0, 0, off);
+              buf.copy(next, off);
+              giveRecvBuf(out);
+              out = next;
+              off += buf.length;
+              return;
+            }
+            if (!parts) parts = [];
+            parts.push(buf);
             off += buf.length;
-            if (tIn) { mstats.add('recvCopy', tIn); recvStats.events += 1; }
-            return;
+          } catch (e) {
+            if (out) { giveRecvBuf(out); out = null; }
+            done(e);
+            try { if (gz) stream.destroy(); else res.destroy(); } catch { /* ignore */ }
           }
-          if (out) {
-            // content-length 与实测不符（少数节点会这么干）：扩一次，别直接失败
-            const next = Buffer.allocUnsafe(off + buf.length);
-            out.copy(next, 0, 0, off);
-            buf.copy(next, off);
-            out = next;
-            off += buf.length;
-            return;
-          }
-          if (!parts) parts = [];
-          parts.push(buf);
-          off += buf.length;
         });
         stream.on('error', (e) => done(normalizeNetError(e)));
         // 只有没走 gunzip 时才由 res 自己判断「提前断开」；gzip 链路下 res 先结束是正常的

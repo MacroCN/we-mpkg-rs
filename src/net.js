@@ -7,6 +7,7 @@
 const http = require('http');
 const https = require('https');
 const tls = require('tls');
+const crypto = require('crypto');
 const { URL } = require('url');
 const fs = require('fs');
 const path = require('path');
@@ -101,7 +102,7 @@ function traceReq(on, urlStr, t0, status, attempt, proxy, err, method) {
       ms: Date.now() - t0,
       status: status || 0,
       attempt,
-      proxy: proxy ? (proxy.host + ':' + proxy.port) : 'direct',
+      proxy: proxy ? (proxy.hostname + ':' + proxy.port) : 'direct',
     };
     if (err) { rec.err = String(err && err.message || err).slice(0, 200); rec.code = err && err.code || ''; }
     fs.mkdirSync(config.LOG_DIR, { recursive: true });
@@ -159,7 +160,12 @@ function tunnelAgent(proxy, u, timeout) {
   const port = u.port || 443;
   // 加协议维度：目前只有 https 会走这里，但万一将来 http over proxy 也复用这个
   // 函数，缺了协议会把 http/https 的隧道混进同一个 agent（CONNECT 后还硬做 TLS）。
-  const key = `${u.protocol}|${proxy.hostname}:${proxy.port}|${u.hostname}:${port}|${proxy.auth ? 'a' : '-'}`;
+  // 认证内容也进 key：同一代理只改账号/密码时必须换一条新隧道，不能复用旧凭据。
+  // 用短 hash 而不是原文，避免诊断/堆转储里出现明文凭据。
+  const authTag = proxy.auth
+    ? crypto.createHash('sha1').update(String(proxy.auth)).digest('hex').slice(0, 12)
+    : '-';
+  const key = `${u.protocol}|${proxy.hostname}:${proxy.port}|${u.hostname}:${port}|${authTag}`;
   let agent = tunnelAgents.get(key);
   if (agent) return agent;
   agent = new https.Agent({
@@ -330,6 +336,41 @@ function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
 /**
  * 发起请求，返回 { status, headers, body(Buffer), url }
  */
+/** 请求一次并手动跟随重定向；proxy 固定用于整条重定向链 */
+async function followRedirects(urlStr, opts, proxy) {
+  let cur = await requestOnce(urlStr, opts, proxy);
+  let curOpts = opts;
+  let redirects = 0;
+  while (cur.status >= 300 && cur.status < 400 && cur.headers && cur.headers.location && redirects < 5) {
+    const loc = cur.headers.location;
+    const fromUrl = cur.url || urlStr;
+    // 不跟随「降级重定向」：https 被 302 到 http（或被换成 file:/data: 之类），
+    // 后面整包内容就进明文了 —— 更新包、manifest、节点测速结果都走这条 net 层。
+    const nextUrl = new URL(loc, fromUrl);
+    const fromProto = new URL(fromUrl).protocol;
+    if (nextUrl.protocol !== 'https:' && (fromProto === 'https:' || nextUrl.protocol !== 'http:')) {
+      // 直接抛：这类拒绝不该被「重试一次」或直连兜底掩盖成 HTTP 3xx 的普通错误
+      const err = new Error(`拒绝不安全的重定向：${fromProto} → ${nextUrl.protocol}（${urlStr}）`);
+      err.isUnsafeRedirect = true;
+      err.httpStatus = cur.status;
+      throw err;
+    }
+    const next = nextUrl.toString();
+    const method = cur.status === 303 ? 'GET' : (curOpts.method || 'GET');
+    const headers = Object.assign({}, curOpts.headers || {});
+    // 跨域重定向时不能把 Steam 登录态/授权头带到第三方站点
+    if (new URL(fromUrl).origin !== new URL(next).origin) {
+      for (const k of Object.keys(headers)) {
+        if (/^(cookie|authorization)$/i.test(k)) delete headers[k];
+      }
+    }
+    curOpts = { ...curOpts, headers, method, body: method === 'GET' ? null : curOpts.body };
+    cur = await requestOnce(next, curOpts, proxy);
+    redirects++;
+  }
+  return cur;
+}
+
 async function request(urlStr, opts = {}) {
   const diag = diagOn();
   const t0 = Date.now();
@@ -343,57 +384,39 @@ async function request(urlStr, opts = {}) {
   for (let attempt = 0; attempt <= retries; attempt++) {
     let res;
     try {
-      res = await requestOnce(urlStr, opts, proxy);
+      res = await followRedirects(urlStr, opts, proxy);
     } catch (e) {
+      if (e && e.isUnsafeRedirect) {
+        traceReq(diag, urlStr, t0, e.httpStatus || 0, attempt, proxy, null, opts.method);
+        throw e;
+      }
       lastErr = e;
       await sleep(500 * (attempt + 1));
       continue;
     }
-    // 手动跟随重定向（统一在这里处理）
-    let cur = res;
-    let redirects = 0;
-    while (cur.status >= 300 && cur.status < 400 && cur.headers && cur.headers.location && redirects < 5) {
-      const loc = cur.headers.location;
-      const fromUrl = cur.url || urlStr;
-      // 不跟随「降级重定向」：https 被 302 到 http（或被换成 file:/data: 之类），
-      // 后面整包内容就进明文了 —— 更新包、manifest、节点测速结果都走这条 net 层。
-      const nextUrl = new URL(loc, fromUrl);
-      const fromProto = new URL(fromUrl).protocol;
-      if (nextUrl.protocol !== 'https:' && (fromProto === 'https:' || nextUrl.protocol !== 'http:')) {
-        // 直接抛：这类拒绝不该被「重试一次」掩盖成 HTTP 3xx 的普通错误
-        traceReq(diag, urlStr, t0, cur.status, attempt, proxy, null, opts.method);
-        throw new Error(`拒绝不安全的重定向：${fromProto} → ${nextUrl.protocol}（${urlStr}）`);
-      }
-      const next = nextUrl.toString();
-      const method = cur.status === 303 ? 'GET' : (opts.method || 'GET');
-      const headers = Object.assign({}, opts.headers || {});
-      // 跨域重定向时不能把 Steam 登录态/授权头带到第三方站点
-      if (new URL(fromUrl).origin !== new URL(next).origin) {
-        for (const k of Object.keys(headers)) {
-          if (/^(cookie|authorization)$/i.test(k)) delete headers[k];
-        }
-      }
-      cur = await requestOnce(next, { ...opts, headers, method, body: method === 'GET' ? null : opts.body }, proxy);
-      redirects++;
+    if (res.status >= 200 && res.status < 300) {
+      traceReq(diag, urlStr, t0, res.status, attempt, proxy, null, opts.method);
+      return res;
     }
-    if (cur.status >= 200 && cur.status < 300) {
-      traceReq(diag, urlStr, t0, cur.status, attempt, proxy, null, opts.method);
-      return cur;
-    }
-    lastErr = new Error(`HTTP ${cur.status} ${urlStr}`);
-    if (cur.status >= 400 && cur.status < 500) break;
+    lastErr = new Error(`HTTP ${res.status} ${urlStr}`);
+    if (res.status >= 400 && res.status < 500) break;
   }
   // 安卓上代理软件换了端口/关了系统代理时，显式代理会直接连不上：
   // 自动退一次直连（VPN TUN 模式下直连本来就能走），避免被写死的端口卡死。
+  // 直连同样要跟随重定向（GitHub / API 常见 301/302）。
   if (proxy && process.platform === 'android' && !opts._directRetry) {
     try {
-      const res = await requestOnce(urlStr, opts, null);
+      const res = await followRedirects(urlStr, { ...opts, _directRetry: true }, null);
       if (res.status >= 200 && res.status < 300) {
         traceReq(diag, urlStr, t0, res.status, retries + 1, null, null, opts.method);
         return res;
       }
       lastErr = new Error(`HTTP ${res.status} ${urlStr}`);
     } catch (e) {
+      if (e && e.isUnsafeRedirect) {
+        traceReq(diag, urlStr, t0, e.httpStatus || 0, retries + 1, null, null, opts.method);
+        throw e;
+      }
       lastErr = lastErr || e;
     }
   }

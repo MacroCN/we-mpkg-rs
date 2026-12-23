@@ -15,7 +15,9 @@ import androidx.compose.runtime.setValue
 import com.wempkg.app.ApkProvider
 import com.wempkg.app.KeepAliveService
 import com.wempkg.app.Logx
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -72,10 +74,18 @@ object UpdateDownloader {
     private const val CONNECT_TIMEOUT = 20000
     private const val MIRROR_CONNECT_TIMEOUT = 8000
     private const val READ_TIMEOUT = 20000
+    // 更新包大小硬上限：正常 APK 40MB 左右；异常/恶意镜像无限吐流时别把存储写满
+    private const val MAX_APK_BYTES = 256L * 1024 * 1024
 
     /** 进程级作用域：页面来去都不影响它 */
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val lock = Any()
     private var job: Job? = null
+    /** 当前可能还在阻塞读写/收尾的协程；取消后再次 start 必须先等它真正退出 */
+    private var inFlight: Job? = null
+    @Volatile private var activeConn: HttpURLConnection? = null
+    /** 每次 start/cancel 自增；旧任务用它判断自己是否已过期，过期后不得再写 .part / state / 通知 */
+    @Volatile private var generation = 0L
     /** 本次下载持有的保活租约；取消/完成/失败都要释放，空闲期不能一直占着唤醒锁 */
     private var activeLease: String? = null
 
@@ -158,56 +168,126 @@ object UpdateDownloader {
         }
         val app = context.applicationContext
         val part = File(ApkProvider.updateDir(app), "$fileName.part")
-        val resumeFrom = if (part.isFile) part.length() else 0L
         val lease = KeepAliveService.hold(app, "update-download")
-        activeLease = lease
-        state = State(running = true, percent = 0, version = version, fileName = fileName, resumedFrom = resumeFrom)
-        notifyProgress(app, version, 0, 0, 0)
-        job = scope.launch {
-            try {
-                val result = runCatching { fetch(app, candidates, fileName, version, sha256) }
-                result.fold(
-                    onSuccess = { file ->
-                        Logx.event("update", "APK 下载完成 v" + version + " " + (file.length() / 1048576) + "MB")
-                        state = state.copy(running = false, percent = 100, file = file, done = file.length(), total = file.length())
-                        cancelProgress(app)
-                        notifyDone(app, version, file)
-                    },
-                    onFailure = { e ->
-                        Logx.e("update", "APK 下载失败 v" + version + ": " + describe(e), e)
-                        // 网络抖动/用户中途取消都保留 .part：下次点下载就是断点续传
-                        val kept = if (part.isFile && part.length() > 0) part.length() else 0L
-                        state = state.copy(running = false, error = describe(e), resumedFrom = kept)
-                        cancelProgress(app)
-                    },
-                )
-            } finally {
-                if (activeLease == lease) activeLease = null
+        synchronized(lock) {
+            if (state.running) {
                 KeepAliveService.release(lease)
+                return
             }
+            val gen = ++generation
+            val resumeFrom = if (part.isFile) part.length() else 0L
+            activeLease = lease
+            state = State(running = true, percent = 0, version = version, fileName = fileName, resumedFrom = resumeFrom)
+            val prev = inFlight
+            val j = scope.launch(start = CoroutineStart.LAZY) {
+                // 上一次下载即使刚被 cancel，也要等它的阻塞读/写线程彻底退出后再碰同一个 .part
+                prev?.join()
+                if (!isCurrent(gen)) return@launch
+                try {
+                    val file = fetch(app, candidates, fileName, version, sha256, gen)
+                    if (!isCurrent(gen)) return@launch
+                    Logx.event("update", "APK 下载完成 v" + version + " " + (file.length() / 1048576) + "MB")
+                    updateState(gen) {
+                        it.copy(running = false, percent = 100, file = file, done = file.length(), total = file.length(), error = null)
+                    }
+                    cancelProgress(app)
+                    notifyDone(app, version, file)
+                } catch (e: CancellationException) {
+                    if (isCurrent(gen)) {
+                        updateState(gen) { it.copy(running = false, error = "已取消") }
+                        cancelProgress(app)
+                    }
+                    throw e
+                } catch (e: Throwable) {
+                    if (!isCurrent(gen)) return@launch
+                    Logx.e("update", "APK 下载失败 v" + version + ": " + describe(e), e)
+                    // 网络抖动/用户中途取消都保留 .part：下次点下载就是断点续传
+                    val kept = if (part.isFile && part.length() > 0) part.length() else 0L
+                    updateState(gen) { it.copy(running = false, error = describe(e), resumedFrom = kept) }
+                    cancelProgress(app)
+                } finally {
+                    val self = coroutineContext[Job]
+                    synchronized(lock) {
+                        if (inFlight === self) inFlight = null
+                        if (job === self) job = null
+                        if (activeLease === lease) activeLease = null
+                    }
+                    KeepAliveService.release(lease)
+                }
+            }
+            job = j
+            inFlight = j
+            // 在锁内发首帧并启动：否则 cancel() 可能插在解锁与 start()/通知之间，
+            // 取消后又被旧任务重新挂出进度通知
+            notifyProgress(app, version, 0, 0, 0)
+            j.start()
         }
     }
 
     fun cancel(context: Context) {
+        var lease: String? = null
+        var runningJob: Job? = null
+        var conn: HttpURLConnection? = null
+        synchronized(lock) {
+            generation++
+            lease = activeLease
+            activeLease = null
+            runningJob = job
+            job = null
+            conn = activeConn
+            activeConn = null
+            state = state.copy(running = false, error = "已取消")
+        }
+        // 阻塞中的 HttpURLConnection.read 不会因为协程 cancel 自己醒来，必须从外部断掉连接
+        try { conn?.disconnect() } catch (_: Throwable) { }
+        runningJob?.cancel()
         // 先释放租约，别等阻塞中的读 socket 超时，让唤醒锁/前台服务尽快收尾
-        val lease = activeLease
-        activeLease = null
         if (lease != null) KeepAliveService.release(lease)
-        job?.cancel()
-        job = null
-        state = state.copy(running = false, error = "已取消")
         cancelProgress(context.applicationContext)
     }
 
-    private fun fetch(app: Context, urls: List<String>, fileName: String, version: String, sha256: String?): File {
+    private fun isCurrent(gen: Long): Boolean = synchronized(lock) { gen == generation }
+
+    private fun updateState(gen: Long, transform: (State) -> State) {
+        synchronized(lock) {
+            if (gen == generation) state = transform(state)
+        }
+    }
+
+    private fun bindConnection(gen: Long, c: HttpURLConnection): Boolean = synchronized(lock) {
+        if (gen != generation) false else {
+            activeConn = c
+            true
+        }
+    }
+
+    private fun clearConnection(c: HttpURLConnection) {
+        synchronized(lock) { if (activeConn === c) activeConn = null }
+    }
+
+    private fun checkActive(gen: Long) {
+        if (!isCurrent(gen)) throw CancellationException("已取消")
+    }
+
+    /** 通知栏更新与 cancel() 的取消通知互斥：过期任务不能再把进度通知挂回来 */
+    private fun notifyProgressIfCurrent(gen: Long, context: Context, version: String, pct: Int, done: Long, total: Long) {
+        synchronized(lock) {
+            if (gen == generation) notifyProgress(context, version, pct, done, total)
+        }
+    }
+
+    private fun fetch(app: Context, urls: List<String>, fileName: String, version: String, sha256: String?, gen: Long): File {
         var last: Throwable? = null
         for ((index, url) in urls.withIndex()) {
+            checkActive(gen)
             try {
                 if (index > 0) Logx.event("update", "下载地址切换 #" + (index + 1) + " " + url)
-                return fetchOne(app, url, fileName, version, sha256)
-            } catch (e: kotlinx.coroutines.CancellationException) {
+                return fetchOne(app, url, fileName, version, sha256, gen)
+            } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
+                // cancel() 主动 disconnect 会让阻塞读抛 IOException；此时不是镜像失败，别换下一个地址
+                if (!isCurrent(gen)) throw CancellationException("已取消")
                 last = e
                 Logx.e("update", "下载地址失败 #" + (index + 1) + " " + url + ": " + describe(e), e)
             }
@@ -215,31 +295,58 @@ object UpdateDownloader {
         throw last ?: IllegalStateException("没有可用的下载地址")
     }
 
-    private fun fetchOne(app: Context, url: String, fileName: String, version: String, sha256: String?): File {
+    private fun fetchOne(app: Context, url: String, fileName: String, version: String, sha256: String?, gen: Long): File {
         val dir = ApkProvider.updateDir(app)
         if (!dir.exists()) dir.mkdirs()
         val dest = File(dir, fileName)
         val part = File(dir, "$fileName.part")
-        var startAt = if (part.isFile) part.length() else 0L
+        val startAt = if (part.isFile) part.length() else 0L
+        val conn = openFollowRedirects(url, startAt, gen)
+        try {
+            return downloadFromConn(app, conn, part, dest, startAt, version, sha256, gen)
+        } finally {
+            clearConnection(conn)
+            try { conn.disconnect() } catch (_: Throwable) { }
+        }
+    }
 
-        var conn = openFollowRedirects(url, startAt)
-        var code = conn.responseCode
+    private fun downloadFromConn(
+        app: Context,
+        conn: HttpURLConnection,
+        part: File,
+        dest: File,
+        startAt0: Long,
+        version: String,
+        sha256: String?,
+        gen: Long,
+    ): File {
+        var startAt = startAt0
+        checkActive(gen)
+        val code = conn.responseCode
         // 服务端不认 Range（返回 200 而不是 206）：这条连接是从头开始的，把 .part 清掉重下
         if (startAt > 0 && code == HttpURLConnection.HTTP_OK) {
             startAt = 0L
             if (part.exists()) part.delete()
-        } else if (code == 416) {
-            // 已经下全了（Range 越界）：先用完再核摘要，坏包同样不能留
-            conn.disconnect()
+        } else if (code == 416 && startAt > 0) {
+            // 已经下全了（Range 越界）：先用完再核摘要，坏包同样不能留。
+            // startAt==0 时我们没有发 Range，416 只能是服务端/代理报错，按普通 HTTP 错误处理。
+            if (part.length() > MAX_APK_BYTES) {
+                runCatching { part.delete() }
+                throw IllegalStateException("缓存更新包过大，已删除，请重新下载")
+            }
+            if (part.length() <= 0) {
+                runCatching { part.delete() }
+                throw IllegalStateException("本地缓存为空却返回 416，请重新下载")
+            }
             if (!sha256.isNullOrBlank() && !matches(part, sha256)) {
                 runCatching { part.delete() }
                 throw IllegalStateException("校验失败（内容与官方 sha256 不符，已删除，请重新下载）")
             }
+            checkActive(gen)
             if (part.renameTo(dest)) return dest
             part.copyTo(dest, overwrite = true); part.delete(); return dest
         }
         if (code != HttpURLConnection.HTTP_OK && code != HttpURLConnection.HTTP_PARTIAL) {
-            conn.disconnect()
             throw IllegalStateException("HTTP $code")
         }
 
@@ -250,31 +357,32 @@ object UpdateDownloader {
         if (code == HttpURLConnection.HTTP_PARTIAL) {
             val cr = parseContentRange(conn.getHeaderField("Content-Range"))
             if (cr == null || cr.first != startAt) {
-                conn.disconnect()
                 throw IllegalStateException("服务端 Range 起点不符（请求 $startAt，返回 ${cr?.first ?: "无 Content-Range"}）")
             }
             rangeTotal = cr.third
         }
         val ctype = (conn.contentType ?: "").lowercase()
         if (ctype.contains("text/html") || ctype.contains("application/json")) {
-            conn.disconnect()
             throw IllegalStateException("下载地址返回的是网页而不是 APK（HTTP $code）")
         }
 
         val bodyLen = conn.contentLengthLong
         // 全量下载时，正常的 APK 不可能只有几百 KB；加速节点的 200 错误页通常就这个量级
         if (startAt == 0L && bodyLen in 1L until 1_000_000L) {
-            conn.disconnect()
             throw IllegalStateException("下载内容太小（$bodyLen 字节，可能不是 APK）")
+        }
+        if (bodyLen > MAX_APK_BYTES || (bodyLen > 0 && startAt > 0 && startAt + bodyLen > MAX_APK_BYTES)) {
+            throw IllegalStateException("更新包超过大小上限（$MAX_APK_BYTES 字节）")
         }
         val total = when {
             rangeTotal > 0 -> rangeTotal
             bodyLen > 0 -> startAt + bodyLen
             else -> -1L
         }
+        if (total > MAX_APK_BYTES) throw IllegalStateException("更新包超过大小上限（$MAX_APK_BYTES 字节）")
         var done = startAt
-        state = state.copy(done = done, total = total, resumedFrom = startAt)
-        notifyProgress(app, version, if (total > 0) ((done * 100) / total).toInt() else -1, done, total)
+        updateState(gen) { it.copy(done = done, total = total, resumedFrom = startAt) }
+        notifyProgressIfCurrent(gen, app, version, if (total > 0) ((done * 100) / total).toInt() else -1, done, total)
 
         var lastNotify = 0L
         var lastPct = -2
@@ -282,24 +390,27 @@ object UpdateDownloader {
             java.io.FileOutputStream(part, startAt > 0).use { out ->
                 val buf = ByteArray(64 * 1024)
                 while (true) {
+                    checkActive(gen)
                     val n = input.read(buf)
                     if (n <= 0) break
+                    checkActive(gen)
                     out.write(buf, 0, n)
                     done += n
+                    if (done > MAX_APK_BYTES) throw IllegalStateException("更新包超过大小上限（$MAX_APK_BYTES 字节）")
                     val pct = if (total > 0) ((done * 100) / total).toInt() else -1
-                    state = state.copy(done = done, total = total, percent = pct)
+                    updateState(gen) { it.copy(done = done, total = total, percent = pct) }
                     // 通知一秒最多刷一次，别把系统通知栏打爆
                     val now = System.currentTimeMillis()
                     if (pct != lastPct && now - lastNotify > 1000) {
                         lastPct = pct
                         lastNotify = now
-                        notifyProgress(app, version, pct, done, total)
+                        notifyProgressIfCurrent(gen, app, version, pct, done, total)
                     }
                 }
             }
         }
-        conn.disconnect()
 
+        checkActive(gen)
         // 长度对不上 = 服务端提前断流：保留 .part 供续传，别把它当成功
         if (total > 0 && done != total) throw IllegalStateException("连接中断（$done/$total）")
         if (part.length() <= 0) throw IllegalStateException("下载为空")
@@ -310,6 +421,7 @@ object UpdateDownloader {
             runCatching { if (dest.exists()) dest.delete() }
             throw IllegalStateException("校验失败（内容与官方 sha256 不符，已删除，请重新下载）")
         }
+        checkActive(gen)
         if (dest.exists()) dest.delete()
         if (!part.renameTo(dest)) {
             part.copyTo(dest, overwrite = true)
@@ -347,10 +459,11 @@ object UpdateDownloader {
     }
 
     /** 自己跟 302（GitHub → 对象存储），并把 Range 一起带过去 */
-    private fun openFollowRedirects(url: String, startAt: Long): HttpURLConnection {
+    private fun openFollowRedirects(url: String, startAt: Long, gen: Long): HttpURLConnection {
         var target = url
         var hops = 0
         while (true) {
+            checkActive(gen)
             val c = URL(target).openConnection() as HttpURLConnection
             c.instanceFollowRedirects = false
             c.connectTimeout = connectTimeoutFor(target)
@@ -358,22 +471,34 @@ object UpdateDownloader {
             c.setRequestProperty("User-Agent", "we-mpkg-rs-updater")
             c.setRequestProperty("Accept", "application/octet-stream")
             if (startAt > 0) c.setRequestProperty("Range", "bytes=$startAt-")
-            c.connect()
-            val code = c.responseCode
-            if (code in 300..399) {
-                val loc = c.getHeaderField("Location")
-                c.disconnect()
-                if (loc.isNullOrBlank() || ++hops > 5) throw IllegalStateException("重定向异常")
-                val nextUrl = URL(URL(target), loc)
-                // 不跟随降级跳转：GitHub 的 302 一律是 https 对象存储，
-                // 出现 http 目标只能是链路被改过，宁可直接报错。
-                if (!nextUrl.protocol.equals("https", ignoreCase = true)) {
-                    throw IllegalStateException("重定向到非 HTTPS 地址，已拒绝（" + nextUrl.protocol + "）")
-                }
-                target = nextUrl.toString()
-                continue
+            if (!bindConnection(gen, c)) {
+                try { c.disconnect() } catch (_: Throwable) { }
+                throw CancellationException("已取消")
             }
-            return c
+            try {
+                c.connect()
+                checkActive(gen)
+                val code = c.responseCode
+                if (code in 300..399) {
+                    val loc = c.getHeaderField("Location")
+                    clearConnection(c)
+                    c.disconnect()
+                    if (loc.isNullOrBlank() || ++hops > 5) throw IllegalStateException("重定向异常")
+                    val nextUrl = URL(URL(target), loc)
+                    // 不跟随降级跳转：GitHub 的 302 一律是 https 对象存储，
+                    // 出现 http 目标只能是链路被改过，宁可直接报错。
+                    if (!nextUrl.protocol.equals("https", ignoreCase = true)) {
+                        throw IllegalStateException("重定向到非 HTTPS 地址，已拒绝（" + nextUrl.protocol + "）")
+                    }
+                    target = nextUrl.toString()
+                    continue
+                }
+                return c
+            } catch (e: Throwable) {
+                clearConnection(c)
+                try { c.disconnect() } catch (_: Throwable) { }
+                throw e
+            }
         }
     }
 

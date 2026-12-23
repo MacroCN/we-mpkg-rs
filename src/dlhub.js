@@ -168,6 +168,24 @@ function jobSummaryLine(job, stat) {
  * 改成指纹不变就不推：真机上排查发热时，线程明细里渲染线程长期 17%~28%，
  * 而这段时间界面上其实什么都没变，纯属每 400 ms 白重绘一次。
  */
+function logFingerprint(logs) {
+  // 日志最多只给界面最近 120 行，length 满了之后不会再变；对内容做一次短 hash，
+  // 保证后面追加的每一行仍能触发 SSE 推送。
+  const arr = logs || [];
+  let h = 5381;
+  for (const line of arr) {
+    const text = String(line);
+    for (let i = 0; i < text.length; i++) h = ((h * 33) ^ text.charCodeAt(i)) | 0;
+    h = ((h * 33) ^ 10) | 0;
+  }
+  return `${arr.length}:${(h >>> 0).toString(36)}`;
+}
+
+/** 同一 itemId 的互斥判定：hidden 也是「runner 还没真正退出」，必须继续占位 */
+function isItemBusy(j) {
+  return !!(j && (j.hidden || j.state === 'queued' || j.state === 'downloading' || j.state === 'packing'));
+}
+
 function visibleSignature(snap) {
   return snap.jobs.map((j) => {
     const p = j.progress || {};
@@ -175,7 +193,7 @@ function visibleSignature(snap) {
     const eta = Math.round((Number(p.eta) || 0) / 5);               // 5 s 一档
     return `${j.id}:${j.state}:${p.percent == null ? '' : p.percent}`
       + `:${p.dlPercent == null ? '' : p.dlPercent}:${p.packPercent == null ? '' : p.packPercent}`
-      + `:${spd}:${eta}:${p.paused ? 1 : 0}:${(j.log || []).length}:${j.error ? 1 : 0}`;
+      + `:${spd}:${eta}:${j.paused ? 1 : 0}:${logFingerprint(j.log)}:${j.error ? 1 : 0}`;
   }).join('|');
 }
 
@@ -711,8 +729,7 @@ function createHub(opts = {}) {
     for (const k of JOB_PARAMS) if (job[k] === undefined) job[k] = req[k];
     // 同一个条目同时只允许一条任务：两条同时写 downloads/js-<id> 会互相截断文件、
     // 互相删目录（尤其是「移除运行中任务后马上重新下载」这种操作）
-    const busy = [...jobs.values()].find((j) => j.itemId === itemId
-      && (j.hidden || j.state === 'queued' || j.state === 'downloading'));
+    const busy = [...jobs.values()].find((j) => j.itemId === itemId && isItemBusy(j));
     if (busy) {
       const err = new Error(`该条目已有任务在跑（${busy.id}，${busy.hidden ? '正在停止' : busy.state}），请等它结束再下`);
       err.code = 'ITEM_BUSY';
@@ -756,6 +773,18 @@ function createHub(opts = {}) {
     const job = get(id);
     if (!job) return null;
     if (job.state === 'queued' || job.state === 'downloading' || job.state === 'packing') return job;
+    if (isItemBusy(job)) {
+      // hidden 但还没停稳：runner 仍可能持有同一个下载目录，不能重排
+      const err = new Error(`该任务正在停止（${job.id}），请等它结束后再重试`);
+      err.code = 'ITEM_BUSY';
+      throw err;
+    }
+    const busy = [...jobs.values()].find((j) => j !== job && j.itemId === job.itemId && isItemBusy(j));
+    if (busy) {
+      const err = new Error(`该条目已有任务在跑（${busy.id}，${busy.hidden ? '正在停止' : busy.state}），请等它结束再重试`);
+      err.code = 'ITEM_BUSY';
+      throw err;
+    }
     job.state = 'queued';
     job.error = null;
     job.result = null;
@@ -802,8 +831,7 @@ function createHub(opts = {}) {
    */
   function purgeJobCache(job) {
     if (!job || !job.itemId) return;
-    const active = [...jobs.values()].some((j) => j !== job && j.itemId === job.itemId
-      && (j.state === 'queued' || j.state === 'downloading' || j.state === 'packing'));
+    const active = [...jobs.values()].some((j) => j !== job && j.itemId === job.itemId && isItemBusy(j));
     if (active) return;
     try {
       require('./packjob').clearDownloadCache(job.itemId).catch((e) => logger(`清理下载缓存失败: ${e.message}`));
@@ -1074,8 +1102,12 @@ function createServer({ hub, port = DEFAULT_PORT, host = '127.0.0.1', onShutdown
           return json(res, ok ? 200 : 404, ok ? { ok: true } : { error: '任务不存在或已结束' });
         }
         if (action === 'retry' && req.method === 'POST') {
-          const job = hub.retry(id);
-          return json(res, job ? 200 : 404, job ? { ok: true, jobId: job.id } : { error: '任务不存在' });
+          try {
+            const job = hub.retry(id);
+            return json(res, job ? 200 : 404, job ? { ok: true, jobId: job.id } : { error: '任务不存在' });
+          } catch (e) {
+            return json(res, e && e.code === 'ITEM_BUSY' ? 409 : 500, { error: e.message });
+          }
         }
         if (action === 'pause' && req.method === 'POST') {
           const ok = hub.pause(id);

@@ -952,7 +952,7 @@ const server = http.createServer(async (req, res) => {
           engine: ENGINE_NAME,
         });
         if (r.status !== 200 || !r.body.jobId) {
-          return json(res, 502, { error: (r.body && r.body.error) || '下载中心拒绝了这条任务' });
+          return json(res, r.status === 409 ? 409 : 502, { error: (r.body && r.body.error) || '下载中心拒绝了这条任务' });
         }
         return json(res, 200, { jobId: r.body.jobId, hub: h.url });
       } catch (e) {
@@ -996,26 +996,71 @@ const server = http.createServer(async (req, res) => {
     if (pn.startsWith('/api/file/')) {
       const jobId = pn.split('/')[3];
       if (!guard.isValidJobId(jobId)) { res.writeHead(400); return res.end('Bad job id'); }
+      if (req.method !== 'GET' && req.method !== 'HEAD') {
+        res.writeHead(405, { Allow: 'GET, HEAD' });
+        return res.end('Method Not Allowed');
+      }
       try {
         const h = await hub();
         const target = new URL(`/api/hub/file/${encodeURIComponent(jobId)}`, h.url);
-        const proxy = http.get({ host: '127.0.0.1', port: h.port, path: target.pathname, timeout: 5000,
+        const fwdHeaders = {};
+        if (UI_TOKEN) fwdHeaders['X-Wempkg-Ui'] = UI_TOKEN;
+        // 下载中心 sendFile 已支持断点续传和 HEAD；这里必须把条件请求头一起透传，
+        // 否则浏览器/桌面端的 Range 请求会被当成整包 200 或直接断流。
+        for (const k of ['range', 'if-range']) {
+          if (req.headers[k]) fwdHeaders[k] = req.headers[k];
+        }
+        const proxy = http.request({
+          host: '127.0.0.1',
+          port: h.port,
+          path: target.pathname,
+          method: req.method,
           agent: hubLoopAgent,
-          headers: UI_TOKEN ? { 'X-Wempkg-Ui': UI_TOKEN } : {} }, (up) => {
-          if (up.statusCode !== 200) {
+          headers: fwdHeaders,
+        }, (up) => {
+          // 5 秒只约束「本地下载中心开始响应」；开始传文件后不能因为慢网/暂停取数
+          // 5 秒没新字节就杀掉整条下载流。
+          proxy.setTimeout(0);
+          const headers = {};
+          const pass = ['content-type', 'content-length', 'content-range', 'accept-ranges',
+            'content-disposition', 'etag', 'last-modified', 'cache-control'];
+          for (const k of pass) {
+            if (up.headers[k] !== undefined) {
+              headers[k.replace(/(^|-)(\w)/g, (m) => m.toUpperCase())] = up.headers[k];
+            }
+          }
+          if (up.statusCode !== 200 && up.statusCode !== 206 && up.statusCode !== 416
+            && up.statusCode !== 404) {
             up.resume();
-            res.writeHead(up.statusCode === 404 ? 404 : 502);
+            res.writeHead(up.statusCode && up.statusCode >= 400 && up.statusCode < 500 ? up.statusCode : 502);
             return res.end('Not Found');
           }
-          res.writeHead(200, {
-            'Content-Type': up.headers['content-type'] || 'application/octet-stream',
-            'Content-Length': up.headers['content-length'] || '',
-            'Content-Disposition': up.headers['content-disposition'] || 'attachment',
-          });
+          res.writeHead(up.statusCode || 502, headers);
+          if (req.method === 'HEAD') { up.resume(); return res.end(); }
           pipeline(up, res, () => { try { proxy.destroy(); } catch { /* ignore */ } });
         });
-        proxy.on('timeout', () => { proxy.destroy(); if (!res.headersSent) { res.writeHead(504); res.end('下载中心响应超时'); } });
-        proxy.on('error', (e) => { if (!res.headersSent) { res.writeHead(502); res.end(`下载中心不可用：${e.message}`); } });
+        const timeout = setTimeout(() => {
+          proxy.destroy(Object.assign(new Error('下载中心响应超时'), { code: 'ETIMEDOUT' }));
+        }, 5000);
+        if (timeout.unref) timeout.unref();
+        const clearTimeout0 = () => clearTimeout(timeout);
+        proxy.on('response', clearTimeout0);
+        proxy.on('close', clearTimeout0);
+        proxy.on('timeout', () => proxy.destroy());
+        proxy.on('error', (e) => {
+          clearTimeout0();
+          if (!res.headersSent) {
+            res.writeHead(e && e.code === 'ETIMEDOUT' ? 504 : 502);
+            res.end(e && e.code === 'ETIMEDOUT' ? '下载中心响应超时' : `下载中心不可用：${e.message}`);
+          } else {
+            try { res.destroy(); } catch { /* ignore */ }
+          }
+        });
+        res.on('close', () => {
+          clearTimeout0();
+          if (!res.writableEnded) { try { proxy.destroy(); } catch { /* ignore */ } }
+        });
+        proxy.end();
         return;
       } catch (e) {
         res.writeHead(502);

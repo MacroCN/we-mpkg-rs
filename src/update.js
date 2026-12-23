@@ -9,6 +9,10 @@ const configMod = require('./config');
 
 const OWNER = 'MacroCN';
 const REPO = 'we-mpkg-rs';
+// GitHub 仓库的不可变数字 ID（api.github.com/repos/MacroCN/we-mpkg-rs -> id）。
+// atom 里的 <id>tag:github.com,2008:Repository/<id>/<tag></id> 用它绑定到本仓库，
+// 防止加速镜像拿别的仓库/伪造 feed 冒充最新版本。
+const REPO_ID = '1475164646';
 const API_LATEST = `https://api.github.com/repos/${OWNER}/${REPO}/releases/latest`;
 // beta 通道要翻列表：latest 只会给正式版，预发布全被挡在外面
 const API_LIST = `https://api.github.com/repos/${OWNER}/${REPO}/releases?per_page=30`;
@@ -445,32 +449,47 @@ async function getGithubTextPreferDirect(url, opt, validate, candidateFn = githu
   });
 }
 
-async function fetchFeed() {
-  const body = await getGithubTextPreferDirect(
-    FEED,
-    { timeout: 12000, cookie: false },
-    (text) => /<entry>[\s\S]*?<id>tag:github\.com/.test(text),
-    githubCheckCandidates,
-  );
+function isExpectedRepoTagLink(raw, tag) {
+  try {
+    const u = new URL(String(raw || '').trim());
+    if (u.protocol !== 'https:' || u.hostname.toLowerCase() !== 'github.com') return false;
+    if (u.search || u.hash) return false;
+    const wantPath = `/${OWNER}/${REPO}/releases/tag/${encodeURIComponent(tag)}`;
+    return u.pathname.toLowerCase() === wantPath.toLowerCase();
+  } catch {
+    return false;
+  }
+}
+
+/** 解析 releases.atom：只接受本仓库 ID、应用版本 tag 且链接落回本仓库发布页的条目 */
+function parseFeedEntries(body) {
   const entries = [];
   const re = /<entry>([\s\S]*?)<\/entry>/g;
+  const idRe = new RegExp(`<id>tag:github\\.com,2008:Repository/${REPO_ID}/([^<]+)<\\/id>`);
   let m;
   while ((m = re.exec(body))) {
     const e = m[1];
-    const idm = /<id>tag:github\.com,2008:Repository\/\d+\/([^<]+)<\/id>/.exec(e);
+    const idm = idRe.exec(e);
     if (!idm) continue;
     const tag = idm[1].trim();
     // 预编译原生库这类非版本 tag 不参与更新比较
     if (!isAppTag(tag)) continue;
-    const version = tag.replace(/^v/i, '');
+    const canonical = `https://github.com/${OWNER}/${REPO}/releases/tag/${tag}`;
     const link = /<link[^>]*href="([^"]+)"/.exec(e);
+    let url = canonical;
+    if (link) {
+      const href = decodeXml(link[1]);
+      if (!isExpectedRepoTagLink(href, tag)) continue;
+      url = href;
+    }
+    const version = tag.replace(/^v/i, '');
     const notes = /<content[^>]*>([\s\S]*?)<\/content>/.exec(e);
     const updated = /<updated>([^<]+)<\/updated>/.exec(e);
     entries.push({
       tag,
       name: tag,
       version,
-      url: link ? link[1] : `https://github.com/${OWNER}/${REPO}/releases/tag/${tag}`,
+      url,
       notes: decodeXml(notes ? notes[1] : ''),
       publishedAt: updated ? updated[1] : '',
       prerelease: /-/.test(version),
@@ -479,6 +498,19 @@ async function fetchFeed() {
   }
   if (!entries.length) throw new Error('releases.atom 里没有解析到版本');
   return entries;
+}
+
+async function fetchFeed() {
+  const valid = (text) => {
+    try { parseFeedEntries(text); return true; } catch { return false; }
+  };
+  const body = await getGithubTextPreferDirect(
+    FEED,
+    { timeout: 12000, cookie: false },
+    valid,
+    githubCheckCandidates,
+  );
+  return parseFeedEntries(body);
 }
 
 function newest(list) {
@@ -493,10 +525,29 @@ function newest(list) {
  * 之所以不能用 atom：release feed 只给最近 10 条，beta 发多了正式版会被挤出去，
  * 然后稳定通道就查不到任何正式版（表现为「未检测到更新」）。
  */
+/** 从 og:url 取本仓库 releases/tag/<tag> 里的 tag；不是本仓库发布页返回空串 */
+function repoTagFromUrl(raw) {
+  try {
+    const u = new URL(String(raw || '').trim());
+    const prefix = `/${OWNER}/${REPO}/releases/tag/`;
+    if (u.protocol !== 'https:' || u.hostname.toLowerCase() !== 'github.com'
+      || u.search || u.hash || u.pathname.toLowerCase().indexOf(prefix.toLowerCase()) !== 0) {
+      return '';
+    }
+    const tail = u.pathname.slice(prefix.length);
+    if (!tail || tail.includes('/')) return '';
+    return decodeURIComponent(tail);
+  } catch {
+    return '';
+  }
+}
+
 function parseStableHtml(html) {
-  const m = /<meta property="og:url" content="[^"]*\/releases\/tag\/([^"\/]+)"/.exec(String(html || ''));
+  const m = /<meta property="og:url" content="([^"]+)"/.exec(String(html || ''));
   if (!m) throw new Error('releases/latest 页面里没解析到版本号');
-  const tag = m[1];
+  const rawUrl = decodeXml(m[1]).trim();
+  const tag = repoTagFromUrl(rawUrl);
+  if (!tag) throw new Error(`releases/latest 页面里的发布页地址不属于本仓库（${rawUrl}）`);
   // releases/latest 只会 302 到正式版，预编译原生库那类 tag 现在是 prerelease 进不来；
   // 但万一以后谁把它们标成正式 Release，这条路径就会把 android-node-prebuilt-v2
   // 当成「最新版本」推进稳定通道。这里按 tag 形态再挡一道。
@@ -518,7 +569,11 @@ async function fetchStableHtml() {
   const html = await getGithubTextPreferDirect(
     `https://github.com/${OWNER}/${REPO}/releases/latest`,
     { timeout: 15000, cookie: false },
-    (text) => /<meta property="og:url" content="[^"]*\/releases\/tag\//.test(text),
+    (text) => {
+      const m = /<meta property="og:url" content="([^"]+)"/.exec(text);
+      // 只要求页面声明的发布页属于本仓库；tag 是否为应用版本交给 parseStableHtml 报具体原因
+      return !!(m && repoTagFromUrl(decodeXml(m[1])));
+    },
     githubCheckCandidates,
   );
   return parseStableHtml(html);
@@ -698,4 +753,4 @@ async function check({ force = false, channel = 'stable', current: clientVersion
   return data;
 }
 
-module.exports = { check, currentVersion, compare, isNewer, isAppTag, parseStableHtml, pickAssets, normSha, githubCandidates, githubCheckCandidates, mirrorUrl, clearCache, probeApk };
+module.exports = { check, currentVersion, compare, isNewer, isAppTag, parseStableHtml, parseFeedEntries, pickAssets, normSha, githubCandidates, githubCheckCandidates, mirrorUrl, clearCache, probeApk, REPO_ID };

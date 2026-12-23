@@ -306,6 +306,9 @@ fn exchange(
                 evts += 1;
                 raw.extend_from_slice(&tmp[..n]);
             };
+            if line_end - pos > MAX_CHUNK_LINE {
+                return Err(("chunked 长度行过长".to_string(), false));
+            }
             let size = parse_chunk_size(&raw[pos..line_end])
                 .map_err(|e| (e, false))?;
             pos = line_end + 2;
@@ -323,8 +326,19 @@ fn exchange(
                 evts += 1;
                 raw.extend_from_slice(&tmp[..n]);
             }
+            if &raw[pos + size..need] != b"\r\n" {
+                return Err(("chunked 数据块结尾不是 CRLF".to_string(), false));
+            }
             decoded.extend_from_slice(&raw[pos..pos + size]);
-            pos = need;
+            // 已消费字节立即丢弃，raw 只保留最多一个未消费的块尾巴；否则整份响应
+            // 会在 raw 和 decoded 里各存一份（最坏 2×256MB）。
+            if need >= raw.len() {
+                raw.clear();
+                pos = 0;
+            } else {
+                raw.drain(..need);
+                pos = 0;
+            }
         }
         buf = decoded;
     } else if let Some(len) = content_length {
