@@ -2469,13 +2469,61 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
       const r = await steamjs.createPasswordSession({ user: 'tester', pass: 'pw' });
       assert.strictEqual(r.needsCode, true, '需要手机令牌动态码时不能当成无验证码登录');
       assert.strictEqual(r.codeType, 'device');
+      assert.strictEqual(r.codeAvailable, true);
       assert.strictEqual(r.needsConfirm, false);
       assert.strictEqual(r.confirmType, null);
       assert.strictEqual(lastSession.loginTimeout, 180000, '密码登录的会话超时要和前端等待时间对齐，不能停在默认 30 秒');
+
+      // Steam 同时给出 DeviceConfirmation(4) 和 DeviceCode(3)：确认优先，验证码不是必须项
+      FakeSession.prototype.startWithCredentials = async () => ({
+        actionRequired: true,
+        validActions: [{ type: 4 }, { type: 3 }],
+      });
+      const both = await steamjs.createPasswordSession({ user: 'tester', pass: 'pw' });
+      assert.strictEqual(both.needsConfirm, true);
+      assert.strictEqual(both.confirmType, 'device');
+      assert.strictEqual(both.needsCode, false, '有确认方式时不能强制要求验证码');
+      assert.strictEqual(both.codeType, 'device', '同时给出验证码时要保留为可选入口');
+      assert.strictEqual(both.codeAvailable, true);
+      assert.strictEqual(both.codeDetail, '');
+
+      // 邮箱验证码要带出掩码邮箱，供界面提示验证码发到哪
+      FakeSession.prototype.startWithCredentials = async () => ({
+        actionRequired: true,
+        validActions: [{ type: 5 }, { type: 2, detail: 't***@example.com' }],
+      });
+      const emailBoth = await steamjs.createPasswordSession({ user: 'tester', pass: 'pw' });
+      assert.strictEqual(emailBoth.confirmType, 'email');
+      assert.strictEqual(emailBoth.needsCode, false, '同时有邮箱确认时验证码也不是必须的');
+      assert.strictEqual(emailBoth.codeType, 'email');
+      assert.strictEqual(emailBoth.codeDetail, 't***@example.com');
+      assert.strictEqual(emailBoth.codeAvailable, true);
+
+      // 只有邮箱验证码、没有确认方式：验证码才必须
+      FakeSession.prototype.startWithCredentials = async () => ({
+        actionRequired: true,
+        validActions: [{ type: 2, detail: 't***@example.com' }],
+      });
+      const emailOnly = await steamjs.createPasswordSession({ user: 'tester', pass: 'pw' });
+      assert.strictEqual(emailOnly.needsConfirm, false);
+      assert.strictEqual(emailOnly.needsCode, true);
+      assert.strictEqual(emailOnly.codeType, 'email');
+      assert.strictEqual(emailOnly.codeDetail, 't***@example.com');
     } finally {
       if (origExports) require.cache[modPath].exports = origExports;
       else delete require.cache[modPath];
     }
+  });
+
+  test('人机验证错误识别：EResult 101 / NeedCaptcha', () => {
+    const steamjs = require('../src/steamjs');
+    const e = new Error('NeedCaptcha');
+    e.eresult = 101;
+    assert.strictEqual(steamjs.__isCaptchaRequiredError(e), true);
+    assert.strictEqual(steamjs.__isCaptchaRequiredError(new Error('EResult 101')), true);
+    assert.strictEqual(steamjs.__isCaptchaRequiredError(new Error('Please complete captcha')), true);
+    assert.strictEqual(steamjs.__isCaptchaRequiredError(new Error('InvalidPassword')), false);
+    assert.strictEqual(steamjs.__isCaptchaRequiredError(null), false);
   });
 
   await testAsync('扫码登录：session 自身 timeout 与主动取消应立即结束等待并取消轮询', async () => {
@@ -3351,7 +3399,10 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
   test('EResult 15/85/88 映射成人话', () => {
     const errors = require('../src/errors');
     assert.match(errors.humanizeMessage('EResult 15'), /没有访问权限/);
-    assert.match(errors.humanizeMessage('EResult 85'), /账号或密码错误/);
+    assert.match(errors.humanizeMessage('EResult 5'), /账号或密码错误/);
+    assert.match(errors.humanizeMessage('EResult 85'), /Steam Guard 验证码/);
+    assert.match(errors.humanizeMessage('EResult 101'), /人机验证/);
+    assert.match(errors.humanizeMessage('NeedCaptcha'), /人机验证/);
     assert.match(errors.humanizeMessage('EResult 88'), /Steam Guard 验证码错误/);
     assert.match(errors.humanizeMessage('ECONNREFUSED 127.0.0.1:7890'), /测试连通性/);
     assert.doesNotMatch(errors.humanizeMessage('exceeded bandwidth limit'), /封禁/);
@@ -7280,8 +7331,10 @@ test('saveToken replace：换账号不继承旧账号名', () => {
         fake.submitSteamGuardCode = async (code) => { submitted = code; };
         steamjs.createPasswordSession = async () => ({
           session: fake,
-          needsCode: true,
+          needsCode: false,
           codeType: 'device',
+          codeDetail: '',
+          codeAvailable: true,
           needsConfirm: true,
           confirmType: 'device',
         });
@@ -7294,13 +7347,16 @@ test('saveToken replace：换账号不继承旧账号名', () => {
           assert.strictEqual(r1.status, 200);
           const j1 = await r1.json();
           assert.strictEqual(j1.ok, true);
-          assert.strictEqual(j1.state, 'needCode');
+          assert.strictEqual(j1.state, 'pending', '同时有手机确认时不能强制进入 needCode');
           assert.strictEqual(j1.needsConfirm, true, '初始响应就要保留二次确认方式');
           assert.strictEqual(j1.confirmType, 'device');
+          assert.strictEqual(j1.codeAvailable, true, '验证码作为可选入口保留');
+          assert.strictEqual(j1.codeType, 'device');
           const s1 = await (await req('/api/login/status', {}, UI_TOKEN)).json();
-          assert.strictEqual(s1.state, 'needCode');
+          assert.strictEqual(s1.state, 'pending');
           assert.strictEqual(s1.needsConfirm, true);
           assert.strictEqual(s1.confirmType, 'device');
+          assert.strictEqual(s1.codeAvailable, true);
 
           const r2 = await req('/api/login/code', {
             method: 'POST',
@@ -7311,12 +7367,40 @@ test('saveToken replace：换账号不继承旧账号名', () => {
           assert.strictEqual(submitted, '12345');
           const j2 = await r2.json();
           assert.strictEqual(j2.ok, true);
+          assert.strictEqual(j2.state, 'pending');
           assert.strictEqual(j2.needsConfirm, true, '提交验证码后的响应仍要带确认方式');
           assert.strictEqual(j2.confirmType, 'device');
           const s2 = await (await req('/api/login/status', {}, UI_TOKEN)).json();
           assert.strictEqual(s2.state, 'pending');
           assert.strictEqual(s2.needsConfirm, true, '状态轮询也要保留确认方式');
           assert.strictEqual(s2.confirmType, 'device');
+          assert.strictEqual(s2.codeAvailable, false, '验证码提交后不再展示备用入口');
+        } finally {
+          steamjs.createPasswordSession = orig;
+        }
+      });
+
+      await testAsync('HTTP：Steam 要求人机验证时返回 needCaptcha，不提示成密码错误', async () => {
+        const steamjs = require('../src/steamjs');
+        const orig = steamjs.createPasswordSession;
+        const err = new Error('NeedCaptcha');
+        err.eresult = 101;
+        steamjs.createPasswordSession = async () => { throw err; };
+        try {
+          const r = await req('/api/login/credentials', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ accountName: 'tester', password: 'pw' }),
+          }, UI_TOKEN);
+          assert.strictEqual(r.status, 200);
+          const j = await r.json();
+          assert.strictEqual(j.ok, false);
+          assert.strictEqual(j.state, 'needCaptcha');
+          assert.strictEqual(j.needCaptcha, true);
+          assert.match(j.error, /人机验证/);
+          const st = await (await req('/api/login/status', {}, UI_TOKEN)).json();
+          assert.strictEqual(st.state, 'needCaptcha');
+          assert.strictEqual(st.needCaptcha, true);
         } finally {
           steamjs.createPasswordSession = orig;
         }

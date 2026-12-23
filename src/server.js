@@ -609,7 +609,7 @@ const server = http.createServer(async (req, res) => {
       const pass = String(body.password || '');
       const gen = beginLoginAttempt();
       try {
-        const { session, needsCode, codeType, needsConfirm, confirmType } = await steamjs.createPasswordSession({
+        const { session, needsCode, codeType, codeDetail, codeAvailable, needsConfirm, confirmType } = await steamjs.createPasswordSession({
           user: accountName,
           pass,
         });
@@ -618,14 +618,19 @@ const server = http.createServer(async (req, res) => {
           return json(res, 409, { ok: false, error: '登录请求已被新的登录操作取消' });
         }
         pendingSession = session;
-        // 即便当前先要求填验证码，也保留 Steam 可能同时给出的二次确认方式：
-        // 提交验证码后若仍未立即 authenticated，界面会进入 pending 并显示「打开 Steam 确认」按钮
+        // Steam 可能同时给出「手机/邮箱确认」和「Steam Guard 验证码」，满足其一即可登录。
+        // 只要 Steam 给了确认方式，就以确认优先（state=pending，验证码只作为可选备用入口）；
+        // 只有 Steam 明确没给确认方式时，才强制进入 needCode 让用户填验证码。
         const confirm = needsConfirm ? (confirmType || null) : null;
+        const codeRequired = !!needsCode && !confirm;
+        const codeReady = !!(codeAvailable || codeType || needsCode);
         pendingLogin = {
-          state: needsCode ? 'needCode' : 'pending',
+          state: codeRequired ? 'needCode' : 'pending',
           error: null,
           accountName: accountName || null,
           codeType: codeType || null,
+          codeDetail: codeDetail || '',
+          codeAvailable: codeReady,
           needsConfirm: !!confirm,
           confirmType: confirm,
         };
@@ -654,7 +659,9 @@ const server = http.createServer(async (req, res) => {
         return json(res, 200, {
           ok: true,
           state: pendingLogin.state,
-          codeType: codeType || null,
+          codeType: pendingLogin.codeType || null,
+          codeDetail: pendingLogin.codeDetail || '',
+          codeAvailable: !!pendingLogin.codeAvailable,
           needsConfirm: pendingLogin.needsConfirm,
           confirmType: pendingLogin.confirmType,
         });
@@ -662,8 +669,19 @@ const server = http.createServer(async (req, res) => {
         if (gen !== loginGeneration) {
           return json(res, 409, { ok: false, error: '登录请求已被新的登录操作取消' });
         }
-        pendingLogin = { state: 'failed', error: require('./errors').humanizeMessage(e), accountName: null, codeType: null, needsConfirm: false, confirmType: null };
-        return json(res, 200, { ok: false, error: require('./errors').humanizeMessage(e) });
+        const message = require('./errors').humanizeMessage(e);
+        // Steam 要求人机验证（EResult 101 / NeedCaptcha）：这是风控拦截而不是密码错误，
+        // 明确告诉前端弹出提示，引导改用不经过密码风控的扫码登录。
+        if (typeof steamjs.isCaptchaRequiredError === 'function' && steamjs.isCaptchaRequiredError(e)) {
+          pendingLogin = {
+            state: 'needCaptcha', needCaptcha: true, error: message,
+            accountName: accountName || null, codeType: null, codeDetail: '', codeAvailable: false,
+            needsConfirm: false, confirmType: null,
+          };
+          return json(res, 200, { ok: false, state: 'needCaptcha', needCaptcha: true, error: message });
+        }
+        pendingLogin = { state: 'failed', error: message, accountName: null, codeType: null, codeDetail: '', codeAvailable: false, needsConfirm: false, confirmType: null };
+        return json(res, 200, { ok: false, error: message });
       }
     }
     if (pn === '/api/login/code' && req.method === 'POST') {
@@ -684,8 +702,12 @@ const server = http.createServer(async (req, res) => {
           return json(res, 409, { ok: false, error: '登录会话已失效，请重新登录' });
         }
         const confirm = pendingLogin && pendingLogin.confirmType;
-        pendingLogin = { state: 'pending', error: null, accountName: pendingLogin && pendingLogin.accountName, codeType: null, needsConfirm: !!confirm, confirmType: confirm || null };
-        return json(res, 200, { ok: true, needsConfirm: !!confirm, confirmType: confirm || null });
+        pendingLogin = {
+          state: 'pending', error: null, accountName: pendingLogin && pendingLogin.accountName,
+          codeType: null, codeDetail: '', codeAvailable: false,
+          needsConfirm: !!confirm, confirmType: confirm || null,
+        };
+        return json(res, 200, { ok: true, state: 'pending', needsConfirm: !!confirm, confirmType: confirm || null });
       } catch (e) {
         return json(res, 200, { ok: false, error: require('./errors').humanizeMessage(e) });
       }

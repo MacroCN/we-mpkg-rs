@@ -332,6 +332,34 @@ function codeTypeFromStart(res, guardTypes) {
 }
 
 /**
+ * 从 startWithCredentials 的返回里汇总登录保护信息。
+ * - confirmType：Steam 允许的免验证码确认方式（手机确认优先于邮箱确认）；
+ * - codeType/codeDetail：Steam 给出的验证码方式（邮箱验证码带掩码邮箱 detail）。
+ * Steam 可能同时给出「手机确认 + 令牌动态码」，两者满足其一即可登录，
+ * 因此调用方要按 confirmType 优先走确认，只有没有确认方式时验证码才是必须的。
+ */
+function guardInfoFromStart(res, guardTypes) {
+  const actions = res && Array.isArray(res.validActions) ? res.validActions : [];
+  const find = (t) => actions.find((a) => a && a.type === t);
+  const emailCode = find(guardTypes.EmailCode);
+  const deviceCode = find(guardTypes.DeviceCode);
+  const codeAction = emailCode || deviceCode;
+  const codeType = emailCode ? 'email' : deviceCode ? 'device' : null;
+  const codeDetail = codeAction && typeof codeAction.detail === 'string' ? codeAction.detail : '';
+  const confirmType = find(guardTypes.DeviceConfirmation) ? 'device'
+    : find(guardTypes.EmailConfirmation) ? 'email' : null;
+  return { codeType, codeDetail, confirmType };
+}
+
+/** 判断账号密码登录的异常是不是 Steam 要求人机验证（EResult 101 / NeedCaptcha） */
+function isCaptchaRequiredError(e) {
+  if (!e) return false;
+  if (Number(e.eresult) === 101) return true;
+  const msg = typeof e === 'string' ? e : String((e && e.message) || e);
+  return /NeedCaptcha|EResult[^0-9]{0,4}101\b|captcha/i.test(msg);
+}
+
+/**
  * 账号密码登录（网页/手机端用）。返回 { session, codeType, needsCode, needsConfirm, confirmType }，
  * 调用方按需 submitSteamGuardCode，然后 await once(session,'authenticated')。
  * 有 Steam App 的账号会收到「确认登录」推送，直接在手机上点确认即可。
@@ -349,15 +377,21 @@ async function createPasswordSession({ user, pass } = {}) {
     try { if (typeof session.cancelLoginAttempt === 'function') session.cancelLoginAttempt(); } catch { /* ignore */ }
     throw e;
   }
-  const codeType = codeTypeFromStart(started, EAuthSessionGuardType) || session.steamGuardCodeType || null;
-  const confirmType = confirmTypeFromStart(started, EAuthSessionGuardType);
+  const info = guardInfoFromStart(started, EAuthSessionGuardType);
+  const codeType = info.codeType;
+  const confirmType = info.confirmType;
+  // 只有 Steam 没给任何「确认登录」方式时，验证码才是必须的；
+  // 同时给出手机确认和令牌动态码时以确认优先，验证码仅作为可选的备用入口。
+  const needsCode = !!codeType && !confirmType;
   return {
     session,
     codeType,
+    codeDetail: info.codeDetail,
+    codeAvailable: !!codeType,
     confirmType,
     deviceConfirm: confirmType === 'device',
     needsConfirm: !!confirmType,
-    needsCode: !!codeType,
+    needsCode,
   };
 }
 
@@ -394,21 +428,20 @@ async function passwordLogin({ user, pass, getCode, onLog = () => {}, onPrompt =
   session.on('steamGuard', () => { onPrompt('需要 Steam Guard 验证码'); });
 
   const started = await session.startWithCredentials({ accountName: user, password: pass });
-  const confirmType = confirmTypeFromStart(started, EAuthSessionGuardType);
-  const codeType = codeTypeFromStart(started, EAuthSessionGuardType) || session.steamGuardCodeType;
+  const { codeType, confirmType } = guardInfoFromStart(started, EAuthSessionGuardType);
 
-  // 需要验证码时，startWithCredentials 已完成但 authenticated 还没触发
-  if (codeType) {
-    const code = await getCode(codeType);
-    await session.submitSteamGuardCode(code);
-  }
-  // 设备确认/邮箱确认的事件在当前 steam-session 里不会触发，按 validActions 主动提示
+  // 设备确认/邮箱确认的事件在当前 steam-session 里不会触发，按 validActions 主动提示；
+  // 有确认方式就不强制要验证码，只有 Steam 明确只给验证码时才向用户索要。
   if (confirmType === 'device') {
     onPrompt('请在手机 Steam App 上点“确认登录”');
     onLog('等待在 Steam 手机应用确认登录…');
   } else if (confirmType === 'email') {
     onPrompt('请在注册邮箱点击 Steam 确认链接');
     onLog('等待在注册邮箱确认登录…');
+  } else if (codeType) {
+    // 需要验证码时，startWithCredentials 已完成但 authenticated 还没触发
+    const code = await getCode(codeType);
+    await session.submitSteamGuardCode(code);
   }
 
   await once(session, 'authenticated', {
@@ -1546,7 +1579,7 @@ module.exports = {
   qrLogin, passwordLogin, connect, preferCmOn443, probeCmEndpoints, prepareCm443,
   __CM_LIST_CACHE_KEY: CM_LIST_CACHE_KEY,
   createQrSession, awaitQrSession,
-  createPasswordSession, finishSession,
+  createPasswordSession, finishSession, isCaptchaRequiredError,
   getPublishedFileDetails, downloadItem, downloadFileResumable,
   getManifestFrom,
   // 播放侧复用同一份 manifest 缓存：刚下完的条目再点播放时不必重新走一次网络请求
@@ -1558,4 +1591,6 @@ module.exports = {
   __fmtTimeout: fmtTimeout,
   __confirmTypeFromStart: confirmTypeFromStart,
   __codeTypeFromStart: codeTypeFromStart,
+  __guardInfoFromStart: guardInfoFromStart,
+  __isCaptchaRequiredError: isCaptchaRequiredError,
 };

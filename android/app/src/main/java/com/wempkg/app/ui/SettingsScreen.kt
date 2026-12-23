@@ -119,6 +119,8 @@ fun SettingsScreen(
     var account by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var guardCode by remember { mutableStateOf("") }
+    // 用户主动选择走验证码备用通道时才展开验证码输入框（Steam 同时给确认方式时验证码不是必须的）
+    var useCode by remember { mutableStateOf(false) }
     var tokenText by remember { mutableStateOf("") }
     var hint by remember { mutableStateOf<String?>(null) }
     // 切换登录方式时取消服务端进行中的会话，避免二维码/验证码状态在后台继续推进
@@ -127,6 +129,7 @@ fun SettingsScreen(
         mode = next
         qrUrl = null
         guardCode = ""
+        useCode = false
         hint = null
         login = JSONObject().put("state", "idle")
         scope.launch { runCatching { Api.post("/api/login/cancel") } }
@@ -729,7 +732,7 @@ fun SettingsScreen(
                             GlassButton(t("退出登录","Sign out"), modifier = Modifier.fillMaxWidth()) {
                                 scope.launch {
                                     runCatching { Api.post("/api/logout") }
-                                        .onSuccess { hint = t("已退出登录","Signed out"); qrUrl = null; refresh() }
+                                        .onSuccess { hint = t("已退出登录","Signed out"); qrUrl = null; guardCode = ""; useCode = false; login = JSONObject().put("state", "idle"); refresh() }
                                         .onFailure { hint = "✘ " + it.message }
                                 }
                             }
@@ -783,11 +786,27 @@ fun SettingsScreen(
                                 }
 
                                 "password" -> {
+                                    val confirmType = login?.str("confirmType").orEmpty()
+                                    val codeType = login?.str("codeType").orEmpty()
+                                    val codeDetail = login?.str("codeDetail").orEmpty()
+                                    // 验证码是否可用：Steam 只给验证码（needCode）或给了确认方式但附带验证码作为备用
+                                    val codeAvailable = state == "needCode" ||
+                                        (state == "pending" && login?.optBoolean("codeAvailable", false) == true)
+                                    val showCodeInput = state == "needCode" || (useCode && codeAvailable)
                                     GlassInput(account, { account = it }, t("Steam 账号","Steam account"))
                                     Spacer(Modifier.height(8.dp))
                                     GlassInput(password, { password = it }, t("密码","Password"), password = true)
-                                    if (state == "needCode") {
+                                    if (showCodeInput) {
                                         Spacer(Modifier.height(8.dp))
+                                        val codeHint = when (codeType) {
+                                            "email" -> if (codeDetail.isNotEmpty())
+                                                t("验证码已发送至邮箱 $codeDetail","Code sent to $codeDetail")
+                                            else t("验证码已发送至注册邮箱","Code sent to your email")
+                                            "device" -> t("请输入 Steam 手机令牌验证码","Enter the code from the Steam mobile authenticator")
+                                            else -> t("请输入 Steam Guard 验证码","Enter your Steam Guard code")
+                                        }
+                                        Text(codeHint, color = Glass.InkDim, fontSize = 11.sp)
+                                        Spacer(Modifier.height(6.dp))
                                         GlassInput(guardCode, { guardCode = it }, t("Steam Guard 验证码","Steam Guard code"))
                                         Spacer(Modifier.height(8.dp))
                                         GlassButton(t("提交验证码","Submit code"), modifier = Modifier.fillMaxWidth(), primary = true, enabled = !busy && guardCode.isNotBlank()) {
@@ -796,8 +815,23 @@ fun SettingsScreen(
                                                     Api.post("/api/login/code", JSONObject().put("code", guardCode.trim()))
                                                 }.getOrNull()
                                                 val ok = r?.optBoolean("ok", false) == true
-                                                if (ok) guardCode = ""
-                                                hint = if (ok) t("验证码已提交","Code submitted") else "✘ " + (r?.str("error").orEmpty())
+                                                if (ok) {
+                                                    guardCode = ""
+                                                    useCode = false
+                                                    val nextConfirm = r.str("confirmType")
+                                                    login = JSONObject()
+                                                        .put("state", "pending")
+                                                        .put("needsConfirm", r.optBoolean("needsConfirm", false) && nextConfirm.isNotEmpty())
+                                                        .put("confirmType", nextConfirm)
+                                                        .put("codeAvailable", false)
+                                                        .put("codeType", "")
+                                                        .put("codeDetail", "")
+                                                    hint = if (nextConfirm == "device") {
+                                                        t("验证码已提交，请在 Steam 手机应用中确认登录", "Code submitted — approve the sign-in in the Steam app")
+                                                    } else if (nextConfirm == "email") {
+                                                        t("验证码已提交，请到注册邮箱点击 Steam 确认链接", "Code submitted — open the Steam confirmation email")
+                                                    } else t("验证码已提交","Code submitted")
+                                                } else hint = "✘ " + (r?.str("error").orEmpty())
                                             }
                                         }
                                     } else {
@@ -805,6 +839,7 @@ fun SettingsScreen(
                                         GlassButton(t("登录","Sign in"), modifier = Modifier.fillMaxWidth(), primary = true, enabled = !busy) {
                                             runBusy {
                                                 guardCode = ""
+                                                useCode = false
                                                 val r = runCatching {
                                                     Api.post(
                                                         "/api/login/credentials",
@@ -817,11 +852,16 @@ fun SettingsScreen(
                                                     val ok = r.optBoolean("ok", false)
                                                     val confirmType = r.str("confirmType")
                                                     val needsConfirm = ok && r.optBoolean("needsConfirm", false) && confirmType.isNotEmpty()
+                                                    val needCaptcha = !ok && (r.optBoolean("needCaptcha", false) || r.str("state") == "needCaptcha")
                                                     login = JSONObject()
-                                                        .put("state", r.str("state").ifEmpty { if (ok) "pending" else "failed" })
+                                                        .put("state", if (needCaptcha) "needCaptcha" else r.str("state").ifEmpty { if (ok) "pending" else "failed" })
                                                         .put("error", r.str("error"))
                                                         .put("needsConfirm", needsConfirm)
                                                         .put("confirmType", confirmType)
+                                                        .put("codeType", r.str("codeType"))
+                                                        .put("codeDetail", r.str("codeDetail"))
+                                                        .put("codeAvailable", r.optBoolean("codeAvailable", false))
+                                                        .put("needCaptcha", needCaptcha)
                                                     hint = if (ok) {
                                                         when {
                                                             r.str("state") == "needCode" -> t("需要 Steam Guard 验证码", "Steam Guard code required")
@@ -829,8 +869,21 @@ fun SettingsScreen(
                                                             confirmType == "email" -> t("已提交，请到注册邮箱点击 Steam 确认链接", "Submitted — open the Steam confirmation email")
                                                             else -> t("已提交，正在完成登录…", "Submitted — finishing sign-in…")
                                                         }
+                                                    } else if (needCaptcha) {
+                                                        t("Steam 要求完成人机验证","Steam requires human verification")
                                                     } else "✘ " + r.str("error")
                                                 }
+                                            }
+                                        }
+                                        // Steam 同时给了确认方式和验证码时，验证码是可选的备用入口，不默认挤占主流程
+                                        if (state == "pending" && confirmType.isNotEmpty() && codeAvailable) {
+                                            Spacer(Modifier.height(4.dp))
+                                            TextButton(onClick = { useCode = true; guardCode = "" }, modifier = Modifier.align(Alignment.CenterHorizontally)) {
+                                                Text(
+                                                    if (codeType == "email") t("收不到确认？改用邮箱验证码","Can't confirm? Use an email code")
+                                                    else t("确认不了？改用 Steam Guard 验证码","Can't confirm? Use a Steam Guard code"),
+                                                    color = Glass.Blue, fontSize = 12.sp,
+                                                )
                                             }
                                         }
                                     }
@@ -1313,6 +1366,36 @@ fun SettingsScreen(
         }
     }
 
+    // Steam 要求人机验证（EResult 101）：账号密码登录被风控拦截时弹窗说明，并引导改用不受密码风控影响的扫码登录
+    if (!loggedIn && state == "needCaptcha") {
+        AlertDialog(
+            onDismissRequest = { login = JSONObject().put("state", "idle"); useCode = false },
+            containerColor = Glass.cardHigh,
+            title = { Text(t("Steam 要求人机验证","Steam requires human verification"), color = Glass.Ink) },
+            text = {
+                Text(
+                    t(
+                        "账号密码登录被 Steam 的人机验证拦截，需要先在官方页面完成验证。建议改用扫码登录（不经过账号密码风控），或稍后重试。",
+                        "Password sign-in was blocked by Steam's human verification. Use QR sign-in instead (not subject to password risk checks) or try again later.",
+                    ),
+                    color = Glass.InkDim, fontSize = 12.sp,
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    login = JSONObject().put("state", "idle")
+                    useCode = false
+                    switchLoginMode("qr")
+                }) { Text(t("改用扫码登录","Use QR sign-in"), color = Glass.Blue) }
+            },
+            dismissButton = {
+                TextButton(onClick = { login = JSONObject().put("state", "idle"); useCode = false }) {
+                    Text(t("知道了","Got it"), color = Glass.InkDim)
+                }
+            },
+        )
+    }
+
     if (confirmExit) {
         AlertDialog(
             onDismissRequest = { confirmExit = false },
@@ -1657,6 +1740,7 @@ private fun stateText(login: JSONObject?): String = when (login?.str("state")) {
         else -> t("等待手机确认…","Waiting for phone approval…")
     }
     "needCode" -> t("需要在下方填 Steam Guard 验证码","Enter the Steam Guard code below")
+    "needCaptcha" -> t("需要完成人机验证","Human verification required")
     "failed" -> "✘ " + (login?.str("error").orEmpty())
     else -> ""
 }

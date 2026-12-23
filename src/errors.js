@@ -5,9 +5,9 @@
 
 const ERESULT_TEXT = {
   2: 'Steam 返回「失败」（EResult 2），稍后重试',
-  3: '账号不存在或凭据无效（EResult 3）',
-  5: '请求参数无效（EResult 5），先确认条目 ID 与 AppID',
-  6: 'Steam 服务端暂时不可用（EResult 6），等几分钟再试',
+  3: '连不上 Steam 服务器（EResult 3），检查网络或代理后重试',
+  5: '账号或密码错误（EResult 5），检查后重试',
+  6: '账号已在其他地方登录（EResult 6）',
   7: '账号未登录或登录状态已失效（EResult 7），重新登录',
   8: '请求无效（EResult 8），检查账号是否有权访问该内容',
   9: '文件/内容不存在（EResult 9），条目可能已下架',
@@ -27,17 +27,17 @@ const ERESULT_TEXT = {
   51: '账号被封禁（EResult 51），无法下载',
   53: '账号被限制（EResult 53），无法下载',
   55: '账号未登录（EResult 55），重新登录',
-  63: '账号已被 Steam 限制（EResult 63），常见原因是退款/风控，去 Steam 客服页申诉',
+  63: '需要邮箱验证码（EResult 63），Steam 已向注册邮箱发送验证码',
   65: '登录凭据已过期（EResult 65），重新登录',
   84: '请求太频繁（EResult 84），等几分钟再试',
-  85: '账号或密码错误（EResult 85），检查后重试',
+  85: '需要 Steam Guard 验证码（EResult 85），请按提示完成验证',
   88: 'Steam Guard 验证码错误（EResult 88），重新输入',
-  93: '请求太频繁（EResult 93），等几分钟再试',
-  101: '请求太频繁（EResult 101），等几分钟再试',
+  93: '系统时间与 Steam 不同步（EResult 93），校准时间后重试',
+  101: 'Steam 要求完成人机验证（EResult 101），请改用扫码登录或稍后重试',
   105: 'Steam 服务暂时不可用（EResult 105），稍后重试',
   108: '登录被拒绝（EResult 108），检查账号密码',
   112: '内容服务器拒绝请求（EResult 112），检查账号是否有权访问该内容',
-  118: '内容服务器拒绝请求（EResult 118），检查账号是否有权访问该内容',
+  118: '需要先同意 Steam 用户协议（EResult 118），在官方客户端登录一次并同意后重试',
   128: '请求太频繁（EResult 128），等几分钟再试',
 };
 
@@ -47,6 +47,7 @@ const TEXT_HINTS = [
   [/TwoFactorCodeMismatch|guard code mismatch|验证码错误/i, ERESULT_TEXT[88]],
   [/Not Logged On|not logged on|LoggedInElsewhere|已失效|登录态/i, ERESULT_TEXT[7]],
   [/RateLimit|rate limit|too many|请求太频繁|429/i, ERESULT_TEXT[84]],
+  [/NeedCaptcha|captcha.?required|人机验证/i, ERESULT_TEXT[101]],
   [/\b(?:ban|banned)\b|封禁/i, ERESULT_TEXT[50]],
   [/ENOENT|no such file/i, '文件不存在，可能是内容已下架或缓存被清理'],
   // 这句是 Node 的 TLS 建链阶段报错，九成是本地网络（加速器/VPN/MTU）而不是 Steam 挂了。
