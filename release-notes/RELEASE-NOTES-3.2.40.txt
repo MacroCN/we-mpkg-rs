@@ -1,0 +1,33 @@
+we-mpkg-rs 3.2.40
+
+本版是对 main 分支全面审查后的稳定性与安全修补：修复下载中心同条目并发、分块响应内存风险、代理/直连重定向、更新源校验与 Android 更新下载器取消竞态等问题。
+
+本版改动
+
+下载中心与网络
+- 下载中心同一条目统一互斥：hidden / queued / downloading / packing 任一状态都会拒绝再次添加或重试，HTTP retry 冲突返回 409，避免并发写同一目录。
+- SSE 推送指纹改用顶层 paused 字段，并对日志内容做短 hash，日志满 120 行后继续变化也能实时刷新。
+- 打包 worker 创建失败及初始化失败回退主线程时，同步打包异常会正确 reject，不再让任务永久挂起。
+- 分块下载校验 Content-Length 合法性并设置 64MB 上限；超过上限或畸形响应立即断连，流式缓冲扩容时归还旧缓冲。
+- 解码线程完成块后也清零退避计数；超时被弃用的线程不再自动补位。
+- 网络层修复代理 trace 主机名显示与代理鉴权变更后的 tunnel agent 复用；Android 代理失败后的直连兜底同样跟随重定向，并直接拒绝 HTTPS 降级到 HTTP/非 HTTP 协议的重定向。
+- 服务端 `/api/file/:jobId` 支持 GET/HEAD，透传 Range / If-Range 及 206/416 相关响应头；5 秒超时只约束上游开始响应，响应后不再误杀长下载。
+
+更新校验
+- releases.atom 解析绑定本仓库数字 ID、应用版本 tag 与仓库发布页链接；稳定版页面校验 og:url 的 host/协议/仓库路径，伪造或镜像替换的更新源会被拒绝。
+
+Rust
+- pkg 头部解析移除跨条目累积 scratch，改为单条局部缓冲，并增加 32MB 路径总字节预算。
+- tlsfetch 的 chunked 解析限制长度行大小、校验每个数据块结尾 CRLF，消费后丢弃已解码原始字节，避免整份响应在 raw 与 decoded 中各存一份。
+
+Android
+- UpdateDownloader 取消下载时主动断开阻塞连接，并以代际编号隔离旧任务，旧任务不再改状态、写 `.part` 或重挂通知；取消后立即重新下载会等待旧协程完全退出。
+- UpdateDownloader 增加 256MB 大小上限；416 仅在确实发起 Range 续传时按已下完处理，并校验本地缓存非空。
+- SystemProxy 补齐 JSON 字符串转义、修复 `at` 字段导致去重失效、写盘加锁、支持 IPv6 代理地址方括号，PAC 按无代理处理。
+- MpkgProvider 只允许解析 `.mpkg / .zip / .txt` 导出文件，避免暴露允许目录内的其他文件。
+
+验证
+- TypeScript 类型检查通过。
+- JS 回归 378 通过 / 0 失败 / 1 跳过；新增同条目互斥、更新源伪造、超大 Content-Length、日志指纹等回归用例。
+- cargo test：decode 11 项、tex-cli 单元测试全部通过。
+- assets（nodejs-project.zip）已按源码重新打包并校验一致。
