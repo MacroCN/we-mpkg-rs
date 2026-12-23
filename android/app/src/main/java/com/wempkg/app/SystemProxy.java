@@ -108,7 +108,7 @@ public final class SystemProxy {
     private static String httpProxyOf(ProxyInfo pi) {
         if (pi == null) return "";
         try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP && pi.isPacProxy()) return "";
+            // PAC 代理没有主机/端口（getHost 为空），自然落到下面返回空串，按「无代理」处理
             String host = pi.getHost();
             int port = pi.getPort();
             if (host != null && !host.isEmpty()) {
