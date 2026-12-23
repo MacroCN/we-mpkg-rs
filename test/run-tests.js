@@ -2430,6 +2430,49 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
     assert.strictEqual(steamjs.__confirmTypeFromStart({ validActions: [{ type: 3 }] }, G), null);
     assert.strictEqual(steamjs.__confirmTypeFromStart({}, G), null);
     assert.strictEqual(steamjs.__confirmTypeFromStart(null, G), null);
+
+    // Steam Guard 验证码类型同样只认 validActions；steam-session 1.9.x 没有 steamGuardCodeType 属性
+    const CG = { EmailCode: 2, DeviceCode: 3 };
+    assert.strictEqual(steamjs.__codeTypeFromStart({ validActions: [{ type: 3 }] }, CG), 'device');
+    assert.strictEqual(steamjs.__codeTypeFromStart({ validActions: [{ type: 2 }] }, CG), 'email');
+    assert.strictEqual(steamjs.__codeTypeFromStart({ validActions: [{ type: 3 }, { type: 4 }] }, CG), 'device');
+    assert.strictEqual(steamjs.__codeTypeFromStart({ validActions: [{ type: 2 }, { type: 3 }] }, CG), 'email');
+    assert.strictEqual(steamjs.__codeTypeFromStart({ validActions: [{ type: 4 }] }, CG), null);
+    assert.strictEqual(steamjs.__codeTypeFromStart({}, CG), null);
+    assert.strictEqual(steamjs.__codeTypeFromStart(null, CG), null);
+  });
+
+  await testAsync('密码登录：真实 steam-session 形态的 validActions 应带出 needCode/codeType', async () => {
+    const steamjs = require('../src/steamjs');
+    const modPath = require.resolve('steam-session');
+    const origMod = require.cache[modPath] ? require.cache[modPath].exports : null;
+    const origExports = origMod;
+    const guard = { EmailCode: 2, DeviceCode: 3, DeviceConfirmation: 4, EmailConfirmation: 5 };
+    class FakeSession {
+      async startWithCredentials() {
+        return { actionRequired: true, validActions: [{ type: 3 }] };
+      }
+    }
+    require.cache[modPath] = {
+      id: modPath,
+      filename: modPath,
+      loaded: true,
+      exports: {
+        LoginSession: FakeSession,
+        EAuthTokenPlatformType: { SteamClient: 1 },
+        EAuthSessionGuardType: guard,
+      },
+    };
+    try {
+      const r = await steamjs.createPasswordSession({ user: 'tester', pass: 'pw' });
+      assert.strictEqual(r.needsCode, true, '需要手机令牌动态码时不能当成无验证码登录');
+      assert.strictEqual(r.codeType, 'device');
+      assert.strictEqual(r.needsConfirm, false);
+      assert.strictEqual(r.confirmType, null);
+    } finally {
+      if (origExports) require.cache[modPath].exports = origExports;
+      else delete require.cache[modPath];
+    }
   });
 
   test('连接 Steam：超时默认 15 秒，可覆盖且越界回退（beta.5 起从 10 秒放宽）', () => {

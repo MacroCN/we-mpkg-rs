@@ -803,9 +803,10 @@ fun SettingsScreen(
                                                         .put("needsConfirm", needsConfirm)
                                                         .put("confirmType", confirmType)
                                                     hint = if (ok) {
-                                                        when (confirmType) {
-                                                            "device" -> t("已提交，请在 Steam 手机应用中确认登录", "Submitted — approve the sign-in in the Steam app")
-                                                            "email" -> t("已提交，请到注册邮箱点击 Steam 确认链接", "Submitted — open the Steam confirmation email")
+                                                        when {
+                                                            r.str("state") == "needCode" -> t("需要 Steam Guard 验证码", "Steam Guard code required")
+                                                            confirmType == "device" -> t("已提交，请在 Steam 手机应用中确认登录", "Submitted — approve the sign-in in the Steam app")
+                                                            confirmType == "email" -> t("已提交，请到注册邮箱点击 Steam 确认链接", "Submitted — open the Steam confirmation email")
                                                             else -> t("已提交，正在完成登录…", "Submitted — finishing sign-in…")
                                                         }
                                                     } else "✘ " + r.str("error")

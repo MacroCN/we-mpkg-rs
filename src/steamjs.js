@@ -276,6 +276,21 @@ function confirmTypeFromStart(res, guardTypes) {
 }
 
 /**
+ * 从 startWithCredentials 的返回里识别需要哪种 Steam Guard 验证码。
+ * steam-session 1.9.x 的 LoginSession 没有 steamGuardCodeType 属性（旧代码读它永远是 undefined），
+ * 必须和二次确认一样从 validActions 判断：
+ *   DeviceCode(3) = 手机令牌动态码，EmailCode(2) = 邮箱验证码。
+ * 两者同时可用时按库 submitSteamGuardCode 的优先级取 EmailCode。
+ */
+function codeTypeFromStart(res, guardTypes) {
+  const actions = res && Array.isArray(res.validActions) ? res.validActions : [];
+  const has = (t) => actions.some((a) => a && a.type === t);
+  if (has(guardTypes.EmailCode)) return 'email';
+  if (has(guardTypes.DeviceCode)) return 'device';
+  return null;
+}
+
+/**
  * 账号密码登录（网页/手机端用）。返回 { session, codeType, needsCode, needsConfirm, confirmType }，
  * 调用方按需 submitSteamGuardCode，然后 await once(session,'authenticated')。
  * 有 Steam App 的账号会收到「确认登录」推送，直接在手机上点确认即可。
@@ -285,7 +300,7 @@ async function createPasswordSession({ user, pass } = {}) {
   const { LoginSession, EAuthTokenPlatformType, EAuthSessionGuardType } = require('steam-session');
   const session = new LoginSession(EAuthTokenPlatformType.SteamClient, proxyOptions());
   const started = await session.startWithCredentials({ accountName: user, password: pass });
-  const codeType = session.steamGuardCodeType || null;
+  const codeType = codeTypeFromStart(started, EAuthSessionGuardType) || session.steamGuardCodeType || null;
   const confirmType = confirmTypeFromStart(started, EAuthSessionGuardType);
   return {
     session,
@@ -330,10 +345,11 @@ async function passwordLogin({ user, pass, getCode, onLog = () => {}, onPrompt =
 
   const started = await session.startWithCredentials({ accountName: user, password: pass });
   const confirmType = confirmTypeFromStart(started, EAuthSessionGuardType);
+  const codeType = codeTypeFromStart(started, EAuthSessionGuardType) || session.steamGuardCodeType;
 
   // 需要验证码时，startWithCredentials 已完成但 authenticated 还没触发
-  if (session.steamGuardCodeType) {
-    const code = await getCode(session.steamGuardCodeType);
+  if (codeType) {
+    const code = await getCode(codeType);
     await session.submitSteamGuardCode(code);
   }
   // 设备确认/邮箱确认的事件在当前 steam-session 里不会触发，按 validActions 主动提示
@@ -1487,4 +1503,5 @@ module.exports = {
   verifyDownloaded,
   __fmtTimeout: fmtTimeout,
   __confirmTypeFromStart: confirmTypeFromStart,
+  __codeTypeFromStart: codeTypeFromStart,
 };
