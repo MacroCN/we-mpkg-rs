@@ -2448,7 +2448,9 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
     const origMod = require.cache[modPath] ? require.cache[modPath].exports : null;
     const origExports = origMod;
     const guard = { EmailCode: 2, DeviceCode: 3, DeviceConfirmation: 4, EmailConfirmation: 5 };
+    let lastSession = null;
     class FakeSession {
+      constructor() { lastSession = this; }
       async startWithCredentials() {
         return { actionRequired: true, validActions: [{ type: 3 }] };
       }
@@ -2469,6 +2471,54 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
       assert.strictEqual(r.codeType, 'device');
       assert.strictEqual(r.needsConfirm, false);
       assert.strictEqual(r.confirmType, null);
+      assert.strictEqual(lastSession.loginTimeout, 180000, '密码登录的会话超时要和前端等待时间对齐，不能停在默认 30 秒');
+    } finally {
+      if (origExports) require.cache[modPath].exports = origExports;
+      else delete require.cache[modPath];
+    }
+  });
+
+  await testAsync('扫码登录：session 自身 timeout 与主动取消应立即结束等待并取消轮询', async () => {
+    const steamjs = require('../src/steamjs');
+    const { EventEmitter } = require('events');
+
+    const s1 = new EventEmitter();
+    let cancelled1 = 0;
+    s1.cancelLoginAttempt = () => { cancelled1++; };
+    const p1 = steamjs.awaitQrSession(s1, { timeoutMs: 5000, save: false });
+    s1.emit('timeout');
+    await assert.rejects(p1, /扫码登录超时/);
+    assert.strictEqual(cancelled1, 1, '收到 timeout 后要清理会话');
+
+    const s2 = new EventEmitter();
+    let cancelled2 = 0;
+    s2.cancelLoginAttempt = () => { cancelled2++; };
+    const ac = new AbortController();
+    const p2 = steamjs.awaitQrSession(s2, { timeoutMs: 5000, save: false, signal: ac.signal });
+    ac.abort();
+    await assert.rejects(p2, /登录已取消/);
+    assert.strictEqual(cancelled2, 1, '主动取消后要清理会话');
+  });
+
+  await testAsync('扫码登录：createQrSession 把 loginTimeout 从默认 30 秒放宽到 3 分钟', async () => {
+    const steamjs = require('../src/steamjs');
+    const modPath = require.resolve('steam-session');
+    const origExports = require.cache[modPath] ? require.cache[modPath].exports : null;
+    let inst = null;
+    class FakeSession {
+      constructor() { inst = this; }
+      async startWithQR() { return { qrChallengeUrl: 'https://s.steamstatic.com/qr/test' }; }
+    }
+    require.cache[modPath] = {
+      id: modPath,
+      filename: modPath,
+      loaded: true,
+      exports: { LoginSession: FakeSession, EAuthTokenPlatformType: { SteamClient: 1 } },
+    };
+    try {
+      const r = await steamjs.createQrSession();
+      assert.strictEqual(r.url, 'https://s.steamstatic.com/qr/test');
+      assert.strictEqual(inst.loginTimeout, 180000);
     } finally {
       if (origExports) require.cache[modPath].exports = origExports;
       else delete require.cache[modPath];
@@ -7269,6 +7319,161 @@ test('saveToken replace：换账号不继承旧账号名', () => {
           assert.strictEqual(s2.confirmType, 'device');
         } finally {
           steamjs.createPasswordSession = orig;
+        }
+      });
+
+      await testAsync('HTTP：重新生成/取消扫码登录会取消旧会话，旧会话完成不能覆盖新状态或写回 token', async () => {
+        const steamjs = require('../src/steamjs');
+        const { EventEmitter } = require('events');
+        const origCreate = steamjs.createQrSession;
+        const origAwait = steamjs.awaitQrSession;
+        const origFinish = steamjs.finishSession;
+        const origRead = steamjs.readToken;
+        const sessions = [];
+        const resolvers = [];
+        let finishCalls = 0;
+        steamjs.createQrSession = async () => {
+          const session = new EventEmitter();
+          session.cancelLoginAttempt = () => { session.canceled = (session.canceled || 0) + 1; };
+          sessions.push(session);
+          return { session, url: `https://s.steamstatic.com/qr/${sessions.length}` };
+        };
+        steamjs.awaitQrSession = (session, opts) => {
+          assert.strictEqual(opts.save, false, 'HTTP 路径必须等代际校验通过后再落盘');
+          return new Promise((resolve, reject) => {
+            resolvers.push({ resolve, reject });
+            session.__reject = reject;
+          });
+        };
+        steamjs.finishSession = () => { finishCalls++; return { refreshToken: 'x', accountName: 'ghost' }; };
+        steamjs.readToken = () => null;
+        try {
+          const r1 = await req('/api/login/start', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
+          }, UI_TOKEN);
+          assert.strictEqual((await r1.json()).ok, true);
+          const r2 = await req('/api/login/start', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
+          }, UI_TOKEN);
+          const j2 = await r2.json();
+          assert.strictEqual(j2.ok, true);
+          assert.strictEqual(sessions[0].canceled, 1, '新扫码必须取消旧扫码会话');
+
+          resolvers[0].resolve({ refreshToken: 'old', accountName: 'ghost' });
+          await new Promise((r) => setTimeout(r, 20));
+          assert.strictEqual(finishCalls, 0, '旧二维码确认不能把 token 落盘');
+          const st1 = await (await req('/api/login/status', {}, UI_TOKEN)).json();
+          assert.strictEqual(st1.state, 'pending');
+          assert.strictEqual(st1.url, j2.url, '旧会话结果不能覆盖新会话');
+
+          const rc = await req('/api/login/cancel', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
+          }, UI_TOKEN);
+          assert.strictEqual((await rc.json()).ok, true);
+          assert.strictEqual(sessions[1].canceled, 1, '取消接口要取消进行中的扫码会话');
+          resolvers[1].resolve({ refreshToken: 'late', accountName: 'ghost' });
+          await new Promise((r) => setTimeout(r, 20));
+          assert.strictEqual(finishCalls, 0, '取消后的旧会话完成也不能落盘');
+          const st2 = await (await req('/api/login/status', {}, UI_TOKEN)).json();
+          assert.strictEqual(st2.state, 'idle');
+        } finally {
+          steamjs.createQrSession = origCreate;
+          steamjs.awaitQrSession = origAwait;
+          steamjs.finishSession = origFinish;
+          steamjs.readToken = origRead;
+        }
+      });
+
+      await testAsync('HTTP：退出登录会取消进行中的密码会话，旧会话 authenticated 不能写回 token', async () => {
+        const steamjs = require('../src/steamjs');
+        const webcookie = require('../src/webcookie');
+        const { EventEmitter } = require('events');
+        const origCreate = steamjs.createPasswordSession;
+        const origFinish = steamjs.finishSession;
+        const origRead = steamjs.readToken;
+        const origClear = steamjs.clearToken;
+        const origCookie = webcookie.clear;
+        const origReset = workshop.resetWebLogin;
+        const fake = new EventEmitter();
+        fake.cancelLoginAttempt = () => { fake.canceled = (fake.canceled || 0) + 1; };
+        let finishCalls = 0;
+        steamjs.createPasswordSession = async () => ({
+          session: fake, needsCode: false, codeType: null, needsConfirm: false, confirmType: null,
+        });
+        steamjs.finishSession = () => { finishCalls++; return { refreshToken: 'x', accountName: 'ghost' }; };
+        steamjs.readToken = () => null;
+        steamjs.clearToken = () => {};
+        webcookie.clear = () => {};
+        workshop.resetWebLogin = () => {};
+        try {
+          const r = await req('/api/login/credentials', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ accountName: 'tester', password: 'pw' }),
+          }, UI_TOKEN);
+          assert.strictEqual((await r.json()).ok, true);
+          const out = await req('/api/logout', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
+          }, UI_TOKEN);
+          assert.strictEqual((await out.json()).ok, true);
+          assert.strictEqual(fake.canceled, 1, '退出登录必须取消进行中的 LoginSession');
+          fake.emit('authenticated');
+          fake.emit('timeout');
+          await new Promise((res) => setTimeout(res, 20));
+          assert.strictEqual(finishCalls, 0, '退出后旧会话认证不能再写回');
+          const st = await (await req('/api/login/status', {}, UI_TOKEN)).json();
+          assert.strictEqual(st.state, 'idle');
+        } finally {
+          steamjs.createPasswordSession = origCreate;
+          steamjs.finishSession = origFinish;
+          steamjs.readToken = origRead;
+          steamjs.clearToken = origClear;
+          webcookie.clear = origCookie;
+          workshop.resetWebLogin = origReset;
+        }
+      });
+
+      await testAsync('HTTP：新的密码登录取消旧会话，旧会话 timeout/error 不覆盖新登录状态', async () => {
+        const steamjs = require('../src/steamjs');
+        const { EventEmitter } = require('events');
+        const origCreate = steamjs.createPasswordSession;
+        const origFinish = steamjs.finishSession;
+        const origRead = steamjs.readToken;
+        const sessions = [];
+        steamjs.createPasswordSession = async () => {
+          const session = new EventEmitter();
+          session.cancelLoginAttempt = () => { session.canceled = (session.canceled || 0) + 1; };
+          sessions.push(session);
+          return { session, needsCode: false, codeType: null, needsConfirm: false, confirmType: null };
+        };
+        let finishCalls = 0;
+        steamjs.finishSession = () => { finishCalls++; return { refreshToken: 'x', accountName: 'tester' }; };
+        steamjs.readToken = () => null;
+        try {
+          const body = JSON.stringify({ accountName: 'tester', password: 'pw' });
+          const r1 = await req('/api/login/credentials', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body,
+          }, UI_TOKEN);
+          assert.strictEqual((await r1.json()).ok, true);
+          const r2 = await req('/api/login/credentials', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body,
+          }, UI_TOKEN);
+          assert.strictEqual((await r2.json()).ok, true);
+          assert.strictEqual(sessions[0].canceled, 1, '新密码登录应取消旧会话');
+          sessions[0].emit('timeout');
+          sessions[0].emit('error', new Error('old error'));
+          await new Promise((res) => setTimeout(res, 20));
+          const pend = await (await req('/api/login/status', {}, UI_TOKEN)).json();
+          assert.strictEqual(pend.state, 'pending', '旧会话的 timeout/error 不能覆盖新登录状态');
+          sessions[1].emit('authenticated');
+          await new Promise((res) => setTimeout(res, 20));
+          assert.strictEqual(finishCalls, 1);
+          const done = await (await req('/api/login/status', {}, UI_TOKEN)).json();
+          assert.strictEqual(done.state, 'done');
+        } finally {
+          steamjs.createPasswordSession = origCreate;
+          steamjs.finishSession = origFinish;
+          steamjs.readToken = origRead;
         }
       });
 

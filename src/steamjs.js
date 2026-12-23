@@ -27,6 +27,8 @@ const DEPOT_ID = 431960;
 const TOKEN_FILE = path.join(config.CACHE_DIR, 'steam-token.json');
 const MANIFEST_CACHE_DIR = path.join(config.CACHE_DIR, 'manifests');
 const MANIFEST_CACHE_TTL = 30 * 24 * 3600 * 1000;
+/** 登录会话等待时间：二维码有效期、手机确认和验证码输入都给足 3 分钟。 */
+const LOGIN_TIMEOUT_MS = 180000;
 
 /** 合并节点列表：新网络排序在前，旧网络的节点留作兜底，避免新缓存全是坏节点时直接失败 */
 function mergeServerLists(primary, fallback) {
@@ -208,21 +210,41 @@ function fmtTimeout(ms) {
   return `${n} ms`;
 }
 
-function once(emitter, event, { timeoutMs = 30000, label = event } = {}) {
+function once(emitter, event, { timeoutMs = 30000, label = event, failEvents = [], signal } = {}) {
+  const fails = Array.from(new Set(Array.isArray(failEvents) ? failEvents : []));
   return new Promise((resolve, reject) => {
+    let settled = false;
+    let timer = null;
     const cleanup = () => {
-      clearTimeout(timer);
+      if (timer) clearTimeout(timer);
       emitter.removeListener(event, onEvent);
       emitter.removeListener('error', onError);
+      for (const ev of fails) emitter.removeListener(ev, onFail);
+      if (signal) signal.removeEventListener('abort', onAbort);
     };
-    const timer = setTimeout(() => {
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
       cleanup();
-      reject(new Error(`${label} 超时（${fmtTimeout(timeoutMs)}）`));
+      fn(value);
+    };
+    const onEvent = (...a) => finish(resolve, a);
+    const onError = (err) => finish(reject, err);
+    const onFail = () => finish(reject, new Error(`${label}超时，请重试`));
+    const onAbort = () => finish(reject, new Error('登录已取消'));
+    if (signal && signal.aborted) {
+      reject(new Error('登录已取消'));
+      return;
+    }
+    timer = setTimeout(() => {
+      finish(reject, new Error(`${label} 超时（${fmtTimeout(timeoutMs)}）`));
     }, timeoutMs);
-    const onEvent = (...a) => { cleanup(); resolve(a); };
-    const onError = (err) => { cleanup(); reject(err); };
     emitter.once(event, onEvent);
     emitter.once('error', onError);
+    for (const ev of fails) {
+      if (ev !== event && ev !== 'error') emitter.once(ev, onFail);
+    }
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
   });
 }
 
@@ -245,19 +267,38 @@ function printQr(url) {
 async function createQrSession() {
   const { LoginSession, EAuthTokenPlatformType } = require('steam-session');
   const session = new LoginSession(EAuthTokenPlatformType.SteamClient, proxyOptions());
-  const started = await session.startWithQR();
-  if (!started || !started.qrChallengeUrl) throw new Error('Steam 没有返回二维码地址');
-  return { session, url: started.qrChallengeUrl };
+  // 默认 loginTimeout 只有 30 秒，扫码还没扫会话就被库自己 cancel 了；和 awaitQrSession 对齐成 3 分钟
+  try { session.loginTimeout = LOGIN_TIMEOUT_MS; } catch { /* 老版本没有该属性时忽略 */ }
+  try {
+    const started = await session.startWithQR();
+    if (!started || !started.qrChallengeUrl) throw new Error('Steam 没有返回二维码地址');
+    return { session, url: started.qrChallengeUrl };
+  } catch (e) {
+    try { if (typeof session.cancelLoginAttempt === 'function') session.cancelLoginAttempt(); } catch { /* ignore */ }
+    throw e;
+  }
 }
 
 /** 等待会话被确认，成功后保存凭据 */
-async function awaitQrSession(session, { timeoutMs = 180000 } = {}) {
-  await once(session, 'authenticated', { timeoutMs, label: '扫码登录' });
-  const refreshToken = session.refreshToken;
-  if (!refreshToken) throw new Error('认证通过但没有拿到 refresh token，请重试');
-  const accountName = session.accountName || null;
-  saveToken({ refreshToken, accountName });
-  return { refreshToken, accountName };
+async function awaitQrSession(session, { timeoutMs = LOGIN_TIMEOUT_MS, save = true, signal } = {}) {
+  try {
+    await once(session, 'authenticated', {
+      timeoutMs,
+      label: '扫码登录',
+      failEvents: ['timeout'],
+      signal,
+    });
+    const refreshToken = session.refreshToken;
+    if (!refreshToken) throw new Error('认证通过但没有拿到 refresh token，请重试');
+    const accountName = session.accountName || null;
+    if (save) saveToken({ refreshToken, accountName });
+    return { refreshToken, accountName };
+  } catch (e) {
+    try {
+      if (!session.refreshToken && typeof session.cancelLoginAttempt === 'function') session.cancelLoginAttempt();
+    } catch { /* ignore */ }
+    throw e;
+  }
 }
 
 /**
@@ -299,7 +340,15 @@ async function createPasswordSession({ user, pass } = {}) {
   if (!user || !pass) throw new Error('需要账号与密码');
   const { LoginSession, EAuthTokenPlatformType, EAuthSessionGuardType } = require('steam-session');
   const session = new LoginSession(EAuthTokenPlatformType.SteamClient, proxyOptions());
-  const started = await session.startWithCredentials({ accountName: user, password: pass });
+  // 默认 loginTimeout 只有 30 秒：手机确认/输入验证码稍慢就会被库判超时，统一放宽到 3 分钟
+  try { session.loginTimeout = LOGIN_TIMEOUT_MS; } catch { /* 老版本没有该属性时忽略 */ }
+  let started;
+  try {
+    started = await session.startWithCredentials({ accountName: user, password: pass });
+  } catch (e) {
+    try { if (typeof session.cancelLoginAttempt === 'function') session.cancelLoginAttempt(); } catch { /* ignore */ }
+    throw e;
+  }
   const codeType = codeTypeFromStart(started, EAuthSessionGuardType) || session.steamGuardCodeType || null;
   const confirmType = confirmTypeFromStart(started, EAuthSessionGuardType);
   return {
@@ -336,10 +385,11 @@ async function qrLogin({ onLog = () => {}, onQr = printQr, timeoutMs = 180000 } 
 /**
  * 账号密码登录（可选路径）。getCode() 在需要 Steam Guard 验证码时被调用。
  */
-async function passwordLogin({ user, pass, getCode, onLog = () => {}, onPrompt = () => {} } = {}) {
+async function passwordLogin({ user, pass, getCode, onLog = () => {}, onPrompt = () => {}, timeoutMs = LOGIN_TIMEOUT_MS } = {}) {
   if (!user || !pass) throw new Error('需要账号与密码');
   const { LoginSession, EAuthTokenPlatformType, EAuthSessionGuardType } = require('steam-session');
   const session = new LoginSession(EAuthTokenPlatformType.SteamClient, proxyOptions());
+  try { session.loginTimeout = timeoutMs; } catch { /* 老版本没有该属性时忽略 */ }
 
   session.on('steamGuard', () => { onPrompt('需要 Steam Guard 验证码'); });
 
@@ -361,7 +411,11 @@ async function passwordLogin({ user, pass, getCode, onLog = () => {}, onPrompt =
     onLog('等待在注册邮箱确认登录…');
   }
 
-  await once(session, 'authenticated', { timeoutMs: 180000, label: '密码登录' });
+  await once(session, 'authenticated', {
+    timeoutMs,
+    label: '密码登录',
+    failEvents: ['timeout'],
+  });
   const refreshToken = session.refreshToken;
   if (!refreshToken) throw new Error('认证通过但没有拿到 refresh token');
   saveToken({ refreshToken, accountName: session.accountName || user });

@@ -121,6 +121,16 @@ fun SettingsScreen(
     var guardCode by remember { mutableStateOf("") }
     var tokenText by remember { mutableStateOf("") }
     var hint by remember { mutableStateOf<String?>(null) }
+    // 切换登录方式时取消服务端进行中的会话，避免二维码/验证码状态在后台继续推进
+    fun switchLoginMode(next: String) {
+        if (mode == next) return
+        mode = next
+        qrUrl = null
+        guardCode = ""
+        hint = null
+        login = JSONObject().put("state", "idle")
+        scope.launch { runCatching { Api.post("/api/login/cancel") } }
+    }
     // 诊断：开关状态从原生侧读（以 files/.diag 是否存在为准），不另存一份
     var diagOn by remember { mutableStateOf(Native.get()?.diagMode() == true) }
     var diagMsg by remember { mutableStateOf<String?>(null) }
@@ -725,11 +735,11 @@ fun SettingsScreen(
                             }
                         } else {
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                GlassChoiceChip(t("扫码登录","QR"), mode == "qr", dense = true) { mode = "qr"; hint = null }
-                                GlassChoiceChip(t("账号密码","Password"), mode == "password", dense = true) { mode = "password"; hint = null }
+                                GlassChoiceChip(t("扫码登录","QR"), mode == "qr", dense = true) { switchLoginMode("qr") }
+                                GlassChoiceChip(t("账号密码","Password"), mode == "password", dense = true) { switchLoginMode("password") }
                                 // 远程模式下本地 Node 不启动，导入写的是本地文件、不参与远程鉴权 —— 不显示入口
                                 if (isLocal) {
-                                    GlassChoiceChip(t("导入凭据","Import"), mode == "token", dense = true) { mode = "token"; hint = null }
+                                    GlassChoiceChip(t("导入凭据","Import"), mode == "token", dense = true) { switchLoginMode("token") }
                                 }
                             }
                             Spacer(Modifier.height(12.dp))
@@ -761,7 +771,14 @@ fun SettingsScreen(
                                             modifier = Modifier.align(Alignment.CenterHorizontally),
                                         )
                                         Spacer(Modifier.height(8.dp))
-                                        GlassButton(t("重新生成","Regenerate"), modifier = Modifier.fillMaxWidth()) { qrUrl = null; hint = null }
+                                        GlassButton(t("重新生成","Regenerate"), modifier = Modifier.fillMaxWidth()) {
+                                            runBusy {
+                                                runCatching { Api.post("/api/login/cancel") }
+                                                qrUrl = null
+                                                login = JSONObject().put("state", "idle")
+                                                hint = null
+                                            }
+                                        }
                                     }
                                 }
 
@@ -773,18 +790,21 @@ fun SettingsScreen(
                                         Spacer(Modifier.height(8.dp))
                                         GlassInput(guardCode, { guardCode = it }, t("Steam Guard 验证码","Steam Guard code"))
                                         Spacer(Modifier.height(8.dp))
-                                        GlassButton(t("提交验证码","Submit code"), modifier = Modifier.fillMaxWidth(), primary = true, enabled = !busy) {
+                                        GlassButton(t("提交验证码","Submit code"), modifier = Modifier.fillMaxWidth(), primary = true, enabled = !busy && guardCode.isNotBlank()) {
                                             runBusy {
                                                 val r = runCatching {
                                                     Api.post("/api/login/code", JSONObject().put("code", guardCode.trim()))
                                                 }.getOrNull()
-                                                hint = if (r?.optBoolean("ok", false) == true) t("验证码已提交","Code submitted") else "✘ " + (r?.str("error").orEmpty())
+                                                val ok = r?.optBoolean("ok", false) == true
+                                                if (ok) guardCode = ""
+                                                hint = if (ok) t("验证码已提交","Code submitted") else "✘ " + (r?.str("error").orEmpty())
                                             }
                                         }
                                     } else {
                                         Spacer(Modifier.height(10.dp))
                                         GlassButton(t("登录","Sign in"), modifier = Modifier.fillMaxWidth(), primary = true, enabled = !busy) {
                                             runBusy {
+                                                guardCode = ""
                                                 val r = runCatching {
                                                     Api.post(
                                                         "/api/login/credentials",

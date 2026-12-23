@@ -277,6 +277,45 @@ function currentRanking() {
 let pendingLogin = null;
 /** 账号密码登录时保留的 LoginSession（提交 Steam Guard 验证码要用） */
 let pendingSession = null;
+/** 扫码登录时保留的 LoginSession；重新生成/退出时必须主动 cancel，不能让它继续轮询 */
+let pendingQrSession = null;
+/** 扫码等待的 AbortController：取消时让 awaitQrSession 立即结束，不留下 3 分钟定时器 */
+let pendingQrAbort = null;
+/** 登录尝试代际编号：每次新登录/取消/退出都会自增，旧会话的回调一律失效 */
+let loginGeneration = 0;
+
+function cancelSession(session) {
+  if (!session || typeof session.cancelLoginAttempt !== 'function') return;
+  try { session.cancelLoginAttempt(); } catch { /* ignore */ }
+}
+
+/**
+ * 作废当前进行中的登录（扫码 + 密码）：
+ * - 主动取消两个 LoginSession 的轮询；
+ * - 让所有旧回调因代际编号不匹配而失效，避免退出后又被旧会话写回 token，
+ *   或旧会话的 timeout/error 覆盖新登录的状态；
+ * - 清空 pendingLogin / pendingSession，后续由调用方按需写入新状态。
+ */
+function cancelActiveLogin() {
+  loginGeneration++;
+  const pw = pendingSession;
+  const qr = pendingQrSession;
+  const ac = pendingQrAbort;
+  pendingSession = null;
+  pendingQrSession = null;
+  pendingQrAbort = null;
+  pendingLogin = null;
+  if (ac) {
+    try { ac.abort(); } catch { /* ignore */ }
+  }
+  cancelSession(pw);
+  cancelSession(qr);
+}
+
+function beginLoginAttempt() {
+  cancelActiveLogin();
+  return loginGeneration;
+}
 /** 下载中心端口（按需拉起，见 dlhub.ensureHub） */
 const HUB_PORT = dlhub.DEFAULT_PORT;
 /** 已解析出来的下载中心地址（懒加载） */
@@ -521,17 +560,39 @@ const server = http.createServer(async (req, res) => {
     // 手机端免扫码登录：把 Steam 扫码地址交给手机上的 Steam App 确认
     if (pn === '/api/login/start' && req.method === 'POST') {
       const steamjs = require('./steamjs');
+      const gen = beginLoginAttempt();
       try {
         const { session, url } = await steamjs.createQrSession();
+        if (gen !== loginGeneration) {
+          cancelSession(session);
+          return json(res, 409, { ok: false, error: '登录请求已被新的登录操作取消' });
+        }
+        pendingQrSession = session;
+        const ac = new AbortController();
+        pendingQrAbort = ac;
         pendingLogin = { state: 'pending', url, error: null, accountName: null, needsConfirm: false, confirmType: null };
-        steamjs.awaitQrSession(session).then((r) => {
-          pendingLogin = { state: 'done', url, error: null, accountName: r.accountName, needsConfirm: false, confirmType: null };
-          refreshWebLogin();
+        // 不在 awaitQrSession 里直接落盘：先校验这次登录仍是当前会话，避免旧二维码确认后把刚退出的账号写回来
+        steamjs.awaitQrSession(session, { save: false, signal: ac.signal }).then((r) => {
+          if (gen !== loginGeneration) return;
+          try {
+            const saved = steamjs.finishSession(session, r.accountName);
+            pendingLogin = { state: 'done', url, error: null, accountName: saved.accountName, needsConfirm: false, confirmType: null };
+            refreshWebLogin();
+          } catch (e) {
+            pendingLogin = { state: 'failed', url, error: require('./errors').humanizeMessage(e), accountName: null, needsConfirm: false, confirmType: null };
+          }
         }).catch((e) => {
+          if (gen !== loginGeneration) return;
           pendingLogin = { state: 'failed', url, error: require('./errors').humanizeMessage(e), accountName: null, needsConfirm: false, confirmType: null };
+        }).finally(() => {
+          if (pendingQrAbort === ac) pendingQrAbort = null;
+          if (pendingQrSession === session) pendingQrSession = null;
         });
         return json(res, 200, { ok: true, url });
       } catch (e) {
+        if (gen === loginGeneration) {
+          pendingLogin = { state: 'failed', error: require('./errors').humanizeMessage(e), accountName: null, needsConfirm: false, confirmType: null };
+        }
         return json(res, 500, { ok: false, error: require('./errors').humanizeMessage(e) });
       }
     }
@@ -539,12 +600,23 @@ const server = http.createServer(async (req, res) => {
     if (pn === '/api/login/credentials' && req.method === 'POST') {
       const steamjs = require('./steamjs');
       let body;
-      body = await readJsonBody(req);
+      try {
+        body = await readJsonBody(req);
+      } catch (e) {
+        return json(res, 400, { ok: false, error: `请求体不是合法 JSON：${e.message}` });
+      }
+      const accountName = String(body.accountName || '').trim();
+      const pass = String(body.password || '');
+      const gen = beginLoginAttempt();
       try {
         const { session, needsCode, codeType, needsConfirm, confirmType } = await steamjs.createPasswordSession({
-          user: String(body.accountName || '').trim(),
-          pass: String(body.password || ''),
+          user: accountName,
+          pass,
         });
+        if (gen !== loginGeneration) {
+          cancelSession(session);
+          return json(res, 409, { ok: false, error: '登录请求已被新的登录操作取消' });
+        }
         pendingSession = session;
         // 即便当前先要求填验证码，也保留 Steam 可能同时给出的二次确认方式：
         // 提交验证码后若仍未立即 authenticated，界面会进入 pending 并显示「打开 Steam 确认」按钮
@@ -552,14 +624,16 @@ const server = http.createServer(async (req, res) => {
         pendingLogin = {
           state: needsCode ? 'needCode' : 'pending',
           error: null,
-          accountName: body.accountName || null,
+          accountName: accountName || null,
           codeType: codeType || null,
           needsConfirm: !!confirm,
           confirmType: confirm,
         };
+        const isCurrent = () => gen === loginGeneration && pendingSession === session;
         session.on('authenticated', () => {
+          if (!isCurrent()) return;
           try {
-            const r = steamjs.finishSession(session, body.accountName);
+            const r = steamjs.finishSession(session, accountName);
             pendingLogin = { state: 'done', error: null, accountName: r.accountName, codeType: null, needsConfirm: false, confirmType: null };
             refreshWebLogin();
           } catch (e) {
@@ -568,10 +642,12 @@ const server = http.createServer(async (req, res) => {
           pendingSession = null;
         });
         session.on('error', (e) => {
+          if (!isCurrent()) return;
           pendingLogin = { state: 'failed', error: require('./errors').humanizeMessage(e), accountName: null, codeType: null, needsConfirm: false, confirmType: null };
           pendingSession = null;
         });
         session.on('timeout', () => {
+          if (!isCurrent()) return;
           pendingLogin = { state: 'failed', error: '登录超时，请重试', accountName: null, codeType: null, needsConfirm: false, confirmType: null };
           pendingSession = null;
         });
@@ -583,22 +659,40 @@ const server = http.createServer(async (req, res) => {
           confirmType: pendingLogin.confirmType,
         });
       } catch (e) {
+        if (gen !== loginGeneration) {
+          return json(res, 409, { ok: false, error: '登录请求已被新的登录操作取消' });
+        }
         pendingLogin = { state: 'failed', error: require('./errors').humanizeMessage(e), accountName: null, codeType: null, needsConfirm: false, confirmType: null };
         return json(res, 200, { ok: false, error: require('./errors').humanizeMessage(e) });
       }
     }
     if (pn === '/api/login/code' && req.method === 'POST') {
       let body;
-      body = await readJsonBody(req);
-      if (!pendingSession) return json(res, 400, { ok: false, error: '没有进行中的登录' });
       try {
-        await pendingSession.submitSteamGuardCode(String(body.code || '').trim());
+        body = await readJsonBody(req);
+      } catch (e) {
+        return json(res, 400, { ok: false, error: `请求体不是合法 JSON：${e.message}` });
+      }
+      const code = String(body.code || '').trim();
+      if (!code) return json(res, 200, { ok: false, error: '请输入 Steam Guard 验证码' });
+      const session = pendingSession;
+      const gen = loginGeneration;
+      if (!session) return json(res, 400, { ok: false, error: '没有进行中的登录' });
+      try {
+        await session.submitSteamGuardCode(code);
+        if (gen !== loginGeneration || pendingSession !== session) {
+          return json(res, 409, { ok: false, error: '登录会话已失效，请重新登录' });
+        }
         const confirm = pendingLogin && pendingLogin.confirmType;
         pendingLogin = { state: 'pending', error: null, accountName: pendingLogin && pendingLogin.accountName, codeType: null, needsConfirm: !!confirm, confirmType: confirm || null };
         return json(res, 200, { ok: true, needsConfirm: !!confirm, confirmType: confirm || null });
       } catch (e) {
         return json(res, 200, { ok: false, error: require('./errors').humanizeMessage(e) });
       }
+    }
+    if (pn === '/api/login/cancel' && req.method === 'POST') {
+      cancelActiveLogin();
+      return json(res, 200, { ok: true });
     }
     /**
      * 导入电脑端 `steamjs token` 输出的 Base64 凭据。
@@ -626,6 +720,8 @@ const server = http.createServer(async (req, res) => {
       }
       try {
         const steamjs = require('./steamjs');
+        // 导入成功会换掉整个登录态：先取消进行中的扫码/密码登录，避免旧会话之后又把账号覆盖回去
+        beginLoginAttempt();
         // replace: true —— 换账号时不能继承旧账号名，否则界面会显示「旧名字 + 新 token」
         steamjs.saveToken(
           { refreshToken: parsed.refreshToken, accountName: parsed.accountName },
@@ -655,11 +751,10 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, Object.assign({ hasToken }, pendingLogin));
     }
     if (pn === '/api/logout' && req.method === 'POST') {
+      cancelActiveLogin();
       require('./steamjs').clearToken();
       require('./webcookie').clear();   // 登录态 cookie 也要一起作废
       workshop.resetWebLogin();
-      pendingLogin = null;
-      pendingSession = null;
       return json(res, 200, { ok: true });
     }
     // 退出程序：只接受本机（网页/安卓 WebView）发来的关闭请求，避免局域网别人关你的服务
