@@ -90,7 +90,7 @@ jobs:
           SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f | head -1)
           echo "sdkmanager: $SDKMANAGER"
           yes | "$SDKMANAGER" --licenses > /dev/null || true
-          "$SDKMANAGER" "ndk;${ANDROID_NDK_VERSION}" "build-tools;${ANDROID_BUILD_TOOLS}" "platforms;android-37.0"
+          "$SDKMANAGER" "ndk;${ANDROID_NDK_VERSION}" "build-tools;${ANDROID_BUILD_TOOLS}" "platforms;android-37.2"
 
       - name: Install dependencies
         run: npm ci
@@ -284,10 +284,10 @@ jobs:
             fi
           done
 
-      # Gradle 8.14.8 与 AGP 8.13 匹配；CI 会提示版本过旧（Gradle 9 尚未与 AGP 8.13 兼容），升级 AGP 时再一起动
+      # 与 AGP 9.5 匹配：最低 Gradle 9.6.0
       - uses: gradle/actions/setup-gradle@v6
         with:
-          gradle-version: '8.14.8'
+          gradle-version: '9.6.0'
 
       - name: Gradle assembleRelease
         # 把 tag 里的完整版本号（含 -beta.N）写进 versionName，应用内比较才不会把 beta 包当成正式版。
