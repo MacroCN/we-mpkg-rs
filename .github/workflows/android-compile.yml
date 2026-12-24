@@ -24,7 +24,7 @@ concurrency:
 
 jobs:
   compile:
-    name: 编译 Debug APK
+    name: 编译 Debug/Release APK
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -49,5 +49,5 @@ jobs:
       - name: Write local.properties
         run: echo "sdk.dir=$ANDROID_HOME" > android/local.properties
 
-      - name: Gradle assembleDebug
-        run: gradle -p android :app:assembleDebug --no-daemon --console=plain
+      - name: Gradle assembleDebug + assembleRelease
+        run: gradle -p android :app:assembleDebug :app:assembleRelease --no-daemon --console=plain
