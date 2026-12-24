@@ -12,6 +12,28 @@ pub enum Format {
     Dxt5,
 }
 
+/// 与解码链其他模块共享的尺寸硬上限：高于 JS 侧默认预算（192MB / 4096），
+/// 但不允许攻击者用 i32/u32 尺寸让 checked/unchecked 乘法溢出或直接打爆内存。
+/// 64M 像素 = 256MB RGBA 输出，单张足够 8K（7680×4320 ≈ 33M 像素）。
+/// 这里给到 128M 像素 / 16384 边长，兼容桌面端调高预算的场景。
+pub const MAX_DIM: usize = 16384;
+pub const MAX_PIXELS: usize = 128 * 1024 * 1024;
+
+/// 统一尺寸校验：非零、不超边长、乘积不溢出且不超像素上限
+pub fn validate_dims(w: usize, h: usize) -> Result<usize, String> {
+    if w == 0 || h == 0 {
+        return Err(format!("纹理尺寸非法: {}x{}", w, h));
+    }
+    if w > MAX_DIM || h > MAX_DIM {
+        return Err(format!("纹理尺寸过大: {}x{}（单边上限 {}）", w, h, MAX_DIM));
+    }
+    let pixels = w.checked_mul(h).ok_or_else(|| format!("纹理尺寸乘法溢出: {}x{}", w, h))?;
+    if pixels > MAX_PIXELS {
+        return Err(format!("纹理像素数过大: {}x{}（上限 {} 像素）", w, h, MAX_PIXELS));
+    }
+    Ok(pixels)
+}
+
 impl Format {
     pub fn parse(s: &str) -> Option<Format> {
         match s.to_ascii_lowercase().as_str() {
@@ -28,8 +50,12 @@ impl Format {
         if self == Format::Dxt1 { 8 } else { 16 }
     }
 
-    pub fn payload_size(self, w: usize, h: usize) -> usize {
-        w.div_ceil(4) * h.div_ceil(4) * self.block_bytes()
+    /// 返回 DXT 载荷长度；尺寸非法/溢出返回 None（调用方必须显式报错，不能当成 0）
+    pub fn payload_size(self, w: usize, h: usize) -> Option<usize> {
+        if w == 0 || h == 0 { return None; }
+        let bx = w.div_ceil(4);
+        let by = h.div_ceil(4);
+        bx.checked_mul(by)?.checked_mul(self.block_bytes())
     }
 }
 
@@ -109,10 +135,8 @@ fn alpha_index_at(alpha8: &[u8], n: usize) -> usize {
 }
 
 pub fn decode(buf: &[u8], fmt: Format, width: usize, height: usize) -> Result<Vec<u8>, String> {
-    if width == 0 || height == 0 {
-        return Err(format!("DXT 尺寸非法: {}x{}", width, height));
-    }
-    let need = fmt.payload_size(width, height);
+    let pixels = validate_dims(width, height)?;
+    let need = fmt.payload_size(width, height).ok_or_else(|| format!("DXT 载荷长度溢出: {}x{}", width, height))?;
     if buf.len() < need {
         return Err(format!("DXT 载荷不足: 需要 {} 字节，实际 {}", need, buf.len()));
     }
@@ -122,7 +146,8 @@ pub fn decode(buf: &[u8], fmt: Format, width: usize, height: usize) -> Result<Ve
 
     let bx = width.div_ceil(4);
     let by = height.div_ceil(4);
-    let mut out = vec![0u8; width * height * 4];
+    let out_len = pixels.checked_mul(4).ok_or_else(|| "DXT 输出长度溢出".to_string())?;
+    let mut out = vec![0u8; out_len];
     let mut off = 0usize;
 
     for block_y in 0..by {
@@ -177,4 +202,31 @@ pub fn decode(buf: &[u8], fmt: Format, width: usize, height: usize) -> Result<Ve
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_overflow_and_oversize_dims() {
+        assert!(validate_dims(0, 4).is_err());
+        assert!(validate_dims(MAX_DIM + 1, 1).is_err());
+        assert!(validate_dims(usize::MAX, usize::MAX).is_err());
+        assert!(validate_dims(MAX_DIM, MAX_DIM).is_err(), "边长都合规但总像素必须受上限约束");
+        assert!(Format::Dxt1.payload_size(usize::MAX, 1).is_none());
+        assert!(decode(&[], Format::Dxt1, 0, 4).is_err());
+        assert!(decode(&[], Format::Dxt5, usize::MAX, usize::MAX).is_err());
+        assert!(decode(&[0u8; 15], Format::Dxt5, 4, 1).is_err());
+        assert_eq!(decode(&[0u8; 16], Format::Dxt5, 4, 1).expect("4x1 单块 DXT5 应可解码").len(), 4 * 1 * 4);
+    }
+
+    #[test]
+    fn decodes_small_block() {
+        let mut buf = vec![0u8; 8];
+        buf[0..2].copy_from_slice(&0xffffu16.to_le_bytes());
+        buf[2..4].copy_from_slice(&0x0000u16.to_le_bytes());
+        let out = decode(&buf, Format::Dxt1, 4, 4).expect("合法块应能解码");
+        assert_eq!(out.len(), 4 * 4 * 4);
+    }
 }

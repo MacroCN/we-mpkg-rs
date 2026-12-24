@@ -23,6 +23,7 @@ class Memo {
     this.now = opts.now || (() => Date.now());
     this.entries = new Map();   // key -> { at, value }
     this.inflight = new Map();  // key -> Promise
+    this.generation = 0;        // clear() 后递增，拦住清空前发出的在途结果回填
     this.stats = { hits: 0, stales: 0, misses: 0, flights: 0, evicts: 0 };
   }
 
@@ -55,6 +56,7 @@ class Memo {
   }
 
   clear() {
+    this.generation++;
     this.entries.clear();
     this.inflight.clear();
   }
@@ -98,14 +100,15 @@ class Memo {
     const pending = this.inflight.get(key);
     if (pending) return pending;
     this.stats.flights++;
+    const gen = this.generation;
     const p = Promise.resolve()
       .then(load)
       .then((value) => {
-        this.set(key, value);
+        if (this.generation === gen) this.set(key, value);
         return value;
       })
       .finally(() => {
-        this.inflight.delete(key);
+        if (this.inflight.get(key) === p) this.inflight.delete(key);
       });
     this.inflight.set(key, p);
     // 后台刷新没人 await：挂一个空 catch，免得失败变成 unhandledRejection

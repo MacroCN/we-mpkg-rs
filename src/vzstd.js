@@ -71,13 +71,14 @@ async function unzipVzstd(data, into) {
   // 优先 native（Rust addon）：省 wasm 边界拷贝；失败回退 zstddec wasm
   const nativeOut = nativedecode.zstdDecompress(compressed.toBuffer(), size);
   if (nativeOut) {
+    const outBuf = Buffer.from(nativeOut.buffer || nativeOut, nativeOut.byteOffset || 0, nativeOut.length);
+    if (outBuf.length !== size) throw new Error(`Zstd: 解压长度不符（期望 ${size}，实际 ${outBuf.length}）`);
     zstdStats.nativeChunks += 1;
     if (into && into.length === size) {
-      Buffer.from(into.buffer, into.byteOffset, into.length)
-        .set(Buffer.from(nativeOut.buffer || nativeOut, nativeOut.byteOffset || 0, nativeOut.length));
+      Buffer.from(into.buffer, into.byteOffset, into.length).set(outBuf);
       return into;
     }
-    return Buffer.from(nativeOut.buffer || nativeOut, nativeOut.byteOffset || 0, nativeOut.length);
+    return outBuf;
   }
   const dec = await decoder();
   const out = dec.decode(compressed.toBuffer(), size);

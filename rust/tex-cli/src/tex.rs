@@ -150,6 +150,21 @@ fn parse_with(buf: &[u8], layout: MipLayout) -> Result<Tex, String> {
     if texture_w <= 0 || texture_h <= 0 || image_w <= 0 || image_h <= 0 {
         return Err("TEX 头部尺寸非法".into());
     }
+    let texture_pixels = (texture_w as usize)
+        .checked_mul(texture_h as usize)
+        .ok_or_else(|| "TEX 纹理尺寸溢出".to_string())?;
+    let image_pixels = (image_w as usize)
+        .checked_mul(image_h as usize)
+        .ok_or_else(|| "TEX 图像尺寸溢出".to_string())?;
+    if texture_w as usize > dxt::MAX_DIM
+        || texture_h as usize > dxt::MAX_DIM
+        || image_w as usize > dxt::MAX_DIM
+        || image_h as usize > dxt::MAX_DIM
+        || texture_pixels > dxt::MAX_PIXELS
+        || image_pixels > dxt::MAX_PIXELS
+    {
+        return Err("TEX 头部尺寸超过安全上限".into());
+    }
 
     let (cm, off2) = read_nstring(buf, off)?;
     off = off2;
@@ -219,13 +234,16 @@ fn parse_with(buf: &[u8], layout: MipLayout) -> Result<Tex, String> {
                 decompressed = d as usize;
             }
             let byte_count = i32_at(buf, off)?;
-            off += 4;
-            if byte_count < 0 || off + byte_count as usize > buf.len() {
+            off = off.checked_add(4).ok_or_else(|| "mip 载荷偏移溢出".to_string())?;
+            if byte_count < 0 {
+                return Err("mip 载荷长度非法".into());
+            }
+            let end = off.checked_add(byte_count as usize).ok_or_else(|| "mip 载荷范围溢出".to_string())?;
+            if end > buf.len() {
                 return Err("mip 载荷越界".into());
             }
-            if width <= 0 || height <= 0 {
-                return Err("mip 尺寸非法".into());
-            }
+            // mip 尺寸也必须在分配任何缓冲前校验，防异常 mip 绕过头部检查
+            dxt::validate_dims(width as usize, height as usize)?;
             mips.push(Mip {
                 width: width as usize,
                 height: height as usize,
@@ -247,7 +265,8 @@ fn parse_with(buf: &[u8], layout: MipLayout) -> Result<Tex, String> {
 
 /// RGBA8 载荷直接取用（不足直接报错）
 fn decode_raw_rgba(payload: &[u8], w: usize, h: usize) -> Result<Vec<u8>, String> {
-    let need = w * h * 4;
+    let pixels = dxt::validate_dims(w, h)?;
+    let need = pixels.checked_mul(4).ok_or_else(|| "RGBA 输出尺寸溢出".to_string())?;
     if payload.len() < need {
         return Err(format!("RGBA 载荷不足: {} < {}", payload.len(), need));
     }
@@ -255,12 +274,13 @@ fn decode_raw_rgba(payload: &[u8], w: usize, h: usize) -> Result<Vec<u8>, String
 }
 
 fn decode_raw_r8(payload: &[u8], w: usize, h: usize) -> Result<Vec<u8>, String> {
-    let need = w * h;
-    if payload.len() < need {
-        return Err(format!("R8 载荷不足: {} < {}", payload.len(), need));
+    let pixels = dxt::validate_dims(w, h)?;
+    if payload.len() < pixels {
+        return Err(format!("R8 载荷不足: {} < {}", payload.len(), pixels));
     }
-    let mut out = vec![0u8; need * 4];
-    for i in 0..need {
+    let out_len = pixels.checked_mul(4).ok_or_else(|| "R8 输出尺寸溢出".to_string())?;
+    let mut out = vec![0u8; out_len];
+    for i in 0..pixels {
         let v = payload[i];
         out[i * 4] = v;
         out[i * 4 + 1] = v;
@@ -271,12 +291,14 @@ fn decode_raw_r8(payload: &[u8], w: usize, h: usize) -> Result<Vec<u8>, String> 
 }
 
 fn decode_raw_rg88(payload: &[u8], w: usize, h: usize) -> Result<Vec<u8>, String> {
-    let need = w * h;
-    if payload.len() < need * 2 {
-        return Err(format!("RG88 载荷不足: {} < {}", payload.len(), need * 2));
+    let pixels = dxt::validate_dims(w, h)?;
+    let need = pixels.checked_mul(2).ok_or_else(|| "RG88 载荷尺寸溢出".to_string())?;
+    if payload.len() < need {
+        return Err(format!("RG88 载荷不足: {} < {}", payload.len(), need));
     }
-    let mut out = vec![0u8; need * 4];
-    for i in 0..need {
+    let out_len = pixels.checked_mul(4).ok_or_else(|| "RG88 输出尺寸溢出".to_string())?;
+    let mut out = vec![0u8; out_len];
+    for i in 0..pixels {
         out[i * 4] = payload[i * 2];
         out[i * 4 + 1] = payload[i * 2 + 1];
         out[i * 4 + 2] = 0;
@@ -298,7 +320,8 @@ fn decode_mip(buf: &[u8], mip: &Mip, format: i32) -> Result<Vec<u8>, String> {
 
     let pixels = match format {
         TEX_DXT1 => {
-            let need = dxt::Format::Dxt1.payload_size(mip.width, mip.height);
+            let need = dxt::Format::Dxt1.payload_size(mip.width, mip.height)
+                .ok_or_else(|| "DXT1 载荷长度溢出".to_string())?;
             if payload.len() != need {
                 return Err(format!("DXT 载荷长度不符: {} != {}", payload.len(), need));
             }
@@ -306,7 +329,8 @@ fn decode_mip(buf: &[u8], mip: &Mip, format: i32) -> Result<Vec<u8>, String> {
         }
         TEX_DXT3 | TEX_DXT5 => {
             let f = if format == TEX_DXT3 { dxt::Format::Dxt3 } else { dxt::Format::Dxt5 };
-            let need = f.payload_size(mip.width, mip.height);
+            let need = f.payload_size(mip.width, mip.height)
+                .ok_or_else(|| "DXT 载荷长度溢出".to_string())?;
             if payload.len() != need {
                 return Err(format!("DXT 载荷长度不符: {} != {}", payload.len(), need));
             }
@@ -328,7 +352,16 @@ fn crop(pixels: Vec<u8>, src_w: usize, src_h: usize, dst_w: usize, dst_h: usize)
     if src_w < dst_w || src_h < dst_h {
         return Err(format!("裁剪尺寸大于原图: {}x{} -> {}x{}", src_w, src_h, dst_w, dst_h));
     }
-    let mut out = vec![0u8; dst_w * dst_h * 4];
+    dxt::validate_dims(src_w, src_h)?;
+    dxt::validate_dims(dst_w, dst_h)?;
+    let src_need = src_w.checked_mul(src_h).and_then(|v| v.checked_mul(4))
+        .ok_or_else(|| "裁剪源尺寸溢出".to_string())?;
+    let dst_need = dst_w.checked_mul(dst_h).and_then(|v| v.checked_mul(4))
+        .ok_or_else(|| "裁剪目标尺寸溢出".to_string())?;
+    if pixels.len() < src_need {
+        return Err("裁剪源像素不足".into());
+    }
+    let mut out = vec![0u8; dst_need];
     for y in 0..dst_h {
         let src_start = y * src_w * 4;
         let dst_start = y * dst_w * 4;
@@ -344,7 +377,14 @@ pub fn resize_area_average(pixels: &[u8], src_w: usize, src_h: usize, dst_w: usi
     if dst_w == 0 || dst_h == 0 || dst_w > src_w || dst_h > src_h {
         return Err("降采样尺寸非法".into());
     }
-    let mut out = vec![0u8; dst_w * dst_h * 4];
+    let src_pixels = dxt::validate_dims(src_w, src_h)?;
+    let dst_pixels = dxt::validate_dims(dst_w, dst_h)?;
+    let src_need = src_pixels.checked_mul(4).ok_or_else(|| "降采样源尺寸溢出".to_string())?;
+    let dst_need = dst_pixels.checked_mul(4).ok_or_else(|| "降采样目标尺寸溢出".to_string())?;
+    if pixels.len() < src_need {
+        return Err("降采样源像素不足".into());
+    }
+    let mut out = vec![0u8; dst_need];
     let mut x_map = vec![0usize; dst_w + 1];
     for x in 0..=dst_w {
         x_map[x] = (x * src_w) / dst_w;
@@ -427,6 +467,7 @@ pub fn convert(buf: &[u8], opts: &ConvertOpts) -> Result<Converted, String> {
 
     let mut images: Vec<(usize, usize, Vec<u8>)> = Vec::new();
     let mut downsampled = false;
+    let mut total_pixels: usize = 0;
     for mips in &tex.images {
         let mip = mips.first().ok_or("帧没有 mip")?;
         let logical_w = tex.image_w as usize;
@@ -474,8 +515,16 @@ pub fn convert(buf: &[u8], opts: &ConvertOpts) -> Result<Converted, String> {
             pixels = resize_area_average(&pixels, eff_w, eff_h, want_w, want_h)?;
             downsampled = true;
         }
-        if pixels.len() != want_w * want_h * 4 {
+        let frame_pixels = dxt::validate_dims(want_w, want_h)?;
+        let expect_len = frame_pixels.checked_mul(4).ok_or_else(|| "像素长度溢出".to_string())?;
+        if pixels.len() != expect_len {
             return Err("像素长度与尺寸不符".into());
+        }
+        // 动图会先把所有帧像素都累积在内存里再写容器：只限单帧挡不住 4096 帧 × 大尺寸 OOM
+        total_pixels = total_pixels.checked_add(frame_pixels)
+            .ok_or_else(|| "总像素数溢出".to_string())?;
+        if total_pixels > dxt::MAX_PIXELS {
+            return Err(format!("动画总像素数超过安全上限（{} 像素）", dxt::MAX_PIXELS));
         }
         images.push((want_w, want_h, pixels));
     }
@@ -525,7 +574,8 @@ pub fn convert(buf: &[u8], opts: &ConvertOpts) -> Result<Converted, String> {
             return Err("输出 mip 数不为 1".into());
         }
         let mip = &mips[0];
-        let need = mip.width * mip.height * 4;
+        let need = mip.width.checked_mul(mip.height).and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| "输出尺寸乘法溢出".to_string())?;
         if mip.lz4 == 1 && mip.decompressed != need {
             return Err(format!("输出解压长度不符: {} != {}", mip.decompressed, need));
         }

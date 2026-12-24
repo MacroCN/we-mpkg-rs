@@ -26,7 +26,7 @@ permissions:
 
 # 同一个 ref 的发布串行跑，避免重复构建；正在跑的不要被打断（tag 发布必须完整出包）
 concurrency:
-  group: release-${{ github.workflow }}-${{ github.ref }}
+  group: release-${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
   cancel-in-progress: false
 
 env:
@@ -40,7 +40,7 @@ jobs:
     runs-on: ubuntu-latest
     # armv7 流水线自己产出的 v<版本>-armv7 tag 也是 v 开头，这里挡掉，
     # 免得 32 位包的 tag 又触发一条 arm64 构建
-    if: ${{ !endsWith(github.ref_name, '-armv7') }}
+    if: ${{ !endsWith(github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name, '-armv7') }}
     steps:
       # 手动触发时按输入的 tag 取源码，tag 触发时就是该 tag 本身
       - uses: actions/checkout@v7
@@ -65,6 +65,17 @@ jobs:
       - name: Check release discipline
         run: |
           tag="${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
+          # 手动输入必须是真实存在且与 checkout 提交一致的 tag，不能靠当前分支工作树冒充
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            if ! git rev-parse --verify --quiet "refs/tags/$tag" > /dev/null; then
+              git fetch --depth=1 origin "refs/tags/$tag:refs/tags/$tag" || {
+                echo "::error::tag 不存在或无法获取: $tag"; exit 1;
+              }
+            fi
+            if [ "$(git rev-parse HEAD)" != "$(git rev-parse "refs/tags/$tag^{commit}")" ]; then
+              echo "::error::checkout 的提交与 tag $tag 不一致"; exit 1
+            fi
+          fi
           node tools/check-release-tag.js "$tag"
 
       - name: Resolve version
@@ -90,7 +101,7 @@ jobs:
           SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f | head -1)
           echo "sdkmanager: $SDKMANAGER"
           yes | "$SDKMANAGER" --licenses > /dev/null || true
-          "$SDKMANAGER" "ndk;${ANDROID_NDK_VERSION}" "build-tools;${ANDROID_BUILD_TOOLS}" "platforms;android-37.0"
+          "$SDKMANAGER" "ndk;${ANDROID_NDK_VERSION}" "build-tools;${ANDROID_BUILD_TOOLS}" "platforms;android-37.2"
 
       - name: Install dependencies
         run: npm ci
@@ -284,10 +295,10 @@ jobs:
             fi
           done
 
-      # Gradle 8.14.8 与 AGP 8.13 匹配；CI 会提示版本过旧（Gradle 9 尚未与 AGP 8.13 兼容），升级 AGP 时再一起动
+      # 与 AGP 9.5 匹配：最低 Gradle 9.6.0
       - uses: gradle/actions/setup-gradle@v6
         with:
-          gradle-version: '8.14.8'
+          gradle-version: '9.6.0'
 
       - name: Gradle assembleRelease
         # 把 tag 里的完整版本号（含 -beta.N）写进 versionName，应用内比较才不会把 beta 包当成正式版。

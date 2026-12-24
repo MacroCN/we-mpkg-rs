@@ -328,6 +328,11 @@ let mainPort = config.PORT;
  * 启动时读入内存，运行中 token 文件被删也不降级。
  */
 let UI_TOKEN = '';
+/** 是否由 --ui-auth 启用本机鉴权；启用后所有二次校验都只看启动快照，不再读运行期文件 */
+let UI_AUTH = false;
+function uiAuthToken() {
+  return UI_AUTH ? UI_TOKEN : configMod.uiToken();
+}
 
 /**
  * 本机回环转发专用 agent：hub 与主服务同进程、端口固定，
@@ -469,38 +474,56 @@ const server = http.createServer(async (req, res) => {
       if (req.method === 'POST') {
         const body = await readJsonBody(req);
         const out = {};
+        const patch = {};
         try {
           if (body.outputDir !== undefined) {
             // 改输出目录会影响成品落点和清理范围，安卓端要求带 App 侧口令：
             // 该口令只存在于应用私有目录，其它本机进程拿不到（桌面端没有文件即不校验）。
-            const need = configMod.uiToken();
+            const need = uiAuthToken();
             if (need && !safeEqual(String(req.headers['x-wempkg-ui'] || '').trim(), need)) {
               return json(res, 403, { ok: false, error: '修改输出目录需要 App 端确认' });
             }
-            out.outputDir = configMod.setOutputDir(body.outputDir);
+            const raw = String(body.outputDir || '').trim();
+            if (!raw) throw new Error('目录不能为空');
+            configMod.assertOutputDirAllowed(raw);
+            patch.outputDir = raw;
           }
-          if (body.proxy !== undefined) {
-            out.proxy = redactProxy(configMod.setProxy(body.proxy));
-            // 已连接的 Steam 客户端还带着旧代理，下次下载前重建
-            try { getPackJob().resetSharedClient(); } catch { /* ignore */ }
-          }
+          if (body.proxy !== undefined) patch.proxy = configMod.normalizeProxy(body.proxy);
           if (body.decodeBudgetMs !== undefined) {
             // 解码预算：每秒最多花多少毫秒 CPU 在解密/解压/sha1 上，0 = 不限速。
             // 这是「网络很快但手机发烫」唯一的有效旋钮（LZMA 解压 69 ms/MB 是硬成本）。
             const n = Number(body.decodeBudgetMs);
             if (!Number.isFinite(n) || n < 0 || n > 2000) {
-              return json(res, 400, { ok: false, error: '解码预算要在 0~2000 之间（毫秒/秒）' });
+              throw new Error('解码预算要在 0~2000 之间（毫秒/秒）');
             }
-            out.decodeBudgetMs = configMod.writeSettings({ decodeBudgetMs: Math.round(n) }).decodeBudgetMs;
-            try { require('./chunkfetch').setDecodeBudget(out.decodeBudgetMs); } catch { /* ignore */ }
+            patch.decodeBudgetMs = Math.round(n);
           }
           if (body.decodeThreads !== undefined) {
             // 解码线程数：1~8。下一次取块时按新值重建线程池（旧线程 term 掉）。
             const n = Number(body.decodeThreads);
             if (!Number.isFinite(n) || n < 1 || n > 8) {
-              return json(res, 400, { ok: false, error: '解码线程数要在 1~8 之间' });
+              throw new Error('解码线程数要在 1~8 之间');
             }
-            out.decodeThreads = configMod.writeSettings({ decodeThreads: Math.floor(n) }).decodeThreads;
+            patch.decodeThreads = Math.floor(n);
+          }
+          if (body.githubMirrors !== undefined) patch.githubMirrors = configMod.normalizeGithubMirrors(body.githubMirrors);
+        } catch (e) {
+          return json(res, 400, { ok: false, error: e.message });
+        }
+        // 全部字段纯校验通过后才应用，避免一个参数非法时前面的 outputDir/proxy 已经生效
+        try {
+          if ('outputDir' in patch) out.outputDir = configMod.setOutputDir(patch.outputDir);
+          if ('proxy' in patch) {
+            out.proxy = redactProxy(configMod.setProxy(patch.proxy));
+            // 已连接的 Steam 客户端还带着旧代理，下次下载前重建
+            try { getPackJob().resetSharedClient(); } catch { /* ignore */ }
+          }
+          if ('decodeBudgetMs' in patch) {
+            out.decodeBudgetMs = configMod.writeSettings({ decodeBudgetMs: patch.decodeBudgetMs }).decodeBudgetMs;
+            try { require('./chunkfetch').setDecodeBudget(out.decodeBudgetMs); } catch { /* ignore */ }
+          }
+          if ('decodeThreads' in patch) {
+            out.decodeThreads = configMod.writeSettings({ decodeThreads: patch.decodeThreads }).decodeThreads;
             // 旧池先收掉，下一次 available() 会按新值重建；默认预算也要跟着按新池重算，
             // 否则「3 条线程 → 1 条」之后还在按 600 ms/s 的额度解，反而更容易烫。
             try {
@@ -508,8 +531,8 @@ const server = http.createServer(async (req, res) => {
               out.decodeBudgetMs = require('./chunkfetch').resetDefaultBudget();
             } catch { /* ignore */ }
           }
-          if (body.githubMirrors !== undefined) {
-            out.githubMirrors = configMod.setGithubMirrors(body.githubMirrors);
+          if ('githubMirrors' in patch) {
+            out.githubMirrors = configMod.setGithubMirrors(patch.githubMirrors);
             // 下一次检查必须重新解析附件候选，不能沿用旧加速地址的缓存
             try { require('./update').clearCache(); } catch { /* ignore */ }
           }
@@ -724,7 +747,7 @@ const server = http.createServer(async (req, res) => {
     if (pn === '/api/login/import-token' && req.method === 'POST') {
       // 这个接口能换掉整台设备的登录态，和「改输出目录」同级：
       // 本机要求 App 侧口令（.cache/ui-token），其它本机进程拿不到。
-      const need = configMod.uiToken();
+      const need = uiAuthToken();
       if (need && !safeEqual(String(req.headers['x-wempkg-ui'] || '').trim(), need)) {
         return json(res, 403, { ok: false, error: '导入凭据需要 App 端确认' });
       }
@@ -785,10 +808,18 @@ const server = http.createServer(async (req, res) => {
       if (!isLoopbackAddress(ra)) return json(res, 403, { ok: false, error: '只允许本机关闭服务' });
       json(res, 200, { ok: true });
       setTimeout(() => {
-        // 显式退出＝整套都停（下载中心也停，队列已落盘，下次启动接着排）
-        dlhub.hubJson(HUB_PORT, 'POST', '/api/hub/shutdown', {}, 2000).catch(() => {});
+        // 显式退出＝整套都停（下载中心也停，队列已落盘，下次启动接着排）。
+        // 先验证端口上的 hub 归属（带口令时 pingHub 会校验 challenge-response），
+        // 再发送仅应交给自家 hub 的口令头；绝不向占端口的未知进程发 X-Wempkg-Ui。
         try { server.close(); } catch { /* ignore */ }
-        setTimeout(() => process.exit(0), 600);
+        void (async () => {
+          try {
+            const alive = await dlhub.pingHub(HUB_PORT, 1000);
+            if (alive) await dlhub.hubJson(HUB_PORT, 'POST', '/api/hub/shutdown', {}, 2000);
+          } catch { /* ignore */ }
+          // 必须等归属校验/关闭转发结束再退出，否则慢一点的本地 hub 会在 600ms 时被直接截断
+          setTimeout(() => process.exit(0), 150);
+        })();
       }, 300);
       return;
     }
@@ -1283,7 +1314,8 @@ function start(port = config.PORT, opts = {}) {
     require('./crashguard').install({ logDir: config.LOG_DIR, logger: (m) => console.log(m) });
   }
   // 只有安卓壳显式带 --ui-auth 才开本机鉴权；桌面/测试不传，保持旧行为。
-  UI_TOKEN = opts.uiAuth ? String(opts.uiToken || configMod.uiToken() || '') : '';
+  UI_AUTH = !!opts.uiAuth;
+  UI_TOKEN = UI_AUTH ? String(opts.uiToken || configMod.uiToken() || '') : '';
   if (opts.uiAuth && !UI_TOKEN) {
     // 显式要了鉴权却读不到口令：宁可起不来，也不要静默降级成「同机任意 App 都能调」。
     // 安卓壳只在 token 文件可读时才传 --ui-auth，正常路径不会走到这里；桌面 CLI 带这个参数说明确实要鉴权。

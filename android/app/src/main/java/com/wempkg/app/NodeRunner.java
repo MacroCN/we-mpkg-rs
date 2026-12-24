@@ -194,17 +194,33 @@ public final class NodeRunner {
         new java.security.SecureRandom().nextBytes(b);
         StringBuilder sb = new StringBuilder(32);
         for (byte x : b) sb.append(String.format("%02x", x));
-        try (java.io.FileWriter w = new java.io.FileWriter(f, false)) {
-            w.write(sb.toString());
+        try {
+            // 临时文件写完落到目标：避免进程被杀留下半截 ui-token，导致 Node 侧整段会话鉴权口径漂移
+            File tmp = new File(f.getParentFile(), "ui-token.tmp." + android.os.Process.myPid() + "." + System.nanoTime());
+            try (java.io.FileOutputStream w = new java.io.FileOutputStream(tmp, false)) {
+                w.write(sb.toString().getBytes("UTF-8"));
+                w.getFD().sync();
+            }
+            // 先在临时文件上收紧权限，再原子改名
+            tmp.setReadable(false, false);
+            tmp.setReadable(true, true);
+            tmp.setWritable(false, false);
+            tmp.setWritable(true, true);
+            if (!tmp.renameTo(f)) {
+                // 目标已存在时某些实现不允许覆盖；只有本来就无效才允许替换（调用前已确认无效）
+                //noinspection ResultOfMethodCallIgnored
+                f.delete();
+                if (!tmp.renameTo(f)) {
+                    //noinspection ResultOfMethodCallIgnored
+                    tmp.delete();
+                    Log.w(TAG, "写 ui-token 失败，输出目录变更将不做来源校验");
+                    return;
+                }
+            }
         } catch (IOException e) {
             Log.w(TAG, "写 ui-token 失败，输出目录变更将不做来源校验", e);
             return;
         }
-        // 只给本进程读
-        f.setReadable(false, false);
-        f.setReadable(true, true);
-        f.setWritable(false, false);
-        f.setWritable(true, true);
     }
 
     /** 读取共享口令；没生成过就返回空串（此时 Node 侧不做校验） */

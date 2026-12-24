@@ -28,18 +28,22 @@ on:
     tags: ['v*']
   workflow_dispatch:
     inputs:
+      tag:
+        description: '要构建的正式版 tag（必须已存在，如 v3.2.44；不要填 beta/armv7 tag）'
+        required: true
+        type: string
       publish:
-        description: 是否把产物传进对应版本的 Release
+        description: 是否把产物传进对应版本的 Release（默认关闭，避免手动触发覆盖已有附件）
         type: boolean
-        default: true
+        default: false
 
 permissions:
   contents: write
 
 # 同一版本只跑一个；重复触发（手动 + tag）时后来者取消前者
 concurrency:
-  group: armv7-${{ github.ref_name }}
-  cancel-in-progress: true
+  group: armv7-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+  cancel-in-progress: false
 
 env:
   ABI: armeabi-v7a
@@ -56,10 +60,12 @@ jobs:
     name: armv7 APK
     runs-on: ubuntu-latest
     # beta 版本不出 armv7；-armv7 后缀的历史 tag 也挡掉（老的预发布不需要重建）
-    if: ${{ github.event_name != 'push' || (!contains(github.ref_name, '-beta.') && !endsWith(github.ref_name, '-armv7')) }}
+    if: ${{ !endsWith(github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name, '-armv7') && (github.event_name == 'workflow_dispatch' || (!contains(github.ref_name, '-beta.') && !endsWith(github.ref_name, '-armv7'))) }}
     steps:
       - uses: actions/checkout@v7
         with:
+          # 手动触发必须按输入 tag 取源码，不能把 main 当 tag 的目标构建后覆盖同版本 Release
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
           fetch-depth: 1
 
       - uses: actions/setup-node@v7
@@ -76,18 +82,31 @@ jobs:
         run: |
           set -e
           if [ "${{ github.event_name }}" = "push" ]; then
-            V="${GITHUB_REF_NAME#v}"
+            TAG="${GITHUB_REF_NAME}"
           else
-            # 手动触发且没落在 tag 上时，只能信仓库里的 package.json
-            V=$(node -p "require('./package.json').version")
+            TAG="${{ inputs.tag }}"
+            # 手动触发只允许已存在的正式版 tag，且不能是 beta/armv7；防止拿 main 或错 tag 覆盖 Release 附件
+            case "$TAG" in
+              v*-armv7) echo "::error::手动触发不能使用 -armv7 tag: $TAG"; exit 1 ;;
+              *-beta.*|*-beta) echo "::error::armv7 只构建正式版 tag（beta 不出 32 位包）: $TAG"; exit 1 ;;
+              v*) ;;
+              *) echo "::error::tag 必须以 v 开头: $TAG"; exit 1 ;;
+            esac
+            if ! git rev-parse --verify --quiet "refs/tags/$TAG" > /dev/null; then
+              git fetch --depth=1 origin "refs/tags/$TAG:refs/tags/$TAG" || {
+                echo "::error::tag 不存在或无法获取: $TAG"; exit 1;
+              }
+            fi
+            if [ "$(git rev-parse HEAD)" != "$(git rev-parse "refs/tags/$TAG^{commit}")" ]; then
+              echo "::error::checkout 的提交与 tag $TAG 不一致"; exit 1
+            fi
           fi
-          # 以前这一步是「tag 必须等于 package.json，否则报错退出」，等于每发一版都得先手改
-          # package.json，忘了直接红（历史上那些 bump package.json 的 commit 都是为它）。
-          # 改成反着来：tag 说了算，写进 package.json 放到 Sync 之前做（见下面那一步）。
-          if [ "${{ github.event_name }}" = "push" ]; then
-            P=$(node -p "require('./package.json').version")
-            [ "$P" = "$V" ] || echo "::notice::tag 是 $V，仓库里的 package.json 是 $P，用 tag 覆盖"
-          fi
+          V="${TAG#v}"
+          [ -n "$V" ] || { echo "::error::版本号为空"; exit 1; }
+          # 同样把 release 的 tag 固定成实际解析到的 tag（push 与手动触发一致）
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
+          P=$(node -p "require('./package.json').version")
+          [ "$P" = "$V" ] || echo "::notice::tag 是 $V，仓库里的 package.json 是 $P，用 tag 覆盖"
           # versionName 与 arm64 保持一致（不带 -armv7）：两个包是同一个版本、同一个 Release，
           # 32/64 位靠附件名区分，不靠 versionName
           echo "VERSION=$V" >> "$GITHUB_ENV"
@@ -97,13 +116,13 @@ jobs:
           else
             echo "PUBLISH=true" >> "$GITHUB_ENV"
           fi
-          echo "armv7: version=$V appVersion=${V}"
+          echo "armv7: tag=$TAG version=$V appVersion=${V} publish=$( [ "${{ github.event_name }}" = "workflow_dispatch" ] && echo "${{ inputs.publish }}" || echo true )"
 
       - name: Install NDK & build-tools
         run: |
           SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f | head -1)
           yes | "$SDKMANAGER" --licenses > /dev/null || true
-          "$SDKMANAGER" "ndk;${ANDROID_NDK_VERSION}" "build-tools;${ANDROID_BUILD_TOOLS}" "platforms;android-37.0"
+          "$SDKMANAGER" "ndk;${ANDROID_NDK_VERSION}" "build-tools;${ANDROID_BUILD_TOOLS}" "platforms;android-37.2"
 
       - name: Install dependencies
         run: npm ci
@@ -212,7 +231,7 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v6
         with:
-          gradle-version: '8.14.8'
+          gradle-version: '9.6.0'
 
       # 只出 armeabi-v7a：-Pabis 是 build.gradle 里的注入点，默认仍是 arm64-v8a
       - name: Gradle assembleRelease (armv7)
@@ -271,7 +290,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -e
-          TAG="v${VERSION}"
+          TAG="${TAG:-v${VERSION}}"
           FOUND=""
           for i in $(seq 1 60); do
             if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then

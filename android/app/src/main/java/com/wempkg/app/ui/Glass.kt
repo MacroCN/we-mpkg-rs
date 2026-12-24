@@ -30,28 +30,34 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.Text
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.GraphicsLayerScope
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.ContentDrawScope
+import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.layer.drawLayer
+import androidx.compose.ui.graphics.rememberGraphicsLayer
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.Shape
-import androidx.compose.ui.graphics.asComposeRenderEffect
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -59,10 +65,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.graphics.BlurEffect
-import androidx.compose.ui.graphics.layer.GraphicsLayer
-import androidx.compose.ui.graphics.layer.drawLayer
-import androidx.compose.ui.graphics.TileMode
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.unit.IntSize
@@ -77,8 +79,21 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.kyant.backdrop.Backdrop
+import com.kyant.backdrop.backdrops.layerBackdrop
+import com.kyant.backdrop.backdrops.rememberCombinedBackdrop
+import com.kyant.backdrop.backdrops.rememberLayerBackdrop
+import com.kyant.backdrop.drawBackdrop
+import com.kyant.backdrop.effects.blur
+import com.kyant.backdrop.effects.lens
+import com.kyant.backdrop.effects.vibrancy
+import com.kyant.backdrop.shadow.InnerShadow
+import com.kyant.backdrop.shadow.Shadow
+import kotlinx.coroutines.CompletableDeferred
+import kotlin.math.ceil
 import kotlin.math.cos
 import kotlin.math.sin
 
@@ -114,96 +129,78 @@ object Glass {
     /** 实心档的圆角：HyperOS 卡片是 12~16dp，不是玻璃那套 22~32dp */
     val solidRadius: Dp get() = 16.dp
 
-    val Bg0: Color get() = if (dark) Color(0xFF0B0B0D) else Color(0xFFF4F5F7)
-    val Bg1: Color get() = if (dark) Color(0xFF131316) else Color(0xFFFFFFFF)
+    val config: GlassConfig get() = GlassConfigStore.config.value
+    val palette: GlassPalette get() = if (dark) config.dark else config.light
 
-    val Ink: Color get() = if (dark) Color(0xFFF7F7FA) else Color(0xFF16171A)
-    val InkDim: Color get() = if (dark) Color(0xFFB7BAC2) else Color(0xFF4C5058)
-    val InkFaint: Color get() = if (dark) Color(0xFF82858F) else Color(0xFF868B94)
+    val Bg0: Color get() = Color(palette.bg0)
+    val Bg1: Color get() = Color(palette.bg1)
+
+    val Ink: Color get() = Color(palette.ink)
+    val InkDim: Color get() = Color(palette.inkDim)
+    val InkFaint: Color get() = Color(palette.inkFaint)
 
     /** Miuix 强调色 */
-    val Blue = Color(0xFF3482FF)
-    val BlueDeep = Color(0xFF2A6BDB)
+    val Blue: Color get() = Color(palette.blue)
+    val BlueDeep: Color get() = Color(palette.blueDeep)
 
     /** 供主题/状态复用（保持名字稳定） */
-    val Cyan = Color(0xFF3BA7FF)
-    val Violet = Color(0xFF7C8CFF)
-    val Orange = Color(0xFF3482FF)
+    val Cyan: Color get() = Color(palette.cyan)
+    val Violet: Color get() = Color(palette.violet)
+    val Orange: Color get() = Color(palette.orange)
 
-    val Danger: Color get() = if (dark) Color(0xFFFF5D6C) else Color(0xFFD92B3C)
-    val Ok: Color get() = if (dark) Color(0xFF3DD68C) else Color(0xFF1F9D5C)
+    val Danger: Color get() = Color(palette.danger)
+    val Ok: Color get() = Color(palette.ok)
     /** 提醒色：Web 类型不能打包这类「能用但有坑」的提示 */
-    val Warn: Color get() = if (dark) Color(0xFFFFB84D) else Color(0xFFB46800)
+    val Warn: Color get() = Color(palette.warn)
 
     /** 内容卡片 */
-    val card: Color get() = if (dark) Color(0xFF17171B) else Color(0xFFFFFFFF)
-    val cardHigh: Color get() = if (dark) Color(0xFF1E1E23) else Color(0xFFFFFFFF)
+    val card: Color get() = Color(palette.card)
+    val cardHigh: Color get() = Color(palette.cardHigh)
 
     /** 输入框 / 筛选区 */
-    val field: Color get() = if (dark) Color(0xFF1B1B20) else Color(0xFFEDEFF3)
+    val field: Color get() = Color(palette.field)
 
     /** 极细分隔线 */
-    val line: Color get() = if (dark) Color(0x14FFFFFF) else Color(0x11000000)
+    val line: Color get() = Color(palette.line)
 
     /** 浅色胶囊底（次按钮 / 标签 / 未选中项） */
-    val chip: Color get() = if (dark) Color(0x1FFFFFFF) else Color(0x0F000000)
-    val chipSolid: Color get() = if (dark) Color(0xFF1E1E24) else Color(0xFFE9ECF1)
+    val chip: Color get() = Color(palette.chip)
+    val chipSolid: Color get() = Color(palette.chipSolid)
 
-    /** 玻璃面板填充 */
-    /** 底栏：半透明玻璃实底（要能透出底下卡片，但不能糊成一片）；Miuix 档保留一点透明度，别做成死板的不透明条 */
-    val NavFill: Color get() = when {
-        solid -> if (dark) Color(0xE0121216) else Color(0xE9FFFFFF)
-        dark -> Color(0x9E12161C)
-        else -> Color(0xB8FFFFFF)
-    }
-    val NavEdge: Color get() = when {
-        solid -> if (dark) Color(0x1FFFFFFF) else Color(0x14000000)
-        dark -> Color(0x2EFFFFFF)
-        else -> Color(0x1AFFFFFF)
-    }
-    val NavPill: Color get() = when {
-        // 选中底压在图标层下面，透一点才不会把底栏切成一块硬色块
-        solid -> if (dark) Color(0x33FFFFFF) else Color(0x243482FF)
-        dark -> Color(0x3DFFFFFF)
-        else -> Color(0x403482FF)
-    }
-    val NavShadow: Color get() = when {
-        solid -> if (dark) Color(0x1F000000) else Color(0x0F000000)
-        dark -> Color(0x40000000)
-        else -> Color(0x14000000)
-    }
+    val NavFill: Color get() = if (solid) Color(palette.navFillSolid) else Color(palette.navFill)
+    val NavEdge: Color get() = if (solid) Color(palette.navEdgeSolid) else Color(palette.navEdge)
+    val NavPill: Color get() = if (solid) Color(palette.navPillSolid) else Color(palette.navPill)
+    val NavShadow: Color get() = if (solid) Color(palette.navShadowSolid) else Color(palette.navShadow)
+
+    val NavIconActive: Color get() = Color(palette.navIconActive)
+    val NavIconInactive: Color get() = Color(palette.navIconInactive)
+    val NavTextActive: Color get() = Color(palette.navTextActive)
+    val NavTextInactive: Color get() = Color(palette.navTextInactive)
 
     /**
-     * 液态玻璃的三个色层（对齐 BiliPai / iOS26 的做法）：
+     * 液态玻璃的几个色层（全部来自 GlassConfig）：
      * - glassTint：极薄的染色，只负责把底下模糊内容"提"起来，不糊白
      * - glassRim：刃口高光，上亮下暗，玻璃的厚度感全靠这圈线
-     * - glassPill：选中胶囊比底栏再厚一档，能做出一层叠一层的透镜
+     * - glassPillTint：选中胶囊比底栏再厚一档，能做出一层叠一层的透镜
      */
     val glassTint: Brush get() = if (solid) {
         // Miuix 档：不要再叠半透明白，直接给一块实底（未选中的胶囊/搜索框都走这里）
         SolidColor(chipSolid)
-    } else if (dark) {
-        Brush.verticalGradient(listOf(Color(0x33FFFFFF), Color(0x1FFFFFFF), Color(0x14FFFFFF)))
     } else {
-        Brush.verticalGradient(listOf(Color(0x52FFFFFF), Color(0x38FFFFFF), Color(0x1FFFFFFF)))
+        palette.glassTint.toGlassBrush()
     }
 
     val glassPillTint: Brush get() = if (solid) {
-        SolidColor(if (dark) Color(0xFF2A2A31) else Color(0xFFEDF0F5))
-    } else if (dark) {
-        // 深色底上染色一高就成浅灰板，边缘再叠描边就成了「圆环」；压到能看出选中即可
-        Brush.verticalGradient(listOf(Color(0x22FFFFFF), Color(0x14FFFFFF), Color(0x0DFFFFFF)))
+        SolidColor(Color(palette.glassPillTintSolid))
     } else {
-        Brush.verticalGradient(listOf(Color(0x5AFFFFFF), Color(0x3AFFFFFF), Color(0x24FFFFFF)))
+        palette.glassPillTint.toGlassBrush()
     }
 
     val glassRimColors: List<Color> get() = if (solid) {
         // 实底没有刃口，整圈高光收掉，否则就是一圈发光的环
-        listOf(Color.Transparent, Color.Transparent, Color.Transparent)
-    } else if (dark) {
-        listOf(Color(0x99FFFFFF), Color(0x1AFFFFFF), Color(0x4DFFFFFF))
+        List(3) { Color.Transparent }
     } else {
-        listOf(Color(0xD9FFFFFF), Color(0x1FFFFFFF), Color(0x73FFFFFF))
+        palette.glassRim.map { Color(it.color) }
     }
 
     val glassRim: Brush get() = Brush.verticalGradient(glassRimColors)
@@ -211,90 +208,109 @@ object Glass {
     /** 玻璃里的可读性压色：只压中间一条，边缘保持通透 */
     val glassScrim: Brush get() = if (solid) {
         SolidColor(Color.Transparent)
-    } else if (dark) {
-        Brush.verticalGradient(listOf(Color(0x14FFFFFF), Color(0x0AFFFFFF), Color(0x14FFFFFF)))
     } else {
-        Brush.verticalGradient(listOf(Color(0x1FFFFFFF), Color(0x0FFFFFFF), Color(0x1FFFFFFF)))
+        palette.glassScrim.toGlassBrush()
     }
 
     /** 控件统一描边：按钮 / 胶囊 / 输入框 / 卡片都用这一条，避免有的有一圈线、有的没有 */
-    val stroke: Color get() = if (dark) Color(0x33FFFFFF) else Color(0x1A000000)
+    val stroke: Color get() = Color(palette.stroke)
     /** 卡片描边：比控件再淡一档，白底卡片上是一条若隐若现的墨线 */
-    val cardEdge: Color get() = if (dark) Color(0x24FFFFFF) else Color(0x12000000)
+    val cardEdge: Color get() = Color(palette.cardEdge)
 
     /** 卡片/面板的统一投影色：只做柔和落影，不做四面泛光（泛光就是之前那圈怪阴影） */
-    val Shadow: Color get() = if (solid) {
-        if (dark) Color(0x1A000000) else Color(0x0D000000)
-    } else if (dark) {
-        Color(0x40000000)
-    } else {
-        Color(0x12000000)
-    }
+    val Shadow: Color get() = if (solid) Color(palette.shadowSolid) else Color(palette.shadow)
 
     val panelFill: Brush get() = if (solid) {
         // Miuix 面板：不透明实底 + 一条极淡描边，不再靠半透明染色撑层次
         SolidColor(card)
-    } else if (dark) {
-        Brush.verticalGradient(listOf(Color(0x1FFFFFFF), Color(0x14FFFFFF), Color(0x0DFFFFFF)))
     } else {
-        Brush.verticalGradient(listOf(Color(0xE6FFFFFF), Color(0xCCFFFFFF), Color(0xB3FFFFFF)))
+        palette.panelFill.toGlassBrush()
     }
 
     /** 玻璃边缘 */
     val edge: Brush get() = if (solid) {
         SolidColor(cardEdge)
-    } else if (dark) {
-        Brush.verticalGradient(listOf(Color(0x40FFFFFF), Color(0x14FFFFFF), Color(0x0AFFFFFF)))
     } else {
-        Brush.verticalGradient(listOf(Color(0xB3FFFFFF), Color(0x59FFFFFF), Color(0x33FFFFFF)))
+        palette.edge.toGlassBrush()
     }
 
     val highlight: Brush get() = if (solid) {
         // 实底没有上缘高光，留一条透明的空带，布局不用改
         SolidColor(Color.Transparent)
-    } else if (dark) {
-        Brush.horizontalGradient(listOf(Color(0x00FFFFFF), Color(0xB3FFFFFF), Color(0x00FFFFFF)))
     } else {
-        Brush.horizontalGradient(listOf(Color(0x00FFFFFF), Color(0xFFFFFFFF), Color(0x00FFFFFF)))
+        palette.highlight.toGlassBrush(vertical = false)
     }
+
+    /** 悬浮搜索栏的整片玻璃染色 / 内嵌浅底（BrowseScreen 使用） */
+    val FloatBarTint: Brush get() = if (solid) {
+        // Miuix 档：搜索/筛选整板必须是实底，否则列表卡片和标题会透上来盖住筛选文字
+        SolidColor(card)
+    } else {
+        palette.floatBarTint.toGlassBrush()
+    }
+    val FloatInset: Color get() = Color(palette.floatInset)
+    val FloatInsetActive: Color get() = Color(palette.floatInsetActive)
+
+    // ---- 液态玻璃材质（外壳/胶囊表面色与内阴影）----
+    /** 底栏外壳：40% 容器底色，再叠一层可读性压色，避免整块靠高模糊糊成实板 */
+    val NavShellSurface: Color get() = Color(palette.bg1).copy(alpha = 0.40f)
+    val NavShellScrim: Color
+        get() = if (dark) Color.Black.copy(alpha = 0.17f) else Color.White.copy(alpha = 0.17f)
+
+    /** 选中胶囊静置表面：只在静止态画 10% 黑白，不常驻模糊/折射 */
+    val PillIdleSurface: Color
+        get() = if (dark) Color.White.copy(alpha = 0.10f) else Color.Black.copy(alpha = 0.10f)
+
+    /** 悬浮筛选面板降级实底（无 Backdrop 时可读性兜底） */
+    val FloatPanelFallback: Color
+        get() = Color(palette.bg1).copy(alpha = 0.90f)
+    val NavShellFallback: Color
+        get() = Color(palette.bg1).copy(alpha = 0.86f)
+
+    /** 主按钮 / 选中胶囊上的强调色文字与描边 */
+    val OnAccent: Color get() = Color(palette.onAccent)
+    val AccentBorder: Color get() = Color(palette.accentBorder)
+    val ChoiceSolidBg: Color get() = Color(palette.choiceSolidBg)
+    val ChoiceBorder: Color get() = Color(palette.choiceBorder)
+
+    /** 刃口高光 / 厚度暗边的渐变停靠点（LiquidGlass 绘制时再乘 rimAlpha） */
+    val RimStops: List<GlassStop> get() = if (solid) emptyList() else palette.rimStops
+    val DepthStops: List<GlassStop> get() = palette.depthStops
 
     val accent: Brush get() = SolidColor(Blue)
 }
 
-/** 背景：近纯色 + 两层极淡冷光，给玻璃一点折射内容；Miuix 档是纯色，不要光晕（实底上会显脏） */
+/** 将配置里的渐变停靠点转成 Compose Brush；空列表退化为透明，单项退化为实色。 */
+private fun List<GlassStop>.toGlassBrush(vertical: Boolean = true): Brush {
+    val clean = sortedBy { it.at }
+    if (clean.isEmpty()) return SolidColor(Color.Transparent)
+    if (clean.size == 1) return SolidColor(Color(clean[0].color))
+    val pairs = clean.map { stop ->
+        stop.at.coerceIn(0f, 1f) to Color(stop.color)
+    }.toTypedArray()
+    return if (vertical) Brush.verticalGradient(*pairs) else Brush.horizontalGradient(*pairs)
+}
+
+/** 背景：近纯色 + 可配置的多层冷光；Miuix 档是纯色，不要光晕（实底上会显脏） */
 @Composable
 fun GlassBackdrop() {
     if (Glass.solid) {
         Box(Modifier.fillMaxSize().background(Glass.Bg0))
         return
     }
+    val glows = Glass.palette.backdropGlows
     Box(Modifier.fillMaxSize().background(Glass.Bg0)) {
-        Box(
-            Modifier
-                .fillMaxSize()
-                .background(
-                    Brush.radialGradient(
-                        listOf(
-                            Color(if (Glass.dark) 0x1F3482FF else 0x143482FF),
-                            Color(if (Glass.dark) 0x0A3482FF else 0x083482FF),
-                            Color.Transparent,
-                        ),
-                        center = Offset(120f, -80f),
-                        radius = 1100f,
-                    ),
-                ),
-        )
-        Box(
-            Modifier
-                .fillMaxSize()
-                .background(
-                    Brush.radialGradient(
-                        listOf(Color(if (Glass.dark) 0x147C8CFF else 0x0F7C8CFF), Color.Transparent),
-                        center = Offset(900f, 2100f),
-                        radius = 1000f,
-                    ),
-                ),
-        )
+        glows.forEach { glow ->
+            val brush = when {
+                glow.stops.size < 2 -> SolidColor(Color(glow.stops.firstOrNull()?.color ?: 0L))
+                else -> Brush.radialGradient(
+                    glow.stops.map { Color(it.color) },
+                    center = Offset(glow.centerX, glow.centerY),
+                    radius = glow.radius,
+                )
+            }
+            Box(Modifier.fillMaxSize().background(brush))
+        }
     }
 }
 
@@ -363,7 +379,7 @@ fun GlassButton(
                 when {
                     !enabled -> Glass.stroke
                     danger -> Glass.Danger.copy(alpha = 0.55f)
-                    primary -> Color(0x33FFFFFF)
+                    primary -> Glass.AccentBorder
                     else -> Glass.stroke
                 },
                 shape,
@@ -377,7 +393,7 @@ fun GlassButton(
             text,
             color = when {
                 !enabled -> Glass.InkFaint
-                danger && solidFill -> Color.White
+                danger && solidFill -> Glass.OnAccent
                 danger -> Glass.Danger
                 else -> Glass.Ink
             },
@@ -423,13 +439,13 @@ fun GlassChoiceChip(
             .background(
                 when {
                     selected -> SolidColor(Glass.Blue)
-                    solid -> SolidColor(if (Glass.dark) Color(0xF2141619) else Color(0xF2FFFFFF))
+                    solid -> SolidColor(Glass.ChoiceSolidBg)
                     else -> Glass.glassTint
                 }
             )
             .border(
                 1.dp,
-                if (selected) Color(0x33FFFFFF) else (if (Glass.dark) Color(0x2EFFFFFF) else Color(0x33000000)),
+                if (selected) Glass.AccentBorder else Glass.ChoiceBorder,
                 shape,
             )
             .clickable(onClick = onClick)
@@ -439,7 +455,7 @@ fun GlassChoiceChip(
     ) {
         Text(
             text,
-            color = if (selected) Color.White else Glass.InkDim,
+            color = if (selected) Glass.OnAccent else Glass.InkDim,
             // 紧凑模式字号降到 12sp：筛选条必须一行放得下 5 个 chip（带计数也不折行）
             fontSize = if (dense) 12.sp else 13.sp,
             fontWeight = FontWeight.SemiBold,
@@ -520,6 +536,52 @@ fun NavGlyph(kind: Int, tint: Color, modifier: Modifier = Modifier) {
     }
 }
 
+/** 底栏液态玻璃外壳：抽成独立 composable，按压动画重组时参数不变可跳过重组，
+ *  避免每帧重建 DrawBackdrop 的 RenderEffect。 */
+@Composable
+private fun GlassNavShell(
+    modifier: Modifier,
+    barH: Dp,
+    backdrop: Backdrop?,
+    solid: Boolean,
+    navFx: GlassEffectConfig,
+    navBlurPx: Float,
+    navRefract: Float,
+) {
+    // 液态玻璃外壳：低模糊 + 24dp 级折射 + 40% 表面染色 + 单层刃口
+    LiquidGlass(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(barH),
+        radius = 30.dp,
+        backdrop = backdrop,
+        blurPx = navBlurPx,
+        shadowDp = navFx.shadowRadiusDp.dp,
+        shadowLayers = navFx.shadowLayers,
+        depth = navFx.shadowDepth,
+        // Miuix 档用实底；玻璃档的 onDrawSurface 走底栏表面色
+        tint = if (solid) SolidColor(Glass.NavFill) else null,
+        // Miuix 档在 LiquidGlass 入口直接返回，这两个表面 lambda 不会参与绘制
+        surface = {
+            drawRect(Glass.NavShellSurface)
+            drawRect(Glass.NavShellScrim)
+        },
+        fallbackSurface = {
+            drawRect(Glass.NavShellFallback)
+            drawRect(Glass.NavShellScrim)
+        },
+        rimLayers = navFx.rimLayers,
+        rimAlpha = navFx.rimAlpha,
+        rimWidthDp = navFx.rimWidthDp,
+        rimWidthScale = navFx.rimWidthScale,
+        depthWidthScale = navFx.depthWidthScale,
+        tintLayers = navFx.tintLayers,
+        refract = navRefract,
+        chroma = if (navFx.refractEnabled) navFx.chroma else 0f,
+        refractBand = navFx.refractBandDp.dp,
+    ) {}
+}
+
 /** 底部导航：悬浮玻璃胶囊 + 随选中项滑动的药丸 + 按下/拖动的“水滴跟手”反馈（参考 IT 之家） */
 @Composable
 fun GlassNavBar(
@@ -528,8 +590,8 @@ fun GlassNavBar(
     items: List<Pair<String, String>>,
     /** 页面横向滑动时的连续位置（currentPage + offsetFraction），药丸跟着手指走 */
     progress: Float = -1f,
-    /** 底下的内容被录进这一层：底栏把它局部放大 + 模糊后裁进胶囊，就是透镜折射 */
-    lensLayer: GraphicsLayer? = null,
+    /** 整页内容录成的 Backdrop：底栏把它模糊/折射后裁进胶囊 */
+    backdrop: Backdrop? = null,
     /** 双击同一格：回到该页顶部 */
     onDoubleTap: (Int) -> Unit = {},
 ) {
@@ -538,12 +600,20 @@ fun GlassNavBar(
     val padV = 8.dp
     val gap = 6.dp
     val barH = 62.dp
-    // 胶囊在窗口里的绝对位置：折射层要把整屏内容平移过来才画得对
+    // 胶囊在窗口里的绝对位置：手势命中换算要用
     var barOrigin by remember { mutableStateOf<Offset?>(null) }
-    // 药丸在窗口里的绝对位置：药丸内部那层“水滴透镜”要靠它对齐
-    var pillOrigin by remember { mutableStateOf<Offset?>(null) }
-    // 底栏（玻璃 + 图标 + 文字）整体录成的层：胶囊镜片采样的底层就是导航栏本身
-    val navLayer = androidx.compose.ui.graphics.rememberGraphicsLayer()
+    // 稳定 Modifier：按压动画每帧重组时 GlassNavShell 能直接跳过重组。
+    val barShellModifier = remember {
+        Modifier.onGloballyPositioned { co -> barOrigin = co.positionInRoot() }
+    }
+    // 隐藏捕获：可见底栏始终直接画到屏幕，不再被 layerBackdrop 包住；
+    // 运动胶囊激活时另起一个「不画到屏幕」的隐藏层，把外壳 + 图标/文字录进 contentLayer，
+    // 再由 navBackdrop 重放给胶囊采样。这样按下时可见底栏的绘制路径完全不变，避免闪烁。
+    val navCaptureLayer = rememberGraphicsLayer()
+    val navBackdropDraw: ContentDrawScope.() -> Unit = remember(navCaptureLayer) {
+        { drawLayer(navCaptureLayer) }
+    }
+    val navBackdrop = rememberLayerBackdrop(onDraw = navBackdropDraw)
     // 按住时药丸该停在哪一格（-1 = 没按住）：只用于「松手落到哪一页 + 过格震动」
     var hoverIdx by remember { mutableStateOf(-1) }
     var pressed by remember { mutableStateOf(false) }
@@ -554,7 +624,7 @@ fun GlassNavBar(
     // 横向形变的目标值：拖动时按速度给，松手归零；实际绘制值由弹簧过渡，
     // 以前松手直接把 stretch 置 0，宽度会「啪」一下弹回，这是顿挫感的主要来源之一
     var stretchTarget by remember { mutableStateOf(0f) }
-    // 过格震动的节流时间戳（BiliPai 的做法：同一次拖动里两次 tick 至少隔 50ms，不然是嗡嗡一片）
+    // 过格震动的节流时间戳（同一次拖动里两次 tick 至少隔 50ms，不然是嗡嗡一片）
     var lastTickMs by remember { mutableStateOf(0L) }
     // 四个图标的真实中心（窗口坐标）：命中和药丸都以它为准，不再靠 dp 公式推算
     val iconCx = remember { mutableStateListOf<Float>() }
@@ -582,6 +652,14 @@ fun GlassNavBar(
     val pressMix = maxOf(pressP, dragP)
     val haptic = LocalHapticFeedback.current
     val density = LocalDensity.current
+    val navFx = Glass.config.navBar
+    val pillFx = Glass.config.pill
+    val navBlurPx = if (navFx.blurEnabled) navFx.blurRadiusPx else 0f
+    val navRefract = if (navFx.refractEnabled) with(density) { navFx.refractShiftDp.dp.toPx() } else 0f
+    val navNeedsBackdrop = navFx.samplesBackdrop()
+    // 药丸只有按压/配置开启模糊或折射时才需要录 navBackdrop；
+    // 否则每帧白录一整条底栏（底栏自身已经有一层玻璃绘制）。
+    val pillNeedsBackdrop = !Glass.solid && pillFx.samplesBackdrop()
     // 双击回顶：上一次点按落在哪一格 + 什么时候（同一格 400ms 内两次算双击）
     var lastTapSlot by remember { mutableStateOf(-1) }
     var lastTapMs by remember { mutableStateOf(0L) }
@@ -606,7 +684,7 @@ fun GlassNavBar(
         val pc1 = (pc0 + 1).coerceAtMost(items.size - 1)
         val pcFrac = pc - pc0
         val idleCenterPx = measuredCenter(pc0) * (1f - pcFrac) + measuredCenter(pc1) * pcFrac
-        // 拖拽时药丸跟手指连续走（BiliPai 的做法：位置是连续的槽位小数，不是一格一格跳）；
+        // 拖拽时药丸跟手指连续走（位置是连续的槽位小数，不是一格一格跳）；
         // 松手才落回最近的图标中心，这样既不会顿挫，落点又永远精确在图标上
         val targetCenterPx = dragPx ?: idleCenterPx
         val pagerDriving = dragPx == null && progress >= 0f && !progress.isNaN()
@@ -628,65 +706,112 @@ fun GlassNavBar(
             (measuredCenter(items.size - 1) - measuredCenter(0)) / (items.size - 1)
         } else with(density) { seg.toPx() }
         val cellDp = with(density) { cellPx.toDp() }
-        // Apple HIG《Materials / Liquid Glass》：玻璃是承载控件的功能层，控件本身在玻璃之上；
+        // 液态玻璃材质原则：玻璃是承载控件的功能层，控件本身在玻璃之上；
         // 选中指示器是一枚贴合一格的胶囊，按压只轻微放大（不是长成盖住两格的大珠子）。
         val pillW = cellDp.coerceAtMost(maxWidth - gap * 2)
         val pillH = barH - gap * 2
         val pillX = (pillCenter - pillW / 2).coerceIn(gap, (maxWidth - gap - pillW).coerceAtLeast(gap))
         val pillY = gap
         val shape = RoundedCornerShape(30.dp)
+        val pillOpticalActive = !Glass.solid && pillNeedsBackdrop && pressMix > 0.01f
+        // 就绪判定：隐藏捕获层必须在 draw 阶段真正完成一次 contentLayer.record
+        // 之后才把运动胶囊切出来（isReady），不能只等 withFrameNanos 一帧，
+        // 否则快速点按/首帧仍可能采到未录制的空图层而闪黑。
+        var navCaptureReady by remember(pillOpticalActive) { mutableStateOf(false) }
+        val firstRecording = remember(pillOpticalActive) { CompletableDeferred<Unit>() }
+        val pendingRecording = rememberUpdatedState(firstRecording)
+        LaunchedEffect(pillOpticalActive, firstRecording) {
+            if (pillOpticalActive) {
+                firstRecording.await()
+                navCaptureReady = true
+            }
+        }
+        val pillOpticsVisible = pillOpticalActive && navCaptureReady
+        // 运动态胶囊的按压/拖动形变直接改布局尺寸，不再用 drawBackdrop 的 layerBlock：
+        // Backdrop 2.0.2 的 layerBlock 逆变换按左上角缩放，而 Compose graphicsLayer 默认按中心缩放，
+        // 放大时折射取样会整体偏移；改成尺寸后取样坐标天然与页面/底栏捕获层对齐。
+        val pressScaleX = 1f + 0.05f * pressP + 0.04f * dragP + stretch
+        val pressScaleY = 1f + 0.03f * pressP
+        val opticalW = pillW * pressScaleX
+        val opticalH = pillH * pressScaleY
+        val opticalX = (pillCenter - opticalW / 2f).coerceIn(
+            gap,
+            (maxWidth - gap - opticalW).coerceAtLeast(gap),
+        )
+        val opticalY = gap - (opticalH - pillH) / 2f
 
-        // 三层叠放：底栏玻璃 / 药丸 / 图标层。
-        // 药丸必须独立一层：塞在底栏 content 里会被底栏的 clip 裁掉阴影，
-        // 边缘也只能和底栏共用同一条边界，永远凸不起来。
+        // 三层绘制：
+        // 1) 可见底栏（外壳 + 图标行）永远直接按普通路径画到屏幕，按下时不包 layerBackdrop、
+        //    不改可见层的绘制结构；
+        // 2) 隐藏捕获层只在运动态挂载：把同一份外壳 + 图标行录进 contentLayer，再由
+        //    navBackdrop 重放给胶囊采样，自身不向屏幕画任何像素；
+        // 3) 运动胶囊要等隐藏捕获在 draw 里真正完成一次录制后才切出来，避免首帧采到空层。
+        val drawNavItems: @Composable (Modifier, Boolean) -> Unit = { rowModifier, measureCenters ->
+            Row(
+                modifier = rowModifier,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                items.forEachIndexed { index, (_, label) ->
+                    val active = index == selected
+                    Column(
+                        Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                            .then(
+                                if (measureCenters) {
+                                    // 记下这一格图标的真实中心（窗口坐标），药丸和命中都用它
+                                    Modifier.onGloballyPositioned { co ->
+                                        val c = co.positionInRoot().x + co.size.width / 2f
+                                        // 只在真的变了才写状态：每帧都写会触发无谓的重复布局（抖动风险）
+                                        if (iconCx.size > index) {
+                                            if (kotlin.math.abs(iconCx[index] - c) > 0.5f) iconCx[index] = c
+                                        } else {
+                                            iconCx.add(c)
+                                        }
+                                    }
+                                } else {
+                                    Modifier
+                                },
+                            ),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center,
+                    ) {
+                        NavGlyph(
+                            kind = index,
+                            // 选中药丸是浅灰透明白：浅色主题用深墨字，深色主题用白字，两边都读得清
+                            // 选中用近纯黑/纯白，未选中也压到能一眼看清（之前用 InkDim 在玻璃上发灰）
+                            tint = if (active) Glass.NavIconActive else Glass.NavIconInactive,
+                            modifier = Modifier.size(23.dp),
+                        )
+                        Spacer(Modifier.height(3.dp))
+                        Text(
+                            label,
+                            fontSize = 10.5.sp,
+                            color = if (active) Glass.NavTextActive else Glass.NavTextInactive,
+                            fontWeight = if (active) FontWeight.Bold else FontWeight.SemiBold,
+                        )
+                    }
+                }
+            }
+        }
         Box(
             Modifier
                 .fillMaxWidth()
                 .height(barH),
         ) {
-            // 把「底栏玻璃 + 图标/文字」整体录成一层：胶囊的透镜采样的就是它。
-            // 图标和文字固定在导航栏上、不跟着胶囊动，胶囊只是压在上面的一块玻璃。
-            // Miuix 档没有透镜，整段录屏直接跳过（省一次全条录屏，滚动更稳）
-            val barLayerMod = if (Glass.solid) {
-                Modifier.fillMaxWidth().height(barH)
-            } else {
-                Modifier
-                    .fillMaxWidth()
-                    .height(barH)
-                    .drawWithContent {
-                        navLayer.record { this@drawWithContent.drawContent() }
-                        drawLayer(navLayer)
-                    }
-            }
-            Box(barLayerMod) {
-        // 液态玻璃外壳：真实背景模糊 + 极薄染色 + 刃口高光（结构和 BiliPai 的 liquid glass 一致）
-        LiquidGlass(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(barH)
-                .onGloballyPositioned { barOrigin = it.positionInRoot() },
-            radius = 30.dp,
-            lens = lensLayer,
-            lensScale = 1.18f,
-            blurPx = 48f,
-            shadowDp = 16.dp,
-            depth = true,
-            // Miuix 档要给个底（半透明，别做成不透明条）；玻璃档靠 glassTint 那一层，不传
-            tint = if (Glass.solid) SolidColor(Glass.NavFill) else null,
-            // 手画的厚边/扫光交给法线高光推导，这里只留极淡的壁厚暗示
-            edge = 0f,
-            rimAlpha = 0.30f,
-            // 底栏本身是条扁凸玻璃，常驻一点边缘弯折；单位是像素位移
-            refract = 3.5f,
-            refractZoom = 0.99f,
-            chroma = 0.6f,
-            refractSpec = 0f,
-            refractBand = 16.dp,
-        ) {}
+            // 可见底栏：始终走普通绘制路径，按下/拖动时不改变它的绘制结构。
+            GlassNavShell(
+                modifier = barShellModifier,
+                barH = barH,
+                backdrop = if (navNeedsBackdrop) backdrop else null,
+                solid = Glass.solid,
+                navFx = navFx,
+                navBlurPx = navBlurPx,
+                navRefract = navRefract,
+            )
 
-            // Miuix 档没有透镜，药丸不能盖在图标上（实底会把文字糊掉），
-            // 改成压在图标层「下面」的一枚普通选中底：先画，再画图标行。
             if (Glass.solid) {
+                // Miuix 档没有透镜：实底药丸压在图标层下面，避免遮住文字
                 Box(
                     Modifier
                         .offset(x = pillX, y = pillY)
@@ -695,9 +820,22 @@ fun GlassNavBar(
                         .clip(RoundedCornerShape(pillH / 2))
                         .background(Glass.NavPill),
                 )
+            } else if (!pillOpticsVisible) {
+                // 静止态指示器：只画 10% 黑白表面，不常驻模糊/折射（捕获层就绪前先留着，避免闪）
+                Box(
+                    Modifier
+                        .offset(x = pillX, y = pillY)
+                        .width(pillW)
+                        .height(pillH)
+                        .graphicsLayer {
+                            scaleX = 1f + 0.05f * pressP + 0.04f * dragP + stretch
+                            scaleY = 1f + 0.03f * pressP
+                        }
+                        .clip(RoundedCornerShape(pillH / 2))
+                        .background(Glass.PillIdleSurface),
+                )
             }
-
-            Row(
+            drawNavItems(
                 Modifier
                     .fillMaxSize()
                     .padding(horizontal = gap)
@@ -785,201 +923,146 @@ fun GlassNavBar(
                             }
                         }
                     },
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                items.forEachIndexed { index, (_, label) ->
-                    val active = index == selected
-                    Column(
-                        Modifier
-                            .weight(1f)
-                            .fillMaxHeight()
-                            // 记下这一格图标的真实中心（窗口坐标），药丸和命中都用它
-                            .onGloballyPositioned { co ->
-                                val c = co.positionInRoot().x + co.size.width / 2f
-                                // 只在真的变了才写状态：每帧都写会触发无谓的重复布局（抖动风险）
-                                if (iconCx.size > index) {
-                                    if (kotlin.math.abs(iconCx[index] - c) > 0.5f) iconCx[index] = c
-                                } else {
-                                    iconCx.add(c)
-                                }
-                            },
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.Center,
-                    ) {
-                        NavGlyph(
-                            kind = index,
-                            // 选中药丸是浅灰透明白：浅色主题用深墨字，深色主题用白字，两边都读得清
-                            // 选中用近纯黑/纯白，未选中也压到能一眼看清（之前用 InkDim 在玻璃上发灰）
-                            tint = if (active) (if (Glass.dark) Color.White else Color(0xFF0A0A0C))
-                            else (if (Glass.dark) Color(0xFFC6C9D2) else Color(0xFF33363D)),
-                            modifier = Modifier.size(23.dp),
-                        )
-                        Spacer(Modifier.height(3.dp))
-                        Text(
-                            label,
-                            fontSize = 10.5.sp,
-                            color = if (active) (if (Glass.dark) Color.White else Color(0xFF0A0A0C))
-                            else (if (Glass.dark) Color(0xFFB9BCC6) else Color(0xFF41444C)),
-                            fontWeight = if (active) FontWeight.Bold else FontWeight.SemiBold,
-                        )
-                    }
+                true,
+            )
+            // 隐藏捕获层：不画到屏幕，只把底栏内容录进 navBackdrop。
+            // 图层顺序放在可见底栏之后、运动胶囊之前，胶囊同帧即可采到本帧底栏。
+            if (pillOpticalActive) {
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .height(barH)
+                        // 外层 drawWithContent 在 layerBackdrop 完成录制之后才 complete：
+                        // 这样 isReady 一定对应「contentLayer 和 navBackdrop 都已录好」的一帧。
+                        .drawWithContent {
+                            drawContent()
+                            val pending = pendingRecording.value
+                            if (!pending.isCompleted) pending.complete(Unit)
+                        }
+                        .layerBackdrop(navBackdrop)
+                        .drawWithContent {
+                            val content = this
+                            navCaptureLayer.record {
+                                content.drawContent()
+                            }
+                        },
+                ) {
+                    GlassNavShell(
+                        modifier = Modifier,
+                        barH = barH,
+                        backdrop = if (navNeedsBackdrop) backdrop else null,
+                        solid = Glass.solid,
+                        navFx = navFx,
+                        navBlurPx = navBlurPx,
+                        navRefract = navRefract,
+                    )
+                    drawNavItems(Modifier.fillMaxSize().padding(horizontal = gap), false)
                 }
             }
-            }
-
-            // 药丸：压在整条底栏之上的一块玻璃。它的底层是「导航栏」（玻璃 + 图标 + 文字），
-            // 所以镜片采样的就是 navLayer——折射的是导航栏本身，不是页面背景。
-            // 图标/文字固定在导航栏上，不跟胶囊一起动，胶囊只是盖在上面。
-            // Miuix 档跳过：实底药丸盖上去会把图标和文字糊掉，已在图标层下面画了选中底。
-            if (!Glass.solid) {
-            LiquidGlass(
-                modifier = Modifier
-                    .offset(x = pillX, y = pillY)
-                    .width(pillW)
-                    .height(pillH)
-                    .onGloballyPositioned { pillOrigin = it.positionInRoot() }
-                    .graphicsLayer {
-                        // 按压反馈克制：横向 5%、纵向 3%
-                        scaleX = 1f + 0.05f * pressP + 0.04f * dragP + stretch
-                        scaleY = 1f + 0.03f * pressP
+            // 运动态指示器：按住/拖动时切成双源采样（页面 + 底栏外壳/图标），
+            // 只做透镜 + 色散，不再常驻模糊；松手后回到 10% 黑白表面。
+            if (pillOpticsVisible) {
+                val pillBackdrop = if (backdrop != null) {
+                    rememberCombinedBackdrop(backdrop, navBackdrop)
+                } else {
+                    navBackdrop
+                }
+                val optical = pressMix.coerceIn(0f, 1f)
+                val idleSurface = Glass.PillIdleSurface
+                val pillRefract = if (pillFx.refractEnabled) {
+                    with(density) { pillFx.refractShiftDp.dp.toPx() }
+                } else {
+                    0f
+                }
+                LiquidGlass(
+                    modifier = Modifier
+                        .offset(x = opticalX, y = opticalY)
+                        .width(opticalW)
+                        .height(opticalH),
+                    radius = opticalH / 2,
+                    backdrop = pillBackdrop,
+                    blurPx = if (pillFx.blurEnabled) pillFx.blurRadiusPx else 0f,
+                    surface = {
+                        // 静止态表面本身带 10% alpha（浅色黑 / 深色白）。淡出时必须乘在原 alpha 上，
+                        // 不能直接把 alpha 改成 (1 - optical)：按下起手 optical≈0 时会把 10% 黑变成 100% 黑，
+                        // 整块胶囊在弹簧爬升的几帧里由纯黑渐变成玻璃，真机表现为点击/按住时黑色闪烁。
+                        val idleAlpha = idleSurface.alpha * (1f - optical).coerceIn(0f, 1f)
+                        drawRect(idleSurface.copy(alpha = idleAlpha))
+                        drawRect(Color.Black.copy(alpha = 0.03f * optical))
                     },
-                radius = pillH / 2,
-                lens = navLayer,
-                // 录的层以底栏左上角为原点，胶囊相对它偏移 (pillX, pillY)
-                lensOrigin = Offset(with(density) { pillX.toPx() }, with(density) { pillY.toPx() }),
-                // regular 变体是「模糊 + 提亮保可读性」，不是放大镜
-                lensScale = 1f,
-                blurPx = 0f,
-                tint = Glass.glassPillTint,
-                shadowDp = 8.dp + 4.dp * pressMix,
-                depth = true,
-                glow = pressMix,
-                // 只有一条边缘高光，强度跟着按压走
-                rimAlpha = 0.55f + 0.45f * pressMix,
-                // 边缘微折：带 12dp、位移 6dp，只在最外一圈把背景轻轻折一下
-                refract = with(density) { 6.dp.toPx() } * pressMix,
-                refractZoom = 1f,
-                chroma = 0.5f * pressMix,
-                refractBand = 12.dp,
-            ) {}
+                    fallbackSurface = { drawRect(idleSurface) },
+                    // 运动态胶囊不带外层投影，只用内阴影 + 刃口表现凸起
+                    shadowDp = 0.dp,
+                    shadowLayers = 0,
+                    innerShadow = {
+                        if (optical <= 0.01f) null else InnerShadow(
+                            radius = 8.dp * (pillH.value / 56f).coerceIn(0f, 1f) * optical,
+                            offset = DpOffset.Zero,
+                            color = Color.Black.copy(alpha = 0.15f),
+                            alpha = optical,
+                        )
+                    },
+                    depth = pillFx.shadowDepth,
+                    glow = optical,
+                    rimLayers = pillFx.rimLayers,
+                    rimAlpha = pillFx.rimAlpha * optical,
+                    rimWidthDp = pillFx.rimWidthDp,
+                    rimWidthScale = pillFx.rimWidthScale,
+                    depthWidthScale = pillFx.depthWidthScale,
+                    tintLayers = 1,
+                    refract = pillRefract * optical,
+                    chroma = if (pillFx.refractEnabled) pillFx.chroma else 0f,
+                    refractBand = pillFx.refractBandDp.dp * optical,
+                ) {}
             }
         }
     }
 }
 
 /**
- * 边缘折射着色器。做法参考三处开源实现：
- *  - Kyant0/AndroidLiquidGlass：圆角矩形算内法线，位移沿法线走，而不是以中心做径向缩放
- *  - skydoves/Cloudy：折射、色散、阴影、高光拆成独立可调项
- *  - liquid-glass-js：specular 高光由同一个表面法线推导（而不是手画一条扫光）
+ * 液态玻璃面：通过 Backdrop 取样底层内容 → 模糊 / 折射 / 色散 → 压一层极薄染色 → 绘制刃口与厚度边。
  *
- * 只在 Android 13+ 用；shader 编译失败或旧设备退回「模糊 + 渐变边」。
- */
-private val LENS_AGSL = """
-uniform shader content;
-uniform float2 res;
-uniform float radius;
-uniform float band;
-uniform float shift;
-uniform float chroma;
-uniform float zoom;
-
-half4 main(float2 p) {
-    float2 c = res * 0.5;
-    float2 d = p - c;
-    // 变量名不能叫 half：它是 AGSL 的类型关键字，上一版就是因此编译失败（日志已证实）
-    float2 hh = res * 0.5 - float2(radius, radius);
-    float2 q = abs(d) - hh;
-
-    // 圆角矩形的内法线：角落指向角点，直边指向最近的边。
-    // 位移必须沿法线走（Kyant0/AndroidLiquidGlass 的做法），不能以中心做径向缩放，
-    // 否则就是「整块内容被缩小」，边缘还会和外面撞出一条错位线。
-    float2 nrm = float2(0.0, 0.0);
-    if (q.x > 0.0 || q.y > 0.0) {
-        nrm = normalize(max(q, float2(0.0001, 0.0001)));
-    } else if (q.x > q.y) {
-        if (d.x > 0.0) { nrm = float2(1.0, 0.0); } else { nrm = float2(-1.0, 0.0); }
-    } else {
-        if (d.y > 0.0) { nrm = float2(0.0, 1.0); } else { nrm = float2(0.0, -1.0); }
-    }
-
-    float sdf = length(max(q, float2(0.0, 0.0))) + min(max(q.x, q.y), 0.0) - radius;
-    float inner = max(-sdf, 0.0);
-    float t = inner / max(band, 1.0);
-    float fall = exp(-t * t * 1.9);
-
-    float2 sp = c + d * zoom - nrm * (shift * fall);
-    sp = clamp(sp, float2(0.0, 0.0), res);
-    half4 col = content.eval(sp);
-
-    // 最外圈 3 点平均：位移后的内容与未位移内容相邻处本来就有接缝，先揉开
-    float soft = 1.0 - smoothstep(0.0, 0.28, t);
-    if (soft > 0.02) {
-        float2 tang = normalize(float2(-nrm.y, nrm.x) + float2(0.0001, 0.0001));
-        // 3 点平均只用来吃掉接缝，权重不能大：大了就变成"边缘糊一片"，
-        // 看着像反光/拖影，而不是干净的折射
-        half4 sa = content.eval(clamp(sp + tang * 1.3, float2(0.0, 0.0), res));
-        half4 sb = content.eval(clamp(sp - tang * 1.3, float2(0.0, 0.0), res));
-        col = mix(col, (col + sa + sb) / 3.0, soft * 0.18);
-    }
-
-    // 色散沿法线，方向与位移一致（不同波长折射角不同，方向必然相同）
-    float cb = exp(-t * t * 5.5);
-    if (cb > 0.002 && chroma > 0.0) {
-        float off = chroma * cb;
-        half4 cr = content.eval(clamp(sp - nrm * off, float2(0.0, 0.0), res));
-        half4 cbl = content.eval(clamp(sp + nrm * off, float2(0.0, 0.0), res));
-        col.r = mix(col.r, cr.r, 0.6);
-        col.b = mix(col.b, cbl.b, 0.6);
-    }
-
-    // 这里刻意不加任何白色高光：玻璃的亮部靠表面 tint 和背景本身的亮度体现。
-// 手加 pow(dot(nrm,light)) 出来的白，在深色底上就是一圈白边（之前几版"发光环/像反光"的主因）。
-// spec 参数保留在签名里（底栏/药丸会传 0），但 shader 不再消费它。
-
-    return col;
-}
-""".trimIndent()
-
-/**
- * 液态玻璃面：底下的真实内容先模糊，再压一层极薄染色，最后描一圈刃口高光。
- *
- * 和 BiliPai 的 liquid glass 同一套结构（backdrop blur → tint → rim → 内容），
- * 只是把它的 miuix blur 换成本工程已经在用的 BlurEffect + GraphicsLayer 折射，
- * 这样不引第三方库，Android 12 以下自动退化成「半透明 + 刃口」也不会崩。
- *
- * @param lens 底下的内容图层（页面自己 record 出来的），传了就做真实模糊
- * @param lensScale 折射放大倍率：胶囊 > 底栏 > 面板
+ * 旧版自研的 GraphicsLayer 录屏 + BlurEffect + AGSL 折射已移除：
+ *  - Backdrop 负责 backdrop 录制、坐标换算、clip、模糊与折射（Android 12+ 模糊，Android 13+ 折射 + 色散）；
+ *  - 低版本或系统关闭 RenderEffect 时，Backdrop 的 blur/lens 自动跳过，只画底层原样 + onDrawSurface 里的半透明底；
+ *  - 层数 / 染色次数 / 刃口仍由 GlassEffectConfig 控制；Backdrop 不支持的降采样、放大倍率、
+ *    法线扫光（blurDownsample / lensScale / refractZoom / refractSpec）仅保留在配置模型里，不再参与绘制。
  */
 @Composable
 fun LiquidGlass(
     modifier: Modifier = Modifier,
     radius: Dp = 22.dp,
-    lens: GraphicsLayer? = null,
-    lensScale: Float = 1.06f,
+    /** 传给 Backdrop 的底层内容；为 null 时退回纯色/染色半透明底（首帧、省电模板或 Miuix） */
+    backdrop: Backdrop? = null,
+    /** 按压形变等图层变换；同时传给 drawBackdrop 做逆变换，保证取样坐标跟随 */
+    layerBlock: (GraphicsLayerScope.() -> Unit)? = null,
     blurPx: Float = 46f,
     tint: Brush? = null,
+    /** 自定义表面绘制（外壳/药丸表面）；null 时沿用 tintLayers × tint 渐变 */
+    surface: (DrawScope.() -> Unit)? = null,
+    /** Backdrop 不可用时的降级表面；null 时复用 surface */
+    fallbackSurface: (DrawScope.() -> Unit)? = null,
     shadowDp: Dp = 10.dp,
-    /** 更强的立体感：叠第二层柔影 + 顶部高光带 + 底部暗收边（底栏/药丸这种会浮起来的用） */
+    /** 兼容旧调用：只控制默认的阴影/边缘层数，显式传 shadowLayers / rimLayers 时以显式值为准 */
     depth: Boolean = false,
+    shadowLayers: Int = if (depth) 2 else 1,
+    /** Backdrop 自带的内阴影（运动态胶囊用；不经过 Compose Modifier.shadow 外层） */
+    innerShadow: (() -> InnerShadow?)? = null,
+    rimLayers: Int = if (depth) 2 else 1,
     /** 0~1：边缘被照亮（按下/拖动时手指压住玻璃，刃口和表面光斑一起变亮） */
     glow: Float = 0f,
-    /** 0~1：边缘透镜（凸玻璃的厚边：上缘聚光、下缘折暗、再叠一圈方向性扫光） */
-    edge: Float = 0f,
-    /** 采样图层的原点覆盖：lens 若是「局部坐标」录的层（原点不在窗口 0,0），传它相对自己的偏移 */
-    lensOrigin: Offset? = null,
     /** 边缘弯折：沿边法线的最大位移（px），0 = 不做折射 */
     refract: Float = 0f,
-    /** 中心放大：<1 把采样点往内收（画面变大），1 = 不放大 */
-    refractZoom: Float = 1f,
-    /** 边缘色散像素（R/B 反向偏移），一般 1~3px */
+    /** 边缘色散强度：> 0 时开启 Backdrop 的色散（布尔开关，不再按像素强度调节） */
     chroma: Float = 0f,
-    /** 边缘镜面高光强度（由法线推导，0 = 不要） */
-    refractSpec: Float = 0f,
     /** 边缘扭曲带宽度 */
     refractBand: Dp = 12.dp,
     /** 刃口描边强度倍率：静置的药丸要压到 0.4 左右，否则在深色底上是一圈发光的环 */
     rimAlpha: Float = 1f,
+    rimWidthDp: Float = 1.2f,
+    rimWidthScale: Float = 1.3f,
+    depthWidthScale: Float = 1.4f,
+    tintLayers: Int = 1,
     content: @Composable BoxScope.() -> Unit,
 ) {
     // Miuix 档：不录屏、不模糊、不做折射，直接给一块 Miuix 实底卡片。
@@ -987,11 +1070,13 @@ fun LiquidGlass(
     if (Glass.solid) {
         // 圆角沿用调用点自己给的：底栏 30dp、悬浮栏 22dp 这些都是版式的一部分，
         // 统一压到 16dp 会把底栏压成直角片，反而不像 Miuix。
+        // 这里必须忽略调用方传入的 tint：玻璃档调用点常传半透明渐变/半透明 navFill，
+        // 在 Miuix 档沿用它会让底栏和筛选面板透出下方卡片文字，直接读不清。
         val s = RoundedCornerShape(radius)
         Box(
             modifier
                 .clip(s)
-                .background(tint ?: SolidColor(Glass.card))
+                .background(SolidColor(Glass.card))
                 .border(1.dp, Glass.cardEdge, s),
         ) {
             content()
@@ -1000,130 +1085,161 @@ fun LiquidGlass(
     }
     val shape = RoundedCornerShape(radius)
     val density = LocalDensity.current
-    var origin by remember { mutableStateOf(Offset.Zero) }
-    Box(
-        modifier
-            .onGloballyPositioned { co ->
-                val p = co.positionInRoot()
-                if (kotlin.math.abs(p.x - origin.x) > 0.5f || kotlin.math.abs(p.y - origin.y) > 0.5f) origin = p
-            }
-            // 近影：贴边、颜色略深，负责把玻璃“压”在内容上（层次感的底子）
-            .shadow(
-                shadowDp,
-                shape,
-                clip = false,
-                ambientColor = Color.Transparent,
-                spotColor = Glass.NavShadow,
+    val bandPx = with(density) { refractBand.toPx() }
+    val radiusPx = with(density) { radius.toPx() }
+    val tintBrush = tint ?: Glass.glassTint
+    val drawSurface: DrawScope.() -> Unit = surface ?: {
+        repeat(tintLayers.coerceIn(1, 4)) { drawRect(tintBrush) }
+    }
+    val drawFallback: DrawScope.() -> Unit = fallbackSurface ?: drawSurface
+    val layers = shadowLayers.coerceIn(0, 4)
+    var shadowMod = modifier
+    for (i in 0 until layers) {
+        // i=0 贴边近影；i>=1 逐层放大、减淡，制造离地高度
+        val layerRadius = if (i == 0) shadowDp else shadowDp * (i + 1f)
+        shadowMod = shadowMod.shadow(
+            layerRadius,
+            shape,
+            clip = false,
+            ambientColor = if (i == 0) Color.Transparent else Glass.NavShadow.copy(alpha = (0.28f / i).coerceIn(0f, 1f)),
+            spotColor = if (i == 0) Glass.NavShadow else Color.Transparent,
+        )
+    }
+    // 走 Backdrop 路径时用库自带的 Shadow/InnerShadow 节点画阴影：
+    // 不再用 Compose Modifier.shadow 包住带 RenderEffect 的 Backdrop 层，
+    // 避免外层 RenderNode 投影与内部缩放/着色器层叠在一起产生黑块。
+    val backdropShadow: (() -> Shadow?)? = if (layers > 0 && shadowDp > 0.dp) {
+        {
+            val r = shadowDp * layers.toFloat()
+            Shadow(
+                radius = r,
+                offset = DpOffset(0.dp, r / 6f),
+                color = Glass.NavShadow,
+                alpha = 1f,
             )
-            // 远影：更大更淡，制造离地高度（只叠一层的话看着像贴纸，不像浮起来的玻璃）
-            .then(
-                if (depth) Modifier.shadow(
-                    shadowDp * 2.0f,
-                    shape,
-                    clip = false,
-                    ambientColor = Glass.NavShadow.copy(alpha = 0.28f),
-                    spotColor = Color.Transparent,
-                ) else Modifier,
-            )
-            .clip(shape)
-            .drawWithContent {
-                drawContent()
-                val w = with(density) { 1.2.dp.toPx() }
-                val r = with(density) { radius.toPx() }
-                val cr = CornerRadius(r)
-                // 玻璃的边界不靠"描边"表达。手绘的刃口/扫光/亮斑不管怎么调，只要闭合一圈就是发光环，
-                // 这也是 iOS / Kyant Backdrop 那套里根本没有 rim 的原因：只有 lens 的弯折 + 厚度暗示。
-                //
-                // 这里只画两样东西：
-                //  1) 内侧一圈极窄的暗边（玻璃边缘把光折走，是一道暗线而不是亮线）——「有厚度」的唯一线索
-                //  2) 顶面极淡的提亮（光从上表面进来），只在大面积玻璃上有意义，静置几乎看不见
-                // 柔白边：参考图里玻璃珠的边界是一圈亮边（顶部最亮、两侧稍弱、底部回一点），
-                // 加得很轻——它只是"边缘被光照到"，厚度和弯折仍然由 lens 负责
-                if (rimAlpha > 0.01f) drawRoundRect(
-                    brush = Brush.verticalGradient(
-                        0f to Color.White.copy(alpha = 0.72f * rimAlpha),
-                        0.38f to Color.White.copy(alpha = 0.28f * rimAlpha),
-                        0.72f to Color.White.copy(alpha = 0.22f * rimAlpha),
-                        1f to Color.White.copy(alpha = 0.52f * rimAlpha),
-                    ),
+        }
+    } else null
+    val rimDraw: DrawScope.() -> Unit = {
+        val w = with(density) { rimWidthDp.dp.toPx() }
+        // 边缘层数可配：0 全关，1 刃口高光，2 再叠内侧厚度暗边，3 再叠一层内缘反光（用 glassRim 色带）。
+        val edgeLayers = rimLayers.coerceIn(0, 3)
+        if (edgeLayers >= 1 && rimAlpha > 0.01f) {
+            val rimStops = Glass.RimStops
+            if (rimStops.isNotEmpty()) {
+                val pairs = rimStops.sortedBy { it.at }.map { st ->
+                    val c = Color(st.color)
+                    st.at.coerceIn(0f, 1f) to c.copy(alpha = (c.alpha * rimAlpha).coerceIn(0f, 1f))
+                }.toTypedArray()
+                val rimBrush = if (pairs.size == 1) SolidColor(pairs[0].second) else Brush.verticalGradient(*pairs)
+                drawRoundRect(
+                    brush = rimBrush,
                     topLeft = Offset(w / 2f, w / 2f),
                     size = Size(size.width - w, size.height - w),
-                    cornerRadius = CornerRadius((r - w / 2f).coerceAtLeast(0f)),
-                    style = Stroke(width = w * 1.3f),
-                )
-                if (depth) drawRoundRect(
-                    brush = Brush.verticalGradient(
-                        0f to Color.White.copy(alpha = if (Glass.dark) 0.020f else 0.10f),
-                        0.30f to Color.Transparent,
-                        0.72f to Color.Transparent,
-                        1f to Color.Black.copy(alpha = if (Glass.dark) 0.22f else 0.12f),
-                    ),
-                    topLeft = Offset(w, w),
-                    size = Size(size.width - w * 2f, size.height - w * 2f),
-                    cornerRadius = CornerRadius((r - w).coerceAtLeast(0f)),
-                    style = Stroke(width = w * 1.4f),
-                )
-            },
-    ) {
-        if (lens != null && android.os.Build.VERSION.SDK_INT >= 31) {
-            val lensShader = if (refract > 0f && android.os.Build.VERSION.SDK_INT >= 33) {
-                remember {
-                    runCatching { android.graphics.RuntimeShader(LENS_AGSL) }
-                        .onFailure { android.util.Log.e("LiquidGlass", "AGSL 编译失败", it) }
-                        .getOrNull()
-                }
-            } else null
-            val radiusPx = with(density) { radius.toPx() }
-            val bandPx = with(density) { refractBand.toPx() }
-            // 两层嵌套，而不是 createChainEffect：
-            // 外层（着色器）的 "content" 绑定的是自己的子节点，所以必须真的有一个子节点在画东西。
-            // 以前模糊和着色器挂在同一层、内容只有 drawBehind，链式效果拿不到输入，整块直接画空
-            // ——表现就是「边缘透镜完全没生效」。
-            Box(
-                Modifier
-                    .matchParentSize()
-                    .graphicsLayer {
-                        val sh = lensShader
-                        var fx: androidx.compose.ui.graphics.RenderEffect? = null
-                        if (sh != null && size.width > 0f && size.height > 0f) {
-                            fx = runCatching {
-                                sh.setFloatUniform("res", size.width, size.height)
-                                sh.setFloatUniform("radius", radiusPx)
-                                sh.setFloatUniform("band", bandPx)
-                                sh.setFloatUniform("shift", refract)
-                                sh.setFloatUniform("zoom", refractZoom)
-                                sh.setFloatUniform("chroma", chroma)
-                                android.graphics.RenderEffect
-                                    .createRuntimeShaderEffect(sh, "content")
-                                    .asComposeRenderEffect()
-                            }.onFailure {
-                                android.util.Log.e("LiquidGlass", "边缘折射 effect 创建失败", it)
-                            }.getOrNull()
-                        }
-                        renderEffect = fx
-                    },
-            ) {
-                Box(
-                    Modifier
-                        .matchParentSize()
-                        .graphicsLayer {
-                            renderEffect = if (blurPx > 0.5f) BlurEffect(blurPx, blurPx, TileMode.Clamp) else null
-                        }
-                        .drawBehind {
-                            val o = lensOrigin ?: origin
-                            val s = lensScale
-                            val t = drawContext.transform
-                            t.translate(
-                                size.width / 2f - s * (o.x + size.width / 2f),
-                                size.height / 2f - s * (o.y + size.height / 2f),
-                            )
-                            t.scale(s, s, Offset(0f, 0f))
-                            drawLayer(lens)
-                        },
+                    cornerRadius = CornerRadius((radiusPx - w / 2f).coerceAtLeast(0f)),
+                    style = Stroke(width = w * rimWidthScale),
                 )
             }
         }
-        Box(Modifier.matchParentSize().background(tint ?: Glass.glassTint))
+        if (edgeLayers >= 2) {
+            val depthStops = Glass.DepthStops
+            if (depthStops.isNotEmpty()) {
+                val pairs = depthStops.sortedBy { it.at }.map { st ->
+                    st.at.coerceIn(0f, 1f) to Color(st.color)
+                }.toTypedArray()
+                val depthBrush = if (pairs.size == 1) SolidColor(pairs[0].second) else Brush.verticalGradient(*pairs)
+                drawRoundRect(
+                    brush = depthBrush,
+                    topLeft = Offset(w, w),
+                    size = Size(size.width - w * 2f, size.height - w * 2f),
+                    cornerRadius = CornerRadius((radiusPx - w).coerceAtLeast(0f)),
+                    style = Stroke(width = w * depthWidthScale),
+                )
+            }
+        }
+        if (edgeLayers >= 3 && rimAlpha > 0.01f) {
+            val innerStops = Glass.palette.glassRim.sortedBy { it.at }
+            if (innerStops.isNotEmpty()) {
+                val pairs = innerStops.map { st ->
+                    val c = Color(st.color)
+                    st.at.coerceIn(0f, 1f) to c.copy(alpha = (c.alpha * rimAlpha).coerceIn(0f, 1f))
+                }.toTypedArray()
+                val innerBrush = if (pairs.size == 1) SolidColor(pairs[0].second) else Brush.verticalGradient(*pairs)
+                val inset = w * 1.65f
+                val innerW = (size.width - inset * 2f).coerceAtLeast(0f)
+                val innerH = (size.height - inset * 2f).coerceAtLeast(0f)
+                if (innerW > 0f && innerH > 0f) {
+                    drawRoundRect(
+                        brush = innerBrush,
+                        topLeft = Offset(inset, inset),
+                        size = Size(innerW, innerH),
+                        cornerRadius = CornerRadius((radiusPx - inset).coerceAtLeast(0f)),
+                        style = Stroke(width = w * 0.9f),
+                    )
+                }
+            }
+        }
+    }
+    if (backdrop == null) {
+        // 还没有 Backdrop（首帧/未挂载/省电模板）：退回降级表面，刃口照常绘制，避免省电档变成一块死板。
+        Box(
+            shadowMod
+                .then(if (layerBlock != null) Modifier.graphicsLayer(layerBlock) else Modifier)
+                .clip(shape)
+                .drawBehind { drawFallback() }
+                .drawWithContent {
+                    drawContent()
+                    rimDraw()
+                },
+        ) {
+            content()
+        }
+        return
+    }
+    Box(
+        modifier.drawBackdrop(
+            backdrop = backdrop,
+            shape = { shape },
+            effects = {
+                vibrancy()
+                if (blurPx > 0.5f) blur(blurPx)
+                if (refract > 0.01f && bandPx > 0.01f) {
+                    // Backdrop 2.0.2 的 lens() 会先把已有 padding 扣掉 refractionHeight，
+                    // 再把扣减后的值写进 shader 的 offset（同时决定扩展后的采样层尺寸）。
+                    // 必须在 lens 之前把 padding 垫到「目标值 + refractionHeight」，
+                    // 这样 lens 扣完正好是目标值，shader 的 offset 与扩展层完全一致；
+                    // 在 lens 之后再补 padding 会导致折射形状留在左上角、边缘采样越界，
+                    // 真机上表现为胶囊发黑、折射层错位。
+                    val target = ceil(
+                        maxOf(
+                            padding,
+                            refract,
+                            if (blurPx > 0.5f) blurPx else 0f,
+                        ),
+                    ).coerceAtLeast(1f)
+                    padding = target + bandPx
+                    lens(
+                        refractionHeight = bandPx,
+                        refractionAmount = refract,
+                        depthEffect = depth,
+                        chromaticAberration = chroma > 0.01f,
+                    )
+                }
+            },
+            layerBlock = layerBlock,
+            // 刃口由 onDrawFront 手绘；阴影走库自带的 Shadow/InnerShadow 节点
+            highlight = null,
+            shadow = backdropShadow,
+            innerShadow = innerShadow,
+            onDrawSurface = {
+                drawSurface()
+                // Android 12 以下没有 RenderEffect：Backdrop 会原样画底层内容，补一层不透明底保证可读性
+                if (android.os.Build.VERSION.SDK_INT < 31) {
+                    drawRect(Glass.Bg0.copy(alpha = 0.55f))
+                }
+            },
+            onDrawFront = rimDraw,
+        ),
+    ) {
         content()
     }
 }

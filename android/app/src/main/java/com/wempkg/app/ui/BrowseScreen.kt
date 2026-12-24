@@ -1,5 +1,6 @@
 package com.wempkg.app.ui
 
+import android.graphics.drawable.Animatable
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Canvas
@@ -90,6 +91,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -98,6 +100,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
+import coil.compose.AsyncImagePainter
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.isActive
@@ -708,6 +711,15 @@ fun BrowseScreen() {
     }
 
     val gridState = rememberLazyGridState()
+    // 可视区内的工坊条目 id：只有这些缩略图播放动图，滑出可视区（包括预取但未露出的项）暂停，
+    // 避免玻璃背后一堆 GIF/WebP 持续动画导致每帧整屏重录。
+    val visibleGridIds by remember(gridState) {
+        derivedStateOf {
+            gridState.layoutInfo.visibleItemsInfo.asSequence()
+                .mapNotNull { it.key as? String }
+                .toSet()
+        }
+    }
     // 底栏双击本页：回到顶部
     // 这里 key 是自增计数：动画过程中 key 不会再变，Rolling 动画不会被重组打断
     LaunchedEffect(GlassBridge.scrollTopTick) {
@@ -874,6 +886,7 @@ fun BrowseScreen() {
                         items(items, key = { it.id }) { item ->
                             ShopCard(
                                 item = item,
+                                animate = item.id in visibleGridIds,
                                 picked = item.id in pickedItems,
                                 // 有选中了就是多选态：单击卡片 = 勾选/取消，不再进详情
                                 selectMode = pickedItems.isNotEmpty(),
@@ -1104,6 +1117,8 @@ internal fun WorkshopFloatBar() {
         BrowseStore.changedTick++
     }
     val context = LocalContext.current
+    val density = LocalDensity.current
+    val fx = Glass.config.floatBar
     val scope = rememberCoroutineScope()
     val focus = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
@@ -1199,19 +1214,23 @@ internal fun WorkshopFloatBar() {
             .fillMaxWidth()
             .padding(horizontal = 12.dp, vertical = 6.dp),
         radius = FloatBarRadius,
-        lens = GlassBridge.contentLens,
-        lensScale = 1.18f,
-        blurPx = 48f,
-        shadowDp = 16.dp,
-        depth = true,
-        edge = 0f,
-        rimAlpha = 0.30f,
-        refract = 3.5f,
-        refractZoom = 0.99f,
-        chroma = 0.6f,
-        refractSpec = 0f,
-        refractBand = 16.dp,
+        backdrop = if (fx.samplesBackdrop()) GlassBridge.contentBackdrop else null,
+        blurPx = if (fx.blurEnabled) fx.blurRadiusPx else 0f,
+        shadowDp = fx.shadowRadiusDp.dp,
+        shadowLayers = fx.shadowLayers,
+        depth = fx.shadowDepth,
+        rimLayers = fx.rimLayers,
+        rimAlpha = fx.rimAlpha,
+        rimWidthDp = fx.rimWidthDp,
+        rimWidthScale = fx.rimWidthScale,
+        depthWidthScale = fx.depthWidthScale,
+        tintLayers = fx.tintLayers,
+        refract = if (fx.refractEnabled) with(density) { fx.refractShiftDp.dp.toPx() } else 0f,
+        chroma = if (fx.refractEnabled) fx.chroma else 0f,
+        refractBand = fx.refractBandDp.dp,
         tint = FloatBarTint,
+        // 无 Backdrop（省电模板/首帧）时退回实底，避免筛选面板只剩一层很薄的透明底
+        fallbackSurface = { drawRect(Glass.FloatPanelFallback) },
     ) {
         Column(
             Modifier
@@ -1392,15 +1411,11 @@ internal fun WorkshopFloatBar() {
 }
 
 /** 悬浮层整片玻璃：扣着底栏那张配方（同样从薄到厚的白/黑渐变），只是整体再实半档，压在卡面上的字才立得住 */
-private val FloatBarTint: Brush get() = if (Glass.dark) {
-    Brush.verticalGradient(listOf(Color(0xCC16181C), Color(0xBE121418), Color(0xB00F1114)))
-} else {
-    Brush.verticalGradient(listOf(Color(0xE6FFFFFF), Color(0xD8FFFFFF), Color(0xC8F7F8FA)))
-}
+private val FloatBarTint: Brush get() = Glass.FloatBarTint
 
 /** 玻璃板里的内嵌浅底：输入框、筛选键共用一个凹陷层级 */
-private val FloatInset: Color get() = if (Glass.dark) Color(0x1AFFFFFF) else Color(0x0D000000)
-private val FloatInsetActive: Color get() = if (Glass.dark) Color(0x333482FF) else Color(0x243482FF)
+private val FloatInset: Color get() = Glass.FloatInset
+private val FloatInsetActive: Color get() = Glass.FloatInsetActive
 
 /** 玻璃板圆角与输入行高度：圆角直接取底栏的 30dp，输入行跟底栏图标格同高 */
 private val FloatBarRadius = 30.dp
@@ -1823,6 +1838,7 @@ private fun FilterPanel(
 @Composable
 private fun ShopCard(
     item: ShopItem,
+    animate: Boolean,
     picked: Boolean,
     selectMode: Boolean,
     onLongPress: () -> Unit,
@@ -1841,10 +1857,21 @@ private fun ShopCard(
             ),
     ) {
         Box {
+            var thumbState by remember(item.preview) {
+                mutableStateOf<AsyncImagePainter.State>(AsyncImagePainter.State.Empty)
+            }
+            LaunchedEffect(animate, thumbState) {
+                val drawable = (thumbState as? AsyncImagePainter.State.Success)?.result?.drawable
+                val animatable = drawable as? Animatable ?: return@LaunchedEffect
+                if (animate) animatable.start() else animatable.stop()
+            }
             AsyncImage(
                 model = item.preview,
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
+                onLoading = { thumbState = it },
+                onSuccess = { thumbState = it },
+                onError = { thumbState = it },
                 modifier = Modifier
                     .fillMaxWidth()
                     .aspectRatio(16f / 10f)

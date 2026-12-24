@@ -145,6 +145,12 @@ fun SettingsScreen(
     var saveHistory by remember { mutableStateOf(BrowseHistory.enabled(context)) }
     var confirmDiagExport by remember { mutableStateOf(false) }
     var confirmExit by remember { mutableStateOf(false) }
+    // 液态玻璃配置：只读写本地 SP，不走网络下发
+    var glassOpen by remember { mutableStateOf(false) }
+    var glassText by remember { mutableStateOf("") }
+    var glassMsg by remember { mutableStateOf<String?>(null) }
+    var glassCustom by remember { mutableStateOf(GlassConfigStore.hasLocal(context)) }
+    var glassPreset by remember { mutableStateOf(GlassConfigStore.currentPreset(context)) }
     LaunchedEffect(Unit) { logSize = Native.get()?.logStats() ?: "—" }
     // 各面板自己的提示：之前都塞进 hint，导致「输出目录已改」跑到 Steam 账号卡片里
     var dirMsg by remember { mutableStateOf<String?>(null) }
@@ -420,6 +426,37 @@ fun SettingsScreen(
                     ),
                     onSelect = { onLang(it == "en") },
                 )
+                SettingsRowDivider()
+                // 玻璃效果档位只对玻璃主题生效：Miuix 主题不采样背景、不做透镜，选项隐藏避免误以为可调
+                if (uiStyle != "miuix") {
+                    SettingSelectRow(
+                        label = t("玻璃效果","Glass effect"),
+                        value = glassPreset?.let { presetLabel(it) } ?: t("自定义","Custom"),
+                        selected = glassPreset?.key ?: "",
+                        options = listOf(
+                            GlassPreset.FULL.key to presetLabel(GlassPreset.FULL),
+                            GlassPreset.BALANCED.key to presetLabel(GlassPreset.BALANCED),
+                            GlassPreset.SAVER.key to presetLabel(GlassPreset.SAVER),
+                        ),
+                        onSelect = { key ->
+                            val preset = GlassPreset.fromKey(key)
+                            GlassConfigStore.applyPreset(context, preset)
+                            glassPreset = preset
+                            glassCustom = false
+                            glassText = GlassConfigStore.current().toJson().toString(2)
+                            glassMsg = null
+                        },
+                    )
+                    SettingsRowDivider()
+                }
+                SettingRow(
+                    t("玻璃配置","Glass config"),
+                    if (glassCustom) t("本地自定义","Local custom") else t("使用模板","Using preset"),
+                ) {
+                    glassText = GlassConfigStore.current().toJson().toString(2)
+                    glassMsg = null
+                    glassOpen = true
+                }
             }
 
             SettingsCard(t("隐私","Privacy")) {
@@ -1396,6 +1433,65 @@ fun SettingsScreen(
         )
     }
 
+    if (glassOpen) {
+        AlertDialog(
+            onDismissRequest = { glassOpen = false },
+            containerColor = Glass.cardHigh,
+            title = { Text(t("玻璃配置","Glass config"), color = Glass.Ink) },
+            text = {
+                Column {
+                    Text(
+                        t(
+                            "编辑 JSON 后保存为本地自定义并立即生效（会覆盖上方模板）；只写需要覆盖的字段即可（参考仓库 glass-config.example.json）。",
+                            "Saving JSON applies a local custom config immediately and overrides the preset above; only overridden fields are required.",
+                        ),
+                        color = Glass.InkDim, fontSize = 12.sp,
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    GlassInput(
+                        value = glassText,
+                        onValueChange = { glassText = it },
+                        placeholder = "{}",
+                        singleLine = false,
+                        minHeight = 180.dp,
+                        modifier = Modifier.fillMaxWidth().heightIn(max = 280.dp),
+                    )
+                    glassMsg?.let {
+                        Spacer(Modifier.height(6.dp))
+                        Text(it, color = Glass.Danger, fontSize = 11.sp)
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    if (GlassConfigStore.applyLocalJson(context, glassText)) {
+                        glassCustom = true
+                        glassPreset = null
+                        glassMsg = null
+                        glassOpen = false
+                        Toast.makeText(context, t("玻璃配置已保存","Glass config saved"), Toast.LENGTH_SHORT).show()
+                    } else {
+                        glassMsg = t("JSON 格式无效，检查括号/引号/逗号","Invalid JSON — check brackets, quotes and commas")
+                    }
+                }) { Text(t("保存","Save"), color = Glass.Blue) }
+            },
+            dismissButton = {
+                Row {
+                    TextButton(onClick = {
+                        GlassConfigStore.resetLocal(context)
+                        glassCustom = false
+                        glassPreset = GlassConfigStore.currentPreset(context)
+                        glassText = GlassConfigStore.current().toJson().toString(2)
+                        glassMsg = t("已恢复默认，可继续编辑或关闭","Reset to defaults")
+                    }) { Text(t("恢复默认","Reset"), color = Glass.InkDim) }
+                    TextButton(onClick = { glassOpen = false }) {
+                        Text(t("取消","Cancel"), color = Glass.InkDim)
+                    }
+                }
+            },
+        )
+    }
+
     if (confirmExit) {
         AlertDialog(
             onDismissRequest = { confirmExit = false },
@@ -1555,6 +1651,12 @@ private fun SettingRow(
             )
         }
     }
+}
+
+private fun presetLabel(preset: GlassPreset): String = when (preset) {
+    GlassPreset.FULL -> t("完整","Full")
+    GlassPreset.BALANCED -> t("均衡","Balanced")
+    GlassPreset.SAVER -> t("省电","Saver")
 }
 
 @Composable

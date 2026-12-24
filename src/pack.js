@@ -22,6 +22,7 @@ const shadercompat = require('./shadercompat');
 const convertplan = require('./convertplan');
 const { writeJsonAtomic } = require('./atomic-file');
 const { config, ensureDirs, tempDir } = require('./config');
+const activeMarker = require('./active-marker');
 const { relPath, walkFiles } = require('./fsutil');
 const fsutil = require('./fsutil');
 
@@ -917,6 +918,7 @@ async function packFromItemDir(itemDir, opts = {}) {
   // 续转需要一个稳定的工作目录：临时目录一删，断点就没了
   const workDir = opts.workDir || (opts.resume ? stableWorkDir(id) : tempDir('pack'));
   const isTempWork = !opts.workDir && !opts.resume;
+  const workMark = activeMarker.start(workDir);
   if (opts.resume) {
     const stampFile = path.join(workDir, 'source-stamp.json');
     const stamp = sourceStamp(itemDir);
@@ -1073,6 +1075,8 @@ async function packFromItemDir(itemDir, opts = {}) {
       try { fs.rmSync(workDir, { recursive: true, force: true }); } catch { /* ignore */ }
     }
     throw e;
+  } finally {
+    workMark.stop();
   }
 }
 
@@ -1139,6 +1143,16 @@ async function packFromPath(inputPath, opts = {}) {
   }
   // .pkg：解包后按目录流程处理
   const workDir = tempDir('pkg');
+  const workMark = activeMarker.start(workDir);
+  try {
+    return await packFromExtractedPkg(inputPath, ext, workDir, opts);
+  } finally {
+    workMark.stop();
+  }
+}
+
+async function packFromExtractedPkg(inputPath, ext, workDir, opts) {
+  const onLog = opts.onLog || (() => {});
   const projectDir = path.join(workDir, 'project');
   const res = rusttex.pkgExtract(inputPath, projectDir);
   onLog(`解包 ${path.basename(inputPath)}: ${res.files.length} 个文件 (${res.magic})`);

@@ -7236,6 +7236,23 @@ test('saveToken replace：换账号不继承旧账号名', () => {
         assert.strictEqual(r2.status, 200, 'query 里的 token 也要认（App 用它拉首次设置）');
       });
 
+      await testAsync('HTTP：设置 POST 任一字段非法时前面字段也不能生效', async () => {
+        const before = await (await req('/api/settings', {}, UI_TOKEN)).json();
+        const otherDir = tmp('settings-output');
+        try {
+          const r = await req('/api/settings', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ outputDir: otherDir, decodeThreads: 99 }),
+          }, UI_TOKEN);
+          assert.strictEqual(r.status, 400, `decodeThreads 越界应 400，实际 ${r.status}`);
+          const after = await (await req('/api/settings', {}, UI_TOKEN)).json();
+          assert.strictEqual(after.outputDir, before.outputDir, '后续字段校验失败时 outputDir 不能被先改掉');
+        } finally {
+          fs.rmSync(otherDir, { recursive: true, force: true });
+        }
+      });
+
       await testAsync('HTTP：跨站写请求 403（同机恶意网页不能关任务、改设置）', async () => {
         const r = await req('/api/settings', {
           method: 'POST',
@@ -8780,6 +8797,328 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     assert.ok(!text.includes('SHOULD_NOT_APPEAR_WARN'), '关采集后 console.warn 也要丢弃');
     assert.ok(text.includes('SHOULD_APPEAR_ERROR'), 'error 必须保留：这是「只记录错误与崩溃」的底线');
     assert.ok(text.includes('SHOULD_APPEAR_LOG'), '重新打开采集后普通日志要恢复');
+  });
+
+  // ---------------- 2026-12-24 审计修补回归 ----------------
+  test('ping-auth：下载中心 proof 使用派生密钥，主服务 proof 不能冒充 hub', () => {
+    const pingAuth = require('../src/ping-auth');
+    const token = 't'.repeat(32);
+    const nonce = 'abc123';
+    const hp = pingAuth.hubProof(token, nonce);
+    const p = pingAuth.proof(token, nonce);
+    assert.notStrictEqual(hp, p, 'hub proof 必须与 /api/ping proof 域隔离');
+    assert.strictEqual(pingAuth.hubVerify(token, nonce, hp), true);
+    assert.strictEqual(pingAuth.hubVerify(token, nonce, p), false, '主服务 HMAC 不能通过 hub 校验');
+    assert.strictEqual(pingAuth.verify(token, nonce, hp), false, '/api/ping 校验不能接受 hub proof');
+  });
+
+  test('errors：InvalidPassword 映射到账号或密码错误，不提示 Steam Guard', () => {
+    const errors = require('../src/errors');
+    const msg = errors.humanizeMessage('InvalidPassword');
+    assert.ok(/账号|密码/.test(msg), `应提示账号或密码错误：${msg}`);
+    assert.ok(!/Steam Guard|令牌|验证码/i.test(msg), `不能误指向 Steam Guard：${msg}`);
+  });
+
+  test('atomic-file：原子写保留旧文件语义，独占创建不覆盖胜者', () => {
+    const af = require('../src/atomic-file');
+    const dir = tmp('atomic');
+    const f = path.join(dir, 'a.json');
+    af.writeFileAtomicSync(f, '{"a":1}', { mode: 0o600 });
+    assert.strictEqual(fs.readFileSync(f, 'utf8'), '{"a":1}');
+    af.writeFileAtomicSync(f, '{"a":2}', { mode: 0o600 });
+    assert.strictEqual(fs.readFileSync(f, 'utf8'), '{"a":2}', '第二次写入必须是完整新内容');
+    if (process.platform !== 'win32') assert.strictEqual(fs.statSync(f).mode & 0o777, 0o600, '凭据类文件权限应为 0600');
+    assert.deepStrictEqual(fs.readdirSync(dir).filter((n) => n.includes('.tmp')), [], '不能残留临时文件');
+    const ex = path.join(dir, 'key');
+    assert.strictEqual(af.writeFileExclusiveSync(ex, Buffer.alloc(32, 1), { mode: 0o600 }), true);
+    assert.strictEqual(af.writeFileExclusiveSync(ex, Buffer.alloc(32, 2), { mode: 0o600 }), false, '已存在时必须返回 false');
+    assert.ok(fs.readFileSync(ex).equals(Buffer.alloc(32, 1)), '独占创建失败不能覆盖原文件');
+    assert.deepStrictEqual(fs.readdirSync(dir).filter((n) => n.includes('.tmp')), [], '独占创建不能残留临时文件');
+  });
+
+  await testAsync('active-marker / cachegc：跨进程心跳保护长任务，过期心跳仍可回收', async () => {
+    const cachegc = require('../src/cachegc');
+    const marker = require('../src/active-marker');
+    const root = tmp('gc-marker');
+    const cacheDir = path.join(root, '.cache');
+    fs.mkdirSync(cacheDir, { recursive: true });
+    const DAY = 24 * 3600 * 1000;
+    const old = new Date(Date.now() - 12 * DAY);
+    const stale = new Date(Date.now() - 2 * 3600 * 1000);
+
+    const activeDir = path.join(cacheDir, 'pkg-active');
+    fs.mkdirSync(activeDir, { recursive: true });
+    fs.writeFileSync(path.join(activeDir, 'x'), 'x');
+    fs.utimesSync(activeDir, old, old);
+    const mark = marker.start(activeDir);
+    assert.ok(fs.existsSync(mark.marker), 'start 应在工作目录根写 .active');
+    mark.stop();
+    assert.ok(!fs.existsSync(mark.marker), 'stop 应清掉自己的 .active 标记');
+
+    const activeRun = marker.start(activeDir);
+    // 目录 mtime 保持 12 天前，模拟长任务期间目录不写文件，只剩心跳在刷新
+    fs.utimesSync(activeDir, old, old);
+
+    const staleDir = path.join(cacheDir, 'pkg-stale');
+    fs.mkdirSync(staleDir, { recursive: true });
+    fs.writeFileSync(path.join(staleDir, 'x'), 'x');
+    fs.writeFileSync(path.join(staleDir, '.active'), '{}');
+    fs.utimesSync(path.join(staleDir, '.active'), stale, stale);
+    fs.utimesSync(staleDir, old, old);
+
+    const planRoot = path.join(cacheDir, 'pack-plan');
+    const planActive = path.join(planRoot, 'plan-active');
+    fs.mkdirSync(planActive, { recursive: true });
+    fs.writeFileSync(path.join(planActive, 'source-stamp.json'), JSON.stringify({ at: Date.now() - 40 * DAY }));
+    fs.utimesSync(planActive, old, old);
+    const planMark = marker.start(planActive);
+
+    const planStale = path.join(planRoot, 'plan-stale');
+    fs.mkdirSync(planStale, { recursive: true });
+    fs.writeFileSync(path.join(planStale, 'source-stamp.json'), JSON.stringify({ at: Date.now() - 4 * DAY }));
+    fs.writeFileSync(path.join(planStale, '.active'), '{}');
+    fs.utimesSync(path.join(planStale, '.active'), stale, stale);
+    fs.utimesSync(planStale, new Date(Date.now() - 5 * DAY), new Date(Date.now() - 5 * DAY));
+
+    try {
+      const r = await cachegc.pruneCache(cacheDir, {
+        tempActiveMs: 30 * 60 * 1000, tempMaxAgeMs: 3 * DAY, tempKeepNewest: 0,
+        planActiveMs: 30 * 60 * 1000, planKeepNewest: 0, planEvictMinAgeMs: 3 * DAY,
+      });
+      assert.ok(r.removed >= 2, `应至少回收两个陈旧目录，实际 ${r.removed}`);
+      assert.ok(fs.existsSync(activeDir), '目录 mtime 很老但 .active 新鲜，不能被误删');
+      assert.ok(!fs.existsSync(staleDir), '.active 已过期且目录很老，可以回收');
+      assert.ok(fs.existsSync(planActive), '续转目录 .active 新鲜时必须保留');
+      assert.ok(!fs.existsSync(planStale), '续转目录 .active 过期且指纹过期，可以回收');
+    } finally {
+      activeRun.stop();
+      planMark.stop();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  await testAsync('dlhub：ping 校验派生 proof，伪造/占端口的假 hub 被拒', async () => {
+    const http = require('http');
+    const pingAuth = require('../src/ping-auth');
+    const configMod = require('../src/config');
+    const d = deferredRunner();
+    const token = 'h'.repeat(32);
+    const hub = dlhub.createHub({ runner: d.runner, file: path.join(tmp('hubproof'), 'state.json'), maxConcurrent: 1 });
+    dlhub.setUiToken(token);
+    const server = dlhub.createServer({ hub, port: 0 });
+    await server.ready;
+    const port = server.address().port;
+    let squatter = null;
+    const oldCache = configMod.config.CACHE_DIR;
+    try {
+      const info = await dlhub.pingHub(port, 1500);
+      assert.ok(info && info.ok, '合法 hub 应通过挑战校验');
+      const pingWithout = await (await fetch(`http://127.0.0.1:${port}/api/hub/ping`)).json();
+      assert.strictEqual(pingWithout.proof, undefined, '不带 nonce 的 ping 不能回 proof，保持旧契约');
+      const raw = await (await fetch(`http://127.0.0.1:${port}/api/hub/ping?nonce=n1`)).json();
+      assert.strictEqual(raw.nonce, 'n1');
+      assert.strictEqual(pingAuth.hubVerify(token, 'n1', raw.proof), true, '带 nonce 应返回 hub 派生 proof');
+
+      // 伪造 hub：回 {ok:true} + 主服务域的 HMAC（拿 /api/ping 的 oracle 冒充）
+      squatter = http.createServer((req, res) => {
+        const u = new URL(req.url, 'http://127.0.0.1');
+        const nonce = u.searchParams.get('nonce') || '';
+        const body = { ok: true, pid: 99999, embedded: true };
+        if (nonce) {
+          body.nonce = nonce;
+          body.proof = pingAuth.proof(token, nonce); // 错误域
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(body));
+      });
+      await new Promise((r) => squatter.listen(0, '127.0.0.1', r));
+      const squatPort = squatter.address().port;
+      assert.strictEqual(await dlhub.pingHub(squatPort, 800), null, '错误域 proof 必须判定为不可信');
+      configMod.config.CACHE_DIR = path.join(tmp('hub-proof-cache'), 'cache');
+      await assert.rejects(
+        dlhub.ensureHub({ port: squatPort, logger: () => {}, mainPort: 3090 }),
+        (e) => e && (e.code === 'EADDRINUSE' || /启动失败/.test(e.message)),
+        '端口被假 hub 占据时必须明确报错，不能假成功',
+      );
+    } finally {
+      dlhub.setUiToken('');
+      configMod.config.CACHE_DIR = oldCache;
+      try { server.close(); } catch { /* ignore */ }
+      hub.stop();
+      if (squatter) await new Promise((r) => squatter.close(r));
+    }
+  });
+
+  await testAsync('packjob：共享连接建立途中被重置会丢弃旧连接并重试；条件重置不误伤新连接', async () => {
+    const { EventEmitter } = require('events');
+    const steamjs = require('../src/steamjs');
+    const webcookie = require('../src/webcookie');
+    const packjob = require('../src/packjob');
+    const oConnect = steamjs.connect;
+    const oRead = steamjs.readToken;
+    const oAcq = webcookie.acquireLoginLock;
+    const oRel = webcookie.releaseLoginLock;
+    const clients = [];
+    const resolvers = [];
+    packjob.resetSharedClient();
+    steamjs.readToken = () => ({ refreshToken: 'fake-refresh-token' });
+    webcookie.acquireLoginLock = async () => ({ ok: true });
+    webcookie.releaseLoginLock = () => {};
+    steamjs.connect = () => new Promise((resolve) => {
+      const c = new EventEmitter();
+      c.steamID = null;
+      c.offCount = 0;
+      c.logOff = () => { c.offCount++; };
+      clients.push(c);
+      resolvers.push(resolve);
+    });
+    const waitFor = async (fn, ms = 1500) => {
+      const end = Date.now() + ms;
+      while (Date.now() < end) {
+        if (fn()) return;
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      throw new Error('等待条件超时');
+    };
+    try {
+      const p1 = packjob.getSharedClient();
+      await waitFor(() => resolvers.length === 1);
+      packjob.resetSharedClient(); // 旧 pending 作废
+      resolvers[0](clients[0]);
+      // 旧调用方必须重试并建立第二条连接，而不是拿到已作废的 clients[0] 或直接失败
+      await waitFor(() => resolvers.length === 2);
+      resolvers[1](clients[1]);
+      const got = await p1;
+      assert.strictEqual(got, clients[1], '应拿到重置后新建的连接');
+      assert.strictEqual(clients[0].offCount, 1, '过期连接必须被 logOff');
+      assert.strictEqual(clients[1].offCount, 0);
+      assert.strictEqual(packjob.resetSharedClient(clients[0]), false, '旧连接失败不能重置新共享连接');
+      assert.strictEqual(clients[1].offCount, 0, '新连接不能被旧任务错误踢掉');
+      assert.strictEqual(packjob.resetSharedClient(clients[1]), true);
+      assert.strictEqual(clients[1].offCount, 1, '当前连接条件重置应生效');
+    } finally {
+      packjob.resetSharedClient();
+      steamjs.connect = oConnect;
+      steamjs.readToken = oRead;
+      webcookie.acquireLoginLock = oAcq;
+      webcookie.releaseLoginLock = oRel;
+    }
+  });
+
+  await testAsync('videoplay：prewarm 首次重连要按传入 client 重置共享连接，不因 s.client 未赋值而空转', async () => {
+    const vp = require('../src/videoplay');
+    const packjob = require('../src/packjob');
+    const cdn = require('../src/cdn');
+    const oReset = packjob.resetSharedClient;
+    const oGet = packjob.getSharedClient;
+    const oServers = cdn.getOrderedServers;
+    const fake = { getDepotDecryptionKey: async () => ({ key: 'k' }) };
+    const resetArgs = [];
+    packjob.resetSharedClient = (c) => { resetArgs.push(c); return true; };
+    packjob.getSharedClient = async () => fake;
+    cdn.getOrderedServers = async () => [];
+    try {
+      // 首次 prepare：s.client 还没赋值，prewarmKey 必须把本次用的 client 传进来
+      const s1 = { aborted: false, log() {}, keyReset: true };
+      await vp._resetClientForPlayback(s1, 'old-first');
+      assert.strictEqual(resetArgs[0], 'old-first', '没有 s.client 时必须重置调用方传入的连接');
+      assert.strictEqual(s1.client, fake, '重连后应把新 client 挂到会话上');
+      // 后续取块重连：调用方不传 fromClient，应回退到 s.client
+      const s2 = { aborted: false, log() {}, keyReset: true, client: 'old-current' };
+      await vp._resetClientForPlayback(s2);
+      assert.strictEqual(resetArgs[1], 'old-current', '有 s.client 时应重置该连接');
+      assert.strictEqual(s2.client, fake);
+    } finally {
+      packjob.resetSharedClient = oReset;
+      packjob.getSharedClient = oGet;
+      cdn.getOrderedServers = oServers;
+    }
+  });
+
+  await testAsync('videoplay：关闭会话会叫醒等待中的分块任务，且不再打开句柄/写盘/改统计', async () => {
+    const vp = require('../src/videoplay');
+    const dir = tmp('vp-close');
+    const file = path.join(dir, 'data.bin');
+    fs.writeFileSync(file, 'x');
+    const chunk = { offset: 0, size: 1, sha: 'a'.repeat(40) };
+    const s = {
+      id: 'vp-close-1', aborted: false, filePath: file,
+      chunks: [chunk], done: new Set(), verified: new Set(), bytesDone: 0, complete: false,
+      pend: new Map(), inflight: new Map(), activeFg: 0, activeBg: 0, pumping: false,
+      log() {}, state: 'ready',
+    };
+    const del = vp._registerTestSession(s);
+    let releaseChunk;
+    const fetcher = () => new Promise((resolve) => { releaseChunk = resolve; });
+    const job1 = vp._makeJob(chunk, 1);
+    const job2 = vp._makeJob(chunk, 0);
+    const waiter1 = new Promise((resolve) => job1.waiters.push({ resolve, reject: resolve }));
+    const waiter2 = new Promise((resolve) => job2.waiters.push({ resolve, reject: resolve }));
+    s.pend.set('999', job2);
+    try {
+      vp.__runJob(s, job1, fetcher);
+      await new Promise((r) => setImmediate(r));
+      assert.ok(releaseChunk, '下载任务应已启动');
+      await vp.closeSession(s);
+      const e1 = await waiter1;
+      const e2 = await waiter2;
+      assert.strictEqual(e1 && e1.code, 'PLAYBACK_ABORTED', '在飞任务等待方必须被叫醒');
+      assert.strictEqual(e2 && e2.code, 'PLAYBACK_ABORTED', '排队任务等待方也必须被叫醒');
+      assert.strictEqual(s.pend.size, 0, '关闭后不应残留排队任务');
+      releaseChunk(Buffer.from('y'));
+      await new Promise((r) => setTimeout(r, 30));
+      assert.ok(s.fh == null, '关闭后绝不能重新打开文件句柄');
+      assert.strictEqual(s.done.size, 0, '关闭后不能把块记成完成');
+      assert.strictEqual(s.bytesDone, 0);
+      assert.strictEqual(fs.readFileSync(file, 'utf8'), 'x', '关闭后不能把块写到磁盘');
+      assert.strictEqual(s.inflight.size, 0, '在飞任务最终应清理');
+    } finally {
+      del();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  await testAsync('VZstd：native 返回长度不符直接报错，不污染复用缓冲', async () => {
+    const vzstd = require('../src/vzstd');
+    const nativedecode = require('../src/nativedecode');
+    const orig = nativedecode.zstdDecompress;
+    const raw = Buffer.from('vzstd-length-check');
+    const frame = (() => {
+      const magic = Buffer.from([0x28, 0xb5, 0x2f, 0xfd]);
+      const fhd = Buffer.from([0x00]);
+      const wd = Buffer.from([0x00]);
+      const bh = Buffer.alloc(3);
+      bh.writeUIntLE((raw.length << 3) | 1, 0, 3);
+      return Buffer.concat([magic, fhd, wd, bh, raw]);
+    })();
+    const head = Buffer.concat([Buffer.from('VSZa', 'latin1'), Buffer.alloc(4)]);
+    const tail = Buffer.alloc(15);
+    tail.writeUInt32LE(raw.length, 4);
+    tail.write('zsv', 12, 'latin1');
+    const container = Buffer.concat([head, frame, tail]);
+    const into = Buffer.alloc(raw.length, 0xEE);
+    try {
+      let nativeOk = false;
+      try { nativeOk = typeof orig === 'function' && orig(frame, raw.length) !== null; } catch { nativeOk = false; }
+      if (!nativeOk) return; // 没有 native addon 时 native 分支返回 null，由 wasm 路径兜底
+      nativedecode.zstdDecompress = () => Buffer.from('short');
+      await assert.rejects(() => vzstd.unzipVzstd(container, into), /解压长度不符/);
+      assert.ok(into.equals(Buffer.alloc(raw.length, 0xEE)), '校验失败前不能把短数据写进复用缓冲');
+    } finally {
+      nativedecode.zstdDecompress = orig;
+    }
+  });
+
+  test('CI：发版工作流手动触发必须带 tag 且不能取消正在上传的发布', () => {
+    const wf = fs.readFileSync(path.join(__dirname, '..', '.github', 'workflows', 'android-armv7.yml'), 'utf8');
+    assert.match(wf, /workflow_dispatch:[\s\S]*?inputs:[\s\S]*?\btag:/, 'armv7 手动触发必须提供 tag 输入');
+    assert.ok(!/cancel-in-progress:\s*true/.test(wf), '发版工作流不能 cancel-in-progress: true');
+    assert.match(wf, /ref:\s*\$\{\{\s*github\.event_name == 'workflow_dispatch' && inputs\.tag \|\| github\.ref_name\s*\}\}/,
+      'armv7 手动触发必须 checkout 输入 tag，不能用 main 工作树冒充');
+    assert.ok(wf.includes('refs/tags/$TAG'), 'armv7 手动触发要校验 tag 真实存在');
+    const rel = fs.readFileSync(path.join(__dirname, '..', '.github', 'workflows', 'release.yml'), 'utf8');
+    assert.match(rel, /if:\s*\$\{\{\s*!endsWith\(github\.event_name == 'workflow_dispatch' && inputs\.tag \|\| github\.ref_name, '-armv7'\)\s*\}\}/,
+      'release 的 armv7 过滤要基于实际 tag（含手动触发输入）');
   });
 
   // 解码线程是 unref 的，但显式收掉更干净（也避免 CI 上留下 2 条线程的告警）

@@ -379,6 +379,7 @@ function onMessage(slot, m) {
         stats.workerScav += Number(m.wgc.scav) || 0;
         stats.workerMark += Number(m.wgc.step) || 0;
       }
+      respawnAttempts = 0; // 线程回执路径同样算恢复健康，连续失败计数不能只靠 decode 路径清零
       // 统一成主线程好用的形状（线程回执里字段叫 wrote，这里对齐成 written）
       /** @type {FetchResult} */
       const res = {

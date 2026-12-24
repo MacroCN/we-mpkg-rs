@@ -175,6 +175,17 @@ function tunnelAgent(proxy, u, timeout) {
     maxFreeSockets: 2,
     scheduling: 'lifo',
     createConnection(options, cb) {
+      let finished = false;
+      let connectTimer = null;
+      const finish = (err, socket) => {
+        if (connectTimer) { clearTimeout(connectTimer); connectTimer = null; }
+        if (finished) {
+          if (socket) { try { socket.destroy(); } catch { /* ignore */ } }
+          return;
+        }
+        finished = true;
+        cb(err, socket);
+      };
       const connectHeaders = { Host: `${u.hostname}:${port}` };
       if (proxy.auth) connectHeaders['Proxy-Authorization'] = proxy.auth;
       const connectReq = http.request(withFamily({
@@ -183,18 +194,31 @@ function tunnelAgent(proxy, u, timeout) {
         method: 'CONNECT',
         path: `${u.hostname}:${port}`,
         headers: connectHeaders,
+        // 代理连接本身必须直连，不能再走全局 Agent 的代理回退
+        agent: false,
       }));
-      connectReq.setTimeout(timeout, () => connectReq.destroy(new Error('Proxy CONNECT timeout')));
-      connectReq.on('error', (e) => cb(e));
-      connectReq.on('connect', (res, socket) => {
+      connectTimer = setTimeout(() => connectReq.destroy(new Error('Proxy CONNECT timeout')), timeout);
+      if (connectTimer.unref) connectTimer.unref();
+      connectReq.once('error', (e) => finish(e));
+      connectReq.once('connect', (res, socket) => {
+        // CONNECT 已返回，CONNECT 定时器不能再管到后续 TLS 握手（握手由外层请求的总超时约束）
+        if (connectTimer) { clearTimeout(connectTimer); connectTimer = null; }
         if (res.statusCode !== 200) {
           socket.destroy();
-          cb(new Error(`Proxy CONNECT ${res.statusCode}`));
+          finish(new Error(`Proxy CONNECT ${res.statusCode}`));
           return;
         }
-        const secure = tls.connect({ socket, servername: u.hostname });
-        secure.once('secureConnect', () => cb(null, secure));
-        secure.once('error', (e) => { secure.destroy(); cb(e); });
+        if (finished) { socket.destroy(); return; }
+        // 与 netagent 一致：只透传 TLS 配置，不能把 host/port/path 等建连字段带进隧道 TLS
+        const {
+          host: _host, hostname: _hostname, port: _port, path: _path, family: _family,
+          localAddress: _localAddress, localPort: _localPort, lookup: _lookup, hints: _hints,
+          agent: _agent, createConnection: _createConnection, ...tlsOpts
+        } = options;
+        tlsOpts.servername = options.servername || u.hostname;
+        const secure = tls.connect(Object.assign(tlsOpts, { socket }));
+        secure.once('secureConnect', () => finish(null, secure));
+        secure.once('error', (e) => { secure.destroy(); finish(e); });
       });
       connectReq.end();
     },
@@ -417,7 +441,7 @@ async function request(urlStr, opts = {}) {
         traceReq(diag, urlStr, t0, e.httpStatus || 0, retries + 1, null, null, opts.method);
         throw e;
       }
-      lastErr = lastErr || e;
+      lastErr = e;
     }
   }
   traceReq(diag, urlStr, t0, 0, retries, proxy, lastErr, opts.method);

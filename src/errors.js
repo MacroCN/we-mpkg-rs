@@ -43,7 +43,7 @@ const ERESULT_TEXT = {
 
 const TEXT_HINTS = [
   [/Access Denied|access denied|EResult 15|eresult.?15/i, ERESULT_TEXT[15]],
-  [/InvalidPassword|invalid password|密码错误/i, ERESULT_TEXT[85]],
+  [/InvalidPassword|invalid password|密码错误/i, ERESULT_TEXT[5]],
   [/TwoFactorCodeMismatch|guard code mismatch|验证码错误/i, ERESULT_TEXT[88]],
   [/Not Logged On|not logged on|LoggedInElsewhere|已失效|登录态/i, ERESULT_TEXT[7]],
   [/RateLimit|rate limit|too many|请求太频繁|429/i, ERESULT_TEXT[84]],

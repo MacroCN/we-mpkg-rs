@@ -13,7 +13,9 @@ const fs = require('fs');
 const diag = require('./diag');
 const path = require('path');
 const http = require('http');
+const crypto = require('crypto');
 const { URL } = require('url');
+const pingAuth = require('./ping-auth');
 
 const configMod = require('./config');
 const { config, ensureDirs } = configMod;
@@ -1047,7 +1049,13 @@ function createServer({ hub, port = DEFAULT_PORT, host = '127.0.0.1', onShutdown
         });
       }
       if (pn === '/api/hub/ping') {
-        return json(res, 200, { ok: true, pid: process.pid, version: PKG_VERSION, maxConcurrent: hub.maxConcurrent, ...hub.stats() });
+        const payload = { ok: true, pid: process.pid, version: PKG_VERSION, maxConcurrent: hub.maxConcurrent, ...hub.stats() };
+        const nonce = String(u.searchParams.get('nonce') || '').trim().slice(0, 128);
+        if (nonce && HUB_UI_TOKEN) {
+          payload.nonce = nonce;
+          payload.proof = pingAuth.hubProof(HUB_UI_TOKEN, nonce);
+        }
+        return json(res, 200, payload);
       }
       if (pn === '/api/hub/jobs' && req.method === 'GET') {
         return json(res, 200, {
@@ -1274,15 +1282,24 @@ function createServer({ hub, port = DEFAULT_PORT, host = '127.0.0.1', onShutdown
     }
   });
   // 监听失败（多是最常见的 EADDRINUSE：上一进程的 hub 还占着 3093）时别让整条 Node 挂掉，
-  // 'error' 没有监听者会变成未捕获异常；这里只记一行，随后的 pingHub 会决定是复用还是重试
-  server.on('error', (e) => {
-    console.error('[dlhub] 下载中心监听失败:', (e && e.code) || (e && e.message) || e);
-  });
+  // 'error' 没有监听者会变成未捕获异常；同时通过 server.ready 把失败明确交给 ensureHub。
+  let readySettled = false;
+  let resolveReady;
+  let rejectReady;
+  const ready = new Promise((resolve, reject) => { resolveReady = resolve; rejectReady = reject; });
+  // 调用方不 await server.ready 时不能产生 unhandledRejection
+  ready.catch(() => {});
+  /** @type {any} */ (server).ready = ready;
   // 「已启动」必须等 listening 事件：listen() 是异步的，提前打印会在 EADDRINUSE 时
   // 出现「已启动」和「监听失败」两条自相矛盾的日志
   server.on('listening', () => {
+    if (!readySettled) { readySettled = true; resolveReady(server); }
     const addr = /** @type {import('net').AddressInfo} */ (server.address());
     logger(`下载中心已在应用进程内启动: ${hubUrl(addr && addr.port ? addr.port : port)}`);
+  });
+  server.on('error', (e) => {
+    if (!readySettled) { readySettled = true; rejectReady(e); }
+    console.error('[dlhub] 下载中心监听失败:', (e && e.code) || (e && e.message) || e);
   });
   server.listen(port, host);
   return server;
@@ -1298,16 +1315,22 @@ function hubUrl(port) {
   return `http://127.0.0.1:${portOf(port)}`;
 }
 
-/** 问一次 hub 是否活着（同步 HTTP，3 秒超时） */
+/** 问一次 hub 是否活着（3 秒超时；配置了口令时必须通过域分离的 challenge-response 验证归属） */
 function pingHub(port, timeoutMs = 3000) {
   return new Promise((resolve) => {
-    const req = http.get({ host: '127.0.0.1', port: portOf(port), path: '/api/hub/ping', timeout: timeoutMs }, (res) => {
+    const nonce = HUB_UI_TOKEN ? crypto.randomBytes(16).toString('hex') : '';
+    const pathname = nonce ? `/api/hub/ping?nonce=${nonce}` : '/api/hub/ping';
+    const req = http.get({ host: '127.0.0.1', port: portOf(port), path: pathname, timeout: timeoutMs }, (res) => {
       let body = '';
       res.on('data', (c) => { body += c; });
       res.on('end', () => {
         try {
           const j = JSON.parse(body);
-          resolve(res.statusCode === 200 && j && j.ok ? j : null);
+          if (!(res.statusCode === 200 && j && j.ok)) return resolve(null);
+          if (nonce) {
+            if (j.nonce !== nonce || !pingAuth.hubVerify(HUB_UI_TOKEN, nonce, j.proof)) return resolve(null);
+          }
+          resolve(j);
         } catch { resolve(null); }
       });
     });
@@ -1365,7 +1388,21 @@ async function ensureHub({ port = DEFAULT_PORT, logger = (/** @type {string} */ 
 
   const hub = createHub({ logger });
   // 成功日志挂在 server 的 listening 事件里打（见 createServer），这里不再先打一行
-  createServer({ hub, port: p, onShutdown: () => process.exit(0), mainPort, logger });
+  const server = createServer({ hub, port: p, onShutdown: () => process.exit(0), mainPort, logger });
+  try {
+    await /** @type {any} */ (server).ready;
+  } catch (e) {
+    try { hub.stop(); } catch { /* ignore */ }
+    // 可能是并发抢端口：只有通过口令校验的真实 hub 才能复用，否则明确报错
+    const alive = await pingHub(p);
+    if (alive) {
+      logger(`下载中心已在运行，直接复用: ${hubUrl(p)}（pid=${alive.pid ?? '?'}）`);
+      return { port: p, url: hubUrl(p), embedded: !!alive.embedded };
+    }
+    const err = new Error(`下载中心启动失败：${(e && e.code) || (e && e.message) || e}`);
+    if (e && e.code) /** @type {any} */ (err).code = e.code;
+    throw err;
+  }
   return { port: p, url: hubUrl(p), embedded: true };
   })();
   hubEnsure = { key, promise };

@@ -1,0 +1,122 @@
+{
+  "_comment": "液态玻璃配置示例（v2，分层材质）：只写需要覆盖的字段即可；保存在本地 SharedPreferences（ui_prefs / glass_config）。底栏=4dp 级低模糊 + 23dp 强折射 + 单层 40% 表面；胶囊静止只画 10% 黑白，按压/拖动才启用 10dp/14dp 透镜与色散；悬浮面板=12dp 级模糊 + 12dp 折射 + 68%/28% 表面。",
+  "version": 2,
+  "navBar": {
+    "blurRadiusPx": 14,
+    "blurDownsample": 1,
+    "blurEnabled": true,
+    "shadowRadiusDp": 10,
+    "shadowLayers": 1,
+    "rimLayers": 1,
+    "rimAlpha": 0.32,
+    "tintLayers": 1,
+    "lensScale": 1.18,
+    "refractEnabled": true,
+    "refractShiftDp": 23,
+    "refractZoom": 0.99,
+    "chroma": 0,
+    "refractBandDp": 23,
+    "shadowDepth": false
+  },
+  "floatBar": {
+    "blurRadiusPx": 38,
+    "blurDownsample": 1,
+    "tintLayers": 1,
+    "shadowRadiusDp": 14,
+    "shadowLayers": 1,
+    "shadowDepth": false,
+    "rimLayers": 1,
+    "rimAlpha": 0.32,
+    "refractEnabled": true,
+    "refractShiftDp": 12,
+    "refractBandDp": 12,
+    "chroma": 0
+  },
+  "pill": {
+    "blurRadiusPx": 0,
+    "shadowRadiusDp": 8,
+    "shadowPressDp": 4,
+    "rimAlpha": 0.65,
+    "rimPressAlpha": 0.45,
+    "refractShiftDp": 14,
+    "refractBandDp": 10,
+    "blurEnabled": false,
+    "shadowDepth": true,
+    "shadowLayers": 1,
+    "rimLayers": 1,
+    "tintLayers": 1,
+    "refractEnabled": true,
+    "chroma": 0.5
+  },
+  "dark": {
+    "glassTint": [
+      {
+        "at": 0,
+        "color": "#33FFFFFF"
+      },
+      {
+        "at": 0.5,
+        "color": "#1FFFFFFF"
+      },
+      {
+        "at": 1,
+        "color": "#14FFFFFF"
+      }
+    ],
+    "rimStops": [
+      {
+        "at": 0,
+        "color": "#B8FFFFFF"
+      },
+      {
+        "at": 0.38,
+        "color": "#47FFFFFF"
+      },
+      {
+        "at": 0.72,
+        "color": "#38FFFFFF"
+      },
+      {
+        "at": 1,
+        "color": "#85FFFFFF"
+      }
+    ],
+    "backdropGlows": [
+      {
+        "centerX": 120,
+        "centerY": -80,
+        "radius": 1100,
+        "stops": [
+          {
+            "at": 0,
+            "color": "#1F3482FF"
+          },
+          {
+            "at": 0.5,
+            "color": "#0A3482FF"
+          },
+          {
+            "at": 1,
+            "color": "#003482FF"
+          }
+        ]
+      }
+    ]
+  },
+  "light": {
+    "glassTint": [
+      {
+        "at": 0,
+        "color": "#52FFFFFF"
+      },
+      {
+        "at": 0.5,
+        "color": "#38FFFFFF"
+      },
+      {
+        "at": 1,
+        "color": "#1FFFFFFF"
+      }
+    ]
+  }
+}

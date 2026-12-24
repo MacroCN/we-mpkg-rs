@@ -21,6 +21,7 @@
  */
 const fs = require('fs');
 const path = require('path');
+const activeMarker = require('./active-marker');
 
 const fsp = fs.promises;
 
@@ -147,7 +148,9 @@ async function pruneCache(cacheDir, opts = {}) {
     for (let rank = 0; rank < list.length; rank++) {
       const d = list[rank];
       const age = now - d.mtimeMs;
-      if (age < policy.activeMs) { result.kept++; continue; }        // 正在用
+      const markAt = await activeMarker.markerMtime(d.abs);
+      // 跨进程心跳：长任务/等待阶段目录 mtime 可能很久不变，但 `.active` 标记仍在刷新
+      if (age < policy.activeMs || (markAt && now - markAt < policy.activeMs)) { result.kept++; continue; }        // 正在用
       if (rank < policy.keepNewest && age <= policy.maxAgeMs) continue; // 名额内且没过期
       const bytes = await dirSize(d.abs, tick);
       if (await rmDir(d.abs)) { result.removed++; result.bytes += bytes; }
@@ -177,7 +180,8 @@ async function pruneCache(cacheDir, opts = {}) {
     const stamp = await readStamp(p.abs);
     const stampAt = stamp && Number(stamp.at) ? Number(stamp.at) : 0;
     const age = now - p.mtimeMs;
-    if (age < o.planActiveMs) { result.kept++; continue; }
+    const markAt = await activeMarker.markerMtime(p.abs);
+    if (age < o.planActiveMs || (markAt && now - markAt < o.planActiveMs)) { result.kept++; continue; }
     const stampAge = stampAt ? now - stampAt : Infinity;
     // 名额内：只有 30 天没动且指纹也过期才删
     // 名额外的：3 天没动 + 指纹过期就清

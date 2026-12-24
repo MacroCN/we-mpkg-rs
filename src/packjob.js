@@ -36,43 +36,79 @@ function noLoginMessage() {
  */
 let sharedClient = null;
 let sharedClientPending = null;
+let sharedClientGen = 0;
 
-function resetSharedClient() {
+function staleClientError() {
+  const err = new Error('Steam 连接在建立期间已被重置');
+  err.code = 'STALE_CLIENT';
+  return err;
+}
+
+/**
+ * 重置共享连接。
+ * 传 client 时只在它仍是当前共享连接才清理：旧任务的迟到错误不能把别的任务刚建好的新连接踢掉。
+ * 不传参仍是强制重置（设置改代理、换号、外部主动断开用）。
+ */
+function resetSharedClient(client) {
+  const conditional = client !== undefined;
+  if (conditional && sharedClient !== client) return false;
+  sharedClientGen++;
   const c = sharedClient;
   sharedClient = null;
   sharedClientPending = null;
   if (c) { try { c.logOff(); } catch { /* ignore */ } }
+  return true;
 }
 
 async function getSharedClient(onLog = () => {}) {
-  if (sharedClient) return sharedClient;
-  if (!sharedClientPending) {
-    const steamjs = require('./steamjs');
-    const token = steamjs.readToken();
-    if (!token || !token.refreshToken) throw new Error(noLoginMessage());
-    const webcookie = require('./webcookie');
-    sharedClientPending = (async () => {
-      // 主服务的社区站预热也会用同一个 refresh token 登录。两边同时 logOn 会触发
-      // LogonSessionReplaced，下载连接随后 403；这里复用 webcookie 的跨进程锁，
-      // 把 connect 的 logOn 阶段和预热串行化。锁只覆盖建连，不覆盖整条下载连接。
-      const lock = await webcookie.acquireLoginLock(onLog);
-      if (!lock) throw new Error('另一个进程正在建立 Steam 登录，请稍后重试');
-      try {
-        return await steamjs.connect(token.refreshToken, { onLog });
-      } finally {
-        webcookie.releaseLoginLock(lock);
-      }
-    })()
-      .then((c) => {
-        sharedClientPending = null;
-        c.on('error', () => { if (sharedClient === c) sharedClient = null; });
-        c.on('disconnected', () => { if (sharedClient === c) sharedClient = null; });
-        sharedClient = c;
-        return c;
-      })
-      .catch((e) => { sharedClientPending = null; throw e; });
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (sharedClient) return sharedClient;
+    let pending = sharedClientPending;
+    if (!pending) {
+      const steamjs = require('./steamjs');
+      const token = steamjs.readToken();
+      if (!token || !token.refreshToken) throw new Error(noLoginMessage());
+      const webcookie = require('./webcookie');
+      const gen = sharedClientGen;
+      pending = (async () => {
+        // 主服务的社区站预热也会用同一个 refresh token 登录。两边同时 logOn 会触发
+        // LogonSessionReplaced，下载连接随后 403；这里复用 webcookie 的跨进程锁，
+        // 把 connect 的 logOn 阶段和预热串行化。锁只覆盖建连，不覆盖整条下载连接。
+        const lock = await webcookie.acquireLoginLock(onLog);
+        if (!lock) throw new Error('另一个进程正在建立 Steam 登录，请稍后重试');
+        try {
+          return await steamjs.connect(token.refreshToken, { onLog });
+        } finally {
+          webcookie.releaseLoginLock(lock);
+        }
+      })()
+        .then((c) => {
+          // 建立期间被 reset（或已有更新的 pending）：这份连接已过期，直接收掉，绝不装回共享位
+          if (sharedClientGen !== gen || sharedClientPending !== pending) {
+            try { c.logOff(); } catch { /* ignore */ }
+            throw staleClientError();
+          }
+          sharedClientPending = null;
+          c.on('error', () => { if (sharedClient === c) sharedClient = null; });
+          c.on('disconnected', () => { if (sharedClient === c) sharedClient = null; });
+          sharedClient = c;
+          return c;
+        }, (e) => {
+          if (sharedClientPending === pending) sharedClientPending = null;
+          if (sharedClientGen !== gen) throw staleClientError();
+          throw e;
+        });
+      sharedClientPending = pending;
+    }
+    try {
+      return await pending;
+    } catch (e) {
+      // 建连途中被重置：有限重试，避免调用方（播放超时自动重连等）正好撞上旧连接而直接失败
+      if (e && e.code === 'STALE_CLIENT') continue;
+      throw e;
+    }
   }
-  return sharedClientPending;
+  throw staleClientError();
 }
 
 async function downloadWithEngine(itemId, opts = {}) {
@@ -103,7 +139,7 @@ async function downloadWithEngine(itemId, opts = {}) {
   } catch (e) {
     if (e instanceof CancelledError || e.name === 'CancelledError') throw e;
     // 连接被 Steam 踢掉/过期/超时类故障时，下次重试用新连接
-    if (/403|HTTP error|Not Logged On|not logged on|disconnected|timed out|ETIMEDOUT|timeout/i.test(e.message || '')) resetSharedClient();
+    if (/403|HTTP error|Not Logged On|not logged on|disconnected|timed out|ETIMEDOUT|timeout/i.test(e.message || '')) resetSharedClient(client);
     throw require('./errors').humanize(e);
   } finally {
     cdn.releaseIdleSockets();

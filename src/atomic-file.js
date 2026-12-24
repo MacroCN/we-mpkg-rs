@@ -41,6 +41,103 @@ function tmpName(file) {
   return `${file}.${process.pid}.${Date.now()}.${++tmpCounter}.${Math.random().toString(36).slice(2, 6)}.tmp`;
 }
 
+function renameWithRetry(tmp, file) {
+  const retryable = new Set(['EPERM', 'EACCES', 'EBUSY']);
+  let lastErr = null;
+  for (let i = 0; i < 4; i++) {
+    try { fs.renameSync(tmp, file); return; }
+    catch (e) {
+      lastErr = e;
+      if (!retryable.has(e && e.code) || i === 3) throw e;
+      // Windows 上目标文件被短暂占用时 rename 会失败：绝不能删旧文件再改名，只能稍等重试
+      try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25 * (i + 1)); } catch { /* 平台不支持就快速重试 */ }
+    }
+  }
+  throw lastErr;
+}
+
+/**
+ * 通用同步原子写：tmp（独占打开，0600）→ 写入 → fsync → rename。
+ * 不删除旧目标再 rename；Windows 上 rename 被占用会重试，仍失败则保留旧文件并抛错。
+ * @param {string} file
+ * @param {string|Buffer} data
+ * @param {{mode?:number}} [opts]
+ */
+function writeFileAtomicSync(file, data, opts = {}) {
+  const mode = Number.isInteger(opts.mode) ? Number(opts.mode) : 0o600;
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = tmpName(file);
+  let fd = -1;
+  try {
+    fd = fs.openSync(tmp, 'wx', mode);
+    fs.writeFileSync(fd, data);
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = -1;
+    try { fs.chmodSync(tmp, mode); } catch { /* Windows 等平台不支持时忽略 */ }
+    renameWithRetry(tmp, file);
+    // rename 本身落盘：目录 fsync 失败不影响已经可见的新文件
+    try {
+      const dfd = fs.openSync(path.dirname(file), 'r');
+      try { fs.fsyncSync(dfd); } finally { fs.closeSync(dfd); }
+    } catch { /* 尽力而为 */ }
+  } catch (e) {
+    if (fd >= 0) { try { fs.closeSync(fd); } catch { /* ignore */ } }
+    try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+    throw e;
+  }
+}
+
+/**
+ * 仅当目标不存在时原子创建文件；已存在返回 false，绝不覆盖胜者内容。
+ * 优先 tmp + link（原子且内容已完整落盘）；不支持 hardlink 的文件系统退回 O_EXCL 写目标。
+ * @param {string} file
+ * @param {string|Buffer} data
+ * @param {{mode?:number}} [opts]
+ * @returns {boolean} true=本次创建成功；false=目标已存在
+ */
+function writeFileExclusiveSync(file, data, opts = {}) {
+  const mode = Number.isInteger(opts.mode) ? Number(opts.mode) : 0o600;
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = tmpName(file);
+  let fd = -1;
+  let tmpWritten = false;
+  try {
+    fd = fs.openSync(tmp, 'wx', mode);
+    fs.writeFileSync(fd, data);
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = -1;
+    try { fs.chmodSync(tmp, mode); } catch { /* ignore */ }
+    tmpWritten = true;
+    try {
+      fs.linkSync(tmp, file);
+      return true;
+    } catch (e) {
+      if (e && e.code === 'EEXIST') return false;
+      if (!e || !['EPERM', 'EACCES', 'ENOSYS', 'EOPNOTSUPP', 'EXDEV'].includes(e.code)) throw e;
+    }
+    // 极少数文件系统不支持 hardlink：退回独占创建最终文件，仍保证不覆盖已有密钥
+    let out = -1;
+    try {
+      out = fs.openSync(file, 'wx', mode);
+      fs.writeFileSync(out, data);
+      fs.fsyncSync(out);
+      fs.closeSync(out);
+      out = -1;
+      try { fs.chmodSync(file, mode); } catch { /* ignore */ }
+      return true;
+    } catch (e) {
+      if (out >= 0) { try { fs.closeSync(out); } catch { /* ignore */ } }
+      if (e && e.code === 'EEXIST') return false;
+      throw e;
+    }
+  } finally {
+    if (fd >= 0) { try { fs.closeSync(fd); } catch { /* ignore */ } }
+    if (tmpWritten || fd >= 0) { try { fs.unlinkSync(tmp); } catch { /* ignore */ } }
+  }
+}
+
 function writeJsonAtomic(file, value) {
   // 先序列化：循环引用等错误在创建临时文件之前就抛，不留下垃圾
   const json = JSON.stringify(value, null, 2);
@@ -145,4 +242,4 @@ function createJsonWriter(file, opts = {}) {
   };
 }
 
-module.exports = { writeJsonAtomic, writeJsonAtomicAsync, createJsonWriter };
+module.exports = { writeJsonAtomic, writeJsonAtomicAsync, createJsonWriter, writeFileAtomicSync, writeFileExclusiveSync };

@@ -395,6 +395,7 @@ function writeMetaNow(s) {
 }
 
 function saveSoon(s) {
+  if (!s || s.aborted) return;
   if (s.saveTimer) return;
   s.saveTimer = setTimeout(() => {
     s.saveTimer = null;
@@ -824,8 +825,8 @@ async function prepare(s) {
     try {
       details = await withTimeout(steamjs.getPublishedFileDetails(client, [s.id]), DETAIL_TIMEOUT_MS, '取壁纸详情超时');
     } catch (e) {
-      if (!e.timeout) throw e;
-      try { packjob.resetSharedClient(); } catch { /* ignore */ }
+      if (!e || !e.timeout) throw e;
+      try { packjob.resetSharedClient(client); } catch { /* ignore */ }
       client = await packjob.getSharedClient(log);
       details = await withTimeout(steamjs.getPublishedFileDetails(client, [s.id]), DETAIL_TIMEOUT_MS, '取壁纸详情超时');
     }
@@ -905,7 +906,8 @@ async function prewarmKey(client, s) {
     if (s && !s.keyReset) {
       s.keyReset = true;
       if (s.log) s.log('密钥失败，重连 Steam 后再试一次');
-      await resetClientForPlayback(s);
+      await resetClientForPlayback(s, client);
+      if (!s || s.aborted) return false;
       try {
         const c2 = s.client;
         await c2.getDepotDecryptionKey(steamjs.APP_ID, steamjs.DEPOT_ID);
@@ -1126,7 +1128,7 @@ function schedulePump(s, ms) {
   if (s.pumpTimer.unref) s.pumpTimer.unref();
 }
 
-function runJob(s, job) {
+function runJob(s, job, fetcher = downloadChunk) {
   const fg = job.prio === 1;
   if (fg) s.activeFg += 1; else s.activeBg += 1;
   const key = String(job.chunk.offset);
@@ -1142,11 +1144,32 @@ function runJob(s, job) {
   if (s.done.has(key)) { settleJob(job, null); release(); return; }
 
   s.inflight.set(key, job);
-  downloadChunk(s, chunk)
+  fetcher(s, chunk)
     .then(async (data) => {
+      if (!sessionAlive(s)) throw playbackAbortedError();
       if (!data || !data.length) throw new Error('内容分块为空');
-      if (!s.fh) s.fh = await fsp.open(s.filePath, 'r+');
-      await s.fh.write(data, 0, data.length, chunk.offset);
+      if (!sessionAlive(s)) throw playbackAbortedError();
+      let fh = s.fh;
+      if (!fh) {
+        fh = await fsp.open(s.filePath, 'r+');
+        // 等 open 期间会话可能已关闭：先检查，再决定是否发布到 s.fh
+        if (!sessionAlive(s)) {
+          try { await fh.close(); } catch { /* ignore */ }
+          throw playbackAbortedError();
+        }
+        if (s.fh) {
+          // readAt 并发打开了同一文件：保留它，关掉这次多开的句柄
+          try { await fh.close(); } catch { /* ignore */ }
+          fh = s.fh;
+        } else {
+          s.fh = fh;
+        }
+      }
+      if (!sessionAlive(s)) throw playbackAbortedError();
+      await fh.write(data, 0, data.length, chunk.offset);
+      // 写盘期间 closeSession 可能已设置 aborted 并关闭句柄：绝不能再改 done/bytes/complete，
+      // 也不能触发容器自检，否则已关闭会话会被重新写元数据或继续派生任务。
+      if (!sessionAlive(s)) throw playbackAbortedError();
       s.done.add(key);
       s.verified.add(key);   // downloadChunk 已校验过 sha，从磁盘再读时不用重复算
       s.bytesDone += chunk.size;
@@ -1165,10 +1188,15 @@ function runJob(s, job) {
       settleJob(job, null);
     })
     .catch((e) => {
-      // 记下原因：sweep 判定「永久补不完」时要把它写进播放页日志，别只留一句「未知」
-      s.lastError = e && e.message ? e.message : String(e);
-      noteChunkFail(s);
-      settleJob(job, e);
+      const aborted = !!(s.aborted || (e && e.code === 'PLAYBACK_ABORTED')) || !sessionAlive(s);
+      const err = aborted ? playbackAbortedError() : e;
+      if (!aborted) {
+        // 记下原因：sweep 判定「永久补不完」时要把它写进播放页日志，别只留一句「未知」
+        s.lastError = e && e.message ? e.message : String(e);
+        noteChunkFail(s);
+      }
+      // 关闭/作废也必须 settle，否则 waitJob / streamRange 会永远挂着
+      settleJob(job, err);
     })
     .finally(() => {
       s.inflight.delete(key);
@@ -1220,6 +1248,12 @@ function prefetch(s, from, n, prio) {
  */
 function sessionAlive(s) {
   return !!s && !s.aborted && sessions.get(s.id) === s;
+}
+
+function playbackAbortedError() {
+  const e = new Error('播放会话已关闭');
+  e.code = 'PLAYBACK_ABORTED';
+  return e;
 }
 
 /** 安静一会儿之后再补整份缓存：播放流一结束就有机会接着补，不用等 5 分钟的 sweep */
@@ -1400,15 +1434,22 @@ function chunkOnce(s, chunk) {
  * —— Web API（取详情、manifest）还通，CM 请求却被回一个 Fail(EResult=2)，
  * 于是分块全挂、界面永远在拉流。这里在整块彻底失败后强制重连一次，再取一遍。
  */
-async function resetClientForPlayback(s) {
+async function resetClientForPlayback(s, fromClient) {
+  if (!s || s.aborted) return;
   try {
     const packjob = require('./packjob');
     const cdn = require('./cdn');
-    packjob.resetSharedClient();
+    // 只清理本次会话用的那条连接：别的任务刚建好的新共享连接不能被旧会话踢掉。
+    // 首次 prepare 时 prewarmKey 跑在 s.client 赋值之前，必须由调用方传入本次用的 client。
+    const oldClient = fromClient || s.client || null;
+    if (oldClient) packjob.resetSharedClient(oldClient);
     const client = await packjob.getSharedClient(() => {});
+    if (s.aborted) return;
     s.client = client;
     await prewarmKey(client, s);
+    if (s.aborted) return;
     const servers = await cdn.getOrderedServers(client, {});
+    if (s.aborted) return;
     if (servers.length) {
       s.servers = servers;
       s.picker = new cdn.ServerPicker(servers);
@@ -1421,26 +1462,44 @@ async function resetClientForPlayback(s) {
 
 function downloadChunk(s, chunk) {
   return chunkOnce(s, chunk).catch(async (e) => {
+    // 已关闭的会话不再重连/改共享连接，直接让等待方结束
+    if (s && s.aborted) throw playbackAbortedError();
     // 熔断期内的快速失败不是连接问题：直接抛，别为它重连整条 Steam（30 秒白等）
     if (e && e.code === 'NET_COOL') throw e;
     // CM 连接「半死」只会回 eresult（"Fail"），这里给一次重连补救的机会
     if (s.clientReset) {
       if (s.resetPending) { try { await s.resetPending; } catch { /* ignore */ } }
+      if (s.aborted) throw playbackAbortedError();
       throw e;
     }
     s.clientReset = true;
     if (s.log) s.log(`分块获取失败（${e && e.message}），重连 Steam 后重试`);
     s.resetPending = resetClientForPlayback(s);
     await s.resetPending;
+    if (s.aborted) throw playbackAbortedError();
     return chunkOnce(s, chunk);
   });
 }
 
 async function readAt(s, pos, len) {
+  if (!s || s.aborted) throw playbackAbortedError();
   // 用 r+ 打开：同一句柄后面还要按 chunk 写入，别开成只读
-  if (!s.fh) s.fh = await fsp.open(s.filePath, 'r+');
+  if (!s.fh) {
+    const fh = await fsp.open(s.filePath, 'r+');
+    if (s.aborted) {
+      try { await fh.close(); } catch { /* ignore */ }
+      throw playbackAbortedError();
+    }
+    if (s.fh) {
+      try { await fh.close(); } catch { /* ignore */ }
+    } else {
+      s.fh = fh;
+    }
+  }
+  if (s.aborted) throw playbackAbortedError();
   const buf = Buffer.allocUnsafe(len);
   const r = await s.fh.read(buf, 0, len, pos);
+  if (s.aborted) throw playbackAbortedError();
   return buf.subarray(0, r.bytesRead);
 }
 
@@ -2159,6 +2218,16 @@ function metaOf(s) {
 async function closeSession(s) {
   // 让仍在后台跑的 prepare/faststart/音频任务看到终止标记，别再操作已关闭会话的文件。
   s.aborted = true;
+  // 立刻叫醒所有等块的请求：排队中的任务不会再有 pump 来消费，在飞任务也可能卡在网络；
+  // 不 settle 的话 streamRange 会一直挂住。
+  const abortErr = playbackAbortedError();
+  if (s.pend) {
+    for (const j of s.pend.values()) settleJob(j, abortErr);
+    s.pend.clear();
+  }
+  if (s.inflight) {
+    for (const j of s.inflight.values()) settleJob(j, abortErr);
+  }
   cancelAudioJob(s.id);
   if (s.fh) { try { await s.fh.close(); } catch { /* ignore */ } s.fh = null; }
   if (s.bgTimer) { clearTimeout(s.bgTimer); s.bgTimer = null; }
@@ -2469,7 +2538,8 @@ module.exports = {
   },
   CHUNK_RETRY, RETRY_BASE_MS, RETRY_MAX_MS, BG_IDLE_MS, BG_RATE_BPS, NET_COOL_MS,
   // 测试用：取块调度（「离最近请求位置最近」的排序）
-  _takeJob: takeJob, _makeJob: makeJob,
+  _takeJob: takeJob, _makeJob: makeJob, __runJob: runJob,
+  _resetClientForPlayback: resetClientForPlayback,
   // 测试用：「整份 sha 验过没有」的判定（有标记就别每次开播重算 110 MB）
   _shouldVerifyComplete: shouldVerifyComplete, _verifyStampOf: verifyStampOf,
   // 测试用：真跑一遍整份校验（这条后台路径以前只被人眼看过，beta.44 就在里面漏了一个未声明变量）

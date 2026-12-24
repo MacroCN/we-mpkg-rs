@@ -48,8 +48,17 @@ function currentProxy() {
 
 /** 通过 HTTP 代理 CONNECT 出一条到 host:port 的原始 TCP 连接 */
 function tunnelViaProxy(host, port, cb) {
+  let finished = false;
+  const done = (err, socket) => {
+    if (finished) {
+      if (socket) { try { socket.destroy(); } catch { /* ignore */ } }
+      return;
+    }
+    finished = true;
+    cb(err, socket);
+  };
   const p = currentProxy();
-  if (!p) return cb(new Error('没有配置代理'));
+  if (!p) return done(new Error('没有配置代理'));
   const headers = { Host: `${host}:${port}` };
   if (p.auth) headers['Proxy-Authorization'] = p.auth;
   const req = http.request({
@@ -62,15 +71,25 @@ function tunnelViaProxy(host, port, cb) {
     agent: new http.Agent({ keepAlive: false }),
   });
   req.setTimeout(DIRECT_TIMEOUT, () => req.destroy(new Error('Proxy CONNECT timed out')));
-  req.once('error', (e) => cb(e));
+  req.once('error', (e) => done(e));
   req.once('connect', (res, socket) => {
     if (res.statusCode !== 200) {
       socket.destroy();
-      return cb(new Error(`Proxy CONNECT ${res.statusCode}`));
+      return done(new Error(`Proxy CONNECT ${res.statusCode}`));
     }
-    cb(null, socket);
+    done(null, socket);
   });
   req.end();
+}
+
+/** 给 tls.connect 准备选项：只保留 TLS 相关字段，建连字段由调用方显式给（避免 host/port/path 等干扰隧道 socket） */
+function proxyTlsOptions(options, host) {
+  const {
+    host: _host, hostname: _hostname, port: _port, path: _path, family: _family,
+    localAddress: _localAddress, localPort: _localPort, lookup: _lookup, hints: _hints,
+    agent: _agent, createConnection: _createConnection, ...rest
+  } = options || {};
+  return Object.assign(rest, { servername: (options && options.servername) || host });
 }
 
 // 元信息请求优先代理；资源 CDN 不在这些域名里，保持直连优先
@@ -117,54 +136,71 @@ class DirectFirstHttpsAgent extends https.Agent {
     const host = options.host || options.hostname;
     const port = Number(options.port) || 443;
     let settled = false;
+    let fallbackStarted = false;
     let timer = null;
+    const clearTimer = () => { if (timer) { clearTimeout(timer); timer = null; } };
     const finish = (err, socket) => {
-      if (settled) return;
+      if (settled) {
+        if (socket) { try { socket.destroy(); } catch { /* ignore */ } }
+        return;
+      }
       settled = true;
-      if (timer) clearTimeout(timer);
+      clearTimer();
       cb(err, socket);
+    };
+    const arm = (target, msg) => {
+      clearTimer();
+      timer = setTimeout(() => target.destroy(new Error(msg)), DIRECT_TIMEOUT);
+    };
+    const secureOverProxy = (socket) => {
+      if (settled) {
+        try { socket.destroy(); } catch { /* ignore */ }
+        return;
+      }
+      const secure = tls.connect(Object.assign(proxyTlsOptions(options, host), { socket }));
+      arm(secure, '代理 TLS 握手超时');
+      secure.once('secureConnect', () => finish(null, secure));
+      secure.once('error', (e) => { secure.destroy(); finish(e); });
     };
     const route = routeFor(host);
     if (route === 'proxy') {
       // 元信息请求：先走代理；代理挂了再回落直连
       tunnelViaProxy(host, port, (err, socket) => {
-        if (!err) {
-          const secure = tls.connect({ socket, servername: options.servername || host });
-          secure.once('secureConnect', () => finish(null, secure));
-          secure.once('error', (e) => { secure.destroy(); finish(e); });
-          return;
-        }
-        const direct = tls.connect({ ...options, host, port, servername: options.servername || host });
-        timer = setTimeout(() => direct.destroy(new Error('直连回退超时')), DIRECT_TIMEOUT);
+        if (!err) return secureOverProxy(socket);
+        if (settled) return;
+        const direct = tls.connect(Object.assign(proxyTlsOptions(options, host), { host, port }));
+        arm(direct, '直连回退超时');
         direct.once('secureConnect', () => finish(null, direct));
         direct.once('error', (e) => finish(e));
       });
       return;
     }
     if (route === 'direct') {
-      const direct = tls.connect({ ...options, host, port, servername: options.servername || host });
-      timer = setTimeout(() => direct.destroy(new Error('直连超时')), DIRECT_TIMEOUT);
+      const direct = tls.connect(Object.assign(proxyTlsOptions(options, host), { host, port }));
+      arm(direct, '直连超时');
       direct.once('secureConnect', () => finish(null, direct));
       direct.once('error', (e) => finish(e));
       return;
     }
-    const direct = tls.connect({ ...options, host, port, servername: options.servername || host });
+    const direct = tls.connect(Object.assign(proxyTlsOptions(options, host), { host, port }));
     const fallback = () => {
-      if (settled) return;
+      if (settled || fallbackStarted) return;
+      fallbackStarted = true;
+      clearTimer();
       direct.destroy();
       if (!currentProxy()) return finish(new Error(`直连 ${host}:${port} 失败，且未配置代理`));
       tunnelViaProxy(host, port, (err, socket) => {
         if (err) return finish(err);
-        const secure = tls.connect({ socket, servername: options.servername || host });
-        secure.once('secureConnect', () => finish(null, secure));
-        secure.once('error', (e) => { secure.destroy(); finish(e); });
+        secureOverProxy(socket);
       });
     };
+    // 直连超时必须走 fallback（先经代理再决定失败），不能只 destroy 掉直连
+    clearTimer();
     timer = setTimeout(() => {
       if (settled) return;
       fallback();
     }, DIRECT_TIMEOUT);
-    direct.once('secureConnect', () => finish(null, direct));
+    direct.once('secureConnect', () => { if (!fallbackStarted) finish(null, direct); else direct.destroy(); });
     direct.once('error', () => fallback());
   }
 }
@@ -174,20 +210,30 @@ class DirectFirstHttpAgent extends http.Agent {
     const host = options.host || options.hostname;
     const port = Number(options.port) || 80;
     let settled = false;
+    let fallbackStarted = false;
     let timer = null;
+    const clearTimer = () => { if (timer) { clearTimeout(timer); timer = null; } };
     const finish = (err, socket) => {
-      if (settled) return;
+      if (settled) {
+        if (socket) { try { socket.destroy(); } catch { /* ignore */ } }
+        return;
+      }
       settled = true;
-      if (timer) clearTimeout(timer);
+      clearTimer();
       cb(err, socket);
+    };
+    const arm = (target, msg) => {
+      clearTimer();
+      timer = setTimeout(() => target.destroy(new Error(msg)), DIRECT_TIMEOUT);
     };
     const route = routeFor(host);
     if (route === 'proxy') {
       // 元信息请求：先走代理；代理挂了再回落直连
       tunnelViaProxy(host, port, (err, socket) => {
         if (!err) return finish(null, socket);
+        if (settled) return;
         const direct = net.connect({ ...options, host, port });
-        timer = setTimeout(() => direct.destroy(new Error('直连回退超时')), DIRECT_TIMEOUT);
+        arm(direct, '直连回退超时');
         direct.once('connect', () => finish(null, direct));
         direct.once('error', (e) => finish(e));
       });
@@ -195,23 +241,25 @@ class DirectFirstHttpAgent extends http.Agent {
     }
     if (route === 'direct') {
       const direct = net.connect({ ...options, host, port });
-      timer = setTimeout(() => direct.destroy(new Error('直连超时')), DIRECT_TIMEOUT);
+      arm(direct, '直连超时');
       direct.once('connect', () => finish(null, direct));
       direct.once('error', (e) => finish(e));
       return;
     }
     const direct = net.connect({ ...options, host, port });
     const fallback = () => {
-      if (settled) return;
+      if (settled || fallbackStarted) return;
+      fallbackStarted = true;
+      clearTimer();
       direct.destroy();
       if (!currentProxy()) return finish(new Error(`直连 ${host}:${port} 失败，且未配置代理`));
-      tunnelViaProxy(host, port, finish);
+      tunnelViaProxy(host, port, (err, socket) => {
+        if (err) return finish(err);
+        finish(null, socket);
+      });
     };
-    timer = setTimeout(() => {
-      if (settled) return;
-      fallback();
-    }, DIRECT_TIMEOUT);
-    direct.once('connect', () => finish(null, direct));
+    arm(direct, '直连超时');
+    direct.once('connect', () => { if (!fallbackStarted) finish(null, direct); else direct.destroy(); });
     direct.once('error', () => fallback());
   }
 }

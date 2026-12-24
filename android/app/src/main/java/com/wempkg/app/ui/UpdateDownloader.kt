@@ -185,13 +185,23 @@ object UpdateDownloader {
                 if (!isCurrent(gen)) return@launch
                 try {
                     val file = fetch(app, candidates, fileName, version, sha256, gen)
-                    if (!isCurrent(gen)) return@launch
-                    Logx.event("update", "APK 下载完成 v" + version + " " + (file.length() / 1048576) + "MB")
-                    updateState(gen) {
-                        it.copy(running = false, percent = 100, file = file, done = file.length(), total = file.length(), error = null)
+                    // 完成状态与完成通知必须在同一把锁里检查 generation 后一起落地：
+                    // 否则 cancel() 可能恰好挤在 fetch 返回与 updateState 之间，把已完成状态覆盖成「已取消」，
+                    // 或者旧任务在取消后又把「下载完成」通知挂出来。
+                    var completed = false
+                    synchronized(lock) {
+                        if (gen == generation) {
+                            Logx.event("update", "APK 下载完成 v" + version + " " + (file.length() / 1048576) + "MB")
+                            state = state.copy(
+                                running = false, percent = 100, file = file,
+                                done = file.length(), total = file.length(), error = null,
+                            )
+                            cancelProgress(app)
+                            notifyDone(app, version, file)
+                            completed = true
+                        }
                     }
-                    cancelProgress(app)
-                    notifyDone(app, version, file)
+                    if (!completed) return@launch
                 } catch (e: CancellationException) {
                     if (isCurrent(gen)) {
                         updateState(gen) { it.copy(running = false, error = "已取消") }
@@ -229,6 +239,9 @@ object UpdateDownloader {
         var runningJob: Job? = null
         var conn: HttpURLConnection? = null
         synchronized(lock) {
+            // 已完成/已取消/从未开始时点取消是空操作：不能再自增 generation 或改 state，
+            // 否则会覆盖刚完成的「下载完成」状态，甚至误伤后续任务。
+            if (!state.running) return
             generation++
             lease = activeLease
             activeLease = null

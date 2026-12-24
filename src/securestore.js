@@ -13,36 +13,51 @@ const path = require('path');
 
 const { config } = require('./config');
 const { warnOnce } = require('./warn');
+const { writeFileAtomicSync, writeFileExclusiveSync } = require('./atomic-file');
 
 const MARK = '__we_mpkg_enc';
 const KEY_FILE = path.join(config.CACHE_DIR, '.secret-key');
-function localKey() {
-  let raw = null;
+
+/** 读取完整 32 字节密钥；不存在返回 null，长度异常返回损坏的原文件内容 */
+function readKeyFile() {
   try {
-    raw = fs.readFileSync(KEY_FILE);
+    return fs.readFileSync(KEY_FILE);
   } catch (e) {
-    if (e.code !== 'ENOENT') throw new Error(`读取本机密钥失败（${e.message}）`);
+    if (e && e.code === 'ENOENT') return null;
+    throw new Error(`读取本机密钥失败（${e.message}）`);
   }
-  if (raw) {
-    if (raw.length === 32) return raw;
-    // 密钥文件被截断/写坏：备份后重建，别让「导入凭据」整体不可用。
-    // 历史密文凭据无法恢复（AES 密钥不可逆），用户需重新登录一次；
-    // 旧明文凭据不带 MARK、不经过 aesOpen，照常能读。
-    // 只在长度异常时重建：长度正常却解不开多半是密文存储损坏，
-    // 这时重建密钥会把其它本来能读的凭据一起废掉。
-    const backup = `${KEY_FILE}.corrupt-${Date.now()}`;
-    try {
-      fs.renameSync(KEY_FILE, backup);
-      console.log(`  ⚠ 本机密钥损坏，已备份到 ${backup}；历史加密凭据需重新登录`);
-    } catch (e) {
-      warnOnce('securestore.key.backup', '本机密钥备份失败，仍会继续重建', e);
+}
+
+function localKey() {
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const raw = readKeyFile();
+    if (raw && raw.length === 32) return raw;
+    if (raw) {
+      // 再读一次：别的进程可能刚好在两次读之间把损坏文件换成了完整密钥（或首次创建完成）
+      const again = readKeyFile();
+      if (again && again.length === 32) return again;
+      // 密钥文件被截断/写坏：备份后重建，别让「导入凭据」整体不可用。
+      // 历史密文凭据无法恢复（AES 密钥不可逆），用户需重新登录一次；
+      // 旧明文凭据不带 MARK、不经过 aesOpen，照常能读。
+      // 只在长度异常时重建：长度正常却解不开多半是密文存储损坏，
+      // 这时重建密钥会把其它本来能读的凭据一起废掉。
+      const backup = `${KEY_FILE}.corrupt-${Date.now()}.${process.pid}.${Math.random().toString(36).slice(2, 6)}`;
+      try {
+        fs.renameSync(KEY_FILE, backup);
+        console.log(`  ⚠ 本机密钥损坏，已备份到 ${backup}；历史加密凭据需重新登录`);
+      } catch (e) {
+        if (e && e.code === 'ENOENT') continue;
+        warnOnce('securestore.key.backup', '本机密钥备份失败，仍会继续重建', e);
+        // 备份失败时原子覆盖损坏文件（仍然不能接受半截密钥）；随后循环回读
+        writeFileAtomicSync(KEY_FILE, crypto.randomBytes(32), { mode: 0o600 });
+      }
+      continue;
     }
+    const key = crypto.randomBytes(32);
+    // 多进程（主服务/独立下载中心）并发首次创建：只能独占创建，输者回读胜者密钥，不能覆盖
+    if (writeFileExclusiveSync(KEY_FILE, key, { mode: 0o600 })) return key;
   }
-  fs.mkdirSync(path.dirname(KEY_FILE), { recursive: true });
-  const key = crypto.randomBytes(32);
-  fs.writeFileSync(KEY_FILE, key, { mode: 0o600 });
-  try { fs.chmodSync(KEY_FILE, 0o600); } catch { /* 尽力而为 */ }
-  return key;
+  throw new Error('无法读取或创建本机密钥');
 }
 
 function aesSeal(buf) {
@@ -62,8 +77,8 @@ function aesOpen(env) {
 function writeJson(file, obj) {
   const plain = Buffer.from(JSON.stringify(obj), 'utf8');
   const env = Object.assign({ [MARK]: true }, aesSeal(plain));
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, JSON.stringify(env));
+  // 凭据文件也用原子写：中途被杀不会留下半截 JSON；0600 避免同机其它用户读取
+  writeFileAtomicSync(file, JSON.stringify(env), { mode: 0o600 });
   return true;
 }
 

@@ -24,10 +24,15 @@ object DiagExport {
     private const val MAX_TOTAL_BYTES = 12L * 1024 * 1024
     private const val KEEP_ZIPS = 3
 
-    private val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US)
+    /**
+     * 诊断包文件名带毫秒；本对象在进程内串行构建（@Synchronized），
+     * 同时每次使用新的 SimpleDateFormat（它不是线程安全的，minSdk 24 不能用 java.time）。
+     */
+    private fun stampName(): String = SimpleDateFormat("yyyyMMdd-HHmmss-SSS", Locale.US).format(Date())
 
     fun dir(ctx: Context): File = File(ctx.cacheDir, "diag").apply { mkdirs() }
 
+    @Synchronized
     fun build(ctx: Context): File {
         val dir = dir(ctx)
         // 旧包只留最近几个，避免 cache 越来越大
@@ -36,7 +41,12 @@ object DiagExport {
             ?.drop(KEEP_ZIPS - 1)
             ?.forEach { it.delete() }
 
-        val out = File(dir, "diag-" + stamp.format(Date()) + ".zip")
+        val baseName = "diag-" + stampName()
+        var out = File(dir, "$baseName.zip")
+        var suffix = 1
+        while (out.exists()) {
+            out = File(dir, "$baseName-${suffix++}.zip")
+        }
         var written = 0L
         ZipOutputStream(BufferedOutputStream(FileOutputStream(out))).use { zos ->
             written += put(zos, "README.txt", readme(ctx))
@@ -190,7 +200,7 @@ object DiagExport {
         Regex("eyJ[A-Za-z0-9_\\-]{10,}\\.[A-Za-z0-9_\\-]{10,}\\.[A-Za-z0-9_\\-]{5,}"),
         Regex("[A-Za-z0-9_\\-+/=]{90,}"),
         // key=value / "key": "value" 形式的敏感字段
-        Regex("(?i)(\"?(?:refresh_?token|access_?token|token|password|passwd|pwd|secret|steamLoginSecure|sessionid|authorization|cookie)\"?\\s*[:=]\\s*\"?)([^\"\\s,;&}]{6,})"),
+        Regex("(?i)(\"?(?:refresh_?token|access_?token|token|password|passwd|pwd|secret|steamLoginSecure|sessionid|authorization|cookie|x-wempkg-ui|x_wempkg_ui)\"?\\s*[:=]\\s*\"?)([^\"\\s,;&}]{6,})"),
         // 代理 URL 里的账号密码
         Regex("(https?://)[^:/@\\s]+:[^@/\\s]+@"),
         // SteamID64

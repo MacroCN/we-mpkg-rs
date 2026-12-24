@@ -542,6 +542,7 @@ function acquireWorkshop(maxWaitMs = 10000) {
   return new Promise((resolve) => {
     let settled = false;
     let released = false;
+    let timer = null;
     const release = () => {
       if (released) return;
       released = true;
@@ -552,13 +553,15 @@ function acquireWorkshop(maxWaitMs = 10000) {
     const grant = () => {
       if (settled) return;
       settled = true;
+      if (timer) { clearTimeout(timer); timer = null; }
       workshopActive++;
       resolve(release);
     };
     if (workshopActive === 0) return grant();
     const waiter = () => grant();
     workshopWaiters.push(waiter);
-    setTimeout(() => {
+    timer = setTimeout(() => {
+      timer = null;
       if (settled) return;
       const i = workshopWaiters.indexOf(waiter);
       if (i >= 0) workshopWaiters.splice(i, 1);

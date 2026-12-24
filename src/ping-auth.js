@@ -22,4 +22,22 @@ function verify(token, nonce, got) {
   return crypto.timingSafeEqual(Buffer.from(expected, 'hex'), Buffer.from(actual, 'hex'));
 }
 
-module.exports = { proof, verify };
+/**
+ * 下载中心专用 proof：用域分离派生密钥，不能复用主服务 /api/ping 的裸 HMAC。
+ * 原因：主服务 /api/ping?nonce= 无需口令就会返回 HMAC(ui-token, nonce)，
+ * 同机恶意进程可以拿 hub 的 nonce 去主服务换 proof；派生后两套 proof 互不通用，
+ * 同时不改动 Android 侧现有的 /api/ping 校验协议。
+ */
+function hubProof(token, nonce) {
+  const key = crypto.createHash('sha256').update(`wempkg-hub:${String(token || '')}`).digest();
+  return crypto.createHmac('sha256', key).update(String(nonce || '')).digest('hex');
+}
+
+function hubVerify(token, nonce, got) {
+  const expected = hubProof(token, nonce);
+  const actual = String(got || '').trim().toLowerCase();
+  if (!token || !nonce || !/^[0-9a-f]{64}$/.test(actual)) return false;
+  return crypto.timingSafeEqual(Buffer.from(expected, 'hex'), Buffer.from(actual, 'hex'));
+}
+
+module.exports = { proof, verify, hubProof, hubVerify };
