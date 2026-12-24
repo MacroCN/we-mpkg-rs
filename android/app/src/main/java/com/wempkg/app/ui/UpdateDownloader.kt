@@ -524,12 +524,20 @@ object UpdateDownloader {
 
     // ---- 通知 ----
 
+    /** 通知在后台线程构造，直接读持久化的语言偏好，避免跨线程读 Compose 状态。 */
+    private fun nText(context: Context, zh: String, en: String): String =
+        if (UiPrefs.lang(context) == "en") en else zh
+
     private fun ensureChannel(context: Context) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         val nm = context.getSystemService(NotificationManager::class.java) ?: return
         if (nm.getNotificationChannel(CHANNEL_ID) != null) return
-        val ch = NotificationChannel(CHANNEL_ID, "应用更新", NotificationManager.IMPORTANCE_LOW)
-        ch.setDescription("更新包下载进度与下载完成提示")
+        val ch = NotificationChannel(
+            CHANNEL_ID,
+            nText(context, "应用更新", "App updates"),
+            NotificationManager.IMPORTANCE_LOW,
+        )
+        ch.setDescription(nText(context, "更新包下载进度与下载完成提示", "Update download progress and completion notice"))
         ch.setShowBadge(true)
         nm.createNotificationChannel(ch)
     }
@@ -545,7 +553,7 @@ object UpdateDownloader {
             else "%.1f MB".format(done / 1048576.0)
             val b = builder(context)
                 .setSmallIcon(android.R.drawable.stat_sys_download)
-                .setContentTitle("正在下载 $version")
+                .setContentTitle(nText(context, "正在下载 $version", "Downloading $version"))
                 .setContentText(text)
                 .setOnlyAlertOnce(true)
                 .setOngoing(true)
@@ -570,8 +578,8 @@ object UpdateDownloader {
             )
             val b = builder(context)
                 .setSmallIcon(android.R.drawable.stat_sys_download_done)
-                .setContentTitle("$version 下载完成")
-                .setContentText("点这里安装；也可以在设置页点「安装」")
+                .setContentTitle(nText(context, "$version 下载完成", "$version downloaded"))
+                .setContentText(nText(context, "点这里安装；也可以在设置页点「安装」", "Tap to install, or tap Install in Settings"))
                 .setAutoCancel(true)
                 .setContentIntent(pi)
             context.getSystemService(NotificationManager::class.java)

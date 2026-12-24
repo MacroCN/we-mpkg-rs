@@ -52,7 +52,7 @@ internal val TAG_ZH: Map<String, String> = mapOf(
     "Asset" to "素材",
     "Standard Definition" to "标清",
     "Ultrawide Standard Definition" to "超宽标清",
-    "Other resolution" to "其它分辨率",
+    "Other resolution" to "其他分辨率",
     "Dynamic resolution" to "动态分辨率",
     "Ultrawide" to "超宽",
     "Dual" to "双屏",

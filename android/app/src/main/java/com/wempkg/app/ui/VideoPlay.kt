@@ -412,7 +412,7 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
                         ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     )
                 }
-                hud = t("改整机亮度需要「修改系统设置」权限，去设置里允许后即可", "Allow “Modify system settings” to change system brightness")
+                hud = t("改整机亮度需要「修改系统设置」权限，去系统设置里允许后即可生效", "Allow “Modify system settings” to change system brightness")
                 hudSeq += 1
                 return
             }

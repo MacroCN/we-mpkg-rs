@@ -120,7 +120,7 @@ fun OutputsScreen() {
                 }
                 files.isEmpty() && !loading -> GlassHint(
                     t("还没有成品。任务跑完后 mpkg 会出现在这里","No files yet. mpkg output shows up here after a job finishes") +
-                        if (dir.isNotBlank()) "（$dir）" else "",
+                        if (dir.isNotBlank()) t("（$dir）", " ($dir)") else "",
                     Modifier.padding(16.dp),
                 )
                 else -> LazyColumn(
@@ -191,8 +191,8 @@ fun OutputsScreen() {
             title = { Text(t("删除 ${names.size} 个文件？","Delete ${names.size} file(s)?"), color = Glass.Ink) },
             text = {
                 Text(
-                    t("将从输出目录永久删除：","Permanently delete from the output folder: ") + names.take(3).joinToString("、") +
-                        if (names.size > 3) t(" 等 ${names.size} 个"," and ${names.size} total") else "",
+                    t("将从输出目录永久删除：","Permanently delete from the output folder: ") + names.take(3).joinToString(t("、", ", ")) +
+                        if (names.size > 3) t(" 等 ${names.size} 个"," (${names.size} files in total)") else "",
                     color = Glass.InkDim,
                 )
             },
@@ -230,7 +230,7 @@ fun OutputsScreen() {
                 ) { Text(if (busy) t("删除中…","Deleting…") else t("删除","Delete"), color = Glass.Danger) }
             },
             dismissButton = {
-                TextButton(onClick = { confirmDelete = false }) { Text("取消", color = Glass.InkDim) }
+                TextButton(onClick = { confirmDelete = false }) { Text(t("取消", "Cancel"), color = Glass.InkDim) }
             },
         )
     }

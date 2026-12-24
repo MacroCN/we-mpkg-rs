@@ -560,7 +560,7 @@ fun SettingsScreen(
                             else -> {
                                 val chName = if (channel == "stable") t("稳定通道","stable") else t("Beta 通道","beta")
                                 t("已是最新：","Up to date: ") + r.str("latest").ifEmpty { cur } +
-                                    t("（当前 ","(current ") + cur + " / " + chName + "）"
+                                    t("（当前 "," (current ") + cur + " / " + chName + t("）", ")")
                             }
                         }
                         if (r != null) {
@@ -629,7 +629,7 @@ fun SettingsScreen(
                     } else if (!dlBusy && dl.version == ver && dl.error != null) {
                         Spacer(Modifier.height(6.dp))
                         Text(
-                            t("✘ ","✘ ") + dl.error + if (dl.resumedFrom > 0) t("（进度已保留，可继续下载）"," (progress kept, download to resume)") else "",
+                            t("✘ ","✘ ") + dl.error + if (dl.resumedFrom > 0) t("（进度已保留，可继续下载）"," (progress kept; download can resume)") else "",
                             color = Glass.InkDim, fontSize = 10.sp,
                         )
                     }
@@ -930,7 +930,7 @@ fun SettingsScreen(
                                     if (!isLocal) {
                                         // 用户可能在本地模式切到 token 后又切到远程：这里兜一层，别让输入框误导
                                         Text(
-                                            t("远程模式请在服务端登录，本地导入不生效","Sign in on the server in remote mode"),
+                                            t("远程模式请在服务端登录，本地导入不生效","Sign in on the server in remote mode; local import has no effect."),
                                             color = Glass.InkDim, fontSize = 12.sp,
                                         )
                                     } else {
@@ -950,7 +950,7 @@ fun SettingsScreen(
                                                 val ok = r?.optBoolean("ok", false) == true
                                                 hint = if (ok) {
                                                     tokenText = ""
-                                                    "✔ 凭据已导入"
+                                                    t("✔ 凭据已导入", "✔ Credential imported")
                                                 } else {
                                                     "✘ " + (r?.str("error").orEmpty().ifEmpty { t("请求失败","Request failed") })
                                                 }
@@ -1330,7 +1330,7 @@ fun SettingsScreen(
                         Spacer(Modifier.height(4.dp))
                         Text(
                             t("在日志采集开启的前提下，额外记录网络耗时、启动时间线与性能采样（24 小时后自动关闭）。会增加耗电和日志体积，只在排查卡顿、耗电、下载失败时开。",
-                              "On top of log capture, also records network timings, the startup timeline and perf samples (auto-off after 24 hours). Costs battery and log space — use it only while diagnosing jank, battery drain or download failures."),
+                              "In addition to log capture, deep diagnostics also records network timings, the startup timeline and perf samples (auto-off after 24 hours). It costs battery and log space — use it only while diagnosing jank, battery drain or download failures."),
                             color = Glass.InkFaint, fontSize = 11.sp,
                         )
                         Spacer(Modifier.height(8.dp))
@@ -1443,7 +1443,7 @@ fun SettingsScreen(
                     Text(
                         t(
                             "编辑 JSON 后保存为本地自定义并立即生效（会覆盖上方模板）；只写需要覆盖的字段即可（参考仓库 glass-config.example.json）。",
-                            "Saving JSON applies a local custom config immediately and overrides the preset above; only overridden fields are required.",
+                            "Saving JSON applies a local custom config immediately and overrides the preset above; only overridden fields are required (see glass-config.example.json in the repository).",
                         ),
                         color = Glass.InkDim, fontSize = 12.sp,
                     )

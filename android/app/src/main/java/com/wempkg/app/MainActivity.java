@@ -46,6 +46,11 @@ public class MainActivity extends ComponentActivity {
     private View splashView;
     private long splashShownAt = 0;
 
+    /** 原生 Toast/分享面板的文案跟随设置页里的界面语言。 */
+    private String uiText(String zh, String en) {
+        return "en".equals(com.wempkg.app.ui.UiPrefs.INSTANCE.lang(this)) ? en : zh;
+    }
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -118,23 +123,27 @@ public class MainActivity extends ComponentActivity {
         // Compose 界面通过 NativeHost 调原生能力（导入壁纸引擎/打开成品/选目录/回启动页）
         com.wempkg.app.ui.Native.install(new com.wempkg.app.ui.NativeHost() {
             @Override public String openMpkg(String path) {
-                if (path == null || path.trim().isEmpty()) return "✘ 没有拿到 mpkg 路径";
+                if (path == null || path.trim().isEmpty()) return uiText("✘ 没有拿到 mpkg 路径", "✘ No mpkg path");
                 File f = new File(path.trim());
-                if (!MpkgProvider.isAllowedFile(MainActivity.this, f)) return "✘ 只允许导入产出目录里的 .mpkg";
+                if (!MpkgProvider.isAllowedFile(MainActivity.this, f)) {
+                    return uiText("✘ 只允许导入输出目录里的 .mpkg", "✘ Only .mpkg files in the output folder can be imported");
+                }
                 return sendToWallpaperEngine(f.getAbsolutePath());
             }
 
             @Override public String openFile(String path) {
-                if (path == null || path.trim().isEmpty()) return "✘ 没有拿到文件路径";
+                if (path == null || path.trim().isEmpty()) return uiText("✘ 没有拿到文件路径", "✘ No file path");
                 File f = new File(path.trim());
-                if (!MpkgProvider.isAllowedExportFile(MainActivity.this, f)) return "✘ 只允许打开产出目录里的文件";
+                if (!MpkgProvider.isAllowedExportFile(MainActivity.this, f)) {
+                    return uiText("✘ 只允许打开输出目录里的文件", "✘ Only files in the output folder can be opened");
+                }
                 try {
                     Uri uri = MpkgProvider.uriFor(f);
                     Intent it = new Intent(Intent.ACTION_VIEW);
                     it.setDataAndType(uri, MpkgProvider.mimeOf(f.getName()));
                     it.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
                     startActivity(it);
-                    return "已请求系统打开：" + f.getName();
+                    return uiText("已请求系统打开：", "Opening with system app: ") + f.getName();
                 } catch (ActivityNotFoundException e) {
                     // 没有能直接打开的应用：退回分享面板让用户自己选
                     try {
@@ -146,12 +155,12 @@ public class MainActivity extends ComponentActivity {
                         Intent chooser = Intent.createChooser(send, getString(R.string.app_name) + " · " + f.getName());
                         chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION);
                         startActivity(chooser);
-                        return "已打开分享面板（" + f.getName() + "）";
+                        return uiText("已打开分享面板（" + f.getName() + "）", "Share sheet opened (" + f.getName() + ")");
                     } catch (Exception e2) {
-                        return "✘ 打开失败: " + e2.getMessage();
+                        return uiText("✘ 打开失败: ", "✘ Failed to open: ") + e2.getMessage();
                     }
                 } catch (Exception e) {
-                    return "✘ 打开失败: " + e.getMessage();
+                    return uiText("✘ 打开失败: ", "✘ Failed to open: ") + e.getMessage();
                 }
             }
 
@@ -215,17 +224,17 @@ public class MainActivity extends ComponentActivity {
                         // 采集被关掉时不采样：性能采样属于「非必要采集」
                         if (Logx.INSTANCE.getCapture()) PerfSampler.INSTANCE.start(MainActivity.this);
                         Logx.INSTANCE.i("diag", "诊断模式开启");
-                        return "✔ 诊断模式已开启（网络与性能记录立即生效）";
+                        return uiText("✔ 诊断模式已开启（网络与性能记录立即生效）", "✔ Diagnostics enabled (network and performance tracing active)");
                     }
                     flag.delete();
                     nodeFlag.delete();
                     Logx.INSTANCE.i("diag", "诊断模式关闭");
                     PerfSampler.INSTANCE.stop();
                     Logx.INSTANCE.setVerbose(false);
-                    return "✔ 诊断模式已关闭";
+                    return uiText("✔ 诊断模式已关闭", "✔ Diagnostics disabled");
                 } catch (Throwable t) {
                     Logx.INSTANCE.e("diag", "切换诊断模式失败", t);
-                    return "✘ 切换失败：" + t.getMessage();
+                    return uiText("✘ 切换失败：", "✘ Failed to toggle: ") + t.getMessage();
                 }
             }
 
@@ -250,11 +259,11 @@ public class MainActivity extends ComponentActivity {
                     NodeRunner.syncLogCapFlag(MainActivity.this);
                     Logx.INSTANCE.event("logcap", on ? "日志采集已开启" : "日志采集已关闭");
                     return on
-                            ? "✔ 日志采集已开启（记录运行日志，便于排查问题）"
-                            : "✔ 日志采集已关闭（只保留错误与崩溃记录）";
+                            ? uiText("✔ 日志采集已开启（记录运行日志，便于排查问题）", "✔ Log capture enabled (records runtime logs for diagnostics)")
+                            : uiText("✔ 日志采集已关闭（只保留错误与崩溃记录）", "✔ Log capture disabled (only errors and crashes are kept)");
                 } catch (Throwable t) {
                     Logx.INSTANCE.e("logcap", "切换日志采集失败", t);
-                    return "✘ 切换失败：" + t.getMessage();
+                    return uiText("✘ 切换失败：", "✘ Failed to toggle: ") + t.getMessage();
                 }
             }
 
@@ -274,7 +283,7 @@ public class MainActivity extends ComponentActivity {
                             runOnUiThread(new Runnable() {
                                 @Override public void run() {
                                     android.widget.Toast.makeText(MainActivity.this,
-                                            "导出失败：" + t.getMessage(), android.widget.Toast.LENGTH_LONG).show();
+                                            uiText("导出失败：", "Export failed: ") + t.getMessage(), android.widget.Toast.LENGTH_LONG).show();
                                 }
                             });
                         } finally {
@@ -282,7 +291,7 @@ public class MainActivity extends ComponentActivity {
                         }
                     }
                 }, "diag-export").start();
-                return "正在打包日志…";
+                return uiText("正在打包日志…", "Packing logs…");
             }
 
             @Override public String logStats() {
@@ -307,9 +316,9 @@ public class MainActivity extends ComponentActivity {
             @Override public String clearLogs() {
                 try {
                     DiagExport.INSTANCE.clearLogs(MainActivity.this);
-                    return "✔ 日志已清空";
+                    return uiText("✔ 日志已清空", "✔ Logs cleared");
                 } catch (Throwable t) {
-                    return "✘ 清空失败：" + t.getMessage();
+                    return uiText("✘ 清空失败：", "✘ Failed to clear: ") + t.getMessage();
                 }
             }
         });
@@ -332,15 +341,15 @@ public class MainActivity extends ComponentActivity {
             Intent send = new Intent(Intent.ACTION_SEND);
             send.setType("application/zip");
             send.putExtra(Intent.EXTRA_STREAM, uri);
-            send.putExtra(Intent.EXTRA_SUBJECT, "we-mpkg-rs 诊断包");
+            send.putExtra(Intent.EXTRA_SUBJECT, uiText("we-mpkg-rs 诊断包", "we-mpkg-rs diagnostics"));
             send.setClipData(android.content.ClipData.newRawUri("diag", uri));
             send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-            Intent chooser = Intent.createChooser(send, "导出诊断包");
+            Intent chooser = Intent.createChooser(send, uiText("导出诊断包", "Export diagnostics"));
             chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION);
             startActivity(chooser);
         } catch (Throwable t) {
             Logx.INSTANCE.e("diag", "拉起分享失败", t);
-            android.widget.Toast.makeText(this, "分享失败：" + t.getMessage(),
+            android.widget.Toast.makeText(this, uiText("分享失败：", "Share failed: ") + t.getMessage(),
                     android.widget.Toast.LENGTH_LONG).show();
         }
     }
@@ -524,9 +533,9 @@ public class MainActivity extends ComponentActivity {
      * 并且显式限定包名，否则系统会弹出「用哪个应用打开」的选择框。
      */
     private String sendToWallpaperEngine(final String path) {
-        if (path == null || path.trim().isEmpty()) return "✘ 没有拿到 mpkg 路径";
+        if (path == null || path.trim().isEmpty()) return uiText("✘ 没有拿到 mpkg 路径", "✘ No mpkg path");
         final File f = new File(path.trim());
-        if (!f.isFile()) return "✘ 文件不存在：" + path;
+        if (!f.isFile()) return uiText("✘ 文件不存在：", "✘ File not found: ") + path;
 
         final android.content.pm.PackageManager pm = getPackageManager();
         final String pkg = "io.wallpaperengine.weclient";
@@ -585,8 +594,8 @@ public class MainActivity extends ComponentActivity {
                 }
             }
         });
-        if (!installed) return "没安装壁纸引擎，已交给系统选择打开方式";
-        return "正在打开壁纸引擎导入…";
+        if (!installed) return uiText("没安装壁纸引擎，已交给系统选择打开方式", "Wallpaper Engine is not installed; opening the system app chooser");
+        return uiText("正在打开壁纸引擎导入…", "Opening Wallpaper Engine to import…");
     }
 
     private boolean isPackageInstalled(android.content.pm.PackageManager pm, String pkg) {
@@ -887,7 +896,8 @@ public class MainActivity extends ComponentActivity {
             // 这里给出明确提示，用户可去系统设置里为「附近的设备」重新授权。
             // 直接走 startRemoteNow，避免再次申请权限形成循环。
             android.widget.Toast.makeText(this,
-                    "未授予本地网络权限，可能无法连接局域网电脑", android.widget.Toast.LENGTH_LONG).show();
+                    uiText("未授予本地网络权限，可能无法连接局域网电脑", "Local network permission was denied; a LAN PC may be unreachable"),
+                    android.widget.Toast.LENGTH_LONG).show();
         }
         startRemoteNow(raw, token);
     }
