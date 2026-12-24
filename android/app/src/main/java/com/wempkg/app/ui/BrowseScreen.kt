@@ -91,6 +91,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -1104,6 +1105,7 @@ internal fun WorkshopFloatBar() {
         BrowseStore.changedTick++
     }
     val context = LocalContext.current
+    val density = LocalDensity.current
     val scope = rememberCoroutineScope()
     val focus = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
@@ -1199,17 +1201,13 @@ internal fun WorkshopFloatBar() {
             .fillMaxWidth()
             .padding(horizontal = 12.dp, vertical = 6.dp),
         radius = FloatBarRadius,
-        lens = GlassBridge.contentLens,
-        lensScale = 1.18f,
+        backdrop = GlassBridge.contentBackdrop,
         blurPx = 48f,
         shadowDp = 16.dp,
         depth = true,
-        edge = 0f,
         rimAlpha = 0.30f,
-        refract = 3.5f,
-        refractZoom = 0.99f,
-        chroma = 0.6f,
-        refractSpec = 0f,
+        refract = with(density) { 8.dp.toPx() },
+        chroma = true,
         refractBand = 16.dp,
         tint = FloatBarTint,
     ) {

@@ -55,15 +55,15 @@ import androidx.compose.ui.Modifier
 import com.wempkg.app.BootTrace
 import com.wempkg.app.Logx
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.input.pointer.pointerInput
 
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.rememberGraphicsLayer
-import androidx.compose.ui.graphics.layer.drawLayer
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.graphicsLayer
+import com.kyant.backdrop.Backdrop
+import com.kyant.backdrop.backdrops.layerBackdrop
+import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
@@ -170,8 +170,8 @@ object GlassBridge {
     /** 工坊下拉刷新的进度（0~1，跟手指走）与是否正在刷：指示器改在 overlay 里画，得从这里取 */
     var refreshPull by mutableStateOf(0f)
     var refreshActive by mutableStateOf(false)
-    /** 整块页面内容录成的图层：底栏和工坊悬浮搜索栏都拿它做透镜折射/背景模糊 */
-    var contentLens by mutableStateOf<androidx.compose.ui.graphics.layer.GraphicsLayer?>(null)
+    /** 整块页面内容录成的 Backdrop：底栏和工坊悬浮搜索栏都拿它做透镜折射/背景模糊 */
+    var contentBackdrop by mutableStateOf<Backdrop?>(null)
     /** 正在预览壁纸的条目：放最外层渲染，避开 safeDrawing padding 留下的白边 */
     var playingItem by mutableStateOf<ShopItem?>(null)
     /** 双击底栏 tab：每加一次就代表「当前页回到顶部」的一次请求（用计数而不是布尔，避免复位时打断滚动动画） */
@@ -364,10 +364,10 @@ fun GlassApp(baseUrl: String, remoteMode: Boolean) {
     GlassTheme {
         // 四个页面放进横向 Pager：左右滑动切换（对齐 IT 之家的 ViewPager2 行为）
         val pager = rememberPagerState(pageCount = { 4 })
-        // 底栏折射用的内容图层：整块内容先录进这一层，底栏再放大+模糊取用
-        val contentLayer = rememberGraphicsLayer()
-        // 工坊的悬浮搜索/筛选层也要折射背景：把同一图层交给它用
-        LaunchedEffect(contentLayer) { GlassBridge.contentLens = contentLayer }
+        // 底栏折射用的内容 Backdrop：整块内容先录进 Backdrop，底栏再模糊/折射取用
+        val contentBackdrop = rememberLayerBackdrop()
+        // 工坊的悬浮搜索/筛选层也要折射背景：把同一个 Backdrop 交给它用
+        LaunchedEffect(contentBackdrop) { GlassBridge.contentBackdrop = contentBackdrop }
         val pageScope = rememberCoroutineScope()
         // 翻页时底栏一定回到可见（工坊上滑隐藏过的话，切页后得能看到导航）
         LaunchedEffect(pager.settledPage) {
@@ -394,22 +394,13 @@ fun GlassApp(baseUrl: String, remoteMode: Boolean) {
             }
         }
         Box(Modifier.fillMaxSize()) {
-            // 内容录进 GraphicsLayer：底栏要靠它做透镜折射（放大 + 模糊 + 裁进胶囊）。
+            // 内容挂到 Backdrop：底栏靠它做透镜折射（模糊 + 折射 + 裁进胶囊）。
             // 必须包含页面自己的底色（GlassBackdrop 和页面背景），否则透明处没像素可折射。
+            // Miuix 档没有透镜，不挂 layerBackdrop：省掉每帧一次全屏录屏（同原实现）
             Box(
                 Modifier
                     .fillMaxSize()
-                    .drawWithContent {
-                        // Miuix 档没有透镜，不录这一层：直接画，省掉每帧一次全屏录屏
-                        if (Glass.solid) {
-                            drawContent()
-                        } else {
-                            contentLayer.record {
-                                this@drawWithContent.drawContent()
-                            }
-                            drawLayer(contentLayer)
-                        }
-                    },
+                    .then(if (Glass.solid) Modifier else Modifier.layerBackdrop(contentBackdrop)),
             ) {
                 GlassBackdrop()
                 // 底栏用 overlay，不参与布局：显示/隐藏不再改变内容区高度，
@@ -482,7 +473,7 @@ fun GlassApp(baseUrl: String, remoteMode: Boolean) {
                                 GlassBridge.navVisible = true
                                 pageScope.launch { pager.animateScrollToPage(target) }
                             },
-                            lensLayer = contentLayer,
+                            backdrop = contentBackdrop,
                             items = listOf(
                                 "◈" to t("工坊", "Workshop"),
                                 "↓" to t("任务", "Jobs"),
