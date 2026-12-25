@@ -4244,6 +4244,95 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
     assert.strictEqual(entries.get('sub/b.bin').length, 3);
   });
 
+  await testAsync('成品库：识别视频/场景/网页/原格式类型并关联工坊条目 ID', async () => {
+    const oi = require('../src/outputinfo');
+    const rt = require('../src/rusttex');
+    const zipmod = require('../src/zip');
+    const base = tmp('outputinfo');
+    const packTo = (name, entries) => {
+      const src = fs.mkdtempSync(path.join(base, 'src-'));
+      for (const [rel, data] of Object.entries(entries)) {
+        const f = path.join(src, rel);
+        fs.mkdirSync(path.dirname(f), { recursive: true });
+        fs.writeFileSync(f, data);
+      }
+      const out = path.join(base, name);
+      rt.pkgPack(src, out, { magic: pkgformat.MAGIC_MOBILE });
+      return out;
+    };
+    const zipTo = async (name, entries) => {
+      const src = fs.mkdtempSync(path.join(base, 'zsrc-'));
+      for (const [rel, data] of Object.entries(entries)) {
+        const f = path.join(src, rel);
+        fs.mkdirSync(path.dirname(f), { recursive: true });
+        fs.writeFileSync(f, data);
+      }
+      const out = path.join(base, name);
+      await zipmod.zipDirToFile(src, out);
+      return out;
+    };
+    const desc = async (file, jobMap) => {
+      const st = fs.statSync(file);
+      return oi.describeOutput(file, path.basename(file), { size: st.size, mtime: st.mtimeMs }, jobMap);
+    };
+    try {
+      const video = packTo('视频 成品_3857284813.mpkg', {
+        'project.json': JSON.stringify({ type: 'video', file: 'video.mp4' }),
+        'video.mp4': 'fake',
+      });
+      const scene = packTo('场景 成品_3856552557.mpkg', {
+        'project.json': JSON.stringify({ type: 'scene', file: 'scene.json' }),
+        'scene.json': '{}',
+      });
+      const app = packTo('程序 成品_3856552558.mpkg', {
+        'project.json': JSON.stringify({ type: 'application', file: 'app.exe' }),
+      });
+      const raw = await zipTo('原格式 成品_3857000001_raw.zip', {
+        'project.json': JSON.stringify({ type: 'scene' }),
+        'scene.pkg': 'fake',
+      });
+      const webRaw = await zipTo('网页原始_3857000002_raw.zip', {
+        'index.html': '<html></html>',
+        'sw.js': 'self.addEventListener("fetch",()=>{});',
+        'manifest.webmanifest': '{}',
+        'we-touch.js': '/* touch */',
+      });
+      const web = await zipTo('离线网页_3857000003_web.zip', { 'index.html': '<html></html>' });
+      const dup = path.join(base, '场景 成品_3856552557 (2).mpkg');
+      fs.copyFileSync(scene, dup);
+
+      assert.deepStrictEqual(await desc(video), { type: 'video', itemId: '3857284813' });
+      assert.deepStrictEqual(await desc(scene), { type: 'scene', itemId: '3856552557' });
+      assert.deepStrictEqual(await desc(app), { type: 'application', itemId: '3856552558' });
+      assert.deepStrictEqual(await desc(raw), { type: 'raw', itemId: '3857000001' }, '_raw.zip 且不带离线网页特征应为原格式');
+      assert.deepStrictEqual(await desc(webRaw), { type: 'web', itemId: '3857000002' }, 'web 走原始导出生成的 _raw.zip 仍是离线网页包');
+      assert.deepStrictEqual(await desc(web), { type: 'web', itemId: '3857000003' });
+      assert.deepStrictEqual(await desc(dup), { type: 'scene', itemId: '3856552557' }, '重名追加 (2) 仍要能解析 ID 和类型');
+
+      // 任务结果优先：手工改名的成品也能靠任务记录拿到类型和工坊 ID
+      const renamed = path.join(base, '随手改名.mpkg');
+      fs.copyFileSync(video, renamed);
+      const jobMap = new Map([['随手改名.mpkg', { type: 'raw', itemId: '3857284813' }]]);
+      assert.deepStrictEqual(await desc(renamed, jobMap), { type: 'raw', itemId: '3857284813' });
+      assert.deepStrictEqual(oi.parseOutputName('场景 成品_3856552557_raw (2).zip'), { itemId: '3856552557', hint: 'raw' });
+    } finally {
+      fs.rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  test('成品库界面：所有类型都显示右上角徽标，点击标题可关联打开工坊详情', () => {
+    const root = path.join(__dirname, '..');
+    const ui = fs.readFileSync(path.join(root, 'android/app/src/main/java/com/wempkg/app/ui/OutputsScreen.kt'), 'utf8');
+    for (const ty of ['video', 'scene', 'web', 'raw', 'application', 'preset']) {
+      assert.ok(ui.includes(`"${ty}"`), `成品库应覆盖类型 ${ty}`);
+    }
+    assert.ok(ui.includes('OutputTypeBadge(file.type)'), '每张成品卡片右上角都要显示类型徽标，而不是只给 zip 显示');
+    assert.ok(ui.includes('onOpenDetail') && ui.includes('/api/item?id=${f.itemId}'), '成品卡片要像任务卡片一样关联打开工坊详情');
+    assert.ok(ui.includes('ID ${file.itemId}') && ui.includes('已复制 ID'), '成品卡片展示并支持复制关联工坊 ID');
+    const srv = fs.readFileSync(path.join(root, 'src/server.js'), 'utf8');
+    assert.ok(srv.includes('type: info.type') && srv.includes('itemId: info.itemId'), '/api/outputs 要返回 type 与 itemId 供界面使用');
+  });
+
   await testAsync('离线网页包：注入 viewport / 触屏脚本 / manifest / sw，产出 zip', async () => {
     const webe = require('../src/webexport');
     const jpeg = require('jpeg-js');

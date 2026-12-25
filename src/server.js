@@ -43,6 +43,11 @@ function nearShare() {
   if (!nearMod) nearMod = require('./nearshare');
   return nearMod;
 }
+let outputInfoMod = null;
+function outputInfo() {
+  if (!outputInfoMod) outputInfoMod = require('./outputinfo');
+  return outputInfoMod;
+}
 const guard = require('./guard');
 const { json, readBody, withDeadline, intParam } = require('./http-util');
 const safeEqual = guard.safeEqual;
@@ -1362,14 +1367,25 @@ const server = http.createServer(async (req, res) => {
       const near = nearShare();
       const meta = near.getReceivedMeta();
       const files = await near.listOutputFiles();
-      const out = files.map((f) => ({
-        name: f.name,
-        size: f.size,
-        mtime: f.mtime,
-        kind: f.name.toLowerCase().endsWith('.zip') ? 'zip' : 'mpkg',
-        fromNear: !!(meta[f.name] && meta[f.name].fromNear),
-        receivedAt: (meta[f.name] && meta[f.name].receivedAt) || 0,
-      })).sort((a, b) => b.mtime - a.mtime);
+      const oi = outputInfo();
+      const jobMap = oi.loadJobOutputMap();
+      const out = await Promise.all(files.map(async (f) => {
+        let info = { type: 'unknown', itemId: '' };
+        try {
+          info = await oi.describeOutput(path.join(config.OUTPUT_DIR, f.name), f.name, f, jobMap);
+        } catch { /* 类型识别失败不影响成品列出 */ }
+        return {
+          name: f.name,
+          size: f.size,
+          mtime: f.mtime,
+          kind: f.name.toLowerCase().endsWith('.zip') ? 'zip' : 'mpkg',
+          type: info.type,
+          itemId: info.itemId,
+          fromNear: !!(meta[f.name] && meta[f.name].fromNear),
+          receivedAt: (meta[f.name] && meta[f.name].receivedAt) || 0,
+        };
+      }));
+      out.sort((a, b) => b.mtime - a.mtime);
       return json(res, 200, { files: out });
     }
     // 成品库删除：只允许删输出目录里、以 .mpkg / .zip 结尾的文件；支持批量

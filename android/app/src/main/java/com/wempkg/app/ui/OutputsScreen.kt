@@ -34,7 +34,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -53,6 +55,10 @@ private data class OutputFile(
     val size: Long,
     val mtime: Long,
     val kind: String = "mpkg",
+    /** 服务端识别的成品类型：video / scene / web / raw / application / preset / unknown */
+    val type: String = "unknown",
+    /** 关联的工坊条目 id，来源于任务结果或文件名里的 _<id>，用于打开详情 */
+    val itemId: String = "",
     val fromNear: Boolean = false,
 )
 
@@ -82,11 +88,13 @@ fun OutputsScreen() {
             files = if (arr == null) emptyList() else (0 until arr.length()).mapNotNull { i ->
                 val o = arr.optJSONObject(i) ?: return@mapNotNull null
                 OutputFile(
-                    o.str("name"),
-                    o.optLong("size", 0L),
-                    o.optLong("mtime", 0L),
-                    o.str("kind", "mpkg").ifEmpty { "mpkg" },
-                    o.optBoolean("fromNear", false),
+                    name = o.str("name"),
+                    size = o.optLong("size", 0L),
+                    mtime = o.optLong("mtime", 0L),
+                    kind = o.str("kind", "mpkg").ifEmpty { "mpkg" },
+                    type = o.str("type", "unknown").ifEmpty { "unknown" },
+                    itemId = o.str("itemId"),
+                    fromNear = o.optBoolean("fromNear", false),
                 )
             }
             val harr = Api.get("/api/near/history").arrOf("records")
@@ -120,6 +128,35 @@ fun OutputsScreen() {
                 history = list
                 historySig = sig
                 if (hadHistory) tick++
+            }
+        }
+    }
+
+    // 和任务卡片一致：按工坊条目 id 打开条目详情；没有关联 id 的成品给出提示
+    fun openDetail(f: OutputFile) {
+        if (f.itemId.isBlank()) {
+            Toast.makeText(context, t("该成品没有关联的工坊 ID","This output has no linked Workshop ID"), Toast.LENGTH_SHORT).show()
+            return
+        }
+        scope.launch {
+            val res = runCatchingCancellable { Api.get("/api/item?id=${f.itemId}") }.getOrNull()
+            val err = res?.str("error").orEmpty()
+            val full = res?.takeIf { err.isEmpty() && it.str("id").isNotBlank() }?.toShopItem()
+            if (full != null) {
+                openShopDetail(full, cache = full.preview.isNotBlank() || full.description.isNotBlank())
+            } else {
+                // 详情页会自己再拉一次；先用文件名兜底秒开，避免点击没反应
+                val fallback = ShopItem(
+                    id = f.itemId,
+                    title = f.name.substringBeforeLast('.'),
+                    preview = "",
+                    author = "",
+                    description = "",
+                    subscriptions = 0,
+                    fileSize = 0L,
+                    tags = emptyList(),
+                )
+                openShopDetail(fallback, cache = false)
             }
         }
     }
@@ -222,6 +259,7 @@ fun OutputsScreen() {
                                 Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                             },
                             onShare = { GlassBridge.openNearSend(listOf(f.name)) },
+                            onOpenDetail = { openDetail(f) },
                             onDelete = {
                                 sel = setOf(f.name)
                                 confirmDelete = true
@@ -379,6 +417,37 @@ private fun NearHistoryPanel(
     }
 }
 
+/** 成品类型徽标：样式与工坊卡片一致，覆盖视频/场景/网页/原格式等所有类型 */
+@Composable
+private fun OutputTypeBadge(type: String) {
+    val label = when (type) {
+        "video" -> t("视频", "Video")
+        "scene" -> t("场景", "Scene")
+        "web" -> t("网页", "Web")
+        "raw" -> t("原格式", "Raw")
+        "application" -> t("应用", "App")
+        "preset" -> t("预设", "Preset")
+        else -> t("壁纸", "Wallpaper")
+    }
+    val bg = when (type) {
+        "video" -> Color(0xD9268C6E)
+        "scene" -> Color(0xD9BF6A1E)
+        "web" -> Color(0xD91F6FE0)
+        "raw" -> Color(0xD9565F6B)
+        "application", "preset" -> Color(0xD97A4FD1)
+        else -> Color(0xA6000000)
+    }
+    Box(
+        Modifier
+            .padding(top = 1.dp)
+            .clip(RoundedCornerShape(50))
+            .background(bg)
+            .padding(horizontal = 8.dp, vertical = 3.dp),
+    ) {
+        Text(label, color = Color(0xFFDDE1EA), fontSize = 9.sp, maxLines = 1)
+    }
+}
+
 @Composable
 private fun OutputCard(
     file: OutputFile,
@@ -388,8 +457,11 @@ private fun OutputCard(
     onImport: () -> Unit,
     onOpen: () -> Unit,
     onShare: () -> Unit,
+    onOpenDetail: () -> Unit,
     onDelete: () -> Unit,
 ) {
+    val clipboard = LocalClipboardManager.current
+    val context = LocalContext.current
     Row(
         Modifier
             .fillMaxWidth()
@@ -413,28 +485,31 @@ private fun OutputCard(
         }
         Column(Modifier.weight(1f)) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
-                Text(
-                    file.name,
-                    color = Glass.Ink,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
-                // 类型徽标固定在右上角，和工坊卡片同款（实底小胶囊 + 9sp 浅色字）；和文件名同一行排布，长文件名自动换行/省略
-                if (file.kind == "zip") {
-                    Spacer(Modifier.width(8.dp))
-                    Box(
-                        Modifier
-                            .padding(top = 1.dp)
-                            .clip(RoundedCornerShape(50))
-                            .background(Color(0xD91F6FE0))
-                            .padding(horizontal = 8.dp, vertical = 3.dp),
-                    ) {
-                        Text(t("离线网页","Offline web"), color = Color(0xFFDDE1EA), fontSize = 9.sp, maxLines = 1)
+                Row(
+                    Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable(enabled = !selecting, onClick = onOpenDetail)
+                        .padding(vertical = 1.dp),
+                    verticalAlignment = Alignment.Top,
+                ) {
+                    Text(
+                        file.name,
+                        color = Glass.Ink,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    if (file.itemId.isNotBlank()) {
+                        Spacer(Modifier.width(4.dp))
+                        Text("›", color = Glass.Blue, fontSize = 16.sp, fontWeight = FontWeight.Bold)
                     }
                 }
+                Spacer(Modifier.width(8.dp))
+                // 类型徽标固定在右上角，和工坊卡片同款（实底小胶囊 + 9sp 浅色字）；和文件名同一行排布，长文件名自动换行/省略
+                OutputTypeBadge(file.type)
             }
             Spacer(Modifier.height(4.dp))
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -442,8 +517,26 @@ private fun OutputCard(
                     sizeText(file.size) + " · " + timeText(file.mtime),
                     color = Glass.InkFaint,
                     fontSize = 11.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
                 )
                 if (file.fromNear) GlassChip(t("来自附近设备","From nearby"))
+                if (file.itemId.isNotBlank()) {
+                    Text(
+                        "ID ${file.itemId}",
+                        color = Glass.Blue,
+                        fontSize = 9.5.sp,
+                        maxLines = 1,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable(enabled = !selecting) {
+                                clipboard.setText(AnnotatedString(file.itemId))
+                                Toast.makeText(context, t("已复制 ID","ID copied"), Toast.LENGTH_SHORT).show()
+                            }
+                            .padding(horizontal = 2.dp, vertical = 1.dp),
+                    )
+                }
             }
             if (!selecting) {
                 Spacer(Modifier.height(10.dp))
