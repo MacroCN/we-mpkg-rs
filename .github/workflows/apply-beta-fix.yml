@@ -60,7 +60,7 @@ jobs:
           fi
           set -e
           echo STEP2
-          base64 -d /tmp/patch.b64 | xz -d > /tmp/beta2.patch
+          base64 -d /tmp/patch.b64 | xz -d | base64 -d > /tmp/beta2.patch
           head -c 10 /tmp/beta2.patch | grep -q "diff --git"
           echo STEP3
           git apply --index /tmp/beta2.patch
