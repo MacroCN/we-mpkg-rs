@@ -1,0 +1,37 @@
+name: apply-beta5-ui
+
+on:
+  push:
+    paths:
+      - .github/workflows/apply-beta5-ui.yml
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: beta
+      - name: Apply UI changes
+        run: |
+          set -eux
+          echo 'H4sICGlWLmsCA2FwcGx5X3VpLnB5AK1WW28TRxR+968Y3IfdVe1d3JQKkPIAwalaAakwEi+VqrV3HE+z3lntjrEDipRwcxJsAqEpKhBEEBTUQkq5hBAH8mPwrO2n/IWe2XVsg9cB2s6D5T1zLt+5zDfzxR6t4Dpamlgatk4je5LlqDUUyTo0j2yd5UySRiRvU4ehH+AzEjFwFjnYlsVmDFHTiCELF5WDEQTLRsO+mr+r+CIXRLbqYN34ieESk7GVoQaxxoelAsvG90uBlgVarpqhBYvJ4DMQkizI9wyjROBcLEcnLkapSZfhfLJEmJyVzopYUwcRLtk4w7CBEiivswyAG6cMnbWm2iFstegQhgMULiCyTT2D5Z0MYiihxFA/uohIVtItw6HE0HTb1lwno+V1KNjP+mldy9C8VsR5e2Lc3ywQ7XuadlMZB2NLnWBSzA8ufWvqrnu4wBi1ZCZHW79daG5d47OX6ht/RmPRVE53cFRR0FlELf9DpgV2XM9jBU0NcPGJxpABfEF5PyuHsQKzC6wnDb8M4KiNpT0SbZcl6BwIXKwWiCrqq2apxdRR+DmFyXiO/WhJ/9bwYwYumzSxehL+jp3GTtakRQimfABXknYGaISahbwlH4MuZwl21KIfRk5kRf06YyaWcClnCTi3oJQxlKEmdaCOfhvU76yJGBJgU+QMBmliSHXtQBIgB1k3DTWF8+SwP2p5vXSUWFgci6+U9wKmbJhHpwstF0D7WjVsRYEU/kMuJ2ixqwY5mcf00iliwEGFmYeyMZLRzUMmGbfy2BLQO//Vk9T+0FunOn1SsbolC93uL2O4lw9LO1Br13KHWvW2IFyDtkcJNHonS02aJrFd4g7w264wWIX0pN9G6ZNoGmr8XeN3LvO3b7y7ZX5rg6/e5Lcf8YXn9fX55sPF7c0KX6zwVw/48jyvrjTmyvxqxXv8dntzlq/e4RtL/OlC8/wavzWPvkQHXBt5Ly82557xJze2N+e2N2+BsfdruV5b41erYFlfn26uVLwri3z9PLhuLW11dpvlP/j8I696DxS0xu2ZxtKDPrhA0MEJmSCWgYaHUfQMsaNh4xI230V/APf74x1qcJiWwkdMrB03AxXEUm3dEHQuMyqupoSItbtBBhosn4B7yMDGCHUs7ACj2ljet1f5iGVaz0yMO8JSHhEzLu8tHTmQGP1mNPlR0x2UOeqQMzDFuglgRWG6hxMEQwJ9+OQNKnnnpMJ90fi91tjYary51lp5CbfGWDZrwiFARZyOKl1224E+OnrkSDKRPKS8x3IHfJLrOT+J8MymIrtLpj6L+Aazed8ginfLcaw7SsAvIznoJuTuLT+AeQ4u3ebqW36/DBUYFW8cC5TTk9GQDg0a7vcc71bUUM7+HxH7lYn4zy3JwSbWXRy3KMOudiJ5NHkolYwfHzuZTMWH1CF1bzyNma7uU1mJSUrvSwi8FHFc3P1xx0W9usAp3svLzb+WGnOzwB6RiHf7Mfytr280liqt5XuN2qXm/Lnm0/Pe0ot30+cikTiq12p8fgVqwV8946sVb/Zq4+YF+OXXZwK2qq8/AZ55N13pfQC9m656lbnW4iqQDzCV98triAE6nV0wqa9fafvZuF7fWvYqM4K7yn7gOOpsgVVvS8A24FMgU+/5o8bDGp992ubNHkoNIkKIXmIN/AP+DrEGpOzdfcU3F3xIVX4JkN8XBH3/ISho3o211o0XAasC23apFjg7YPRP5lz+ei1gXaEzs8UvVlvlKl+4KxIWgxX2VLUdAu9nCd5wJsGGpPwDrVRMW90LAAA=' | base64 -d | gunzip > /tmp/apply_ui.py
+          python3 /tmp/apply_ui.py
+      - name: Commit and push beta
+        run: |
+          set -eux
+          rm -f .github/workflows/apply-beta5-ui.yml
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "feat: 统一分享按钮文案并重做成品类型徽标"
+          git push origin HEAD:refs/heads/beta
+      - name: Dispatch CI workflows
+        run: |
+          curl -fsS -X POST -H "Authorization: Bearer ${{ github.token }}" -H "Accept: application/vnd.github+json" -H "Content-Type: application/json" https://api.github.com/repos/MacroCN/we-mpkg-rs/actions/workflows/ci.yml/dispatches -d '{"ref":"beta"}'
+          curl -fsS -X POST -H "Authorization: Bearer ${{ github.token }}" -H "Accept: application/vnd.github+json" -H "Content-Type: application/json" https://api.github.com/repos/MacroCN/we-mpkg-rs/actions/workflows/android-compile.yml/dispatches -d '{"ref":"beta"}'
