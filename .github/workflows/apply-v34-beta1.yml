@@ -29,7 +29,6 @@ jobs:
           from pathlib import Path
           p = json.loads(lzma.decompress(base64.b64decode(Path('/tmp/v34.payload').read_text())).decode())
           Path('/tmp/v34.patch').write_text(p['patch'], encoding='utf-8')
-          Path('release-notes/RELEASE-NOTES-3.4.0-beta.1.txt').write_text(p['notes'], encoding='utf-8')
           PYEOF
           git apply /tmp/v34.patch
       - name: Install dependencies
@@ -50,7 +49,7 @@ jobs:
       - name: Commit and push beta
         run: |
           set -eux
-          rm -f .github/workflows/apply-v34-beta1.yml
+          rm -f .github/workflows/apply-v34-beta1.yml .github/workflows/debug-fetch.yml diag.txt
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -A
