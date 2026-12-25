@@ -1,0 +1,44 @@
+name: diag-android
+
+on:
+  push:
+    paths:
+      - .github/workflows/diag-android.yml
+
+permissions:
+  contents: write
+
+jobs:
+  diag:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: beta
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install Android SDK platform
+        run: |
+          set -e
+          SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f | head -1)
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          "$SDKMANAGER" "platforms;android-37.2" "build-tools;37.0.0"
+      - uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '9.6.0'
+      - name: Write local.properties
+        run: echo "sdk.dir=$ANDROID_HOME" > android/local.properties
+      - name: Gradle with log capture
+        run: |
+          set +e
+          gradle -p android :app:assembleDebug :app:assembleRelease --no-daemon --console=plain > /tmp/gradle.log 2>&1
+          code=$?
+          { echo "exit=$code"; grep -n -E '(^e: |error:|FAILED|FAILURE|What went wrong|Execution failed|Unresolved reference|Type mismatch)' /tmp/gradle.log | tail -80; echo '---TAIL---'; tail -120 /tmp/gradle.log; } > diag-android.txt
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add diag-android.txt
+          git commit -m "chore: 记录安卓编译日志"
+          git push origin HEAD:refs/heads/beta
+          exit 0
