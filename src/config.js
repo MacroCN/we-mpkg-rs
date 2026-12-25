@@ -170,14 +170,35 @@ const OUTPUT_DENY_SEGMENTS = new Set(['.cache', 'shared_prefs', 'databases', 'ap
 const OUTPUT_DENY_PREFIXES = ['/system/', '/proc/', '/sys/', '/dev/', '/data/misc/'];
 
 /**
+ * 解析路径对应的真实位置：目录还没创建时，从最深的已存在祖先开始 realpath 再拼回剩余段。
+ * 只对最后一级做 realpath 不够——父目录是软链（例如 link/sub 指向 .cache）时，
+ * 目标目录尚未创建会 realpath 失败并退回字面路径，从而绕过禁用目录检查。
+ */
+function canonicalOutputPath(abs) {
+  const resolved = path.resolve(abs);
+  const tail = [];
+  let cur = resolved;
+  for (;;) {
+    try {
+      const real = fs.realpathSync(cur);
+      return tail.length ? path.join(real, ...tail.reverse()) : real;
+    } catch {
+      const parent = path.dirname(cur);
+      if (parent === cur) return resolved;
+      tail.push(path.basename(cur));
+      cur = parent;
+    }
+  }
+}
+
+/**
  * 输出目录的安全校验。
  * 只挡「凭据/配置所在目录」和系统目录，不限制具体根目录——
  * 用户通过 SAF 目录选择器选中的位置必须继续可用（报告 F2）。
  */
 function assertOutputDirAllowed(abs) {
-  // 先解开软链再判断，否则 ln -s 指到 .cache 就能绕过去
-  let real = path.resolve(abs);
-  try { real = fs.realpathSync(real); } catch { /* 目录还没建，按字面路径判断 */ }
+  // 先沿最深的已存在父级解开软链再判断，否则 ln -s 指到 .cache 就能绕过去
+  const real = canonicalOutputPath(abs);
   const norm = String(real).replace(/\\/g, '/').replace(/\/+$/, '');
   const lower = norm.toLowerCase();
   // Windows 上 path.resolve('/system/etc') 会变成当前盘符下的 D:/system/etc，
@@ -223,6 +244,8 @@ function setOutputDir(dir) {
   // D:\system\etc，只传 abs 会让 POSIX 系统路径检查失效。
   assertOutputDirAllowed(raw);
   fs.mkdirSync(abs, { recursive: true });
+  // 创建后对真实路径再校验一次（防御竞态/父级软链新建），并确认可写
+  assertOutputDirAllowed(canonicalOutputPath(abs));
   fs.accessSync(abs, fs.constants.W_OK); // 不可写会抛错
   // 先落盘再改内存：写失败时保持旧目录，接口返回错误，避免“界面显示改了、重启又回去”
   writeSettings({ outputDir: abs });
@@ -383,7 +406,7 @@ function tempDir(prefix = 'run') {
   return dir;
 }
 
-module.exports = { config, ensureDirs, tempDir, env, os, setOutputDir, setProxy, normalizeProxy, DEFAULT_OUTPUT_DIR, systemProxyFromNet, systemNetInfo, effectiveProxy, uiToken, assertOutputDirAllowed,
+module.exports = { config, ensureDirs, tempDir, env, os, setOutputDir, setProxy, normalizeProxy, DEFAULT_OUTPUT_DIR, systemProxyFromNet, systemNetInfo, effectiveProxy, uiToken, assertOutputDirAllowed, canonicalOutputPath,
   DEFAULT_GITHUB_MIRRORS, normalizeGithubMirrors, effectiveGithubMirrors, setGithubMirrors,
   readSettings, writeSettings,
 };

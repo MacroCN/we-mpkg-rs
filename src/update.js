@@ -25,8 +25,9 @@ const DIRECT_TEXT_TIMEOUT_MS = 3000;
 // Release 里除了应用版本，还挂着构建用的预编译原生库（android-node-prebuilt-v2 /
 // android-armv7-prebuilt-v1 这类 tag）。它们是 prerelease，又不在 feed 前 10 条之外，
 // 不挡掉就会被当成「最新的 beta 版本」，beta 通道直接推一个没有 APK 的假更新。
-// 应用版本一律是 vX.Y.Z 或 vX.Y.Z-beta.N。
-const APP_TAG_RE = /^v?\d+\.\d+\.\d+(?=$|[-+])/i;
+// 应用版本一律是 vX.Y.Z、vX.Y.Z-beta.N / -rc.N（可带 +build 元数据）；整串匹配并只允许版本号安全字符，
+// 防止带 ../ 或空白/路径分隔符的异常 tag 被拼进下载文件名。
+const APP_TAG_RE = /^v?\d+\.\d+\.\d+(?:-[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?(?:\+[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?$/i;
 const isAppTag = (tag) => APP_TAG_RE.test(String(tag || '').trim());
 
 /**

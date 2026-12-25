@@ -2512,6 +2512,16 @@ async function clearCache(id) {
   return true;
 }
 
+/** 账号退出/切换时关闭全部播放会话（保留磁盘缓存，只释放句柄与在途任务） */
+async function closeAllSessions() {
+  const list = Array.from(sessions.entries());
+  for (const [key, s] of list) {
+    sessions.delete(key);
+    try { await closeSession(s); } catch { /* ignore */ }
+  }
+  return list.length;
+}
+
 /** 有没有正在往外发字节的播放流（启动预热之类的后台活要给它让路） */
 function activeStreams() {
   let n = 0;
@@ -2520,7 +2530,7 @@ function activeStreams() {
 }
 
 module.exports = {
-  openSession, getSession, serveMedia, metaOf, closeSession, isForceRaw,
+  openSession, getSession, serveMedia, metaOf, closeSession, closeAllSessions, isForceRaw,
   pickVideoFile, parseRange, playDir, normalizeChunks,
   serveAudioFallback, cacheList, clearCache, pauseSession, resumeSession,
   ensureFaststart, faststartPath,

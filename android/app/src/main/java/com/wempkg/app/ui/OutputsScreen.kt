@@ -205,6 +205,8 @@ fun OutputsScreen() {
                             try {
                                 val body = JSONObject().put("names", JSONArray(names))
                                 val r = Api.post("/api/outputs/delete", body)
+                                // 207 是部分成功（有失败项），要读 deleted/failed 展示数量；其它非 2xx 才报错
+                                if (r.intOf("_code", 200) != 207) r.requireOk()
                                 val ok = r.arrOf("deleted")?.length() ?: 0
                                 val bad = r.arrOf("failed")?.length() ?: 0
                                 Toast.makeText(

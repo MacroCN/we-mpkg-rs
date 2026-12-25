@@ -590,16 +590,20 @@ function buildBrowseUrl({ search = '', sort = 'trend', tags = [], page = 1, perP
 /** 确保爬到的是「登录态」的内容范围（有凭据时自动启用；失败就继续匿名） */
 let loginChecked = false;
 let loginBusyCheck = null;
+let webLoginEpoch = 0;
 /** 由 server 注入：下载任务进行中就别再建第二条 CM 连接去换 cookie */
 function setLoginBusyCheck(fn) {
   loginBusyCheck = typeof fn === 'function' ? fn : null;
 }
 async function ensureWebLogin(onLog) {
   if (loginChecked) return;
+  const epoch = webLoginEpoch;
   try {
     const webcookie = require('./webcookie');
     const busy = loginBusyCheck ? !!(await loginBusyCheck()) : false;
     const c = await webcookie.getLoginCookie({ onLog, allowFetch: !busy });
+    // 等待期间退出/换号：旧账号的 cookie 不能装到新会话上
+    if (epoch !== webLoginEpoch) return;
     if (c && c.cookie) {
       net.setLoginCookie(c.cookie);
       loginChecked = true;
@@ -609,6 +613,7 @@ async function ensureWebLogin(onLog) {
 
 /** 换账号 / 重新登录后重新取一次登录态 */
 function resetWebLogin() {
+  webLoginEpoch++;
   loginChecked = false;
   net.setLoginCookie('');
   clearBrowseCache();   // 换号后旧号的浏览结果不能留给新号

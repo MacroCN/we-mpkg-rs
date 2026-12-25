@@ -59,6 +59,18 @@ function redactProxy(raw) {
   }).join(';');
 }
 
+/** 代理配置是否包含账号密码（界面只回显脱敏后的 host，保存时未编辑就保留原值） */
+function proxyHasAuth(raw) {
+  const v = String(raw || '').trim();
+  if (!v) return false;
+  try {
+    const url = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(v) ? v : `http://${v}`);
+    return !!(url.username || url.password);
+  } catch {
+    return false;
+  }
+}
+
 // 回环判定统一走 guard，避免两处正则各写一份（原来 :51 带 $、:413 不带，::1 的扩展形式判断不一致）
 const isLoopbackAddress = guard.isLoopbackAddress;
 
@@ -352,6 +364,26 @@ async function hub() {
   return hubReady;
 }
 
+const ACCOUNT_LOGOUT_REASON = '账号已退出，下载已停止；重新登录后点「重试」继续';
+const ACCOUNT_SWITCH_REASON = '账号已切换，下载已停止；重新点「重试」继续';
+
+/**
+ * 退出/换号时停掉属于旧账号的活动任务：先让下载中心立刻把在途任务标成可重试失败并关播放会话，
+ * 再重置主服务里的共享 Steam 连接。调用方应在把登录状态对外置为完成前 await，避免新任务被旧清理误伤。
+ */
+async function stopActiveAccountWork(reason) {
+  // hubReady 只记录本进程拉起/用过的下载中心；桌面独立进程场景下主服务重启后可能已有旧 hub 在跑，
+  // 所以这里按固定端口探测一下，能 ping 到就发中止，避免漏掉旧账号任务。
+  const hubPort = hubReady ? hubReady.port : HUB_PORT;
+  try {
+    const alive = hubReady ? true : await dlhub.pingHub(hubPort, 800);
+    if (alive) await dlhub.hubJson(hubPort, 'POST', '/api/hub/account-abort', { reason }, 3000);
+  } catch (e) {
+    try { console.log(`  ⚠ 下载中心停止任务失败: ${e && e.message ? e.message : e}`); } catch { /* ignore */ }
+  }
+  try { getPackJob().resetSharedClient(); } catch { /* ignore */ }
+}
+
 
 /**
  * 读并解析 JSON 请求体。畸形 JSON 抛 400 级错误（外层统一回 400），不再落到兜底的 500。
@@ -525,6 +557,7 @@ const server = http.createServer(async (req, res) => {
           if ('outputDir' in patch) out.outputDir = configMod.setOutputDir(patch.outputDir);
           if ('proxy' in patch) {
             out.proxy = redactProxy(configMod.setProxy(patch.proxy));
+            out.proxyHasAuth = proxyHasAuth(config.PROXY);
             // 已连接的 Steam 客户端还带着旧代理，下次下载前重建
             try { getPackJob().resetSharedClient(); } catch { /* ignore */ }
           }
@@ -557,6 +590,8 @@ const server = http.createServer(async (req, res) => {
         outputDir: config.OUTPUT_DIR,
         defaultOutputDir: configMod.DEFAULT_OUTPUT_DIR,
         proxy: redactProxy(config.PROXY),
+        // 脱敏后不回显账号密码：客户端未编辑保存时不传 proxy 字段，服务端保留原值
+        proxyHasAuth: proxyHasAuth(config.PROXY),
         // 留空 = 跟随系统：安卓读外壳写的 net.json（系统代理/VPN），其它平台是环境变量/注册表
         defaultProxy: redactProxy(configMod.effectiveProxy()),
         systemNet: configMod.systemNetInfo(),
@@ -583,10 +618,13 @@ const server = http.createServer(async (req, res) => {
     // 只走指定代理做一次连通性测试（不等同于“下载时先直连再回退”）
     if (pn === '/api/proxy/test' && req.method === 'POST') {
       const body = await readJsonBody(req);
-      // 与 /api/settings 用同一套校验：只允许 http:// 代理；空值仍表示跟随系统代理
+      // 与 /api/settings 用同一套校验：只允许 http:// 代理；空值仍表示跟随系统代理。
+      // 未带 proxy 字段 = 测试已保存的代理（用完整凭据，避免把脱敏后的 host 当新代理去连）。
       let proxy = '';
       try {
-        proxy = configMod.normalizeProxy(body.proxy);
+        proxy = body && Object.prototype.hasOwnProperty.call(body, 'proxy')
+          ? configMod.normalizeProxy(body.proxy)
+          : (config.PROXY || configMod.effectiveProxy());
       } catch (e) {
         return json(res, 400, { ok: false, error: e.message });
       }
@@ -612,13 +650,17 @@ const server = http.createServer(async (req, res) => {
         pendingQrAbort = ac;
         pendingLogin = { state: 'pending', url, error: null, accountName: null, needsConfirm: false, confirmType: null };
         // 不在 awaitQrSession 里直接落盘：先校验这次登录仍是当前会话，避免旧二维码确认后把刚退出的账号写回来
-        steamjs.awaitQrSession(session, { save: false, signal: ac.signal }).then((r) => {
+        steamjs.awaitQrSession(session, { save: false, signal: ac.signal }).then(async (r) => {
           if (gen !== loginGeneration) return;
           try {
             const saved = steamjs.finishSession(session, r.accountName);
+            // 换号成功：先把旧账号的在途下载/播放会话停掉，再把登录状态置为完成
+            await stopActiveAccountWork(ACCOUNT_SWITCH_REASON);
+            if (gen !== loginGeneration) return;
             pendingLogin = { state: 'done', url, error: null, accountName: saved.accountName, needsConfirm: false, confirmType: null };
             refreshWebLogin();
           } catch (e) {
+            if (gen !== loginGeneration) return;
             pendingLogin = { state: 'failed', url, error: require('./errors').humanizeMessage(e), accountName: null, needsConfirm: false, confirmType: null };
           }
         }).catch((e) => {
@@ -677,16 +719,24 @@ const server = http.createServer(async (req, res) => {
           confirmType: confirm,
         };
         const isCurrent = () => gen === loginGeneration && pendingSession === session;
-        session.on('authenticated', () => {
+        session.on('authenticated', async () => {
           if (!isCurrent()) return;
+          let r;
           try {
-            const r = steamjs.finishSession(session, accountName);
-            pendingLogin = { state: 'done', error: null, accountName: r.accountName, codeType: null, needsConfirm: false, confirmType: null };
-            refreshWebLogin();
+            r = steamjs.finishSession(session, accountName);
           } catch (e) {
-            pendingLogin = { state: 'failed', error: require('./errors').humanizeMessage(e), accountName: null, codeType: null, needsConfirm: false, confirmType: null };
+            if (isCurrent()) {
+              pendingLogin = { state: 'failed', error: require('./errors').humanizeMessage(e), accountName: null, codeType: null, needsConfirm: false, confirmType: null };
+              pendingSession = null;
+            }
+            return;
           }
           pendingSession = null;
+          // 换号成功：先停止旧账号的在途下载/播放会话，再对外置为完成
+          await stopActiveAccountWork(ACCOUNT_SWITCH_REASON);
+          if (gen !== loginGeneration) return;
+          pendingLogin = { state: 'done', error: null, accountName: r.accountName, codeType: null, needsConfirm: false, confirmType: null };
+          refreshWebLogin();
         });
         session.on('error', (e) => {
           if (!isCurrent()) return;
@@ -796,9 +846,10 @@ const server = http.createServer(async (req, res) => {
         // replace: true —— 换账号时不能继承旧账号名，否则界面会显示「旧名字 + 新 token」
         steamjs.saveToken(
           { refreshToken: parsed.refreshToken, accountName: parsed.accountName },
-          { replace: true },
+          { replace: true, newAccount: true },
         );
-        // 与扫码/密码登录一致：换账号后旧社区站 cookie 作废（内部是异步，不阻塞响应）
+        // 与扫码/密码登录一致：先停旧账号的在途下载/播放会话，再作废旧社区站 cookie
+        await stopActiveAccountWork(ACCOUNT_SWITCH_REASON);
         refreshWebLogin();
         return json(res, 200, { ok: true, accountName: parsed.accountName || null });
       } catch (e) {
@@ -826,6 +877,8 @@ const server = http.createServer(async (req, res) => {
       require('./steamjs').clearToken();
       require('./webcookie').clear();   // 登录态 cookie 也要一起作废
       workshop.resetWebLogin();
+      // 退出时正在下载的任务立即停止并标为可重试的失败态
+      await stopActiveAccountWork(ACCOUNT_LOGOUT_REASON);
       return json(res, 200, { ok: true });
     }
     // 退出程序：只接受本机（网页/安卓 WebView）发来的关闭请求，避免局域网别人关你的服务
@@ -880,10 +933,14 @@ const server = http.createServer(async (req, res) => {
     if (pn === '/api/update/check') {
       activeUpdateChecks++;
       try {
+        const rawCurrent = String(u.searchParams.get('current') || '').trim();
+        const current = rawCurrent.length <= 64 && /^v?\d+\.\d+\.\d+(?:-[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?(?:\+[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?$/.test(rawCurrent)
+          ? rawCurrent
+          : null;
         const data = await require('./update').check({
           force: u.searchParams.get('force') === '1',
           channel: u.searchParams.get('channel') || 'stable',
-          current: u.searchParams.get('current') || null,
+          current,
         });
         return json(res, 200, data);
       } catch (e) {
@@ -1332,9 +1389,14 @@ const server = http.createServer(async (req, res) => {
       const deleted = [];
       const failed = [];
       for (const raw of names) {
-        const name = path.basename(String(raw));
+        const rawName = String(raw);
+        const name = path.basename(rawName);
+        // 以前会静默 basename 截断 ../evil.mpkg 后继续尝试删除；含路径分隔符的项直接拒绝
+        if (name !== rawName || !name || name === '.' || name === '..' || /[\\/\0]/.test(rawName)) {
+          failed.push({ name: rawName, error: '路径不合法' }); continue;
+        }
         const full = path.join(config.OUTPUT_DIR, name);
-        if (!name.toLowerCase().endsWith('.mpkg')) { failed.push({ name: String(raw), error: '只能删除 mpkg 成品' }); continue; }
+        if (!name.toLowerCase().endsWith('.mpkg')) { failed.push({ name: rawName, error: '只能删除 mpkg 成品' }); continue; }
         if (path.dirname(path.resolve(full)) !== path.resolve(config.OUTPUT_DIR)) { failed.push({ name, error: '路径不合法' }); continue; }
         try {
           await fs.promises.unlink(full);

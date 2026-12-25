@@ -85,6 +85,18 @@ object Api {
         return full
     }
 
+    /** 普通 JSON 请求的地址：不带 query token，凭证走请求头，避免令牌进入代理/访问日志。 */
+    private fun jsonUrl(path: String): String = base.trimEnd('/') + path
+
+    /** 本机走 X-Wempkg-Ui，远程走 Authorization: Bearer；与 server 的 requestToken 对应。 */
+    private fun applyAuth(conn: HttpURLConnection) {
+        if (isLoopback(base)) {
+            if (uiToken.isNotEmpty()) conn.setRequestProperty("X-Wempkg-Ui", uiToken)
+        } else if (token.isNotEmpty()) {
+            conn.setRequestProperty("Authorization", "Bearer $token")
+        }
+    }
+
     /**
      * 按路由给读超时：/api/play 与 /api/item 在后端要等下载中心建 Steam 会话
      * （/api/play/meta 后端给了 110s），统一 25s 会让前端先放弃、后端却继续跑。
@@ -108,12 +120,12 @@ object Api {
     }
 
     private fun probeOnce(timeoutMs: Int): Boolean = runCatching {
-        val conn = (URL(authedUrl("/api/settings")).openConnection() as HttpURLConnection).apply {
+        val conn = (URL(jsonUrl("/api/settings")).openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
             connectTimeout = timeoutMs
             readTimeout = timeoutMs
             setRequestProperty("Accept", "application/json")
-            if (uiToken.isNotEmpty() && isLoopback(base)) setRequestProperty("X-Wempkg-Ui", uiToken)
+            applyAuth(this)
         }
         try {
             conn.responseCode in 200..299
@@ -134,6 +146,11 @@ object Api {
     suspend fun get(path: String): JSONObject = call("GET", path, null)
 
     suspend fun post(path: String, body: JSONObject? = null): JSONObject = call("POST", path, body)
+
+    /** 只在调用方没有按 error 字段展示错误、仅凭非空响应判断成功的接口上使用。 */
+    suspend fun getOk(path: String): JSONObject = get(path).requireOk()
+
+    suspend fun postOk(path: String, body: JSONObject? = null): JSONObject = post(path, body).requireOk()
 
     /** 会新启动/恢复 Node 任务的请求：在调用线程（通常是界面主线程）先拿短租约拉起保活 */
     private fun isJobStartPath(method: String, path: String): Boolean {
@@ -174,18 +191,14 @@ object Api {
     }
 
     private fun callOnce(method: String, path: String, body: JSONObject?): JSONObject {
-        // 远程（非本机）请求必须带令牌，否则服务端直接 401
-        val full = authedUrl(path)
-        val url = URL(full)
+        // 普通 JSON 请求不走 query token：远程用 Bearer，本机用 X-Wempkg-Ui
+        val url = URL(jsonUrl(path))
         val conn = (url.openConnection() as HttpURLConnection).apply {
             requestMethod = method
             connectTimeout = 8000
             readTimeout = readTimeoutFor(path)
             setRequestProperty("Accept", "application/json")
-            // 本机的身份头：Node 侧有 ui-token 时，所有接口都认这个头
-            if (uiToken.isNotEmpty() && isLoopback(base)) {
-                setRequestProperty("X-Wempkg-Ui", uiToken)
-            }
+            applyAuth(this)
         }
         try {
             if (body != null) {
@@ -216,6 +229,19 @@ object Api {
             conn.disconnect()
         }
     }
+}
+
+/** 服务端明确返回非 2xx 时抛出；仅用于 requireOk / getOk / postOk。 */
+class ApiException(val status: Int, message: String) : java.io.IOException(message)
+
+/** 检查 HTTP 状态码，非 2xx 抛 ApiException（带服务端 error 文本）。200 + {ok:false} 的接口不在这里判 ok。 */
+fun JSONObject.requireOk(): JSONObject {
+    val code = optInt("_code", 200)
+    if (code !in 200..299) {
+        val msg = str("error").ifEmpty { "HTTP $code" }
+        throw ApiException(code, msg)
+    }
+    return this
 }
 
 /**

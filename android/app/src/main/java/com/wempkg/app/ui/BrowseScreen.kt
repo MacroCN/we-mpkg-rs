@@ -102,6 +102,7 @@ import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import coil.compose.AsyncImagePainter
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.delay
@@ -396,6 +397,9 @@ fun BrowseScreen() {
     val store = BrowseStore
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    // 每次重新刷新第一页都递增代次并取消旧续页，防止旧续页把结果追加到新筛选/新列表上
+    val loadGen = remember { java.util.concurrent.atomic.AtomicInteger(0) }
+    val loadMoreJob = remember { java.util.concurrent.atomic.AtomicReference<Job?>(null) }
 
     // 解析逻辑单独拎出来：本地缓存与线上结果共用（缓存先上屏，冷启动不再干等网络）
     // moveDefaults=false 表示只换分组、不动 picked
@@ -573,6 +577,8 @@ fun BrowseScreen() {
             BootTrace.mark("工坊首屏列表仍在新鲜期内，跳过网络刷新")
             return@LaunchedEffect
         }
+        val gen = loadGen.incrementAndGet()
+        loadMoreJob.getAndSet(null)?.cancel()
         loading = true
         error = null
         // 重新拉第一页：续页状态一起归零，否则上一轮的「到底了」会把下拉续页锁死
@@ -594,6 +600,8 @@ fun BrowseScreen() {
             val res = retryWhileNodeStarting("工坊列表") {
                 Api.get("/api/browse?search=$q&sort=${store.sort}&days=$d&groups=$g&page=${store.page}&perPage=30&pages=${store.depth}")
             }
+            // 等待期间如果又触发了新一轮刷新，这一轮的旧结果不能再覆盖新列表
+            if (loadGen.get() != gen) return@LaunchedEffect
             val arr = res.arrOf("items")
             val fetched = if (arr == null) emptyList() else (0 until arr.length()).mapNotNull { i ->
                 arr.optJSONObject(i)?.toShopItem()
@@ -648,6 +656,7 @@ fun BrowseScreen() {
             // 筛选就绪/刷新会重启这个 LaunchedEffect；取消不是网络错误，不能把取消文案显示到界面
             throw c
         } catch (e: Exception) {
+            if (loadGen.get() != gen) return@LaunchedEffect
             val msg = e.message ?: t("无法连接本地服务","Can't reach the local service")
             // 手里已经有列表（磁盘缓存/上一轮结果）时不要把红字盖在页面上：能看的内容比报错重要
             if (items.isEmpty()) {
@@ -669,13 +678,25 @@ fun BrowseScreen() {
         // 已经到上限就别再发了；不设上限的话，一路拉下去列表会无限长，首页越用越卡
         val room = LoadMoreCap - items.size
         if (room <= 0) { limitReached = true; return }
+        val gen = loadGen.get()
+        val self = kotlinx.coroutines.currentCoroutineContext()[Job]
         val nextPage = store.page + store.depth
         loadingMore = true
+        loadMoreJob.set(self)
         try {
             val q = URLEncoder.encode(store.query, "UTF-8")
             val g = URLEncoder.encode(groupsJson(groups, picked), "UTF-8")
             val d = if (store.sort == "trend" && store.days > 0) store.days else 0
             val res = Api.get("/api/browse?search=$q&sort=${store.sort}&days=$d&groups=$g&page=$nextPage&perPage=30&pages=${store.depth}")
+            if (loadGen.get() != gen) return
+            val code = res.intOf("_code")
+            val resError = res.str("error")
+            // 续页接口非 2xx（504/500/401 等）时 Api.get 仍会返回错误 JSON：
+            // 不能把它当成空列表推进页码并标 endReached，否则用户再也拉不出下一页
+            if (code !in 200..299 || resError.isNotEmpty()) {
+                warning = t("加载更多失败：","Failed to load more: ") + resError.ifEmpty { "HTTP $code" }
+                return
+            }
             val arr = res.arrOf("items")
             val more = if (arr == null) emptyList() else (0 until arr.length()).mapNotNull { i ->
                 arr.optJSONObject(i)?.toShopItem()
@@ -697,8 +718,14 @@ fun BrowseScreen() {
             throw c
         } catch (e: Exception) {
             // 续页失败不弹错误卡片：已加载的内容照样能看，再滑一次还会重试
+            if (loadGen.get() == gen) {
+                warning = t("加载更多失败，稍后再试：","Failed to load more — try again: ") + (e.message ?: "")
+            }
         } finally {
-            if (kotlinx.coroutines.currentCoroutineContext().isActive) loadingMore = false
+            if (loadGen.get() == gen) {
+                loadingMore = false
+                if (self != null) loadMoreJob.compareAndSet(self, null)
+            }
         }
     }
 

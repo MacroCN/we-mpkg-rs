@@ -99,9 +99,40 @@ object UpdateDownloader {
      */
     var pending by mutableStateOf<Upd?>(null)
 
+    /** 版本号只保留安全字符并限制长度，避免服务端返回的异常版本号把更新包写到目录外。 */
+    private fun safeVersion(raw: String): String {
+        val cleaned = raw.trim().take(64)
+            .replace(Regex("[^0-9A-Za-z._+-]"), "_")
+            .replace(Regex("\\.{2,}"), ".")
+            .trim('.')
+        return cleaned.ifEmpty { "unknown" }
+    }
+
+    fun apkFileName(abi: String, version: String): String {
+        val safeAbi = if (abi == "armv7") "armv7" else "arm64"
+        return "we-mpkg-rs-android-$safeAbi-${safeVersion(version)}.apk"
+    }
+
+    fun legacyApkFileName(version: String): String = "we-mpkg-rs-android-${safeVersion(version)}.apk"
+
+    /** 落地前的最后一道保险：文件名不能带路径分隔符或 ..，且必须是 .apk */
+    private fun safeApkFileName(raw: String): String {
+        val base = raw.substringAfterLast('/').substringAfterLast('\\')
+        var cleaned = base.replace(Regex("[^0-9A-Za-z._+-]"), "_")
+        cleaned = cleaned.replace(Regex("\\.{2,}"), ".")
+        if (!cleaned.endsWith(".apk", ignoreCase = true)) cleaned += ".apk"
+        if (cleaned == ".apk" || cleaned.startsWith(".")) cleaned = "update" + cleaned
+        if (cleaned.length > 96) {
+            // 截断文件名时保留 .apk 后缀，否则安装器/后续续传认不出来
+            val stem = cleaned.substring(0, cleaned.length - 4).take(92).trimEnd('.')
+            cleaned = (if (stem.isEmpty()) "update" else stem) + ".apk"
+        }
+        return cleaned
+    }
+
     /** 已有同一版本的完整包（上次下完没装）：不必重下。给了 sha256 就顺手核一遍，坏文件当场删掉 */
     fun existing(context: Context, fileName: String, sha256: String? = null): File? {
-        val f = File(ApkProvider.updateDir(context), fileName)
+        val f = File(ApkProvider.updateDir(context), safeApkFileName(fileName))
         if (!(f.isFile && f.length() > 1024 * 1024)) return null
         if (!sha256.isNullOrBlank() && !matches(f, sha256)) {
             runCatching { f.delete() }
@@ -117,13 +148,13 @@ object UpdateDownloader {
      */
     fun adoptLegacy(context: Context, legacyName: String, fileName: String, sha256: String? = null): File? {
         val dir = ApkProvider.updateDir(context)
-        val legacy = File(dir, legacyName)
+        val legacy = File(dir, safeApkFileName(legacyName))
         if (!(legacy.isFile && legacy.length() > 1024 * 1024)) return null
         if (!sha256.isNullOrBlank() && !matches(legacy, sha256)) {
             runCatching { legacy.delete() }
             return null
         }
-        val dest = File(dir, fileName)
+        val dest = File(dir, safeApkFileName(fileName))
         return if (legacy.renameTo(dest)) dest else legacy
     }
 
@@ -167,7 +198,8 @@ object UpdateDownloader {
             return
         }
         val app = context.applicationContext
-        val part = File(ApkProvider.updateDir(app), "$fileName.part")
+        val safeName = safeApkFileName(fileName)
+        val part = File(ApkProvider.updateDir(app), "$safeName.part")
         val lease = KeepAliveService.hold(app, "update-download")
         synchronized(lock) {
             if (state.running) {
@@ -177,14 +209,14 @@ object UpdateDownloader {
             val gen = ++generation
             val resumeFrom = if (part.isFile) part.length() else 0L
             activeLease = lease
-            state = State(running = true, percent = 0, version = version, fileName = fileName, resumedFrom = resumeFrom)
+            state = State(running = true, percent = 0, version = version, fileName = safeName, resumedFrom = resumeFrom)
             val prev = inFlight
             val j = scope.launch(start = CoroutineStart.LAZY) {
                 // 上一次下载即使刚被 cancel，也要等它的阻塞读/写线程彻底退出后再碰同一个 .part
                 prev?.join()
                 if (!isCurrent(gen)) return@launch
                 try {
-                    val file = fetch(app, candidates, fileName, version, sha256, gen)
+                    val file = fetch(app, candidates, safeName, version, sha256, gen)
                     // 完成状态与完成通知必须在同一把锁里检查 generation 后一起落地：
                     // 否则 cancel() 可能恰好挤在 fetch 返回与 updateState 之间，把已完成状态覆盖成「已取消」，
                     // 或者旧任务在取消后又把「下载完成」通知挂出来。

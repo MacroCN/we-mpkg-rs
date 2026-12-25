@@ -74,7 +74,11 @@ function writeCache(data) {
   }
 }
 
+// 会话代次：clear()（退出/换号/刷新登录态）时递增；在途刷新回来发现代次已变，不得写缓存或返回旧 cookie
+let sessionEpoch = 0;
+
 function clear() {
+  sessionEpoch++;
   try { fs.unlinkSync(COOKIE_FILE); } catch { /* ignore */ }
 }
 
@@ -142,7 +146,9 @@ async function fetchCookies(refreshToken, onLog = () => {}) {
   return await attempt(fallbackClient, Math.max(1000, fallbackMs));
 }
 
-let inflight = null;
+let inflight = null; // { epoch: number, promise: Promise }
+// 测试注入点：模拟换取 cookie 的耗时/返回，生产路径始终用 fetchCookies
+let fetchImpl = null;
 
 function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
@@ -270,37 +276,61 @@ function releaseLoginLock(token) {
  *          没登录凭据 / 取不到时返回 null，调用方按匿名态继续
  */
 async function getLoginCookie({ force = false, onLog = () => {}, allowFetch = true } = {}) {
-  const cached = freshCache();
-  if (cached && !force) return cached;
+  for (;;) {
+    const startEpoch = sessionEpoch;
+    const cached = freshCache();
+    if (cached && !force) return cached;
 
-  const token = readToken();
-  if (!token) return null;
-  if (!allowFetch) return cached; // 例如下载任务进行中：先用旧 cookie，不去建新连接
+    const token = readToken();
+    if (!token) return null;
+    if (!allowFetch) return cached; // 例如下载任务进行中：先用旧 cookie，不去建新连接
 
-  if (inflight) return inflight;
-
-  inflight = (async () => {
-    const lock = await acquireLoginLock(onLog);
-    if (!lock) return freshCache() || cached || null;
-    try {
-      // 等锁期间别的进程可能刚刷新完，再读一次缓存，避免重复 logOn
-      const again = freshCache();
-      if (again && !force) return again;
-      const r = await fetchCookies(token.refreshToken, onLog);
-      const data = { cookie: r.cookie, steamId: r.steamId, accountName: token.accountName || null, at: Date.now() };
-      writeCache(data);
-      onLog(`✔ 已启用社区站登录态（${logsafe.account(data.accountName || data.steamId)}），内容范围跟随账号`);
-      return data;
-    } catch (e) {
-      onLog(`⚠ 取社区站登录态失败（${e.message}），本次按匿名态抓取`);
-      return cached || null;
-    } finally {
-      releaseLoginLock(lock);
+    if (inflight) {
+      const old = inflight;
+      if (old.epoch === startEpoch) {
+        const got = await old.promise.catch(() => null);
+        // 等待期间如果退出/换号，旧结果作废，按新账号状态重新走一遍
+        if (sessionEpoch === startEpoch) return got;
+        continue;
+      }
+      // 旧代次的刷新还在收尾：等它释放登录锁再建新连接，避免同一 refresh token 并发 logOn
+      try { await old.promise; } catch { /* ignore */ }
+      continue;
     }
-  })()
-    .finally(() => { inflight = null; });
 
-  return inflight;
+    const my = { epoch: startEpoch, promise: null };
+    my.promise = (async () => {
+      let lock = null;
+      try {
+        lock = await acquireLoginLock(onLog);
+        if (!lock) {
+          if (sessionEpoch !== startEpoch) return null;
+          return freshCache() || cached || null;
+        }
+        // 等锁期间退出/换号：不能在旧代次里继续换 cookie
+        if (sessionEpoch !== startEpoch) return null;
+        // 等锁期间别的进程可能刚刷新完，再读一次缓存，避免重复 logOn
+        const again = freshCache();
+        if (again && !force) return again;
+        const r = await (fetchImpl || fetchCookies)(token.refreshToken, onLog);
+        // 换取期间退出/换号：结果只属于旧账号，不能写磁盘缓存也不能交给调用方
+        if (sessionEpoch !== startEpoch) return null;
+        const data = { cookie: r.cookie, steamId: r.steamId, accountName: token.accountName || null, at: Date.now() };
+        writeCache(data);
+        onLog(`✔ 已启用社区站登录态（${logsafe.account(data.accountName || data.steamId)}），内容范围跟随账号`);
+        return data;
+      } catch (e) {
+        if (sessionEpoch !== startEpoch) return null;
+        onLog(`⚠ 取社区站登录态失败（${e.message}），本次按匿名态抓取`);
+        return cached || null;
+      } finally {
+        if (lock) releaseLoginLock(lock);
+        if (inflight === my) inflight = null;
+      }
+    })();
+    inflight = my;
+    return my.promise;
+  }
 }
 
 /** 只读缓存，不发起网络请求（给 /api/config、状态显示用） */
@@ -334,4 +364,5 @@ module.exports = {
   COOKIE_FILE,
   TTL_MS,
   __proxyOptions: proxyOptions,
+  __setFetcherForTest(fn) { fetchImpl = typeof fn === 'function' ? fn : null; },
 };

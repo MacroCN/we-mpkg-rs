@@ -53,7 +53,19 @@ function readToken() {
   return j && j.refreshToken ? j : null;
 }
 
+/**
+ * 账号代次：退出/换号时递增。旧 Steam 连接异步回来的 refreshToken 回调只在代次未变时落盘，
+ * 避免把上一个账号轮换出的 token 写到新账号凭据里。
+ */
+let accountEpoch = 0;
+
+function invalidateAccount() {
+  accountEpoch++;
+}
+
 function saveToken(data, opts = {}) {
+  // 带 epoch 的回调（例如旧连接的 refreshToken）必须确认账号没变
+  if (opts.epoch !== undefined && opts.epoch !== accountEpoch) return false;
   ensureDirs();
   // replace=true 不做旧值继承（导入凭据换账号走这条），其余调用方行为不变
   const prev = opts.replace ? {} : (readToken() || {});
@@ -62,9 +74,14 @@ function saveToken(data, opts = {}) {
   if (!merged.accountName && prev.accountName) merged.accountName = prev.accountName;
   securestore.writeJson(TOKEN_FILE, Object.assign({ savedAt: new Date().toISOString() }, merged));
   try { fs.chmodSync(TOKEN_FILE, 0o600); } catch { /* Windows 上忽略 */ }
+  // 新账号凭据落盘成功后才切换代次，旧连接的后续回调因此全部失效
+  if (opts.newAccount) accountEpoch++;
+  return true;
 }
 
 function clearToken() {
+  // 先递增代次再删文件：旧连接此刻之后回来的 refreshToken 一律丢弃
+  accountEpoch++;
   try { fs.unlinkSync(TOKEN_FILE); } catch { /* ignore */ }
 }
 
@@ -291,7 +308,7 @@ async function awaitQrSession(session, { timeoutMs = LOGIN_TIMEOUT_MS, save = tr
     const refreshToken = session.refreshToken;
     if (!refreshToken) throw new Error('认证通过但没有拿到 refresh token，请重试');
     const accountName = session.accountName || null;
-    if (save) saveToken({ refreshToken, accountName });
+    if (save) saveToken({ refreshToken, accountName }, { newAccount: true });
     return { refreshToken, accountName };
   } catch (e) {
     try {
@@ -400,7 +417,7 @@ function finishSession(session, fallbackName) {
   const refreshToken = session.refreshToken;
   if (!refreshToken) throw new Error('认证通过但没有拿到 refresh token');
   const accountName = session.accountName || fallbackName || null;
-  saveToken({ refreshToken, accountName });
+  saveToken({ refreshToken, accountName }, { newAccount: true });
   return { refreshToken, accountName };
 }
 
@@ -451,7 +468,7 @@ async function passwordLogin({ user, pass, getCode, onLog = () => {}, onPrompt =
   });
   const refreshToken = session.refreshToken;
   if (!refreshToken) throw new Error('认证通过但没有拿到 refresh token');
-  saveToken({ refreshToken, accountName: session.accountName || user });
+  saveToken({ refreshToken, accountName: session.accountName || user }, { newAccount: true });
   onLog(`✔ 已登录: ${logsafe.account(session.accountName || user)}`);
   return { refreshToken, accountName: session.accountName || user };
 }
@@ -503,6 +520,7 @@ const RETRYABLE_LOGON_ERESULTS = new Set([
 
 function isRetryableLogonError(e) {
   if (!e) return false;
+  if (e.accountChanged) return false; // 退出/换号导致的连接作废不要换节点重试
   const msg = String(e.message || '');
   if (/^连接 Steam 超时/.test(msg)) return true;
   if (e.eresult === undefined || e.eresult === null || e.eresult === '') return true;
@@ -780,7 +798,11 @@ async function prepareCm443(client, { deadline, proxy = '', probeCm, onLog = () 
 }
 
 /** 用给定 client 完成一次 logOn 并等 loggedOn；失败就地清理，不留半开连接 */
-async function logOnOnce(client, refreshToken, { timeoutMs, onLog }) {
+async function logOnOnce(client, refreshToken, { timeoutMs, onLog, epoch }) {
+  // 准备/探测期间账号已经退出或切换：不能再拿旧 refresh token 发起 logOn
+  if (epoch !== undefined && epoch !== accountEpoch) {
+    throw Object.assign(new Error('账号已退出或切换，连接作废'), { accountChanged: true });
+  }
   // 把 steam-user 选点/连接失败的关键 debug 透到任务日志：真机排查时能直接看到抽中了哪个 CM、
   // 是握手超时还是被断开。只转发这几类，避免把内部 debug 全量刷进任务卡。
   try {
@@ -794,7 +816,9 @@ async function logOnOnce(client, refreshToken, { timeoutMs, onLog }) {
   // Steam 会在连接期间轮换 refresh token（renewRefreshTokens: true）：新 token 只存在内存里，
   // 不落盘的话进程重启后还在用旧的，旧 token 被作废就表现为「隔一阵又要重新登录」
   client.on('refreshToken', (t) => {
-    try { if (t) saveToken({ refreshToken: t }); } catch (e) { onLog(`⚠ 新 refresh token 落盘失败: ${e.message}`); }
+    // 连接建立后账号被退出/切换：旧连接轮换出的 token 不能覆盖新账号的凭据
+    if (epoch !== undefined && epoch !== accountEpoch) return;
+    try { if (t) saveToken({ refreshToken: t }, { epoch }); } catch (e) { onLog(`⚠ 新 refresh token 落盘失败: ${e.message}`); }
   });
   const loggedOn = once(client, 'loggedOn', { timeoutMs, label: '连接 Steam' });
   client.logOn({ refreshToken });
@@ -808,6 +832,10 @@ async function logOnOnce(client, refreshToken, { timeoutMs, onLog }) {
     try { client.logOff(); } catch { /* 未连上时 logOff 自己也可能抛 */ }
     client.on('error', () => {}); // 挡住后续报错，直到 GC
     throw e;
+  }
+  if (epoch !== undefined && epoch !== accountEpoch) {
+    try { client.logOff(); } catch { /* ignore */ }
+    throw Object.assign(new Error('账号已退出或切换，连接作废'), { accountChanged: true });
   }
   try {
     if (typeof client.setPersona === 'function') client.setPersona(1); // 1 = EPersonaState.Online
@@ -839,6 +867,7 @@ async function connect(refreshToken, { onLog = () => {}, createClient, probeCm }
   const make = (prefer443) => (createClient ? createClient(prefer443) : createSteamClient(prefer443));
 
   const deadline = Date.now() + timeoutMs;
+  const epoch = accountEpoch;
   let lastErr = null;
   const first = make(false);
   const cfgProxy = proxyOptions().httpProxy || '';
@@ -848,7 +877,7 @@ async function connect(refreshToken, { onLog = () => {}, createClient, probeCm }
     const remain = Math.max(1000, deadline - Date.now());
     const phase1 = phase1Budget || Math.max(1000, Math.min(6000, Math.floor(remain * 0.6)));
     try {
-      return await logOnOnce(first, refreshToken, { timeoutMs: phase1, onLog });
+      return await logOnOnce(first, refreshToken, { timeoutMs: phase1, onLog, epoch });
     } catch (e) {
       lastErr = e;
       if (!isRetryableLogonError(e)) throw e;
@@ -862,7 +891,7 @@ async function connect(refreshToken, { onLog = () => {}, createClient, probeCm }
     // 只有真正尝试过 443 且失败时，才需要新建一个普通客户端（first 已 opt-in 443 并带黑名单）。
     const client = (try443 && n443 > 0) ? make(false) : first;
     try {
-      return await logOnOnce(client, refreshToken, { timeoutMs: Math.max(200, fallbackMs), onLog });
+      return await logOnOnce(client, refreshToken, { timeoutMs: Math.max(200, fallbackMs), onLog, epoch });
     } catch (e) {
       lastErr = e;
     }
@@ -1575,9 +1604,10 @@ module.exports = {
   // depot_id=undefined → Steam 的 GetDepotDecryptionKey 直接回 Fail(EResult=2)，
   // 表现就是「分块重试：xxx 失败（Fail）」/「depot 密钥预热失败」。
   APP_ID, DEPOT_ID, TOKEN_FILE,
-  readToken, saveToken, clearToken, connectTimeoutMs, isRetryableLogonError,
+  readToken, saveToken, clearToken, invalidateAccount, connectTimeoutMs, isRetryableLogonError,
   qrLogin, passwordLogin, connect, preferCmOn443, probeCmEndpoints, prepareCm443,
   __CM_LIST_CACHE_KEY: CM_LIST_CACHE_KEY,
+  __accountEpoch: () => accountEpoch,
   createQrSession, awaitQrSession,
   createPasswordSession, finishSession, isCaptchaRequiredError,
   getPublishedFileDetails, downloadItem, downloadFileResumable,
