@@ -877,7 +877,7 @@ const server = http.createServer(async (req, res) => {
         // 显式退出＝整套都停（下载中心也停，队列已落盘，下次启动接着排）。
         // 先验证端口上的 hub 归属（带口令时 pingHub 会校验 challenge-response），
         // 再发送仅应交给自家 hub 的口令头；绝不向占端口的未知进程发 X-Wempkg-Ui。
-        try { if (nearMod) nearMod.stopSender('程序退出'); } catch { /* ignore */ }
+        try { if (nearMod) { nearMod.stopSender('程序退出'); nearMod.stopStation('程序退出'); } } catch { /* ignore */ }
         try { server.close(); } catch { /* ignore */ }
         void (async () => {
           try {
@@ -1428,16 +1428,40 @@ const server = http.createServer(async (req, res) => {
       const out = nearShare().stopSender('用户停止分享');
       return json(res, 200, out);
     }
-    if (pn === '/api/near/probe' && req.method === 'POST') {
+    if (pn === '/api/near/pair' && req.method === 'POST') {
       const body = await readJsonBody(req);
-      const out = await nearShare().probe(String(body.qr || ''));
+      const out = await nearShare().pairWithQr(String(body.qr || ''), { deviceName: body.deviceName });
       return json(res, 200, out);
     }
-    if (pn === '/api/near/receive' && req.method === 'POST') {
+    if (pn === '/api/near/pair/start' && req.method === 'POST') {
       const body = await readJsonBody(req);
-      const out = await nearShare().startReceive({
-        qr: String(body.qr || ''),
-        ids: Array.isArray(body.ids) ? body.ids.map((x) => String(x)) : undefined,
+      const out = await nearShare().startStation({
+        deviceName: body.deviceName,
+        host: body.host,
+      });
+      return json(res, 200, out);
+    }
+    if (pn === '/api/near/pair/stop' && req.method === 'POST') {
+      return json(res, 200, nearShare().stopStation('用户停止配对'));
+    }
+    if (pn === '/api/near/pair/status' && req.method === 'GET') {
+      return json(res, 200, nearShare().stationSnapshot());
+    }
+    if (pn === '/api/near/paired' && req.method === 'GET') {
+      return json(res, 200, { ok: true, devices: nearShare().listPaired() });
+    }
+    if (pn === '/api/near/paired/remove' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      return json(res, 200, nearShare().removePaired(String(body.id || '')));
+    }
+    if (pn === '/api/near/send' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      const names = Array.isArray(body.names) ? body.names.map((x) => String(x)) : [];
+      const out = await nearShare().sendToPaired({
+        deviceId: String(body.deviceId || ''),
+        names,
+        deviceName: body.deviceName,
+        host: body.host,
       });
       return json(res, 200, out);
     }

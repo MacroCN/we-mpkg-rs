@@ -29,8 +29,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -66,20 +64,21 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
-/** 后台收尾：离开发送页时停止分享会话（即使界面协程被取消也能发出请求） */
+/** 后台收尾：离开页面时停掉发送会话或配对服务（即使界面协程被取消也能发出请求） */
 private object NearShareBg {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     fun stopSend(appCtx: android.content.Context) {
         scope.launch {
             runCatching { Api.post("/api/near/stop") }
-            // 兜底：如果 start 请求在离开瞬间才完成，稍后再停一次，避免会话残留
+            // 兜底：如果 start/send 请求在离开瞬间才完成，稍后再停一次，避免会话残留
             delay(900)
             runCatching {
                 val st = Api.get("/api/near/status")
@@ -88,9 +87,19 @@ private object NearShareBg {
             runCatching { KeepAliveService.syncNode(appCtx) }
         }
     }
-}
 
-private val NEAR_BG = Color(0xFF0B0B0D)
+    fun stopStation(appCtx: android.content.Context) {
+        scope.launch {
+            runCatching { Api.post("/api/near/pair/stop") }
+            delay(900)
+            runCatching {
+                val st = Api.get("/api/near/pair/status")
+                if (st.optBoolean("active", false)) Api.post("/api/near/pair/stop")
+            }
+            runCatching { KeepAliveService.syncNode(appCtx) }
+        }
+    }
+}
 
 @Composable
 fun NearShareScreen(mode: String, sendNames: List<String>, onClose: () -> Unit) {
@@ -112,14 +121,14 @@ fun NearShareScreen(mode: String, sendNames: List<String>, onClose: () -> Unit) 
                 Spacer(Modifier.width(12.dp))
                 Column(Modifier.weight(1f)) {
                     Text(
-                        if (mode == "send") t("附近发送", "Nearby send") else t("扫码接收", "Scan to receive"),
+                        if (mode == "send") t("发送给已配对设备", "Send to paired device") else t("附近设备", "Nearby devices"),
                         color = Glass.Ink, fontSize = 22.sp, fontWeight = FontWeight.Bold,
                     )
                     Text(
                         if (mode == "send") {
-                            t("同一 Wi-Fi/热点下，对方扫码即可直传", "Same Wi-Fi/hotspot — the other device scans to receive")
+                            t("选择已配对的车机等设备，同一 Wi-Fi/热点下直传", "Pick a paired device — same Wi-Fi/hotspot, direct transfer")
                         } else {
-                            t("扫描发送端的二维码，断点续传并校验完整性", "Scan the sender's QR code; resumes and verifies SHA-256")
+                            t("二维码用于配对：对方扫码加入已配对列表，之后可直接发送", "QR is for pairing: scan once, then send from the paired list")
                         },
                         color = Glass.InkFaint, fontSize = 11.sp,
                     )
@@ -128,9 +137,9 @@ fun NearShareScreen(mode: String, sendNames: List<String>, onClose: () -> Unit) 
             if (!netGranted) {
                 LocalNetworkGate(ctx)
             } else if (mode == "send") {
-                SendPane(sendNames)
+                SendToPairedPane(sendNames)
             } else {
-                ReceivePane()
+                NearbyDevicesPane()
             }
         }
     }
@@ -146,7 +155,7 @@ private fun LocalNetworkGate(ctx: android.content.Context) {
             Text(t("需要「附近的设备」权限", "Nearby devices permission required"), color = Glass.Ink, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
             Spacer(Modifier.height(8.dp))
             Text(
-                t("Android 17 起访问局域网地址需要本地网络权限。授权后才能生成分享二维码或连接发送端，画面与文件都不会上传到互联网。",
+                t("Android 17 起访问局域网地址需要本地网络权限。授权后才能展示配对二维码或连接已配对设备，画面与文件都不会上传到互联网。",
                   "Android 17+ requires local network permission to reach LAN addresses. It is only used for direct device-to-device sharing."),
                 color = Glass.InkDim, fontSize = 12.sp, lineHeight = 19.sp,
             )
@@ -166,183 +175,204 @@ private fun LocalNetworkGate(ctx: android.content.Context) {
     }
 }
 
+private fun parseJsonObjects(arr: JSONArray?): List<JSONObject> =
+    if (arr == null) emptyList() else (0 until arr.length()).mapNotNull { arr.optJSONObject(it) }
+
+private fun parseDevices(root: JSONObject?): List<JSONObject> = parseJsonObjects(root?.arrOf("devices"))
+
+private suspend fun loadPairedDevices(): List<JSONObject> {
+    return try {
+        parseDevices(Api.get("/api/near/paired"))
+    } catch (c: CancellationException) {
+        throw c
+    } catch (_: Exception) {
+        emptyList()
+    }
+}
+
+/** 配对二维码扫描面板：相机权限、扫描与错误处理共用 */
 @Composable
-private fun SendPane(names: List<String>) {
-    val appCtx = LocalContext.current.applicationContext
-    val scope = rememberCoroutineScope()
-    var loading by remember { mutableStateOf(true) }
-    var error by remember { mutableStateOf<String?>(null) }
-    var session by remember { mutableStateOf<JSONObject?>(null) }
-    var status by remember { mutableStateOf<JSONObject?>(null) }
-    var startTick by remember { mutableStateOf(0) }
-    var stopped by remember { mutableStateOf(false) }
-    var busy by remember { mutableStateOf(false) }
-    val left = remember { AtomicBoolean(false) }
-
-    LaunchedEffect(names, startTick) {
-        loading = true
-        error = null
-        stopped = false
-        try {
-            val body = JSONObject()
-                .put("names", JSONArray(names))
-                .put("deviceName", android.os.Build.MODEL ?: "Android")
-            val r = Api.postOk("/api/near/start", body)
-            if (left.get()) {
-                runCatching { Api.post("/api/near/stop") }
-                return@LaunchedEffect
+private fun PairScannerPanel(
+    busy: Boolean,
+    error: String?,
+    onQr: (String) -> Unit,
+    onCancel: () -> Unit,
+) {
+    val ctx = LocalContext.current
+    var cameraGranted by remember {
+        mutableStateOf(ContextCompat.checkSelfPermission(ctx, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED)
+    }
+    var camError by remember { mutableStateOf<String?>(null) }
+    val cameraLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        cameraGranted = granted
+    }
+    LaunchedEffect(Unit) {
+        if (!cameraGranted) cameraLauncher.launch(Manifest.permission.CAMERA)
+    }
+    if (cameraGranted) {
+        GlassPanel(Modifier.fillMaxWidth(), padding = PaddingValues(12.dp)) {
+            Box(Modifier.fillMaxWidth().height(300.dp).clip(RoundedCornerShape(20.dp)).background(Color.Black)) {
+                CameraScanner(
+                    enabled = !busy,
+                    onQr = onQr,
+                    onError = { msg -> camError = msg },
+                )
+                if (busy) {
+                    Box(Modifier.fillMaxSize().background(Color(0x88000000)), contentAlignment = Alignment.Center) {
+                        Text(t("正在配对…", "Pairing…"), color = Color.White, fontSize = 13.sp)
+                    }
+                }
             }
-            session = r.objOf("session")
-            status = r
-            KeepAliveService.syncNode(appCtx)
-        } catch (c: CancellationException) {
-            throw c
-        } catch (e: Exception) {
-            error = e.message ?: t("开始分享失败", "Failed to start sharing")
-        } finally {
-            loading = false
+            Spacer(Modifier.height(10.dp))
+            Text(
+                t("把对方设备（例如车机）展示的配对二维码放入框内", "Point at the pairing QR shown on the other device (e.g. car head unit)"),
+                color = Glass.InkDim, fontSize = 12.sp,
+            )
+            if (!camError.isNullOrBlank()) {
+                Spacer(Modifier.height(6.dp))
+                Text(t("相机启动失败：", "Camera failed: ") + camError, color = Glass.Danger, fontSize = 11.sp)
+            }
+            if (!error.isNullOrBlank()) {
+                Spacer(Modifier.height(6.dp))
+                Text("✘ $error", color = Glass.Danger, fontSize = 11.sp)
+            }
+            Spacer(Modifier.height(10.dp))
+            GlassButton(t("取消扫码", "Cancel scan"), modifier = Modifier.fillMaxWidth(), enabled = !busy) { onCancel() }
+        }
+    } else {
+        GlassPanel(Modifier.fillMaxWidth(), padding = PaddingValues(18.dp)) {
+            Text(t("需要相机权限", "Camera permission required"), color = Glass.Ink, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+            Spacer(Modifier.height(6.dp))
+            Text(t("只在本机解码二维码，不会拍照或上传画面。", "QR decoding happens on-device; nothing is photographed or uploaded."), color = Glass.InkDim, fontSize = 12.sp)
+            Spacer(Modifier.height(10.dp))
+            GlassButton(t("授予相机权限", "Grant camera permission"), modifier = Modifier.fillMaxWidth(), primary = true) {
+                cameraLauncher.launch(Manifest.permission.CAMERA)
+            }
+            Spacer(Modifier.height(8.dp))
+            GlassButton(t("取消", "Cancel"), modifier = Modifier.fillMaxWidth()) { onCancel() }
         }
     }
+}
 
-    // 轮询传输进度
-    LaunchedEffect(session?.str("id"), startTick) {
-        if (session == null) return@LaunchedEffect
-        while (true) {
-            val snap = runCatching { Api.get("/api/near/status") }.getOrNull()
-            if (snap != null) {
-                status = snap
-                val active = snap.optBoolean("active", false)
-                val live = snap.objOf("session")
-                if (live != null) session = live
-                if (!active) {
-                    if (live == null) stopped = true
-                    break
-                }
-            }
-            delay(1000)
+@Composable
+private fun IncomingTaskCard(
+    task: JSONObject,
+    importNote: String,
+    busy: Boolean,
+    onPause: () -> Unit,
+    onResume: () -> Unit,
+    onCancel: () -> Unit,
+    onRetry: () -> Unit,
+    onClear: () -> Unit,
+) {
+    val state = task.str("state")
+    val total = task.optLong("totalBytes", 0L)
+    val done = task.optLong("doneBytes", 0L)
+    val pct = task.intOf("percent").coerceIn(0, 100)
+    val speed = task.optLong("speed", 0L)
+    val eta = task.intOf("eta")
+    GlassPanel(Modifier.fillMaxWidth(), padding = PaddingValues(18.dp)) {
+        Text(
+            when (state) {
+                "receiving" -> t("正在接收…", "Receiving…")
+                "paused" -> t("已暂停", "Paused")
+                "done" -> if (task.optBoolean("hasFailed", false)) t("部分文件接收失败", "Some files failed") else t("接收完成", "Receive complete")
+                "failed" -> t("接收失败", "Receive failed")
+                "cancelled" -> t("已取消", "Cancelled")
+                else -> state
+            },
+            color = Glass.Ink, fontSize = 16.sp, fontWeight = FontWeight.SemiBold,
+        )
+        Spacer(Modifier.height(4.dp))
+        Text(
+            t("来自：", "From: ") + task.str("senderName") + " · " + task.str("host") + ":" + task.intOf("port"),
+            color = Glass.InkFaint, fontSize = 11.sp,
+        )
+        if (state == "receiving" || state == "paused") {
+            Spacer(Modifier.height(10.dp))
+            ProgressBar(pct)
+            Spacer(Modifier.height(6.dp))
+            val info = buildList {
+                add("${humanSize(done)} / ${humanSize(total)} · $pct%")
+                if (state == "receiving" && speed > 0) add(humanSize(speed) + "/s")
+                if (state == "receiving" && eta > 0) add(t("剩 ${eta}s", "${eta}s left"))
+            }.joinToString(" · ")
+            Text(info, color = Glass.InkDim, fontSize = 11.sp)
         }
-    }
-
-    DisposableEffect(Unit) {
-        onDispose {
-            left.set(true)
-            NearShareBg.stopSend(appCtx)
+        if (task.str("error").isNotBlank()) {
+            Spacer(Modifier.height(6.dp))
+            Text("✘ " + task.str("error"), color = Glass.Danger, fontSize = 11.sp)
         }
-    }
+        if (importNote.isNotBlank()) {
+            Spacer(Modifier.height(6.dp))
+            Text(importNote, color = Glass.InkDim, fontSize = 11.sp)
+        }
 
-    val live = status?.objOf("session") ?: session
-    val s = live ?: session
-    val active = status?.optBoolean("active", false) == true
-
-    Column(
-        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 20.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        when {
-            loading -> GlassHint(t("正在准备分享二维码…", "Preparing share QR…"), Modifier.fillMaxWidth())
-            error != null -> GlassHint("✘ $error", Modifier.fillMaxWidth()) {
-                GlassButton(t("重试", "Retry"), primary = true) { startTick++ }
+        val files = task.arrOf("files")
+        if (files != null) {
+            Spacer(Modifier.height(10.dp))
+            for (i in 0 until files.length()) {
+                val f = files.optJSONObject(i) ?: continue
+                val fs = f.str("status")
+                val fTotal = f.optLong("total", 0L)
+                val fDone = f.optLong("done", 0L)
+                val fpct = if (fTotal > 0) ((fDone * 100) / fTotal).toInt().coerceIn(0, 100) else 0
+                Column(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text(f.str("name"), color = Glass.Ink, fontSize = 12.sp, modifier = Modifier.weight(1f), maxLines = 2)
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            when (fs) {
+                                "done" -> t("已完成", "Done")
+                                "skipped" -> t("已存在", "Exists")
+                                "downloading" -> "$fpct%"
+                                "paused" -> t("已暂停", "Paused")
+                                "failed" -> t("失败", "Failed")
+                                "cancelled" -> t("已取消", "Cancelled")
+                                else -> t("等待中", "Waiting")
+                            },
+                            color = if (fs == "failed") Glass.Danger else Glass.InkFaint,
+                            fontSize = 11.sp,
+                        )
+                    }
+                    if (fs == "downloading" || fs == "paused") {
+                        Spacer(Modifier.height(4.dp))
+                        ProgressBar(fpct)
+                    }
+                    if (fs == "done" || fs == "skipped") {
+                        val saved = f.str("savedName")
+                        if (saved.isNotBlank()) {
+                            Spacer(Modifier.height(2.dp))
+                            Text(
+                                (if (fs == "skipped") t("成品库已有，跳过：", "Already in library: ") else t("已保存：", "Saved: ")) + saved,
+                                color = Glass.InkFaint, fontSize = 10.sp, maxLines = 2,
+                            )
+                        }
+                    }
+                    if (f.str("error").isNotBlank()) {
+                        Spacer(Modifier.height(2.dp))
+                        Text("✘ " + f.str("error"), color = Glass.Danger, fontSize = 10.sp)
+                    }
+                }
             }
-            stopped || s == null || !active && status != null && live == null -> {
-                GlassHint(t("分享已停止。", "Sharing stopped."), Modifier.fillMaxWidth()) {
-                    GlassButton(t("重新生成二维码", "Generate new QR"), primary = true) { startTick++ }
-                }
-            }
-            else -> {
-                GlassPanel(Modifier.fillMaxWidth(), padding = PaddingValues(18.dp)) {
-                    Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
-                        QrImage(
-                            s.str("qr"),
-                            size = 220.dp,
-                            description = t("附近分享二维码", "Nearby share QR code"),
-                        )
-                        Spacer(Modifier.height(12.dp))
-                        Text(t("让对方打开「成品库 → 扫码接收」扫描二维码", "Ask the other device to open Library → Scan to receive"), color = Glass.Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                        Spacer(Modifier.height(4.dp))
-                        Text(
-                            s.str("deviceName") + " · " + s.str("host") + ":" + s.intOf("port"),
-                            color = Glass.InkFaint, fontSize = 11.sp,
-                        )
-                        Spacer(Modifier.height(4.dp))
-                        Text(
-                            t("仅在局域网内有效，退出本页即停止分享", "LAN only; leaving this page stops sharing"),
-                            color = Glass.InkFaint, fontSize = 10.sp,
-                        )
-                    }
-                }
+        }
 
-                GlassPanel(Modifier.fillMaxWidth(), padding = PaddingValues(16.dp)) {
-                    Text(t("分享内容（${names.size} 项）", "Sharing (${names.size})"), color = Glass.Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                    Spacer(Modifier.height(8.dp))
-                    val files = s.arrOf("files")
-                    if (files != null) {
-                        for (i in 0 until files.length()) {
-                            val f = files.optJSONObject(i) ?: continue
-                            Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                                Text(f.str("name"), color = Glass.Ink, fontSize = 12.sp, modifier = Modifier.weight(1f), maxLines = 2)
-                                Spacer(Modifier.width(8.dp))
-                                Text(humanSize(f.optLong("size", 0L)), color = Glass.InkFaint, fontSize = 11.sp)
-                            }
-                        }
-                    }
+        Spacer(Modifier.height(10.dp))
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            when (state) {
+                "receiving" -> {
+                    GlassButton(t("暂停", "Pause"), modifier = Modifier.weight(1f), enabled = !busy, onClick = onPause)
+                    GlassButton(t("取消", "Cancel"), modifier = Modifier.weight(1f), danger = true, enabled = !busy, onClick = onCancel)
                 }
-
-                val transfers = s.arrOf("transfers")
-                val doneCount = s.intOf("completed")
-                GlassPanel(Modifier.fillMaxWidth(), padding = PaddingValues(16.dp)) {
-                    Text(t("传输状态", "Transfer status"), color = Glass.Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                    Spacer(Modifier.height(8.dp))
-                    if (transfers != null && transfers.length() > 0) {
-                        for (i in 0 until transfers.length()) {
-                            val tr = transfers.optJSONObject(i) ?: continue
-                            val total = tr.optLong("total", 0L)
-                            val done = tr.optLong("done", 0L)
-                            val pct = if (total > 0) ((done * 100) / total).toInt().coerceIn(0, 100) else 0
-                            Text(tr.str("name") + " · " + tr.str("ip"), color = Glass.InkDim, fontSize = 11.sp, maxLines = 2)
-                            Spacer(Modifier.height(4.dp))
-                            ProgressBar(pct)
-                            Spacer(Modifier.height(3.dp))
-                            Text("${humanSize(done)} / ${humanSize(total)} · $pct%", color = Glass.InkFaint, fontSize = 10.sp)
-                            Spacer(Modifier.height(8.dp))
-                        }
-                    } else {
-                        Text(
-                            if (doneCount > 0) t("对方已完成接收（共 $doneCount 个）", "Receiver finished ($doneCount file(s))")
-                            else t("等待对方扫码连接…", "Waiting for the other device to scan…"),
-                            color = Glass.InkDim, fontSize = 12.sp,
-                        )
-                    }
-                    if (doneCount > 0 && (transfers == null || transfers.length() == 0)) {
-                        Spacer(Modifier.height(4.dp))
-                        Text(t("可以继续让其他设备扫码，或停止分享", "Other devices can still scan, or stop sharing"), color = Glass.InkFaint, fontSize = 10.sp)
-                    }
+                "paused" -> {
+                    GlassButton(t("继续", "Resume"), modifier = Modifier.weight(1f), primary = true, enabled = !busy, onClick = onResume)
+                    GlassButton(t("取消", "Cancel"), modifier = Modifier.weight(1f), danger = true, enabled = !busy, onClick = onCancel)
                 }
-
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    GlassButton(
-                        t("停止分享", "Stop sharing"),
-                        modifier = Modifier.weight(1f),
-                        danger = true,
-                        enabled = !busy,
-                    ) {
-                        busy = true
-                        scope.launch {
-                            try {
-                                runCatching { Api.post("/api/near/stop") }
-                                stopped = true
-                                status = null
-                                session = null
-                                KeepAliveService.syncNode(appCtx)
-                            } finally {
-                                busy = false
-                            }
-                        }
+                else -> {
+                    if (task.optBoolean("hasFailed", false)) {
+                        GlassButton(t("重试失败项", "Retry failed"), modifier = Modifier.weight(1f), primary = true, enabled = !busy, onClick = onRetry)
                     }
-                    GlassButton(
-                        t("重新生成", "Regenerate"),
-                        modifier = Modifier.weight(1f),
-                        enabled = !busy,
-                    ) { startTick++ }
+                    GlassButton(t("清除记录", "Clear"), modifier = Modifier.weight(1f), enabled = !busy, onClick = onClear)
                 }
             }
         }
@@ -350,67 +380,72 @@ private fun SendPane(names: List<String>) {
 }
 
 @Composable
-private fun ReceivePane() {
-    val ctx = LocalContext.current
-    val appCtx = ctx.applicationContext
+private fun NearbyDevicesPane() {
+    val appCtx = LocalContext.current.applicationContext
     val scope = rememberCoroutineScope()
-    var checking by remember { mutableStateOf(true) }
-    var task by remember { mutableStateOf<JSONObject?>(null) }
-    var probe by remember { mutableStateOf<JSONObject?>(null) }
-    var qr by remember { mutableStateOf("") }
+    var loading by remember { mutableStateOf(true) }
+    var station by remember { mutableStateOf<JSONObject?>(null) }
+    var devices by remember { mutableStateOf<List<JSONObject>>(emptyList()) }
     var error by remember { mutableStateOf<String?>(null) }
-    var busy by remember { mutableStateOf(false) }
-    var scanning by remember { mutableStateOf(false) }
-    var outputDir by remember { mutableStateOf("") }
-    var importedFor by remember { mutableStateOf("") }
+    var startTick by remember { mutableStateOf(0) }
+    var showScanner by remember { mutableStateOf(false) }
+    var scanBusy by remember { mutableStateOf(false) }
+    var scanError by remember { mutableStateOf<String?>(null) }
+    var receiverTask by remember { mutableStateOf<JSONObject?>(null) }
+    var dismissedTaskId by remember { mutableStateOf("") }
     var importNote by remember { mutableStateOf("") }
-    var cameraGranted by remember {
-        mutableStateOf(ContextCompat.checkSelfPermission(ctx, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED)
-    }
-    val cameraLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        cameraGranted = granted
-        if (!granted) error = t("需要相机权限才能扫码。", "Camera permission is required to scan.")
-    }
+    var importedFor by remember { mutableStateOf("") }
+    var recvBusy by remember { mutableStateOf(false) }
 
-    // 进入页面先看是否有后台进行中/刚完成的接收任务，有就直接恢复进度
-    LaunchedEffect(Unit) {
-        val snap = runCatching { Api.get("/api/near/receive") }.getOrNull()
-        val t0 = snap?.objOf("task")
-        if (t0 != null && (snap?.optBoolean("active", false) == true || t0.str("state") == "done" || t0.str("state") == "failed")) {
-            task = t0
-            outputDir = runCatching { Api.get("/api/settings").str("outputDir") }.getOrDefault("")
+    LaunchedEffect(startTick) {
+        loading = true
+        error = null
+        devices = loadPairedDevices()
+        try {
+            val body = JSONObject().put("deviceName", android.os.Build.MODEL ?: "Android")
+            val r = Api.postOk("/api/near/pair/start", body)
+            station = r.objOf("station")
+            KeepAliveService.syncNode(appCtx)
+        } catch (c: CancellationException) {
+            throw c
+        } catch (e: Exception) {
+            error = e.message ?: t("启动配对服务失败", "Failed to start pairing service")
+        } finally {
+            loading = false
         }
-        checking = false
-        if (task == null) scanning = true
     }
 
-    LaunchedEffect(scanning, cameraGranted) {
-        if (scanning && !cameraGranted) cameraLauncher.launch(Manifest.permission.CAMERA)
-    }
-
-    // 轮询接收任务
-    LaunchedEffect(task?.str("id")) {
-        val id = task?.str("id") ?: return@LaunchedEffect
-        while (true) {
+    // 轮询配对服务状态（包含已授权发送到本机的设备）与后台接收进度
+    LaunchedEffect(startTick) {
+        while (isActive) {
+            delay(800)
+            val st = runCatching { Api.get("/api/near/pair/status").objOf("station") }.getOrNull()
+            if (st != null) station = st
             val snap = runCatching { Api.get("/api/near/receive") }.getOrNull()
-            val live = snap?.objOf("task")
-            if (live != null && live.str("id") == id) task = live
-            if (snap?.optBoolean("active", false) != true) {
-                KeepAliveService.syncNode(appCtx)
-                break
+            val task = snap?.objOf("task")
+            if (task != null) {
+                val id = task.str("id")
+                val active = snap?.optBoolean("active", false) == true
+                if (id.isNotBlank() && id != dismissedTaskId) {
+                    val sameTask = receiverTask?.str("id") == id
+                    val sameState = receiverTask?.str("state") == task.str("state")
+                    if (active || !sameTask || !sameState) receiverTask = task
+                }
             }
-            delay(500)
         }
     }
 
-    // 完成后自动导入第一个 .mpkg 到壁纸引擎，并缓存输出目录
-    LaunchedEffect(task?.str("id"), task?.str("state")) {
-        val current = task ?: return@LaunchedEffect
+    DisposableEffect(Unit) {
+        onDispose { NearShareBg.stopStation(appCtx) }
+    }
+
+    // 完成后自动导入第一个 .mpkg 到壁纸引擎
+    LaunchedEffect(receiverTask?.str("id"), receiverTask?.str("state")) {
+        val current = receiverTask ?: return@LaunchedEffect
         if (current.str("state") != "done") return@LaunchedEffect
         if (importedFor == current.str("id")) return@LaunchedEffect
         importedFor = current.str("id")
         val dir = runCatching { Api.get("/api/settings").str("outputDir") }.getOrDefault("")
-        outputDir = dir
         val arr = current.arrOf("files") ?: return@LaunchedEffect
         val firstMpkg = (0 until arr.length()).mapNotNull { arr.optJSONObject(it) }.firstOrNull {
             it.str("status") == "done" && it.str("savedName").endsWith(".mpkg")
@@ -418,332 +453,425 @@ private fun ReceivePane() {
         val path = if (dir.isBlank()) firstMpkg.str("savedName") else dir.trimEnd('/') + "/" + firstMpkg.str("savedName")
         val msg = Native.get()?.openMpkg(path).orEmpty()
         importNote = msg
-        if (msg.isNotBlank()) Toast.makeText(ctx, msg, Toast.LENGTH_SHORT).show()
+        if (msg.isNotBlank()) Toast.makeText(appCtx, msg, Toast.LENGTH_SHORT).show()
     }
 
-    fun beginProbe(text: String) {
-        scanning = false
-        qr = text
-        busy = true
-        error = null
-        probe = null
+    fun beginPair(text: String) {
+        if (scanBusy) return
+        scanBusy = true
+        scanError = null
         scope.launch {
             try {
-                val r = Api.postOk("/api/near/probe", JSONObject().put("qr", text))
-                probe = r.objOf("sender") ?: r
+                val body = JSONObject().put("qr", text).put("deviceName", android.os.Build.MODEL ?: "Android")
+                val r = Api.postOk("/api/near/pair", body)
+                val dev = r.objOf("device")
+                Toast.makeText(
+                    appCtx,
+                    t("已配对：", "Paired: ") + (dev?.str("name") ?: ""),
+                    Toast.LENGTH_SHORT,
+                ).show()
+                devices = loadPairedDevices()
+                showScanner = false
             } catch (c: CancellationException) {
                 throw c
             } catch (e: Exception) {
-                error = e.message ?: t("连接发送端失败", "Failed to reach sender")
-                scanning = true
+                scanError = e.message ?: t("配对失败", "Pairing failed")
             } finally {
-                busy = false
+                scanBusy = false
             }
         }
     }
 
-    fun startReceive() {
-        if (qr.isBlank()) return
-        busy = true
-        error = null
+    fun removeDevice(id: String) {
         scope.launch {
             try {
-                val r = Api.postOk("/api/near/receive", JSONObject().put("qr", qr))
-                task = r.objOf("task")
-                probe = null
-                scanning = false
-                importNote = ""
+                Api.postOk("/api/near/paired/remove", JSONObject().put("id", id))
+                devices = loadPairedDevices()
+            } catch (c: CancellationException) {
+                throw c
+            } catch (e: Exception) {
+                Toast.makeText(appCtx, e.message ?: t("移除失败", "Remove failed"), Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    fun postReceive(path: String) {
+        recvBusy = true
+        scope.launch {
+            try {
+                val r = Api.postOk(path)
+                val task = r.objOf("task")
+                if (task != null) receiverTask = task
                 KeepAliveService.syncNode(appCtx)
             } catch (c: CancellationException) {
                 throw c
             } catch (e: Exception) {
-                error = e.message ?: t("开始接收失败", "Failed to start receiving")
-                scanning = true
+                Toast.makeText(appCtx, e.message ?: t("操作失败", "Action failed"), Toast.LENGTH_SHORT).show()
             } finally {
-                busy = false
+                recvBusy = false
             }
         }
-    }
-
-    fun resetToScan() {
-        task = null
-        probe = null
-        qr = ""
-        error = null
-        importNote = ""
-        busy = false
-        scanning = true
     }
 
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 20.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        when {
-            checking -> GlassHint(t("正在检查接收任务…", "Checking receive task…"), Modifier.fillMaxWidth())
-
-            task != null -> {
-                val cur = task!!
-                val state = cur.str("state")
-                val total = cur.optLong("totalBytes", 0L)
-                val done = cur.optLong("doneBytes", 0L)
-                val pct = cur.intOf("percent").coerceIn(0, 100)
-                val speed = cur.optLong("speed", 0L)
-                val eta = cur.intOf("eta")
-                GlassPanel(Modifier.fillMaxWidth(), padding = PaddingValues(18.dp)) {
+        if (loading && station == null) {
+            GlassHint(t("正在启动配对服务…", "Starting pairing service…"), Modifier.fillMaxWidth())
+        } else if (station == null) {
+            GlassHint("✘ " + (error ?: t("启动配对服务失败", "Failed to start pairing service")), Modifier.fillMaxWidth()) {
+                GlassButton(t("重试", "Retry"), primary = true) { startTick++ }
+            }
+        } else {
+            val s = station!!
+            GlassPanel(Modifier.fillMaxWidth(), padding = PaddingValues(18.dp)) {
+                Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+                    QrImage(
+                        s.str("qr"),
+                        size = 220.dp,
+                        description = t("附近设备配对二维码", "Nearby pairing QR code"),
+                    )
+                    Spacer(Modifier.height(12.dp))
                     Text(
-                        when (state) {
-                            "receiving" -> t("正在接收…", "Receiving…")
-                            "paused" -> t("已暂停", "Paused")
-                            "done" -> if (cur.optBoolean("hasFailed", false)) t("部分文件接收失败", "Some files failed") else t("接收完成", "Receive complete")
-                            "failed" -> t("接收失败", "Receive failed")
-                            "cancelled" -> t("已取消", "Cancelled")
-                            else -> state
-                        },
-                        color = Glass.Ink, fontSize = 16.sp, fontWeight = FontWeight.SemiBold,
+                        t("让手机扫描此二维码完成配对", "Scan this QR code with the phone to pair"),
+                        color = Glass.Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
                     )
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        t("来自：", "From: ") + cur.str("senderName") + " · " + cur.str("host") + ":" + cur.intOf("port"),
+                        s.str("deviceName") + " · " + s.str("host") + ":" + s.intOf("port"),
                         color = Glass.InkFaint, fontSize = 11.sp,
                     )
-                    if (state == "receiving" || state == "paused") {
-                        Spacer(Modifier.height(10.dp))
-                        ProgressBar(pct)
-                        Spacer(Modifier.height(6.dp))
-                        val info = buildList {
-                            add("${humanSize(done)} / ${humanSize(total)} · $pct%")
-                            if (state == "receiving" && speed > 0) add(humanSize(speed) + "/s")
-                            if (state == "receiving" && eta > 0) add(t("剩 ${eta}s", "${eta}s left"))
-                        }.joinToString(" · ")
-                        Text(info, color = Glass.InkDim, fontSize = 11.sp)
-                    }
-                    if (cur.str("error").isNotBlank()) {
-                        Spacer(Modifier.height(6.dp))
-                        Text("✘ " + cur.str("error"), color = Glass.Danger, fontSize = 11.sp)
-                    }
-                    if (importNote.isNotBlank()) {
-                        Spacer(Modifier.height(6.dp))
-                        Text(importNote, color = Glass.InkDim, fontSize = 11.sp)
-                    }
-                }
-
-                val files = cur.arrOf("files")
-                if (files != null) {
-                    GlassPanel(Modifier.fillMaxWidth(), padding = PaddingValues(16.dp)) {
-                        Text(t("文件（${files.length()} 项）", "Files (${files.length()})"), color = Glass.Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                        Spacer(Modifier.height(8.dp))
-                        for (i in 0 until files.length()) {
-                            val f = files.optJSONObject(i) ?: continue
-                            val fs = f.str("status")
-                            val fTotal = f.optLong("total", 0L)
-                            val fDone = f.optLong("done", 0L)
-                            val fpct = if (fTotal > 0) ((fDone * 100) / fTotal).toInt().coerceIn(0, 100) else 0
-                            Column(Modifier.fillMaxWidth().padding(vertical = 5.dp)) {
-                                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                                    Text(f.str("name"), color = Glass.Ink, fontSize = 12.sp, modifier = Modifier.weight(1f), maxLines = 2)
-                                    Spacer(Modifier.width(8.dp))
-                                    Text(
-                                        when (fs) {
-                                            "done" -> t("已完成", "Done")
-                                            "skipped" -> t("已存在", "Exists")
-                                            "downloading" -> "$fpct%"
-                                            "paused" -> t("已暂停", "Paused")
-                                            "failed" -> t("失败", "Failed")
-                                            "cancelled" -> t("已取消", "Cancelled")
-                                            else -> t("等待中", "Waiting")
-                                        },
-                                        color = if (fs == "failed") Glass.Danger else Glass.InkFaint,
-                                        fontSize = 11.sp,
-                                    )
-                                }
-                                if (fs == "downloading" || fs == "paused") {
-                                    Spacer(Modifier.height(4.dp))
-                                    ProgressBar(fpct)
-                                    Spacer(Modifier.height(3.dp))
-                                    Text("${humanSize(fDone)} / ${humanSize(fTotal)}", color = Glass.InkFaint, fontSize = 10.sp)
-                                }
-                                if (fs == "done" || fs == "skipped") {
-                                    val saved = f.str("savedName")
-                                    if (saved.isNotBlank()) {
-                                        Spacer(Modifier.height(2.dp))
-                                        Text(
-                                            (if (fs == "skipped") t("成品库已有，跳过：", "Already in library: ") else t("已保存：", "Saved: ")) + saved,
-                                            color = Glass.InkFaint, fontSize = 10.sp, maxLines = 2,
-                                        )
-                                    }
-                                }
-                                if (f.str("error").isNotBlank()) {
-                                    Spacer(Modifier.height(2.dp))
-                                    Text("✘ " + f.str("error"), color = Glass.Danger, fontSize = 10.sp)
-                                }
-                            }
-                        }
-                    }
-                }
-
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    when (state) {
-                        "receiving" -> {
-                            GlassButton(t("暂停", "Pause"), modifier = Modifier.weight(1f), enabled = !busy) {
-                                busy = true
-                                scope.launch {
-                                    try {
-                                        val r = Api.postOk("/api/near/receive/pause")
-                                        task = r.objOf("task") ?: task
-                                    } catch (e: Exception) {
-                                        error = e.message
-                                    } finally { busy = false }
-                                }
-                            }
-                            GlassButton(t("取消", "Cancel"), modifier = Modifier.weight(1f), danger = true, enabled = !busy) {
-                                busy = true
-                                scope.launch {
-                                    try {
-                                        val r = Api.postOk("/api/near/receive/cancel")
-                                        task = r.objOf("task") ?: task
-                                        KeepAliveService.syncNode(appCtx)
-                                    } catch (e: Exception) {
-                                        error = e.message
-                                    } finally { busy = false }
-                                }
-                            }
-                        }
-                        "paused" -> {
-                            GlassButton(t("继续", "Resume"), modifier = Modifier.weight(1f), primary = true, enabled = !busy) {
-                                busy = true
-                                scope.launch {
-                                    try {
-                                        val r = Api.postOk("/api/near/receive/resume")
-                                        task = r.objOf("task") ?: task
-                                        KeepAliveService.syncNode(appCtx)
-                                    } catch (e: Exception) {
-                                        error = e.message
-                                    } finally { busy = false }
-                                }
-                            }
-                            GlassButton(t("取消", "Cancel"), modifier = Modifier.weight(1f), danger = true, enabled = !busy) {
-                                busy = true
-                                scope.launch {
-                                    try {
-                                        val r = Api.postOk("/api/near/receive/cancel")
-                                        task = r.objOf("task") ?: task
-                                        KeepAliveService.syncNode(appCtx)
-                                    } catch (e: Exception) {
-                                        error = e.message
-                                    } finally { busy = false }
-                                }
-                            }
-                        }
-                        else -> {
-                            if (cur.optBoolean("hasFailed", false)) {
-                                GlassButton(t("重试失败项", "Retry failed"), modifier = Modifier.weight(1f), primary = true, enabled = !busy) {
-                                    busy = true
-                                    error = null
-                                    scope.launch {
-                                        try {
-                                            val r = Api.postOk("/api/near/receive/retry")
-                                            task = r.objOf("task") ?: task
-                                            KeepAliveService.syncNode(appCtx)
-                                        } catch (e: Exception) {
-                                            error = e.message
-                                        } finally { busy = false }
-                                    }
-                                }
-                            }
-                            GlassButton(t("继续收其他文件", "Scan another"), modifier = Modifier.weight(1f), primary = !cur.optBoolean("hasFailed", false)) {
-                                resetToScan()
-                            }
-                        }
-                    }
-                }
-                error?.let {
-                    Spacer(Modifier.height(6.dp))
-                    Text("✘ $it", color = Glass.Danger, fontSize = 11.sp)
-                }
-            }
-
-            probe != null -> {
-                val s = probe!!
-                GlassPanel(Modifier.fillMaxWidth(), padding = PaddingValues(18.dp)) {
-                    Text(t("发现发送端", "Sender found"), color = Glass.Ink, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
                     Spacer(Modifier.height(4.dp))
-                    Text(s.str("deviceName") + " · " + s.str("host") + ":" + s.intOf("port"), color = Glass.InkFaint, fontSize = 11.sp)
-                    Spacer(Modifier.height(10.dp))
-                    val files = s.arrOf("files")
-                    if (files != null) {
-                        for (i in 0 until files.length()) {
-                            val f = files.optJSONObject(i) ?: continue
-                            Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                                Text(f.str("name"), color = Glass.Ink, fontSize = 12.sp, modifier = Modifier.weight(1f), maxLines = 2)
-                                Spacer(Modifier.width(8.dp))
-                                Text(humanSize(f.optLong("size", 0L)), color = Glass.InkFaint, fontSize = 11.sp)
-                            }
-                        }
-                    }
-                    Spacer(Modifier.height(8.dp))
                     Text(
-                        t("共 ${files?.length() ?: 0} 项 · ${humanSize(s.optLong("totalBytes", 0L))}", "${files?.length() ?: 0} files · ${humanSize(s.optLong("totalBytes", 0L))}"),
-                        color = Glass.InkDim, fontSize = 12.sp,
+                        t("二维码只用于配对；离开本页会关闭配对服务", "QR is only for pairing; leaving this page closes the pairing service"),
+                        color = Glass.InkFaint, fontSize = 10.sp,
                     )
                 }
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    GlassButton(t("开始接收", "Start receiving"), modifier = Modifier.weight(1f), primary = true, enabled = !busy) { startReceive() }
-                    GlassButton(t("重新扫码", "Scan again"), modifier = Modifier.weight(1f), enabled = !busy) {
-                        probe = null; qr = ""; error = null; scanning = true
-                    }
-                }
-                error?.let {
-                    Text("✘ $it", color = Glass.Danger, fontSize = 11.sp)
-                }
             }
 
-            scanning -> {
-                if (cameraGranted) {
-                    GlassPanel(Modifier.fillMaxWidth(), padding = PaddingValues(12.dp)) {
-                        Box(Modifier.fillMaxWidth().height(320.dp).clip(RoundedCornerShape(20.dp)).background(Color.Black)) {
-                            CameraScanner(enabled = scanning, onQr = { text -> beginProbe(text) }, onError = { msg ->
-                                error = t("相机启动失败：", "Camera failed: ") + msg
-                            })
-                            if (busy) {
-                                Box(Modifier.fillMaxSize().background(Color(0x88000000)), contentAlignment = Alignment.Center) {
-                                    Text(t("正在连接发送端…", "Connecting to sender…"), color = Color.White, fontSize = 13.sp)
-                                }
-                            }
+            if (!showScanner) {
+                GlassButton(
+                    t("扫码配对其他设备", "Scan to pair another device"),
+                    modifier = Modifier.fillMaxWidth(),
+                    primary = true,
+                ) {
+                    scanError = null
+                    scanBusy = false
+                    showScanner = true
+                }
+            } else {
+                PairScannerPanel(
+                    busy = scanBusy,
+                    error = scanError,
+                    onQr = { text -> beginPair(text) },
+                    onCancel = { showScanner = false; scanError = null; scanBusy = false },
+                )
+            }
+        }
+
+        receiverTask?.let { task ->
+            IncomingTaskCard(
+                task = task,
+                importNote = importNote,
+                busy = recvBusy,
+                onPause = { postReceive("/api/near/receive/pause") },
+                onResume = { postReceive("/api/near/receive/resume") },
+                onCancel = { postReceive("/api/near/receive/cancel") },
+                onRetry = { postReceive("/api/near/receive/retry") },
+                onClear = {
+                    dismissedTaskId = task.str("id")
+                    receiverTask = null
+                    importNote = ""
+                },
+            )
+        }
+
+        GlassPanel(Modifier.fillMaxWidth(), padding = PaddingValues(16.dp)) {
+            Text(t("已配对设备（本机可发送）", "Paired devices (this device can send)"), color = Glass.Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+            Spacer(Modifier.height(8.dp))
+            if (devices.isEmpty()) {
+                Text(
+                    t("还没有。扫描车机等设备的配对二维码，配对后会出现在这里。", "None yet. Scan a car head unit's pairing QR to add it here."),
+                    color = Glass.InkDim, fontSize = 12.sp,
+                )
+            } else {
+                for (d in devices) {
+                    Row(Modifier.fillMaxWidth().padding(vertical = 5.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text(d.str("name"), color = Glass.Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                            Text(d.str("host") + ":" + d.intOf("port"), color = Glass.InkFaint, fontSize = 10.sp)
                         }
-                        Spacer(Modifier.height(10.dp))
-                        Text(
-                            t("把发送端的二维码放入框内，识别后自动连接", "Point at the sender's QR code — it connects automatically"),
-                            color = Glass.InkDim, fontSize = 12.sp,
-                        )
+                        Spacer(Modifier.width(8.dp))
+                        GlassButton(t("移除", "Remove"), danger = true) { removeDevice(d.str("id")) }
                     }
-                    error?.let {
+                }
+            }
+        }
+
+        val authorized = parseJsonObjects(station?.arrOf("paired"))
+        if (authorized.isNotEmpty()) {
+            GlassPanel(Modifier.fillMaxWidth(), padding = PaddingValues(16.dp)) {
+                Text(t("已授权向本机发送", "Allowed to send to this device"), color = Glass.Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                Spacer(Modifier.height(6.dp))
+                for (d in authorized) {
+                    Text(
+                        t("手机", "Phone") + " · " + d.str("name"),
+                        color = Glass.InkDim, fontSize = 12.sp, modifier = Modifier.padding(vertical = 3.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SendToPairedPane(names: List<String>) {
+    val appCtx = LocalContext.current.applicationContext
+    val scope = rememberCoroutineScope()
+    var loading by remember { mutableStateOf(true) }
+    var devices by remember { mutableStateOf<List<JSONObject>>(emptyList()) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var showScanner by remember { mutableStateOf(false) }
+    var scanBusy by remember { mutableStateOf(false) }
+    var scanError by remember { mutableStateOf<String?>(null) }
+    var sending by remember { mutableStateOf(false) }
+    var sendBusy by remember { mutableStateOf(false) }
+    var target by remember { mutableStateOf<JSONObject?>(null) }
+    var status by remember { mutableStateOf<JSONObject?>(null) }
+
+    LaunchedEffect(Unit) {
+        devices = loadPairedDevices()
+        loading = false
+        if (devices.isEmpty()) showScanner = true
+    }
+
+    // 发送中轮询发送端会话进度
+    LaunchedEffect(sending) {
+        if (!sending) return@LaunchedEffect
+        while (isActive) {
+            val snap = runCatching { Api.get("/api/near/status") }.getOrNull()
+            if (snap != null) {
+                status = snap
+                val live = snap.objOf("session")
+                val liveTarget = live?.objOf("target") ?: snap.objOf("target")
+                if (liveTarget != null) target = liveTarget
+                if (!snap.optBoolean("active", false)) break
+            }
+            delay(700)
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose { NearShareBg.stopSend(appCtx) }
+    }
+
+    fun beginPair(text: String) {
+        if (scanBusy) return
+        scanBusy = true
+        scanError = null
+        scope.launch {
+            try {
+                val body = JSONObject().put("qr", text).put("deviceName", android.os.Build.MODEL ?: "Android")
+                val r = Api.postOk("/api/near/pair", body)
+                val dev = r.objOf("device")
+                Toast.makeText(
+                    appCtx,
+                    t("已配对：", "Paired: ") + (dev?.str("name") ?: ""),
+                    Toast.LENGTH_SHORT,
+                ).show()
+                devices = loadPairedDevices()
+                showScanner = false
+            } catch (c: CancellationException) {
+                throw c
+            } catch (e: Exception) {
+                scanError = e.message ?: t("配对失败", "Pairing failed")
+            } finally {
+                scanBusy = false
+            }
+        }
+    }
+
+    fun removeDevice(id: String) {
+        scope.launch {
+            try {
+                Api.postOk("/api/near/paired/remove", JSONObject().put("id", id))
+                devices = loadPairedDevices()
+            } catch (c: CancellationException) {
+                throw c
+            } catch (e: Exception) {
+                Toast.makeText(appCtx, e.message ?: t("移除失败", "Remove failed"), Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    fun startSend(device: JSONObject) {
+        if (sendBusy) return
+        sendBusy = true
+        error = null
+        scope.launch {
+            try {
+                val body = JSONObject()
+                    .put("deviceId", device.str("id"))
+                    .put("names", JSONArray(names))
+                    .put("deviceName", android.os.Build.MODEL ?: "Android")
+                val r = Api.postOk("/api/near/send", body)
+                status = r
+                target = r.objOf("target") ?: device
+                sending = true
+                showScanner = false
+                KeepAliveService.syncNode(appCtx)
+            } catch (c: CancellationException) {
+                throw c
+            } catch (e: Exception) {
+                error = e.message ?: t("发送失败", "Send failed")
+            } finally {
+                sendBusy = false
+            }
+        }
+    }
+
+    fun stopSendAndReset() {
+        if (sendBusy) return
+        sendBusy = true
+        scope.launch {
+            runCatching { Api.post("/api/near/stop") }
+            sending = false
+            status = null
+            target = null
+            error = null
+            devices = loadPairedDevices()
+            KeepAliveService.syncNode(appCtx)
+            sendBusy = false
+        }
+    }
+
+    Column(
+        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 20.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        if (loading) {
+            GlassHint(t("正在读取已配对设备…", "Loading paired devices…"), Modifier.fillMaxWidth())
+        } else if (sending) {
+            val cur = status?.objOf("session")
+            val transfers = cur?.arrOf("transfers")
+            val completed = cur?.intOf("completed") ?: 0
+            val targetName = target?.str("name").orEmpty().ifBlank { cur?.objOf("target")?.str("name") ?: t("已配对设备", "Paired device") }
+            GlassPanel(Modifier.fillMaxWidth(), padding = PaddingValues(18.dp)) {
+                Text(t("发送到：", "Sending to: ") + targetName, color = Glass.Ink, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    t("已通知对方接收，等待对方开始下载…", "Notified the device; waiting for it to start downloading…"),
+                    color = Glass.InkFaint, fontSize = 11.sp,
+                )
+                Spacer(Modifier.height(10.dp))
+                if (transfers != null && transfers.length() > 0) {
+                    for (i in 0 until transfers.length()) {
+                        val tr = transfers.optJSONObject(i) ?: continue
+                        val total = tr.optLong("total", 0L)
+                        val done = tr.optLong("done", 0L)
+                        val pct = if (total > 0) ((done * 100) / total).toInt().coerceIn(0, 100) else 0
+                        Text(tr.str("name") + " · " + tr.str("ip"), color = Glass.InkDim, fontSize = 11.sp, maxLines = 2)
                         Spacer(Modifier.height(4.dp))
-                        Text("✘ $it", color = Glass.Danger, fontSize = 11.sp)
-                    }
-                } else {
-                    GlassPanel(Modifier.fillMaxWidth(), padding = PaddingValues(18.dp)) {
-                        Text(t("需要相机权限", "Camera permission required"), color = Glass.Ink, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
-                        Spacer(Modifier.height(6.dp))
-                        Text(t("只在本机解码二维码，不会拍照或上传画面。", "QR decoding happens on-device; nothing is photographed or uploaded."), color = Glass.InkDim, fontSize = 12.sp)
-                        Spacer(Modifier.height(10.dp))
-                        GlassButton(t("授予相机权限", "Grant camera permission"), modifier = Modifier.fillMaxWidth(), primary = true) {
-                            cameraLauncher.launch(Manifest.permission.CAMERA)
-                        }
+                        ProgressBar(pct)
+                        Spacer(Modifier.height(3.dp))
+                        Text("${humanSize(done)} / ${humanSize(total)} · $pct%", color = Glass.InkFaint, fontSize = 10.sp)
                         Spacer(Modifier.height(8.dp))
-                        GlassButton(t("打开系统设置", "Open system settings"), modifier = Modifier.fillMaxWidth()) {
-                            try {
-                                val it = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + ctx.packageName))
-                                it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                ctx.startActivity(it)
-                            } catch (_: Throwable) { }
+                    }
+                } else if (completed > 0) {
+                    Text(t("对方已完成接收（共 $completed 个）", "Receiver finished ($completed file(s))"), color = Glass.InkDim, fontSize = 12.sp)
+                }
+                if (transfers == null || transfers.length() == 0) {
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        t("若对方无反应，请确认对方设备已打开「附近设备」配对页面且处于同一 Wi-Fi/热点。", "If nothing happens, make sure the other device has the Nearby devices page open on the same Wi-Fi/hotspot."),
+                        color = Glass.InkFaint, fontSize = 10.sp, lineHeight = 16.sp,
+                    )
+                }
+            }
+
+            GlassPanel(Modifier.fillMaxWidth(), padding = PaddingValues(16.dp)) {
+                Text(t("发送内容（${names.size} 项）", "Sending (${names.size})"), color = Glass.Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                Spacer(Modifier.height(8.dp))
+                val files = cur?.arrOf("files")
+                if (files != null) {
+                    for (i in 0 until files.length()) {
+                        val f = files.optJSONObject(i) ?: continue
+                        Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text(f.str("name"), color = Glass.Ink, fontSize = 12.sp, modifier = Modifier.weight(1f), maxLines = 2)
+                            Spacer(Modifier.width(8.dp))
+                            Text(humanSize(f.optLong("size", 0L)), color = Glass.InkFaint, fontSize = 11.sp)
                         }
                     }
                 }
             }
 
-            else -> {
-                GlassHint(t("准备扫码…", "Ready to scan…"), Modifier.fillMaxWidth())
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                GlassButton(t("停止发送", "Stop sending"), modifier = Modifier.weight(1f), danger = true, enabled = !sendBusy) {
+                    stopSendAndReset()
+                }
+                GlassButton(t("返回设备列表", "Back to devices"), modifier = Modifier.weight(1f), enabled = !sendBusy) {
+                    stopSendAndReset()
+                }
+            }
+        } else {
+            GlassPanel(Modifier.fillMaxWidth(), padding = PaddingValues(16.dp)) {
+                Text(t("待发送（${names.size} 项）", "To send (${names.size})"), color = Glass.Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                Spacer(Modifier.height(6.dp))
+                Text(names.joinToString(t("、", ", ")), color = Glass.InkDim, fontSize = 11.sp, maxLines = 4)
+            }
+
+            if (devices.isEmpty()) {
+                GlassHint(t("还没有已配对设备。先扫描车机等设备展示的配对二维码。", "No paired devices yet. Scan the pairing QR shown on the car head unit first."), Modifier.fillMaxWidth())
+            }
+
+            if (showScanner) {
+                PairScannerPanel(
+                    busy = scanBusy,
+                    error = scanError,
+                    onQr = { text -> beginPair(text) },
+                    onCancel = { showScanner = false; scanError = null; scanBusy = false },
+                )
+            } else if (devices.isNotEmpty()) {
+                GlassPanel(Modifier.fillMaxWidth(), padding = PaddingValues(16.dp)) {
+                    Text(t("选择要发送到的设备", "Choose a device"), color = Glass.Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                    Spacer(Modifier.height(8.dp))
+                    for (d in devices) {
+                        Row(Modifier.fillMaxWidth().padding(vertical = 5.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text(d.str("name"), color = Glass.Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                                Text(d.str("host") + ":" + d.intOf("port"), color = Glass.InkFaint, fontSize = 10.sp)
+                            }
+                            Spacer(Modifier.width(8.dp))
+                            GlassButton(t("发送", "Send"), primary = true, enabled = !sendBusy) { startSend(d) }
+                            Spacer(Modifier.width(6.dp))
+                            GlassButton(t("移除", "Remove"), danger = true, enabled = !sendBusy) { removeDevice(d.str("id")) }
+                        }
+                    }
+                }
+                GlassButton(
+                    t("扫码配对新设备", "Scan to pair a new device"),
+                    modifier = Modifier.fillMaxWidth(),
+                    enabled = !sendBusy,
+                ) {
+                    scanError = null
+                    scanBusy = false
+                    showScanner = true
+                }
+            } else if (!showScanner) {
+                GlassButton(
+                    t("扫码配对设备", "Scan to pair device"),
+                    modifier = Modifier.fillMaxWidth(),
+                    primary = true,
+                ) {
+                    scanError = null
+                    scanBusy = false
+                    showScanner = true
+                }
+            }
+
+            error?.let {
+                Text("✘ $it", color = Glass.Danger, fontSize = 11.sp)
             }
         }
     }

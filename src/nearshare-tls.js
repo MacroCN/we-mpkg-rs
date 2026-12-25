@@ -117,7 +117,7 @@ function nameDer() {
 
 /**
  * 生成 ECDSA P-256 自签证书。
- * @param {{host:string, now?:number}} opts
+ * @param {{host:string, now?:number, validDays?:number}} opts
  * @returns {{keyPem:string, certPem:string, certDer:Buffer, fingerprint:string, host:string, validFrom:number, validTo:number}}
  */
 function createSelfSignedCert(opts) {
@@ -146,7 +146,8 @@ function createSelfSignedCert(opts) {
     extension('2.5.29.17', false, san),
   );
   const notBefore = new Date(now - 3600 * 1000);
-  const notAfter = new Date(now + 7 * 24 * 3600 * 1000);
+  const validDays = Math.max(1, Number(opts && opts.validDays) || 7);
+  const notAfter = new Date(now + validDays * 24 * 3600 * 1000);
   const tbs = derSeq(
     derExplicit(0, derInt(2)),
     derInt(serial),

@@ -178,7 +178,7 @@ object GlassBridge {
     var playingItem by mutableStateOf<ShopItem?>(null)
     /** 双击底栏 tab：每加一次就代表「当前页回到顶部」的一次请求（用计数而不是布尔，避免复位时打断滚动动画） */
     var scrollTopTick by mutableStateOf(0)
-    /** 附近分享浮层：null=关闭，"send"=发送页，"receive"=扫码接收页 */
+    /** 附近分享浮层：null=关闭，"send"=发送给已配对设备，"pair"=附近设备/配对页 */
     var nearMode by mutableStateOf<String?>(null)
     /** 发送页要分享的成品文件名（位于输出目录） */
     var nearSendNames by mutableStateOf<List<String>>(emptyList())
@@ -191,8 +191,8 @@ object GlassBridge {
     }
 
     @JvmStatic
-    fun openNearReceive() {
-        nearMode = "receive"
+    fun openNearPair() {
+        nearMode = "pair"
     }
 
     @JvmStatic

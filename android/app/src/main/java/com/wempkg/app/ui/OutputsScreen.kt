@@ -109,15 +109,15 @@ fun OutputsScreen() {
             GlassButton(t("刷新","Refresh"), enabled = !loading) { tick++ }
         }
 
-        // 附近分享入口：扫码接收放在顶部常驻，发送入口在选中成品后出现
+        // 附近分享入口：配对/已配对设备放在顶部常驻，发送入口在选中成品后出现
         Row(
             Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 2.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            GlassButton(t("扫码接收","Scan to receive"), primary = true) { GlassBridge.openNearReceive() }
+            GlassButton(t("扫码配对","Pair devices"), primary = true) { GlassBridge.openNearPair() }
             Text(
-                t("两台设备连同一 Wi-Fi/热点，面对面扫码直传","Same Wi-Fi/hotspot, scan the QR to transfer directly"),
+                t("车机等设备展示二维码，手机扫码配对后可从已配对列表直接发送","Scan the device's QR once to pair, then send from the paired list"),
                 color = Glass.InkFaint, fontSize = 11.sp, modifier = Modifier.weight(1f),
             )
         }

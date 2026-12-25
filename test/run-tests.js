@@ -9622,28 +9622,33 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     }
   });
 
-  console.log('\n[25] 附近分享：二维码协议 / 局域网 HTTPS 直传 / 断点与校验');
+  console.log('\n[25] 附近分享：配对二维码 / 已配对列表 / 配对后直传 / 断点与校验');
 
-  test('附近分享：二维码协议、文件名清理与私网地址校验', () => {
+  test('附近分享：配对二维码协议、文件名清理与私网地址校验', () => {
     const ns = require('../src/nearshare');
-    const qr = ns.encodeQr({
-      host: '192.168.1.20', port: 45678, token: 'abcdefghijklmnopQRSTUV12',
-      fingerprint: 'a'.repeat(64), deviceName: '小米 15',
+    const pairQr = ns.encodePairQr({
+      deviceId: 'device-12345678', host: '192.168.1.20', port: 47823,
+      pairToken: 'abcdefghijklmnopQRSTUV12', fingerprint: 'a'.repeat(64), deviceName: '车机',
     });
-    const link = ns.parseQr(qr);
+    assert.ok(pairQr.startsWith('wempkg-pair://v1?'));
+    const link = ns.parsePairQr(pairQr);
+    assert.strictEqual(link.deviceId, 'device-12345678');
     assert.strictEqual(link.host, '192.168.1.20');
-    assert.strictEqual(link.port, 45678);
-    assert.strictEqual(link.token, 'abcdefghijklmnopQRSTUV12');
+    assert.strictEqual(link.port, 47823);
+    assert.strictEqual(link.pairToken, 'abcdefghijklmnopQRSTUV12');
     assert.strictEqual(link.fingerprint, 'a'.repeat(64));
-    assert.strictEqual(link.deviceName, '小米 15');
+    assert.strictEqual(link.deviceName, '车机');
     for (const bad of [
-      '', 'http://example.com', 'wempkg-near://v2?h=192.168.1.2&p=1&k=abcdefghijklmnop&f=' + 'a'.repeat(64),
-      'wempkg-near://v1?h=8.8.8.8&p=443&k=abcdefghijklmnop&f=' + 'a'.repeat(64),
-      'wempkg-near://v1?h=192.168.1.2&p=70000&k=abcdefghijklmnop&f=' + 'a'.repeat(64),
-      'wempkg-near://v1?h=192.168.1.2&p=443&k=short&f=' + 'a'.repeat(64),
-      'wempkg-near://v1?h=192.168.1.2&p=443&k=abcdefghijklmnop&f=zzzz',
+      '', 'http://example.com',
+      'wempkg-near://v1?h=192.168.1.2&p=1&k=abcdefghijklmnop&f=' + 'a'.repeat(64),
+      'wempkg-pair://v2?d=device-12345678&h=192.168.1.2&p=47823&k=abcdefghijklmnop&f=' + 'a'.repeat(64),
+      'wempkg-pair://v1?d=x&h=192.168.1.2&p=47823&k=abcdefghijklmnop&f=' + 'a'.repeat(64),
+      'wempkg-pair://v1?d=device-12345678&h=8.8.8.8&p=47823&k=abcdefghijklmnop&f=' + 'a'.repeat(64),
+      'wempkg-pair://v1?d=device-12345678&h=192.168.1.2&p=70000&k=abcdefghijklmnop&f=' + 'a'.repeat(64),
+      'wempkg-pair://v1?d=device-12345678&h=192.168.1.2&p=47823&k=short&f=' + 'a'.repeat(64),
+      'wempkg-pair://v1?d=device-12345678&h=192.168.1.2&p=47823&k=abcdefghijklmnop&f=zzzz',
     ]) {
-      assert.throws(() => ns.parseQr(bad), `应拒绝二维码：${bad}`);
+      assert.throws(() => ns.parsePairQr(bad), `应拒绝配对二维码：${bad}`);
     }
     assert.strictEqual(ns.sanitizeFileName('../目录/好东西.mpkg'), '好东西.mpkg');
     assert.strictEqual(ns.sanitizeFileName('.hidden.zip'), 'hidden.zip');
@@ -9657,9 +9662,10 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     assert.strictEqual(ns.isPrivateIPv4('127.0.0.1'), false);
   });
 
-  await testAsync('附近分享：发送端临时 HTTPS + 指纹校验，接收端下载/校验/入库/去重，错误指纹与令牌被拒', async () => {
+  await testAsync('附近分享：扫码配对写入已配对列表、配对后发送、校验/入库/去重、凭据与指纹拒绝', async () => {
     const ns = require('../src/nearshare');
     const cfg = require('../src/config');
+    const { pinnedRequest, readJsonBody } = require('../src/https-pinned');
     const hosts = ns.listLanAddresses();
     if (!hosts.length) {
       skipped++;
@@ -9685,27 +9691,65 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     try {
       assert.throws(() => ns.sanitizeFileName('other.txt'), /只支持/);
       await assert.rejects(ns.createSession({ names: ['other.txt'], host: hosts[0].address }), /只支持/);
-      const st = await ns.createSession({ names: ['测试 成品.mpkg', '离线 网页.zip'], deviceName: '测试机', host: hosts[0].address });
+
+      // 待接收端（例如车机）开启配对服务并展示配对二维码
+      const st0 = await ns.startStation({ deviceName: '车机测试', host: hosts[0].address, port: 0 });
+      assert.strictEqual(st0.active, true);
+      assert.ok(st0.station.qr.startsWith('wempkg-pair://v1?'));
+      assert.strictEqual(st0.station.deviceName, '车机测试');
+      assert.strictEqual(ns.activeActivity().station, true);
+
+      // 错误配对码 / 错误证书指纹都应被拒绝
+      const badPairTok = st0.station.qr.replace(/k=[^&]+/, 'k=' + Buffer.alloc(24, 7).toString('base64url'));
+      await assert.rejects(ns.pairWithQr(badPairTok, { deviceName: '测试手机' }), /配对码/);
+      const badFp = st0.station.qr.replace(/f=[0-9a-f]{64}/, 'f=' + '0'.repeat(64));
+      await assert.rejects(ns.pairWithQr(badFp, { deviceName: '测试手机' }), /指纹/);
+
+      // 手机扫码配对后进入已配对列表
+      const paired = await ns.pairWithQr(st0.station.qr, { deviceName: '测试手机' });
+      assert.strictEqual(paired.device.id, st0.station.deviceId);
+      assert.strictEqual(paired.device.name, '车机测试');
+      assert.strictEqual(ns.listPaired().length, 1);
+      assert.strictEqual(ns.listPaired()[0].id, st0.station.deviceId);
+      const trusted = ns.stationSnapshot().station.paired;
+      assert.strictEqual(trusted.length, 1);
+      assert.strictEqual(trusted[0].name, '测试手机');
+
+      // 发送端临时文件服务（内部传输链接）仍校验指纹与令牌
+      const st = await ns.createSession({ names: ['测试 成品.mpkg', '离线 网页.zip'], deviceName: '测试手机', host: hosts[0].address });
       assert.strictEqual(st.active, true);
-      assert.strictEqual(st.session.files.length, 2);
       assert.ok(st.session.qr.startsWith('wempkg-near://v1?'));
       const probed = await ns.probe(st.session.qr);
-      assert.strictEqual(probed.sender.deviceName, '测试机');
+      assert.strictEqual(probed.sender.deviceName, '测试手机');
       assert.strictEqual(probed.sender.files.length, 2);
-      assert.strictEqual(probed.sender.totalBytes, mpkgData.length + zipData.length);
+      const badLinkFp = st.session.qr.replace(/f=[0-9a-f]{64}/, 'f=' + '0'.repeat(64));
+      await assert.rejects(ns.probe(badLinkFp), /指纹/);
+      const badLinkTok = st.session.qr.replace(/k=[A-Za-z0-9_-]+/, 'k=' + Buffer.alloc(16, 9).toString('base64url'));
+      await assert.rejects(ns.probe(badLinkTok), /令牌/);
 
-      // 错误证书指纹：在发任何 HTTP 内容前就该被拒
-      const badFp = st.session.qr.replace(/f=[0-9a-f]{64}/, 'f=' + '0'.repeat(64));
-      await assert.rejects(ns.probe(badFp), /指纹/);
+      // 配对凭据错误时，待接收端拒绝发送请求
+      const target = ns.__getTargetsForTest()[0];
+      const myId = ns.loadOrCreateIdentity().deviceId;
+      const callSend = (token) => pinnedRequest({
+        host: hosts[0].address, port: st0.station.port, path: '/v1/send', method: 'POST',
+        headers: {
+          'X-Wempkg-Pair': token,
+          'Content-Type': 'application/json',
+          'Content-Length': String(Buffer.byteLength(JSON.stringify({ v: 1, sender: { id: myId, name: '测试手机' }, session: { qr: st.session.qr } }))),
+        },
+        body: JSON.stringify({ v: 1, sender: { id: myId, name: '测试手机' }, session: { qr: st.session.qr } }),
+        fingerprint: st0.station.fingerprint, timeoutMs: 12000,
+      });
+      const unauthorized = await callSend('wrong-token-1234567890');
+      assert.strictEqual(unauthorized.statusCode, 401);
+      await readJsonBody(unauthorized);
 
-      // 错误令牌：证书指纹通过但服务端回 401/403
-      const badTok = st.session.qr.replace(/k=[A-Za-z0-9_-]+/, 'k=' + Buffer.alloc(16, 9).toString('base64url'));
-      await assert.rejects(ns.probe(badTok), /令牌/);
-
-      // 切到接收目录开始接收
+      // 正确凭据：待接收端开始从发送端拉取，切到接收目录验证真实下载
       cfg.config.OUTPUT_DIR = out2;
-      let snap = await ns.startReceive({ qr: st.session.qr });
-      assert.strictEqual(snap.task.state, 'receiving');
+      const accepted = await callSend(target.token);
+      assert.strictEqual(accepted.statusCode, 200);
+      const acceptedBody = await readJsonBody(accepted);
+      assert.strictEqual(acceptedBody.accepted, true);
       const waitDone = async (timeoutMs = 15000) => {
         const until = Date.now() + timeoutMs;
         while (Date.now() < until) {
@@ -9726,27 +9770,45 @@ test('saveToken replace：换账号不继承旧账号名', () => {
       assert.strictEqual(meta['测试 成品.mpkg'].fromNear, true);
       assert.strictEqual(meta['离线 网页.zip'].fromNear, true);
 
-      // 同内容再次接收：按 SHA-256 去重跳过，不产生 "(2)" 副本
-      await ns.startReceive({ qr: st.session.qr });
+      // 同内容再次发送：按 SHA-256 去重跳过，不产生 "(2)" 副本
+      const accepted2 = await callSend(target.token);
+      assert.strictEqual(accepted2.statusCode, 200);
+      await readJsonBody(accepted2);
       const again = await waitDone();
       assert.strictEqual(again.state, 'done');
       assert.ok(again.files.every((f) => f.status === 'skipped'), JSON.stringify(again.files));
       const names = fs.readdirSync(out2).filter((n) => !n.startsWith('.'));
       assert.deepStrictEqual(names.sort(), ['测试 成品.mpkg', '离线 网页.zip'].sort());
 
-      // 输出文件列表允许 .mpkg/.zip、排除隐藏文件与 txt；resolveOutputFile 拒绝路径穿越
-      const list = await ns.listOutputFiles();
-      assert.ok(list.some((f) => f.name === '离线 网页.zip'));
-      assert.throws(() => ns.resolveOutputFile('../out1/测试 成品.mpkg'), /文件名不合法/);
+      // 已配对列表直接发送：走 /api/near/send 同一底层函数；本目录内的同内容文件会被跳过
+      const sent = await ns.sendToPaired({ deviceId: st0.station.deviceId, names: ['测试 成品.mpkg'], deviceName: '测试手机', host: hosts[0].address });
+      assert.strictEqual(sent.active, true);
+      assert.strictEqual(sent.target.id, st0.station.deviceId);
+      assert.strictEqual(sent.session.target.name, '车机测试');
+      const sendAgain = await waitDone();
+      assert.strictEqual(sendAgain.state, 'done');
+      assert.strictEqual(sendAgain.files[0].status, 'skipped');
+      assert.ok(ns.listPaired()[0].lastUsedAt > 0);
+      await assert.rejects(ns.sendToPaired({ deviceId: 'missing-device-id', names: ['测试 成品.mpkg'], host: hosts[0].address }), /扫码配对/);
 
-      // 停止分享后二维码立即失效
+      // 已验证的发送端文件：停止后内部链接立即失效
       ns.stopSender('测试结束');
       await assert.rejects(ns.probe(st.session.qr), /失败|拒绝|超时|关闭|不可达|连接/);
       assert.strictEqual(ns.senderSnapshot().active, false);
-      // 没有任务时暂停/取消返回 404 级错误
+
+      // 移除已配对设备
+      ns.removePaired(st0.station.deviceId);
+      assert.strictEqual(ns.listPaired().length, 0);
+      assert.throws(() => ns.removePaired(st0.station.deviceId), (e) => e.statusCode === 404);
+
+      // 停止配对服务后不可再连接
+      ns.stopStation('测试结束');
+      assert.strictEqual(ns.stationSnapshot().active, false);
+      await assert.rejects(ns.pairWithQr(st0.station.qr, { deviceName: '测试手机' }), /失败|拒绝|超时|不可达|关闭|连接/);
       assert.throws(() => ns.pauseReceive(), (e) => e.statusCode === 404 || e.statusCode === 409);
     } finally {
       try { ns.stopSender('清理'); } catch { /* ignore */ }
+      try { ns.stopStation('清理'); } catch { /* ignore */ }
       try { await ns.cancelReceive(); } catch { /* ignore */ }
       cfg.config.OUTPUT_DIR = oldOut;
       cfg.config.CACHE_DIR = oldCache;

@@ -27,8 +27,8 @@ const MAX_HEADER_BYTES = 64 * 1024;
  */
 
 /**
- * 发一个 GET/HEAD 请求，校验对端证书指纹。
- * @param {{host:string, port:number, path:string, method?:string, headers?:Record<string,string>, fingerprint:string, timeoutMs?:number}} opts
+ * 发一个 GET/HEAD/POST 请求，校验对端证书指纹。
+ * @param {{host:string, port:number, path:string, method?:string, headers?:Record<string,string>, body?:string|Buffer, fingerprint:string, timeoutMs?:number}} opts
  * @returns {Promise<PinnedResponse>}
  */
 function pinnedRequest(opts) {
@@ -38,6 +38,11 @@ function pinnedRequest(opts) {
     const method = String(opts.method || 'GET').toUpperCase();
     const path = String(opts.path || '/');
     const fingerprint = String(opts.fingerprint || '').trim().toLowerCase();
+    const body = opts.body == null ? null : (Buffer.isBuffer(opts.body) ? opts.body : Buffer.from(String(opts.body), 'utf8'));
+    if (body && body.length > 1024 * 1024) {
+      reject(new Error('请求体过大'));
+      return;
+    }
     if (!host || !port || !/^[0-9a-f]{64}$/.test(fingerprint)) {
       reject(new Error('分享地址或证书指纹无效'));
       return;
@@ -87,6 +92,7 @@ function pinnedRequest(opts) {
         lines.push(`${k}: ${clean}`);
       }
       socket.write(`${lines.join('\r\n')}\r\n\r\n`);
+      if (body && body.length) socket.write(body);
 
       let buf = Buffer.alloc(0);
       const onData = (chunk) => {

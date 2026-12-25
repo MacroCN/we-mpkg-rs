@@ -134,6 +134,208 @@ function parseQr(raw) {
   return { host, port, token, fingerprint, deviceName, qr: s };
 }
 
+// ---------------- 配对协议与持久化身份 ----------------
+// 对外二维码只用于「配对」：待接收设备（例如车机）展示配对码，手机扫码后把设备加入
+// 已配对列表，之后发送时由手机启动临时文件服务，并通知已配对设备来拉取。
+// 文件传输链接（wempkg-near://）只在配对后的 HTTPS 控制通道里传递，不再直接给用户扫。
+
+const STATION_PORT = 47823;
+function isValidDeviceId(v) {
+  return /^[A-Za-z0-9_-]{8,64}$/.test(String(v || ''));
+}
+
+function isValidPairToken(v) {
+  return /^[A-Za-z0-9_-]{16,64}$/.test(String(v || ''));
+}
+
+function encodePairQr(link) {
+  const q = new URLSearchParams();
+  q.set('d', link.deviceId);
+  q.set('h', link.host);
+  q.set('p', String(link.port));
+  q.set('k', link.pairToken);
+  q.set('f', link.fingerprint);
+  q.set('n', link.deviceName);
+  return `wempkg-pair://v1?${q.toString()}`;
+}
+
+function parsePairQr(raw) {
+  const s = String(raw == null ? '' : raw).trim();
+  const m = /^wempkg-pair:\/\/v1\?([^\s]+)$/.exec(s);
+  if (!m) {
+    if (/^wempkg-near:\/\//.test(s)) throw httpError(400, '这是旧版直传二维码，请更新两端后使用配对二维码');
+    throw httpError(400, '不是有效的附近设备配对二维码');
+  }
+  let q;
+  try {
+    q = new URLSearchParams(m[1]);
+  } catch {
+    throw httpError(400, '二维码内容无效');
+  }
+  const deviceId = String(q.get('d') || '').trim();
+  const host = String(q.get('h') || '').trim();
+  const port = Number(q.get('p'));
+  const pairToken = String(q.get('k') || '').trim();
+  const fingerprint = String(q.get('f') || '').trim().toLowerCase();
+  const deviceName = cleanDeviceName(q.get('n'));
+  if (!isValidDeviceId(deviceId)) throw httpError(400, '配对设备标识无效');
+  if (!isPrivateIPv4(host)) throw httpError(400, '配对地址不是局域网地址');
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw httpError(400, '配对端口无效');
+  if (!isValidPairToken(pairToken)) throw httpError(400, '配对码无效');
+  if (!/^[0-9a-f]{64}$/.test(fingerprint)) throw httpError(400, '配对证书指纹无效');
+  return { deviceId, host, port, pairToken, fingerprint, deviceName, qr: s };
+}
+
+let identityCache = null;
+let identityPath = '';
+
+function identityFile() {
+  return path.join(config.CACHE_DIR, 'near-identity.json');
+}
+
+/** 读取（或首次生成）本机长期配对身份；固定证书指纹让已配对设备在重启后仍可直连。 */
+function loadOrCreateIdentity() {
+  const p = identityFile();
+  if (identityCache && identityPath === p) return identityCache;
+  try {
+    const v = JSON.parse(fs.readFileSync(p, 'utf8'));
+    if (v && isValidDeviceId(v.deviceId) && /^[0-9a-f]{64}$/.test(String(v.fingerprint || ''))
+      && typeof v.keyPem === 'string' && v.keyPem.includes('PRIVATE KEY')
+      && typeof v.certPem === 'string' && v.certPem.includes('CERTIFICATE')) {
+      identityCache = v;
+      identityPath = p;
+      return v;
+    }
+  } catch { /* 首次使用或文件损坏时重新生成 */ }
+  ensureDirs();
+  const cert = createSelfSignedCert({ host: '127.0.0.1', validDays: 3650 });
+  const identity = {
+    deviceId: crypto.randomBytes(12).toString('base64url'),
+    keyPem: cert.keyPem,
+    certPem: cert.certPem,
+    fingerprint: cert.fingerprint,
+    createdAt: Date.now(),
+  };
+  try {
+    writeJsonAtomic(p, identity);
+    try { fs.chmodSync(p, 0o600); } catch { /* ignore */ }
+  } catch { /* 落盘失败仍允许本次使用内存身份 */ }
+  identityCache = identity;
+  identityPath = p;
+  return identity;
+}
+
+let targetsCache = null;
+let targetsPath = '';
+
+function targetsFile() {
+  return path.join(config.CACHE_DIR, 'near-targets.json');
+}
+
+/** 已配对、允许本机发送过去的设备列表（含仅本机使用的发送凭据）。 */
+function loadTargets() {
+  const p = targetsFile();
+  if (targetsCache && targetsPath === p) return targetsCache;
+  let arr = [];
+  try {
+    const v = JSON.parse(fs.readFileSync(p, 'utf8'));
+    if (v && Array.isArray(v.targets)) arr = v.targets;
+  } catch { /* 首次使用 */ }
+  targetsCache = arr.filter((t) => t && typeof t === 'object'
+    && isValidDeviceId(t.id)
+    && isPrivateIPv4(t.host)
+    && Number.isInteger(Number(t.port)) && Number(t.port) >= 1 && Number(t.port) <= 65535
+    && /^[0-9a-f]{64}$/.test(String(t.fingerprint || ''))
+    && isValidPairToken(t.token)).map((t) => ({
+    id: String(t.id),
+    name: cleanDeviceName(t.name),
+    host: String(t.host),
+    port: Number(t.port),
+    fingerprint: String(t.fingerprint).toLowerCase(),
+    token: String(t.token),
+    pairedAt: Number(t.pairedAt) || 0,
+    lastUsedAt: Number(t.lastUsedAt) || 0,
+  }));
+  targetsPath = p;
+  return targetsCache;
+}
+
+function saveTargets(list) {
+  targetsCache = list;
+  targetsPath = targetsFile();
+  try {
+    fs.mkdirSync(config.CACHE_DIR, { recursive: true });
+    writeJsonAtomic(targetsPath, { version: 1, targets: list });
+    try { fs.chmodSync(targetsPath, 0o600); } catch { /* ignore */ }
+  } catch { /* 元数据写失败不影响本次发送 */ }
+}
+
+function publicPairedDevice(t) {
+  return {
+    id: t.id,
+    name: t.name,
+    host: t.host,
+    port: t.port,
+    pairedAt: t.pairedAt || 0,
+    lastUsedAt: t.lastUsedAt || 0,
+  };
+}
+
+let trustedCache = null;
+let trustedPath = '';
+
+function trustedFile() {
+  return path.join(config.CACHE_DIR, 'near-trusted.json');
+}
+
+/** 允许向本机发送文件的已配对设备（只存凭据哈希）。 */
+function loadTrusted() {
+  const p = trustedFile();
+  if (trustedCache && trustedPath === p) return trustedCache;
+  let arr = [];
+  try {
+    const v = JSON.parse(fs.readFileSync(p, 'utf8'));
+    if (v && Array.isArray(v.devices)) arr = v.devices;
+  } catch { /* 首次使用 */ }
+  trustedCache = arr.filter((d) => d && typeof d === 'object'
+    && isValidDeviceId(d.id)
+    && /^[0-9a-f]{64}$/.test(String(d.tokenHash || ''))).map((d) => ({
+    id: String(d.id),
+    name: cleanDeviceName(d.name),
+    tokenHash: String(d.tokenHash),
+    pairedAt: Number(d.pairedAt) || 0,
+  }));
+  trustedPath = p;
+  return trustedCache;
+}
+
+function saveTrusted(list) {
+  trustedCache = list;
+  trustedPath = trustedFile();
+  try {
+    fs.mkdirSync(config.CACHE_DIR, { recursive: true });
+    writeJsonAtomic(trustedPath, { version: 1, devices: list });
+    try { fs.chmodSync(trustedPath, 0o600); } catch { /* ignore */ }
+  } catch { /* ignore */ }
+}
+
+function tokenHash(token) {
+  return crypto.createHash('sha256').update(String(token || '')).digest('hex');
+}
+
+function addTrusted(device, token) {
+  const list = loadTrusted().filter((d) => d.id !== device.id);
+  list.push({ id: device.id, name: cleanDeviceName(device.name), tokenHash: tokenHash(token), pairedAt: Date.now() });
+  saveTrusted(list);
+}
+
+function checkTrusted(deviceId, token) {
+  if (!isValidDeviceId(deviceId) || !isValidPairToken(token)) return false;
+  const rec = loadTrusted().find((d) => d.id === deviceId);
+  if (!rec) return false;
+  return guard.safeEqual(rec.tokenHash, tokenHash(token));
+}
+
 // ---------------- 输出目录、哈希与元数据 ----------------
 
 const hashCache = new Map();
@@ -328,6 +530,7 @@ function senderSnapshot() {
       createdAt: s.createdAt,
       expiresAt: s.expiresAt,
       idleTimeoutMs: SESSION_IDLE_MS,
+      target: s.target ? { id: s.target.id, name: s.target.name } : null,
       maxConcurrent: MAX_STREAMS,
       files: s.files.map((f) => ({ id: f.id, name: f.name, size: f.size, sha256: f.sha256, ext: f.ext })),
       activeStreams: s.activeStreams.size,
@@ -621,6 +824,349 @@ function safeEqualText(a, b) {
 function normalizeRemoteIp(addr) {
   const s = String(addr || '');
   return s.startsWith('::ffff:') ? s.slice(7) : s;
+}
+
+// ---------------- 配对服务（待接收端）与发送到已配对设备 ----------------
+
+function readReqJson(req, maxBytes) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let size = 0;
+    const chunks = [];
+    const done = (fn, val) => {
+      if (settled) return;
+      settled = true;
+      fn(val);
+    };
+    req.on('data', (chunk) => {
+      if (settled) return;
+      const b = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      size += b.length;
+      if (size > maxBytes) {
+        done(reject, httpError(413, '请求体过大'));
+        try { req.destroy(); } catch { /* ignore */ }
+        return;
+      }
+      chunks.push(b);
+    });
+    req.on('end', () => {
+      if (!chunks.length) return done(resolve, {});
+      try {
+        done(resolve, JSON.parse(Buffer.concat(chunks).toString('utf8')));
+      } catch {
+        done(reject, httpError(400, '请求体不是有效 JSON'));
+      }
+    });
+    req.on('error', (e) => done(reject, httpError(400, e && e.message ? e.message : '请求读取失败')));
+    req.on('aborted', () => done(reject, httpError(400, '请求已中断')));
+  });
+}
+
+async function pinnedJsonRequest(link, pathName, headers, bodyObj, timeoutMs) {
+  const bodyText = JSON.stringify(bodyObj);
+  const resp = await pinnedRequest({
+    host: link.host,
+    port: link.port,
+    path: pathName,
+    method: 'POST',
+    headers: Object.assign({
+      'Content-Type': 'application/json',
+      'Content-Length': String(Buffer.byteLength(bodyText)),
+    }, headers || {}),
+    body: bodyText,
+    fingerprint: link.fingerprint,
+    timeoutMs: timeoutMs || 15000,
+  });
+  let data = null;
+  try {
+    data = await readJsonBody(resp, 256 * 1024);
+  } catch (e) {
+    if (resp.statusCode >= 200 && resp.statusCode < 300) throw httpError(502, `对方返回内容无效：${e && e.message ? e.message : e}`);
+  }
+  if (resp.statusCode < 200 || resp.statusCode >= 300) {
+    const msg = data && data.error ? String(data.error) : `对方返回 HTTP ${resp.statusCode}`;
+    const code = resp.statusCode === 401 || resp.statusCode === 403 ? 403 : (resp.statusCode >= 500 ? 502 : resp.statusCode);
+    throw httpError(code, msg);
+  }
+  if (!data || typeof data !== 'object') throw httpError(502, '对方返回内容无效');
+  return data;
+}
+
+/** @type {any|null} */
+let station = null;
+
+function stationSnapshot() {
+  const s = station;
+  if (!s) return { ok: true, active: false, station: null };
+  return {
+    ok: true,
+    active: true,
+    station: {
+      deviceId: s.deviceId,
+      deviceName: s.deviceName,
+      host: s.host,
+      port: s.port,
+      fingerprint: s.fingerprint,
+      qr: s.qr,
+      createdAt: s.createdAt,
+      paired: loadTrusted().map((d) => ({ id: d.id, name: d.name, pairedAt: d.pairedAt })),
+    },
+  };
+}
+
+function isStationActive() {
+  return !!station;
+}
+
+function stopStation(reason) {
+  const s = station;
+  if (!s) return { ok: true, active: false, station: null };
+  station = null;
+  try {
+    s.server.close();
+    if (typeof s.server.closeAllConnections === 'function') s.server.closeAllConnections();
+  } catch { /* ignore */ }
+  if (reason) console.log(`  📡 配对服务已停止：${reason}`);
+  return { ok: true, active: false, station: null };
+}
+
+/**
+ * 启动配对服务并展示配对二维码。服务用持久证书，重启后已配对设备仍可按原地址连接。
+ * @param {{deviceName?:string, host?:string, port?:number}} opts
+ */
+async function startStation(opts) {
+  if (station) return stationSnapshot();
+  ensureDirs();
+  const identity = loadOrCreateIdentity();
+  const host = String(opts && opts.host || '').trim() || (() => {
+    const list = listLanAddresses();
+    if (!list.length) throw httpError(400, '没有找到局域网地址，请先连接 Wi-Fi 或开启热点');
+    return list[0].address;
+  })();
+  if (!isPrivateIPv4(host)) throw httpError(400, '指定的局域网地址无效');
+  const deviceName = cleanDeviceName(opts && opts.deviceName);
+  const pairToken = crypto.randomBytes(24).toString('base64url');
+  const explicitPort = opts && Number.isInteger(opts.port);
+  const desiredPort = explicitPort ? Number(opts.port) : STATION_PORT;
+  if (!Number.isInteger(desiredPort) || desiredPort < 0 || desiredPort > 65535) throw httpError(400, '配对端口无效');
+
+  const state = {
+    deviceId: identity.deviceId,
+    deviceName,
+    host,
+    port: 0,
+    fingerprint: identity.fingerprint,
+    pairToken,
+    qr: '',
+    createdAt: Date.now(),
+    identity,
+    server: null,
+  };
+  const makeServer = () => https.createServer({
+    key: identity.keyPem,
+    cert: identity.certPem,
+    minVersion: 'TLSv1.2',
+  }, (req, res) => handleStationRequest(state, req, res));
+  const listenOnce = (srv, p) => new Promise((resolve, reject) => {
+    const onErr = (e) => { srv.removeListener('listening', onOk); reject(e); };
+    const onOk = () => { srv.removeListener('error', onErr); resolve(); };
+    srv.once('error', onErr);
+    srv.once('listening', onOk);
+    srv.listen(p, host);
+  });
+
+  let srv = makeServer();
+  try {
+    await listenOnce(srv, desiredPort);
+  } catch (e) {
+    if (!explicitPort && e && e.code === 'EADDRINUSE') {
+      try { srv.close(); } catch { /* ignore */ }
+      srv = makeServer();
+      try {
+        await listenOnce(srv, 0);
+      } catch (e2) {
+        const msg = `配对服务启动失败：${e2 && e2.message ? e2.message : e2}`;
+        throw httpError(500, msg);
+      }
+    } else {
+      const msg = e && e.code === 'EADDRNOTAVAIL'
+        ? `无法监听局域网地址 ${host}，请检查 Wi-Fi/热点连接`
+        : `配对服务启动失败：${e && e.message ? e.message : e}`;
+      throw httpError(500, msg);
+    }
+  }
+  srv.on('tlsClientError', () => { /* 未配对客户端探测，忽略 */ });
+  const addr = srv.address();
+  state.server = srv;
+  state.port = addr && typeof addr === 'object' ? addr.port : 0;
+  state.qr = encodePairQr({
+    deviceId: state.deviceId,
+    host: state.host,
+    port: state.port,
+    pairToken: state.pairToken,
+    fingerprint: state.fingerprint,
+    deviceName: state.deviceName,
+  });
+  station = state;
+  return stationSnapshot();
+}
+
+function handleStationRequest(s, req, res) {
+  const fail = (code, msg) => sendShareJson(res, code, { error: msg });
+  try {
+    if (station !== s) return fail(503, '配对服务已结束');
+    const expectedHost = `${s.host}:${s.port}`;
+    if (String(req.headers.host || '').toLowerCase() !== expectedHost.toLowerCase()) return fail(403, 'Host 无效');
+    let u;
+    try { u = new URL(req.url, `https://${s.host}:${s.port}`); } catch { return fail(400, 'Bad Request'); }
+    if (u.pathname === '/v1/ping') {
+      if (req.method !== 'GET' && req.method !== 'HEAD') return fail(405, 'Method Not Allowed');
+      const body = JSON.stringify({ ok: true, v: 1, device: { id: s.deviceId, name: s.deviceName } });
+      res.writeHead(200, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Content-Length': String(Buffer.byteLength(body)),
+        'Cache-Control': 'no-store',
+        'Connection': 'close',
+      });
+      return res.end(req.method === 'HEAD' ? undefined : body);
+    }
+    if (u.pathname !== '/v1/pair' && u.pathname !== '/v1/send') return fail(404, 'Not Found');
+    if (req.method !== 'POST') return fail(405, 'Method Not Allowed');
+    const pairRoute = u.pathname === '/v1/pair';
+    readReqJson(req, 256 * 1024).then((body) => {
+      if (station !== s) return fail(503, '配对服务已结束');
+      if (pairRoute) {
+        const got = String(req.headers['x-wempkg-pairing'] || '').trim();
+        if (!guard.safeEqual(got, s.pairToken)) return fail(401, '配对码无效或已过期');
+        const dev = body && body.device;
+        if (!body || body.v !== 1 || !dev || !isValidDeviceId(dev.id)) return fail(400, '配对信息无效');
+        const name = cleanDeviceName(dev.name);
+        const token = crypto.randomBytes(24).toString('base64url');
+        addTrusted({ id: String(dev.id), name }, token);
+        return sendShareJson(res, 200, {
+          ok: true,
+          v: 1,
+          device: { id: s.deviceId, name: s.deviceName },
+          token,
+        });
+      }
+      const got = String(req.headers['x-wempkg-pair'] || '').trim();
+      const sender = body && body.sender;
+      if (!body || body.v !== 1 || !sender || !isValidDeviceId(sender.id) || !checkTrusted(String(sender.id), got)) {
+        return fail(401, '配对已失效，请重新扫码配对');
+      }
+      const sessionQr = body.session && typeof body.session.qr === 'string' ? body.session.qr : '';
+      startReceive({ qr: sessionQr }).then((snap) => {
+        sendShareJson(res, 200, {
+          ok: true,
+          v: 1,
+          accepted: true,
+          taskId: snap && snap.task ? snap.task.id : '',
+        });
+      }).catch((e) => {
+        const code = e && e.statusCode ? e.statusCode : 500;
+        fail(code >= 400 && code < 600 ? code : 500, e && e.message ? e.message : '接收失败');
+      });
+    }).catch((e) => {
+      const code = e && e.statusCode ? e.statusCode : 400;
+      fail(code, e && e.message ? e.message : '请求无效');
+    });
+  } catch (e) {
+    fail(500, e && e.message ? e.message : '配对服务异常');
+  }
+}
+
+/** 扫描对方设备展示的配对二维码，加入已配对列表。 */
+async function pairWithQr(qr, opts) {
+  const link = parsePairQr(qr);
+  const identity = loadOrCreateIdentity();
+  const localName = cleanDeviceName(opts && opts.deviceName);
+  let data;
+  try {
+    data = await pinnedJsonRequest(link, '/v1/pair', { 'X-Wempkg-Pairing': link.pairToken }, {
+      v: 1,
+      device: { id: identity.deviceId, name: localName },
+    }, 12000);
+  } catch (e) {
+    const msg = e && e.message ? e.message : String(e);
+    if (/配对码/.test(msg)) throw httpError(403, '配对码无效或已过期，请在对方设备刷新配对二维码');
+    if (/指纹/.test(msg)) throw httpError(502, '配对证书指纹不匹配，已拒绝连接');
+    if (/timed? ?out|超时/i.test(msg)) throw httpError(504, '连接对方超时，请确认两台设备在同一 Wi-Fi/热点并检查 VPN/AP 隔离');
+    if (/ECONNREFUSED/i.test(msg)) throw httpError(502, '对方未打开配对页面或网络不可达');
+    throw e && e.statusCode ? e : httpError(502, msg || '配对失败');
+  }
+  if (!data || data.ok !== true || data.v !== 1 || !data.device
+    || String(data.device.id) !== link.deviceId || !isValidPairToken(data.token)) {
+    throw httpError(502, '对方返回的配对信息无效');
+  }
+  const list = loadTargets().filter((t) => t.id !== link.deviceId);
+  const rec = {
+    id: link.deviceId,
+    name: cleanDeviceName(data.device.name || link.deviceName),
+    host: link.host,
+    port: link.port,
+    fingerprint: link.fingerprint,
+    token: String(data.token),
+    pairedAt: Date.now(),
+    lastUsedAt: 0,
+  };
+  list.push(rec);
+  list.sort((a, b) => (b.pairedAt || 0) - (a.pairedAt || 0));
+  saveTargets(list);
+  return { ok: true, device: publicPairedDevice(rec) };
+}
+
+function listPaired() {
+  return loadTargets()
+    .map(publicPairedDevice)
+    .sort((a, b) => Math.max(b.lastUsedAt || 0, b.pairedAt || 0) - Math.max(a.lastUsedAt || 0, a.pairedAt || 0));
+}
+
+function removePaired(id) {
+  const want = String(id || '').trim();
+  const list = loadTargets();
+  const next = list.filter((t) => t.id !== want);
+  if (next.length === list.length) throw httpError(404, '已配对设备不存在');
+  saveTargets(next);
+  return { ok: true, removed: want };
+}
+
+/** 启动临时文件服务并通知已配对设备来拉取（配对后手机端发送入口）。 */
+async function sendToPaired(opts) {
+  const deviceId = String(opts && opts.deviceId || '').trim();
+  const target = loadTargets().find((t) => t.id === deviceId);
+  if (!target) throw httpError(404, '请先扫码配对设备');
+  const names = Array.isArray(opts && opts.names) ? opts.names : [];
+  await createSession({ names, deviceName: opts && opts.deviceName, host: opts && opts.host });
+  const s = senderSession;
+  if (!s) throw httpError(500, '发送服务启动失败');
+  const identity = loadOrCreateIdentity();
+  let data;
+  try {
+    data = await pinnedJsonRequest(target, '/v1/send', { 'X-Wempkg-Pair': target.token }, {
+      v: 1,
+      sender: { id: identity.deviceId, name: s.deviceName },
+      session: { qr: s.qr },
+    }, 15000);
+  } catch (e) {
+    stopSender('发送给已配对设备失败');
+    const msg = e && e.message ? e.message : String(e);
+    if (e && e.statusCode === 403) throw httpError(403, '配对已失效，请在「附近设备」重新扫码配对');
+    if (/指纹/.test(msg)) throw httpError(502, '已配对设备证书指纹不匹配，请重新扫码配对');
+    if (/ECONNREFUSED/i.test(msg)) throw httpError(502, '已配对设备不在线，请在对方设备打开「附近设备」的配对页面');
+    if (/timed? ?out|超时/i.test(msg)) throw httpError(504, '连接已配对设备超时，请确认两台设备在同一 Wi-Fi/热点');
+    throw e && e.statusCode ? e : httpError(502, msg || '发送失败');
+  }
+  if (!data || data.ok !== true || data.accepted !== true) {
+    stopSender('发送给已配对设备失败');
+    throw httpError(502, '对方未接受发送请求');
+  }
+  s.target = { id: target.id, name: target.name };
+  const list = loadTargets().map((t) => (t.id === target.id ? Object.assign({}, t, { lastUsedAt: Date.now() }) : t));
+  saveTargets(list);
+  const out = senderSnapshot();
+  out.target = publicPairedDevice(list.find((t) => t.id === target.id) || target);
+  return out;
 }
 
 // ---------------- 接收端 ----------------
@@ -1252,10 +1798,12 @@ function retryReceive() {
 }
 
 function activeActivity() {
+  const stationActive = isStationActive();
   return {
     sending: isSending(),
     receiving: isReceiving(),
-    active: isSending() || isReceiving(),
+    station: stationActive,
+    active: isSending() || isReceiving() || stationActive,
   };
 }
 
@@ -1269,6 +1817,17 @@ module.exports = {
   sanitizeFileName,
   encodeQr,
   parseQr,
+  encodePairQr,
+  parsePairQr,
+  loadOrCreateIdentity,
+  listPaired,
+  removePaired,
+  pairWithQr,
+  startStation,
+  stopStation,
+  stationSnapshot,
+  isStationActive,
+  sendToPaired,
   createSession,
   senderSnapshot,
   stopSender,
@@ -1290,4 +1849,5 @@ module.exports = {
   __setReceiverTaskForTest: (t) => { receiverTask = t; },
   __getSenderForTest: () => senderSession,
   __getReceiverForTest: () => receiverTask,
+  __getTargetsForTest: () => loadTargets(),
 };
