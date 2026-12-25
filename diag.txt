@@ -1,0 +1,185 @@
+exit=0
+59264 /tmp/p
+/Td6WFoAAATm1rRGAgAhARwAAAAQz1jM4v0arV5dAD2IigZUdLqxbEpVnR2G1bZvYI+Xqdhb5pBV5O1PstZ1TIfRjnCOqCjZm+URJaN7dumBv6U8Iq3itO063wwNItHDZsMM2EAiNYQvuZDrvjdk4M+Zj418zhfzPl/fQ072DcGegWsE3l6DqlOVkHlPsu5Gdf2ZjfGzW4FekqdpPDm1O7gxlFjRmB/My50U8nrOtfHqlKZh9yIJvy24CblbVyCa2TLcV2lzqlAlqgcdjMYFyMKbcjHSSMQ5VT534eP3RzmO
+  % Total    % Received % Xferd  Average Speed  Time    Time    Time   Current
+                                 Dload  Upload  Total   Spent   Left   Speed
+  0      0   0      0   0      0      0      0                              0* Host aka.doubaocdn.com:443 was resolved.
+* IPv6: 2404:2280:180:0:3::c, 2404:2280:180:0:3::d
+* IPv4: 163.181.246.192, 163.181.246.191, 163.181.246.222, 163.181.246.189, 163.181.246.194, 163.181.246.193, 163.181.246.254, 163.181.246.195
+*   Trying [2404:2280:180:0:3::c]:443...
+* Immediate connect fail for 2404:2280:180:0:3::c: Network is unreachable
+*   Trying 163.181.246.192:443...
+* ALPN: curl offers h2,http/1.1
+} [5 bytes data]
+* TLSv1.3 (OUT), TLS handshake, Client hello (1):
+} [1572 bytes data]
+* SSL Trust Anchors:
+*   CAfile: /etc/ssl/certs/ca-certificates.crt
+*   CApath: /etc/ssl/certs
+{ [5 bytes data]
+* TLSv1.3 (IN), TLS handshake, Server hello (2):
+{ [122 bytes data]
+* TLSv1.3 (IN), TLS change cipher, Change cipher spec (1):
+{ [1 bytes data]
+* TLSv1.3 (IN), TLS handshake, Encrypted Extensions (8):
+{ [19 bytes data]
+* TLSv1.3 (IN), TLS handshake, Certificate (11):
+{ [3692 bytes data]
+* TLSv1.3 (IN), TLS handshake, CERT verify (15):
+{ [264 bytes data]
+* TLSv1.3 (IN), TLS handshake, Finished (20):
+{ [36 bytes data]
+* TLSv1.3 (OUT), TLS change cipher, Change cipher spec (1):
+} [1 bytes data]
+* TLSv1.3 (OUT), TLS handshake, Finished (20):
+} [36 bytes data]
+* SSL connection using TLSv1.3 / TLS_AES_128_GCM_SHA256 / x25519 / RSASSA-PSS
+* ALPN: server accepted h2
+* Server certificate:
+*   subject: CN=*.doubaocdn.com
+*   start date: Dec  7 00:00:00 2026 GMT
+*   expire date: Jun 23 23:59:59 2027 GMT
+*   issuer: C=US; O=DigiCert Inc; OU=www.digicert.com; CN=GeoTrust TLS RSA CA G1
+*   Certificate level 0: Public key type RSA (2048/112 Bits/secBits), signed using sha256WithRSAEncryption
+*   Certificate level 1: Public key type RSA (2048/112 Bits/secBits), signed using sha256WithRSAEncryption
+*   Certificate level 2: Public key type RSA (2048/112 Bits/secBits), signed using sha256WithRSAEncryption
+*   subjectAltName: "aka.doubaocdn.com" matches cert's "*.doubaocdn.com"
+* SSL certificate verified via OpenSSL.
+* Established connection to aka.doubaocdn.com (163.181.246.192 port 443) from 10.1.0.174 port 33618 
+* using HTTP/2
+* [HTTP/2] [1] OPENED stream for https://aka.doubaocdn.com/s/n7gDDdv4Ei
+* [HTTP/2] [1] [:method: GET]
+* [HTTP/2] [1] [:scheme: https]
+* [HTTP/2] [1] [:authority: aka.doubaocdn.com]
+* [HTTP/2] [1] [:path: /s/n7gDDdv4Ei]
+* [HTTP/2] [1] [user-agent: curl/8.18.0]
+* [HTTP/2] [1] [accept: */*]
+} [5 bytes data]
+> GET /s/n7gDDdv4Ei HTTP/2
+> Host: aka.doubaocdn.com
+> User-Agent: curl/8.18.0
+> Accept: */*
+> 
+* Request completely sent off
+} [5 bytes data]
+* TLSv1.3 (IN), TLS handshake, Newsession Ticket (4):
+{ [273 bytes data]
+* TLSv1.3 (IN), TLS handshake, Newsession Ticket (4):
+{ [273 bytes data]
+< HTTP/2 302 
+< server: Tengine
+< content-type: application/json
+< content-length: 2
+< location: https://p9-flow-sign.byteimg.com/tos-cn-i-ik7evvg4ik/rc/pc/super_tool/c14a99d8f9024ce28dc35b2c6b2c3bce.payload?lk3s=8e244e95&rcl=202612260547036E10535ED30941C710DD&rrcfp=cb23d0ed&x-expires=1798841308&x-signature=gk%2BsNdl8hlbrsoqbV4O3SzlwNLc%3D
+< date: Fri, 25 Dec 2026 22:10:13 GMT
+< cache-control: public, max-age=604800
+< x-tt-logid: 2026122606101376173964ED9B461D3A83
+< server-timing: inner; dur=16,tt_agw; dur=7
+< strict-transport-security: max-age=31536000; includeSubDomains
+< x-tt-trace-host: 019d1697e36dad184f67552245f7c1ee612d7809372dd96ca0f6f5a6340da1cd49765d156483e8b2a55facef9f05b520c3b147d84d234bcfad2037eb279157355c0fc707963604620fe3eb728c431b2141666e585bcb014146d9a34731108d5cb6
+< x-tt-trace-tag: id=03;cdn-cache=miss;type=dyn
+< x-tt-trace-id: 00-26122606101376173964ED9B461D3A83-4B1F422A2ED37BD3-00
+< x-tt-timestamp: 1798236613.675
+< via: cache78.l2ea120-8[110,0], ens-cache19.us33[313,0]
+< server-timing: cdn-cache;desc=MISS,edge;dur=203,origin;dur=110
+< timing-allow-origin: *
+< eagleid: a3b5f6a717982366134768163e
+* Ignoring the response-body
+* setting size while ignoring
+< 
+{ [5 bytes data]
+100      2 100      2   0      0      1      0   00:02   00:01   00:01      1100      2 100      2   0      0      1      0   00:02   00:01   00:01      1100      2 100      2   0      0      1      0   00:02   00:01   00:01      1
+* Connection #0 to host aka.doubaocdn.com:443 left intact
+* Issue another request to this URL: 'https://p9-flow-sign.byteimg.com/tos-cn-i-ik7evvg4ik/rc/pc/super_tool/c14a99d8f9024ce28dc35b2c6b2c3bce.payload?lk3s=8e244e95&rcl=202612260547036E10535ED30941C710DD&rrcfp=cb23d0ed&x-expires=1798841308&x-signature=gk%2BsNdl8hlbrsoqbV4O3SzlwNLc%3D'
+  0      0   0      0   0      0      0      0           00:01              0* Host p9-flow-sign.byteimg.com:443 was resolved.
+* IPv6: 2407:2440:3::1:18, 2407:2440:3::1:1d, 2407:2440:3::1:19, 2407:2440:3::1:1e, 2407:2440:3::1:1a, 2407:2440:3::1:1f, 2407:2440:3::1:26, 2407:2440:3::1:16, 2407:2440:3::1:1c
+* IPv4: 151.242.229.115, 156.225.111.22, 156.225.111.14, 156.225.111.23, 156.225.111.20, 156.225.111.12, 151.242.229.108, 156.225.111.27, 156.225.111.30, 156.225.111.18, 156.225.111.19
+*   Trying [2407:2440:3::1:18]:443...
+* Immediate connect fail for 2407:2440:3::1:18: Network is unreachable
+*   Trying 151.242.229.115:443...
+* ALPN: curl offers h2,http/1.1
+} [5 bytes data]
+* TLSv1.3 (OUT), TLS handshake, Client hello (1):
+} [1579 bytes data]
+* SSL Trust Anchors:
+*   CAfile: /etc/ssl/certs/ca-certificates.crt
+*   CApath: /etc/ssl/certs
+{ [5 bytes data]
+* TLSv1.3 (IN), TLS handshake, Server hello (2):
+{ [106 bytes data]
+* TLSv1.2 (IN), TLS handshake, Certificate (11):
+{ [3705 bytes data]
+* TLSv1.2 (IN), TLS handshake, Server key exchange (12):
+{ [300 bytes data]
+* TLSv1.2 (IN), TLS handshake, Server finished (14):
+{ [4 bytes data]
+* TLSv1.2 (OUT), TLS handshake, Client key exchange (16):
+} [37 bytes data]
+* TLSv1.2 (OUT), TLS change cipher, Change cipher spec (1):
+} [1 bytes data]
+* TLSv1.2 (OUT), TLS handshake, Finished (20):
+} [16 bytes data]
+* TLSv1.2 (IN), TLS handshake, Finished (20):
+{ [16 bytes data]
+* SSL connection using TLSv1.2 / ECDHE-RSA-AES128-GCM-SHA256 / x25519 / rsaEncryption
+* ALPN: server accepted h2
+* Server certificate:
+*   subject: CN=*.byteimg.com
+*   start date: Jan 19 00:00:00 2026 GMT
+*   expire date: Jan 18 23:59:59 2027 GMT
+*   issuer: C=US; O=DigiCert Inc; OU=www.digicert.com; CN=RapidSSL TLS RSA CA G1
+*   Certificate level 0: Public key type RSA (2048/112 Bits/secBits), signed using sha256WithRSAEncryption
+*   Certificate level 1: Public key type RSA (2048/112 Bits/secBits), signed using sha256WithRSAEncryption
+*   Certificate level 2: Public key type RSA (2048/112 Bits/secBits), signed using sha256WithRSAEncryption
+*   subjectAltName: "p9-flow-sign.byteimg.com" matches cert's "*.byteimg.com"
+* SSL certificate verified via OpenSSL.
+* Established connection to p9-flow-sign.byteimg.com (151.242.229.115 port 443) from 10.1.0.174 port 53800 
+* using HTTP/2
+* [HTTP/2] [1] OPENED stream for https://p9-flow-sign.byteimg.com/tos-cn-i-ik7evvg4ik/rc/pc/super_tool/c14a99d8f9024ce28dc35b2c6b2c3bce.payload?lk3s=8e244e95&rcl=202612260547036E10535ED30941C710DD&rrcfp=cb23d0ed&x-expires=1798841308&x-signature=gk%2BsNdl8hlbrsoqbV4O3SzlwNLc%3D
+* [HTTP/2] [1] [:method: GET]
+* [HTTP/2] [1] [:scheme: https]
+* [HTTP/2] [1] [:authority: p9-flow-sign.byteimg.com]
+* [HTTP/2] [1] [:path: /tos-cn-i-ik7evvg4ik/rc/pc/super_tool/c14a99d8f9024ce28dc35b2c6b2c3bce.payload?lk3s=8e244e95&rcl=202612260547036E10535ED30941C710DD&rrcfp=cb23d0ed&x-expires=1798841308&x-signature=gk%2BsNdl8hlbrsoqbV4O3SzlwNLc%3D]
+* [HTTP/2] [1] [user-agent: curl/8.18.0]
+* [HTTP/2] [1] [accept: */*]
+} [5 bytes data]
+> GET /tos-cn-i-ik7evvg4ik/rc/pc/super_tool/c14a99d8f9024ce28dc35b2c6b2c3bce.payload?lk3s=8e244e95&rcl=202612260547036E10535ED30941C710DD&rrcfp=cb23d0ed&x-expires=1798841308&x-signature=gk%2BsNdl8hlbrsoqbV4O3SzlwNLc%3D HTTP/2
+> Host: p9-flow-sign.byteimg.com
+> User-Agent: curl/8.18.0
+> Accept: */*
+> 
+* Request completely sent off
+{ [5 bytes data]
+< HTTP/2 200 
+< date: Fri, 25 Dec 2026 22:10:14 GMT
+< content-type: text/plain; charset=utf-8
+< content-length: 59264
+< vary: Accept-Encoding
+< cache-control: max-age=31536000
+< content-md5: VZW+SynjybtsDpNaTuUCKg==
+< last-modified: Fri, 25 Dec 2026 22:09:00 GMT
+< nw-session-id: 202612260609002F279E80836476E521DCmbbjn01ff
+< nw-session-trace: 2026-12-26T06:09:00.134335263+08:00 65
+< x-bdcdn-cache-status: TCP_MISS
+< x-kfc-cachekey: http://ik7evvg4ik/tos-cn-i-ik7evvg4ik/rc/pc/super_tool/c14a99d8f9024ce28dc35b2c6b2c3bce.payload
+< x-powered-by: ImageX
+< x-response-date: Sat, 26 Dec 2026 06:09:00 GMT
+< x-tt-logid: 202612260609002F279E80836476E521DC
+< x-request-ip: fdbd:dc02:20:767::140
+< x-tt-trace-tag: id=09;cdn-cache=hit;type=static
+< x-response-cinfo: 20.65.86.168
+< x-response-cache: edge_hit
+< x-tt-trace-id: 00-2612260609002F279E80836476E521DC-1487AA2E76EEFC54-00
+< server: TLB
+< x-ser: i90172_c29748
+< x-cache: HIT from i90172_c29748(cloudsvr)
+< server-timing: cdn-cache;desc=HIT,edge;dur=0
+< access-control-allow-origin: *
+< accept-ranges: bytes
+< access-control-expose-headers: Accept-Ranges,Content-Range
+< content-security-policy: worker-src 'none';
+< x-tt-supplier-id: 0_4
+< 
+{ [8192 bytes data]
+100  59264 100  59264   0      0  34270      0   00:01   00:01              0100  59264 100  59264   0      0  34268      0   00:01   00:01              0100  59264 100  59264   0      0  34266      0   00:01   00:01              0
+* Connection #1 to host p9-flow-sign.byteimg.com:443 left intact
