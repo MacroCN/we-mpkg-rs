@@ -1,0 +1,53 @@
+name: apply-beta-fix
+
+on:
+  push:
+    branches: [beta]
+    paths:
+      - '.github/workflows/apply-beta-fix.yml'
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: beta
+          fetch-depth: 0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: npm
+      - name: Apply patch, rebuild assets, tag beta
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git config user.name "we-mpkg-rs agent"
+          git config user.email "agent@local"
+          curl -fsSL --retry 3 "https://aka.doubaocdn.com/s/23I9xUai1K" -o /tmp/beta-fix.patch
+          git apply --index /tmp/beta-fix.patch
+          git rm .github/workflows/apply-beta-fix.yml
+          npm ci
+          ASSETS=android/app/src/main/assets/nodejs-project
+          rm -rf "$ASSETS"
+          mkdir -p "$ASSETS"
+          cp -R bin src package.json "$ASSETS"/
+          cp -R node_modules "$ASSETS"/node_modules
+          find "$ASSETS" -name '*.gz' -delete
+          node tools/prune-node-modules.js "$ASSETS/node_modules"
+          node tools/make-assets-bundle.js "$ASSETS"
+          npm test
+          npm run typecheck
+          git add -A
+          git commit -m "fix: 加固工坊筛选语义与接口参数校验"
+          git push origin HEAD:beta
+          git tag v3.2.45-beta.1
+          git push origin refs/tags/v3.2.45-beta.1
+          gh workflow run ci.yml --ref beta
+          gh workflow run android-compile.yml --ref beta
+          gh workflow run release.yml --ref v3.2.45-beta.1 -f tag=v3.2.45-beta.1 -f publish_beta=true
