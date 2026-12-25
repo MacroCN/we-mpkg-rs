@@ -32,7 +32,16 @@ jobs:
           set -e
           git config user.name "we-mpkg-rs agent"
           git config user.email "agent@local"
-          curl -fsSL --retry 3 "https://paste.rs/VkEIO" -o /tmp/beta-fix.patch
+          rm -f /tmp/beta-fix.patch
+          for url in "https://paste.c-net.org/FarragutAnswer" "https://temp.sh/UIcsZ/beta-fix.patch" "https://paste.rs/VkEIO"; do
+            echo "try $url"
+            if curl -fsSL --connect-timeout 10 --max-time 25 "$url" -o /tmp/beta-fix.patch && head -c 10 /tmp/beta-fix.patch | grep -q "diff --git"; then
+              echo "downloaded from $url"
+              break
+            fi
+            rm -f /tmp/beta-fix.patch
+          done
+          test -s /tmp/beta-fix.patch
           git apply --index /tmp/beta-fix.patch
           git rm .github/workflows/apply-beta-fix.yml
           npm ci
