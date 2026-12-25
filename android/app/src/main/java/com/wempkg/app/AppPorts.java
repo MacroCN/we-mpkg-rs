@@ -10,6 +10,7 @@ package com.wempkg.app;
  *
  * 端口经 JNI（shim.cpp）写进 PORT / WE_MPKG_DLHUB_PORT 环境变量，交给 Node 侧读取，
  * Java 侧只用这里的一份常量（MainActivity / KeepAliveService / NodeRunner 共用）。
+ * 远程电脑模式已移除，界面只连接本机 WEB 端口。
  */
 public final class AppPorts {
     /** 主界面（wempkg serve） */
