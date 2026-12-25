@@ -352,6 +352,7 @@ public class MainActivity extends ComponentActivity {
         if (existing == PING_OK) {
             // Node 已在跑（例如 Activity 重建）：只在确实有任务时补拉保活前台服务
             KeepAliveService.syncNode(getApplicationContext());
+            scheduleNearKeepAliveSync();
             showGlass("http://127.0.0.1:" + PORT + "/");
             return;
         }
@@ -374,6 +375,7 @@ public class MainActivity extends ComponentActivity {
                     if (r == PING_OK) {
                         BootTrace.mark("Node 端口可连（第 " + i + " 次探测）");
                         KeepAliveService.syncNode(getApplicationContext());
+                        scheduleNearKeepAliveSync();
                         showGlass("http://127.0.0.1:" + PORT + "/");
                         return;
                     }
@@ -392,6 +394,16 @@ public class MainActivity extends ComponentActivity {
                 status("本地服务没起来（" + PORT + " 一直没监听）。最近日志:\n" + tailLog());
             }
         }, "port-probe").start();
+    }
+
+    /** 附近配对服务在 Node 就绪后异步启动，延迟补一次活跃检查，确保已配对设备的后台待接收保活能拉起。 */
+    private void scheduleNearKeepAliveSync() {
+        new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                KeepAliveService.syncNode(getApplicationContext());
+            }
+        }, 1500);
     }
 
     /** 申请「所有文件访问」，让下载目录能设到 /storage/emulated/0/Download 这类位置 */

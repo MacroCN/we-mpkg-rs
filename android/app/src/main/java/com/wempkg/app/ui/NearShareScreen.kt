@@ -292,6 +292,7 @@ private fun NearbyDevicesPane() {
             val body = JSONObject().put("deviceName", android.os.Build.MODEL ?: "Android")
             val r = Api.postOk("/api/near/pair/start", body)
             station = r.objOf("station")
+            KeepAliveService.syncNode(appCtx)
         } catch (c: CancellationException) {
             throw c
         } catch (e: Exception) {
@@ -326,6 +327,8 @@ private fun NearbyDevicesPane() {
                 ).show()
                 devices = loadPairedDevices()
                 showScanner = false
+                // 本机作为接收端新增了已授权发送端：同步拉起后台待接收保活
+                KeepAliveService.syncNode(appCtx)
             } catch (c: CancellationException) {
                 throw c
             } catch (e: Exception) {
@@ -361,6 +364,7 @@ private fun NearbyDevicesPane() {
                 Api.postOk("/api/near/pair/unpair", JSONObject().put("id", id))
                 val st = runCatching { Api.get("/api/near/pair/status").objOf("station") }.getOrNull()
                 if (st != null) station = st
+                KeepAliveService.syncNode(appCtx)
             } catch (c: CancellationException) {
                 throw c
             } catch (e: Exception) {
@@ -548,6 +552,7 @@ private fun SendToPairedPane(names: List<String>) {
         sendBusy = true
         sendDeviceId = device.str("id")
         error = null
+        val lease = KeepAliveService.hold(appCtx, "near-send")
         scope.launch {
             try {
                 val body = JSONObject()
@@ -570,6 +575,7 @@ private fun SendToPairedPane(names: List<String>) {
                 error = e.message ?: t("发送失败", "Send failed")
                 devices = loadPairedDevices()
             } finally {
+                KeepAliveService.release(lease)
                 sendBusy = false
                 sendDeviceId = ""
             }

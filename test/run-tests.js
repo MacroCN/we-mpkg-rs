@@ -7222,6 +7222,7 @@ test('saveToken replace：换账号不继承旧账号名', () => {
         assert.ok(j.jobs && typeof j.jobs.active === 'number' && typeof j.jobs.running === 'number' && typeof j.jobs.queued === 'number');
         assert.strictEqual(typeof j.cdn, 'boolean');
         assert.strictEqual(typeof j.updateCheck, 'boolean');
+        assert.strictEqual(typeof j.dataSync, 'boolean');
       });
 
       await testAsync('HTTP：autoResumeHub 走 warmHub 拉起下载中心（安卓恢复中断任务）', async () => {
@@ -9698,6 +9699,8 @@ test('saveToken replace：换账号不继承旧账号名', () => {
       assert.ok(st0.station.qr.startsWith('wempkg-pair://v1?'));
       assert.strictEqual(st0.station.deviceName, '车机测试');
       assert.strictEqual(ns.activeActivity().station, true);
+      assert.strictEqual(ns.activeActivity().armed, false);
+      assert.strictEqual(ns.activeActivity().active, false, '仅后台监听、尚无已配对发送端时不应常驻保活');
 
       // 错误配对码 / 错误证书指纹都应被拒绝
       const badPairTok = st0.station.qr.replace(/k=[^&]+/, 'k=' + Buffer.alloc(24, 7).toString('base64url'));
@@ -9714,6 +9717,8 @@ test('saveToken replace：换账号不继承旧账号名', () => {
       const trusted = ns.stationSnapshot().station.paired;
       assert.strictEqual(trusted.length, 1);
       assert.strictEqual(trusted[0].name, '测试手机');
+      assert.strictEqual(ns.activeActivity().armed, true);
+      assert.strictEqual(ns.activeActivity().active, true, '存在已授权发送端时后台待接收必须计入保活活跃');
 
       // 发送端临时文件服务（内部传输链接）仍校验指纹与令牌
       const st = await ns.createSession({ names: ['测试 成品.mpkg', '离线 网页.zip'], deviceName: '测试手机', host: hosts[0].address });
@@ -9812,6 +9817,8 @@ test('saveToken replace：换账号不继承旧账号名', () => {
       await ns.removePaired(st0.station.deviceId);
       assert.strictEqual(ns.listPaired().length, 0);
       assert.strictEqual(ns.stationSnapshot().station.paired.length, 0);
+      assert.strictEqual(ns.activeActivity().armed, false);
+      assert.strictEqual(ns.activeActivity().active, false, '移除全部已授权发送端后应释放后台待接收保活');
       await assert.rejects(ns.removePaired(st0.station.deviceId), (e) => e.statusCode === 404);
 
       // 传输记录：接收/发送都落库，供成品库展示；清空后为空
@@ -10224,6 +10231,14 @@ test('任务级保活：只在下载/打包/检测活跃时持前台服务与唤
   assert.ok(keep.includes('/api/activity') && keep.includes('stopForeground(STOP_FOREGROUND_REMOVE)') && keep.includes('stopSelf()'),
     '服务必须轮询 Node 活跃状态并在空闲时撤通知、停止自身');
   assert.ok(keep.includes('LEASES') && keep.includes('hold(') && keep.includes('release('), 'Java 侧长任务要用独立租约控制保活');
+  assert.ok(manifest.includes('FOREGROUND_SERVICE_CONNECTED_DEVICE') && manifest.includes('foregroundServiceType="dataSync|connectedDevice"'),
+    '附近分享后台待接收要走 connectedDevice 前台服务，避免占用 dataSync 6 小时额度');
+  assert.ok(keep.includes('FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE') && keep.includes('optBoolean("dataSync"'),
+    '保活服务要按 Node 返回的 dataSync 标记在 dataSync / connectedDevice 之间切换');
+  const nearUi = read('android/app/src/main/java/com/wempkg/app/ui/NearShareScreen.kt');
+  assert.ok(nearUi.includes('KeepAliveService.hold(appCtx, "near-send")') && nearUi.includes('KeepAliveService.release(lease)'),
+    '发送请求全过程必须持有保活租约，避免刚点发送就锁屏被冻结');
+  assert.ok(nearUi.includes('KeepAliveService.syncNode(appCtx)'), '配对/解除配对后要同步刷新附近分享保活状态');
   assert.ok(!main.includes('KeepAliveService.start(getApplicationContext())'), 'App 启动不能再无条件常驻前台服务');
   assert.ok(main.includes('KeepAliveService.syncNode(getApplicationContext())'), '启动后按 Node 活跃状态按需补拉保活');
   assert.ok(dl.includes('KeepAliveService.hold(') && dl.includes('KeepAliveService.release('), '应用内更新包下载期间必须保活');

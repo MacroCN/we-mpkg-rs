@@ -1278,12 +1278,12 @@ async function pairWithQr(qr, opts) {
     data = await pinnedJsonRequest(link, '/v1/pair', { 'X-Wempkg-Pairing': link.pairToken }, {
       v: 1,
       device: { id: identity.deviceId, name: localName },
-    }, 12000);
+    }, 8000);
   } catch (e) {
     const msg = e && e.message ? e.message : String(e);
     if (/配对码/.test(msg)) throw httpError(403, '配对码无效或已过期，请在对方设备刷新配对二维码');
     if (/指纹/.test(msg)) throw httpError(502, '配对证书指纹不匹配，已拒绝连接');
-    if (/timed? ?out|超时/i.test(msg)) throw httpError(504, '连接对方超时，请确认两台设备在同一 Wi-Fi/热点并检查 VPN/AP 隔离');
+    if (/timed? ?out|超时/i.test(msg)) throw httpError(504, '连接对方超时，请确认对方 App 在前台、两台设备在同一 Wi-Fi/热点并关闭 VPN/AP 隔离');
     if (/ECONNREFUSED/i.test(msg)) throw httpError(502, '对方 App 未运行或网络不可达，请确认对方已打开附近设备配对');
     throw e && e.statusCode ? e : httpError(502, msg || '配对失败');
   }
@@ -1356,7 +1356,7 @@ async function sendToPaired(opts) {
       v: 1,
       sender: { id: identity.deviceId, name: s.deviceName },
       session: { qr: s.qr },
-    }, 15000);
+    }, 8000);
   } catch (e) {
     stopSender('发送给已配对设备失败', 'failed');
     const msg = e && e.message ? e.message : String(e);
@@ -1367,7 +1367,7 @@ async function sendToPaired(opts) {
     }
     if (/指纹/.test(msg)) throw httpError(502, '已配对设备证书指纹不匹配，请重新扫码配对');
     if (/ECONNREFUSED/i.test(msg)) throw httpError(502, '已配对设备不在线，请确认对方 App 正在运行且两台设备在同一 Wi-Fi/热点');
-    if (/timed? ?out|超时/i.test(msg)) throw httpError(504, '连接已配对设备超时，请确认两台设备在同一 Wi-Fi/热点并关闭 AP 隔离');
+    if (/timed? ?out|超时/i.test(msg)) throw httpError(504, '已配对设备无响应（可能 App 在后台被系统冻结，或不在同一 Wi-Fi/开启了 AP 隔离）；请打开对方 App 后重试');
     throw e && e.statusCode ? e : httpError(502, msg || '发送失败');
   }
   if (!data || data.ok !== true || data.accepted !== true) {
@@ -2070,12 +2070,15 @@ function retryReceive() {
 }
 
 function activeActivity() {
-  // 配对服务后台常驻，仅监听连接时不算活跃任务，避免保活服务因空闲配对一直不退出
+  // 已授权发送端时配对服务必须保持可被局域网访问：计入活跃，避免息屏/切后台被系统冻结。
+  // 仅启动监听但还没有任何已配对发送端时不常驻，避免空转耗电。
+  const armed = !!station && loadTrusted().length > 0;
   return {
     sending: isSending(),
     receiving: isReceiving(),
     station: isStationActive(),
-    active: isSending() || isReceiving(),
+    armed,
+    active: isSending() || isReceiving() || armed,
   };
 }
 

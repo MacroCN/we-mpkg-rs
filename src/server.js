@@ -458,11 +458,13 @@ const server = http.createServer(async (req, res) => {
       const activeJobs = st ? Number(st.active) || 0 : 0;
       const cdnRunning = cdnTestState.state === 'running';
       const updateChecking = activeUpdateChecks > 0;
-      let near = { sending: false, receiving: false, active: false };
+      let near = { sending: false, receiving: false, station: false, armed: false, active: false };
       try { near = nearShare().activeActivity(); } catch { /* 附近分享模块异常不影响保活判定 */ }
+      const dataSync = activeJobs > 0 || cdnRunning || updateChecking;
       return json(res, 200, {
         ok: true,
-        active: activeJobs > 0 || cdnRunning || updateChecking || near.active,
+        active: dataSync || near.active,
+        dataSync,
         jobs: {
           active: activeJobs,
           running: st ? Number(st.running) || 0 : 0,
