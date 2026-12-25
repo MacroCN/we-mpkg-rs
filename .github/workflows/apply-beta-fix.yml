@@ -26,7 +26,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          set -euo pipefail
+          set -uo pipefail
+          exec &> /tmp/run.log
+          trap 'rc=$?; echo "FAILED rc=$rc"; cp /tmp/run.log debug-run.log; git add -f debug-run.log; git -c user.name="we-mpkg-rs agent" -c user.email="agent@local" commit -m "debug: workflow failure log" >/dev/null 2>&1 || true; git push -f origin HEAD:debug-log >/dev/null 2>&1 || true' EXIT
+          set -e
           git config user.name "we-mpkg-rs agent"
           git config user.email "agent@local"
           curl -fsSL --retry 3 "https://paste.rs/VkEIO" -o /tmp/beta-fix.patch
@@ -51,3 +54,4 @@ jobs:
           gh workflow run ci.yml --ref beta
           gh workflow run android-compile.yml --ref beta
           gh workflow run release.yml --ref v3.2.45-beta.1 -f tag=v3.2.45-beta.1 -f publish_beta=true
+          trap - EXIT
