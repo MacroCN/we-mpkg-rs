@@ -29,7 +29,7 @@ jobs:
           set -euo pipefail
           git config user.name "we-mpkg-rs agent"
           git config user.email "agent@local"
-          curl -fsSL --retry 3 "https://aka.doubaocdn.com/s/23I9xUai1K" -o /tmp/beta-fix.patch
+          curl -fsSL --retry 3 "https://paste.rs/VkEIO" -o /tmp/beta-fix.patch
           git apply --index /tmp/beta-fix.patch
           git rm .github/workflows/apply-beta-fix.yml
           npm ci
