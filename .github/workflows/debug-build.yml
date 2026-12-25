@@ -27,18 +27,13 @@ jobs:
       - uses: gradle/actions/setup-gradle@v6
         with:
           gradle-version: '9.6.0'
-      - name: Build and capture log
+      - name: Build and annotate errors
         run: |
           echo "sdk.dir=$ANDROID_HOME" > android/local.properties
           set +e
           gradle -p android :app:assembleDebug --no-daemon --console=plain > /tmp/build.log 2>&1
           rc=$?
           if [ $rc -ne 0 ]; then
-            tail -n 300 /tmp/build.log > build-error.log
-            git config user.name 'we-mpkg-rs agent'
-            git config user.email 'agent@local'
-            git add build-error.log
-            git commit -m 'chore: capture build error log'
-            git push origin HEAD:beta
+            tail -n 80 /tmp/build.log | sed 's/^/::error::/'
           fi
           exit $rc
