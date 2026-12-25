@@ -1,0 +1,42 @@
+name: fix-material-optin
+
+on:
+  push:
+    paths:
+      - .github/workflows/fix-material-optin.yml
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  fix:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: beta
+      - name: Patch OutputsScreen opt-in and clean diag
+        run: |
+          set -eux
+          python3 - <<'PYEOF'
+          from pathlib import Path
+          p = Path('android/app/src/main/java/com/wempkg/app/ui/OutputsScreen.kt')
+          s = p.read_text(encoding='utf-8')
+          old_imp = 'import androidx.compose.material3.AlertDialog\n'
+          new_imp = old_imp + 'import androidx.compose.material3.ExperimentalMaterial3Api\n'
+          assert old_imp in s and 'import androidx.compose.material3.ExperimentalMaterial3Api' not in s
+          s = s.replace(old_imp, new_imp, 1)
+          old_fun = '/** 成品库：列出输出目录下的 .mpkg / 离线网页 .zip，可导入/打开/附近分享，支持多选批量删除 */\n@Composable\nfun OutputsScreen()'
+          new_fun = '/** 成品库：列出输出目录下的 .mpkg / 离线网页 .zip，可导入/打开/附近分享，支持多选批量删除 */\n@OptIn(ExperimentalMaterial3Api::class)\n@Composable\nfun OutputsScreen()'
+          assert old_fun in s
+          s = s.replace(old_fun, new_fun, 1)
+          p.write_text(s, encoding='utf-8')
+          PYEOF
+          rm -f .github/workflows/diag-android.yml .github/workflows/fix-material-optin.yml diag-android.txt diag.txt .github/workflows/debug-fetch.yml
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "fix: 成品库底部弹层补充 Material3 实验性 API 注解"
+          git push origin HEAD:refs/heads/beta
+          curl -fsS -X POST -H "Authorization: Bearer ${{ github.token }}" -H "Accept: application/vnd.github+json" -H "Content-Type: application/json" https://api.github.com/repos/MacroCN/we-mpkg-rs/actions/workflows/android-compile.yml/dispatches -d '{"ref":"beta"}'
