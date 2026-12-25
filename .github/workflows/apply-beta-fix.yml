@@ -30,32 +30,34 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -uo pipefail
-          exec &> /tmp/run.log
+          exec > >(tee /tmp/run.log) 2>&1
           trap 'rc=$?; echo "FAILED rc=$rc"; cp /tmp/run.log debug-run.log; git add -f debug-run.log; git -c user.name="we-mpkg-rs agent" -c user.email="agent@local" commit -m "debug: workflow failure log" >/dev/null 2>&1 || true; git push -f origin HEAD:debug-log-beta2 >/dev/null 2>&1 || true' EXIT
-          set -e
           git config user.name "we-mpkg-rs agent"
           git config user.email "agent@local"
           got=0
           for url in \
+            "https://aka.doubaocdn.com/s/ejmYxZbdfQ" \
             "https://paste.rs/1lDU2" \
             "https://paste.c-net.org/WritersBlessing" \
             "https://dpaste.com/5QSXSND3U.txt"; do
             echo "try $url"
             rm -f /tmp/patch.b64
-            if curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 15 --max-time 90 "$url" -o /tmp/patch.b64; then
+            if curl -fsSL --connect-timeout 15 --max-time 60 "$url" -o /tmp/patch.b64; then
               sum=$(sha256sum /tmp/patch.b64 | awk '{print $1}')
+              echo "got sha $sum"
               if [ "$sum" = "1043bb3c8d74233fbf4c39725315a9a69ab3df27db3395891d086e21a6f932c0" ]; then
                 got=1
                 break
               fi
-              echo "sha mismatch: $sum"
+            else
+              echo "curl rc=$?"
             fi
           done
           if [ "$got" != "1" ]; then
             echo "patch download failed"
-            echo "github raw fallback not available"
             exit 1
           fi
+          set -e
           base64 -d /tmp/patch.b64 | xz -d > /tmp/beta2.patch
           head -c 10 /tmp/beta2.patch | grep -q "diff --git"
           git apply --index /tmp/beta2.patch
