@@ -30,8 +30,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -uo pipefail
-          exec > >(tee /tmp/run.log) 2>&1
-          trap 'rc=$?; echo "FAILED rc=$rc"; cp /tmp/run.log debug-run.log; git add -f debug-run.log; git -c user.name="we-mpkg-rs agent" -c user.email="agent@local" commit -m "debug: workflow failure log" >/dev/null 2>&1 || true; git push -f origin HEAD:debug-log-beta2 >/dev/null 2>&1 || true' EXIT
+          exec >> /tmp/run.log 2>&1
+          trap 'rc=$?; echo "FAILED rc=$rc"; sleep 1; cp /tmp/run.log debug-run.log; git add -f debug-run.log; git -c user.name="we-mpkg-rs agent" -c user.email="agent@local" commit -m "debug: workflow failure log" >/dev/null 2>&1 || true; git push -f origin HEAD:debug-log-beta2 >/dev/null 2>&1 || true' EXIT
+          echo STEP1
           git config user.name "we-mpkg-rs agent"
           git config user.email "agent@local"
           got=0
@@ -58,11 +59,16 @@ jobs:
             exit 1
           fi
           set -e
+          echo STEP2
           base64 -d /tmp/patch.b64 | xz -d > /tmp/beta2.patch
           head -c 10 /tmp/beta2.patch | grep -q "diff --git"
+          echo STEP3
           git apply --index /tmp/beta2.patch
+          echo STEP4
           git rm .github/workflows/apply-beta-fix.yml
+          echo STEP5
           npm ci
+          echo STEP6
           ASSETS=android/app/src/main/assets/nodejs-project
           rm -rf "$ASSETS"
           mkdir -p "$ASSETS"
@@ -71,10 +77,14 @@ jobs:
           find "$ASSETS" -name '*.gz' -delete
           node tools/prune-node-modules.js "$ASSETS/node_modules"
           node tools/make-assets-bundle.js "$ASSETS"
+          echo STEP7
           cargo build --release --manifest-path rust/tex-cli/Cargo.toml
           export WE_RUST_TEX=$GITHUB_WORKSPACE/rust/tex-cli/target/release/rust-tex
+          echo STEP8
           npm test
+          echo STEP9
           npm run typecheck
+          echo STEP10
           git add -A
           git commit -m "fix: 加固账号切换下载中止与前后端接口鉴权"
           git push origin HEAD:beta
