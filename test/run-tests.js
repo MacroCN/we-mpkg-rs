@@ -2235,7 +2235,7 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
     assert.strictEqual(packer.pickMagic('scene', '0014'), pkgformat.MAGIC_MOBILE);
   });
 
-  await testAsync('打包各阶段会推进度事件（prepare → inspect → convert → shader → write → done）', async () => {
+  await testAsync('打包各阶段会推进度事件（prepare → inspect → convert → shader → write → verify → done）', async () => {
     const itemDir = makeItemDir();
     const phases = [];
     const convertInfo = [];
@@ -2248,7 +2248,7 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
       },
     });
     assert.ok(fs.existsSync(res.outFile));
-    assert.deepStrictEqual(phases, ['prepare', 'inspect', 'convert', 'shader', 'write', 'done']);
+    assert.deepStrictEqual(phases, ['prepare', 'inspect', 'convert', 'shader', 'write', 'verify', 'done']);
     assert.ok(convertInfo.length >= 2, '转换阶段应收到达标/总数');
     assert.strictEqual(convertInfo[0][0], 0, '转换从 0 开始');
   });
@@ -7254,6 +7254,223 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     }
   });
 
+  // ---------------- MPKG 工具箱 / 存储清理 / 内存保护 / 错误分类 ----------------
+  await testAsync('MPKG 工具箱：预检、修复、提取、解包、替换重打包', async () => {
+    const rt = require('../src/rusttex');
+    const mt = require('../src/mpkgtool');
+    assert.ok(rt.available(), '工具箱测试需要 rust-tex 引擎');
+    const base = tmp('toolbox');
+    const src = path.join(base, 'src');
+    fs.mkdirSync(src, { recursive: true });
+    const PNG = Buffer.from('89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c6360000000020001e221bc330000000049454e44ae426082', 'hex');
+    fs.writeFileSync(path.join(src, 'project.json'), JSON.stringify({ type: 'scene', file: 'scene.json', title: '工具箱测试' }));
+    fs.writeFileSync(path.join(src, 'scene.json'), JSON.stringify({ camera: { fov: 50 }, objects: [] }));
+    fs.writeFileSync(path.join(src, 'preview.png'), PNG);
+    const out = path.join(base, 'out');
+    fs.mkdirSync(out);
+    const pkg = path.join(out, 'sample.mpkg');
+    rt.pkgPack(src, pkg, { magic: pkgformat.MAGIC_PC });
+    const beforeBytes = fs.readFileSync(pkg);
+
+    const ins = await mt.inspectOutput(pkg);
+    assert.strictEqual(ins.ok, true, '有效容器结构预检应通过');
+    assert.strictEqual(ins.magic, pkgformat.MAGIC_PC);
+    assert.strictEqual(ins.magicCompatible, false, 'PC 魔数应提示不兼容安卓');
+    assert.strictEqual(ins.type, 'scene');
+    assert.strictEqual(ins.title, '工具箱测试');
+    assert.strictEqual(ins.entryCount, 3);
+    assert.strictEqual(ins.errorCount, 0);
+    assert.ok((ins.issues || []).some((x) => x.code === 'MAGIC_PC'), '应列出 PC 魔数问题');
+    assert.strictEqual(ins.repairable, true, 'PC 魔数属于可修复问题');
+    assert.deepStrictEqual([ins.preview.width, ins.preview.height, ins.preview.format], [1, 1, 'png']);
+
+    const rep = await mt.repairMpkg(pkg, out);
+    assert.strictEqual(rep.changed, true);
+    assert.ok(/_fixed\.mpkg$/.test(rep.name), `修复产物要另起名字：${rep.name}`);
+    assert.strictEqual(rep.magic, pkgformat.MAGIC_MOBILE);
+    assert.strictEqual(rep.inspect.ok, true);
+    assert.strictEqual(rep.inspect.magicCompatible, true);
+    assert.strictEqual(Buffer.compare(fs.readFileSync(pkg), beforeBytes), 0, '修复不能覆盖或改动原成品');
+    const repaired = path.join(out, rep.name);
+
+    const exPrev = await mt.extractMain(repaired, 'preview', out);
+    assert.strictEqual(exPrev.entry, 'preview.png');
+    assert.strictEqual(Buffer.compare(fs.readFileSync(path.join(out, exPrev.file)), PNG), 0, '提取的预览图要与包内字节一致');
+    const exEntry = await mt.extractEntry(repaired, 'project.json', out);
+    assert.strictEqual(JSON.parse(fs.readFileSync(path.join(out, exEntry.file), 'utf8')).title, '工具箱测试');
+
+    const unpacked = await mt.unpackMpkg(repaired, out);
+    assert.strictEqual(unpacked.entries, 3);
+    assert.deepStrictEqual(unpacked.skipped, []);
+    assert.ok(fs.existsSync(path.join(out, unpacked.dir, 'scene.json')), '解包目录应保留目录结构');
+    assert.strictEqual(fs.statSync(path.join(out, unpacked.dir, 'preview.png')).size, PNG.length);
+
+    const repairedBytes = fs.readFileSync(repaired);
+    const png2 = Buffer.concat([PNG, Buffer.from('replacement-payload')]);
+    const newPreview = path.join(base, 'new-preview.png');
+    fs.writeFileSync(newPreview, png2);
+    const rpl = await mt.replaceMedia(repaired, 'preview.png', newPreview, out);
+    assert.ok(rpl.name !== rep.name && /_edit\.mpkg$/.test(rpl.name), `替换应生成新成品：${rpl.name}`);
+    assert.strictEqual(rpl.inspect.ok, true);
+    assert.strictEqual(rpl.inspect.preview.size, png2.length, '替换后预检应读到新条目大小');
+    assert.strictEqual(Buffer.compare(fs.readFileSync(repaired), repairedBytes), 0, '替换不能改动原修复成品');
+
+    // 截断损坏的包：结构可修，修复后应能通过预检
+    const truncated = path.join(out, 'truncated.mpkg');
+    fs.writeFileSync(truncated, beforeBytes.subarray(0, beforeBytes.length - 10));
+    const badIns = await mt.inspectOutput(truncated);
+    assert.strictEqual(badIns.ok, false, '截断的容器预检必须报错');
+    assert.strictEqual(badIns.repairable, true);
+    const badFix = await mt.repairMpkg(truncated, out);
+    assert.strictEqual(badFix.changed, true);
+    assert.strictEqual(badFix.inspect.ok, true, '修复后应丢弃损坏条目并通过结构预检');
+
+    const missing = await mt.inspectOutput(path.join(out, '不存在.mpkg'));
+    assert.strictEqual(missing.ok, false);
+    assert.ok((missing.issues || []).some((x) => x.code === 'NOT_FOUND'));
+  });
+
+  await testAsync('MPKG 工具箱：导入保留文件名并拒绝伪造/损坏的 .mpkg', async () => {
+    const rt = require('../src/rusttex');
+    const mt = require('../src/mpkgtool');
+    const base = tmp('toolbox-import');
+    const src = path.join(base, 'src');
+    fs.mkdirSync(src, { recursive: true });
+    fs.writeFileSync(path.join(src, 'project.json'), JSON.stringify({ type: 'scene', file: 'scene.json', title: '导入测试' }));
+    fs.writeFileSync(path.join(src, 'scene.json'), '{"objects":[]}');
+    const out = path.join(base, 'out');
+    fs.mkdirSync(out);
+    const orig = path.join(base, 'orig.mpkg');
+    rt.pkgPack(src, orig, { magic: pkgformat.MAGIC_MOBILE });
+    // 成品库里已有同名文件：导入不能覆盖，应自动编号
+    fs.copyFileSync(orig, path.join(out, '同名.mpkg'));
+    const stage = path.join(base, 'stage', 'uuid-1');
+    fs.mkdirSync(stage, { recursive: true });
+    const staged = path.join(stage, '同名.mpkg');
+    fs.copyFileSync(orig, staged);
+    const r = await mt.importMpkg(staged, out, { name: '同名.mpkg' });
+    assert.strictEqual(r.name, '同名 (2).mpkg');
+    assert.strictEqual(r.inspect.ok, true);
+    assert.ok(fs.existsSync(path.join(out, '同名 (2).mpkg')));
+
+    const fake = path.join(stage, 'fake.mpkg');
+    fs.writeFileSync(fake, 'not an mpkg container');
+    await assert.rejects(
+      () => mt.importMpkg(fake, out, { name: 'fake.mpkg' }),
+      (e) => e && e.statusCode === 422,
+      '伪造/损坏的 .mpkg 必须先校验再入库',
+    );
+    assert.ok(!fs.existsSync(path.join(out, 'fake.mpkg')), '校验失败不能把坏文件留在成品库');
+  });
+
+  await testAsync('存储清理：统计缓存/旧成品/重复组，并只清理选定目标', async () => {
+    const cfgMod = require('../src/config');
+    const storage = require('../src/storage');
+    const root = tmp('storage');
+    const out = path.join(root, 'out');
+    const cache = path.join(root, 'cache');
+    const logs = path.join(root, 'logs');
+    fs.mkdirSync(out); fs.mkdirSync(cache); fs.mkdirSync(logs);
+    const oldSec = (Date.now() - 40 * 24 * 3600 * 1000) / 1000;
+    fs.writeFileSync(path.join(out, 'a.mpkg'), 'same-bytes');
+    fs.writeFileSync(path.join(out, 'b.mpkg'), 'same-bytes');
+    fs.utimesSync(path.join(out, 'b.mpkg'), oldSec, oldSec);
+    fs.writeFileSync(path.join(out, 'old.zip'), 'old-zip');
+    fs.utimesSync(path.join(out, 'old.zip'), oldSec, oldSec);
+    fs.mkdirSync(path.join(out, 'play', '1'), { recursive: true });
+    fs.writeFileSync(path.join(out, 'play', '1', 'video.mp4'), '0123456789');
+    fs.mkdirSync(path.join(cache, 'pkg-test'), { recursive: true });
+    fs.writeFileSync(path.join(cache, 'pkg-test', 'tmp.bin'), '12345');
+    fs.utimesSync(path.join(cache, 'pkg-test', 'tmp.bin'), oldSec, oldSec);
+    fs.utimesSync(path.join(cache, 'pkg-test'), oldSec, oldSec);
+    fs.mkdirSync(path.join(cache, 'import', 'x'), { recursive: true });
+    fs.writeFileSync(path.join(cache, 'import', 'x', 'pick.mpkg'), 'abc');
+    fs.utimesSync(path.join(cache, 'import', 'x'), oldSec, oldSec);
+    fs.utimesSync(path.join(cache, 'import'), oldSec, oldSec);
+    fs.mkdirSync(path.join(cache, 'pkg-fresh'), { recursive: true });
+    fs.writeFileSync(path.join(cache, 'pkg-fresh', 'tmp.bin'), 'fresh');
+    const saved = { O: cfgMod.config.OUTPUT_DIR, C: cfgMod.config.CACHE_DIR, L: cfgMod.config.LOG_DIR };
+    cfgMod.config.OUTPUT_DIR = out; cfgMod.config.CACHE_DIR = cache; cfgMod.config.LOG_DIR = logs;
+    try {
+      const sum = await storage.storageSummary({ olderThanDays: 30 });
+      assert.strictEqual(sum.ok, true);
+      assert.strictEqual(sum.outputCount, 3);
+      assert.strictEqual(sum.oldFiles.length, 2, '超过 30 天的旧成品应列出 b.mpkg 与 old.zip');
+      assert.strictEqual(sum.duplicateGroups.length, 1);
+      assert.strictEqual(sum.duplicateWastedBytes, Buffer.byteLength('same-bytes'));
+      assert.ok(sum.cacheBytes > 0, '缓存分项要计入打包临时文件与旧播放缓存');
+
+      const dup = await storage.cleanStorage({ targets: ['duplicates'] });
+      assert.strictEqual(dup.ok, true);
+      assert.deepStrictEqual(dup.duplicates.deleted, ['b.mpkg'], '重复组保留一份、删掉其余');
+      assert.ok(fs.existsSync(path.join(out, 'a.mpkg')));
+      assert.ok(fs.existsSync(path.join(out, 'old.zip')), '只清重复时不能动旧成品');
+
+      const old = await storage.cleanStorage({ targets: ['old'], olderThanDays: 30 });
+      assert.deepStrictEqual(old.old.deleted, ['old.zip']);
+      assert.ok(fs.existsSync(path.join(out, 'a.mpkg')), '只清旧成品时不能动最近成品');
+
+      const cl = await storage.cleanStorage({ targets: ['cache'] });
+      assert.strictEqual(cl.ok, true);
+      assert.ok(!fs.existsSync(path.join(cache, 'pkg-test')), '旧打包临时目录应清掉');
+      assert.ok(!fs.existsSync(path.join(cache, 'import')), '超时未用的导入暂存应清掉');
+      assert.ok(!fs.existsSync(path.join(out, 'play')), '旧预览/播放缓存应清掉');
+      assert.ok(fs.existsSync(path.join(cache, 'pkg-fresh')), '刚写入的缓存不能误清');
+    } finally {
+      cfgMod.config.OUTPUT_DIR = saved.O; cfgMod.config.CACHE_DIR = saved.C; cfgMod.config.LOG_DIR = saved.L;
+      try { fs.rmSync(root, { recursive: true, force: true }); } catch { /* ignore */ }
+    }
+  });
+
+  test('内存保护：低内存阈值判定与当前内存读数', () => {
+    const mg = require('../src/memguard');
+    const GB = 1024 * 1024 * 1024;
+    assert.strictEqual(mg.lowMemoryInfo({ totalBytes: 8 * GB, availableBytes: 4 * GB }).low, false);
+    assert.strictEqual(mg.lowMemoryInfo({ totalBytes: 8 * GB, availableBytes: 300 * 1024 * 1024 }).low, true, '可用 < 384 MB 算低内存');
+    assert.strictEqual(mg.lowMemoryInfo({ totalBytes: 2 * GB, availableBytes: 500 * 1024 * 1024 }).low, false, '低总内存但可用比例够');
+    assert.strictEqual(mg.lowMemoryInfo({ totalBytes: 2 * GB, availableBytes: 200 * 1024 * 1024 }).low, true);
+    assert.strictEqual(mg.lowMemoryInfo({ totalBytes: 8 * GB, availableBytes: 0.5 * GB }).low, true, '可用比例 < 8% 算低内存');
+    assert.strictEqual(mg.lowMemoryInfo({ totalBytes: 8 * GB, availableBytes: 1 * GB }).low, false);
+    assert.strictEqual(mg.lowMemoryInfo({ totalBytes: 0, availableBytes: 0 }).low, false);
+    const cur = mg.readMemory();
+    assert.ok(typeof cur.totalBytes === 'number' && typeof cur.availableBytes === 'number');
+  });
+
+  test('失败原因分类：常见报错映射到用户能看懂的标题与建议', () => {
+    const { classifyError } = require('../src/errors');
+    const cases = [
+      ['HTTP 401 Unauthorized', 'auth'],
+      ['未登录，请先登录 Steam', 'auth'],
+      ['ENOSPC: no space left on device', 'storage'],
+      ['资源超过 2 GiB 上限，装不下', 'container'],
+      ['Web 类型壁纸手机端无法渲染', 'unsupported'],
+      ['FFmpeg 转码失败', 'transcode'],
+      ['read ECONNRESET', 'network'],
+      ['MP4 容器自检未通过：moov 缺失', 'corrupt'],
+      ['用户已取消下载', 'cancelled'],
+      ['PRECHECK_FAILED', 'corrupt'],
+      ['Something odd happened', 'unknown'],
+    ];
+    for (const [msg, cat] of cases) {
+      const r = classifyError(new Error(msg));
+      assert.ok(r && r.title && r.hint, `分类结果必须带标题与建议：${msg}`);
+      assert.strictEqual(r.category, cat, `「${msg}」应归为 ${cat}，实际 ${r.category}`);
+    }
+    assert.strictEqual(classifyError(''), null);
+    assert.strictEqual(classifyError(null), null);
+  });
+
+  test('转码优化参数：CRF 随分辨率微调、默认保留音轨、单帧兜底静音', () => {
+    assert.strictEqual(videoUtil.crfForLongEdge(1280), 21);
+    assert.strictEqual(videoUtil.crfForLongEdge(1920), 21);
+    assert.strictEqual(videoUtil.crfForLongEdge(2560), 22);
+    assert.strictEqual(videoUtil.crfForLongEdge(3840), 23);
+    assert.deepStrictEqual(videoUtil.audioArgsFor({ keepAudio: true, hasAudio: true }), ['-c:a', 'aac', '-b:a', '160k', '-ac', '2']);
+    assert.deepStrictEqual(videoUtil.audioArgsFor({ keepAudio: true, hasAudio: false }), ['-an']);
+    assert.deepStrictEqual(videoUtil.audioArgsFor({ keepAudio: true, hasAudio: true, frameOnly: true }), ['-an']);
+    assert.deepStrictEqual(videoUtil.audioArgsFor({}), ['-an']);
+  });
+
   // ---------------- HTTP 路由与守卫（真起一个监听 0 端口的服务） ----------------
   // 之前 server.js 只有 6% 行覆盖：鉴权、415、413、403 这些「只有服务端能拦」的分支
   // 全靠人眼看代码。这里用真实请求打一遍，改动一破就会红。
@@ -7886,6 +8103,126 @@ test('saveToken replace：换账号不继承旧账号名', () => {
           steamjs.createPasswordSession = origCreate;
           steamjs.finishSession = origFinish;
           steamjs.readToken = origRead;
+        }
+      });
+
+      await testAsync('HTTP：成品库工具箱（预检/修复/提取/解包/替换/导入）与存储清理路由', async () => {
+        const cfgMod = require('../src/config');
+        const rt = require('../src/rusttex');
+        const base = tmp('http-toolbox');
+        const out = path.join(base, 'out');
+        const cache = path.join(base, 'cache');
+        const logs = path.join(base, 'logs');
+        fs.mkdirSync(out); fs.mkdirSync(cache); fs.mkdirSync(logs);
+        const src = path.join(base, 'src'); fs.mkdirSync(src);
+        const PNG = Buffer.from('89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c6360000000020001e221bc330000000049454e44ae426082', 'hex');
+        fs.writeFileSync(path.join(src, 'project.json'), JSON.stringify({ type: 'scene', file: 'scene.json', title: 'HTTP 工具箱' }));
+        fs.writeFileSync(path.join(src, 'scene.json'), '{"objects":[]}');
+        fs.writeFileSync(path.join(src, 'preview.png'), PNG);
+        rt.pkgPack(src, path.join(out, 'http-sample.mpkg'), { magic: pkgformat.MAGIC_PC });
+        const saved = { O: cfgMod.config.OUTPUT_DIR, C: cfgMod.config.CACHE_DIR, L: cfgMod.config.LOG_DIR };
+        cfgMod.config.OUTPUT_DIR = out; cfgMod.config.CACHE_DIR = cache; cfgMod.config.LOG_DIR = logs;
+        const post = (p, body) => req(p, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+        }, UI_TOKEN);
+        try {
+          let r = await post('/api/outputs/inspect', { name: 'http-sample.mpkg' });
+          let j = await r.json();
+          assert.strictEqual(r.status, 200);
+          assert.strictEqual(j.ok, true);
+          assert.strictEqual(j.inspect.ok, true);
+          assert.strictEqual(j.inspect.title, 'HTTP 工具箱');
+          assert.strictEqual(j.inspect.source, 'local');
+          assert.strictEqual(j.inspect.magicCompatible, false);
+          assert.strictEqual(j.inspect.repairable, true);
+
+          r = await post('/api/outputs/inspect', { name: '../http-sample.mpkg' });
+          assert.strictEqual(r.status, 404, '带路径分隔符的文件名必须被拒绝');
+
+          r = await post('/api/outputs/repair', { name: 'http-sample.mpkg' });
+          j = await r.json();
+          assert.strictEqual(r.status, 200);
+          assert.strictEqual(j.changed, true);
+          assert.ok(/_fixed\.mpkg$/.test(j.name));
+          const repaired = j.name;
+
+          r = await post('/api/outputs/extract', { name: repaired, which: 'preview' });
+          j = await r.json();
+          assert.strictEqual(j.ok, true);
+          assert.ok(fs.existsSync(path.join(out, j.file)), '提取文件应落到成品库');
+          assert.strictEqual(Buffer.compare(fs.readFileSync(path.join(out, j.file)), PNG), 0);
+
+          r = await post('/api/outputs/unpack', { name: repaired });
+          j = await r.json();
+          assert.strictEqual(j.ok, true);
+          assert.ok(fs.existsSync(path.join(out, j.dir, 'scene.json')));
+
+          // 替换媒体：只接受暂存目录里的文件，完成后删除暂存副本
+          const stageDir = path.join(cache, 'import', 'req-1');
+          fs.mkdirSync(stageDir, { recursive: true });
+          const stagedPreview = path.join(stageDir, 'preview.png');
+          const png2 = Buffer.concat([PNG, Buffer.from('http-replace')]);
+          fs.writeFileSync(stagedPreview, png2);
+          r = await post('/api/outputs/replace', { name: repaired, entry: 'preview.png', path: stagedPreview });
+          j = await r.json();
+          assert.strictEqual(r.status, 200, JSON.stringify(j));
+          assert.strictEqual(j.ok, true);
+          assert.strictEqual(j.inspect.preview.size, png2.length);
+          assert.ok(!fs.existsSync(stagedPreview), '替换完成后应清理导入暂存文件');
+          assert.ok(!fs.existsSync(stageDir), '空暂存子目录应顺手删除');
+
+          // 暂存目录外的路径（比如成品库原文件）不能拿来替换
+          r = await post('/api/outputs/replace', { name: repaired, entry: 'preview.png', path: path.join(out, 'http-sample.mpkg') });
+          assert.strictEqual(r.status, 400, '替换来源必须在暂存目录内');
+
+          // 导入：暂存文件复制进成品库并清理暂存
+          const importDir = path.join(cache, 'import', 'req-2');
+          fs.mkdirSync(importDir, { recursive: true });
+          const stagedImport = path.join(importDir, 'http-imported.mpkg');
+          fs.copyFileSync(path.join(out, repaired), stagedImport);
+          r = await post('/api/outputs/import', { path: stagedImport, filename: 'http-imported.mpkg' });
+          j = await r.json();
+          assert.strictEqual(r.status, 200, JSON.stringify(j));
+          assert.strictEqual(j.ok, true);
+          assert.strictEqual(j.name, 'http-imported.mpkg');
+          assert.ok(fs.existsSync(path.join(out, 'http-imported.mpkg')));
+          assert.ok(!fs.existsSync(stagedImport), '导入完成后应清理暂存文件');
+
+          // 伪造的 .mpkg 导入必须 422 且不落盘
+          const fakeDir = path.join(cache, 'import', 'req-3');
+          fs.mkdirSync(fakeDir, { recursive: true });
+          const fakeStaged = path.join(fakeDir, 'fake.mpkg');
+          fs.writeFileSync(fakeStaged, 'this is not a container');
+          r = await post('/api/outputs/import', { path: fakeStaged, filename: 'fake.mpkg' });
+          j = await r.json();
+          assert.strictEqual(r.status, 422, JSON.stringify(j));
+          assert.match(j.error || '', /不是有效的 MPKG/);
+          assert.ok(!fs.existsSync(path.join(out, 'fake.mpkg')), '坏包不能留在成品库');
+          assert.ok(!fs.existsSync(fakeStaged), '失败的导入也要清理暂存文件');
+
+          // 存储汇总与清理接口
+          r = await req('/api/storage?days=30', {}, UI_TOKEN);
+          j = await r.json();
+          assert.strictEqual(r.status, 200);
+          assert.strictEqual(j.ok, true);
+          assert.strictEqual(typeof j.outputCount, 'number');
+          assert.ok(Array.isArray(j.duplicateGroups));
+          assert.strictEqual(typeof j.cacheBytes, 'number');
+
+          r = await post('/api/storage/clean', { targets: [] });
+          assert.strictEqual(r.status, 400, '空清理目标要报 400');
+          r = await post('/api/storage/clean', { targets: ['duplicates'] });
+          j = await r.json();
+          assert.strictEqual(r.status, 200);
+          assert.strictEqual(j.ok, true);
+
+          r = await req('/api/activity', {}, UI_TOKEN);
+          j = await r.json();
+          assert.strictEqual(j.ok, true);
+          assert.strictEqual(typeof j.toolbox, 'boolean', '/api/activity 要报告工具箱是否占用');
+        } finally {
+          cfgMod.config.OUTPUT_DIR = saved.O; cfgMod.config.CACHE_DIR = saved.C; cfgMod.config.LOG_DIR = saved.L;
+          try { fs.rmSync(base, { recursive: true, force: true }); } catch { /* ignore */ }
         }
       });
 

@@ -413,6 +413,64 @@ function noUi(res) {
   });
 }
 
+/** 成品库工具箱：只允许输出目录里的 .mpkg / .zip 文件名（拒绝任何路径分隔符） */
+function outputFileByName(raw, { mpkgOnly = false } = {}) {
+  const rawName = String(raw == null ? '' : raw);
+  if (!rawName || rawName !== path.basename(rawName) || /[\\/\0]/.test(rawName) || rawName === '.' || rawName === '..') return null;
+  const lower = rawName.toLowerCase();
+  if (mpkgOnly ? !lower.endsWith('.mpkg') : (!lower.endsWith('.mpkg') && !lower.endsWith('.zip'))) return null;
+  const full = path.resolve(config.OUTPUT_DIR, rawName);
+  if (path.dirname(full) !== path.resolve(config.OUTPUT_DIR)) return null;
+  try {
+    if (!fs.statSync(full).isFile()) return null;
+  } catch { return null; }
+  return { name: rawName, full };
+}
+
+/** 工具箱的重活（解包/修复/重打包/导入）按顺序执行，避免两个大复制同时把手机 I/O 打满 */
+let toolboxChain = Promise.resolve();
+let toolboxActive = 0;
+function runToolboxTask(fn) {
+  const run = async () => {
+    toolboxActive++;
+    try { return await fn(); } finally { toolboxActive = Math.max(0, toolboxActive - 1); }
+  };
+  const p = toolboxChain.then(run, run);
+  toolboxChain = p.catch(() => {});
+  return p;
+}
+
+/** 系统文件选择器选中的文件先由安卓壳拷到 .cache/import，服务端只接受这个暂存目录里的文件 */
+function resolveStagedInput(rawPath, allowedExts) {
+  const raw = String(rawPath == null ? '' : rawPath).trim();
+  if (!raw) return null;
+  const stage = path.resolve(config.CACHE_DIR, 'import');
+  let realStage, realFile;
+  try { realStage = fs.realpathSync(stage); } catch { return null; }
+  try {
+    const norm = path.resolve(raw);
+    realFile = fs.realpathSync(norm);
+    // 允许暂存根目录或安卓壳为单次选择建的一层子目录（<stage>/<uuid>/<原文件名>）
+    if (realFile !== realStage && !realFile.startsWith(realStage + path.sep)) return null;
+    if (!fs.statSync(realFile).isFile()) return null;
+    if (path.relative(realStage, realFile).split(path.sep).length > 2) return null;
+  } catch { return null; }
+  const lower = realFile.toLowerCase();
+  if (allowedExts && !allowedExts.some((e) => lower.endsWith(e))) return null;
+  return realFile;
+}
+
+/** 删除暂存文件，并顺手移除安卓壳建的空子目录（不动暂存根目录） */
+async function removeStagedFile(staged) {
+  try { await fs.promises.unlink(staged); } catch { /* ignore */ }
+  let dir = path.dirname(staged);
+  const stage = path.resolve(config.CACHE_DIR, 'import');
+  while (dir !== stage && dir.startsWith(stage + path.sep)) {
+    try { await fs.promises.rmdir(dir); } catch { break; }
+    dir = path.dirname(dir);
+  }
+}
+
 /** 登录 / 换账号后重新取一次社区站登录态（旧 cookie 属于旧账号，必须作废） */
 function refreshWebLogin() {
   try {
@@ -465,11 +523,13 @@ const server = http.createServer(async (req, res) => {
       const updateChecking = activeUpdateChecks > 0;
       let near = { sending: false, receiving: false, station: false, armed: false, active: false };
       try { near = nearShare().activeActivity(); } catch { /* 附近分享模块异常不影响保活判定 */ }
-      const dataSync = activeJobs > 0 || cdnRunning || updateChecking;
+      const toolboxRunning = toolboxActive > 0;
+      const dataSync = activeJobs > 0 || cdnRunning || updateChecking || toolboxRunning;
       return json(res, 200, {
         ok: true,
-        active: dataSync || near.active,
+        active: dataSync || near.active || toolboxRunning,
         dataSync,
+        toolbox: toolboxRunning,
         jobs: {
           active: activeJobs,
           running: st ? Number(st.running) || 0 : 0,
@@ -1419,6 +1479,116 @@ const server = http.createServer(async (req, res) => {
         try { near.forgetReceived(deleted); } catch { /* 元数据清理失败不影响删除结果 */ }
       }
       return json(res, failed.length ? 207 : 200, { ok: failed.length === 0, deleted, failed });
+    }
+    // ---- 成品库工具箱：预检 / 元数据 / 修复 / 提取 / 解包 / 替换重打包 / 系统导入 ----
+    if (pn === '/api/outputs/inspect' && req.method === 'POST') {
+      ensureDirs();
+      const body = await readJsonBody(req);
+      const f = outputFileByName(body.name, { mpkgOnly: false });
+      if (!f) return json(res, 404, { error: '成品不存在或文件名不合法' });
+      const mpkgtool = require('./mpkgtool');
+      const inspect = await mpkgtool.inspectOutput(f.full);
+      // 关联工坊 ID / 收到来源（供详情页显示「来自创意工坊 / 附近分享 / 本机」）
+      let itemId = '';
+      let typeHint = '';
+      try {
+        const oi = outputInfo();
+        const st = await fs.promises.stat(f.full);
+        const info = await oi.describeOutput(f.full, f.name, { size: st.size, mtime: st.mtimeMs }, oi.loadJobOutputMap());
+        itemId = info.itemId || '';
+        typeHint = info.type || '';
+      } catch { /* ignore */ }
+      if (!itemId) {
+        try { itemId = outputInfo().parseOutputName(f.name).itemId || ''; } catch { /* ignore */ }
+      }
+      let nearMeta = null;
+      try { nearMeta = nearShare().getReceivedMeta()[f.name] || null; } catch { /* ignore */ }
+      if (inspect.type === 'unknown' && typeHint) inspect.type = typeHint;
+      if (!inspect.title) inspect.title = f.name.replace(/\.(mpkg|zip)$/i, '');
+      inspect.itemId = itemId;
+      inspect.fromNear = !!(nearMeta && nearMeta.fromNear);
+      inspect.receivedAt = (nearMeta && nearMeta.receivedAt) || 0;
+      inspect.source = inspect.fromNear ? 'near' : (itemId ? 'workshop' : 'local');
+      return json(res, 200, { ok: true, inspect });
+    }
+    if (pn === '/api/outputs/repair' && req.method === 'POST') {
+      ensureDirs();
+      const body = await readJsonBody(req);
+      const f = outputFileByName(body.name, { mpkgOnly: true });
+      if (!f) return json(res, 404, { error: 'MPKG 不存在或文件名不合法' });
+      const mpkgtool = require('./mpkgtool');
+      const r = await runToolboxTask(() => mpkgtool.repairMpkg(f.full, config.OUTPUT_DIR));
+      return json(res, 200, r);
+    }
+    if (pn === '/api/outputs/extract' && req.method === 'POST') {
+      ensureDirs();
+      const body = await readJsonBody(req);
+      const f = outputFileByName(body.name, { mpkgOnly: true });
+      if (!f) return json(res, 404, { error: 'MPKG 不存在或文件名不合法' });
+      const mpkgtool = require('./mpkgtool');
+      let r;
+      if (body.which === 'preview' || body.which === 'video') {
+        r = await runToolboxTask(() => mpkgtool.extractMain(f.full, body.which, config.OUTPUT_DIR));
+      } else {
+        if (typeof body.entry !== 'string' || !body.entry) return json(res, 400, { error: '缺少要提取的条目路径' });
+        r = await runToolboxTask(() => mpkgtool.extractEntry(f.full, body.entry, config.OUTPUT_DIR));
+      }
+      return json(res, 200, { ok: true, ...r, message: `已提取到成品库：${r.file}` });
+    }
+    if (pn === '/api/outputs/unpack' && req.method === 'POST') {
+      ensureDirs();
+      const body = await readJsonBody(req);
+      const f = outputFileByName(body.name, { mpkgOnly: true });
+      if (!f) return json(res, 404, { error: 'MPKG 不存在或文件名不合法' });
+      const mpkgtool = require('./mpkgtool');
+      const r = await runToolboxTask(() => mpkgtool.unpackMpkg(f.full, config.OUTPUT_DIR));
+      return json(res, 200, { ok: true, ...r, message: `已解包到成品目录下的 ${r.dir}（${r.entries} 个文件）` });
+    }
+    if (pn === '/api/outputs/replace' && req.method === 'POST') {
+      ensureDirs();
+      const body = await readJsonBody(req);
+      const f = outputFileByName(body.name, { mpkgOnly: true });
+      if (!f) return json(res, 404, { error: 'MPKG 不存在或文件名不合法' });
+      if (typeof body.entry !== 'string' || !body.entry) return json(res, 400, { error: '缺少要替换的条目路径' });
+      const staged = resolveStagedInput(body.path, ['.mp4', '.m4v', '.webm', '.mov', '.mkv', '.jpg', '.jpeg', '.png', '.gif', '.webp', '.mp3', '.wav', '.ogg', '.flac', '.aac', '.m4a', '.opus', '.tex']);
+      if (!staged) return json(res, 400, { error: '替换文件无效（需要重新选择文件）' });
+      const mpkgtool = require('./mpkgtool');
+      let r;
+      try {
+        r = await runToolboxTask(() => mpkgtool.replaceMedia(f.full, body.entry, staged, config.OUTPUT_DIR));
+      } finally {
+        // 先清暂存副本再回响应，避免客户端刚拿到结果时暂存文件还在
+        await removeStagedFile(staged);
+      }
+      return json(res, 200, { ok: true, ...r });
+    }
+    if (pn === '/api/outputs/import' && req.method === 'POST') {
+      ensureDirs();
+      const body = await readJsonBody(req);
+      const staged = resolveStagedInput(body.path, ['.mpkg']);
+      if (!staged) return json(res, 400, { error: '导入文件无效（只支持系统选择器选中的 .mpkg）' });
+      const mpkgtool = require('./mpkgtool');
+      let r;
+      try {
+        r = await runToolboxTask(() => mpkgtool.importMpkg(staged, config.OUTPUT_DIR, { name: body.filename || path.basename(staged) }));
+      } finally {
+        await removeStagedFile(staged);
+      }
+      return json(res, 200, { ok: true, ...r });
+    }
+    // ---- 存储与缓存清理 ----
+    if (pn === '/api/storage' && req.method === 'GET') {
+      ensureDirs();
+      const storage = require('./storage');
+      const summary = await storage.storageSummary({ olderThanDays: u.searchParams.get('days') });
+      return json(res, 200, summary);
+    }
+    if (pn === '/api/storage/clean' && req.method === 'POST') {
+      ensureDirs();
+      const body = await readJsonBody(req);
+      const storage = require('./storage');
+      const r = await runToolboxTask(() => storage.cleanStorage(body));
+      return json(res, 200, r);
     }
     // ---- 附近分享（应用内二维码扫码直传） ----
     if (pn === '/api/near/network' && req.method === 'GET') {

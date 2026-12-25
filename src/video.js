@@ -218,8 +218,9 @@ function probeVideoMeta(ffmpeg, file, opts = {}) {
   }
   const dims = parseVideoDims(text);
   const durationSec = parseVideoDurationSec(text);
-  if (!dims) return durationSec ? { width: 0, height: 0, durationSec } : null;
-  return { width: dims.width, height: dims.height, durationSec };
+  const hasAudio = /Stream #\d+:\d+[^\n]*Audio:/i.test(text);
+  if (!dims) return (durationSec || hasAudio) ? { width: 0, height: 0, durationSec, hasAudio } : null;
+  return { width: dims.width, height: dims.height, durationSec, hasAudio };
 }
 
 /**
@@ -260,7 +261,15 @@ function scaleFilter(width, height, target) {
     : `scale=${target}:-2:flags=lanczos`;
 }
 
-function encoderArgs(ffmpeg, kbps) {
+/** CRF 按输出分辨率微调：低分辨率档给更高质量，4K 档略收一点控制体积 */
+function crfForLongEdge(edge) {
+  const n = Number(edge) || 0;
+  if (n <= 1920) return 21;
+  if (n <= 2560) return 22;
+  return 23;
+}
+
+function encoderArgs(ffmpeg, kbps, opts = {}) {
   const k = Math.max(1000, Math.round(Number(kbps) || VIDEO_TARGETS.smooth.kbps));
   if (isAndroidRuntime(ffmpeg)) {
     // Android 预编译 ffmpeg 走 MediaCodec 硬件 H.264 编码，不依赖 libx264/GPL。
@@ -268,17 +277,25 @@ function encoderArgs(ffmpeg, kbps) {
     return ['-c:v', 'h264_mediacodec', '-b:v', `${k}k`, '-pix_fmt', 'yuv420p'];
   }
   // 桌面端用 CRF 控质量，maxrate 只是防高频画面（雨帘/粒子）码率暴涨的上限
-  return ['-c:v', 'libx264', '-profile:v', 'baseline', '-pix_fmt', 'yuv420p', '-preset', 'medium', '-crf', '23', '-maxrate', `${k}k`, '-bufsize', `${k * 4}k`];
+  const crf = crfForLongEdge(opts.target);
+  return ['-c:v', 'libx264', '-profile:v', 'baseline', '-pix_fmt', 'yuv420p', '-preset', 'medium', '-crf', String(crf), '-maxrate', `${k}k`, '-bufsize', `${k * 4}k`];
+}
+
+function audioArgsFor(opts = {}) {
+  // frameOnly 单帧兜底不需要音轨；其余情况只要有音轨且未明确要求剥离，就转成 AAC 保留
+  if (opts.frameOnly || !opts.keepAudio || opts.hasAudio === false) return ['-an'];
+  return ['-c:a', 'aac', '-b:a', '160k', '-ac', '2'];
 }
 
 function runTranscode(ffmpeg, src, dst, width, height, target, opts = {}) {
+  const kbps = opts.kbps ? Math.min(opts.kbps, bitrateForLongEdge(target) || Infinity) : bitrateForLongEdge(target);
   execFileSync(ffmpeg, [
     ...INPUT_GUARD,
     '-y', '-loglevel', 'error',
     '-i', src,
-    '-an',
+    ...audioArgsFor(opts),
     '-vf', scaleFilter(width, height, target),
-    ...encoderArgs(ffmpeg, opts.kbps ? Math.min(opts.kbps, bitrateForLongEdge(target) || Infinity) : bitrateForLongEdge(target)),
+    ...encoderArgs(ffmpeg, kbps, { target }),
     // frameOnly：码流被截断/解不开时的兜底，只取一帧编成 H.264（图层还在，但不再动）
     ...(opts.frameOnly ? ['-frames:v', '1'] : []),
     '-movflags', '+faststart',
@@ -414,8 +431,9 @@ function transcodeProjectVideo(projectDir, preset, opts = {}) {
     : 0;
 
   if (!target && !overBudget) {
-    onLog(`  视频 ${rel} ${dims.width}x${dims.height}，当前画质档位无需降分辨率`);
-    return { changed: false, warnings };
+    onLog(`  视频 ${rel} ${dims.width}x${dims.height}，当前画质档位无需降分辨率`
+      + (meta.hasAudio ? '，自带音轨保持不变' : ''));
+    return { changed: false, warnings, keptAudio: !!meta.hasAudio };
   }
   if (overBudget) {
     // 码率被预算压得很低时，分辨率也要跟着降：4K 塞 8 Mbps 的观感远不如 1080p，
@@ -441,9 +459,16 @@ function transcodeProjectVideo(projectDir, preset, opts = {}) {
     let lastErr = null;
     for (const t of retryTargets) {
       try {
-        res = runTranscode(ffmpeg, src, tmp, dims.width, dims.height, t,
+        // 视频类型默认保留自带音轨（手机端支持视频音轨；是否静音由用户在壁纸引擎里控制）：
+        // 以前重编码固定 -an，导致同一个视频在「原尺寸」有声音、降分辨率后突然没声音。
+        const keepAudio = meta.hasAudio && opts.stripVideoAudio !== true;
+        res = runTranscode(ffmpeg, src, tmp, dims.width, dims.height, t, {
+          ...opts,
+          keepAudio,
+          hasAudio: !!meta.hasAudio,
           // 超预算重压通常比常规转码慢得多（长视频 + 硬件编码），给 30 分钟
-          sizeKbps ? { ...opts, kbps: sizeKbps, timeoutMs: 30 * 60 * 1000 } : opts);
+          ...(sizeKbps ? { kbps: sizeKbps, timeoutMs: 30 * 60 * 1000 } : {}),
+        });
         break;
       } catch (e) {
         lastErr = e;
@@ -467,20 +492,23 @@ function transcodeProjectVideo(projectDir, preset, opts = {}) {
     }
     if (fs.existsSync(tmp)) fs.rmSync(tmp, { force: true });
     const outSize = (() => { try { return fs.statSync(path.resolve(projectDir, outRel)).size; } catch { return 0; } })();
+    const audioNote = meta.hasAudio
+      ? (opts.stripVideoAudio === true ? '，音轨已按要求移除' : '，音轨保留（AAC）')
+      : '';
     onLog(`  视频 ${rel} ${dims.width}x${dims.height} -> ${res.width}x${res.height}`
       + `${outSize && srcSize ? `，${(srcSize / 1048576).toFixed(0)} MB -> ${(outSize / 1048576).toFixed(0)} MB` : ''}`
-      + `（${isAndroidRuntime(ffmpeg) ? 'MediaCodec' : 'libx264'}）`);
+      + `（${isAndroidRuntime(ffmpeg) ? 'MediaCodec' : 'libx264'}${audioNote}）`);
     if (outSize > budget) {
       // 已经压过了还超：直接说清楚是「这条素材太长」，不要让用户去猜
       warnings.push(`转码后仍有 ${(outSize / 1073741824).toFixed(2)} GB，超过容器上限：`
         + '这条视频太长，打包会失败。建议换更短的视频，或把画质档位调低后再试');
     }
-    return { changed: true, warnings, from: dims, to: res, file: outRel };
+    return { changed: true, warnings, from: dims, to: res, file: outRel, keptAudio: !!(meta.hasAudio && opts.stripVideoAudio !== true) };
   } catch (e) {
     try { fs.rmSync(tmp, { force: true }); } catch { /* ignore */ }
     const msg = String((e && e.message) || e).split('\n')[0];
     warnings.push(`视频转码失败，原样保留: ${rel}（${msg}）`);
-    return { changed: false, warnings };
+    return { changed: false, warnings, keptAudio: !!meta.hasAudio };
   }
 }
 
@@ -496,6 +524,8 @@ module.exports = {
   videoPresetId,
   videoTarget,
   bitrateForLongEdge,
+  crfForLongEdge,
+  audioArgsFor,
   recommendPresetForScreen,
   resolveVideoPreset,
   targetLongEdge,

@@ -3,16 +3,23 @@ package com.wempkg.app;
 import android.content.ActivityNotFoundException;
 import androidx.activity.ComponentActivity;
 import android.content.Intent;
+import android.database.Cursor;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Environment;
 import android.provider.DocumentsContract;
+import android.provider.OpenableColumns;
 import android.provider.Settings;
 import android.view.View;
 import android.widget.TextView;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.util.UUID;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
@@ -29,6 +36,10 @@ public class MainActivity extends ComponentActivity {
     private static final int PING_OK = 1;
     private static final int PING_OCCUPIED = 2;
     private static final int REQ_PICK_TREE = 7001;
+    private static final int REQ_PICK_MPKG = 7002;
+    private static final int REQ_PICK_REPLACE = 7003;
+    private static final long MAX_STAGED_BYTES = 3L * 1024 * 1024 * 1024;
+    private String pendingReplaceEntry = null;
     private static final String TAG = "wempkg";
 
     /** Compose 界面容器（GlassHost 创建后挂到 R.id.root 上） */
@@ -166,6 +177,24 @@ public class MainActivity extends ComponentActivity {
             @Override public void pickFolder() {
                 runOnUiThread(new Runnable() {
                     @Override public void run() { openTreePicker(); }
+                });
+            }
+
+            @Override public void pickMpkgFile() {
+                runOnUiThread(new Runnable() {
+                    @Override public void run() {
+                        pendingReplaceEntry = null;
+                        openFilePicker(REQ_PICK_MPKG);
+                    }
+                });
+            }
+
+            @Override public void pickReplacementFile(final String entry) {
+                runOnUiThread(new Runnable() {
+                    @Override public void run() {
+                        pendingReplaceEntry = entry;
+                        openFilePicker(REQ_PICK_REPLACE);
+                    }
                 });
             }
 
@@ -457,9 +486,159 @@ public class MainActivity extends ComponentActivity {
         }
     }
 
+    /** 系统文件选择器（SAF）：选 .mpkg 导入或替换媒体时用，选完拷到 Node 暂存目录再回传界面 */
+    private void openFilePicker(int req) {
+        try {
+            Intent it = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            it.addCategory(Intent.CATEGORY_OPENABLE);
+            it.setType("*/*");
+            it.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            startActivityForResult(it, req);
+        } catch (Exception e) {
+            notifyPick(req, req == REQ_PICK_REPLACE ? pendingReplaceEntry : null, null,
+                    uiText("打不开系统文件选择器：", "Cannot open system file picker: ") + e.getMessage());
+            pendingReplaceEntry = null;
+        }
+    }
+
+    private void notifyPick(int req, final String entry, final String path, final String error) {
+        final String e = error == null ? null : error;
+        runOnUiThread(new Runnable() {
+            @Override public void run() {
+                if (req == REQ_PICK_REPLACE) {
+                    com.wempkg.app.ui.Native.notifyReplacePick(entry == null ? "" : entry, path, e);
+                } else {
+                    com.wempkg.app.ui.Native.notifyMpkgImport(path, e);
+                }
+            }
+        });
+    }
+
+    private String queryDisplayName(Uri uri) {
+        Cursor c = null;
+        try {
+            c = getContentResolver().query(uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null);
+            if (c != null && c.moveToFirst()) {
+                int idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                if (idx >= 0) {
+                    String n = c.getString(idx);
+                    if (n != null && !n.trim().isEmpty()) return n.trim();
+                }
+            }
+        } catch (Exception ignored) { } finally {
+            if (c != null) try { c.close(); } catch (Exception ignored) { }
+        }
+        String last = uri.getLastPathSegment();
+        return last == null ? "" : last;
+    }
+
+    private static String safeFileName(String raw) {
+        String n = raw == null ? "" : raw.trim();
+        int slash = Math.max(n.lastIndexOf('/'), n.lastIndexOf('\\'));
+        if (slash >= 0) n = n.substring(slash + 1);
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < n.length() && sb.length() < 180; i++) {
+            char ch = n.charAt(i);
+            if (ch < 32 || ch == 127 || ch == '/' || ch == '\\' || ch == ':' || ch == '*' || ch == '?' || ch == '"' || ch == '<' || ch == '>' || ch == '|') sb.append('_');
+            else sb.append(ch);
+        }
+        String out = sb.toString().trim();
+        while (out.startsWith(".")) out = out.substring(1);
+        return out;
+    }
+
+    private static String extLower(String name) {
+        int dot = name.lastIndexOf('.');
+        return dot < 0 ? "" : name.substring(dot + 1).toLowerCase(java.util.Locale.US);
+    }
+
+    /**
+     * 把系统选择器返回的 content:// 拷到 Node 工程的 .cache/import/<uuid>/<原文件名>。
+     * 服务端只接受该暂存目录里的文件，处理完会删除暂存副本。
+     */
+    private File stagePickedFile(final Uri uri, final String displayName, final String replaceEntry) throws IOException {
+        String name = safeFileName(displayName);
+        if (name.isEmpty()) name = "picked";
+        boolean importingPkg = replaceEntry == null;
+        if (importingPkg) {
+            if (!name.toLowerCase(java.util.Locale.US).endsWith(".mpkg")) {
+                throw new IOException(uiText("请选择 .mpkg 文件", "Please choose an .mpkg file"));
+            }
+            if (!name.endsWith(".mpkg")) name = name.substring(0, name.length() - 5) + ".mpkg";
+        } else {
+            String want = extLower(replaceEntry);
+            String got = extLower(name);
+            boolean ok = !want.isEmpty() && (got.equals(want) || (want.equals("jpg") && got.equals("jpeg")) || (want.equals("jpeg") && got.equals("jpg")));
+            if (!ok) {
+                throw new IOException(uiText("替换文件必须与目标条目同格式（." + want + "）", "Replacement must have the same extension (." + want + ")"));
+            }
+            if (!name.endsWith("." + got)) name = name.substring(0, name.length() - got.length()) + got;
+        }
+        File importRoot = new File(NodeRunner.projectDir(this), ".cache/import");
+        if (!importRoot.exists() && !importRoot.mkdirs()) throw new IOException(uiText("无法创建暂存目录", "Cannot create staging folder"));
+        File jobDir = new File(importRoot, UUID.randomUUID().toString().replace("-", ""));
+        if (!jobDir.mkdirs()) throw new IOException(uiText("无法创建暂存目录", "Cannot create staging folder"));
+        File dest = new File(jobDir, name);
+        InputStream in = null;
+        OutputStream out = null;
+        boolean ok = false;
+        try {
+            in = getContentResolver().openInputStream(uri);
+            if (in == null) throw new IOException(uiText("读取所选文件失败", "Cannot read the selected file"));
+            long usable = jobDir.getUsableSpace();
+            if (usable > 0 && usable < 64L * 1024 * 1024) throw new IOException(uiText("存储空间不足（至少留 64 MB）", "Not enough free space (keep at least 64 MB)"));
+            out = new FileOutputStream(dest);
+            byte[] buf = new byte[256 * 1024];
+            long total = 0;
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                total += n;
+                if (total > MAX_STAGED_BYTES) throw new IOException(uiText("文件超过 3 GB 上限", "File exceeds the 3 GB limit"));
+                if (usable > 0 && total + 64L * 1024 * 1024 > usable) throw new IOException(uiText("存储空间不足", "Not enough free space"));
+                out.write(buf, 0, n);
+            }
+            out.flush();
+            try { ((FileOutputStream) out).getFD().sync(); } catch (Exception ignored) { }
+            ok = true;
+            return dest;
+        } finally {
+            if (in != null) try { in.close(); } catch (Exception ignored) { }
+            if (out != null) try { out.close(); } catch (Exception ignored) { }
+            if (!ok) deleteRecursive(jobDir);
+        }
+    }
+
+    private static void deleteRecursive(File f) {
+        if (f == null || !f.exists()) return;
+        File[] kids = f.listFiles();
+        if (kids != null) for (File k : kids) deleteRecursive(k);
+        try { f.delete(); } catch (Exception ignored) { }
+    }
+
     @Override
     protected void onActivityResult(int req, int result, Intent data) {
         super.onActivityResult(req, result, data);
+        if (req == REQ_PICK_MPKG || req == REQ_PICK_REPLACE) {
+            final String entry = req == REQ_PICK_REPLACE ? pendingReplaceEntry : null;
+            pendingReplaceEntry = null;
+            if (result != RESULT_OK || data == null || data.getData() == null) {
+                notifyPick(req, entry, null, null);
+                return;
+            }
+            final Uri uri = data.getData();
+            final String display = queryDisplayName(uri);
+            new Thread(new Runnable() {
+                @Override public void run() {
+                    try {
+                        File staged = stagePickedFile(uri, display, entry);
+                        notifyPick(req, entry, staged.getAbsolutePath(), null);
+                    } catch (Exception e) {
+                        notifyPick(req, entry, null, e.getMessage() == null ? uiText("拷贝文件失败", "Failed to copy file") : e.getMessage());
+                    }
+                }
+            }, "wempkg-pick-copy").start();
+            return;
+        }
         if (req != REQ_PICK_TREE) return;
         if (result != RESULT_OK || data == null || data.getData() == null) return;
         Uri tree = data.getData();

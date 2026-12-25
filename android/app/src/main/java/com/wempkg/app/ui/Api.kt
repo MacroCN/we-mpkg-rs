@@ -69,6 +69,8 @@ object Api {
         // 工坊列表后端最多等 25s 再回 504；客户端留 5s 余量，避免先超时看不到后端提示
         path.startsWith("/api/browse") -> 30000
         path.startsWith("/api/play/") || path.startsWith("/api/item") -> 120000
+        // 成品库工具箱（修复/解包/替换重打包/导入）和存储清理要复制大文件，按附近分享同级留 120s
+        path.startsWith("/api/outputs/") || path.startsWith("/api/storage") -> 120000
         // 附近分享：发送端要先算大文件 SHA-256，探测/开始接收要连对端局域网 HTTPS，留足超时
         path.startsWith("/api/near/") -> 120000
         else -> 25000
@@ -275,6 +277,15 @@ data class Job(
     val packTotal: Int = 0,
     /** 工坊条目 id；旧任务可能为空 */
     val itemId: String = "",
+    /** 服务端失败分类：title/hint 可直接展示，category 用于图标/重试判断 */
+    val errorInfo: ErrorInfo? = null,
+)
+
+data class ErrorInfo(
+    val category: String = "",
+    val title: String = "",
+    val hint: String = "",
+    val retryable: Boolean = false,
 )
 
 fun JSONObject.toJob(): Job {
@@ -300,5 +311,13 @@ fun JSONObject.toJob(): Job {
         packDone = p?.intOf("packDone") ?: 0,
         packTotal = p?.intOf("packTotal") ?: 0,
         itemId = str("itemId"),
+        errorInfo = optJSONObject("errorInfo")?.let {
+            ErrorInfo(
+                category = it.str("category"),
+                title = it.str("title"),
+                hint = it.str("hint"),
+                retryable = it.optBoolean("retryable", false),
+            )
+        },
     )
 }

@@ -25,6 +25,7 @@ const { config, ensureDirs, tempDir } = require('./config');
 const activeMarker = require('./active-marker');
 const { relPath, walkFiles } = require('./fsutil');
 const fsutil = require('./fsutil');
+const memguard = require('./memguard');
 
 const VIDEO_EXT = new Set(['.mp4', '.webm', '.avi', '.wmv', '.mkv', '.mov', '.m4v']);
 const SCENE_PKG = 'scene.pkg';
@@ -689,6 +690,8 @@ function convertTextures(projectDir, opts, { onLog, onProgress, textureTotal, on
     maxRgbaBytes: opts.maxRgbaBytes,
     videoMaxWidth: opts.videoMaxWidth,
     videoPreset: opts.videoPreset,
+    preserveAudio: opts.preserveAudio === true,
+    lowMemory: opts.lowMemory === true,
     checkpoint: opts.checkpoint,
     onResource,
   });
@@ -897,6 +900,69 @@ function copyMpkgFile(inputPath, outFile) {
  * @returns {Promise<{projectDir:string, info:object|null, warnings:string[]}>}
  */
 
+/** 目录总字节数（转换前空间预检用；读不到的文件按 0 计） */
+function dirBytes(dir) {
+  let total = 0;
+  for (const f of listFiles(dir)) {
+    try { total += fs.statSync(f).size; } catch { /* ignore */ }
+  }
+  return total;
+}
+
+/**
+ * 转换前空间检查：把「纹理转完/视频重压到一半才 ENOSPC」提前到流程开头。
+ * 输出目录沿用 writeMpkg 的 300 MB 底线；工作目录按源体积估算视频转码临时文件。
+ */
+function preflightStorage(mobileDir, outDir, workDir, onLog) {
+  if (!outDir) return;
+  try { fs.mkdirSync(outDir, { recursive: true }); } catch { /* 后续写盘会报更具体的错 */ }
+  const sourceBytes = dirBytes(mobileDir);
+  const needOut = Math.max(300 * 1024 * 1024, Math.min(Math.round(sourceBytes * 0.5), 1200 * 1024 * 1024));
+  const freeOut = fsutil.freeBytes(outDir);
+  if (freeOut !== null && freeOut < needOut) {
+    const e = new Error(`存储空间不足：转换前检查输出目录只剩 ${fsutil.humanBytes(freeOut)}，至少需要 ${fsutil.humanBytes(needOut)} 余量`);
+    e.code = 'ENOSPC';
+    e.friendly = true;
+    throw e;
+  }
+  const needWork = Math.max(96 * 1024 * 1024, Math.min(sourceBytes, 1500 * 1024 * 1024));
+  const freeWork = workDir ? fsutil.freeBytes(workDir) : null;
+  if (freeWork !== null && freeWork < needWork) {
+    const e = new Error(`存储空间不足：转换临时目录只剩 ${fsutil.humanBytes(freeWork)}，处理这份资源约需 ${fsutil.humanBytes(needWork)} 余量`);
+    e.code = 'ENOSPC';
+    e.friendly = true;
+    throw e;
+  }
+  if (freeOut !== null) onLog(`  空间预检: 输出分区剩余 ${fsutil.humanBytes(freeOut)}（预计至少需 ${fsutil.humanBytes(needOut)} 余量）`);
+}
+
+/** 低内存保护：收紧单张纹理解码预算并让批量转换降到 8 张/批 */
+function applyLowMemoryGuard(opts, onLog) {
+  const mem = memguard.lowMemoryInfo();
+  if (!mem.low) return opts;
+  const cap = 96 * 1024 * 1024;
+  const requested = Number(opts.maxRgbaBytes) > 0 ? Number(opts.maxRgbaBytes) : cap;
+  const maxRgbaBytes = Math.min(requested, cap);
+  onLog(`  低内存保护: ${mem.reason}，单张纹理解码上限 ${(maxRgbaBytes / 1048576).toFixed(0)} MB，批量降到 8 张/批`);
+  return { ...opts, maxRgbaBytes, lowMemory: true };
+}
+
+/** 写盘后的成品预检：失败删除产物，避免把坏包交给壁纸引擎 */
+async function verifyPackedMpkg(outFile, onLog, onProgress) {
+  onProgress({ phase: 'verify', detail: '成品预检' });
+  const precheck = await require('./mpkgtool').inspectMpkg(outFile);
+  for (const issue of (precheck.issues || [])) onLog(`  ${issue.level === 'error' ? '✘' : '⚠'} ${issue.message}`);
+  if (!precheck.ok) {
+    const first = (precheck.issues || []).find((x) => x.level === 'error');
+    try { fs.rmSync(outFile, { force: true }); } catch { /* ignore */ }
+    const e = new Error(`打包自检未通过：${first ? first.message : '容器校验失败'}`);
+    e.code = 'PRECHECK_FAILED';
+    throw e;
+  }
+  onLog(`  成品预检: 通过（${precheck.entryCount} 个条目 · ${precheck.magic}${precheck.width ? ` · ${precheck.width}x${precheck.height}` : ''}）`);
+  return precheck;
+}
+
 /**
  * 完整流程：创意工坊条目目录 -> mpkg
  * @param {string} itemDir
@@ -941,6 +1007,8 @@ async function packFromItemDir(itemDir, opts = {}) {
   onLog(`壁纸类型: ${prepared.type}`);
 
   const warnings = [...prepared.warnings, ...validateProject(prepared.projectDir, prepared.project, prepared.type)];
+  // 转换前先确认输出目录和临时目录都有空间；别等纹理转完才在写容器时撞 ENOSPC
+  preflightStorage(prepared.projectDir, opts.outDir || config.OUTPUT_DIR, prepared.workDir, onLog);
 
   // 打包前兼容性报告：先告诉用户会不会黑屏、显存大概多少，再去动纹理
   let compat = null;
@@ -1002,10 +1070,13 @@ async function packFromItemDir(itemDir, opts = {}) {
 
   onLog('纹理/着色器适配（手机端）...');
   const textureTotal = plan.resources.filter((r) => r.kind === 'texture').length;
+  const guardedOpts = applyLowMemoryGuard(opts, onLog);
   const adapted = adaptForMobile(mobileDir, {
     onLog,
     preset,
-    maxRgbaBytes: opts.maxRgbaBytes,
+    maxRgbaBytes: guardedOpts.maxRgbaBytes,
+    lowMemory: guardedOpts.lowMemory,
+    preserveAudio: !!opts.preserveAudio,
     videoMaxWidth: opts.videoMaxWidth,
     videoPreset: opts.videoPreset,
     checkpoint,
@@ -1044,6 +1115,7 @@ async function packFromItemDir(itemDir, opts = {}) {
   onProgress({ phase: 'write', detail: '写入 mpkg' });
   const built = writeMpkg(mobileDir, outFile, { magic });
   onLog(`✔ 输出: ${outFile} (${(built.size / 1024 / 1024).toFixed(2)} MB, ${built.entries.length} 个文件, ${magic})`);
+  const precheck = await verifyPackedMpkg(outFile, onLog, onProgress);
   onProgress({ phase: 'done', percent: 100, detail: '完成' });
 
   const keepWorkDir = !!(opts.keepWorkDir || opts.resume);
@@ -1056,6 +1128,7 @@ async function packFromItemDir(itemDir, opts = {}) {
     entryCount: built.entries.length,
     type: prepared.type,
     magic,
+    precheck,
     preset: { id: preset.id, label: preset.label, reduction: preset.reduction, maxDimension: preset.maxDimension },
     warnings,
     entries: built.entries,
@@ -1167,8 +1240,14 @@ async function packFromExtractedPkg(inputPath, ext, workDir, opts) {
   convertplan.writePlan(planFile, plan);
   const checkpoint = new convertplan.Checkpoint(checkpointFile);
   checkpoint.bind(`${preset.id}|v3|audio=${opts.preserveAudio ? 1 : 0}`);
+  preflightStorage(projectDir, opts.outDir || config.OUTPUT_DIR, workDir, onLog);
   onLog('纹理/着色器适配（手机端）...');
-  const adapted = adaptForMobile(projectDir, { onLog, preset, maxRgbaBytes: opts.maxRgbaBytes, videoMaxWidth: opts.videoMaxWidth, videoPreset: opts.videoPreset, checkpoint, preservePropertyLayers: opts.preservePropertyLayers });
+  const guardedOpts = applyLowMemoryGuard(opts, onLog);
+  const adapted = adaptForMobile(projectDir, {
+    onLog, preset, maxRgbaBytes: guardedOpts.maxRgbaBytes, lowMemory: guardedOpts.lowMemory,
+    preserveAudio: !!opts.preserveAudio, videoMaxWidth: opts.videoMaxWidth, videoPreset: opts.videoPreset,
+    checkpoint, preservePropertyLayers: opts.preservePropertyLayers,
+  });
   warnings.push(...adapted.warnings);
   checkpoint.flush();
   if (opts.reference) {
@@ -1180,13 +1259,14 @@ async function packFromExtractedPkg(inputPath, ext, workDir, opts) {
   const outFile = path.join(outDir, `${safeFileName(title)}.mpkg`);
   const built = writeMpkg(projectDir, outFile, { magic: pkgformat.MAGIC_MOBILE });
   onLog(`✔ 输出: ${outFile} (${(built.size / 1024 / 1024).toFixed(2)} MB, ${built.entries.length} 个文件)`);
+  const precheck = await verifyPackedMpkg(outFile, onLog, () => {});
   const keepWorkDir = !!opts.keepWorkDir;
   if (!keepWorkDir) {
     try { fs.rmSync(workDir, { recursive: true, force: true }); } catch { /* ignore */ }
   }
   return {
     outFile, size: built.size, entryCount: built.entries.length, type: 'pkg',
-    warnings, entries: built.entries, audio,
+    precheck, warnings, entries: built.entries, audio,
     preset: { id: preset.id, label: preset.label, reduction: preset.reduction, maxDimension: preset.maxDimension },
     tex: adapted.tex, shader: adapted.shader, outcomes: adapted.outcomes,
     plan: summarizePlan(plan),

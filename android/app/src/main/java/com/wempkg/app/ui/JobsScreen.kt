@@ -358,7 +358,17 @@ private fun JobCard(
 
         if (job.error.isNotBlank() && job.state != "done") {
             Spacer(Modifier.height(6.dp))
-            Text(job.error, color = Glass.Danger, fontSize = 11.sp, maxLines = 2)
+            val ei = job.errorInfo
+            val title = ei?.title.orEmpty().ifBlank { job.error }
+            Text("✘ " + title, color = Glass.Danger, fontSize = 11.sp, maxLines = 2)
+            if (ei != null && ei.hint.isNotBlank()) {
+                Spacer(Modifier.height(2.dp))
+                Text(ei.hint, color = Glass.InkDim, fontSize = 10.5.sp, maxLines = 3)
+            }
+            if (ei != null && ei.title.isNotBlank() && job.error.isNotBlank() && job.error != ei.title) {
+                Spacer(Modifier.height(2.dp))
+                Text(job.error, color = Glass.InkFaint, fontSize = 9.5.sp, maxLines = 2)
+            }
         }
 
         when (job.state) {
@@ -664,7 +674,7 @@ fun ProgressBar(percent: Int) {
 private fun stateText(job: Job): String = when (job.state) {
     "queued" -> t("排队中", "Queued") + if (job.detail.isNotBlank()) " · ${job.detail}" else ""
     "downloading" -> t("下载中", "Downloading") + if (job.detail.isNotBlank()) " · ${job.detail}" else ""
-    "packing" -> t("打包中", "Packing") + if (job.detail.isNotBlank()) " · ${job.detail}" else ""
+    "packing" -> (if (job.phase == "verify") t("校验成品", "Verifying") else t("打包中", "Packing")) + if (job.detail.isNotBlank()) " · ${job.detail}" else ""
     "done" -> t("已完成", "Done")
     "failed" -> t("失败", "Failed")
     "cancelled" -> t("已取消", "Cancelled")

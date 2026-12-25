@@ -30,6 +30,7 @@ const mstats = require('./mstats');
 const { json, readBody } = require('./http-util');
 const safeEqual = guard.safeEqual;
 const videoUtil = require('./video');
+const { classifyError } = require('./errors');
 
 // 播放、CDN 这两个模块体积大、且只在部分路由里用到，保持懒加载；
 // 但同一文件里写七处 `const vp = require('./videoplay')` 会被 TS 判成重复声明
@@ -215,6 +216,17 @@ function createHub(opts = {}) {
   let lastGcAt = 0;
 
   // ---- 持久化（节流写盘，进程退出前 flush）----
+  function compactPrecheck(p) {
+    if (!p || typeof p !== 'object') return null;
+    return {
+      ok: !!p.ok, kind: p.kind || 'mpkg', magic: p.magic || '', magicCompatible: !!p.magicCompatible,
+      type: p.type || 'unknown', width: p.width || 0, height: p.height || 0,
+      durationSec: p.durationSec || 0, hasAudio: !!p.hasAudio,
+      entryCount: p.entryCount || 0, errorCount: p.errorCount || 0, warnCount: p.warnCount || 0,
+      issues: Array.isArray(p.issues) ? p.issues.slice(0, 30) : [],
+    };
+  }
+
   function serializeJob(j) {
     return {
       id: j.id, itemId: j.itemId, title: j.title,
@@ -232,6 +244,7 @@ function createHub(opts = {}) {
         webExport: !!j.result.webExport, mode: j.result.mode || null,
         rawExport: !!j.result.rawExport, unpacked: j.result.unpacked,
         entry: j.result.entry, htmlCount: j.result.htmlCount,
+        precheck: compactPrecheck(j.result.precheck),
       } : null,
       createdAt: j.createdAt, startedAt: j.startedAt, finishedAt: j.finishedAt,
       // 快照只留最后 40 行：日志是给界面看实时的，重启后没人翻 400 行，
@@ -969,7 +982,8 @@ function createHub(opts = {}) {
     const base = {
       id: j.id, itemId: j.itemId, title: j.title, state: j.state,
       raw: j.raw, preset: j.preset, videoPreset: j.videoPreset, preserveAudio: j.preserveAudio, videoMagic: j.videoMagic,
-      progress: j.progress, error: j.error, createdAt: j.createdAt,
+      progress: j.progress, error: j.error,
+      errorInfo: j.error ? classifyError(j.error) : null, createdAt: j.createdAt,
       finishedAt: j.finishedAt, hasResult: !!j.result, paused: !!j.paused,
       outFile: j.result && j.result.outFile ? path.basename(j.result.outFile) : null,
       // 绝对路径只给本机网页/安卓外壳用：安卓要靠它拉起壁纸引擎导入，绕开 WebView 下载
@@ -985,7 +999,7 @@ function createHub(opts = {}) {
       } : {
         type: j.result.type, size: j.result.size, magic: j.result.magic,
         preset: j.result.preset, tex: j.result.tex, shader: j.result.shader, audio: j.result.audio,
-        warnings: j.result.warnings, entryCount: j.result.entryCount,
+        warnings: j.result.warnings, entryCount: j.result.entryCount, precheck: j.result.precheck || null,
         // 详情抽屉直接读 result.outPath 决定「保存 .mpkg」还是「导入壁纸引擎」
         outPath: j.result.outFile || null,
         outFile: j.result.outFile ? path.basename(j.result.outFile) : null,

@@ -664,7 +664,8 @@ function shrinkVideoTex(buf, info, opts = {}) {
   for (const mode of [false, true]) {
     try {
       res = videoUtil.transcodeBuffer(video.data, {
-        width: video.width, height: video.height, target, ffmpeg, opts: { ...opts, frameOnly: mode },
+        width: video.width, height: video.height, target, ffmpeg,
+        opts: { ...opts, frameOnly: mode, keepAudio: !mode && opts.preserveAudio === true },
       });
       if (res && res.mp4) { frameOnly = mode; break; }
     } catch (e) {
@@ -901,7 +902,11 @@ function convertTexDir(dir, opts = {}) {
       }
       let r;
       try {
-        r = convertTexBuffer(buf, { relPath: rel, preset, maxRgbaBytes, semantic: semanticFn(rel), scale, videoMaxWidth: opts.videoMaxWidth, videoPreset: opts.videoPreset });
+        r = convertTexBuffer(buf, {
+          relPath: rel, preset, maxRgbaBytes, semantic: semanticFn(rel), scale,
+          videoMaxWidth: opts.videoMaxWidth, videoPreset: opts.videoPreset,
+          preserveAudio: opts.preserveAudio === true,
+        });
       } catch (e) {
         stats.failed++;
         warnings.push(`${rel}: 转换失败，已保留原文件（${e.message}）`);
@@ -947,8 +952,8 @@ function convertTexDir(dir, opts = {}) {
   if (pending.length) {
     const tmpPaths = pending.map((p) => `${p.abs}.wempkg.tmp`);
     // 分批 + 逐张兜底：一个进程崩了/超时不该让整包纹理全灭。
-    // 每批 32 张，批失败后该批逐张重跑（单次 timeout 也更短，慢图不会拖死整批）。
-    const BATCH_MAX = 32;
+    // 每批最多 32 张；低内存设备降到 8 张，避免单进程一次解太多大图把后台进程撑爆。
+    const BATCH_MAX = opts.lowMemory ? 8 : 32;
     let results = [];
     for (let start = 0; start < pending.length; start += BATCH_MAX) {
       const slice = pending.slice(start, start + BATCH_MAX);

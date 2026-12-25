@@ -7,6 +7,12 @@ interface NativeHost {
     fun pickFolder()
     fun quitApp()
 
+    /** 系统文件选择器选一个 .mpkg，拷到 Node 暂存目录后通过 Native.onMpkgImportResult 回传 */
+    fun pickMpkgFile()
+
+    /** 系统文件选择器选替换条目用的媒体文件，按 entry 回传暂存路径 */
+    fun pickReplacementFile(entry: String)
+
     /** 重新探测/拉起本机 Node（浏览页连接失败重试时用） */
     fun startLocal()
 
@@ -47,6 +53,24 @@ object Native {
     @JvmStatic
     fun notifyOutputDir(path: String) {
         onOutputDir?.invoke(path)
+    }
+
+    /** 系统文件选择结果：path=暂存文件绝对路径（取消时为 null），error=失败原因（取消时为 null） */
+    @Volatile
+    var onMpkgImportResult: ((String?, String?) -> Unit)? = null
+
+    @JvmStatic
+    fun notifyMpkgImport(path: String?, error: String?) {
+        onMpkgImportResult?.invoke(path, error)
+    }
+
+    /** 替换媒体文件选择结果：entry=目标条目，path=暂存路径（取消/失败为 null），error=失败原因 */
+    @Volatile
+    var onReplacePickResult: ((String, String?, String?) -> Unit)? = null
+
+    @JvmStatic
+    fun notifyReplacePick(entry: String, path: String?, error: String?) {
+        onReplacePickResult?.invoke(entry, path, error)
     }
 
     /** 本地网络权限申请结果回调（附近分享扫码/发送前调用） */
