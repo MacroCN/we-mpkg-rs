@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -37,6 +38,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.json.JSONArray
@@ -67,6 +69,8 @@ fun OutputsScreen() {
     var sel by remember { mutableStateOf<Set<String>>(emptySet()) }
     var confirmDelete by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
+    var history by remember { mutableStateOf<List<JSONObject>>(emptyList()) }
+    var historySig by remember { mutableStateOf("") }
 
     LaunchedEffect(tick, GlassBridge.nearMode) {
         loading = true
@@ -84,6 +88,9 @@ fun OutputsScreen() {
                     o.optBoolean("fromNear", false),
                 )
             }
+            val harr = Api.get("/api/near/history").arrOf("records")
+            history = parseJsonObjects(harr)
+            historySig = history.joinToString("|") { it.str("id") }
             sel = sel.filter { n -> files.any { it.name == n } }.toSet()
         } catch (c: kotlinx.coroutines.CancellationException) {
             throw c
@@ -91,6 +98,28 @@ fun OutputsScreen() {
             error = e.message ?: t("成品目录读取失败","Failed to read the output folder")
         } finally {
             if (isActive) loading = false
+        }
+    }
+
+    // 传输完成后自动刷新附近传输记录与成品列表（停在成品库页面也能看到新文件）
+    LaunchedEffect(Unit) {
+        while (isActive) {
+            delay(1500)
+            val list = try {
+                parseJsonObjects(Api.get("/api/near/history").arrOf("records"))
+            } catch (c: kotlinx.coroutines.CancellationException) {
+                throw c
+            } catch (_: Exception) {
+                null
+            }
+            if (list == null) continue
+            val sig = list.joinToString("|") { it.str("id") }
+            if (sig != historySig) {
+                val hadHistory = historySig.isNotEmpty()
+                history = list
+                historySig = sig
+                if (hadHistory) tick++
+            }
         }
     }
 
@@ -144,7 +173,7 @@ fun OutputsScreen() {
                 error != null -> GlassHint(error!!, Modifier.padding(16.dp)) {
                     GlassButton(t("重试","Retry"), primary = true) { tick++ }
                 }
-                files.isEmpty() && !loading -> GlassHint(
+                files.isEmpty() && history.isEmpty() && !loading -> GlassHint(
                     t("还没有成品。任务跑完后 mpkg 会出现在这里","No files yet. mpkg output shows up here after a job finishes") +
                         if (dir.isNotBlank()) t("（$dir）", " ($dir)") else "",
                     Modifier.padding(16.dp),
@@ -159,6 +188,20 @@ fun OutputsScreen() {
                     ),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
+                    if (history.isNotEmpty()) {
+                        item(key = "near-history") {
+                            NearHistoryPanel(
+                                records = history,
+                                onClear = {
+                                    scope.launch {
+                                        runCatchingCancellable { Api.post("/api/near/history/clear") }
+                                        history = emptyList()
+                                        historySig = ""
+                                    }
+                                },
+                            )
+                        }
+                    }
                     items(files, key = { it.name }) { f ->
                         OutputCard(
                             file = f,
@@ -265,6 +308,73 @@ fun OutputsScreen() {
                 TextButton(onClick = { confirmDelete = false }) { Text(t("取消", "Cancel"), color = Glass.InkDim) }
             },
         )
+    }
+}
+
+@Composable
+private fun NearHistoryPanel(
+    records: List<JSONObject>,
+    onClear: () -> Unit,
+) {
+    Column(Modifier.fillMaxWidth().miuixCard(20.dp).padding(14.dp)) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                t("附近传输记录", "Nearby transfers"),
+                color = Glass.Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f),
+            )
+            Text(
+                t("清空", "Clear"),
+                color = Glass.Blue, fontSize = 11.sp, fontWeight = FontWeight.SemiBold,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable(onClick = onClear)
+                    .padding(horizontal = 8.dp, vertical = 4.dp),
+            )
+        }
+        Spacer(Modifier.height(6.dp))
+        for (r in records.take(5)) {
+            val recv = r.str("direction") == "receive"
+            val peer = r.str("peerName").ifBlank { t("附近设备", "Nearby device") }
+            val state = r.str("state")
+            val files = parseJsonObjects(r.arrOf("files"))
+            val failed = files.count { it.str("status") == "failed" }
+            val names = files.map { it.str("name") }.filter { it.isNotBlank() }
+            val summary = when {
+                names.isEmpty() -> ""
+                names.size <= 2 -> names.joinToString(t("、", ", "))
+                else -> names.take(2).joinToString(t("、", ", ")) + t(" 等 ${names.size} 个", " +${names.size - 2} more")
+            }
+            val stateText = when {
+                state == "cancelled" -> t("已取消", "Cancelled")
+                state == "failed" || (failed > 0 && failed == files.size) -> t("失败", "Failed")
+                failed > 0 -> t("部分失败", "Partially failed")
+                else -> t("已完成", "Done")
+            }
+            Column(Modifier.fillMaxWidth().padding(vertical = 5.dp)) {
+                Text(
+                    (if (recv) t("↓ 收到自 ", "↓ From ") else t("↑ 发送给 ", "↑ To ")) + peer,
+                    color = Glass.Ink, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1,
+                )
+                if (summary.isNotBlank()) {
+                    Spacer(Modifier.height(2.dp))
+                    Text(summary, color = Glass.InkDim, fontSize = 10.5.sp, maxLines = 2)
+                }
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    timeText(r.optLong("finishedAt", 0L)) + " · " +
+                        sizeText(r.optLong("doneBytes", 0L)) + " / " + sizeText(r.optLong("totalBytes", 0L)) +
+                        " · " + stateText,
+                    color = if (failed > 0) Glass.Danger else Glass.InkFaint,
+                    fontSize = 10.sp,
+                )
+            }
+        }
+        if (records.size > 5) {
+            Text(
+                t("仅显示最近 5 条", "Showing latest 5"),
+                color = Glass.InkFaint, fontSize = 9.5.sp, modifier = Modifier.padding(top = 2.dp),
+            )
+        }
     }
 }
 

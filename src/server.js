@@ -1366,6 +1366,7 @@ const server = http.createServer(async (req, res) => {
         mtime: f.mtime,
         kind: f.name.toLowerCase().endsWith('.zip') ? 'zip' : 'mpkg',
         fromNear: !!(meta[f.name] && meta[f.name].fromNear),
+        receivedAt: (meta[f.name] && meta[f.name].receivedAt) || 0,
       })).sort((a, b) => b.mtime - a.mtime);
       return json(res, 200, { files: out });
     }
@@ -1424,6 +1425,20 @@ const server = http.createServer(async (req, res) => {
     if (pn === '/api/near/status' && req.method === 'GET') {
       return json(res, 200, nearShare().senderSnapshot());
     }
+    if (pn === '/api/near/active' && req.method === 'GET') {
+      const near = nearShare();
+      return json(res, 200, {
+        ok: true,
+        sending: near.senderSnapshot(),
+        receiving: near.receiverSnapshot(),
+      });
+    }
+    if (pn === '/api/near/history' && req.method === 'GET') {
+      return json(res, 200, { ok: true, records: nearShare().listHistory() });
+    }
+    if (pn === '/api/near/history/clear' && req.method === 'POST') {
+      return json(res, 200, nearShare().clearHistory());
+    }
     if (pn === '/api/near/stop' && req.method === 'POST') {
       const out = nearShare().stopSender('用户停止分享');
       return json(res, 200, out);
@@ -1447,12 +1462,16 @@ const server = http.createServer(async (req, res) => {
     if (pn === '/api/near/pair/status' && req.method === 'GET') {
       return json(res, 200, nearShare().stationSnapshot());
     }
+    if (pn === '/api/near/pair/unpair' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      return json(res, 200, nearShare().unpairTrusted(String(body.id || '')));
+    }
     if (pn === '/api/near/paired' && req.method === 'GET') {
       return json(res, 200, { ok: true, devices: nearShare().listPaired() });
     }
     if (pn === '/api/near/paired/remove' && req.method === 'POST') {
       const body = await readJsonBody(req);
-      return json(res, 200, nearShare().removePaired(String(body.id || '')));
+      return json(res, 200, await nearShare().removePaired(String(body.id || '')));
     }
     if (pn === '/api/near/send' && req.method === 'POST') {
       const body = await readJsonBody(req);
@@ -1647,6 +1666,10 @@ function start(port = config.PORT, opts = {}) {
       if (opts.autoResumeHub === true) {
         setImmediate(() => {
           hub().catch((e) => console.log(`  ⚠ 下载中心拉起失败（启动恢复）: ${e.message}`));
+          // 附近配对服务后台常驻：打开 App 即监听，配对弹窗关闭后仍可接收已配对设备发来的文件
+          nearShare().startStation({}).catch((e) => {
+            console.log(`  ⚠ 附近配对服务后台启动失败（打开配对弹窗时会重试）: ${e.message}`);
+          });
         });
       }
       console.log(`  输出目录: ${config.OUTPUT_DIR}`);

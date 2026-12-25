@@ -193,6 +193,14 @@ function identityFile() {
   return path.join(config.CACHE_DIR, 'near-identity.json');
 }
 
+function saveIdentity(identity) {
+  try {
+    fs.mkdirSync(config.CACHE_DIR, { recursive: true });
+    writeJsonAtomic(identityFile(), identity);
+    try { fs.chmodSync(identityFile(), 0o600); } catch { /* ignore */ }
+  } catch { /* 落盘失败仍允许本次使用内存身份 */ }
+}
+
 /** 读取（或首次生成）本机长期配对身份；固定证书指纹让已配对设备在重启后仍可直连。 */
 function loadOrCreateIdentity() {
   const p = identityFile();
@@ -214,14 +222,12 @@ function loadOrCreateIdentity() {
     keyPem: cert.keyPem,
     certPem: cert.certPem,
     fingerprint: cert.fingerprint,
+    deviceName: 'Android 设备',
     createdAt: Date.now(),
   };
-  try {
-    writeJsonAtomic(p, identity);
-    try { fs.chmodSync(p, 0o600); } catch { /* ignore */ }
-  } catch { /* 落盘失败仍允许本次使用内存身份 */ }
   identityCache = identity;
   identityPath = p;
+  saveIdentity(identity);
   return identity;
 }
 
@@ -334,6 +340,66 @@ function checkTrusted(deviceId, token) {
   const rec = loadTrusted().find((d) => d.id === deviceId);
   if (!rec) return false;
   return guard.safeEqual(rec.tokenHash, tokenHash(token));
+}
+
+function removeTrusted(deviceId) {
+  const want = String(deviceId || '').trim();
+  const list = loadTrusted();
+  const next = list.filter((d) => d.id !== want);
+  if (next.length === list.length) throw httpError(404, '已配对的发送端不存在');
+  saveTrusted(next);
+  return { ok: true, removed: want };
+}
+
+// ---------------- 传输记录（发送/接收历史，展示在成品库） ----------------
+
+let historyCache = null;
+let historyPath = '';
+
+function historyFile() {
+  return path.join(config.CACHE_DIR, 'near-history.json');
+}
+
+function loadHistory() {
+  const p = historyFile();
+  if (historyCache && historyPath === p) return historyCache;
+  let arr = [];
+  try {
+    const v = JSON.parse(fs.readFileSync(p, 'utf8'));
+    if (v && Array.isArray(v.records)) arr = v.records;
+  } catch { /* 首次使用 */ }
+  historyCache = arr.filter((r) => r && typeof r === 'object' && typeof r.id === 'string'
+    && (r.direction === 'send' || r.direction === 'receive')).slice(0, 100);
+  historyPath = p;
+  return historyCache;
+}
+
+function saveHistory(list) {
+  historyCache = list;
+  historyPath = historyFile();
+  try {
+    fs.mkdirSync(config.CACHE_DIR, { recursive: true });
+    writeJsonAtomic(historyPath, { version: 1, records: list });
+    try { fs.chmodSync(historyPath, 0o600); } catch { /* ignore */ }
+  } catch { /* 记录写失败不影响传输 */ }
+}
+
+function recordHistory(entry) {
+  try {
+    const list = loadHistory().slice();
+    list.unshift(Object.assign({ id: crypto.randomUUID() }, entry));
+    if (list.length > 100) list.length = 100;
+    saveHistory(list);
+  } catch { /* ignore */ }
+}
+
+function listHistory() {
+  return loadHistory().slice().sort((a, b) => Number(b.finishedAt || 0) - Number(a.finishedAt || 0));
+}
+
+function clearHistory() {
+  saveHistory([]);
+  return { ok: true };
 }
 
 // ---------------- 输出目录、哈希与元数据 ----------------
@@ -616,9 +682,84 @@ function startSessionExpiryTimer(s) {
   if (s.timer.unref) s.timer.unref();
 }
 
-function stopSender(reason) {
+function recordSendHistory(s, stateOverride) {
+  if (!s || s.historyRecorded) return;
+  s.historyRecorded = true;
+  const doneById = new Map();
+  for (const r of s.recentCompleted || []) {
+    const key = r.fileId || r.name;
+    const cur = doneById.get(key);
+    if (!cur || (r.bytes || 0) >= (cur.bytes || 0)) doneById.set(key, r);
+  }
+  const files = s.files.map((f) => {
+    const hit = doneById.get(f.id);
+    return {
+      name: f.name,
+      size: f.size,
+      status: hit ? 'done' : (stateOverride === 'cancelled' ? 'cancelled' : 'pending'),
+      savedName: '',
+    };
+  });
+  const totalBytes = s.files.reduce((n, f) => n + f.size, 0);
+  const doneBytes = [...doneById.values()].reduce((n, r) => n + Math.min(r.bytes || 0, r.total || 0), 0);
+  recordHistory({
+    direction: 'send',
+    peerName: (s.target && s.target.name) || '已配对设备',
+    peerId: (s.target && s.target.id) || '',
+    state: stateOverride || (totalBytes > 0 && doneBytes >= totalBytes ? 'done' : 'cancelled'),
+    startedAt: s.createdAt || Date.now(),
+    finishedAt: Date.now(),
+    totalBytes,
+    doneBytes,
+    files,
+    error: '',
+  });
+}
+
+function recordSendAck(s, body) {
+  if (!s || s.historyRecorded) return;
+  s.historyRecorded = true;
+  const ackFiles = Array.isArray(body && body.files) ? body.files : [];
+  const byId = new Map();
+  const byName = new Map();
+  for (const f of ackFiles) {
+    if (!f || typeof f !== 'object') continue;
+    if (typeof f.id === 'string') byId.set(f.id, f);
+    if (typeof f.name === 'string') byName.set(f.name, f);
+  }
+  const files = s.files.map((f) => {
+    const a = byId.get(f.id) || byName.get(f.name);
+    const raw = a ? String(a.status || '') : '';
+    const status = raw === 'done' || raw === 'skipped' || raw === 'failed' ? raw : 'done';
+    return {
+      name: f.name,
+      size: f.size,
+      status,
+      savedName: a && a.savedName ? String(a.savedName) : '',
+    };
+  });
+  const failed = files.filter((f) => f.status === 'failed').length;
+  const state = body.state === 'cancelled' ? 'cancelled' : (files.length && failed === files.length ? 'failed' : 'done');
+  const totalBytes = files.reduce((n, f) => n + f.size, 0);
+  const doneBytes = files.reduce((n, f) => n + ((f.status === 'done' || f.status === 'skipped') ? f.size : 0), 0);
+  recordHistory({
+    direction: 'send',
+    peerName: (s.target && s.target.name) || '已配对设备',
+    peerId: (s.target && s.target.id) || '',
+    state,
+    startedAt: s.createdAt || Date.now(),
+    finishedAt: Date.now(),
+    totalBytes,
+    doneBytes,
+    files,
+    error: '',
+  });
+}
+
+function stopSender(reason, historyState) {
   const s = senderSession;
   if (!s) return { ok: true, active: false, session: null };
+  recordSendHistory(s, historyState === 'failed' ? 'failed' : 'cancelled');
   s.stopping = true;
   if (s.timer) { clearInterval(s.timer); s.timer = null; }
   denyQueued(s, httpError(503, '分享会话已结束'));
@@ -742,9 +883,27 @@ function handleShareRequest(s, req, res) {
     if (String(req.headers.host || '').toLowerCase() !== expectedHost.toLowerCase()) return fail(403, 'Host 无效');
     const gotToken = String(req.headers['x-wempkg-share'] || '').trim();
     if (!safeEqualText(gotToken, s.token)) return fail(401, '分享令牌无效');
-    if (req.method !== 'GET' && req.method !== 'HEAD') return fail(405, 'Method Not Allowed');
     let u;
     try { u = new URL(req.url, `https://${s.host}:${s.port}`); } catch { return fail(400, 'Bad Request'); }
+    if (req.method === 'POST') {
+      if (u.pathname !== '/v1/ack') return fail(405, 'Method Not Allowed');
+      readReqJson(req, 256 * 1024).then((body) => {
+        if (s.stopping || senderSession !== s) return fail(503, '分享会话已结束');
+        if (!body || body.v !== 1 || (body.state !== 'done' && body.state !== 'cancelled' && body.state !== 'failed')) {
+          return fail(400, '确认信息无效');
+        }
+        recordSendAck(s, body);
+        sendShareJson(res, 200, { ok: true });
+        setImmediate(() => {
+          if (senderSession === s) stopSender('接收端已完成接收');
+        });
+      }).catch((e) => {
+        const code = e && e.statusCode ? e.statusCode : 400;
+        fail(code, e && e.message ? e.message : '请求无效');
+      });
+      return;
+    }
+    if (req.method !== 'GET' && req.method !== 'HEAD') return fail(405, 'Method Not Allowed');
     if (u.pathname === '/v1/manifest') {
       const obj = {
         v: 1,
@@ -793,7 +952,7 @@ function handleShareRequest(s, req, res) {
         released = true;
         s.activeStreams.delete(streamId);
         s.recentCompleted.push({
-          ip: entry.ip, name: entry.name, bytes: entry.done, total: entry.total, finishedAt: Date.now(),
+          ip: entry.ip, fileId: entry.fileId, name: entry.name, bytes: entry.done, total: entry.total, finishedAt: Date.now(),
         });
         if (s.recentCompleted.length > 30) s.recentCompleted.shift();
         touchSession(s);
@@ -935,16 +1094,40 @@ function stopStation(reason) {
  * @param {{deviceName?:string, host?:string, port?:number}} opts
  */
 async function startStation(opts) {
-  if (station) return stationSnapshot();
   ensureDirs();
   const identity = loadOrCreateIdentity();
+  const explicitName = opts && typeof opts.deviceName === 'string' && opts.deviceName.trim()
+    ? cleanDeviceName(opts.deviceName)
+    : '';
+  if (station) {
+    if (explicitName && station.deviceName !== explicitName) {
+      station.deviceName = explicitName;
+      station.qr = encodePairQr({
+        deviceId: station.deviceId,
+        host: station.host,
+        port: station.port,
+        pairToken: station.pairToken,
+        fingerprint: station.fingerprint,
+        deviceName: station.deviceName,
+      });
+    }
+    if (explicitName && identity.deviceName !== explicitName) {
+      identity.deviceName = explicitName;
+      saveIdentity(identity);
+    }
+    return stationSnapshot();
+  }
   const host = String(opts && opts.host || '').trim() || (() => {
     const list = listLanAddresses();
     if (!list.length) throw httpError(400, '没有找到局域网地址，请先连接 Wi-Fi 或开启热点');
     return list[0].address;
   })();
   if (!isPrivateIPv4(host)) throw httpError(400, '指定的局域网地址无效');
-  const deviceName = cleanDeviceName(opts && opts.deviceName);
+  const deviceName = explicitName || cleanDeviceName(identity.deviceName);
+  if (identity.deviceName !== deviceName) {
+    identity.deviceName = deviceName;
+    saveIdentity(identity);
+  }
   const pairToken = crypto.randomBytes(24).toString('base64url');
   const explicitPort = opts && Number.isInteger(opts.port);
   const desiredPort = explicitPort ? Number(opts.port) : STATION_PORT;
@@ -1030,9 +1213,10 @@ function handleStationRequest(s, req, res) {
       });
       return res.end(req.method === 'HEAD' ? undefined : body);
     }
-    if (u.pathname !== '/v1/pair' && u.pathname !== '/v1/send') return fail(404, 'Not Found');
+    if (u.pathname !== '/v1/pair' && u.pathname !== '/v1/send' && u.pathname !== '/v1/unpair') return fail(404, 'Not Found');
     if (req.method !== 'POST') return fail(405, 'Method Not Allowed');
     const pairRoute = u.pathname === '/v1/pair';
+    const unpairRoute = u.pathname === '/v1/unpair';
     readReqJson(req, 256 * 1024).then((body) => {
       if (station !== s) return fail(503, '配对服务已结束');
       if (pairRoute) {
@@ -1051,6 +1235,14 @@ function handleStationRequest(s, req, res) {
         });
       }
       const got = String(req.headers['x-wempkg-pair'] || '').trim();
+      if (unpairRoute) {
+        const dev = body && body.device;
+        if (!body || body.v !== 1 || !dev || !isValidDeviceId(dev.id) || !checkTrusted(String(dev.id), got)) {
+          return fail(401, '配对已失效，请重新扫码配对');
+        }
+        removeTrusted(String(dev.id));
+        return sendShareJson(res, 200, { ok: true, v: 1, removed: String(dev.id) });
+      }
       const sender = body && body.sender;
       if (!body || body.v !== 1 || !sender || !isValidDeviceId(sender.id) || !checkTrusted(String(sender.id), got)) {
         return fail(401, '配对已失效，请重新扫码配对');
@@ -1092,7 +1284,7 @@ async function pairWithQr(qr, opts) {
     if (/配对码/.test(msg)) throw httpError(403, '配对码无效或已过期，请在对方设备刷新配对二维码');
     if (/指纹/.test(msg)) throw httpError(502, '配对证书指纹不匹配，已拒绝连接');
     if (/timed? ?out|超时/i.test(msg)) throw httpError(504, '连接对方超时，请确认两台设备在同一 Wi-Fi/热点并检查 VPN/AP 隔离');
-    if (/ECONNREFUSED/i.test(msg)) throw httpError(502, '对方未打开配对页面或网络不可达');
+    if (/ECONNREFUSED/i.test(msg)) throw httpError(502, '对方 App 未运行或网络不可达，请确认对方已打开附近设备配对');
     throw e && e.statusCode ? e : httpError(502, msg || '配对失败');
   }
   if (!data || data.ok !== true || data.v !== 1 || !data.device
@@ -1122,13 +1314,30 @@ function listPaired() {
     .sort((a, b) => Math.max(b.lastUsedAt || 0, b.pairedAt || 0) - Math.max(a.lastUsedAt || 0, a.pairedAt || 0));
 }
 
-function removePaired(id) {
+async function revokeTarget(target) {
+  if (!target) return;
+  try {
+    const identity = loadOrCreateIdentity();
+    await pinnedJsonRequest(target, '/v1/unpair', { 'X-Wempkg-Pair': target.token }, {
+      v: 1,
+      device: { id: identity.deviceId },
+    }, 1500);
+  } catch { /* 对方离线时仍允许本机移除，避免卡住界面 */ }
+}
+
+async function removePaired(id) {
   const want = String(id || '').trim();
   const list = loadTargets();
-  const next = list.filter((t) => t.id !== want);
-  if (next.length === list.length) throw httpError(404, '已配对设备不存在');
-  saveTargets(next);
+  const target = list.find((t) => t.id === want);
+  if (!target) throw httpError(404, '已配对设备不存在');
+  saveTargets(list.filter((t) => t.id !== want));
+  await revokeTarget(target);
   return { ok: true, removed: want };
+}
+
+/** 待接收端主动断开某个已授权发送端。 */
+function unpairTrusted(id) {
+  return removeTrusted(id);
 }
 
 /** 启动临时文件服务并通知已配对设备来拉取（配对后手机端发送入口）。 */
@@ -1149,16 +1358,20 @@ async function sendToPaired(opts) {
       session: { qr: s.qr },
     }, 15000);
   } catch (e) {
-    stopSender('发送给已配对设备失败');
+    stopSender('发送给已配对设备失败', 'failed');
     const msg = e && e.message ? e.message : String(e);
-    if (e && e.statusCode === 403) throw httpError(403, '配对已失效，请在「附近设备」重新扫码配对');
+    if (e && e.statusCode === 403) {
+      // 对方已撤销这次配对：本机也移除失效目标，避免列表里一直留着点不动
+      try { saveTargets(loadTargets().filter((t) => t.id !== target.id)); } catch { /* ignore */ }
+      throw httpError(403, '配对已失效，请重新扫码配对');
+    }
     if (/指纹/.test(msg)) throw httpError(502, '已配对设备证书指纹不匹配，请重新扫码配对');
-    if (/ECONNREFUSED/i.test(msg)) throw httpError(502, '已配对设备不在线，请在对方设备打开「附近设备」的配对页面');
-    if (/timed? ?out|超时/i.test(msg)) throw httpError(504, '连接已配对设备超时，请确认两台设备在同一 Wi-Fi/热点');
+    if (/ECONNREFUSED/i.test(msg)) throw httpError(502, '已配对设备不在线，请确认对方 App 正在运行且两台设备在同一 Wi-Fi/热点');
+    if (/timed? ?out|超时/i.test(msg)) throw httpError(504, '连接已配对设备超时，请确认两台设备在同一 Wi-Fi/热点并关闭 AP 隔离');
     throw e && e.statusCode ? e : httpError(502, msg || '发送失败');
   }
   if (!data || data.ok !== true || data.accepted !== true) {
-    stopSender('发送给已配对设备失败');
+    stopSender('发送给已配对设备失败', 'failed');
     throw httpError(502, '对方未接受发送请求');
   }
   s.target = { id: target.id, name: target.name };
@@ -1326,6 +1539,58 @@ function checkFreeSpace(needBytes) {
   }
 }
 
+function recordReceiveHistory(task) {
+  if (!task || task.historyRecorded) return;
+  task.historyRecorded = true;
+  const files = (task.files || []).map((f) => ({
+    name: f.name,
+    size: f.size,
+    status: f.status,
+    savedName: f.savedName || '',
+    error: f.error || '',
+  }));
+  const failed = files.filter((f) => f.status === 'failed').length;
+  const state = task.state === 'cancelled'
+    ? 'cancelled'
+    : ((task.state === 'failed' || (files.length > 0 && failed === files.length)) ? 'failed' : 'done');
+  const totalBytes = files.reduce((n, f) => n + (f.size || 0), 0);
+  const doneBytes = (task.files || []).reduce((n, f) => n + Math.min(f.done || 0, f.size || 0), 0);
+  recordHistory({
+    direction: 'receive',
+    peerName: task.senderName || '附近设备',
+    peerId: '',
+    state,
+    startedAt: task.startedAt || Date.now(),
+    finishedAt: Date.now(),
+    totalBytes,
+    doneBytes,
+    files,
+    error: task.error || '',
+  });
+}
+
+/** 接收完成后通知发送端收尾（停止临时分享会话并写入发送记录）；失败不影响本地入库。 */
+async function sendReceiveAck(task) {
+  if (!task || !task.host || !task.port || !task.fingerprint || !task.token) return;
+  try {
+    await pinnedJsonRequest({
+      host: task.host,
+      port: task.port,
+      fingerprint: task.fingerprint,
+    }, '/v1/ack', { 'X-Wempkg-Share': task.token }, {
+      v: 1,
+      state: task.state,
+      files: (task.files || []).map((f) => ({
+        id: f.id,
+        name: f.name,
+        status: f.status,
+        savedName: f.savedName || '',
+        size: f.size,
+      })),
+    }, 5000);
+  } catch { /* 发送端已离开或已停止，不影响本地记录 */ }
+}
+
 /**
  * 开始接收会话：先探测发送端清单，再异步下载文件。
  * @param {{qr:string, ids?:string[]}} opts
@@ -1378,6 +1643,7 @@ async function startReceive(opts) {
     task.error = e && e.message ? e.message : String(e);
     task.state = 'failed';
     task.finishedAt = Date.now();
+    recordReceiveHistory(task);
   });
   return receiverSnapshot();
 }
@@ -1421,6 +1687,8 @@ async function runReceiveTask(task) {
     task.state = failed.length && !ok.length ? 'failed' : 'done';
     task.error = failed.length ? (failed.length === task.files.length ? (failed[0].error || '接收失败') : '') : '';
     task.finishedAt = Date.now();
+    recordReceiveHistory(task);
+    if (!failed.length) await sendReceiveAck(task);
   } finally {
     task.abortActive = null;
     if (task.pausedWaiters) {
@@ -1763,6 +2031,8 @@ async function cancelReceive() {
   for (const f of t.files) {
     if (f.status !== 'done' && f.status !== 'skipped') await cleanupPart(f.sha256);
   }
+  recordReceiveHistory(t);
+  void sendReceiveAck(t).catch(() => {});
   return receiverSnapshot();
 }
 
@@ -1788,22 +2058,24 @@ function retryReceive() {
   t.paused = false;
   t.state = 'receiving';
   t.finishedAt = 0;
+  t.historyRecorded = false;
   t.worker = runReceiveTask(t).catch((e) => {
     if (t.cancelled) return;
     t.error = e && e.message ? e.message : String(e);
     t.state = 'failed';
     t.finishedAt = Date.now();
+    recordReceiveHistory(t);
   });
   return receiverSnapshot();
 }
 
 function activeActivity() {
-  const stationActive = isStationActive();
+  // 配对服务后台常驻，仅监听连接时不算活跃任务，避免保活服务因空闲配对一直不退出
   return {
     sending: isSending(),
     receiving: isReceiving(),
-    station: stationActive,
-    active: isSending() || isReceiving() || stationActive,
+    station: isStationActive(),
+    active: isSending() || isReceiving(),
   };
 }
 
@@ -1822,6 +2094,9 @@ module.exports = {
   loadOrCreateIdentity,
   listPaired,
   removePaired,
+  unpairTrusted,
+  listHistory,
+  clearHistory,
   pairWithQr,
   startStation,
   stopStation,

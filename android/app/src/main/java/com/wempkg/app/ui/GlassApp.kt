@@ -409,8 +409,8 @@ fun GlassApp(baseUrl: String) {
                     HorizontalPager(
                         state = pager,
                         modifier = Modifier.fillMaxSize(),
-                        // 详情浮层打开时锁住横滑，否则手指在详情上划一下会把下面的页面翻走
-                        userScrollEnabled = GlassBridge.detailItem == null,
+                        // 详情/附近分享浮层打开时锁住横滑，否则手指在浮层上划一下会把下面的页面翻走
+                        userScrollEnabled = GlassBridge.detailItem == null && GlassBridge.nearMode == null,
                     ) { page ->
                     key(serverUrl) {
                         when (page) {
@@ -538,9 +538,9 @@ fun GlassApp(baseUrl: String) {
                     SplashScreenView(bootError)
                 }
             }
-            // 附近分享：全屏浮层，盖住底栏与详情
+            // 附近分享：居中悬浮弹窗，盖住底栏与详情；关闭弹窗不影响后台配对/发送
             GlassBridge.nearMode?.let { mode ->
-                NearShareScreen(
+                NearSharePopup(
                     mode = mode,
                     sendNames = GlassBridge.nearSendNames,
                     onClose = { GlassBridge.closeNear() },

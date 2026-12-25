@@ -9730,14 +9730,14 @@ test('saveToken replace：换账号不继承旧账号名', () => {
       // 配对凭据错误时，待接收端拒绝发送请求
       const target = ns.__getTargetsForTest()[0];
       const myId = ns.loadOrCreateIdentity().deviceId;
-      const callSend = (token) => pinnedRequest({
+      const callSend = (token, qr = st.session.qr) => pinnedRequest({
         host: hosts[0].address, port: st0.station.port, path: '/v1/send', method: 'POST',
         headers: {
           'X-Wempkg-Pair': token,
           'Content-Type': 'application/json',
-          'Content-Length': String(Buffer.byteLength(JSON.stringify({ v: 1, sender: { id: myId, name: '测试手机' }, session: { qr: st.session.qr } }))),
+          'Content-Length': String(Buffer.byteLength(JSON.stringify({ v: 1, sender: { id: myId, name: '测试手机' }, session: { qr } }))),
         },
-        body: JSON.stringify({ v: 1, sender: { id: myId, name: '测试手机' }, session: { qr: st.session.qr } }),
+        body: JSON.stringify({ v: 1, sender: { id: myId, name: '测试手机' }, session: { qr } }),
         fingerprint: st0.station.fingerprint, timeoutMs: 12000,
       });
       const unauthorized = await callSend('wrong-token-1234567890');
@@ -9759,7 +9759,16 @@ test('saveToken replace：换账号不继承旧账号名', () => {
         }
         throw new Error('等待接收完成超时：' + JSON.stringify(ns.receiverSnapshot()));
       };
+      const waitSenderIdle = async (timeoutMs = 3000) => {
+        const until = Date.now() + timeoutMs;
+        while (Date.now() < until) {
+          if (!ns.senderSnapshot().active) return;
+          await new Promise((r) => setTimeout(r, 40));
+        }
+        throw new Error('等待发送端收到 ack 后停止超时');
+      };
       const done = await waitDone();
+      await waitSenderIdle();
       assert.strictEqual(done.state, 'done', JSON.stringify(done));
       assert.strictEqual(done.files.length, 2);
       for (const f of done.files) assert.strictEqual(f.status, 'done', JSON.stringify(f));
@@ -9771,7 +9780,9 @@ test('saveToken replace：换账号不继承旧账号名', () => {
       assert.strictEqual(meta['离线 网页.zip'].fromNear, true);
 
       // 同内容再次发送：按 SHA-256 去重跳过，不产生 "(2)" 副本
-      const accepted2 = await callSend(target.token);
+      // 第一次接收完成后接收端会回 ack 停止发送端临时会话，所以这里重新建一个发送会话
+      const st2 = await ns.createSession({ names: ['测试 成品.mpkg', '离线 网页.zip'], deviceName: '测试手机', host: hosts[0].address });
+      const accepted2 = await callSend(target.token, st2.session.qr);
       assert.strictEqual(accepted2.statusCode, 200);
       await readJsonBody(accepted2);
       const again = await waitDone();
@@ -9786,6 +9797,7 @@ test('saveToken replace：换账号不继承旧账号名', () => {
       assert.strictEqual(sent.target.id, st0.station.deviceId);
       assert.strictEqual(sent.session.target.name, '车机测试');
       const sendAgain = await waitDone();
+      await waitSenderIdle();
       assert.strictEqual(sendAgain.state, 'done');
       assert.strictEqual(sendAgain.files[0].status, 'skipped');
       assert.ok(ns.listPaired()[0].lastUsedAt > 0);
@@ -9796,10 +9808,18 @@ test('saveToken replace：换账号不继承旧账号名', () => {
       await assert.rejects(ns.probe(st.session.qr), /失败|拒绝|超时|关闭|不可达|连接/);
       assert.strictEqual(ns.senderSnapshot().active, false);
 
-      // 移除已配对设备
-      ns.removePaired(st0.station.deviceId);
+      // 移除已配对设备：同时撤销待接收端对自己的信任
+      await ns.removePaired(st0.station.deviceId);
       assert.strictEqual(ns.listPaired().length, 0);
-      assert.throws(() => ns.removePaired(st0.station.deviceId), (e) => e.statusCode === 404);
+      assert.strictEqual(ns.stationSnapshot().station.paired.length, 0);
+      await assert.rejects(ns.removePaired(st0.station.deviceId), (e) => e.statusCode === 404);
+
+      // 传输记录：接收/发送都落库，供成品库展示；清空后为空
+      const history = ns.listHistory();
+      assert.ok(history.some((r) => r.direction === 'receive' && r.peerName === '测试手机' && r.state === 'done'));
+      assert.ok(history.some((r) => r.direction === 'send' && r.peerName === '车机测试' && r.state === 'done'));
+      ns.clearHistory();
+      assert.strictEqual(ns.listHistory().length, 0);
 
       // 停止配对服务后不可再连接
       ns.stopStation('测试结束');

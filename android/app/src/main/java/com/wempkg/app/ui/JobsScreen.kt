@@ -42,8 +42,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.wempkg.app.KeepAliveService
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import org.json.JSONObject
 
 /** 下载任务：订阅 /api/events 的 SSE 快照，展开可看日志、成品可直接导入壁纸引擎 */
 @Composable
@@ -52,8 +55,40 @@ fun JobsScreen() {
     var connected by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var expanded by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var nearSend by remember { mutableStateOf<JSONObject?>(null) }
+    var nearRecv by remember { mutableStateOf<JSONObject?>(null) }
+    var dismissedRecvId by remember { mutableStateOf("") }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+
+    // 附近传输（发送端/接收端）统一在任务页展示；关闭附近弹窗不影响这里轮询
+    LaunchedEffect(Unit) {
+        val appCtx = context.applicationContext
+        var wasActive = false
+        while (isActive) {
+            try {
+                val r = Api.get("/api/near/active")
+                val ss = r.objOf("sending")
+                val sendSession = ss?.objOf("session")
+                val nextSend = if (ss?.optBoolean("active", false) == true) sendSession else null
+                val rs = r.objOf("receiving")
+                val task = rs?.objOf("task")
+                val state = task?.str("state").orEmpty()
+                val keepRecv = task != null && task.str("id") != dismissedRecvId && (
+                    rs?.optBoolean("active", false) == true ||
+                        (task.optBoolean("hasFailed", false) && state != "cancelled")
+                    )
+                nearSend = nextSend
+                nearRecv = if (keepRecv) task else null
+                val activeNow = nextSend != null || keepRecv
+                if (activeNow != wasActive) {
+                    wasActive = activeNow
+                    KeepAliveService.syncNode(appCtx)
+                }
+            } catch (_: Exception) { }
+            delay(700)
+        }
+    }
 
     // SSE 断线就重连；首次连接前先用一次普通查询垫底，避免空白
     LaunchedEffect(Unit) {
@@ -86,10 +121,12 @@ fun JobsScreen() {
         val running = jobs.count { it.state == "downloading" || it.state == "packing" }
         val queued = jobs.count { it.state == "queued" }
         val done = jobs.count { it.state == "done" }
+        val nearCount = (if (nearSend != null) 1 else 0) + (if (nearRecv != null) 1 else 0)
         GlassHeader(
-            t("下载任务","Downloads"),
+            t("任务","Jobs"),
             if (!connected) t("连接下载中心…","Connecting to download center…")
-            else t("进行中 $running · 排队 $queued · 已完成 $done","$running running · $queued queued · $done done"),
+            else t("进行中 $running · 排队 $queued · 已完成 $done","$running running · $queued queued · $done done") +
+                if (nearCount > 0) t(" · 附近传输 $nearCount", " · nearby $nearCount") else "",
         ) {
             if (running + queued > 0) {
                 GlassButton(t("全部暂停","Pause all")) {
@@ -108,9 +145,10 @@ fun JobsScreen() {
             }
         }
         Box(Modifier.weight(1f)) {
+            val hasNear = nearSend != null || nearRecv != null
             when {
-                error != null && jobs.isEmpty() -> GlassHint(error!!, Modifier.padding(16.dp))
-                jobs.isEmpty() -> GlassHint(t("还没有任务。去工坊挑一张壁纸吧。","No jobs yet — pick something in Workshop."), Modifier.padding(16.dp))
+                error != null && jobs.isEmpty() && !hasNear -> GlassHint(error!!, Modifier.padding(16.dp))
+                jobs.isEmpty() && !hasNear -> GlassHint(t("还没有任务。去工坊挑一张壁纸吧。","No jobs yet — pick something in Workshop."), Modifier.padding(16.dp))
                 else -> LazyColumn(
                     Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(
@@ -121,6 +159,47 @@ fun JobsScreen() {
                     ),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
+                    nearSend?.let { session ->
+                        item(key = "near-send") {
+                            NearSendCard(
+                                session = session,
+                                busy = false,
+                                onStop = {
+                                    scope.launch {
+                                        runCatchingCancellable { Api.post("/api/near/stop") }
+                                        nearSend = null
+                                        KeepAliveService.syncNode(context.applicationContext)
+                                    }
+                                },
+                            )
+                        }
+                    }
+                    nearRecv?.let { task ->
+                        item(key = "near-recv") {
+                            NearRecvCard(
+                                task = task,
+                                onAction = { action ->
+                                    scope.launch {
+                                        val r = runCatchingCancellable { Api.post("/api/near/receive/$action") }.getOrNull()
+                                        if (r != null) {
+                                            val next = r.objOf("task")
+                                            val keep = next != null && (
+                                                r.optBoolean("active", false) ||
+                                                    (next.optBoolean("hasFailed", false) && next.str("state") != "cancelled")
+                                                )
+                                            nearRecv = if (keep) next else null
+                                        }
+                                        KeepAliveService.syncNode(context.applicationContext)
+                                    }
+                                },
+                                onDismiss = {
+                                    dismissedRecvId = task.str("id")
+                                    nearRecv = null
+                                    KeepAliveService.syncNode(context.applicationContext)
+                                },
+                            )
+                        }
+                    }
                     items(jobs, key = { it.id }) { job ->
                         JobCard(
                             job = job,
@@ -383,6 +462,180 @@ private fun JobCard(
                             )
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun NearSendCard(
+    session: JSONObject,
+    busy: Boolean,
+    onStop: () -> Unit,
+) {
+    val target = session.objOf("target")
+    val targetName = target?.str("name").orEmpty().ifBlank { t("已配对设备", "Paired device") }
+    val files = session.arrOf("files")
+    val transfers = session.arrOf("transfers")
+    val completed = session.intOf("completed")
+    val activeCount = transfers?.length() ?: 0
+    val myName = session.str("deviceName")
+    Column(Modifier.fillMaxWidth().miuixCard(20.dp).padding(12.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                t("附近发送", "Nearby send"),
+                color = Glass.Ink, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f),
+            )
+            Text(
+                if (activeCount > 0) t("发送中", "Sending") else if (completed > 0) t("已接收", "Received") else t("等待接收", "Waiting"),
+                color = if (activeCount > 0) Glass.Blue else Glass.InkDim, fontSize = 11.sp,
+            )
+        }
+        Spacer(Modifier.height(3.dp))
+        Text(
+            t("发送到：", "To: ") + targetName + (if (myName.isNotBlank()) " · $myName" else ""),
+            color = Glass.InkFaint, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+        )
+        Spacer(Modifier.height(8.dp))
+        if (activeCount > 0) {
+            for (i in 0 until transfers!!.length()) {
+                val tr = transfers.optJSONObject(i) ?: continue
+                val total = tr.optLong("total", 0L)
+                val done = tr.optLong("done", 0L)
+                val pct = if (total > 0) ((done * 100) / total).toInt().coerceIn(0, 100) else 0
+                Text(tr.str("name"), color = Glass.Ink, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Spacer(Modifier.height(4.dp))
+                ProgressBar(pct)
+                Spacer(Modifier.height(3.dp))
+                Text("${humanSize(done)} / ${humanSize(total)} · $pct%", color = Glass.InkFaint, fontSize = 10.sp)
+                Spacer(Modifier.height(7.dp))
+            }
+        } else if (completed > 0) {
+            Text(t("对方已完成接收（共 $completed 个文件）", "Receiver finished ($completed file(s))"), color = Glass.InkDim, fontSize = 12.sp)
+        } else {
+            Text(t("已通知对方，等待对方开始接收…", "Receiver notified — waiting for it to start…"), color = Glass.InkDim, fontSize = 12.sp)
+            Spacer(Modifier.height(6.dp))
+            if (files != null) {
+                for (i in 0 until files.length()) {
+                    val f = files.optJSONObject(i) ?: continue
+                    Row(Modifier.fillMaxWidth().padding(vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text(f.str("name"), color = Glass.InkDim, fontSize = 11.sp, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Spacer(Modifier.width(8.dp))
+                        Text(humanSize(f.optLong("size", 0L)), color = Glass.InkFaint, fontSize = 10.sp)
+                    }
+                }
+            }
+        }
+        Spacer(Modifier.height(9.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            GlassButton(t("停止发送", "Stop sending"), danger = true, enabled = !busy, onClick = onStop)
+        }
+    }
+}
+
+@Composable
+private fun NearRecvCard(
+    task: JSONObject,
+    onAction: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val state = task.str("state")
+    val total = task.optLong("totalBytes", 0L)
+    val done = task.optLong("doneBytes", 0L)
+    val pct = task.intOf("percent").coerceIn(0, 100)
+    val speed = task.optLong("speed", 0L)
+    val eta = task.intOf("eta")
+    val hasFailed = task.optBoolean("hasFailed", false)
+    Column(Modifier.fillMaxWidth().miuixCard(20.dp).padding(12.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                when (state) {
+                    "receiving" -> t("正在接收附近文件…", "Receiving nearby files…")
+                    "paused" -> t("接收已暂停", "Receive paused")
+                    "failed" -> t("接收失败", "Receive failed")
+                    "done" -> if (hasFailed) t("部分文件接收失败", "Some files failed") else t("接收完成", "Receive complete")
+                    else -> state
+                },
+                color = Glass.Ink, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f),
+            )
+            if (state == "receiving") Text("$pct%", color = Glass.Ink, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+        }
+        Spacer(Modifier.height(3.dp))
+        Text(
+            t("来自：", "From: ") + task.str("senderName") + " · " + task.str("host") + ":" + task.intOf("port"),
+            color = Glass.InkFaint, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+        )
+        if (state == "receiving" || state == "paused") {
+            Spacer(Modifier.height(9.dp))
+            ProgressBar(pct)
+            Spacer(Modifier.height(5.dp))
+            val info = buildList {
+                add("${humanSize(done)} / ${humanSize(total)} · $pct%")
+                if (state == "receiving" && speed > 0) add(humanSize(speed) + "/s")
+                if (state == "receiving" && eta > 0) add(t("剩 ${eta}s", "${eta}s left"))
+            }.joinToString(" · ")
+            Text(info, color = Glass.InkFaint, fontSize = 10.sp)
+            Spacer(Modifier.height(8.dp))
+        }
+        if (task.str("error").isNotBlank()) {
+            Spacer(Modifier.height(4.dp))
+            Text("✘ " + task.str("error"), color = Glass.Danger, fontSize = 11.sp, maxLines = 2)
+        }
+        val files = task.arrOf("files")
+        if (files != null) {
+            Spacer(Modifier.height(4.dp))
+            for (i in 0 until files.length()) {
+                val f = files.optJSONObject(i) ?: continue
+                val fs = f.str("status")
+                val fTotal = f.optLong("total", 0L)
+                val fDone = f.optLong("done", 0L)
+                val fpct = if (fTotal > 0) ((fDone * 100) / fTotal).toInt().coerceIn(0, 100) else 0
+                Column(Modifier.fillMaxWidth().padding(vertical = 3.dp)) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text(f.str("name"), color = Glass.Ink, fontSize = 12.sp, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            when (fs) {
+                                "done" -> t("已完成", "Done")
+                                "skipped" -> t("已存在", "Exists")
+                                "downloading" -> "$fpct%"
+                                "paused" -> t("已暂停", "Paused")
+                                "failed" -> t("失败", "Failed")
+                                "cancelled" -> t("已取消", "Cancelled")
+                                else -> t("等待中", "Waiting")
+                            },
+                            color = if (fs == "failed") Glass.Danger else Glass.InkFaint,
+                            fontSize = 10.5.sp,
+                        )
+                    }
+                    if (fs == "downloading" || fs == "paused") {
+                        Spacer(Modifier.height(3.dp))
+                        ProgressBar(fpct)
+                    }
+                    if (f.str("error").isNotBlank()) {
+                        Spacer(Modifier.height(2.dp))
+                        Text("✘ " + f.str("error"), color = Glass.Danger, fontSize = 10.sp, maxLines = 2)
+                    }
+                }
+            }
+        }
+        Spacer(Modifier.height(9.dp))
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            when (state) {
+                "receiving" -> {
+                    GlassButton(t("暂停", "Pause"), modifier = Modifier.weight(1f)) { onAction("pause") }
+                    GlassButton(t("取消", "Cancel"), modifier = Modifier.weight(1f), danger = true) { onAction("cancel") }
+                }
+                "paused" -> {
+                    GlassButton(t("继续", "Resume"), modifier = Modifier.weight(1f), primary = true) { onAction("resume") }
+                    GlassButton(t("取消", "Cancel"), modifier = Modifier.weight(1f), danger = true) { onAction("cancel") }
+                }
+                else -> {
+                    if (hasFailed) {
+                        GlassButton(t("重试失败项", "Retry failed"), modifier = Modifier.weight(1f), primary = true) { onAction("retry") }
+                    }
+                    GlassButton(t("忽略", "Dismiss"), modifier = Modifier.weight(1f)) { onDismiss() }
                 }
             }
         }
