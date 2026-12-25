@@ -125,6 +125,7 @@ fun JobsScreen() {
                         JobCard(
                             job = job,
                             expanded = job.id in expanded,
+                            onShare = { name -> GlassBridge.openNearSend(listOf(name)) },
                             onToggle = {
                                 expanded = if (job.id in expanded) expanded - job.id else expanded + job.id
                             },
@@ -186,6 +187,7 @@ fun JobsScreen() {
 private fun JobCard(
     job: Job,
     expanded: Boolean,
+    onShare: (String) -> Unit,
     onToggle: () -> Unit,
     onOpenDetail: () -> Unit,
     onAction: (String) -> Unit,
@@ -289,15 +291,17 @@ private fun JobCard(
                             GlassButton(t("导入","Import"), primary = true) { onOpen("mpkg", job.outPath) }
                         }
                         GlassButton(t("打开","Open")) { onOpen("file", job.outPath) }
+                        val outName = job.outPath.substringAfterLast('/').substringAfterLast('\\')
+                        if (outName.isNotBlank()) {
+                            GlassButton(t("附近分享","Share")) { onShare(outName) }
+                        }
                         Spacer(Modifier.weight(1f))
                         GlassButton(t("移除","Remove"), danger = true) { onAction("forget") }
                     }
                 } else {
-                    // 远程模式下服务端只回文件名，没有本机绝对路径，导入/打开都没意义
                     Spacer(Modifier.height(6.dp))
-                    Text(t("成品在服务端保存，远程模式下需在电脑上取。","Output is on the server — fetch it on the PC in remote mode."), color = Glass.InkFaint, fontSize = 10.sp)
-                    Spacer(Modifier.height(6.dp))
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        Text(t("成品文件已被移走或尚未落盘","Output is missing or not on disk yet"), color = Glass.InkFaint, fontSize = 10.sp, modifier = Modifier.weight(1f))
                         GlassButton(t("移除","Remove"), danger = true) { onAction("forget") }
                     }
                 }
@@ -386,7 +390,7 @@ private fun JobCard(
 }
 
 @Composable
-private fun ProgressBar(percent: Int) {
+fun ProgressBar(percent: Int) {
     Box(
         Modifier
             .fillMaxWidth()

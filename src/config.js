@@ -143,10 +143,6 @@ const config = {
   LANG: env('STEAM_LANG') || 'schinese',
   COUNTRY: env('STEAM_COUNTRY') || '',
   PORT: parseInt(env('PORT') || '3090', 10),
-  /** 网页服务默认只允许本机访问；需要局域网访问时必须同时设置 WE_MPKG_TOKEN */
-  LISTEN_HOST: env('WE_MPKG_HOST') || '127.0.0.1',
-  /** 远程访问令牌：非回环地址的请求必须携带，防止局域网裸奔 */
-  REMOTE_TOKEN: env('WE_MPKG_TOKEN'),
 };
 
 // ---------------- 用户设置（下载/输出目录） ----------------

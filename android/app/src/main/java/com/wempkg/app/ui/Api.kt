@@ -16,15 +16,8 @@ object Api {
     var base: String = "http://127.0.0.1:3092"
 
     /**
-     * 远程模式的访问令牌（服务端 WE_MPKG_TOKEN）。
-     * 网页版靠 cookie 记住它，Compose 没有 cookie，只能每次请求带 ?token=（服务端两种都认）。
-     */
-    @Volatile
-    var token: String = ""
-
-    /**
-     * 本机模式下界面与 Node 的共享口令（Node 侧 .cache/ui-token）。
-     * 只在回环地址上带：远程模式带的是本机口令，服务端也校验不过。
+     * 本机界面与 Node 的共享口令（Node 侧 .cache/ui-token）。
+     * 所有请求都是连本机回环服务，凭证走 X-Wempkg-Ui 头；SSE/播放器走 query token。
      */
     @Volatile
     var uiToken: String = ""
@@ -40,61 +33,32 @@ object Api {
     @Volatile
     var appContext: android.content.Context? = null
 
-    /**
-     * 把 "http://ip:3092/?token=abc" 拆成界面拼接口用的基址（token 单独存）。
-     *
-     * defaultPort 必须按目标传：手机自己的 Node 是 3092（见 AppPorts.WEB），
-     * 电脑端 `npm start` 是 3090（见 src/config.js 的 PORT）。补错端口比不补还糟——
-     * 不补按 80 连，补错就按另一个关着的端口连，两种都是白等 connect timeout。
-     *
-     * 实现在 NetUrl：补端口/token/https/路径前缀规则只留一份，免得三处再飘。
-     */
-    fun apiBaseOf(url: String, defaultPort: Int = 3092): String = com.wempkg.app.NetUrl.apiBase(url, defaultPort)
-
-    fun tokenOf(url: String): String = com.wempkg.app.NetUrl.token(url)
-
     private fun isLoopback(b: String) = com.wempkg.app.NetUrl.isLoopbackBase(b)
 
-    /** 给界面判断「本地模式还是远程模式」用 */
+    /** 当前 base 是否指向本机回环地址 */
     fun isLoopbackBase(b: String = base): Boolean = isLoopback(b)
-
-    /**
-     * 当前是不是远程模式（由 GlassApp 按运行模式写入）。
-     *
-     * 界面判断「要不要按 Node 冷启动处理」只能看这个：远程模式下手机上的 Node 不启动，
-     * 连不上就是连不上，按「还没就绪」重试纯属白等（beta.10 诊断包里白转 6 秒）。
-     */
-    @Volatile
-    var remote: Boolean = false
 
     /** 指向本机的地址（0.0.0.0 / :: 是占位写法，实际连不上任何东西，也算本机） */
     fun isSelfAddress(b: String = base): Boolean = com.wempkg.app.NetUrl.isSelfBase(b)
 
     /**
-     * 拼出带令牌的完整 URL。SSE 这类不走 call() 的长连接也必须用它，
-     * 否则远程模式下会被服务端 401（而且返回的是 JSON，读流立刻 EOF → 无限重连）。
+     * 拼出带令牌的完整 URL。SSE / 播放器不能加自定义头，只能把本机 ui-token 放 query。
      */
     fun authedUrl(path: String): String {
         val b = base.trimEnd('/')
         var full = b + path
-        // 远程用 WE_MPKG_TOKEN；本机用 ui-token。SSE / 播放器不能加自定义头，只能走 query。
-        val t = if (isLoopback(b)) uiToken else token
-        if (t.isNotEmpty()) {
-            full += (if (path.contains('?')) "&" else "?") + "token=" + java.net.URLEncoder.encode(t, "UTF-8")
+        if (uiToken.isNotEmpty()) {
+            full += (if (path.contains('?')) "&" else "?") + "token=" + java.net.URLEncoder.encode(uiToken, "UTF-8")
         }
         return full
     }
 
-    /** 普通 JSON 请求的地址：不带 query token，凭证走请求头，避免令牌进入代理/访问日志。 */
+    /** 普通 JSON 请求的地址：不带 query token，凭证走请求头，避免令牌进入访问日志。 */
     private fun jsonUrl(path: String): String = base.trimEnd('/') + path
 
-    /** 本机走 X-Wempkg-Ui，远程走 Authorization: Bearer；与 server 的 requestToken 对应。 */
+    /** 本机走 X-Wempkg-Ui；与 server 的 requestToken 对应。 */
     private fun applyAuth(conn: HttpURLConnection) {
-        if (isLoopback(base)) {
-            if (uiToken.isNotEmpty()) conn.setRequestProperty("X-Wempkg-Ui", uiToken)
-        } else if (token.isNotEmpty()) {
-            conn.setRequestProperty("Authorization", "Bearer $token")
-        }
+        if (uiToken.isNotEmpty()) conn.setRequestProperty("X-Wempkg-Ui", uiToken)
     }
 
     /**
@@ -105,6 +69,8 @@ object Api {
         // 工坊列表后端最多等 25s 再回 504；客户端留 5s 余量，避免先超时看不到后端提示
         path.startsWith("/api/browse") -> 30000
         path.startsWith("/api/play/") || path.startsWith("/api/item") -> 120000
+        // 附近分享：发送端要先算大文件 SHA-256，探测/开始接收要连对端局域网 HTTPS，留足超时
+        path.startsWith("/api/near/") -> 120000
         else -> 25000
     }
 
@@ -134,9 +100,8 @@ object Api {
         }
     }.getOrDefault(false)
 
-    /** 本机 token 失效时重读一次；远程模式不碰（远程 token 由用户输入） */
+    /** 本机 token 失效时重读一次 */
     private fun refreshUiToken(): Boolean {
-        if (!isLoopback(base)) return false
         val fresh = uiTokenProvider?.invoke().orEmpty()
         if (fresh.isEmpty() || fresh == uiToken) return false
         uiToken = fresh
@@ -172,13 +137,13 @@ object Api {
     private suspend fun call(method: String, path: String, body: JSONObject?): JSONObject {
         val app = appContext
         // 抢在请求发出前、界面还在前台时就拉起前台服务，避免响应回来时已切后台被 Android 12+ 拦住
-        val launchLease = if (!remote && isLoopback(base) && isJobStartPath(method, path) && app != null) {
+        val launchLease = if (isJobStartPath(method, path) && app != null) {
             com.wempkg.app.KeepAliveService.hold(app, "job-launch")
         } else null
         try {
             return withContext(Dispatchers.IO) {
                 val first = callOnce(method, path, body)
-                // 本机 token 过期/重建：重读一次再试；远程 token 由 refreshUiToken 内部排除
+                // 本机 token 过期/重建：重读一次再试
                 if (first.optInt("_code") == 401 && refreshUiToken()) {
                     callOnce(method, path, body)
                 } else {
@@ -191,7 +156,7 @@ object Api {
     }
 
     private fun callOnce(method: String, path: String, body: JSONObject?): JSONObject {
-        // 普通 JSON 请求不走 query token：远程用 Bearer，本机用 X-Wempkg-Ui
+        // 普通 JSON 请求不走 query token，凭证走 X-Wempkg-Ui 头
         val url = URL(jsonUrl(path))
         val conn = (url.openConnection() as HttpURLConnection).apply {
             requestMethod = method
@@ -221,7 +186,7 @@ object Api {
             if (code !in 200..299 && !obj.has("error")) obj.put("error", "HTTP $code")
             obj.put("_code", code)
             // 本机任务状态有变化：确认还在跑就拉起保活，暂停/取消/空闲则让服务尽快停掉
-            if (code in 200..299 && !remote && isLoopback(base) && isNodeWorkPath(path)) {
+            if (code in 200..299 && isNodeWorkPath(path)) {
                 appContext?.let { com.wempkg.app.KeepAliveService.syncNode(it) }
             }
             return obj

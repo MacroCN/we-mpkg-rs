@@ -7,10 +7,13 @@ interface NativeHost {
     fun pickFolder()
     fun quitApp()
 
-    /** 当前应连接的服务地址（本地 127.0.0.1 或上次配置的远程地址） */
-    fun initialUrl(): String
+    /** 重新探测/拉起本机 Node（浏览页连接失败重试时用） */
     fun startLocal()
-    fun startRemote(url: String, token: String)
+
+    /** Android 17+ 访问局域网地址需要的 ACCESS_LOCAL_NETWORK 运行时权限 */
+    fun hasLocalNetworkPermission(): Boolean
+    fun requestLocalNetworkPermission()
+
     fun allFilesAccess(): Boolean
     fun requestAllFiles()
 
@@ -44,6 +47,15 @@ object Native {
     @JvmStatic
     fun notifyOutputDir(path: String) {
         onOutputDir?.invoke(path)
+    }
+
+    /** 本地网络权限申请结果回调（附近分享扫码/发送前调用） */
+    @Volatile
+    var onLocalNetwork: ((Boolean) -> Unit)? = null
+
+    @JvmStatic
+    fun notifyLocalNetwork(granted: Boolean) {
+        onLocalNetwork?.invoke(granted)
     }
 
     @JvmStatic

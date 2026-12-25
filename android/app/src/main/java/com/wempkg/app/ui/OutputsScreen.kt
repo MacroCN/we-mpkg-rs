@@ -45,9 +45,15 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-private data class OutputFile(val name: String, val size: Long, val mtime: Long)
+private data class OutputFile(
+    val name: String,
+    val size: Long,
+    val mtime: Long,
+    val kind: String = "mpkg",
+    val fromNear: Boolean = false,
+)
 
-/** 成品库：列出输出目录下的 .mpkg，可导入/打开，支持多选批量删除 */
+/** 成品库：列出输出目录下的 .mpkg / 离线网页 .zip，可导入/打开/附近分享，支持多选批量删除 */
 @Composable
 fun OutputsScreen() {
     val context = LocalContext.current
@@ -62,7 +68,7 @@ fun OutputsScreen() {
     var confirmDelete by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
 
-    LaunchedEffect(tick) {
+    LaunchedEffect(tick, GlassBridge.nearMode) {
         loading = true
         error = null
         try {
@@ -70,7 +76,13 @@ fun OutputsScreen() {
             val arr = Api.get("/api/outputs").arrOf("files")
             files = if (arr == null) emptyList() else (0 until arr.length()).mapNotNull { i ->
                 val o = arr.optJSONObject(i) ?: return@mapNotNull null
-                OutputFile(o.str("name"), o.optLong("size", 0L), o.optLong("mtime", 0L))
+                OutputFile(
+                    o.str("name"),
+                    o.optLong("size", 0L),
+                    o.optLong("mtime", 0L),
+                    o.str("kind", "mpkg").ifEmpty { "mpkg" },
+                    o.optBoolean("fromNear", false),
+                )
             }
             sel = sel.filter { n -> files.any { it.name == n } }.toSet()
         } catch (c: kotlinx.coroutines.CancellationException) {
@@ -96,6 +108,20 @@ fun OutputsScreen() {
             }
             GlassButton(t("刷新","Refresh"), enabled = !loading) { tick++ }
         }
+
+        // 附近分享入口：扫码接收放在顶部常驻，发送入口在选中成品后出现
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 2.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            GlassButton(t("扫码接收","Scan to receive"), primary = true) { GlassBridge.openNearReceive() }
+            Text(
+                t("两台设备连同一 Wi-Fi/热点，面对面扫码直传","Same Wi-Fi/hotspot, scan the QR to transfer directly"),
+                color = Glass.InkFaint, fontSize = 11.sp, modifier = Modifier.weight(1f),
+            )
+        }
+        Spacer(Modifier.height(4.dp))
 
         if (selectMode) {
             Row(
@@ -151,6 +177,7 @@ fun OutputsScreen() {
                                 val msg = Native.get()?.openFile(path) ?: t("当前环境不支持打开","Not supported here")
                                 Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                             },
+                            onShare = { GlassBridge.openNearSend(listOf(f.name)) },
                             onDelete = {
                                 sel = setOf(f.name)
                                 confirmDelete = true
@@ -175,8 +202,11 @@ fun OutputsScreen() {
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(t("已选 ${sel.size} 项","${sel.size} selected"), color = Glass.InkDim, fontSize = 12.sp, modifier = Modifier.weight(1f))
-                GlassButton(t("清空","Clear")) { sel = emptySet() }
-                GlassButton(if (busy) t("删除中…","Deleting…") else t("删除","Delete"), primary = true, enabled = !busy) {
+                GlassButton(t("清空","Clear"), enabled = !busy) { sel = emptySet() }
+                GlassButton(t("附近发送","Share"), primary = true, enabled = !busy && sel.isNotEmpty()) {
+                    GlassBridge.openNearSend(sel.toList())
+                }
+                GlassButton(if (busy) t("删除中…","Deleting…") else t("删除","Delete"), danger = true, enabled = !busy) {
                     confirmDelete = true
                 }
             }
@@ -246,6 +276,7 @@ private fun OutputCard(
     onSelectToggle: () -> Unit,
     onImport: () -> Unit,
     onOpen: () -> Unit,
+    onShare: () -> Unit,
     onDelete: () -> Unit,
 ) {
     Row(
@@ -272,16 +303,23 @@ private fun OutputCard(
         Column(Modifier.weight(1f)) {
             Text(file.name, color = Glass.Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 2)
             Spacer(Modifier.height(4.dp))
-            Text(
-                sizeText(file.size) + " · " + timeText(file.mtime),
-                color = Glass.InkFaint,
-                fontSize = 11.sp,
-            )
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    sizeText(file.size) + " · " + timeText(file.mtime),
+                    color = Glass.InkFaint,
+                    fontSize = 11.sp,
+                )
+                if (file.fromNear) GlassChip(t("来自附近设备","From nearby"))
+                if (file.kind == "zip") GlassChip(t("离线网页","Offline web"))
+            }
             if (!selecting) {
                 Spacer(Modifier.height(10.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                    GlassButton(t("导入","Import"), primary = true, onClick = onImport)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                    if (file.kind != "zip") {
+                        GlassButton(t("导入","Import"), primary = true, onClick = onImport)
+                    }
                     GlassButton(t("打开","Open"), onClick = onOpen)
+                    GlassButton(t("分享","Share"), onClick = onShare)
                     Spacer(Modifier.weight(1f))
                     GlassButton(t("删除","Delete"), danger = true, onClick = onDelete)
                 }

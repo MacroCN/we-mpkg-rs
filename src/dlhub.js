@@ -21,6 +21,7 @@ const configMod = require('./config');
 const { config, ensureDirs } = configMod;
 const guard = require('./guard');
 const { nodeCpuMs, cpuMark, cpuSince, childCpuTotalMs } = require('./threadstat');
+const { sendFile } = require('./filesend');
 
 // 诊断采样的最短间隔（毫秒）：进度回调每块一次，逐次全量采样会把「测自己」的成本
 // 记进被测算的账里。见 makeProgressTracker 里的注释。
@@ -1044,67 +1045,6 @@ function sameOriginRequest(req) {
   const site = req.headers['sec-fetch-site'];
   if (site && site !== 'same-origin' && site !== 'none') return false;
   return true;
-}
-
-/**
- * 成品下载：支持 Range，大 .mpkg 断了能接着下。
- * If-Range 用 ETag（大小 + mtime）比对，文件被重打过就整份重发，
- * 避免把两代字节拼成一个看似完整、实际校验不过的包。
- */
-function sendFile(req, res, file) {
-  let st;
-  try { st = fs.statSync(file); } catch { res.writeHead(404); return res.end('Not Found'); }
-  if (!st.isFile()) { res.writeHead(404); return res.end('Not Found'); }
-
-  const size = st.size;
-  const etag = `"${size.toString(16)}-${Math.floor(st.mtimeMs).toString(16)}"`;
-  const lastModified = st.mtime.toUTCString();
-  const name = encodeURIComponent(path.basename(file));
-  const headers = {
-    'Content-Type': 'application/octet-stream',
-    'Content-Disposition': `attachment; filename="${name}"; filename*=UTF-8''${name}`,
-    'Accept-Ranges': 'bytes',
-    'ETag': etag,
-    'Last-Modified': lastModified,
-  };
-
-  const rawRange = req.headers.range;
-  const ifRange = String(req.headers['if-range'] || '').trim();
-  // If-Range 不匹配（或给了个不认识的校验值）时，按 RFC 忽略 Range、发整份
-  const rangeHeader = rawRange && (!ifRange || ifRange === etag || ifRange === lastModified) ? rawRange : '';
-  // 共用 src/range.js：播放和下载必须对同一个 Range 给出同一个答案，
-  // 否则「播放能收尾、下载回 416」这种不一致以后还会再出现。
-  const parsed = rangeHeader
-    ? require('./range').parseRangeStrict(rangeHeader, size, { multi: 'refuse', eof: 'strict' })
-    : null;
-  let range = null;
-  if (parsed) {
-    // 用 `=== false` 而不是 `!parsed.ok`：JS 文件的类型检查里，取反不做字面量布尔的分支收窄
-    if (parsed.ok) range = parsed.range;
-    else if (parsed.ok === false && parsed.reason === 'unsatisfiable') {
-      res.writeHead(416, Object.assign({}, headers, { 'Content-Range': `bytes */${size}`, 'Content-Length': '0' }));
-      return res.end();
-    }
-  }
-
-  let stream;
-  const headOnly = req.method === 'HEAD';
-  if (range) {
-    res.writeHead(206, Object.assign({}, headers, {
-      'Content-Range': `bytes ${range.start}-${range.end}/${size}`,
-      'Content-Length': String(range.end - range.start + 1),
-    }));
-    if (headOnly) return res.end();
-    stream = fs.createReadStream(file, { start: range.start, end: range.end });
-  } else {
-    res.writeHead(200, Object.assign({}, headers, { 'Content-Length': String(size) }));
-    if (headOnly) return res.end();
-    stream = fs.createReadStream(file);
-  }
-  // 读到一半文件被删/被占用：销毁响应，让客户端看到连接中断而不是「长度对不上的坏包」
-  stream.on('error', () => { try { res.destroy(); } catch { /* ignore */ } });
-  res.on('close', () => { try { stream.destroy(); } catch { /* ignore */ } });
-  stream.pipe(res);
 }
 
 /**

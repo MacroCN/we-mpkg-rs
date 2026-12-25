@@ -34,8 +34,6 @@ public class MainActivity extends ComponentActivity {
     /** Compose 界面容器（GlassHost 创建后挂到 R.id.root 上） */
     private View glass;
     private String glassUrl;
-    /** 当前界面是「远程模式」还是「本地模式」：不能靠地址猜，远程模式也可以填 127.0.0.1 */
-    private boolean glassRemote;
     /** Compose 界面的宿主容器，布局里就是根节点 */
     private android.view.ViewGroup rootView;
 
@@ -62,12 +60,13 @@ public class MainActivity extends ComponentActivity {
         // 尽早把 Node 拉起来：UI 还在 inflate 的时候后台已经在解包资源、起服务，
         // 比等 onCreate 末尾再拉能早 1~2 秒连上。
         // loadLibrary 已经挪进 node-main 线程，这里只剩一次方法调用 + 起线程。
+        // 远程电脑模式已移除：始终启动本机 Node
         try {
-            if (!"remote".equals(getPreferences(MODE_PRIVATE).getString("mode", ""))) {
-                NodeRunner.start(getApplicationContext());
-                BootTrace.mark("已请求启动 Node（loadLibrary 在 node 线程里做）");
-            }
+            NodeRunner.start(getApplicationContext());
+            BootTrace.mark("已请求启动 Node（loadLibrary 在 node 线程里做）");
         } catch (Throwable ignored) { /* 后面还会再拉一次 */ }
+        // 清理旧版本远程模式遗留的配置
+        getPreferences(MODE_PRIVATE).edit().remove("mode").remove("remote").remove("remoteToken").apply();
         // 启动窗口底色沿用上次网页实际用的主题：主题固定成 Light，靠资源没法自动跟系统，
         // 用 SharedPreferences 记住网页报上来的明暗，冷启动就不会闪一下反色。
         String uiMode = getSharedPreferences("ui_prefs", MODE_PRIVATE).getString("theme", "auto");
@@ -176,21 +175,19 @@ public class MainActivity extends ComponentActivity {
                 });
             }
 
-            @Override public String initialUrl() {
-                return MainActivity.this.initialUrl();
-            }
-
             @Override public void startLocal() {
                 runOnUiThread(new Runnable() {
                     @Override public void run() { MainActivity.this.startLocal(); }
                 });
             }
 
-            @Override public void startRemote(String url, String token) {
+            @Override public boolean hasLocalNetworkPermission() {
+                return MainActivity.this.hasLocalNetworkPermission();
+            }
+
+            @Override public void requestLocalNetworkPermission() {
                 runOnUiThread(new Runnable() {
-                    @Override public void run() {
-                        MainActivity.this.startRemote(url == null ? "" : url, token == null ? "" : token);
-                    }
+                    @Override public void run() { MainActivity.this.requestLocalNetworkPermission(); }
                 });
             }
 
@@ -323,15 +320,9 @@ public class MainActivity extends ComponentActivity {
             }
         });
 
-        // 冷启动只决定「连本地还是连远程」；其余状态（模式/凭据/目录）都在 Compose 设置页里改。
-        String mode = getPreferences(MODE_PRIVATE).getString("mode", "");
-        String remoteSaved = getPreferences(MODE_PRIVATE).getString("remote", "");
-        if ("remote".equals(mode) && remoteSaved != null && !remoteSaved.isEmpty()) {
-            startRemote(remoteSaved, getPreferences(MODE_PRIVATE).getString("remoteToken", ""));
-        } else {
-            showGlass(initialUrl(), false);
-            startLocal();
-        }
+        // 界面固定连接本机 Node；凭据、输出目录、更新通道都在 Compose 设置页里改。
+        showGlass("http://127.0.0.1:" + PORT + "/");
+        startLocal();
     }
 
     /** 诊断包分享：必须带 ClipData，否则部分接收方拿不到临时读权限 */
@@ -354,23 +345,14 @@ public class MainActivity extends ComponentActivity {
         }
     }
 
-    private String initialUrl() {
-        String mode = getPreferences(MODE_PRIVATE).getString("mode", "");
-        String remote = getPreferences(MODE_PRIVATE).getString("remote", "");
-        if ("remote".equals(mode) && remote != null && !remote.isEmpty()) return remote;
-        return "http://127.0.0.1:" + PORT + "/";
-    }
-
-
     private void startLocal() {
         BootTrace.mark("startLocal 开始（本地模式）");
         // 服务已经在跑就不要再起一次：libnode 只能 Start 一遍，重复调用会让进程直接退出
         int existing = pingLocal(1000);
         if (existing == PING_OK) {
-            getPreferences(MODE_PRIVATE).edit().putString("mode", "local").apply();
             // Node 已在跑（例如 Activity 重建）：只在确实有任务时补拉保活前台服务
             KeepAliveService.syncNode(getApplicationContext());
-            showGlass("http://127.0.0.1:" + PORT + "/", false);
+            showGlass("http://127.0.0.1:" + PORT + "/");
             return;
         }
         if (existing == PING_OCCUPIED) {
@@ -391,9 +373,8 @@ public class MainActivity extends ComponentActivity {
                     int r = pingLocal(300);
                     if (r == PING_OK) {
                         BootTrace.mark("Node 端口可连（第 " + i + " 次探测）");
-                        getPreferences(MODE_PRIVATE).edit().putString("mode", "local").apply();
                         KeepAliveService.syncNode(getApplicationContext());
-                        showGlass("http://127.0.0.1:" + PORT + "/", false);
+                        showGlass("http://127.0.0.1:" + PORT + "/");
                         return;
                     }
                     if (r == PING_OCCUPIED) {
@@ -679,47 +660,6 @@ public class MainActivity extends ComponentActivity {
         return sb.toString();
     }
 
-    /** 连远程：界面同样走 Compose，url/token 只决定服务地址与请求凭据 */
-    private void startRemote(String rawText, String tokenText) {
-        String raw = rawText == null ? "" : rawText.trim();
-        if (raw.isEmpty()) {
-            status("先填电脑地址，例如 192.168.1.10:" + AppPorts.REMOTE);
-            com.wempkg.app.ui.GlassBridge.gotoSettings();
-            return;
-        }
-        // Android 17（targetSdk 37）起访问 192.168.x.x 等局域网地址必须持有
-        // ACCESS_LOCAL_NETWORK 运行时权限；未授权时先申请，结果回来后再继续连接
-        if (!ensureLocalNetworkPermission(raw, tokenText)) return;
-        startRemoteNow(raw, tokenText);
-    }
-
-    private void startRemoteNow(String raw, String tokenText) {
-        // 补协议/补端口/path/query 全部交给 NetUrl（与设置页提示、Api.apiBaseOf 同一份实现）：
-        // 没写端口按电脑端默认端口（AppPorts.REMOTE）补，但 https 不补（443 才是对的）。
-        // 这里直接拿规范化后的完整 URL 解析，query 原样保留，不再有「解码后再当 encoded 塞回去」
-        // 的问题——token 含 % + = 时访问码会被编坏。
-        String normalized = NetUrl.normalizeForWeb(raw, AppPorts.REMOTE);
-        if (normalized == null) {
-            status("✘ 只支持 http/https 的电脑地址，例如 192.168.1.10:" + AppPorts.REMOTE);
-            return;
-        }
-        Uri base = Uri.parse(normalized);
-        Uri.Builder builder = base.buildUpon();
-        String token = tokenText == null ? "" : tokenText.trim();
-        if (!token.isEmpty() && base.getQueryParameter("token") == null) {
-            builder.appendQueryParameter("token", token);
-        }
-        Uri target = builder.build();
-        getPreferences(MODE_PRIVATE).edit()
-                .putString("remote", raw)
-                .putString("remoteToken", token)
-                .putString("mode", "remote")
-                .apply();
-        // 地址没变也要重建：用户在失败页点「去设置改地址」后原样再连一次，
-        // 不重建的话界面还是旧的失败状态，看着像按钮没反应
-        glassUrl = null;
-        showGlass(target.toString(), true);
-    }
     private String tailLog() {
         java.io.File f = NodeRunner.logFile(getApplicationContext());
         if (!f.exists()) return "（没有 node.log，说明 Node 根本没跑到写日志这一步）";
@@ -809,22 +749,20 @@ public class MainActivity extends ComponentActivity {
     }
 
     /**
-     * 挂上 Compose 主界面。url 只决定 Node 服务地址，界面本身固定是 GlassApp；
-     * 地址变了就重建一次（本地 127.0.0.1 ↔ 远程主机）。
+     * 挂上 Compose 主界面。界面固定连接本机 Node（127.0.0.1:AppPorts.WEB）。
      */
-    private void showGlass(final String url, final boolean remote) {
+    private void showGlass(final String url) {
         runOnUiThread(new Runnable() {
             @Override
             public void run() {
                 try {
-                    if (glass == null || !url.equals(glassUrl) || remote != glassRemote) {
+                    if (glass == null || !url.equals(glassUrl)) {
                         if (glass != null) rootView.removeView(glass);
                         BootTrace.mark("开始建 Compose 宿主");
-                        glass = com.wempkg.app.ui.GlassHost.create(MainActivity.this, url, remote);
+                        glass = com.wempkg.app.ui.GlassHost.create(MainActivity.this, url);
                         rootView.addView(glass);
                         BootTrace.mark("Compose 宿主已挂上布局树（尚未首帧）");
                         glassUrl = url;
-                        glassRemote = remote;
                     }
                     glass.setVisibility(View.VISIBLE);
                 } catch (Throwable t) {
@@ -858,25 +796,30 @@ public class MainActivity extends ComponentActivity {
         moveTaskToBack(true);
     }
     private static final int REQ_LOCAL_NETWORK = 1002;
-    private String pendingRemoteRaw;
-    private String pendingRemoteToken;
 
     /**
-     * 远程模式要访问 192.168.x.x 这类地址，属于「本地网络」。按 Android 17 文档，
-     * targetSdk 37 起必须声明并在访问前申请 ACCESS_LOCAL_NETWORK；未授权时返回 false，
-     * 真正的连接等 onRequestPermissionsResult 拿到结果后再继续。
+     * Android 17（targetSdk 37）起访问 192.168.x.x 等局域网地址必须持有 ACCESS_LOCAL_NETWORK。
+     * 附近分享的发送端/接收端都会用到，申请结果通过 Native.notifyLocalNetwork 回调界面。
      */
-    private boolean ensureLocalNetworkPermission(String raw, String token) {
+    private boolean hasLocalNetworkPermission() {
         if (android.os.Build.VERSION.SDK_INT < 37) return true;
         try {
-            String perm = "android.permission.ACCESS_LOCAL_NETWORK";
-            if (checkSelfPermission(perm) == android.content.pm.PackageManager.PERMISSION_GRANTED) return true;
-            pendingRemoteRaw = raw;
-            pendingRemoteToken = token;
-            requestPermissions(new String[]{perm}, REQ_LOCAL_NETWORK);
-            return false;
+            return checkSelfPermission("android.permission.ACCESS_LOCAL_NETWORK")
+                    == android.content.pm.PackageManager.PERMISSION_GRANTED;
         } catch (Throwable ignored) {
             return true;
+        }
+    }
+
+    private void requestLocalNetworkPermission() {
+        if (hasLocalNetworkPermission()) {
+            com.wempkg.app.ui.Native.notifyLocalNetwork(true);
+            return;
+        }
+        try {
+            requestPermissions(new String[]{"android.permission.ACCESS_LOCAL_NETWORK"}, REQ_LOCAL_NETWORK);
+        } catch (Throwable ignored) {
+            com.wempkg.app.ui.Native.notifyLocalNetwork(true);
         }
     }
 
@@ -884,22 +827,14 @@ public class MainActivity extends ComponentActivity {
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
         if (requestCode != REQ_LOCAL_NETWORK) return;
-        String raw = pendingRemoteRaw;
-        String token = pendingRemoteToken;
-        pendingRemoteRaw = null;
-        pendingRemoteToken = null;
-        if (raw == null) return;
         boolean granted = grantResults.length > 0
                 && grantResults[0] == android.content.pm.PackageManager.PERMISSION_GRANTED;
         if (!granted) {
-            // 拒绝后仍允许尝试（公网地址不受本地网络权限限制）；局域网地址会连接失败，
-            // 这里给出明确提示，用户可去系统设置里为「附近的设备」重新授权。
-            // 直接走 startRemoteNow，避免再次申请权限形成循环。
             android.widget.Toast.makeText(this,
-                    uiText("未授予本地网络权限，可能无法连接局域网电脑", "Local network permission was denied; a LAN PC may be unreachable"),
+                    uiText("未授予本地网络权限，附近分享可能无法连接", "Local network permission was denied; nearby sharing may not work"),
                     android.widget.Toast.LENGTH_LONG).show();
         }
-        startRemoteNow(raw, token);
+        com.wempkg.app.ui.Native.notifyLocalNetwork(granted);
     }
 
     /** Android 13+ 前台服务通知需要运行时授权；拒绝也不影响下载，只是通知不显示 */

@@ -7554,7 +7554,7 @@ test('saveToken replace：换账号不继承旧账号名', () => {
         assert.strictEqual(j.ok, false);
         assert.strictEqual(j.deleted.length, 0, '一个都不该删掉');
         const reasons = j.failed.map((f) => f.error).join('｜');
-        assert.ok(/只能删除 mpkg 成品/.test(reasons), `非 mpkg 要单独说明：${reasons}`);
+        assert.ok(/只能删除 mpkg 或 zip 成品/.test(reasons), `非成品要单独说明：${reasons}`);
         assert.ok(/不存在/.test(reasons), `未命中的文件要报不存在：${reasons}`);
         assert.ok(/路径不合法/.test(reasons), `带 ../ 的项要直接按路径不合法拒绝，不能静默 basename：${reasons}`);
       });
@@ -9578,10 +9578,11 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     }
   });
 
-  test('远程 JSON 鉴权：客户端用 Bearer 且普通请求不再把 token 拼进 URL，非 2xx 有统一错误校验', () => {
+  test('本机 JSON 鉴权：客户端只走 X-Wempkg-Ui 且普通请求不把 token 拼进 URL，非 2xx 有统一错误校验', () => {
     const root = path.join(__dirname, '..');
     const api = fs.readFileSync(path.join(root, 'android/app/src/main/java/com/wempkg/app/ui/Api.kt'), 'utf8');
-    assert.ok(api.includes('"Authorization"') && api.includes('Bearer $token'), '远程请求必须走 Authorization: Bearer');
+    assert.ok(api.includes('"X-Wempkg-Ui"') && !api.includes('"Authorization"') && !api.includes('Bearer $token'), '远程模式已移除，JSON 请求只走本机 X-Wempkg-Ui');
+    assert.ok(!api.includes('var token: String') && !api.includes('var remote: Boolean'), 'Api 不再保留远程 token/remote 标志');
     const callOnceStart = api.indexOf('private fun callOnce');
     const callOnceEnd = api.indexOf('/** 服务端明确返回非 2xx', callOnceStart);
     assert.ok(callOnceStart > 0 && callOnceEnd > callOnceStart);
@@ -9589,7 +9590,8 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     assert.ok(!callOnce.includes('authedUrl'), '普通 JSON 请求不能再走带 query token 的 authedUrl');
     assert.ok(api.includes('class ApiException') && api.includes('fun JSONObject.requireOk'), '非 2xx 要通过 ApiException/requireOk 暴露');
     const srv = fs.readFileSync(path.join(root, 'src/server.js'), 'utf8');
-    assert.ok(/\/\^Bearer\\s\+\(\.\+\)\$\/i/.test(srv), '服务端 requestToken 要解析 Authorization: Bearer');
+    assert.ok(srv.includes("req.headers['x-wempkg-ui']") && srv.includes("u.searchParams.get('token')"), '服务端本机鉴权要认 X-Wempkg-Ui，并保留 SSE/播放器的 query token');
+    assert.ok(!srv.includes('Authorization') && !srv.includes('REMOTE_TOKEN'), '服务端不再接受远程 Bearer / REMOTE_TOKEN');
     const settings = fs.readFileSync(path.join(root, 'android/app/src/main/java/com/wempkg/app/ui/SettingsScreen.kt'), 'utf8');
     assert.ok(settings.includes('proxyHasAuth'), '代理含认证信息时界面要提示不会回显');
     const outputs = fs.readFileSync(path.join(root, 'android/app/src/main/java/com/wempkg/app/ui/OutputsScreen.kt'), 'utf8');
@@ -9616,6 +9618,138 @@ test('saveToken replace：换账号不继承旧账号名', () => {
       fs.symlinkSync(normal, okLink, process.platform === 'win32' ? 'junction' : 'dir');
       assert.doesNotThrow(() => cfg.assertOutputDirAllowed(path.join(okLink, 'out')));
     } finally {
+      fs.rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  console.log('\n[25] 附近分享：二维码协议 / 局域网 HTTPS 直传 / 断点与校验');
+
+  test('附近分享：二维码协议、文件名清理与私网地址校验', () => {
+    const ns = require('../src/nearshare');
+    const qr = ns.encodeQr({
+      host: '192.168.1.20', port: 45678, token: 'abcdefghijklmnopQRSTUV12',
+      fingerprint: 'a'.repeat(64), deviceName: '小米 15',
+    });
+    const link = ns.parseQr(qr);
+    assert.strictEqual(link.host, '192.168.1.20');
+    assert.strictEqual(link.port, 45678);
+    assert.strictEqual(link.token, 'abcdefghijklmnopQRSTUV12');
+    assert.strictEqual(link.fingerprint, 'a'.repeat(64));
+    assert.strictEqual(link.deviceName, '小米 15');
+    for (const bad of [
+      '', 'http://example.com', 'wempkg-near://v2?h=192.168.1.2&p=1&k=abcdefghijklmnop&f=' + 'a'.repeat(64),
+      'wempkg-near://v1?h=8.8.8.8&p=443&k=abcdefghijklmnop&f=' + 'a'.repeat(64),
+      'wempkg-near://v1?h=192.168.1.2&p=70000&k=abcdefghijklmnop&f=' + 'a'.repeat(64),
+      'wempkg-near://v1?h=192.168.1.2&p=443&k=short&f=' + 'a'.repeat(64),
+      'wempkg-near://v1?h=192.168.1.2&p=443&k=abcdefghijklmnop&f=zzzz',
+    ]) {
+      assert.throws(() => ns.parseQr(bad), `应拒绝二维码：${bad}`);
+    }
+    assert.strictEqual(ns.sanitizeFileName('../目录/好东西.mpkg'), '好东西.mpkg');
+    assert.strictEqual(ns.sanitizeFileName('.hidden.zip'), 'hidden.zip');
+    assert.strictEqual(ns.sanitizeFileName('a/b\\c.mpkg'), 'c.mpkg');
+    assert.throws(() => ns.sanitizeFileName('note.txt'), /只支持/);
+    assert.throws(() => ns.sanitizeFileName('../../.mpkg'), /文件名无效|只支持/);
+    assert.strictEqual(ns.isPrivateIPv4('10.0.0.2'), true);
+    assert.strictEqual(ns.isPrivateIPv4('172.20.1.1'), true);
+    assert.strictEqual(ns.isPrivateIPv4('192.168.0.9'), true);
+    assert.strictEqual(ns.isPrivateIPv4('8.8.8.8'), false);
+    assert.strictEqual(ns.isPrivateIPv4('127.0.0.1'), false);
+  });
+
+  await testAsync('附近分享：发送端临时 HTTPS + 指纹校验，接收端下载/校验/入库/去重，错误指纹与令牌被拒', async () => {
+    const ns = require('../src/nearshare');
+    const cfg = require('../src/config');
+    const hosts = ns.listLanAddresses();
+    if (!hosts.length) {
+      skipped++;
+      console.log('  - 跳过完整直传：当前环境没有可用的局域网 IPv4 地址');
+      return;
+    }
+    const base = tmp('nearshare');
+    const out1 = path.join(base, 'out1');
+    const out2 = path.join(base, 'out2');
+    const cacheDir = path.join(base, '.cache');
+    fs.mkdirSync(out1, { recursive: true });
+    fs.mkdirSync(out2, { recursive: true });
+    fs.mkdirSync(cacheDir, { recursive: true });
+    const oldOut = cfg.config.OUTPUT_DIR;
+    const oldCache = cfg.config.CACHE_DIR;
+    cfg.config.OUTPUT_DIR = out1;
+    cfg.config.CACHE_DIR = cacheDir;
+    const mpkgData = crypto.randomBytes(300 * 1024);
+    const zipData = crypto.randomBytes(64 * 1024);
+    fs.writeFileSync(path.join(out1, '测试 成品.mpkg'), mpkgData);
+    fs.writeFileSync(path.join(out1, '离线 网页.zip'), zipData);
+    fs.writeFileSync(path.join(out1, 'other.txt'), 'not shareable');
+    try {
+      assert.throws(() => ns.sanitizeFileName('other.txt'), /只支持/);
+      await assert.rejects(ns.createSession({ names: ['other.txt'], host: hosts[0].address }), /只支持/);
+      const st = await ns.createSession({ names: ['测试 成品.mpkg', '离线 网页.zip'], deviceName: '测试机', host: hosts[0].address });
+      assert.strictEqual(st.active, true);
+      assert.strictEqual(st.session.files.length, 2);
+      assert.ok(st.session.qr.startsWith('wempkg-near://v1?'));
+      const probed = await ns.probe(st.session.qr);
+      assert.strictEqual(probed.sender.deviceName, '测试机');
+      assert.strictEqual(probed.sender.files.length, 2);
+      assert.strictEqual(probed.sender.totalBytes, mpkgData.length + zipData.length);
+
+      // 错误证书指纹：在发任何 HTTP 内容前就该被拒
+      const badFp = st.session.qr.replace(/f=[0-9a-f]{64}/, 'f=' + '0'.repeat(64));
+      await assert.rejects(ns.probe(badFp), /指纹/);
+
+      // 错误令牌：证书指纹通过但服务端回 401/403
+      const badTok = st.session.qr.replace(/k=[A-Za-z0-9_-]+/, 'k=' + Buffer.alloc(16, 9).toString('base64url'));
+      await assert.rejects(ns.probe(badTok), /令牌/);
+
+      // 切到接收目录开始接收
+      cfg.config.OUTPUT_DIR = out2;
+      let snap = await ns.startReceive({ qr: st.session.qr });
+      assert.strictEqual(snap.task.state, 'receiving');
+      const waitDone = async (timeoutMs = 15000) => {
+        const until = Date.now() + timeoutMs;
+        while (Date.now() < until) {
+          const s = ns.receiverSnapshot();
+          if (!s.active) return s.task;
+          await new Promise((r) => setTimeout(r, 40));
+        }
+        throw new Error('等待接收完成超时：' + JSON.stringify(ns.receiverSnapshot()));
+      };
+      const done = await waitDone();
+      assert.strictEqual(done.state, 'done', JSON.stringify(done));
+      assert.strictEqual(done.files.length, 2);
+      for (const f of done.files) assert.strictEqual(f.status, 'done', JSON.stringify(f));
+      assert.deepStrictEqual(fs.readFileSync(path.join(out2, '测试 成品.mpkg')), mpkgData);
+      assert.deepStrictEqual(fs.readFileSync(path.join(out2, '离线 网页.zip')), zipData);
+      assert.strictEqual(fs.existsSync(path.join(out2, '.near-' + done.files[0].sha256.slice(0, 24) + '.part')), false, '完成后不能留下 .part');
+      const meta = ns.getReceivedMeta();
+      assert.strictEqual(meta['测试 成品.mpkg'].fromNear, true);
+      assert.strictEqual(meta['离线 网页.zip'].fromNear, true);
+
+      // 同内容再次接收：按 SHA-256 去重跳过，不产生 "(2)" 副本
+      await ns.startReceive({ qr: st.session.qr });
+      const again = await waitDone();
+      assert.strictEqual(again.state, 'done');
+      assert.ok(again.files.every((f) => f.status === 'skipped'), JSON.stringify(again.files));
+      const names = fs.readdirSync(out2).filter((n) => !n.startsWith('.'));
+      assert.deepStrictEqual(names.sort(), ['测试 成品.mpkg', '离线 网页.zip'].sort());
+
+      // 输出文件列表允许 .mpkg/.zip、排除隐藏文件与 txt；resolveOutputFile 拒绝路径穿越
+      const list = await ns.listOutputFiles();
+      assert.ok(list.some((f) => f.name === '离线 网页.zip'));
+      assert.throws(() => ns.resolveOutputFile('../out1/测试 成品.mpkg'), /文件名不合法/);
+
+      // 停止分享后二维码立即失效
+      ns.stopSender('测试结束');
+      await assert.rejects(ns.probe(st.session.qr), /失败|拒绝|超时|关闭|不可达|连接/);
+      assert.strictEqual(ns.senderSnapshot().active, false);
+      // 没有任务时暂停/取消返回 404 级错误
+      assert.throws(() => ns.pauseReceive(), (e) => e.statusCode === 404 || e.statusCode === 409);
+    } finally {
+      try { ns.stopSender('清理'); } catch { /* ignore */ }
+      try { await ns.cancelReceive(); } catch { /* ignore */ }
+      cfg.config.OUTPUT_DIR = oldOut;
+      cfg.config.CACHE_DIR = oldCache;
       fs.rmSync(base, { recursive: true, force: true });
     }
   });
