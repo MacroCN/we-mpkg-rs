@@ -700,22 +700,46 @@ function createHub(opts = {}) {
     }
   }
 
+  function normalizeTitle(raw, itemId) {
+    const s = String(raw || '').replace(/[\u0000-\u001f\u007f]+/g, ' ').trim().slice(0, 200);
+    return s || `wallpaper_${itemId}`;
+  }
+
+  function normalizeReference(raw) {
+    if (raw === undefined || raw === null || raw === '') return null;
+    const s = String(raw).trim();
+    if (!s) return null;
+    let refsDir = path.resolve(config.ROOT, 'refs');
+    try { refsDir = fs.realpathSync(refsDir); } catch { /* 目录不存在时按字面校验，打包阶段再报错 */ }
+    let abs = path.resolve(config.ROOT, s);
+    try { abs = fs.realpathSync(abs); } catch { /* 不存在时按字面校验 */ }
+    const rel = path.relative(refsDir, abs);
+    if (!rel || rel.startsWith('..') || path.isAbsolute(rel) || !abs.toLowerCase().endsWith('.mpkg')) {
+      const err = new Error('参考包只允许使用 refs 目录下的 .mpkg 文件');
+      err.statusCode = 400;
+      throw err;
+    }
+    return abs;
+  }
+
   function add(req = {}) {
-    if (!req.id) throw new Error('缺少 id');
+    if (!req || typeof req !== 'object' || Array.isArray(req)) throw new Error('任务参数必须是对象');
+    const input = /** @type {any} */ (req);
+    if (!input.id) throw new Error('缺少 id');
     // 这个值会拼成 downloads/js-<id>，必须纯数字（防 "../evil" 写到下载目录之外）
-    const itemId = guard.assertItemId(req.id);
+    const itemId = guard.assertItemId(input.id);
     const job = {
       id: `d${++seq}`,
       itemId,
-      title: String(req.title || `wallpaper_${itemId}`),
-      raw: !!req.raw,
-      mode: req.mode === 'web' ? 'web' : null,
-      preset: typeof req.preset === 'string' && req.preset ? req.preset : 'high',
-      videoPreset: typeof req.videoPreset === 'string' && req.videoPreset ? req.videoPreset : defaultVideoPreset(),
-      preserveAudio: !!req.preserveAudio,
-      videoMagic: typeof req.videoMagic === 'string' ? req.videoMagic : '0020',
-      engine: req.engine || null,
-      reference: req.reference || null,
+      title: normalizeTitle(input.title, itemId),
+      raw: !!input.raw,
+      mode: input.mode === 'web' ? 'web' : null,
+      preset: typeof input.preset === 'string' && input.preset ? input.preset : 'high',
+      videoPreset: typeof input.videoPreset === 'string' && input.videoPreset ? input.videoPreset : defaultVideoPreset(),
+      preserveAudio: !!input.preserveAudio,
+      videoMagic: typeof input.videoMagic === 'string' ? input.videoMagic : '0020',
+      engine: input.engine || null,
+      reference: normalizeReference(input.reference),
       state: 'queued',
       progress: defaultProgress(),
       error: null,
@@ -728,7 +752,7 @@ function createHub(opts = {}) {
       paused: false,
       hidden: false,
     };
-    for (const k of JOB_PARAMS) if (job[k] === undefined) job[k] = req[k];
+    for (const k of JOB_PARAMS) if (job[k] === undefined) job[k] = input[k];
     // 同一个条目同时只允许一条任务：两条同时写 downloads/js-<id> 会互相截断文件、
     // 互相删目录（尤其是「移除运行中任务后马上重新下载」这种操作）
     const busy = [...jobs.values()].find((j) => j.itemId === itemId && isItemBusy(j));
@@ -1092,6 +1116,9 @@ function createServer({ hub, port = DEFAULT_PORT, host = '127.0.0.1', onShutdown
         try { body = JSON.parse((await readBody(req)) || '{}'); } catch (e) {
           return json(res, e.statusCode || 400, { error: e.statusCode === 413 ? '请求体过大' : `请求体不是合法 JSON：${e.message}` });
         }
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+          return json(res, 400, { error: '请求体必须是 JSON 对象' });
+        }
         try {
           const job = hub.add(body);
           return json(res, 200, { jobId: job.id });
@@ -1105,6 +1132,15 @@ function createServer({ hub, port = DEFAULT_PORT, host = '127.0.0.1', onShutdown
         const action = parts[4];
         if (!guard.isValidJobId(id)) return json(res, 400, { error: '任务 id 不合法' });
         if (action && !guard.isValidJobAction(action)) return json(res, 400, { error: '不支持的任务动作' });
+        if (action) {
+          if (req.method !== 'POST') {
+            res.setHeader('Allow', 'POST');
+            return json(res, 405, { error: '任务动作只允许 POST' });
+          }
+        } else if (req.method !== 'GET' && req.method !== 'HEAD') {
+          res.setHeader('Allow', 'GET, HEAD');
+          return json(res, 405, { error: '查询任务只允许 GET/HEAD' });
+        }
         if (action === 'cancel' && req.method === 'POST') {
           const ok = hub.cancel(id);
           return json(res, ok ? 200 : 404, ok ? { ok: true } : { error: '任务不存在或已结束' });

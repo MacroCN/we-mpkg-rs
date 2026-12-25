@@ -361,14 +361,24 @@ async function hub() {
 async function readJsonBody(req, fallback = {}) {
   const raw = await readBody(req);
   if (!raw || !String(raw).trim()) return fallback;
+  let parsed;
   try {
-    return JSON.parse(raw);
+    parsed = JSON.parse(raw);
   } catch (e) {
     const err = new Error(`请求体不是合法 JSON：${e.message}`);
     err.statusCode = 400;
     err.code = 'BAD_JSON';
     throw err;
   }
+  // 所有写接口都按对象取字段；null / 数组 / 字符串会让 body.xxx 直接抛 TypeError，
+  // 变成 500。这里统一挡在入口，按 400 返回。
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    const err = new Error('请求体必须是 JSON 对象');
+    err.statusCode = 400;
+    err.code = 'BAD_JSON';
+    throw err;
+  }
+  return parsed;
 }
 
 /**
@@ -573,8 +583,15 @@ const server = http.createServer(async (req, res) => {
     // 只走指定代理做一次连通性测试（不等同于“下载时先直连再回退”）
     if (pn === '/api/proxy/test' && req.method === 'POST') {
       const body = await readJsonBody(req);
+      // 与 /api/settings 用同一套校验：只允许 http:// 代理；空值仍表示跟随系统代理
+      let proxy = '';
       try {
-        const r = await require('./net').testProxy(body.proxy || configMod.effectiveProxy(), undefined, 10000);
+        proxy = configMod.normalizeProxy(body.proxy);
+      } catch (e) {
+        return json(res, 400, { ok: false, error: e.message });
+      }
+      try {
+        const r = await require('./net').testProxy(proxy || configMod.effectiveProxy(), undefined, 10000);
         return json(res, 200, { ok: true, status: r.status, ms: r.ms });
       } catch (e) {
         return json(res, 200, { ok: false, error: e.message });
@@ -630,6 +647,8 @@ const server = http.createServer(async (req, res) => {
       }
       const accountName = String(body.accountName || '').trim();
       const pass = String(body.password || '');
+      if (accountName.length > 128) return json(res, 400, { ok: false, error: 'Steam 账号过长（最多 128 个字符）' });
+      if (pass.length > 512) return json(res, 400, { ok: false, error: 'Steam 密码过长（最多 512 个字符）' });
       const gen = beginLoginAttempt();
       try {
         const { session, needsCode, codeType, codeDetail, codeAvailable, needsConfirm, confirmType } = await steamjs.createPasswordSession({
@@ -716,6 +735,7 @@ const server = http.createServer(async (req, res) => {
       }
       const code = String(body.code || '').trim();
       if (!code) return json(res, 200, { ok: false, error: '请输入 Steam Guard 验证码' });
+      if (code.length > 32) return json(res, 400, { ok: false, error: 'Steam Guard 验证码过长' });
       const session = pendingSession;
       const gen = loginGeneration;
       if (!session) return json(res, 400, { ok: false, error: '没有进行中的登录' });
@@ -756,6 +776,12 @@ const server = http.createServer(async (req, res) => {
         body = await readJsonBody(req);
       } catch (e) {
         return json(res, 400, { ok: false, error: `请求体不是合法 JSON：${e.message}` });
+      }
+      if (body.blob !== undefined && typeof body.blob !== 'string') {
+        return json(res, 400, { ok: false, error: '凭据内容必须是 Base64 字符串' });
+      }
+      if (typeof body.blob === 'string' && body.blob.length > 1024 * 1024) {
+        return json(res, 400, { ok: false, error: '凭据内容过长' });
       }
       let parsed;
       try {
@@ -887,20 +913,38 @@ const server = http.createServer(async (req, res) => {
       }
     }
     if (pn === '/api/browse') {
-      const tags = (u.searchParams.get('tags') || '').split(',').map((s) => s.trim()).filter(Boolean);
-      // groups：[{ name, tags }]，官方语义的载体（组内或 / 组间与 / 空组不过滤）
+      const search = u.searchParams.get('search') || '';
+      if (search.length > 200) {
+        return json(res, 400, { error: '搜索词过长（最多 200 个字符）', code: 'BAD_FILTERS' });
+      }
+      const sortRaw = u.searchParams.get('sort') || 'trend';
+      const sort = ['trend', 'recent', 'updated', 'top'].includes(sortRaw) ? sortRaw : 'trend';
+      // groups：[{ name, tags }]，官方语义的载体（组内或 / 组间与 / 空组不过滤）。
+      // 必须显式携带：旧版 tags= 仍兼容；groups 或 tags 完全缺失时拒绝，
+      // 参数非法时返回 400，绝不静默降级成「无筛选」。
+      let tags = [];
       let groups = null;
       const rawGroups = u.searchParams.get('groups');
-      if (rawGroups) {
+      const rawTags = u.searchParams.get('tags');
+      if (rawGroups !== null) {
         try {
-          const parsed = JSON.parse(rawGroups);
-          if (Array.isArray(parsed)) groups = parsed;
-        } catch { groups = null; }
+          groups = workshop.parseFilterGroups(rawGroups);
+        } catch (e) {
+          return json(res, 400, { error: `筛选参数不合法：${e.message}`, code: e.code || 'BAD_FILTERS' });
+        }
+      } else if (rawTags !== null) {
+        try {
+          tags = workshop.parseLegacyTags(rawTags);
+        } catch (e) {
+          return json(res, 400, { error: `筛选参数不合法：${e.message}`, code: e.code || 'BAD_FILTERS' });
+        }
+      } else {
+        return json(res, 400, { error: '缺少筛选参数 groups（清空筛选请传 groups=[]）', code: 'BAD_FILTERS' });
       }
       try {
         const out = await withDeadline(workshop.browse({
-          search: u.searchParams.get('search') || '',
-          sort: u.searchParams.get('sort') || 'trend',
+          search,
+          sort,
           tags,
           groups,
           page: intParam(u, 'page', 1, 1, 1000),
@@ -913,6 +957,9 @@ const server = http.createServer(async (req, res) => {
         }), BROWSE_DEADLINE_MS, `创意工坊检索超过 ${BROWSE_DEADLINE_MS / 1000} 秒`, 'BROWSE_TIMEOUT');
         return json(res, 200, out);
       } catch (e) {
+        if (e && e.code === 'BAD_FILTERS') {
+          return json(res, 400, { error: e.message, code: 'BAD_FILTERS' });
+        }
         // 单次请求的总超时（net 的 totalTimeout）也归到 504，别让前端显示成
         // “创意工坊检索失败”并清空列表 —— 它手里通常还有上次的缓存。
         if (e && (e.code === 'BROWSE_TIMEOUT' || e.code === 'ETIMEDOUT_TOTAL' || e.timeout)) {
@@ -1084,23 +1131,62 @@ const server = http.createServer(async (req, res) => {
       const body = await readJsonBody(req);
       if (!body.id) return json(res, 400, { error: '缺少 id' });
       // id 会被拼进 downloads/js-<id>：必须纯数字，否则 "../evil" 能写到下载目录之外
-      try { body.id = guard.assertItemId(body.id); } catch (e) { return json(res, 400, { error: e.message }); }
+      let id;
+      try { id = guard.assertItemId(body.id); } catch (e) { return json(res, 400, { error: e.message }); }
+      // reference 会让打包器读取任意本地路径（还可能是输出目录外的 mpkg）。
+      // HTTP 接口不接受自定义参考包；需要时把文件放进 refs/<id>.mpkg 由后端自动发现。
+      if (body.reference !== undefined && body.reference !== null && body.reference !== '') {
+        return json(res, 400, { error: '不支持通过接口指定参考 mpkg（请放到 refs/<id>.mpkg）' });
+      }
+      let title;
+      if (body.title !== undefined && body.title !== null) {
+        if (typeof body.title !== 'string') return json(res, 400, { error: 'title 必须是字符串' });
+        if (body.title.length > 200) return json(res, 400, { error: '标题过长（最多 200 个字符）' });
+        title = body.title.replace(/[\u0000-\u001f\u007f]+/g, ' ').trim();
+      }
+      const presetIds = ['high', 'balanced', 'smooth', 'original'];
+      let preset;
+      if (body.preset !== undefined && body.preset !== null && body.preset !== '') {
+        if (typeof body.preset !== 'string' || !presetIds.includes(body.preset.toLowerCase())) {
+          return json(res, 400, { error: 'preset 不支持（可选 high / balanced / smooth / original）' });
+        }
+        preset = body.preset.toLowerCase();
+      }
+      let videoPreset;
+      if (body.videoPreset !== undefined && body.videoPreset !== null && body.videoPreset !== '') {
+        if (typeof body.videoPreset !== 'string' || !presetIds.includes(body.videoPreset.toLowerCase())) {
+          return json(res, 400, { error: 'videoPreset 不支持（可选 high / balanced / smooth / original）' });
+        }
+        videoPreset = body.videoPreset.toLowerCase();
+      }
+      let videoMagic;
+      if (body.videoMagic !== undefined && body.videoMagic !== null && body.videoMagic !== '') {
+        if (typeof body.videoMagic !== 'string' || !['0014', '0020'].includes(body.videoMagic.toLowerCase())) {
+          return json(res, 400, { error: 'videoMagic 不支持（可选 0014 / 0020）' });
+        }
+        videoMagic = body.videoMagic.toLowerCase();
+      }
+      for (const k of ['raw', 'preserveAudio']) {
+        if (body[k] !== undefined && body[k] !== null && typeof body[k] !== 'boolean') {
+          return json(res, 400, { error: `${k} 必须是布尔值` });
+        }
+      }
       try {
         const h = await hub();
         const r = await dlhub.hubJson(h.port, 'POST', '/api/hub/jobs', {
-          id: body.id,
-          title: body.title,
-          reference: body.reference,
-          raw: body.raw,
-          preset: body.preset,
-          videoPreset: body.videoPreset,
-          preserveAudio: body.preserveAudio,
-          videoMagic: body.videoMagic,
+          id,
+          title,
+          raw: body.raw === true,
+          preset,
+          videoPreset,
+          preserveAudio: body.preserveAudio === true,
+          videoMagic,
           // 让「暂停」按钮能按引擎区分：历史记录里的 steamcmd 任务（旧版本）不支持暂停
           engine: ENGINE_NAME,
         });
         if (r.status !== 200 || !r.body.jobId) {
-          return json(res, r.status === 409 ? 409 : 502, { error: (r.body && r.body.error) || '下载中心拒绝了这条任务' });
+          const status = r.status === 409 ? 409 : (r.status === 400 ? 400 : 502);
+          return json(res, status, { error: (r.body && r.body.error) || '下载中心拒绝了这条任务' });
         }
         return json(res, 200, { jobId: r.body.jobId, hub: h.url });
       } catch (e) {
@@ -1131,6 +1217,15 @@ const server = http.createServer(async (req, res) => {
       const action = pn.split('/')[4];
       if (!guard.isValidJobId(jobId)) return json(res, 400, { error: '任务 id 不合法' });
       if (action && !guard.isValidJobAction(action)) return json(res, 400, { error: '不支持的任务动作' });
+      if (action) {
+        if (req.method !== 'POST') {
+          res.setHeader('Allow', 'POST');
+          return json(res, 405, { error: '任务动作只允许 POST' });
+        }
+      } else if (req.method !== 'GET' && req.method !== 'HEAD') {
+        res.setHeader('Allow', 'GET, HEAD');
+        return json(res, 405, { error: '查询任务只允许 GET/HEAD' });
+      }
       try {
         const h = await hub();
         const pathname = action ? `/api/hub/jobs/${encodeURIComponent(jobId)}/${action}` : `/api/hub/jobs/${encodeURIComponent(jobId)}`;

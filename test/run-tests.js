@@ -364,15 +364,19 @@ test('parseBrowseHtml 提取 id/标题/预览/总数', () => {
   assert.strictEqual(res.total, 12345);
 });
 
-test('buildBrowseUrl 参数正确（标签过多时放弃过滤）', () => {
+test('buildBrowseUrl 参数正确（标签过多时报错而不是放弃过滤）', () => {
   const url = workshop.buildBrowseUrl({ search: 'city night', sort: 'recent', tags: ['Scene', 'Video'], page: 2 });
   assert.ok(url.startsWith('https://steamcommunity.com/workshop/browse/?appid=431960'));
   assert.ok(url.includes('browsesort=mostrecent'));
   assert.ok(url.includes('p=2'));
   assert.ok(url.includes('searchtext=city%20night'));
   assert.ok(url.includes('requiredtags%5B%5D=Scene'));
-  const many = workshop.buildBrowseUrl({ tags: Array.from({ length: 9 }, (_, i) => 't' + i) });
-  assert.ok(!many.includes('requiredtags'), '超过 8 个标签应放弃过滤');
+  assert.throws(
+    () => workshop.buildBrowseUrl({ tags: Array.from({ length: 9 }, (_, i) => 't' + i) }),
+    (e) => e.code === 'BAD_FILTERS' && e.statusCode === 400 && /最多 8 个/.test(e.message),
+    '超过 8 个标签必须报错，不能静默丢掉全部标签过滤'
+  );
+  assert.strictEqual(workshop.buildBrowseUrl({ sort: 'constructor' }).includes('browsesort=trend'), true, '原型属性名不能命中原型链');
 });
 
 console.log('\n[6] 新版 SSR 页面');
@@ -563,13 +567,59 @@ test('筛选分组：去重 / 去空格 / 剔除已下线标签', () => {
   assert.deepStrictEqual(r2.combos, [['Video']]);
 });
 
-test('筛选分组：组合过多退化为每组取第一个并标记 truncated', () => {
+test('筛选分组：组合过多退化为每组取第一个并保持组间「与」', () => {
   const r = workshop.expandTagGroups([
     { name: 'A', tags: ['1', '2', '3'] },
     { name: 'B', tags: ['4', '5', '6'] },
   ]);
   assert.strictEqual(r.truncated, true);
-  assert.deepStrictEqual(r.combos, [['1'], ['4']]);
+  assert.deepStrictEqual(r.combos, [['1', '4']], '必须是一个组合内保留所有分组的第一个标签，不能拆成单标签并集');
+});
+
+test('筛选分组：退化时年龄分级仍随每个组合生效', () => {
+  const r = workshop.expandTagGroups([
+    { name: 'Age Rating', tags: ['Everyone'] },
+    { name: 'Genre', tags: ['Anime', 'Fantasy', 'Sci-Fi', 'Girls', 'Meme'] },
+    { name: 'Category', tags: ['Scene', 'Video'] },
+  ]);
+  assert.strictEqual(r.truncated, true);
+  assert.deepStrictEqual(r.combos, [['Everyone', 'Anime', 'Scene']]);
+  assert.ok(r.combos.every((c) => c.includes('Everyone')), '任何退化组合都必须保留 Everyone');
+});
+
+test('筛选参数：parseFilterGroups 校验非法输入，不静默变无筛选', () => {
+  assert.deepStrictEqual(workshop.parseFilterGroups(''), []);
+  assert.deepStrictEqual(workshop.parseFilterGroups('[]'), []);
+  assert.deepStrictEqual(
+    workshop.parseFilterGroups(JSON.stringify([{ name: 'Age Rating', tags: [' Everyone '] }])),
+    [{ name: 'Age Rating', tags: ['Everyone'] }]
+  );
+  const bad = [
+    '{bad json',
+    '{"name":"Age Rating"}',
+    '[{"name":"Age Rating"}]',
+    '[{"name":"","tags":["Everyone"]}]',
+    '[{"name":"Age Rating","tags":[]}]',
+    '[{"name":"Age Rating","tags":[null]}]',
+    '[{"name":"Age Rating","tags":["Application"]}]',
+    JSON.stringify(Array.from({ length: 9 }, (_, i) => ({ name: 'G' + i, tags: ['t'] }))),
+    JSON.stringify([{ name: 'G', tags: Array.from({ length: 201 }, (_, i) => 't' + i) }]),
+  ];
+  for (const raw of bad) {
+    assert.throws(() => workshop.parseFilterGroups(raw), (e) => e.code === 'BAD_FILTERS' && e.statusCode === 400, raw.slice(0, 40));
+  }
+  assert.deepStrictEqual(workshop.parseLegacyTags(' Scene , Video '), ['Scene', 'Video']);
+  assert.deepStrictEqual(workshop.parseLegacyTags(''), []);
+  assert.throws(() => workshop.parseLegacyTags('1,2,3,4,5,6,7,8,9'), (e) => e.code === 'BAD_FILTERS');
+});
+
+test('安卓浏览缓存：默认筛选必须精确只有 Everyone，缓存键要带筛选条件', () => {
+  const src = fs.readFileSync(path.join(__dirname, '..', 'android', 'app', 'src', 'main', 'java', 'com', 'wempkg', 'app', 'ui', 'BrowseScreen.kt'), 'utf8');
+  assert.ok(src.includes('selected.size == 1 && selected.contains(AGE_DEFAULT)'), 'Everyone + 其他标签不能算默认筛选');
+  assert.ok(src.includes('browseCacheKey(picked)'), '读写缓存都要把筛选条件纳入 key');
+  assert.ok(src.includes('|${pickedKey(picked)}"'), '缓存 key 必须包含规范化筛选条件');
+  assert.ok(src.includes('return out.toString()'), '无筛选时必须上传 groups=[]，不能省略参数');
+  assert.ok(src.includes('MaxSearchLength'), '搜索输入要有长度上限');
 });
 
 console.log('\n[9] LZ4 块编解码');
@@ -1295,6 +1345,23 @@ function deferredRunner() {
 }
 
 const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
+
+test('dlhub：title 清理控制字符并限长，reference 只能指向 refs 下的 mpkg', () => {
+  const d = deferredRunner();
+  const hub = dlhub.createHub({ runner: d.runner, file: path.join(tmp('hub-guard'), 'state.json'), maxConcurrent: 1 });
+  try {
+    const job = hub.add({ id: '123', title: 'bad\nline\r\u0000' + 'x'.repeat(300) });
+    assert.ok(!/[\u0000-\u001f\u007f]/.test(job.title), '日志/任务标题不能带控制字符');
+    assert.ok(job.title.length <= 200, '标题长度要限制在 200 字符内');
+    assert.throws(() => hub.add({ id: '124', reference: '/etc/passwd' }), /refs/, '输出目录外路径必须拒绝');
+    assert.throws(() => hub.add({ id: '125', reference: path.join(tmp('hub-guard'), 'evil.mpkg') }), /refs/, 'refs 目录外 mpkg 必须拒绝');
+    const okRef = path.join(require('../src/config').config.ROOT, 'refs', '126.mpkg');
+    const job2 = hub.add({ id: '126', reference: okRef });
+    assert.strictEqual(job2.reference, okRef);
+  } finally {
+    hub.stop();
+  }
+});
 
 /**
  * 等到条件成立（最多 timeout 毫秒）。
@@ -4627,6 +4694,9 @@ await testAsync('畸形 JSON 请求体返回 400，不是 500', async () => {
   const empty = await readJsonBody(mkReq(['']));
   assert.deepStrictEqual(empty, {});
   await assert.rejects(() => readJsonBody(mkReq(['{"a":'])), (e) => e.statusCode === 400 && e.code === 'BAD_JSON');
+  await assert.rejects(() => readJsonBody(mkReq(['null'])), (e) => e.statusCode === 400 && e.code === 'BAD_JSON');
+  await assert.rejects(() => readJsonBody(mkReq(['[]'])), (e) => e.statusCode === 400 && e.code === 'BAD_JSON');
+  await assert.rejects(() => readJsonBody(mkReq(['"str"'])), (e) => e.statusCode === 400 && e.code === 'BAD_JSON');
   // 静态检查：请求体不再有裸 JSON.parse
   const srvSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'server.js'), 'utf8');
   assert.ok(!/JSON\.parse\(\(await readBody\(req\)\)/.test(srvSrc), '请求体解析要统一走 readJsonBody');
@@ -7321,6 +7391,97 @@ test('saveToken replace：换账号不继承旧账号名', () => {
         }, UI_TOKEN);
         assert.strictEqual(r2.status, 400, `期望 400，实际 ${r2.status}`);
         assert.ok(/id|数字/.test((await r2.json()).error || ''));
+      });
+
+      await testAsync('HTTP：/api/browse 缺失/非法筛选参数回 400，groups=[] 才是主动清空', async () => {
+        const workshopMod = require('../src/workshop');
+        const origBrowse = workshopMod.browse;
+        const seen = [];
+        workshopMod.browse = async (opts) => {
+          seen.push(opts);
+          return { items: [], total: 0, backend: 'test', warning: '', url: '', pagesFetched: 1, pageStart: 1, pageEnd: 1 };
+        };
+        try {
+          let r = await req('/api/browse', {}, UI_TOKEN);
+          assert.strictEqual(r.status, 400, '缺少 groups/tags 必须 400，不能静默无筛选');
+          r = await req('/api/browse?groups=' + encodeURIComponent('{bad'), {}, UI_TOKEN);
+          assert.strictEqual(r.status, 400);
+          r = await req('/api/browse?groups=' + encodeURIComponent('[{"name":"Age Rating","tags":[]}]'), {}, UI_TOKEN);
+          assert.strictEqual(r.status, 400);
+          r = await req('/api/browse?groups=' + encodeURIComponent(JSON.stringify([{ name: 'Age Rating', tags: [' Everyone ', 'Adult'] }])) + '&sort=constructor', {}, UI_TOKEN);
+          assert.strictEqual(r.status, 200, await r.clone().text());
+          const last = seen[seen.length - 1];
+          assert.deepStrictEqual(last.groups, [{ name: 'Age Rating', tags: ['Everyone', 'Adult'] }]);
+          assert.strictEqual(last.sort, 'trend', 'sort 原型属性名要回落 trend');
+          r = await req('/api/browse?groups=', {}, UI_TOKEN);
+          assert.strictEqual(r.status, 200);
+          assert.deepStrictEqual(seen[seen.length - 1].groups, []);
+          assert.deepStrictEqual(seen[seen.length - 1].tags, []);
+          r = await req('/api/browse?groups=' + encodeURIComponent('[]'), {}, UI_TOKEN);
+          assert.strictEqual(r.status, 200);
+          r = await req('/api/browse?tags=Scene,Video', {}, UI_TOKEN);
+          assert.strictEqual(r.status, 200);
+          assert.deepStrictEqual(seen[seen.length - 1].tags, ['Scene', 'Video']);
+          assert.strictEqual(seen[seen.length - 1].groups, null, '旧版 tags 模式不能被空 groups 覆盖');
+          r = await req('/api/browse?tags=1,2,3,4,5,6,7,8,9', {}, UI_TOKEN);
+          assert.strictEqual(r.status, 400);
+          r = await req('/api/browse?groups=[]&search=' + encodeURIComponent('x'.repeat(201)), {}, UI_TOKEN);
+          assert.strictEqual(r.status, 400);
+        } finally {
+          workshopMod.browse = origBrowse;
+        }
+      });
+
+      await testAsync('HTTP：/api/jobs 校验 reference/title/preset/布尔字段，非法请求体 400', async () => {
+        const postJob = (body) => req('/api/jobs', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: typeof body === 'string' ? body : JSON.stringify(body),
+        }, UI_TOKEN);
+        const cases = [
+          [{ id: '123', reference: '/etc/passwd' }, /参考/],
+          [{ id: '123', reference: 'refs/123.mpkg' }, /参考/],
+          [{ id: '123', title: 'x'.repeat(201) }, /标题过长/],
+          [{ id: '123', title: 123 }, /title/],
+          [{ id: '123', preset: 'evil' }, /preset/],
+          [{ id: '123', videoPreset: 'evil' }, /videoPreset/],
+          [{ id: '123', videoMagic: '9999' }, /videoMagic/],
+          [{ id: '123', raw: 'yes' }, /raw/],
+          [{ id: '123', preserveAudio: 1 }, /preserveAudio/],
+          ['null', /JSON 对象/],
+          ['[]', /JSON 对象/],
+        ];
+        for (const [body, pattern] of cases) {
+          const r = await postJob(body);
+          assert.strictEqual(r.status, 400, `${JSON.stringify(body)} → ${r.status}`);
+          assert.ok(pattern.test((await r.json()).error || ''), `${JSON.stringify(body)} 错误提示不匹配`);
+        }
+      });
+
+      await testAsync('HTTP：任务动作只允许 POST，GET/查询接口不接受写方法', async () => {
+        let r = await req('/api/jobs/d1/cancel', {}, UI_TOKEN);
+        assert.strictEqual(r.status, 405);
+        assert.strictEqual(r.headers.get('allow'), 'POST');
+        r = await req('/api/jobs/d1/forget', {}, UI_TOKEN);
+        assert.strictEqual(r.status, 405);
+        r = await req('/api/jobs/d1', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: '{}',
+        }, UI_TOKEN);
+        assert.strictEqual(r.status, 405);
+        assert.strictEqual(r.headers.get('allow'), 'GET, HEAD');
+      });
+
+      await testAsync('HTTP：/api/proxy/test 拒绝非 http 代理协议', async () => {
+        for (const proxy of ['socks5://127.0.0.1:1080', 'https://127.0.0.1:443', 'ftp://127.0.0.1:21']) {
+          const r = await req('/api/proxy/test', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ proxy }),
+          }, UI_TOKEN);
+          assert.strictEqual(r.status, 400, `${proxy} 应被拒绝，实际 ${r.status}`);
+        }
       });
 
       await testAsync('HTTP：批量删成品只认 outputDir 下的 .mpkg，越界与不存在走 207 分项报告', async () => {

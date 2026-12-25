@@ -8,10 +8,16 @@
 
 /** Steam refreshToken 是 JWT 样式的长串，实测 300+ 字符；低于这个长度基本是粘错了 */
 const MIN_TOKEN_LEN = 100;
+/** 凭据来自复制粘贴，正常只有几 KB；超长输入直接拒绝，避免解码/落盘被撑爆 */
+const MAX_BLOB_LEN = 1024 * 1024;
+const MAX_TOKEN_LEN = 16384;
+const MAX_ACCOUNT_LEN = 128;
 
 function decodeTokenBlob(input) {
   // 复制粘贴常带换行/空格；编辑器还可能把 +/ 换成 -_
-  let blob = String(input || '').trim().replace(/\s/g, '');
+  const rawBlob = String(input || '');
+  if (rawBlob.length > MAX_BLOB_LEN) throw new Error('凭据内容过长');
+  let blob = rawBlob.trim().replace(/\s/g, '');
   if (!blob) throw new Error('凭据为空');
   blob = blob.replace(/-/g, '+').replace(/_/g, '/');
   while (blob.length % 4) blob += '=';
@@ -30,7 +36,9 @@ function decodeTokenBlob(input) {
   if (refreshToken.length < MIN_TOKEN_LEN) {
     throw new Error('refreshToken 长度不对，请重新复制电脑端的完整输出');
   }
+  if (refreshToken.length > MAX_TOKEN_LEN) throw new Error('refreshToken 过长');
   const accountName = String(obj.accountName || '').trim();
+  if (accountName.length > MAX_ACCOUNT_LEN) throw new Error('账号名过长');
   return { refreshToken, accountName };
 }
 

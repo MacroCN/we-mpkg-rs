@@ -121,6 +121,7 @@ private fun sorts() = listOf("trend" to t("热门","Trending"), "recent" to t("�
  * 首页会明显发涩；150 条刚好是「5 页 × 30 条」，也是翻页条最大档的整页量。
  */
 private const val LoadMoreCap = 150
+private const val MaxSearchLength = 200
 private fun daysList() = listOf(7 to t("7 天","7 days"), 30 to t("30 天","30 days"), 90 to t("3 个月","3 months"), 0 to t("全部","All"))
 
 /** 顶部悬浮搜索/筛选层让出的高度：列表从它下面穿过去，不再和它挤在同一层 */
@@ -244,11 +245,19 @@ private fun browseCacheFile(context: android.content.Context) =
  * 缓存键只放同步可得的条件；分组结构放到值里，恢复时不再比对。
  * 服务地址必须进 key：本地模式和远程模式看到的是两份列表，串着铺会张冠李戴。
  */
-private fun browseCacheKey(): String =
-    "${Api.base}|${BrowseStore.query}|${BrowseStore.sort}|${BrowseStore.days}"
+private fun pickedKey(picked: Map<String, Set<String>>): String =
+    picked.keys.sorted().joinToString("|") { k ->
+        "$k=" + picked[k].orEmpty().sorted().joinToString(",")
+    }
 
-private fun isDefaultPicked(p: Map<String, Set<String>>): Boolean =
-    p.size == 1 && p.values.first().contains(AGE_DEFAULT)
+private fun browseCacheKey(picked: Map<String, Set<String>>): String =
+    "${Api.base}|${BrowseStore.query}|${BrowseStore.sort}|${BrowseStore.days}|${pickedKey(picked)}"
+
+private fun isDefaultPicked(p: Map<String, Set<String>>): Boolean {
+    if (p.size != 1) return false
+    val selected = p.values.first()
+    return selected.size == 1 && selected.contains(AGE_DEFAULT)
+}
 
 /**
  * 本地服务端口还没起监听时的连接错误。
@@ -521,7 +530,7 @@ fun BrowseScreen() {
     // 冷启动先把上次的第一页铺上，后台再刷新。放在列表请求那段之前，保证它先跑。
     LaunchedEffect(Unit) {
         if (BrowseStore.items != null || !isDefaultPicked(picked)) return@LaunchedEffect
-        val key = browseCacheKey()
+        val key = browseCacheKey(picked)
         val hit = loadBrowseCache(context, key)
         if (hit == null) {
             // 没命中也要留一行：以前这里静默返回，诊断包里只看到「首屏慢」，分不清是没缓存还是缓存不能用
@@ -618,7 +627,7 @@ fun BrowseScreen() {
                 // 只缓存默认筛选下的第一页：其它条件下次冷启动对不上，铺出来会跳。
                 // 空列表也不落盘：写进去等于把上一份好缓存抹掉
                 if (store.page == 1 && isDefaultPicked(picked) && fetched.isNotEmpty()) {
-                    saveBrowseCache(context, browseCacheKey(), total, fetched)
+                    saveBrowseCache(context, browseCacheKey(picked), total, fetched)
                 }
                 if (!BrowseStore.bootListMarked) {
                     BrowseStore.bootListMarked = true
@@ -1068,7 +1077,9 @@ private fun groupsJson(groups: List<FilterGroup>, picked: Map<String, Set<String
             out.put(JSONObject().put("name", AGE_GROUP).put("tags", tags))
         }
     }
-    return if (out.length() == 0) "" else out.toString()
+    // 空数组代表「明确不加标签过滤」（用户清空筛选）；不能省成空串，否则服务端分不清
+    // 是主动清空还是参数丢失。后端对缺失的 groups/tags 会直接 400。
+    return out.toString()
 }
 
 data class FilterGroup(val name: String, val label: String, val tags: List<Pair<String, String>>)
@@ -1246,8 +1257,9 @@ internal fun WorkshopFloatBar() {
                     modifier = Modifier.weight(1f),
                     value = store.text,
                     onValueChange = { v ->
-                        store.text = v
-                        if (v.isEmpty()) {
+                        val limited = if (v.length > MaxSearchLength) v.take(MaxSearchLength) else v
+                        store.text = limited
+                        if (limited.isEmpty()) {
                             refreshHistory()
                             BrowseStore.historyOpen = true
                         } else {
