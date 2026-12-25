@@ -815,7 +815,7 @@ private class QrAnalyzer(private val onFound: (String) -> Unit) : ImageAnalysis.
     private val reader = MultiFormatReader()
     private val hints: Map<DecodeHintType, Any> = mapOf(
         DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE),
-        DecodeHintType.TRY_HARDER to Boolean.TRUE,
+        DecodeHintType.TRY_HARDER to true,
         DecodeHintType.CHARACTER_SET to "UTF-8",
     )
     private var lastDecodeAt = 0L
