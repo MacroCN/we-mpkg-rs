@@ -4244,6 +4244,95 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
     assert.strictEqual(entries.get('sub/b.bin').length, 3);
   });
 
+  await testAsync('成品库：识别视频/场景/网页/原格式类型并关联工坊条目 ID', async () => {
+    const oi = require('../src/outputinfo');
+    const rt = require('../src/rusttex');
+    const zipmod = require('../src/zip');
+    const base = tmp('outputinfo');
+    const packTo = (name, entries) => {
+      const src = fs.mkdtempSync(path.join(base, 'src-'));
+      for (const [rel, data] of Object.entries(entries)) {
+        const f = path.join(src, rel);
+        fs.mkdirSync(path.dirname(f), { recursive: true });
+        fs.writeFileSync(f, data);
+      }
+      const out = path.join(base, name);
+      rt.pkgPack(src, out, { magic: pkgformat.MAGIC_MOBILE });
+      return out;
+    };
+    const zipTo = async (name, entries) => {
+      const src = fs.mkdtempSync(path.join(base, 'zsrc-'));
+      for (const [rel, data] of Object.entries(entries)) {
+        const f = path.join(src, rel);
+        fs.mkdirSync(path.dirname(f), { recursive: true });
+        fs.writeFileSync(f, data);
+      }
+      const out = path.join(base, name);
+      await zipmod.zipDirToFile(src, out);
+      return out;
+    };
+    const desc = async (file, jobMap) => {
+      const st = fs.statSync(file);
+      return oi.describeOutput(file, path.basename(file), { size: st.size, mtime: st.mtimeMs }, jobMap);
+    };
+    try {
+      const video = packTo('视频 成品_3857284813.mpkg', {
+        'project.json': JSON.stringify({ type: 'video', file: 'video.mp4' }),
+        'video.mp4': 'fake',
+      });
+      const scene = packTo('场景 成品_3856552557.mpkg', {
+        'project.json': JSON.stringify({ type: 'scene', file: 'scene.json' }),
+        'scene.json': '{}',
+      });
+      const app = packTo('程序 成品_3856552558.mpkg', {
+        'project.json': JSON.stringify({ type: 'application', file: 'app.exe' }),
+      });
+      const raw = await zipTo('原格式 成品_3857000001_raw.zip', {
+        'project.json': JSON.stringify({ type: 'scene' }),
+        'scene.pkg': 'fake',
+      });
+      const webRaw = await zipTo('网页原始_3857000002_raw.zip', {
+        'index.html': '<html></html>',
+        'sw.js': 'self.addEventListener("fetch",()=>{});',
+        'manifest.webmanifest': '{}',
+        'we-touch.js': '/* touch */',
+      });
+      const web = await zipTo('离线网页_3857000003_web.zip', { 'index.html': '<html></html>' });
+      const dup = path.join(base, '场景 成品_3856552557 (2).mpkg');
+      fs.copyFileSync(scene, dup);
+
+      assert.deepStrictEqual(await desc(video), { type: 'video', itemId: '3857284813' });
+      assert.deepStrictEqual(await desc(scene), { type: 'scene', itemId: '3856552557' });
+      assert.deepStrictEqual(await desc(app), { type: 'application', itemId: '3856552558' });
+      assert.deepStrictEqual(await desc(raw), { type: 'raw', itemId: '3857000001' }, '_raw.zip 且不带离线网页特征应为原格式');
+      assert.deepStrictEqual(await desc(webRaw), { type: 'web', itemId: '3857000002' }, 'web 走原始导出生成的 _raw.zip 仍是离线网页包');
+      assert.deepStrictEqual(await desc(web), { type: 'web', itemId: '3857000003' });
+      assert.deepStrictEqual(await desc(dup), { type: 'scene', itemId: '3856552557' }, '重名追加 (2) 仍要能解析 ID 和类型');
+
+      // 任务结果优先：手工改名的成品也能靠任务记录拿到类型和工坊 ID
+      const renamed = path.join(base, '随手改名.mpkg');
+      fs.copyFileSync(video, renamed);
+      const jobMap = new Map([['随手改名.mpkg', { type: 'raw', itemId: '3857284813' }]]);
+      assert.deepStrictEqual(await desc(renamed, jobMap), { type: 'raw', itemId: '3857284813' });
+      assert.deepStrictEqual(oi.parseOutputName('场景 成品_3856552557_raw (2).zip'), { itemId: '3856552557', hint: 'raw' });
+    } finally {
+      fs.rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  test('成品库界面：所有类型都显示右上角徽标，点击标题可关联打开工坊详情', () => {
+    const root = path.join(__dirname, '..');
+    const ui = fs.readFileSync(path.join(root, 'android/app/src/main/java/com/wempkg/app/ui/OutputsScreen.kt'), 'utf8');
+    for (const ty of ['video', 'scene', 'web', 'raw', 'application', 'preset']) {
+      assert.ok(ui.includes(`"${ty}"`), `成品库应覆盖类型 ${ty}`);
+    }
+    assert.ok(ui.includes('OutputTypeBadge(file.type)'), '每张成品卡片右上角都要显示类型徽标，而不是只给 zip 显示');
+    assert.ok(ui.includes('onOpenDetail') && ui.includes('/api/item?id=${f.itemId}'), '成品卡片要像任务卡片一样关联打开工坊详情');
+    assert.ok(ui.includes('ID ${file.itemId}') && ui.includes('已复制 ID'), '成品卡片展示并支持复制关联工坊 ID');
+    const srv = fs.readFileSync(path.join(root, 'src/server.js'), 'utf8');
+    assert.ok(srv.includes('type: info.type') && srv.includes('itemId: info.itemId'), '/api/outputs 要返回 type 与 itemId 供界面使用');
+  });
+
   await testAsync('离线网页包：注入 viewport / 触屏脚本 / manifest / sw，产出 zip', async () => {
     const webe = require('../src/webexport');
     const jpeg = require('jpeg-js');
@@ -7222,6 +7311,7 @@ test('saveToken replace：换账号不继承旧账号名', () => {
         assert.ok(j.jobs && typeof j.jobs.active === 'number' && typeof j.jobs.running === 'number' && typeof j.jobs.queued === 'number');
         assert.strictEqual(typeof j.cdn, 'boolean');
         assert.strictEqual(typeof j.updateCheck, 'boolean');
+        assert.strictEqual(typeof j.dataSync, 'boolean');
       });
 
       await testAsync('HTTP：autoResumeHub 走 warmHub 拉起下载中心（安卓恢复中断任务）', async () => {
@@ -7554,7 +7644,7 @@ test('saveToken replace：换账号不继承旧账号名', () => {
         assert.strictEqual(j.ok, false);
         assert.strictEqual(j.deleted.length, 0, '一个都不该删掉');
         const reasons = j.failed.map((f) => f.error).join('｜');
-        assert.ok(/只能删除 mpkg 成品/.test(reasons), `非 mpkg 要单独说明：${reasons}`);
+        assert.ok(/只能删除 mpkg 或 zip 成品/.test(reasons), `非成品要单独说明：${reasons}`);
         assert.ok(/不存在/.test(reasons), `未命中的文件要报不存在：${reasons}`);
         assert.ok(/路径不合法/.test(reasons), `带 ../ 的项要直接按路径不合法拒绝，不能静默 basename：${reasons}`);
       });
@@ -9578,10 +9668,11 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     }
   });
 
-  test('远程 JSON 鉴权：客户端用 Bearer 且普通请求不再把 token 拼进 URL，非 2xx 有统一错误校验', () => {
+  test('本机 JSON 鉴权：客户端只走 X-Wempkg-Ui 且普通请求不把 token 拼进 URL，非 2xx 有统一错误校验', () => {
     const root = path.join(__dirname, '..');
     const api = fs.readFileSync(path.join(root, 'android/app/src/main/java/com/wempkg/app/ui/Api.kt'), 'utf8');
-    assert.ok(api.includes('"Authorization"') && api.includes('Bearer $token'), '远程请求必须走 Authorization: Bearer');
+    assert.ok(api.includes('"X-Wempkg-Ui"') && !api.includes('"Authorization"') && !api.includes('Bearer $token'), '远程模式已移除，JSON 请求只走本机 X-Wempkg-Ui');
+    assert.ok(!api.includes('var token: String') && !api.includes('var remote: Boolean'), 'Api 不再保留远程 token/remote 标志');
     const callOnceStart = api.indexOf('private fun callOnce');
     const callOnceEnd = api.indexOf('/** 服务端明确返回非 2xx', callOnceStart);
     assert.ok(callOnceStart > 0 && callOnceEnd > callOnceStart);
@@ -9589,7 +9680,8 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     assert.ok(!callOnce.includes('authedUrl'), '普通 JSON 请求不能再走带 query token 的 authedUrl');
     assert.ok(api.includes('class ApiException') && api.includes('fun JSONObject.requireOk'), '非 2xx 要通过 ApiException/requireOk 暴露');
     const srv = fs.readFileSync(path.join(root, 'src/server.js'), 'utf8');
-    assert.ok(/\/\^Bearer\\s\+\(\.\+\)\$\/i/.test(srv), '服务端 requestToken 要解析 Authorization: Bearer');
+    assert.ok(srv.includes("req.headers['x-wempkg-ui']") && srv.includes("u.searchParams.get('token')"), '服务端本机鉴权要认 X-Wempkg-Ui，并保留 SSE/播放器的 query token');
+    assert.ok(!srv.includes('Authorization') && !srv.includes('REMOTE_TOKEN'), '服务端不再接受远程 Bearer / REMOTE_TOKEN');
     const settings = fs.readFileSync(path.join(root, 'android/app/src/main/java/com/wempkg/app/ui/SettingsScreen.kt'), 'utf8');
     assert.ok(settings.includes('proxyHasAuth'), '代理含认证信息时界面要提示不会回显');
     const outputs = fs.readFileSync(path.join(root, 'android/app/src/main/java/com/wempkg/app/ui/OutputsScreen.kt'), 'utf8');
@@ -9616,6 +9708,226 @@ test('saveToken replace：换账号不继承旧账号名', () => {
       fs.symlinkSync(normal, okLink, process.platform === 'win32' ? 'junction' : 'dir');
       assert.doesNotThrow(() => cfg.assertOutputDirAllowed(path.join(okLink, 'out')));
     } finally {
+      fs.rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  console.log('\n[25] 附近分享：配对二维码 / 已配对列表 / 配对后直传 / 断点与校验');
+
+  test('附近分享：配对二维码协议、文件名清理与私网地址校验', () => {
+    const ns = require('../src/nearshare');
+    const pairQr = ns.encodePairQr({
+      deviceId: 'device-12345678', host: '192.168.1.20', port: 47823,
+      pairToken: 'abcdefghijklmnopQRSTUV12', fingerprint: 'a'.repeat(64), deviceName: '车机',
+    });
+    assert.ok(pairQr.startsWith('wempkg-pair://v1?'));
+    const link = ns.parsePairQr(pairQr);
+    assert.strictEqual(link.deviceId, 'device-12345678');
+    assert.strictEqual(link.host, '192.168.1.20');
+    assert.strictEqual(link.port, 47823);
+    assert.strictEqual(link.pairToken, 'abcdefghijklmnopQRSTUV12');
+    assert.strictEqual(link.fingerprint, 'a'.repeat(64));
+    assert.strictEqual(link.deviceName, '车机');
+    for (const bad of [
+      '', 'http://example.com',
+      'wempkg-near://v1?h=192.168.1.2&p=1&k=abcdefghijklmnop&f=' + 'a'.repeat(64),
+      'wempkg-pair://v2?d=device-12345678&h=192.168.1.2&p=47823&k=abcdefghijklmnop&f=' + 'a'.repeat(64),
+      'wempkg-pair://v1?d=x&h=192.168.1.2&p=47823&k=abcdefghijklmnop&f=' + 'a'.repeat(64),
+      'wempkg-pair://v1?d=device-12345678&h=8.8.8.8&p=47823&k=abcdefghijklmnop&f=' + 'a'.repeat(64),
+      'wempkg-pair://v1?d=device-12345678&h=192.168.1.2&p=70000&k=abcdefghijklmnop&f=' + 'a'.repeat(64),
+      'wempkg-pair://v1?d=device-12345678&h=192.168.1.2&p=47823&k=short&f=' + 'a'.repeat(64),
+      'wempkg-pair://v1?d=device-12345678&h=192.168.1.2&p=47823&k=abcdefghijklmnop&f=zzzz',
+    ]) {
+      assert.throws(() => ns.parsePairQr(bad), `应拒绝配对二维码：${bad}`);
+    }
+    assert.strictEqual(ns.sanitizeFileName('../目录/好东西.mpkg'), '好东西.mpkg');
+    assert.strictEqual(ns.sanitizeFileName('.hidden.zip'), 'hidden.zip');
+    assert.strictEqual(ns.sanitizeFileName('a/b\\c.mpkg'), 'c.mpkg');
+    assert.throws(() => ns.sanitizeFileName('note.txt'), /只支持/);
+    assert.throws(() => ns.sanitizeFileName('../../.mpkg'), /文件名无效|只支持/);
+    assert.strictEqual(ns.isPrivateIPv4('10.0.0.2'), true);
+    assert.strictEqual(ns.isPrivateIPv4('172.20.1.1'), true);
+    assert.strictEqual(ns.isPrivateIPv4('192.168.0.9'), true);
+    assert.strictEqual(ns.isPrivateIPv4('8.8.8.8'), false);
+    assert.strictEqual(ns.isPrivateIPv4('127.0.0.1'), false);
+  });
+
+  await testAsync('附近分享：扫码配对写入已配对列表、配对后发送、校验/入库/去重、凭据与指纹拒绝', async () => {
+    const ns = require('../src/nearshare');
+    const cfg = require('../src/config');
+    const { pinnedRequest, readJsonBody } = require('../src/https-pinned');
+    const hosts = ns.listLanAddresses();
+    if (!hosts.length) {
+      skipped++;
+      console.log('  - 跳过完整直传：当前环境没有可用的局域网 IPv4 地址');
+      return;
+    }
+    const base = tmp('nearshare');
+    const out1 = path.join(base, 'out1');
+    const out2 = path.join(base, 'out2');
+    const cacheDir = path.join(base, '.cache');
+    fs.mkdirSync(out1, { recursive: true });
+    fs.mkdirSync(out2, { recursive: true });
+    fs.mkdirSync(cacheDir, { recursive: true });
+    const oldOut = cfg.config.OUTPUT_DIR;
+    const oldCache = cfg.config.CACHE_DIR;
+    cfg.config.OUTPUT_DIR = out1;
+    cfg.config.CACHE_DIR = cacheDir;
+    const mpkgData = crypto.randomBytes(300 * 1024);
+    const zipData = crypto.randomBytes(64 * 1024);
+    fs.writeFileSync(path.join(out1, '测试 成品.mpkg'), mpkgData);
+    fs.writeFileSync(path.join(out1, '离线 网页.zip'), zipData);
+    fs.writeFileSync(path.join(out1, 'other.txt'), 'not shareable');
+    try {
+      assert.throws(() => ns.sanitizeFileName('other.txt'), /只支持/);
+      await assert.rejects(ns.createSession({ names: ['other.txt'], host: hosts[0].address }), /只支持/);
+
+      // 待接收端（例如车机）开启配对服务并展示配对二维码
+      const st0 = await ns.startStation({ deviceName: '车机测试', host: hosts[0].address, port: 0 });
+      assert.strictEqual(st0.active, true);
+      assert.ok(st0.station.qr.startsWith('wempkg-pair://v1?'));
+      assert.strictEqual(st0.station.deviceName, '车机测试');
+      assert.strictEqual(ns.activeActivity().station, true);
+      assert.strictEqual(ns.activeActivity().armed, false);
+      assert.strictEqual(ns.activeActivity().active, false, '仅后台监听、尚无已配对发送端时不应常驻保活');
+
+      // 错误配对码 / 错误证书指纹都应被拒绝
+      const badPairTok = st0.station.qr.replace(/k=[^&]+/, 'k=' + Buffer.alloc(24, 7).toString('base64url'));
+      await assert.rejects(ns.pairWithQr(badPairTok, { deviceName: '测试手机' }), /配对码/);
+      const badFp = st0.station.qr.replace(/f=[0-9a-f]{64}/, 'f=' + '0'.repeat(64));
+      await assert.rejects(ns.pairWithQr(badFp, { deviceName: '测试手机' }), /指纹/);
+
+      // 手机扫码配对后进入已配对列表
+      const paired = await ns.pairWithQr(st0.station.qr, { deviceName: '测试手机' });
+      assert.strictEqual(paired.device.id, st0.station.deviceId);
+      assert.strictEqual(paired.device.name, '车机测试');
+      assert.strictEqual(ns.listPaired().length, 1);
+      assert.strictEqual(ns.listPaired()[0].id, st0.station.deviceId);
+      const trusted = ns.stationSnapshot().station.paired;
+      assert.strictEqual(trusted.length, 1);
+      assert.strictEqual(trusted[0].name, '测试手机');
+      assert.strictEqual(ns.activeActivity().armed, true);
+      assert.strictEqual(ns.activeActivity().active, true, '存在已授权发送端时后台待接收必须计入保活活跃');
+
+      // 发送端临时文件服务（内部传输链接）仍校验指纹与令牌
+      const st = await ns.createSession({ names: ['测试 成品.mpkg', '离线 网页.zip'], deviceName: '测试手机', host: hosts[0].address });
+      assert.strictEqual(st.active, true);
+      assert.ok(st.session.qr.startsWith('wempkg-near://v1?'));
+      const probed = await ns.probe(st.session.qr);
+      assert.strictEqual(probed.sender.deviceName, '测试手机');
+      assert.strictEqual(probed.sender.files.length, 2);
+      const badLinkFp = st.session.qr.replace(/f=[0-9a-f]{64}/, 'f=' + '0'.repeat(64));
+      await assert.rejects(ns.probe(badLinkFp), /指纹/);
+      const badLinkTok = st.session.qr.replace(/k=[A-Za-z0-9_-]+/, 'k=' + Buffer.alloc(16, 9).toString('base64url'));
+      await assert.rejects(ns.probe(badLinkTok), /令牌/);
+
+      // 配对凭据错误时，待接收端拒绝发送请求
+      const target = ns.__getTargetsForTest()[0];
+      const myId = ns.loadOrCreateIdentity().deviceId;
+      const callSend = (token, qr = st.session.qr) => pinnedRequest({
+        host: hosts[0].address, port: st0.station.port, path: '/v1/send', method: 'POST',
+        headers: {
+          'X-Wempkg-Pair': token,
+          'Content-Type': 'application/json',
+          'Content-Length': String(Buffer.byteLength(JSON.stringify({ v: 1, sender: { id: myId, name: '测试手机' }, session: { qr } }))),
+        },
+        body: JSON.stringify({ v: 1, sender: { id: myId, name: '测试手机' }, session: { qr } }),
+        fingerprint: st0.station.fingerprint, timeoutMs: 12000,
+      });
+      const unauthorized = await callSend('wrong-token-1234567890');
+      assert.strictEqual(unauthorized.statusCode, 401);
+      await readJsonBody(unauthorized);
+
+      // 正确凭据：待接收端开始从发送端拉取，切到接收目录验证真实下载
+      cfg.config.OUTPUT_DIR = out2;
+      const accepted = await callSend(target.token);
+      assert.strictEqual(accepted.statusCode, 200);
+      const acceptedBody = await readJsonBody(accepted);
+      assert.strictEqual(acceptedBody.accepted, true);
+      const waitDone = async (timeoutMs = 15000) => {
+        const until = Date.now() + timeoutMs;
+        while (Date.now() < until) {
+          const s = ns.receiverSnapshot();
+          if (!s.active) return s.task;
+          await new Promise((r) => setTimeout(r, 40));
+        }
+        throw new Error('等待接收完成超时：' + JSON.stringify(ns.receiverSnapshot()));
+      };
+      const waitSenderIdle = async (timeoutMs = 3000) => {
+        const until = Date.now() + timeoutMs;
+        while (Date.now() < until) {
+          if (!ns.senderSnapshot().active) return;
+          await new Promise((r) => setTimeout(r, 40));
+        }
+        throw new Error('等待发送端收到 ack 后停止超时');
+      };
+      const done = await waitDone();
+      await waitSenderIdle();
+      assert.strictEqual(done.state, 'done', JSON.stringify(done));
+      assert.strictEqual(done.files.length, 2);
+      for (const f of done.files) assert.strictEqual(f.status, 'done', JSON.stringify(f));
+      assert.deepStrictEqual(fs.readFileSync(path.join(out2, '测试 成品.mpkg')), mpkgData);
+      assert.deepStrictEqual(fs.readFileSync(path.join(out2, '离线 网页.zip')), zipData);
+      assert.strictEqual(fs.existsSync(path.join(out2, '.near-' + done.files[0].sha256.slice(0, 24) + '.part')), false, '完成后不能留下 .part');
+      const meta = ns.getReceivedMeta();
+      assert.strictEqual(meta['测试 成品.mpkg'].fromNear, true);
+      assert.strictEqual(meta['离线 网页.zip'].fromNear, true);
+
+      // 同内容再次发送：按 SHA-256 去重跳过，不产生 "(2)" 副本
+      // 第一次接收完成后接收端会回 ack 停止发送端临时会话，所以这里重新建一个发送会话
+      const st2 = await ns.createSession({ names: ['测试 成品.mpkg', '离线 网页.zip'], deviceName: '测试手机', host: hosts[0].address });
+      const accepted2 = await callSend(target.token, st2.session.qr);
+      assert.strictEqual(accepted2.statusCode, 200);
+      await readJsonBody(accepted2);
+      const again = await waitDone();
+      assert.strictEqual(again.state, 'done');
+      assert.ok(again.files.every((f) => f.status === 'skipped'), JSON.stringify(again.files));
+      const names = fs.readdirSync(out2).filter((n) => !n.startsWith('.'));
+      assert.deepStrictEqual(names.sort(), ['测试 成品.mpkg', '离线 网页.zip'].sort());
+
+      // 已配对列表直接发送：走 /api/near/send 同一底层函数；本目录内的同内容文件会被跳过
+      const sent = await ns.sendToPaired({ deviceId: st0.station.deviceId, names: ['测试 成品.mpkg'], deviceName: '测试手机', host: hosts[0].address });
+      assert.strictEqual(sent.active, true);
+      assert.strictEqual(sent.target.id, st0.station.deviceId);
+      assert.strictEqual(sent.session.target.name, '车机测试');
+      const sendAgain = await waitDone();
+      await waitSenderIdle();
+      assert.strictEqual(sendAgain.state, 'done');
+      assert.strictEqual(sendAgain.files[0].status, 'skipped');
+      assert.ok(ns.listPaired()[0].lastUsedAt > 0);
+      await assert.rejects(ns.sendToPaired({ deviceId: 'missing-device-id', names: ['测试 成品.mpkg'], host: hosts[0].address }), /扫码配对/);
+
+      // 已验证的发送端文件：停止后内部链接立即失效
+      ns.stopSender('测试结束');
+      await assert.rejects(ns.probe(st.session.qr), /失败|拒绝|超时|关闭|不可达|连接/);
+      assert.strictEqual(ns.senderSnapshot().active, false);
+
+      // 移除已配对设备：同时撤销待接收端对自己的信任
+      await ns.removePaired(st0.station.deviceId);
+      assert.strictEqual(ns.listPaired().length, 0);
+      assert.strictEqual(ns.stationSnapshot().station.paired.length, 0);
+      assert.strictEqual(ns.activeActivity().armed, false);
+      assert.strictEqual(ns.activeActivity().active, false, '移除全部已授权发送端后应释放后台待接收保活');
+      await assert.rejects(ns.removePaired(st0.station.deviceId), (e) => e.statusCode === 404);
+
+      // 传输记录：接收/发送都落库，供成品库展示；清空后为空
+      const history = ns.listHistory();
+      assert.ok(history.some((r) => r.direction === 'receive' && r.peerName === '测试手机' && r.state === 'done'));
+      assert.ok(history.some((r) => r.direction === 'send' && r.peerName === '车机测试' && r.state === 'done'));
+      ns.clearHistory();
+      assert.strictEqual(ns.listHistory().length, 0);
+
+      // 停止配对服务后不可再连接
+      ns.stopStation('测试结束');
+      assert.strictEqual(ns.stationSnapshot().active, false);
+      await assert.rejects(ns.pairWithQr(st0.station.qr, { deviceName: '测试手机' }), /失败|拒绝|超时|不可达|关闭|连接/);
+      assert.throws(() => ns.pauseReceive(), (e) => e.statusCode === 404 || e.statusCode === 409);
+    } finally {
+      try { ns.stopSender('清理'); } catch { /* ignore */ }
+      try { ns.stopStation('清理'); } catch { /* ignore */ }
+      try { await ns.cancelReceive(); } catch { /* ignore */ }
+      cfg.config.OUTPUT_DIR = oldOut;
+      cfg.config.CACHE_DIR = oldCache;
       fs.rmSync(base, { recursive: true, force: true });
     }
   });
@@ -10008,6 +10320,14 @@ test('任务级保活：只在下载/打包/检测活跃时持前台服务与唤
   assert.ok(keep.includes('/api/activity') && keep.includes('stopForeground(STOP_FOREGROUND_REMOVE)') && keep.includes('stopSelf()'),
     '服务必须轮询 Node 活跃状态并在空闲时撤通知、停止自身');
   assert.ok(keep.includes('LEASES') && keep.includes('hold(') && keep.includes('release('), 'Java 侧长任务要用独立租约控制保活');
+  assert.ok(manifest.includes('FOREGROUND_SERVICE_CONNECTED_DEVICE') && manifest.includes('foregroundServiceType="dataSync|connectedDevice"'),
+    '附近分享后台待接收要走 connectedDevice 前台服务，避免占用 dataSync 6 小时额度');
+  assert.ok(keep.includes('FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE') && keep.includes('optBoolean("dataSync"'),
+    '保活服务要按 Node 返回的 dataSync 标记在 dataSync / connectedDevice 之间切换');
+  const nearUi = read('android/app/src/main/java/com/wempkg/app/ui/NearShareScreen.kt');
+  assert.ok(nearUi.includes('KeepAliveService.hold(appCtx, "near-send")') && nearUi.includes('KeepAliveService.release(lease)'),
+    '发送请求全过程必须持有保活租约，避免刚点发送就锁屏被冻结');
+  assert.ok(nearUi.includes('KeepAliveService.syncNode(appCtx)'), '配对/解除配对后要同步刷新附近分享保活状态');
   assert.ok(!main.includes('KeepAliveService.start(getApplicationContext())'), 'App 启动不能再无条件常驻前台服务');
   assert.ok(main.includes('KeepAliveService.syncNode(getApplicationContext())'), '启动后按 Node 活跃状态按需补拉保活');
   assert.ok(dl.includes('KeepAliveService.hold(') && dl.includes('KeepAliveService.release('), '应用内更新包下载期间必须保活');

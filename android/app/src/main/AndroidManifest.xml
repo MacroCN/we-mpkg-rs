@@ -12,6 +12,9 @@
     <!-- 仅在下载/打包/检测等任务活跃时持有 PARTIAL_WAKE_LOCK，空闲立即释放 -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <!-- 附近分享后台待接收：按 connectedDevice 前台服务保活，不受 Android 15+ dataSync 6 小时额度限制 -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+    <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- 应用内更新：下载完直接拉起系统安装器（首次要用户在系统里允许「安装未知应用」） -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
@@ -26,6 +29,10 @@
          必须声明并在运行时申请 ACCESS_LOCAL_NETWORK（属于 NEARBY_DEVICES 权限组）；
          仅本机 127.0.0.1 回环访问不受影响。旧的 NEARBY_WIFI_DEVICES 方案已在 Android 17 废弃。 -->
     <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
+    <!-- 附近分享接收端扫码：CameraX 预览 + 本地 ZXing 解码，不联网、不上传画面 -->
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
+    <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
 
     <!-- Android 11+ 包可见性：要能查询/拉起壁纸引擎（安卓官方客户端） -->
     <queries>
@@ -63,7 +70,7 @@
         <service
             android:name=".KeepAliveService"
             android:exported="false"
-            android:foregroundServiceType="dataSync" />
+            android:foregroundServiceType="dataSync|connectedDevice" />
 
         <!-- 把成品 mpkg 以 content:// 授权给壁纸引擎（不依赖 androidx FileProvider） -->
         <!-- 更新包下载后交给安装器：content:// 授权，只放开 update 目录里的 .apk -->

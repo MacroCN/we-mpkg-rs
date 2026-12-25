@@ -2,9 +2,7 @@ package com.wempkg.app.ui
 
 import com.wempkg.app.KeepAliveService
 import com.wempkg.app.Logx
-import android.graphics.Bitmap
 import android.widget.Toast
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -45,7 +43,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -56,8 +53,6 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.LifecycleOwner
-import com.google.zxing.BarcodeFormat
-import com.google.zxing.qrcode.QRCodeWriter
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -80,9 +75,6 @@ private data class CdnNodeRow(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsScreen(
-    currentUrl: String,
-    onServerChange: (String) -> Unit,
-    onToken: (String) -> Unit = {},
     themeMode: String = "auto",
     onThemeMode: (String) -> Unit = {},
     uiStyle: String = "glass",
@@ -182,10 +174,6 @@ fun SettingsScreen(
                 ?: UpdateDownloader.adoptLegacy(context, UpdateDownloader.legacyApkFileName(p.ver), name, p.sha256)
         }
     }
-    val isLocal = !Api.remote
-    var showRemote by remember { mutableStateOf(!isLocal) }
-    var remoteUrl by remember { mutableStateOf(if (isLocal) "" else currentUrl) }
-    var remoteToken by remember { mutableStateOf("") }
     var proxyText by remember { mutableStateOf<String?>(null) }
     var proxyMsg by remember { mutableStateOf<String?>(null) }
     var mirrorText by remember { mutableStateOf<String?>(null) }
@@ -365,11 +353,6 @@ fun SettingsScreen(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             SettingsCard(t("账号与连接","Account & connection")) {
-                SettingRow(
-                    t("运行模式","Mode"),
-                    if (showRemote) t("远程","Remote") else t("本地","Local"),
-                ) { activeSheet = "mode" }
-                SettingsRowDivider()
                 SettingRow(
                     t("Steam 账号","Steam account"),
                     if (loggedIn) accountName else t("未登录","Signed out"),
@@ -706,60 +689,6 @@ fun SettingsScreen(
                     .padding(start = 20.dp, end = 20.dp, top = 4.dp, bottom = 28.dp),
             ) {
                 when (sheet) {
-                    "mode" -> {
-                        SheetTitle(t("运行模式","Mode"))
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            GlassChoiceChip(t("本地","Local"), isLocal && !showRemote) {
-                                showRemote = false
-                                if (!isLocal) {
-                                    Native.get()?.startLocal()
-                                    onServerChange("http://127.0.0.1:3092")
-                                }
-                            }
-                            GlassChoiceChip(t("远程","Remote"), showRemote) { showRemote = true }
-                        }
-                        Spacer(Modifier.height(10.dp))
-                        InfoRow(t("当前地址","Current URL"), currentUrl)
-                        if (showRemote) {
-                            Spacer(Modifier.height(10.dp))
-                            GlassInput(
-                                remoteUrl,
-                                { remoteUrl = it },
-                                t("电脑端地址，如 http://192.168.1.5:${com.wempkg.app.AppPorts.REMOTE}",
-                                  "Remote address, e.g. http://192.168.1.5:${com.wempkg.app.AppPorts.REMOTE}"),
-                            )
-                            // 判据交给 NetUrl，和实际补端口的地方同一份实现（https 无端口不补、不提示）
-                            val lacksPort = com.wempkg.app.NetUrl.lacksPort(remoteUrl)
-                            if (lacksPort) {
-                                Spacer(Modifier.height(6.dp))
-                                Text(
-                                    t("没写端口，将按 ${com.wempkg.app.AppPorts.REMOTE} 连接（电脑端默认端口；写 ${com.wempkg.app.AppPorts.WEB} 是手机自己的服务）",
-                                      "No port given — connecting to ${com.wempkg.app.AppPorts.REMOTE} (the desktop default; ${com.wempkg.app.AppPorts.WEB} is the phone's own service)"),
-                                    color = Glass.InkFaint, fontSize = 11.sp,
-                                )
-                            }
-                            Spacer(Modifier.height(8.dp))
-                            GlassInput(remoteToken, { remoteToken = it }, t("远程访问 token（可留空）","Remote access token (optional)"), password = true)
-                            Spacer(Modifier.height(10.dp))
-                            GlassButton(t("连接远程","Connect"), modifier = Modifier.fillMaxWidth(), primary = true, enabled = remoteUrl.isNotBlank()) {
-                                val url = remoteUrl.trim()
-                                // 地址里自带 ?token= 时优先用它，输入框留空也能连
-                                val tok = remoteToken.trim().ifEmpty { Api.tokenOf(url) }
-                                Native.get()?.startRemote(url, tok)
-                                onToken(tok)
-                                onServerChange(Api.apiBaseOf(url, com.wempkg.app.AppPorts.REMOTE))
-                                activeSheet = null
-                            }
-                        } else {
-                            Spacer(Modifier.height(6.dp))
-                            Text(
-                                t("本地模式：手机自己跑 Node + 打包引擎；要连电脑就切「远程」。","Local: the phone runs Node and the packer itself. Switch to Remote to use a PC."),
-                                color = Glass.InkFaint, fontSize = 11.sp,
-                            )
-                        }
-                        SheetFooter { activeSheet = null }
-                    }
-
                     "account" -> {
                         SheetTitle(t("Steam 账号","Steam account"))
                         if (loggedIn) {
@@ -777,10 +706,7 @@ fun SettingsScreen(
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 GlassChoiceChip(t("扫码登录","QR"), mode == "qr", dense = true) { switchLoginMode("qr") }
                                 GlassChoiceChip(t("账号密码","Password"), mode == "password", dense = true) { switchLoginMode("password") }
-                                // 远程模式下本地 Node 不启动，导入写的是本地文件、不参与远程鉴权 —— 不显示入口
-                                if (isLocal) {
-                                    GlassChoiceChip(t("导入凭据","Import"), mode == "token", dense = true) { switchLoginMode("token") }
-                                }
+                                GlassChoiceChip(t("导入凭据","Import"), mode == "token", dense = true) { switchLoginMode("token") }
                             }
                             Spacer(Modifier.height(12.dp))
 
@@ -927,13 +853,7 @@ fun SettingsScreen(
                                 }
 
                                 else -> {
-                                    if (!isLocal) {
-                                        // 用户可能在本地模式切到 token 后又切到远程：这里兜一层，别让输入框误导
-                                        Text(
-                                            t("远程模式请在服务端登录，本地导入不生效","Sign in on the server in remote mode; local import has no effect."),
-                                            color = Glass.InkDim, fontSize = 12.sp,
-                                        )
-                                    } else {
+                                    run {
                                         GlassInput(tokenText, { tokenText = it }, t("粘贴 token.json 的内容","Paste the contents of token.json"), singleLine = false, minHeight = 96.dp)
                                         Spacer(Modifier.height(10.dp))
                                         GlassButton(
@@ -1823,29 +1743,6 @@ private fun openEmailApp(context: android.content.Context) {
     ).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
     if (runCatching { context.startActivity(mailto) }.isSuccess) return
     Toast.makeText(context, t("没有可用的邮件应用","No email app available"), Toast.LENGTH_LONG).show()
-}
-
-@Composable
-private fun QrImage(content: String, modifier: Modifier = Modifier) {
-    val bitmap = remember(content) { runCatching { qrBitmap(content, 512) }.getOrNull() }
-    if (bitmap == null) {
-        Text(t("二维码生成失败，请重试","QR generation failed, try again"), color = Glass.Danger, fontSize = 12.sp)
-        return
-    }
-    Box(modifier.clip(RoundedCornerShape(18.dp)).background(Color.White).padding(10.dp)) {
-        Image(bitmap.asImageBitmap(), contentDescription = t("登录二维码","Sign-in QR code"), modifier = Modifier.size(200.dp))
-    }
-}
-
-private fun qrBitmap(content: String, size: Int): Bitmap {
-    val matrix = QRCodeWriter().encode(content, BarcodeFormat.QR_CODE, size, size)
-    val pixels = IntArray(size * size)
-    for (y in 0 until size) {
-        for (x in 0 until size) {
-            pixels[y * size + x] = if (matrix.get(x, y)) 0xFF05070C.toInt() else 0xFFFFFFFF.toInt()
-        }
-    }
-    return Bitmap.createBitmap(pixels, size, size, Bitmap.Config.ARGB_8888)
 }
 
 private fun stateText(login: JSONObject?): String = when (login?.str("state")) {

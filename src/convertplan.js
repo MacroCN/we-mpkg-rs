@@ -188,5 +188,5 @@ class Checkpoint {
 }
 
 module.exports = {
-  PLAN_VERSION, sha256Buffer, writeJsonAtomic, readJsonSafe, buildPlan, writePlan, Checkpoint,
+  PLAN_VERSION, sha256Buffer, sha256File, writeJsonAtomic, readJsonSafe, buildPlan, writePlan, Checkpoint,
 };

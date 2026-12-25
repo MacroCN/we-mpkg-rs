@@ -38,6 +38,16 @@ const BROWSE_DEADLINE_MS = 25_000;
 
 const dlhub = require('./dlhub');
 const cdn = require('./cdn');
+let nearMod = null;
+function nearShare() {
+  if (!nearMod) nearMod = require('./nearshare');
+  return nearMod;
+}
+let outputInfoMod = null;
+function outputInfo() {
+  if (!outputInfoMod) outputInfoMod = require('./outputinfo');
+  return outputInfoMod;
+}
 const guard = require('./guard');
 const { json, readBody, withDeadline, intParam } = require('./http-util');
 const safeEqual = guard.safeEqual;
@@ -75,22 +85,10 @@ function proxyHasAuth(raw) {
 const isLoopbackAddress = guard.isLoopbackAddress;
 
 function requestToken(req, u) {
-  // 本机 ui-token 走这个头；远程模式也允许 query/cookie/Bearer
+  // 本机 ui-token：普通 JSON 走 X-Wempkg-Ui 头；SSE / 播放器加不了自定义头，允许本机 query token。
+  // 远程模式已移除，不再接受 cookie / Bearer。
   const ui = String(req.headers['x-wempkg-ui'] || '').trim();
   if (ui) return ui;
-  const auth = String(req.headers.authorization || '');
-  const bearer = /^Bearer\s+(.+)$/i.exec(auth);
-  if (bearer) return bearer[1].trim();
-  const cookie = String(req.headers.cookie || '');
-  const hit = /(?:^|;\s*)we_mpkg_token=([^;]+)/.exec(cookie);
-  if (hit) {
-    try {
-      return decodeURIComponent(hit[1]);
-    } catch {
-      // 畸形转义（%ZZ）不该把 401 变成 500，按「没有令牌」处理
-      return '';
-    }
-  }
   return u.searchParams.get('token') || '';
 }
 
@@ -101,7 +99,6 @@ function requestToken(req, u) {
  */
 function guardRequest(req, res, u, pn) {
   // Host 白名单：DNS rebinding 下 Origin 可以和 Host 完全相同，只有 Host 本身能判断。
-  // 本机服务只认 localhost / IP 字面量（远程模式的局域网 IP 也是 IP 字面量，照样能进）。
   const hc = guard.checkHost(req.headers.host);
   if (!hc.ok) {
     if (pn.startsWith('/api/')) json(res, 403, { error: `拒绝请求：${hc.reason}` });
@@ -111,22 +108,14 @@ function guardRequest(req, res, u, pn) {
     }
     return true;
   }
+  // 远程电脑模式已移除：API 端口只服务本机（回环）请求。
   const remote = !isLoopbackAddress(req.socket && req.socket.remoteAddress);
   if (remote) {
-    if (!config.REMOTE_TOKEN) {
-      json(res, 403, { error: '远程访问未启用：请先设置 WE_MPKG_TOKEN，再设置 WE_MPKG_HOST' });
-      return true;
-    }
-    if (!safeEqual(requestToken(req, u), config.REMOTE_TOKEN)) {
-      if (pn.startsWith('/api/')) json(res, 401, { error: '访问令牌无效' });
-      else { res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' }); res.end('访问令牌无效'); }
-      return true;
-    }
-    if (u.searchParams.get('token')) {
-      res.setHeader('Set-Cookie',
-        `we_mpkg_token=${encodeURIComponent(config.REMOTE_TOKEN)}; HttpOnly; SameSite=Strict; Path=/; Max-Age=31536000`);
-    }
-  } else if (UI_TOKEN && !(pn === '/api/ping' && req.method === 'GET')) {
+    if (pn.startsWith('/api/')) json(res, 403, { error: '仅允许本机访问（远程电脑模式已移除）' });
+    else { res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' }); res.end('仅允许本机访问'); }
+    return true;
+  }
+  if (UI_TOKEN && !(pn === '/api/ping' && req.method === 'GET')) {
     // 本机请求也要口令：同机其它 App 能连上 127.0.0.1，但没有 App 私有目录里的 token。
     // /api/ping 只回 ok，用于启动探测，不暴露任何数据。
     if (!safeEqual(requestToken(req, u), UI_TOKEN)) {
@@ -474,9 +463,13 @@ const server = http.createServer(async (req, res) => {
       const activeJobs = st ? Number(st.active) || 0 : 0;
       const cdnRunning = cdnTestState.state === 'running';
       const updateChecking = activeUpdateChecks > 0;
+      let near = { sending: false, receiving: false, station: false, armed: false, active: false };
+      try { near = nearShare().activeActivity(); } catch { /* 附近分享模块异常不影响保活判定 */ }
+      const dataSync = activeJobs > 0 || cdnRunning || updateChecking;
       return json(res, 200, {
         ok: true,
-        active: activeJobs > 0 || cdnRunning || updateChecking,
+        active: dataSync || near.active,
+        dataSync,
         jobs: {
           active: activeJobs,
           running: st ? Number(st.running) || 0 : 0,
@@ -484,6 +477,7 @@ const server = http.createServer(async (req, res) => {
         },
         cdn: cdnRunning,
         updateCheck: updateChecking,
+        near,
       });
     }
     if (pn === '/api/filters') {
@@ -890,6 +884,7 @@ const server = http.createServer(async (req, res) => {
         // 显式退出＝整套都停（下载中心也停，队列已落盘，下次启动接着排）。
         // 先验证端口上的 hub 归属（带口令时 pingHub 会校验 challenge-response），
         // 再发送仅应交给自家 hub 的口令头；绝不向占端口的未知进程发 X-Wempkg-Ui。
+        try { if (nearMod) { nearMod.stopSender('程序退出'); nearMod.stopStation('程序退出'); } } catch { /* ignore */ }
         try { server.close(); } catch { /* ignore */ }
         void (async () => {
           try {
@@ -1369,18 +1364,31 @@ const server = http.createServer(async (req, res) => {
     }
     if (pn === '/api/outputs') {
       ensureDirs();
-      const files = [];
-      for (const f of await fs.promises.readdir(config.OUTPUT_DIR, { withFileTypes: true })) {
-        if (!f.isFile() || !f.name.toLowerCase().endsWith('.mpkg')) continue;
+      const near = nearShare();
+      const meta = near.getReceivedMeta();
+      const files = await near.listOutputFiles();
+      const oi = outputInfo();
+      const jobMap = oi.loadJobOutputMap();
+      const out = await Promise.all(files.map(async (f) => {
+        let info = { type: 'unknown', itemId: '' };
         try {
-          const st = await fs.promises.stat(path.join(config.OUTPUT_DIR, f.name));
-          files.push({ name: f.name, size: st.size, mtime: st.mtimeMs });
-        } catch { /* 读取瞬间被删，跳过 */ }
-      }
-      files.sort((a, b) => b.mtime - a.mtime);
-      return json(res, 200, { files });
+          info = await oi.describeOutput(path.join(config.OUTPUT_DIR, f.name), f.name, f, jobMap);
+        } catch { /* 类型识别失败不影响成品列出 */ }
+        return {
+          name: f.name,
+          size: f.size,
+          mtime: f.mtime,
+          kind: f.name.toLowerCase().endsWith('.zip') ? 'zip' : 'mpkg',
+          type: info.type,
+          itemId: info.itemId,
+          fromNear: !!(meta[f.name] && meta[f.name].fromNear),
+          receivedAt: (meta[f.name] && meta[f.name].receivedAt) || 0,
+        };
+      }));
+      out.sort((a, b) => b.mtime - a.mtime);
+      return json(res, 200, { files: out });
     }
-    // 成品库删除：只允许删输出目录里、以 .mpkg 结尾的文件；支持批量
+    // 成品库删除：只允许删输出目录里、以 .mpkg / .zip 结尾的文件；支持批量
     if (pn === '/api/outputs/delete' && req.method === 'POST') {
       ensureDirs();
       const body = await readJsonBody(req);
@@ -1388,6 +1396,7 @@ const server = http.createServer(async (req, res) => {
       if (!names.length) return json(res, 400, { error: '缺少要删除的文件名' });
       const deleted = [];
       const failed = [];
+      const near = nearShare();
       for (const raw of names) {
         const rawName = String(raw);
         const name = path.basename(rawName);
@@ -1396,7 +1405,8 @@ const server = http.createServer(async (req, res) => {
           failed.push({ name: rawName, error: '路径不合法' }); continue;
         }
         const full = path.join(config.OUTPUT_DIR, name);
-        if (!name.toLowerCase().endsWith('.mpkg')) { failed.push({ name: rawName, error: '只能删除 mpkg 成品' }); continue; }
+        const lower = name.toLowerCase();
+        if (!lower.endsWith('.mpkg') && !lower.endsWith('.zip')) { failed.push({ name: rawName, error: '只能删除 mpkg 或 zip 成品' }); continue; }
         if (path.dirname(path.resolve(full)) !== path.resolve(config.OUTPUT_DIR)) { failed.push({ name, error: '路径不合法' }); continue; }
         try {
           await fs.promises.unlink(full);
@@ -1405,7 +1415,107 @@ const server = http.createServer(async (req, res) => {
           failed.push({ name, error: e && e.code === 'ENOENT' ? '文件不存在' : (e && e.message) });
         }
       }
+      if (deleted.length) {
+        try { near.forgetReceived(deleted); } catch { /* 元数据清理失败不影响删除结果 */ }
+      }
       return json(res, failed.length ? 207 : 200, { ok: failed.length === 0, deleted, failed });
+    }
+    // ---- 附近分享（应用内二维码扫码直传） ----
+    if (pn === '/api/near/network' && req.method === 'GET') {
+      const addresses = nearShare().listLanAddresses();
+      return json(res, 200, {
+        ok: true,
+        addresses,
+        selected: addresses.length ? addresses[0] : null,
+        hint: addresses.length ? '' : '没有找到局域网地址，请先连接 Wi-Fi 或开启热点',
+      });
+    }
+    if (pn === '/api/near/start' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      const names = Array.isArray(body.names) ? body.names.map((x) => String(x)) : [];
+      const snap = await nearShare().createSession({
+        names,
+        deviceName: body.deviceName,
+        host: body.host,
+      });
+      return json(res, 200, snap);
+    }
+    if (pn === '/api/near/status' && req.method === 'GET') {
+      return json(res, 200, nearShare().senderSnapshot());
+    }
+    if (pn === '/api/near/active' && req.method === 'GET') {
+      const near = nearShare();
+      return json(res, 200, {
+        ok: true,
+        sending: near.senderSnapshot(),
+        receiving: near.receiverSnapshot(),
+      });
+    }
+    if (pn === '/api/near/history' && req.method === 'GET') {
+      return json(res, 200, { ok: true, records: nearShare().listHistory() });
+    }
+    if (pn === '/api/near/history/clear' && req.method === 'POST') {
+      return json(res, 200, nearShare().clearHistory());
+    }
+    if (pn === '/api/near/stop' && req.method === 'POST') {
+      const out = nearShare().stopSender('用户停止分享');
+      return json(res, 200, out);
+    }
+    if (pn === '/api/near/pair' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      const out = await nearShare().pairWithQr(String(body.qr || ''), { deviceName: body.deviceName });
+      return json(res, 200, out);
+    }
+    if (pn === '/api/near/pair/start' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      const out = await nearShare().startStation({
+        deviceName: body.deviceName,
+        host: body.host,
+      });
+      return json(res, 200, out);
+    }
+    if (pn === '/api/near/pair/stop' && req.method === 'POST') {
+      return json(res, 200, nearShare().stopStation('用户停止配对'));
+    }
+    if (pn === '/api/near/pair/status' && req.method === 'GET') {
+      return json(res, 200, nearShare().stationSnapshot());
+    }
+    if (pn === '/api/near/pair/unpair' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      return json(res, 200, nearShare().unpairTrusted(String(body.id || '')));
+    }
+    if (pn === '/api/near/paired' && req.method === 'GET') {
+      return json(res, 200, { ok: true, devices: nearShare().listPaired() });
+    }
+    if (pn === '/api/near/paired/remove' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      return json(res, 200, await nearShare().removePaired(String(body.id || '')));
+    }
+    if (pn === '/api/near/send' && req.method === 'POST') {
+      const body = await readJsonBody(req);
+      const names = Array.isArray(body.names) ? body.names.map((x) => String(x)) : [];
+      const out = await nearShare().sendToPaired({
+        deviceId: String(body.deviceId || ''),
+        names,
+        deviceName: body.deviceName,
+        host: body.host,
+      });
+      return json(res, 200, out);
+    }
+    if (pn === '/api/near/receive' && req.method === 'GET') {
+      return json(res, 200, nearShare().receiverSnapshot());
+    }
+    if (pn === '/api/near/receive/pause' && req.method === 'POST') {
+      return json(res, 200, nearShare().pauseReceive());
+    }
+    if (pn === '/api/near/receive/resume' && req.method === 'POST') {
+      return json(res, 200, nearShare().resumeReceive());
+    }
+    if (pn === '/api/near/receive/cancel' && req.method === 'POST') {
+      return json(res, 200, await nearShare().cancelReceive());
+    }
+    if (pn === '/api/near/receive/retry' && req.method === 'POST') {
+      return json(res, 200, nearShare().retryReceive());
     }
     // 下载中心页面：单独端口、单独进程，主页面关掉也不影响下载
     if (pn === '/downloads' || pn === '/downloads/') {
@@ -1550,12 +1660,7 @@ function start(port = config.PORT, opts = {}) {
 
   return new Promise((resolve, reject) => {
     server.once('error', reject);
-    let host = config.LISTEN_HOST;
-    const loopback = guard.isLoopbackHost(host);
-    if (!loopback && !config.REMOTE_TOKEN) {
-      console.log('  ⚠ WE_MPKG_HOST 指向局域网，但没有设置 WE_MPKG_TOKEN；为避免局域网裸奔，本次只监听 127.0.0.1');
-      host = '127.0.0.1';
-    }
+    const host = '127.0.0.1';
     server.listen(port, host, () => {
       // 纯净的 Node 冷启动耗时（进程起 → 端口可用），不打跨进程对时：
       // 和 Java 侧的 BootTrace 相减≈进程创建 + so 加载 + 线程调度
@@ -1579,10 +1684,11 @@ function start(port = config.PORT, opts = {}) {
       if (opts.autoResumeHub === true) {
         setImmediate(() => {
           hub().catch((e) => console.log(`  ⚠ 下载中心拉起失败（启动恢复）: ${e.message}`));
+          // 附近配对服务后台常驻：打开 App 即监听，配对弹窗关闭后仍可接收已配对设备发来的文件
+          nearShare().startStation({}).catch((e) => {
+            console.log(`  ⚠ 附近配对服务后台启动失败（打开配对弹窗时会重试）: ${e.message}`);
+          });
         });
-      }
-      if (!guard.isLoopbackHost(host)) {
-        console.log(`  网络监听地址: ${host}（已启用访问令牌，请用带 ?token= 的地址打开）`);
       }
       console.log(`  输出目录: ${config.OUTPUT_DIR}`);
       if (!config.PROXY) console.log('  （可用 WE_MPKG_PROXY / HTTPS_PROXY 指定代理）\n');

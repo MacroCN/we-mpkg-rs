@@ -10,19 +10,13 @@ package com.wempkg.app;
  *
  * 端口经 JNI（shim.cpp）写进 PORT / WE_MPKG_DLHUB_PORT 环境变量，交给 Node 侧读取，
  * Java 侧只用这里的一份常量（MainActivity / KeepAliveService / NodeRunner 共用）。
+ * 远程电脑模式已移除，界面仅连接本机 WEB 端口。
  */
 public final class AppPorts {
     /** 主界面（wempkg serve） */
     public static final int WEB = 3092;
     /** 下载中心（dlhub） */
     public static final int HUB = 3093;
-    /**
-     * 远程模式连电脑时，地址没写端口的默认值。
-     *
-     * 电脑端 `npm start` 用的是 src/config.js 里的 PORT（3090），和手机自己的 3092 不是一个值；
-     * 远程地址补 3092 会指到一个没在监听的端口上，照样白等 connect timeout。
-     */
-    public static final int REMOTE = 3090;
 
     private AppPorts() {}
 }

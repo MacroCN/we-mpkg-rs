@@ -215,8 +215,8 @@ fun VideoPlayScreen(item: ShopItem, onClose: () -> Unit) {
 
     fun playUrl(seg: String, forceRaw: Boolean = false): String {
         val b = Api.base.trimEnd('/')
-        // 播放器不能加自定义头：本机带 ui-token，远程带 WE_MPKG_TOKEN
-        val t = if (Api.isLoopbackBase(b)) Api.uiToken else Api.token
+        // 播放器不能加自定义头：本机地址只能把 ui-token 放 query
+        val t = Api.uiToken
         val tok = if (t.isNotEmpty()) "&token=" + URLEncoder.encode(t, "UTF-8") else ""
         val raw = if (forceRaw) "&raw=1" else ""
         return "$b/api/play/$seg?id=" + URLEncoder.encode(item.id, "UTF-8") + raw + tok

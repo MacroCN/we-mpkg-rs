@@ -130,8 +130,12 @@ dependencies {
     // 工坊预览大量是 GIF/动态 WebP：不加这个解码器 Coil 只会解出第一帧或直接黑屏
     implementation 'io.coil-kt:coil-gif:2.7.0'
     implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0'
-    // 扫码登录：把 Steam 的 qrChallengeUrl 画成二维码
+    // 扫码登录 / 附近分享：把二维码画出来，并用 CameraX + ZXing 扫附近分享二维码
     implementation 'com.google.zxing:core:3.5.3'
+    implementation 'androidx.camera:camera-core:1.4.2'
+    implementation 'androidx.camera:camera-camera2:1.4.2'
+    implementation 'androidx.camera:camera-lifecycle:1.4.2'
+    implementation 'androidx.camera:camera-view:1.4.2'
     // 真·背景模糊（液态玻璃）：Backdrop 负责取样底层内容 + 模糊 + AGSL 折射
     implementation 'io.github.kyant0:backdrop:2.0.2'
     // 视频壁纸预览（边下边播）：/api/play/video 的 Range 流直接喂给 ExoPlayer

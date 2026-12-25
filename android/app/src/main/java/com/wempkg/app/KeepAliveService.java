@@ -37,8 +37,9 @@ import java.util.concurrent.Executors;
  *
  *  • 界面发起下载/打包/继续/重试任务、CDN 测速、检查更新、导出诊断包、下载更新包时，
  *    会先通过 {@link #hold} 或 {@link #syncNode} 拉起本服务；
- *  • 服务运行期间每 2.5 秒轮询 /api/activity（Node 的排队/下载/打包/测速/检查更新状态），
- *    只有任务仍活跃或还有 Java 侧租约时才保持前台服务并持有 PARTIAL_WAKE_LOCK；
+ *  • 服务运行期间每 2.5 秒轮询 /api/activity（Node 的排队/下载/打包/测速/检查更新状态，
+ *    以及附近分享「已配对等待接收」状态），只有任务/附近分享仍活跃或还有 Java 侧租约时才保持
+ *    前台服务并持有 PARTIAL_WAKE_LOCK；下载类任务走 dataSync，附近分享待接收走 connectedDevice；
  *  • 任务暂停、完成、失败、取消，或租约全部释放后，连续确认空闲两次就撤通知、
  *    释放唤醒锁并 stopSelf()，不再耗电也不再占前台服务额度；
  *  • 进程被杀后不自动拉起（START_NOT_STICKY）；没有 Node 进程时保活没有意义。
@@ -51,6 +52,9 @@ public class KeepAliveService extends Service {
     private static final String CHANNEL_ID = "wempkg-keepalive";
     private static final int NOTIFICATION_ID = 1001;
     private static final String ACTION_STOP = "com.wempkg.app.STOP_KEEPALIVE";
+    private static final String EXTRA_FG_TYPE = "fg_type";
+    private static final int TYPE_TASK = ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC;
+    private static final int TYPE_CONNECTED = ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE;
     private static final int PORT = AppPorts.WEB;
 
     /** 活跃期间轮询 Node 状态的间隔 */
@@ -78,6 +82,7 @@ public class KeepAliveService extends Service {
     private PowerManager.WakeLock wakeLock;
     private String uiToken = "";
     private boolean foregroundStarted = false;
+    private int foregroundType = 0;
     private int idlePolls = 0;
     private long unknownSince = 0L;
 
@@ -93,9 +98,14 @@ public class KeepAliveService extends Service {
      * 否则服务会在首次空闲确认后自行停止。
      */
     public static void start(Context ctx) {
+        start(ctx, TYPE_TASK);
+    }
+
+    private static void start(Context ctx, int fgType) {
         if (ctx == null) return;
         Context app = ctx.getApplicationContext();
         Intent i = new Intent(app, KeepAliveService.class);
+        i.putExtra(EXTRA_FG_TYPE, fgType == TYPE_CONNECTED ? TYPE_CONNECTED : TYPE_TASK);
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 app.startForegroundService(i);
@@ -120,7 +130,7 @@ public class KeepAliveService extends Service {
         String name = (tag == null || tag.trim().isEmpty()) ? "work" : tag.trim();
         String token = name + "#" + System.nanoTime();
         LEASES.put(token, SystemClock.elapsedRealtime() + LEASE_MAX_MS);
-        start(ctx);
+        start(ctx, TYPE_TASK);
         return token;
     }
 
@@ -156,7 +166,10 @@ public class KeepAliveService extends Service {
                             r = fetchActivity(app, fresh);
                         }
                     }
-                    if (r == 1 && INSTANCE == null) start(app);
+                    if (INSTANCE == null) {
+                        if (r == 1) start(app, TYPE_TASK);
+                        else if (r == 4) start(app, TYPE_CONNECTED);
+                    }
                 } catch (Throwable ignored) { /* 检查失败就保持现状，下次任务触达再试 */ }
             }
         }, "wempkg-keepalive-sync");
@@ -174,18 +187,31 @@ public class KeepAliveService extends Service {
         uiToken = NodeRunner.uiToken(this);
     }
 
-    private void ensureForegroundAndLock() {
+    private void ensureForegroundAndLock(int requestedType) {
+        int type = requestedType == TYPE_CONNECTED ? TYPE_CONNECTED : TYPE_TASK;
         if (!foregroundStarted) {
-            Notification n = buildNotification();
+            Notification n = buildNotification(type);
             try {
                 if (Build.VERSION.SDK_INT >= 29) {
-                    startForeground(NOTIFICATION_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
+                    startForeground(NOTIFICATION_ID, n, type);
                 } else {
                     startForeground(NOTIFICATION_ID, n);
                 }
                 foregroundStarted = true;
+                foregroundType = type;
             } catch (Throwable t) {
                 Log.w(TAG, "startForeground failed: " + t.getMessage());
+            }
+        } else if (foregroundType != type) {
+            try {
+                if (Build.VERSION.SDK_INT >= 29) {
+                    startForeground(NOTIFICATION_ID, buildNotification(type), type);
+                } else {
+                    startForeground(NOTIFICATION_ID, buildNotification(type));
+                }
+                foregroundType = type;
+            } catch (Throwable t) {
+                Log.w(TAG, "switch foreground type failed: " + t.getMessage());
             }
         }
         if (!foregroundStarted) return;
@@ -221,11 +247,14 @@ public class KeepAliveService extends Service {
             try {
                 stopForeground(STOP_FOREGROUND_REMOVE);
             } catch (Throwable ignored) { }
+            foregroundStarted = false;
+            foregroundType = 0;
             NodeRunner.shutdownAndExit(getApplicationContext(), PORT);
             stopSelf();
             return START_NOT_STICKY;
         }
-        ensureForegroundAndLock();
+        int requestedType = intent != null ? intent.getIntExtra(EXTRA_FG_TYPE, TYPE_TASK) : TYPE_TASK;
+        ensureForegroundAndLock(requestedType);
         if (!foregroundStarted) {
             releaseWakeLock();
             stopSelf();
@@ -279,8 +308,8 @@ public class KeepAliveService extends Service {
     }
 
     /**
-     * 查询 /api/activity。返回 1=活跃、0=空闲、-3=Node 已不在监听（连接被拒）、
-     * -1=读超时/其它（可能只是正忙，不能据此放锁）。
+     * 查询 /api/activity。返回 1=下载/打包等任务活跃（dataSync）、4=附近分享待接收（connectedDevice）、
+     * 0=空闲、-3=Node 已不在监听（连接被拒）、-1=读超时/其它（可能只是正忙，不能据此放锁）。
      */
     private int queryNodeActivity() {
         if (uiToken == null || uiToken.isEmpty()) uiToken = NodeRunner.uiToken(this);
@@ -298,6 +327,7 @@ public class KeepAliveService extends Service {
     private void evaluate() {
         if (!foregroundStarted || handler == null) return;
         if (hasActiveLease()) {
+            ensureForegroundAndLock(TYPE_TASK);
             idlePolls = 0;
             unknownSince = 0L;
             schedule(POLL_ACTIVE_MS);
@@ -333,12 +363,14 @@ public class KeepAliveService extends Service {
     private void applyActivity(int nodeActive) {
         if (!foregroundStarted || handler == null) return;
         if (hasActiveLease()) {
+            ensureForegroundAndLock(TYPE_TASK);
             idlePolls = 0;
             unknownSince = 0L;
             schedule(POLL_ACTIVE_MS);
             return;
         }
-        if (nodeActive == 1) {
+        if (nodeActive == 1 || nodeActive == 4) {
+            ensureForegroundAndLock(nodeActive == 4 ? TYPE_CONNECTED : TYPE_TASK);
             idlePolls = 0;
             unknownSince = 0L;
             schedule(POLL_ACTIVE_MS);
@@ -371,6 +403,7 @@ public class KeepAliveService extends Service {
             stopForeground(STOP_FOREGROUND_REMOVE);
         } catch (Throwable ignored) { }
         foregroundStarted = false;
+        foregroundType = 0;
         stopSelf();
     }
 
@@ -389,6 +422,7 @@ public class KeepAliveService extends Service {
             stopForeground(STOP_FOREGROUND_REMOVE);
         } catch (Throwable ignored) { }
         foregroundStarted = false;
+        foregroundType = 0;
         stopSelf(startId);
     }
 
@@ -397,6 +431,7 @@ public class KeepAliveService extends Service {
         cancelPoll();
         releaseWakeLock();
         foregroundStarted = false;
+        foregroundType = 0;
         queryInFlight = false;
         if (queryExecutor != null) {
             try { queryExecutor.shutdownNow(); } catch (Throwable ignored) { }
@@ -415,13 +450,13 @@ public class KeepAliveService extends Service {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return;
         NotificationManager nm = getSystemService(NotificationManager.class);
         if (nm == null || nm.getNotificationChannel(CHANNEL_ID) != null) return;
-        NotificationChannel ch = new NotificationChannel(CHANNEL_ID, "后台任务运行中", NotificationManager.IMPORTANCE_LOW);
-        ch.setDescription("仅在有下载、打包或检测任务时显示，空闲自动消失");
+        NotificationChannel ch = new NotificationChannel(CHANNEL_ID, "后台任务与附近分享", NotificationManager.IMPORTANCE_LOW);
+        ch.setDescription("下载、打包或附近分享待接收时显示，空闲或断开配对后自动消失");
         ch.setShowBadge(false);
         nm.createNotificationChannel(ch);
     }
 
-    private Notification buildNotification() {
+    private Notification buildNotification(int type) {
         Intent open = new Intent(this, MainActivity.class);
         open.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
         PendingIntent pi = PendingIntent.getActivity(this, 0, open,
@@ -434,16 +469,19 @@ public class KeepAliveService extends Service {
         Notification.Builder b = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
                 ? new Notification.Builder(this, CHANNEL_ID)
                 : new Notification.Builder(this);
-        b.setContentTitle("we-mpkg 任务运行中")
-                .setContentText("下载 / 打包 / 检测进行中，别在系统里清理后台；空闲会自动停止")
-                .setSmallIcon(android.R.drawable.stat_sys_download)
+        boolean nearby = type == TYPE_CONNECTED;
+        b.setContentTitle(nearby ? "we-mpkg 附近分享待接收" : "we-mpkg 任务运行中")
+                .setContentText(nearby
+                        ? "已配对设备可随时发送文件；断开配对后自动停止"
+                        : "下载 / 打包 / 检测进行中，别在系统里清理后台；空闲会自动停止")
+                .setSmallIcon(nearby ? android.R.drawable.stat_sys_upload : android.R.drawable.stat_sys_download)
                 .setContentIntent(pi)
                 .setOngoing(true)
                 .addAction(android.R.drawable.ic_menu_close_clear_cancel, "停止", spi);
         return b.build();
     }
 
-    /** 返回 1=活跃，0=空闲，-2=需要重读 ui-token，-3=连接被拒(Node 不在监听)，-1=读超时/其它 */
+    /** 返回 1=任务活跃，4=附近分享待接收，0=空闲，-2=需要重读 ui-token，-3=连接被拒(Node 不在监听)，-1=读超时/其它 */
     private static int fetchActivity(Context ctx, String token) {
         HttpURLConnection conn = null;
         try {
@@ -460,7 +498,8 @@ public class KeepAliveService extends Service {
             String body = readSmall(conn.getInputStream());
             JSONObject o = new JSONObject(body);
             if (!o.optBoolean("ok", false)) return -1;
-            return o.optBoolean("active", false) ? 1 : 0;
+            if (!o.optBoolean("active", false)) return 0;
+            return o.optBoolean("dataSync", true) ? 1 : 4;
         } catch (java.net.ConnectException t) {
             // 127.0.0.1 连接被拒 = Node 没在监听：没有下载中心/主服务，一定没有任务在跑
             return -3;
