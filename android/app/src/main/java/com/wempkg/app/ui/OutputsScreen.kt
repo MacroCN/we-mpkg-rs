@@ -36,6 +36,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
@@ -411,7 +412,30 @@ private fun OutputCard(
             Spacer(Modifier.width(12.dp))
         }
         Column(Modifier.weight(1f)) {
-            Text(file.name, color = Glass.Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 2)
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
+                Text(
+                    file.name,
+                    color = Glass.Ink,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                // 类型徽标固定在右上角，和工坊卡片同款（实底小胶囊 + 9sp 浅色字）；和文件名同一行排布，长文件名自动换行/省略
+                if (file.kind == "zip") {
+                    Spacer(Modifier.width(8.dp))
+                    Box(
+                        Modifier
+                            .padding(top = 1.dp)
+                            .clip(RoundedCornerShape(50))
+                            .background(Color(0xD91F6FE0))
+                            .padding(horizontal = 8.dp, vertical = 3.dp),
+                    ) {
+                        Text(t("离线网页","Offline web"), color = Color(0xFFDDE1EA), fontSize = 9.sp, maxLines = 1)
+                    }
+                }
+            }
             Spacer(Modifier.height(4.dp))
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(
@@ -420,7 +444,6 @@ private fun OutputCard(
                     fontSize = 11.sp,
                 )
                 if (file.fromNear) GlassChip(t("来自附近设备","From nearby"))
-                if (file.kind == "zip") GlassChip(t("离线网页","Offline web"))
             }
             if (!selecting) {
                 Spacer(Modifier.height(10.dp))

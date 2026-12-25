@@ -372,7 +372,7 @@ private fun JobCard(
                         GlassButton(t("打开","Open")) { onOpen("file", job.outPath) }
                         val outName = job.outPath.substringAfterLast('/').substringAfterLast('\\')
                         if (outName.isNotBlank()) {
-                            GlassButton(t("附近分享","Share")) { onShare(outName) }
+                            GlassButton(t("分享","Share")) { onShare(outName) }
                         }
                         Spacer(Modifier.weight(1f))
                         GlassButton(t("移除","Remove"), danger = true) { onAction("forget") }
