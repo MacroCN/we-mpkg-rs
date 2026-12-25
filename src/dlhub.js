@@ -185,8 +185,10 @@ function logFingerprint(logs) {
 
 /** 同一 itemId 的互斥判定：hidden 也是「runner 还没真正退出」，必须继续占位 */
 function isItemBusy(j) {
-  return !!(j && (j.hidden || j.state === 'queued' || j.state === 'downloading' || j.state === 'packing'));
+  return !!(j && (j.hidden || j.workerActive || j.state === 'queued' || j.state === 'downloading' || j.state === 'packing'));
 }
+
+const ACCOUNT_ABORT_DEFAULT = '账号已退出或切换，下载已停止；重新登录后点「重试」继续';
 
 function visibleSignature(snap) {
   return snap.jobs.map((j) => {
@@ -339,6 +341,7 @@ function createHub(opts = {}) {
         log: Array.isArray(raw.log) ? raw.log.slice(-400) : [],
         createdAt: raw.createdAt || Date.now(), startedAt: raw.startedAt || null,
         finishedAt: raw.finishedAt || null, cancelRequested: false, paused: false, hidden: false,
+        workerActive: false, accountAbort: false, accountAbortReason: '',
       };
       if (raw.state === 'downloading' || raw.state === 'packing') {
         job.log.push('上次进程中断，已重新排队（下载支持按块续传）');
@@ -565,6 +568,9 @@ function createHub(opts = {}) {
 
   async function run(job) {
     running++;
+    job.workerActive = true;
+    job.accountAbort = false;
+    job.accountAbortReason = '';
     job.state = 'downloading';
     job.startedAt = job.startedAt || Date.now();
     job.error = null;
@@ -581,11 +587,16 @@ function createHub(opts = {}) {
       const { result } = await runner(job, {
         onLog: (l) => pushLog(job, l),
         onProgress,
-        isCancelled: () => !!job.cancelRequested,
+        isCancelled: () => !!job.cancelRequested || !!job.accountAbort,
         isPaused: () => !!job.paused,
       });
       job.result = result;
-      if (job.cancelRequested) {
+      if (job.accountAbort) {
+        // 账号退出/切换时已经提前把界面状态标成可重试的失败；即使 runner 在断开瞬间恰好跑完，
+        // 也不能把旧账号下出来的成品标成新账号的成功结果
+        job.state = 'failed';
+        job.error = job.accountAbortReason || ACCOUNT_ABORT_DEFAULT;
+      } else if (job.cancelRequested) {
         job.state = 'cancelled';
         pushLog(job, '任务在阶段边界被取消（成品若已生成会保留）');
       } else {
@@ -597,10 +608,16 @@ function createHub(opts = {}) {
         });
       }
     } catch (e) {
-      job.error = e && e.message ? e.message : String(e);
-      job.state = e && e.cancelled ? 'cancelled' : 'failed';
-      pushLog(job, `✘ ${job.error}${noLoginHint({ message: job.error })}`);
+      if (job.accountAbort) {
+        job.state = 'failed';
+        job.error = job.accountAbortReason || ACCOUNT_ABORT_DEFAULT;
+      } else {
+        job.error = e && e.message ? e.message : String(e);
+        job.state = e && e.cancelled ? 'cancelled' : 'failed';
+        pushLog(job, `✘ ${job.error}${noLoginHint({ message: job.error })}`);
+      }
     } finally {
+      job.workerActive = false;
       job.paused = false; // 无论完成/失败/取消都不该再把「已暂停」留在卡片上
       job.finishedAt = Date.now();
       // 小任务（< 64 MB）等不到周期窗口，任务收尾时把最后一段解码统计补打出来：
@@ -700,22 +717,46 @@ function createHub(opts = {}) {
     }
   }
 
+  function normalizeTitle(raw, itemId) {
+    const s = String(raw || '').replace(/[\u0000-\u001f\u007f]+/g, ' ').trim().slice(0, 200);
+    return s || `wallpaper_${itemId}`;
+  }
+
+  function normalizeReference(raw) {
+    if (raw === undefined || raw === null || raw === '') return null;
+    const s = String(raw).trim();
+    if (!s) return null;
+    let refsDir = path.resolve(config.ROOT, 'refs');
+    try { refsDir = fs.realpathSync(refsDir); } catch { /* 目录不存在时按字面校验，打包阶段再报错 */ }
+    let abs = path.resolve(config.ROOT, s);
+    try { abs = fs.realpathSync(abs); } catch { /* 不存在时按字面校验 */ }
+    const rel = path.relative(refsDir, abs);
+    if (!rel || rel.startsWith('..') || path.isAbsolute(rel) || !abs.toLowerCase().endsWith('.mpkg')) {
+      const err = new Error('参考包只允许使用 refs 目录下的 .mpkg 文件');
+      err.statusCode = 400;
+      throw err;
+    }
+    return abs;
+  }
+
   function add(req = {}) {
-    if (!req.id) throw new Error('缺少 id');
+    if (!req || typeof req !== 'object' || Array.isArray(req)) throw new Error('任务参数必须是对象');
+    const input = /** @type {any} */ (req);
+    if (!input.id) throw new Error('缺少 id');
     // 这个值会拼成 downloads/js-<id>，必须纯数字（防 "../evil" 写到下载目录之外）
-    const itemId = guard.assertItemId(req.id);
+    const itemId = guard.assertItemId(input.id);
     const job = {
       id: `d${++seq}`,
       itemId,
-      title: String(req.title || `wallpaper_${itemId}`),
-      raw: !!req.raw,
-      mode: req.mode === 'web' ? 'web' : null,
-      preset: typeof req.preset === 'string' && req.preset ? req.preset : 'high',
-      videoPreset: typeof req.videoPreset === 'string' && req.videoPreset ? req.videoPreset : defaultVideoPreset(),
-      preserveAudio: !!req.preserveAudio,
-      videoMagic: typeof req.videoMagic === 'string' ? req.videoMagic : '0020',
-      engine: req.engine || null,
-      reference: req.reference || null,
+      title: normalizeTitle(input.title, itemId),
+      raw: !!input.raw,
+      mode: input.mode === 'web' ? 'web' : null,
+      preset: typeof input.preset === 'string' && input.preset ? input.preset : 'high',
+      videoPreset: typeof input.videoPreset === 'string' && input.videoPreset ? input.videoPreset : defaultVideoPreset(),
+      preserveAudio: !!input.preserveAudio,
+      videoMagic: typeof input.videoMagic === 'string' ? input.videoMagic : '0020',
+      engine: input.engine || null,
+      reference: normalizeReference(input.reference),
       state: 'queued',
       progress: defaultProgress(),
       error: null,
@@ -727,8 +768,11 @@ function createHub(opts = {}) {
       cancelRequested: false,
       paused: false,
       hidden: false,
+      workerActive: false,
+      accountAbort: false,
+      accountAbortReason: '',
     };
-    for (const k of JOB_PARAMS) if (job[k] === undefined) job[k] = req[k];
+    for (const k of JOB_PARAMS) if (job[k] === undefined) job[k] = input[k];
     // 同一个条目同时只允许一条任务：两条同时写 downloads/js-<id> 会互相截断文件、
     // 互相删目录（尤其是「移除运行中任务后马上重新下载」这种操作）
     const busy = [...jobs.values()].find((j) => j.itemId === itemId && isItemBusy(j));
@@ -791,6 +835,8 @@ function createHub(opts = {}) {
     job.error = null;
     job.result = null;
     job.cancelRequested = false;
+    job.accountAbort = false;
+    job.accountAbortReason = '';
     job.paused = false; // 暂停中失败的任务重试时不能带着暂停标记，否则一进下载就卡住等「继续」
     job.startedAt = null;
     job.finishedAt = null;
@@ -799,6 +845,47 @@ function createHub(opts = {}) {
     persistNow();
     setImmediate(tick);
     return job;
+  }
+
+  /**
+   * 账号退出/切换：立即停止仍在下载的任务并标为可重试的失败态。
+   * queued 直接失败；downloading 先把界面状态改成 failed（带原因与重试入口），
+   * 同时置 accountAbort 让 runner 在断连/阶段边界停下——workerActive 保持 true
+   * 直到 run 的 finally 执行，避免旧 runner 还没退出时就重试写同一目录。
+   */
+  function abortForAccountChange(reason) {
+    const msg = (typeof reason === 'string' ? reason.trim() : '').slice(0, 200) || ACCOUNT_ABORT_DEFAULT;
+    let count = 0;
+    const now = Date.now();
+    for (const job of jobs.values()) {
+      if (job.state === 'queued') {
+        job.state = 'failed';
+        job.error = msg;
+        job.cancelRequested = false;
+        job.paused = false;
+        job.finishedAt = now;
+        job.progress = Object.assign(defaultProgress(), { phase: 'failed', percent: 0, detail: msg });
+        pushLog(job, `✘ ${msg}`);
+        count++;
+      } else if (job.state === 'downloading') {
+        job.accountAbort = true;
+        job.accountAbortReason = msg;
+        job.state = 'failed';
+        job.error = msg;
+        job.cancelRequested = false;
+        job.paused = false;
+        job.finishedAt = now;
+        if (job.progress) {
+          job.progress.speed = 0;
+          job.progress.eta = null;
+          job.progress.detail = msg;
+        }
+        pushLog(job, `✘ ${msg}`);
+        count++;
+      }
+    }
+    if (count) persistNow();
+    return count;
   }
 
   /** 暂停：只对正在下载的任务有效；已下的分块和断点记录都保留 */
@@ -850,22 +937,29 @@ function createHub(opts = {}) {
   function forget(id) {
     const job = get(id);
     if (!job) return false;
-    const running = job.state === 'downloading' || job.state === 'packing';
+    // workerActive 涵盖「账号切换后已标 failed、但旧 runner 还在收尾」的情况：
+    // 这时也必须等 runner 真正退出再删记录/清缓存，否则会和新任务互踩目录
+    const running = !!job.workerActive || job.state === 'downloading' || job.state === 'packing';
+    if (running) {
+      job.cancelRequested = true;
+      job.paused = false;
+      job.hidden = true;
+      if (!['done', 'failed', 'cancelled'].includes(job.state)) {
+        job.state = 'cancelled';
+        job.finishedAt = Date.now();
+      }
+      job.log.push('已移除：任务正在停止，停止后自动清理记录');
+      persistNow();
+      return true;
+    }
     if (!['done', 'failed', 'cancelled'].includes(job.state)) {
       job.cancelRequested = true;
       job.paused = false;
       job.state = 'cancelled';
       job.finishedAt = Date.now();
-      if (running) {
-        // 只有真正在跑的任务才需要 runner 退出后再删；排队中的没有 runner，直接删
-        job.hidden = true;
-        job.log.push('已移除：任务正在停止，停止后自动清理记录');
-      }
     }
-    if (!job.hidden) {
-      jobs.delete(job.id);
-      purgeJobCache(job);
-    }
+    jobs.delete(job.id);
+    purgeJobCache(job);
     persistNow();
     return true;
   }
@@ -918,7 +1012,7 @@ function createHub(opts = {}) {
 
   return {
     maxConcurrent,
-    add, get, list, cancel, retry, forget, pause, resume, view, stop, persistNow,
+    add, get, list, cancel, retry, forget, pause, resume, abortForAccountChange, view, stop, persistNow,
     subscribe, unsubscribe, snapshot,
     stats: () => ({
       total: jobs.size, running,
@@ -1057,6 +1151,31 @@ function createServer({ hub, port = DEFAULT_PORT, host = '127.0.0.1', onShutdown
         }
         return json(res, 200, payload);
       }
+      if (pn === '/api/hub/account-abort') {
+        if (req.method !== 'POST') {
+          res.setHeader('Allow', 'POST');
+          return json(res, 405, { error: '账号切换清理接口只允许 POST' });
+        }
+        let body = {};
+        try { body = JSON.parse((await readBody(req)) || '{}'); } catch (e) {
+          return json(res, e.statusCode || 400, { error: e.statusCode === 413 ? '请求体过大' : `请求体不是合法 JSON：${e.message}` });
+        }
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+          return json(res, 400, { error: '请求体必须是 JSON 对象' });
+        }
+        const input = /** @type {any} */ (body);
+        const count = hub.abortForAccountChange(typeof input.reason === 'string' ? input.reason : '');
+        // 桌面端下载中心是独立进程，主服务里的代次/共享连接重置管不到这里：
+        // 必须在本进程也让旧 Steam 连接（含 refreshToken 回调）失效并作废旧社区站 cookie。
+        try { require('./steamjs').invalidateAccount(); } catch { /* ignore */ }
+        try { require('./webcookie').clear(); } catch { /* ignore */ }
+        // 播放会话可能持有旧账号的共享连接/句柄：一并关掉（不动磁盘缓存）
+        let playClosed = 0;
+        try { playClosed = await videoplayMod().closeAllSessions(); } catch { /* ignore */ }
+        // 清掉本进程缓存的下载/播放共享连接，避免新账号任务复用旧账号连接
+        try { require('./packjob').resetSharedClient(); } catch { /* ignore */ }
+        return json(res, 200, { ok: true, count, playClosed });
+      }
       if (pn === '/api/hub/jobs' && req.method === 'GET') {
         return json(res, 200, {
           maxConcurrent: hub.maxConcurrent, running: hub.stats().running,
@@ -1092,6 +1211,9 @@ function createServer({ hub, port = DEFAULT_PORT, host = '127.0.0.1', onShutdown
         try { body = JSON.parse((await readBody(req)) || '{}'); } catch (e) {
           return json(res, e.statusCode || 400, { error: e.statusCode === 413 ? '请求体过大' : `请求体不是合法 JSON：${e.message}` });
         }
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+          return json(res, 400, { error: '请求体必须是 JSON 对象' });
+        }
         try {
           const job = hub.add(body);
           return json(res, 200, { jobId: job.id });
@@ -1105,6 +1227,15 @@ function createServer({ hub, port = DEFAULT_PORT, host = '127.0.0.1', onShutdown
         const action = parts[4];
         if (!guard.isValidJobId(id)) return json(res, 400, { error: '任务 id 不合法' });
         if (action && !guard.isValidJobAction(action)) return json(res, 400, { error: '不支持的任务动作' });
+        if (action) {
+          if (req.method !== 'POST') {
+            res.setHeader('Allow', 'POST');
+            return json(res, 405, { error: '任务动作只允许 POST' });
+          }
+        } else if (req.method !== 'GET' && req.method !== 'HEAD') {
+          res.setHeader('Allow', 'GET, HEAD');
+          return json(res, 405, { error: '查询任务只允许 GET/HEAD' });
+        }
         if (action === 'cancel' && req.method === 'POST') {
           const ok = hub.cancel(id);
           return json(res, ok ? 200 : 404, ok ? { ok: true } : { error: '任务不存在或已结束' });
@@ -1200,12 +1331,16 @@ function createServer({ hub, port = DEFAULT_PORT, host = '127.0.0.1', onShutdown
       // 关掉播放页：停掉后台补块（省流量），会话静置后由 sweep 回收
       if (pn === '/api/hub/play/close' && req.method === 'POST') {
         let body = {};
-        try { body = JSON.parse((await readBody(req)) || '{}') || {}; } catch (e) {
+        try { body = JSON.parse((await readBody(req)) || '{}'); } catch (e) {
           return json(res, e.statusCode || 400, { error: e.statusCode === 413 ? '请求体过大' : `请求体不是合法 JSON：${e.message}` });
         }
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+          return json(res, 400, { error: '请求体必须是 JSON 对象' });
+        }
+        const input = /** @type {any} */ (body);
         const vp = videoplayMod();
         try {
-          const id = guard.assertItemId(body.id);
+          const id = guard.assertItemId(input.id);
           const ok = vp.pauseSession(id);
           return json(res, 200, { ok: true, id, paused: ok });
         } catch (e) {
@@ -1221,13 +1356,17 @@ function createServer({ hub, port = DEFAULT_PORT, host = '127.0.0.1', onShutdown
       }
       if (pn === '/api/hub/play/cache' && req.method === 'POST') {
         let body = {};
-        try { body = JSON.parse((await readBody(req)) || '{}') || {}; } catch (e) {
+        try { body = JSON.parse((await readBody(req)) || '{}'); } catch (e) {
           return json(res, e.statusCode || 400, { error: e.statusCode === 413 ? '请求体过大' : `请求体不是合法 JSON：${e.message}` });
         }
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+          return json(res, 400, { error: '请求体必须是 JSON 对象' });
+        }
+        const input = /** @type {any} */ (body);
         const vp = videoplayMod();
         try {
-          const all = body.all === true;
-          const id = all ? undefined : guard.assertItemId(body.id);
+          const all = input.all === true;
+          const id = all ? undefined : guard.assertItemId(input.id);
           await vp.clearCache(id);
           return json(res, 200, { ok: true, cleared: all ? 'all' : id });
         } catch (e) {

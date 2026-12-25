@@ -89,12 +89,14 @@ function expandTagGroups(groups) {
 
   let combos = [[]];
   for (const g of norm) {
+    // 组合爆炸：退化成「每组取第一个标签」的一个交集组合（组间仍然是「与」）。
+    // 不能展开成「每组各自一个组合」——那会被 browseUncached 当成并集，反而丢掉其他分组
+    // 的条件（例如年龄分级 Everyone 被 Genre 的单标签请求绕开）。
+    if (combos.length * g.tags.length > MAX_TAG_COMBOS) {
+      return { combos: [norm.map((x) => x.tags[0])], truncated: true };
+    }
     const next = [];
     for (const base of combos) for (const t of g.tags) next.push(base.concat([t]));
-    if (next.length > MAX_TAG_COMBOS) {
-      // 组合爆炸：退化成「每组取第一个」——语义从并集收紧成交集，需要提示用户
-      return { combos: norm.map((x) => [x.tags[0]]), truncated: true };
-    }
     combos = next;
   }
   return { combos, truncated: false };
@@ -103,6 +105,93 @@ function expandTagGroups(groups) {
 
 /** 组内「或」展开后允许的组合数上限（每个组合要发一次请求）：超过就退化 */
 const MAX_TAG_COMBOS = 8;
+/** Steam 工坊页面单次查询最多可靠带 8 个 requiredtags[] */
+const MAX_TAGS_PER_QUERY = 8;
+/** 筛选参数硬上限：防止把超长 JSON / 标签塞进 GET query 或上游请求 */
+const MAX_FILTER_GROUPS = 8;
+const MAX_FILTER_TAGS = 200;
+const MAX_FILTER_TEXT = 80;
+
+function badFilter(message) {
+  const err = new Error(message);
+  err.code = 'BAD_FILTERS';
+  err.statusCode = 400;
+  return err;
+}
+
+function isPlainObject(v) {
+  return !!v && typeof v === 'object' && !Array.isArray(v);
+}
+
+function normalizeTagText(t) {
+  if (typeof t === 'string') return t.trim();
+  if (isPlainObject(t)) return String(t.name || t.label || '').trim();
+  return '';
+}
+
+/**
+ * 解析并校验 /api/browse 的 groups 参数。
+ * - 空串或 [] = 用户主动清空筛选（合法，表示不加标签条件）；
+ * - 非法 JSON、非数组、空分组、空标签、超限一律抛 BAD_FILTERS，绝不静默降级成无筛选。
+ * 返回规范化后的 [{ name, tags: [] }]，同时作为 browse 缓存 key 的稳定输入。
+ */
+function parseFilterGroups(raw) {
+  const text = String(raw == null ? '' : raw).trim();
+  if (!text) return [];
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw badFilter('groups 不是合法 JSON');
+  }
+  if (!Array.isArray(parsed)) throw badFilter('groups 必须是数组');
+  if (!parsed.length) return [];
+  if (parsed.length > MAX_FILTER_GROUPS) throw badFilter(`筛选分组过多（最多 ${MAX_FILTER_GROUPS} 个）`);
+  let total = 0;
+  for (const g of parsed) {
+    if (!isPlainObject(g)) throw badFilter('筛选分组格式不对');
+    const name = String(g.name || '').trim();
+    if (!name) throw badFilter('筛选分组缺少名称');
+    if (name.length > MAX_FILTER_TEXT) throw badFilter('筛选分组名称过长');
+    if (!Array.isArray(g.tags) || !g.tags.length) throw badFilter(`分组「${name}」缺少标签`);
+    if (g.tags.length > MAX_FILTER_TAGS) throw badFilter(`分组「${name}」标签过多`);
+    for (const t of g.tags) {
+      const tag = normalizeTagText(t);
+      if (!tag) throw badFilter(`分组「${name}」包含无效标签`);
+      if (tag.length > MAX_FILTER_TEXT) throw badFilter(`分组「${name}」有标签过长`);
+    }
+    total += g.tags.length;
+    if (total > MAX_FILTER_TAGS) throw badFilter(`筛选标签总数过多（最多 ${MAX_FILTER_TAGS} 个）`);
+  }
+  const norm = normalizeTagGroups(parsed);
+  if (!norm.length) throw badFilter('没有任何有效筛选标签');
+  return norm;
+}
+
+/** 旧版 tags=a,b,c 参数：仍然支持，但同样做数量/长度校验 */
+function parseLegacyTags(raw) {
+  const tags = String(raw == null ? '' : raw).split(',').map((s) => s.trim()).filter(Boolean);
+  if (tags.length > MAX_TAGS_PER_QUERY) throw badFilter(`筛选标签最多 ${MAX_TAGS_PER_QUERY} 个`);
+  for (const t of tags) {
+    if (t.length > MAX_FILTER_TEXT) throw badFilter('筛选标签过长');
+  }
+  return tags;
+}
+
+function normalizeBrowseTags(tags) {
+  const rawList = (Array.isArray(tags) ? tags : [tags]).map((t) => normalizeTagText(t)).filter(Boolean);
+  const list = rawList.filter((t) => !isRemovedTag(t));
+  if (rawList.length && !list.length) throw badFilter('筛选标签均已下线，请重新选择');
+  if (list.length > MAX_TAGS_PER_QUERY) {
+    throw badFilter(`筛选标签最多 ${MAX_TAGS_PER_QUERY} 个（当前 ${list.length} 个），请减少勾选`);
+  }
+  return list;
+}
+
+function mapLookup(map, key, fallback) {
+  const k = String(key == null ? '' : key);
+  return Object.prototype.hasOwnProperty.call(map, k) ? map[k] : fallback;
+}
 
 /** 单次连续翻页的上限（页），防止误传参数把社区站刷爆 */
 const MAX_DEEP_PAGES = 8;
@@ -479,7 +568,7 @@ async function getItemDetailUncached(id, opts = {}, memoKey = '') {
 }
 
 function buildBrowseUrl({ search = '', sort = 'trend', tags = [], page = 1, perPage = 30, days = 0 }) {
-  const browsesort = SORT_MAP[sort] || 'trend';
+  const browsesort = mapLookup(SORT_MAP, sort, SORT_MAP.trend);
   const qs = [
     `appid=${APP_ID}`,
     `browsesort=${browsesort}`,
@@ -491,27 +580,30 @@ function buildBrowseUrl({ search = '', sort = 'trend', tags = [], page = 1, perP
   if (search) qs.push(`searchtext=${encodeURIComponent(search)}`);
   // trend 的天数窗必须带上：不发 days 时服务端会自己挑一个窗口，结果就不是选的那个「热门」
   if (browsesort === 'trend') qs.push(`days=${trendDays(days)}`);
-  const tagList = (Array.isArray(tags) ? tags : [tags]).filter((t) => t && !isRemovedTag(t));
-  // 标签过多时 Steam 常返回空结果，超过 8 个就放弃过滤
-  if (tagList.length && tagList.length <= 8) {
-    for (const t of tagList) qs.push(`requiredtags%5B%5D=${encodeURIComponent(t)}`);
-  }
+  // 标签超过 Steam 上限时必须明确报错；绝不能像以前那样直接不传 requiredtags[]，
+  // 否则用户以为在筛选，实际拿到的是全量结果（连带年龄分级也一起失效）。
+  const tagList = normalizeBrowseTags(tags);
+  for (const t of tagList) qs.push(`requiredtags%5B%5D=${encodeURIComponent(t)}`);
   return `https://steamcommunity.com/workshop/browse/?${qs.join('&')}`;
 }
 
 /** 确保爬到的是「登录态」的内容范围（有凭据时自动启用；失败就继续匿名） */
 let loginChecked = false;
 let loginBusyCheck = null;
+let webLoginEpoch = 0;
 /** 由 server 注入：下载任务进行中就别再建第二条 CM 连接去换 cookie */
 function setLoginBusyCheck(fn) {
   loginBusyCheck = typeof fn === 'function' ? fn : null;
 }
 async function ensureWebLogin(onLog) {
   if (loginChecked) return;
+  const epoch = webLoginEpoch;
   try {
     const webcookie = require('./webcookie');
     const busy = loginBusyCheck ? !!(await loginBusyCheck()) : false;
     const c = await webcookie.getLoginCookie({ onLog, allowFetch: !busy });
+    // 等待期间退出/换号：旧账号的 cookie 不能装到新会话上
+    if (epoch !== webLoginEpoch) return;
     if (c && c.cookie) {
       net.setLoginCookie(c.cookie);
       loginChecked = true;
@@ -521,6 +613,7 @@ async function ensureWebLogin(onLog) {
 
 /** 换账号 / 重新登录后重新取一次登录态 */
 function resetWebLogin() {
+  webLoginEpoch++;
   loginChecked = false;
   net.setLoginCookie('');
   clearBrowseCache();   // 换号后旧号的浏览结果不能留给新号
@@ -670,14 +763,14 @@ async function browseApi(opts) {
   const numperpage = Math.max(1, Math.min(100, parseInt(perPage, 10) || 30));
   const pages = Math.max(1, Math.min(MAX_DEEP_PAGES, parseInt(opts.pages, 10) || 1));
   const startPage = Math.max(1, parseInt(page, 10) || 1);
-  const tagList = (Array.isArray(tags) ? tags : [tags]).filter((t) => t && !isRemovedTag(t));
+  const tagList = normalizeBrowseTags(tags);
 
   const items = [];
   const seen = new Set();
   let total = 0;
   for (let i = 0; i < pages; i++) {
     const fields = [`key=${encodeURIComponent(config.API_KEY)}`, `appid=${APP_ID}`,
-      `query_type=${QUERY_TYPE_MAP[sort] || 3}`, `page=${startPage + i}`, `numperpage=${numperpage}`,
+      `query_type=${mapLookup(QUERY_TYPE_MAP, sort, 3)}`, `page=${startPage + i}`, `numperpage=${numperpage}`,
       'return_metadata=1', 'return_short_description=1'];
     if (search) fields.push(`search_text=${encodeURIComponent(search)}`);
     // 同上：QueryFiles 的 trend 也靠 days 定时间窗，缺了就按默认窗口算
@@ -1161,6 +1254,12 @@ module.exports = {
   APP_ID,
   POPULAR_TAGS,
   MAX_DEEP_PAGES,
+  MAX_TAGS_PER_QUERY,
+  MAX_FILTER_GROUPS,
+  MAX_FILTER_TAGS,
+  MAX_FILTER_TEXT,
+  parseFilterGroups,
+  parseLegacyTags,
   expandTagGroups,
   isRemovedTag,
   ensureWebLogin,

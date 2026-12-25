@@ -59,6 +59,18 @@ function redactProxy(raw) {
   }).join(';');
 }
 
+/** 代理配置是否包含账号密码（界面只回显脱敏后的 host，保存时未编辑就保留原值） */
+function proxyHasAuth(raw) {
+  const v = String(raw || '').trim();
+  if (!v) return false;
+  try {
+    const url = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(v) ? v : `http://${v}`);
+    return !!(url.username || url.password);
+  } catch {
+    return false;
+  }
+}
+
 // 回环判定统一走 guard，避免两处正则各写一份（原来 :51 带 $、:413 不带，::1 的扩展形式判断不一致）
 const isLoopbackAddress = guard.isLoopbackAddress;
 
@@ -352,6 +364,26 @@ async function hub() {
   return hubReady;
 }
 
+const ACCOUNT_LOGOUT_REASON = '账号已退出，下载已停止；重新登录后点「重试」继续';
+const ACCOUNT_SWITCH_REASON = '账号已切换，下载已停止；重新点「重试」继续';
+
+/**
+ * 退出/换号时停掉属于旧账号的活动任务：先让下载中心立刻把在途任务标成可重试失败并关播放会话，
+ * 再重置主服务里的共享 Steam 连接。调用方应在把登录状态对外置为完成前 await，避免新任务被旧清理误伤。
+ */
+async function stopActiveAccountWork(reason) {
+  // hubReady 只记录本进程拉起/用过的下载中心；桌面独立进程场景下主服务重启后可能已有旧 hub 在跑，
+  // 所以这里按固定端口探测一下，能 ping 到就发中止，避免漏掉旧账号任务。
+  const hubPort = hubReady ? hubReady.port : HUB_PORT;
+  try {
+    const alive = hubReady ? true : await dlhub.pingHub(hubPort, 800);
+    if (alive) await dlhub.hubJson(hubPort, 'POST', '/api/hub/account-abort', { reason }, 3000);
+  } catch (e) {
+    try { console.log(`  ⚠ 下载中心停止任务失败: ${e && e.message ? e.message : e}`); } catch { /* ignore */ }
+  }
+  try { getPackJob().resetSharedClient(); } catch { /* ignore */ }
+}
+
 
 /**
  * 读并解析 JSON 请求体。畸形 JSON 抛 400 级错误（外层统一回 400），不再落到兜底的 500。
@@ -361,14 +393,24 @@ async function hub() {
 async function readJsonBody(req, fallback = {}) {
   const raw = await readBody(req);
   if (!raw || !String(raw).trim()) return fallback;
+  let parsed;
   try {
-    return JSON.parse(raw);
+    parsed = JSON.parse(raw);
   } catch (e) {
     const err = new Error(`请求体不是合法 JSON：${e.message}`);
     err.statusCode = 400;
     err.code = 'BAD_JSON';
     throw err;
   }
+  // 所有写接口都按对象取字段；null / 数组 / 字符串会让 body.xxx 直接抛 TypeError，
+  // 变成 500。这里统一挡在入口，按 400 返回。
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    const err = new Error('请求体必须是 JSON 对象');
+    err.statusCode = 400;
+    err.code = 'BAD_JSON';
+    throw err;
+  }
+  return parsed;
 }
 
 /**
@@ -515,6 +557,7 @@ const server = http.createServer(async (req, res) => {
           if ('outputDir' in patch) out.outputDir = configMod.setOutputDir(patch.outputDir);
           if ('proxy' in patch) {
             out.proxy = redactProxy(configMod.setProxy(patch.proxy));
+            out.proxyHasAuth = proxyHasAuth(config.PROXY);
             // 已连接的 Steam 客户端还带着旧代理，下次下载前重建
             try { getPackJob().resetSharedClient(); } catch { /* ignore */ }
           }
@@ -547,6 +590,8 @@ const server = http.createServer(async (req, res) => {
         outputDir: config.OUTPUT_DIR,
         defaultOutputDir: configMod.DEFAULT_OUTPUT_DIR,
         proxy: redactProxy(config.PROXY),
+        // 脱敏后不回显账号密码：客户端未编辑保存时不传 proxy 字段，服务端保留原值
+        proxyHasAuth: proxyHasAuth(config.PROXY),
         // 留空 = 跟随系统：安卓读外壳写的 net.json（系统代理/VPN），其它平台是环境变量/注册表
         defaultProxy: redactProxy(configMod.effectiveProxy()),
         systemNet: configMod.systemNetInfo(),
@@ -573,8 +618,18 @@ const server = http.createServer(async (req, res) => {
     // 只走指定代理做一次连通性测试（不等同于“下载时先直连再回退”）
     if (pn === '/api/proxy/test' && req.method === 'POST') {
       const body = await readJsonBody(req);
+      // 与 /api/settings 用同一套校验：只允许 http:// 代理；空值仍表示跟随系统代理。
+      // 未带 proxy 字段 = 测试已保存的代理（用完整凭据，避免把脱敏后的 host 当新代理去连）。
+      let proxy = '';
       try {
-        const r = await require('./net').testProxy(body.proxy || configMod.effectiveProxy(), undefined, 10000);
+        proxy = body && Object.prototype.hasOwnProperty.call(body, 'proxy')
+          ? configMod.normalizeProxy(body.proxy)
+          : (config.PROXY || configMod.effectiveProxy());
+      } catch (e) {
+        return json(res, 400, { ok: false, error: e.message });
+      }
+      try {
+        const r = await require('./net').testProxy(proxy || configMod.effectiveProxy(), undefined, 10000);
         return json(res, 200, { ok: true, status: r.status, ms: r.ms });
       } catch (e) {
         return json(res, 200, { ok: false, error: e.message });
@@ -595,13 +650,17 @@ const server = http.createServer(async (req, res) => {
         pendingQrAbort = ac;
         pendingLogin = { state: 'pending', url, error: null, accountName: null, needsConfirm: false, confirmType: null };
         // 不在 awaitQrSession 里直接落盘：先校验这次登录仍是当前会话，避免旧二维码确认后把刚退出的账号写回来
-        steamjs.awaitQrSession(session, { save: false, signal: ac.signal }).then((r) => {
+        steamjs.awaitQrSession(session, { save: false, signal: ac.signal }).then(async (r) => {
           if (gen !== loginGeneration) return;
           try {
             const saved = steamjs.finishSession(session, r.accountName);
+            // 换号成功：先把旧账号的在途下载/播放会话停掉，再把登录状态置为完成
+            await stopActiveAccountWork(ACCOUNT_SWITCH_REASON);
+            if (gen !== loginGeneration) return;
             pendingLogin = { state: 'done', url, error: null, accountName: saved.accountName, needsConfirm: false, confirmType: null };
             refreshWebLogin();
           } catch (e) {
+            if (gen !== loginGeneration) return;
             pendingLogin = { state: 'failed', url, error: require('./errors').humanizeMessage(e), accountName: null, needsConfirm: false, confirmType: null };
           }
         }).catch((e) => {
@@ -630,6 +689,8 @@ const server = http.createServer(async (req, res) => {
       }
       const accountName = String(body.accountName || '').trim();
       const pass = String(body.password || '');
+      if (accountName.length > 128) return json(res, 400, { ok: false, error: 'Steam 账号过长（最多 128 个字符）' });
+      if (pass.length > 512) return json(res, 400, { ok: false, error: 'Steam 密码过长（最多 512 个字符）' });
       const gen = beginLoginAttempt();
       try {
         const { session, needsCode, codeType, codeDetail, codeAvailable, needsConfirm, confirmType } = await steamjs.createPasswordSession({
@@ -658,16 +719,24 @@ const server = http.createServer(async (req, res) => {
           confirmType: confirm,
         };
         const isCurrent = () => gen === loginGeneration && pendingSession === session;
-        session.on('authenticated', () => {
+        session.on('authenticated', async () => {
           if (!isCurrent()) return;
+          let r;
           try {
-            const r = steamjs.finishSession(session, accountName);
-            pendingLogin = { state: 'done', error: null, accountName: r.accountName, codeType: null, needsConfirm: false, confirmType: null };
-            refreshWebLogin();
+            r = steamjs.finishSession(session, accountName);
           } catch (e) {
-            pendingLogin = { state: 'failed', error: require('./errors').humanizeMessage(e), accountName: null, codeType: null, needsConfirm: false, confirmType: null };
+            if (isCurrent()) {
+              pendingLogin = { state: 'failed', error: require('./errors').humanizeMessage(e), accountName: null, codeType: null, needsConfirm: false, confirmType: null };
+              pendingSession = null;
+            }
+            return;
           }
           pendingSession = null;
+          // 换号成功：先停止旧账号的在途下载/播放会话，再对外置为完成
+          await stopActiveAccountWork(ACCOUNT_SWITCH_REASON);
+          if (gen !== loginGeneration) return;
+          pendingLogin = { state: 'done', error: null, accountName: r.accountName, codeType: null, needsConfirm: false, confirmType: null };
+          refreshWebLogin();
         });
         session.on('error', (e) => {
           if (!isCurrent()) return;
@@ -716,6 +785,7 @@ const server = http.createServer(async (req, res) => {
       }
       const code = String(body.code || '').trim();
       if (!code) return json(res, 200, { ok: false, error: '请输入 Steam Guard 验证码' });
+      if (code.length > 32) return json(res, 400, { ok: false, error: 'Steam Guard 验证码过长' });
       const session = pendingSession;
       const gen = loginGeneration;
       if (!session) return json(res, 400, { ok: false, error: '没有进行中的登录' });
@@ -757,6 +827,12 @@ const server = http.createServer(async (req, res) => {
       } catch (e) {
         return json(res, 400, { ok: false, error: `请求体不是合法 JSON：${e.message}` });
       }
+      if (body.blob !== undefined && typeof body.blob !== 'string') {
+        return json(res, 400, { ok: false, error: '凭据内容必须是 Base64 字符串' });
+      }
+      if (typeof body.blob === 'string' && body.blob.length > 1024 * 1024) {
+        return json(res, 400, { ok: false, error: '凭据内容过长' });
+      }
       let parsed;
       try {
         parsed = require('./tokenimport').decodeTokenBlob(body.blob);
@@ -770,9 +846,10 @@ const server = http.createServer(async (req, res) => {
         // replace: true —— 换账号时不能继承旧账号名，否则界面会显示「旧名字 + 新 token」
         steamjs.saveToken(
           { refreshToken: parsed.refreshToken, accountName: parsed.accountName },
-          { replace: true },
+          { replace: true, newAccount: true },
         );
-        // 与扫码/密码登录一致：换账号后旧社区站 cookie 作废（内部是异步，不阻塞响应）
+        // 与扫码/密码登录一致：先停旧账号的在途下载/播放会话，再作废旧社区站 cookie
+        await stopActiveAccountWork(ACCOUNT_SWITCH_REASON);
         refreshWebLogin();
         return json(res, 200, { ok: true, accountName: parsed.accountName || null });
       } catch (e) {
@@ -800,6 +877,8 @@ const server = http.createServer(async (req, res) => {
       require('./steamjs').clearToken();
       require('./webcookie').clear();   // 登录态 cookie 也要一起作废
       workshop.resetWebLogin();
+      // 退出时正在下载的任务立即停止并标为可重试的失败态
+      await stopActiveAccountWork(ACCOUNT_LOGOUT_REASON);
       return json(res, 200, { ok: true });
     }
     // 退出程序：只接受本机（网页/安卓 WebView）发来的关闭请求，避免局域网别人关你的服务
@@ -854,10 +933,14 @@ const server = http.createServer(async (req, res) => {
     if (pn === '/api/update/check') {
       activeUpdateChecks++;
       try {
+        const rawCurrent = String(u.searchParams.get('current') || '').trim();
+        const current = rawCurrent.length <= 64 && /^v?\d+\.\d+\.\d+(?:-[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?(?:\+[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?$/.test(rawCurrent)
+          ? rawCurrent
+          : null;
         const data = await require('./update').check({
           force: u.searchParams.get('force') === '1',
           channel: u.searchParams.get('channel') || 'stable',
-          current: u.searchParams.get('current') || null,
+          current,
         });
         return json(res, 200, data);
       } catch (e) {
@@ -887,20 +970,38 @@ const server = http.createServer(async (req, res) => {
       }
     }
     if (pn === '/api/browse') {
-      const tags = (u.searchParams.get('tags') || '').split(',').map((s) => s.trim()).filter(Boolean);
-      // groups：[{ name, tags }]，官方语义的载体（组内或 / 组间与 / 空组不过滤）
+      const search = u.searchParams.get('search') || '';
+      if (search.length > 200) {
+        return json(res, 400, { error: '搜索词过长（最多 200 个字符）', code: 'BAD_FILTERS' });
+      }
+      const sortRaw = u.searchParams.get('sort') || 'trend';
+      const sort = ['trend', 'recent', 'updated', 'top'].includes(sortRaw) ? sortRaw : 'trend';
+      // groups：[{ name, tags }]，官方语义的载体（组内或 / 组间与 / 空组不过滤）。
+      // 必须显式携带：旧版 tags= 仍兼容；groups 或 tags 完全缺失时拒绝，
+      // 参数非法时返回 400，绝不静默降级成「无筛选」。
+      let tags = [];
       let groups = null;
       const rawGroups = u.searchParams.get('groups');
-      if (rawGroups) {
+      const rawTags = u.searchParams.get('tags');
+      if (rawGroups !== null) {
         try {
-          const parsed = JSON.parse(rawGroups);
-          if (Array.isArray(parsed)) groups = parsed;
-        } catch { groups = null; }
+          groups = workshop.parseFilterGroups(rawGroups);
+        } catch (e) {
+          return json(res, 400, { error: `筛选参数不合法：${e.message}`, code: e.code || 'BAD_FILTERS' });
+        }
+      } else if (rawTags !== null) {
+        try {
+          tags = workshop.parseLegacyTags(rawTags);
+        } catch (e) {
+          return json(res, 400, { error: `筛选参数不合法：${e.message}`, code: e.code || 'BAD_FILTERS' });
+        }
+      } else {
+        return json(res, 400, { error: '缺少筛选参数 groups（清空筛选请传 groups=[]）', code: 'BAD_FILTERS' });
       }
       try {
         const out = await withDeadline(workshop.browse({
-          search: u.searchParams.get('search') || '',
-          sort: u.searchParams.get('sort') || 'trend',
+          search,
+          sort,
           tags,
           groups,
           page: intParam(u, 'page', 1, 1, 1000),
@@ -913,6 +1014,9 @@ const server = http.createServer(async (req, res) => {
         }), BROWSE_DEADLINE_MS, `创意工坊检索超过 ${BROWSE_DEADLINE_MS / 1000} 秒`, 'BROWSE_TIMEOUT');
         return json(res, 200, out);
       } catch (e) {
+        if (e && e.code === 'BAD_FILTERS') {
+          return json(res, 400, { error: e.message, code: 'BAD_FILTERS' });
+        }
         // 单次请求的总超时（net 的 totalTimeout）也归到 504，别让前端显示成
         // “创意工坊检索失败”并清空列表 —— 它手里通常还有上次的缓存。
         if (e && (e.code === 'BROWSE_TIMEOUT' || e.code === 'ETIMEDOUT_TOTAL' || e.timeout)) {
@@ -1084,23 +1188,62 @@ const server = http.createServer(async (req, res) => {
       const body = await readJsonBody(req);
       if (!body.id) return json(res, 400, { error: '缺少 id' });
       // id 会被拼进 downloads/js-<id>：必须纯数字，否则 "../evil" 能写到下载目录之外
-      try { body.id = guard.assertItemId(body.id); } catch (e) { return json(res, 400, { error: e.message }); }
+      let id;
+      try { id = guard.assertItemId(body.id); } catch (e) { return json(res, 400, { error: e.message }); }
+      // reference 会让打包器读取任意本地路径（还可能是输出目录外的 mpkg）。
+      // HTTP 接口不接受自定义参考包；需要时把文件放进 refs/<id>.mpkg 由后端自动发现。
+      if (body.reference !== undefined && body.reference !== null && body.reference !== '') {
+        return json(res, 400, { error: '不支持通过接口指定参考 mpkg（请放到 refs/<id>.mpkg）' });
+      }
+      let title;
+      if (body.title !== undefined && body.title !== null) {
+        if (typeof body.title !== 'string') return json(res, 400, { error: 'title 必须是字符串' });
+        if (body.title.length > 200) return json(res, 400, { error: '标题过长（最多 200 个字符）' });
+        title = body.title.replace(/[\u0000-\u001f\u007f]+/g, ' ').trim();
+      }
+      const presetIds = ['high', 'balanced', 'smooth', 'original'];
+      let preset;
+      if (body.preset !== undefined && body.preset !== null && body.preset !== '') {
+        if (typeof body.preset !== 'string' || !presetIds.includes(body.preset.toLowerCase())) {
+          return json(res, 400, { error: 'preset 不支持（可选 high / balanced / smooth / original）' });
+        }
+        preset = body.preset.toLowerCase();
+      }
+      let videoPreset;
+      if (body.videoPreset !== undefined && body.videoPreset !== null && body.videoPreset !== '') {
+        if (typeof body.videoPreset !== 'string' || !presetIds.includes(body.videoPreset.toLowerCase())) {
+          return json(res, 400, { error: 'videoPreset 不支持（可选 high / balanced / smooth / original）' });
+        }
+        videoPreset = body.videoPreset.toLowerCase();
+      }
+      let videoMagic;
+      if (body.videoMagic !== undefined && body.videoMagic !== null && body.videoMagic !== '') {
+        if (typeof body.videoMagic !== 'string' || !['0014', '0020'].includes(body.videoMagic.toLowerCase())) {
+          return json(res, 400, { error: 'videoMagic 不支持（可选 0014 / 0020）' });
+        }
+        videoMagic = body.videoMagic.toLowerCase();
+      }
+      for (const k of ['raw', 'preserveAudio']) {
+        if (body[k] !== undefined && body[k] !== null && typeof body[k] !== 'boolean') {
+          return json(res, 400, { error: `${k} 必须是布尔值` });
+        }
+      }
       try {
         const h = await hub();
         const r = await dlhub.hubJson(h.port, 'POST', '/api/hub/jobs', {
-          id: body.id,
-          title: body.title,
-          reference: body.reference,
-          raw: body.raw,
-          preset: body.preset,
-          videoPreset: body.videoPreset,
-          preserveAudio: body.preserveAudio,
-          videoMagic: body.videoMagic,
+          id,
+          title,
+          raw: body.raw === true,
+          preset,
+          videoPreset,
+          preserveAudio: body.preserveAudio === true,
+          videoMagic,
           // 让「暂停」按钮能按引擎区分：历史记录里的 steamcmd 任务（旧版本）不支持暂停
           engine: ENGINE_NAME,
         });
         if (r.status !== 200 || !r.body.jobId) {
-          return json(res, r.status === 409 ? 409 : 502, { error: (r.body && r.body.error) || '下载中心拒绝了这条任务' });
+          const status = r.status === 409 ? 409 : (r.status === 400 ? 400 : 502);
+          return json(res, status, { error: (r.body && r.body.error) || '下载中心拒绝了这条任务' });
         }
         return json(res, 200, { jobId: r.body.jobId, hub: h.url });
       } catch (e) {
@@ -1131,6 +1274,15 @@ const server = http.createServer(async (req, res) => {
       const action = pn.split('/')[4];
       if (!guard.isValidJobId(jobId)) return json(res, 400, { error: '任务 id 不合法' });
       if (action && !guard.isValidJobAction(action)) return json(res, 400, { error: '不支持的任务动作' });
+      if (action) {
+        if (req.method !== 'POST') {
+          res.setHeader('Allow', 'POST');
+          return json(res, 405, { error: '任务动作只允许 POST' });
+        }
+      } else if (req.method !== 'GET' && req.method !== 'HEAD') {
+        res.setHeader('Allow', 'GET, HEAD');
+        return json(res, 405, { error: '查询任务只允许 GET/HEAD' });
+      }
       try {
         const h = await hub();
         const pathname = action ? `/api/hub/jobs/${encodeURIComponent(jobId)}/${action}` : `/api/hub/jobs/${encodeURIComponent(jobId)}`;
@@ -1237,9 +1389,14 @@ const server = http.createServer(async (req, res) => {
       const deleted = [];
       const failed = [];
       for (const raw of names) {
-        const name = path.basename(String(raw));
+        const rawName = String(raw);
+        const name = path.basename(rawName);
+        // 以前会静默 basename 截断 ../evil.mpkg 后继续尝试删除；含路径分隔符的项直接拒绝
+        if (name !== rawName || !name || name === '.' || name === '..' || /[\\/\0]/.test(rawName)) {
+          failed.push({ name: rawName, error: '路径不合法' }); continue;
+        }
         const full = path.join(config.OUTPUT_DIR, name);
-        if (!name.toLowerCase().endsWith('.mpkg')) { failed.push({ name: String(raw), error: '只能删除 mpkg 成品' }); continue; }
+        if (!name.toLowerCase().endsWith('.mpkg')) { failed.push({ name: rawName, error: '只能删除 mpkg 成品' }); continue; }
         if (path.dirname(path.resolve(full)) !== path.resolve(config.OUTPUT_DIR)) { failed.push({ name, error: '路径不合法' }); continue; }
         try {
           await fs.promises.unlink(full);

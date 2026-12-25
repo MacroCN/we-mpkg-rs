@@ -102,6 +102,7 @@ import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import coil.compose.AsyncImagePainter
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.delay
@@ -121,6 +122,7 @@ private fun sorts() = listOf("trend" to t("热门","Trending"), "recent" to t("�
  * 首页会明显发涩；150 条刚好是「5 页 × 30 条」，也是翻页条最大档的整页量。
  */
 private const val LoadMoreCap = 150
+private const val MaxSearchLength = 200
 private fun daysList() = listOf(7 to t("7 天","7 days"), 30 to t("30 天","30 days"), 90 to t("3 个月","3 months"), 0 to t("全部","All"))
 
 /** 顶部悬浮搜索/筛选层让出的高度：列表从它下面穿过去，不再和它挤在同一层 */
@@ -244,11 +246,19 @@ private fun browseCacheFile(context: android.content.Context) =
  * 缓存键只放同步可得的条件；分组结构放到值里，恢复时不再比对。
  * 服务地址必须进 key：本地模式和远程模式看到的是两份列表，串着铺会张冠李戴。
  */
-private fun browseCacheKey(): String =
-    "${Api.base}|${BrowseStore.query}|${BrowseStore.sort}|${BrowseStore.days}"
+private fun pickedKey(picked: Map<String, Set<String>>): String =
+    picked.keys.sorted().joinToString("|") { k ->
+        "$k=" + picked[k].orEmpty().sorted().joinToString(",")
+    }
 
-private fun isDefaultPicked(p: Map<String, Set<String>>): Boolean =
-    p.size == 1 && p.values.first().contains(AGE_DEFAULT)
+private fun browseCacheKey(picked: Map<String, Set<String>>): String =
+    "${Api.base}|${BrowseStore.query}|${BrowseStore.sort}|${BrowseStore.days}|${pickedKey(picked)}"
+
+private fun isDefaultPicked(p: Map<String, Set<String>>): Boolean {
+    if (p.size != 1) return false
+    val selected = p.values.first()
+    return selected.size == 1 && selected.contains(AGE_DEFAULT)
+}
 
 /**
  * 本地服务端口还没起监听时的连接错误。
@@ -387,6 +397,9 @@ fun BrowseScreen() {
     val store = BrowseStore
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    // 每次重新刷新第一页都递增代次并取消旧续页，防止旧续页把结果追加到新筛选/新列表上
+    val loadGen = remember { java.util.concurrent.atomic.AtomicInteger(0) }
+    val loadMoreJob = remember { java.util.concurrent.atomic.AtomicReference<Job?>(null) }
 
     // 解析逻辑单独拎出来：本地缓存与线上结果共用（缓存先上屏，冷启动不再干等网络）
     // moveDefaults=false 表示只换分组、不动 picked
@@ -521,7 +534,7 @@ fun BrowseScreen() {
     // 冷启动先把上次的第一页铺上，后台再刷新。放在列表请求那段之前，保证它先跑。
     LaunchedEffect(Unit) {
         if (BrowseStore.items != null || !isDefaultPicked(picked)) return@LaunchedEffect
-        val key = browseCacheKey()
+        val key = browseCacheKey(picked)
         val hit = loadBrowseCache(context, key)
         if (hit == null) {
             // 没命中也要留一行：以前这里静默返回，诊断包里只看到「首屏慢」，分不清是没缓存还是缓存不能用
@@ -564,6 +577,8 @@ fun BrowseScreen() {
             BootTrace.mark("工坊首屏列表仍在新鲜期内，跳过网络刷新")
             return@LaunchedEffect
         }
+        val gen = loadGen.incrementAndGet()
+        loadMoreJob.getAndSet(null)?.cancel()
         loading = true
         error = null
         // 重新拉第一页：续页状态一起归零，否则上一轮的「到底了」会把下拉续页锁死
@@ -585,6 +600,8 @@ fun BrowseScreen() {
             val res = retryWhileNodeStarting("工坊列表") {
                 Api.get("/api/browse?search=$q&sort=${store.sort}&days=$d&groups=$g&page=${store.page}&perPage=30&pages=${store.depth}")
             }
+            // 等待期间如果又触发了新一轮刷新，这一轮的旧结果不能再覆盖新列表
+            if (loadGen.get() != gen) return@LaunchedEffect
             val arr = res.arrOf("items")
             val fetched = if (arr == null) emptyList() else (0 until arr.length()).mapNotNull { i ->
                 arr.optJSONObject(i)?.toShopItem()
@@ -618,7 +635,7 @@ fun BrowseScreen() {
                 // 只缓存默认筛选下的第一页：其它条件下次冷启动对不上，铺出来会跳。
                 // 空列表也不落盘：写进去等于把上一份好缓存抹掉
                 if (store.page == 1 && isDefaultPicked(picked) && fetched.isNotEmpty()) {
-                    saveBrowseCache(context, browseCacheKey(), total, fetched)
+                    saveBrowseCache(context, browseCacheKey(picked), total, fetched)
                 }
                 if (!BrowseStore.bootListMarked) {
                     BrowseStore.bootListMarked = true
@@ -639,6 +656,7 @@ fun BrowseScreen() {
             // 筛选就绪/刷新会重启这个 LaunchedEffect；取消不是网络错误，不能把取消文案显示到界面
             throw c
         } catch (e: Exception) {
+            if (loadGen.get() != gen) return@LaunchedEffect
             val msg = e.message ?: t("无法连接本地服务","Can't reach the local service")
             // 手里已经有列表（磁盘缓存/上一轮结果）时不要把红字盖在页面上：能看的内容比报错重要
             if (items.isEmpty()) {
@@ -660,13 +678,25 @@ fun BrowseScreen() {
         // 已经到上限就别再发了；不设上限的话，一路拉下去列表会无限长，首页越用越卡
         val room = LoadMoreCap - items.size
         if (room <= 0) { limitReached = true; return }
+        val gen = loadGen.get()
+        val self = kotlinx.coroutines.currentCoroutineContext()[Job]
         val nextPage = store.page + store.depth
         loadingMore = true
+        loadMoreJob.set(self)
         try {
             val q = URLEncoder.encode(store.query, "UTF-8")
             val g = URLEncoder.encode(groupsJson(groups, picked), "UTF-8")
             val d = if (store.sort == "trend" && store.days > 0) store.days else 0
             val res = Api.get("/api/browse?search=$q&sort=${store.sort}&days=$d&groups=$g&page=$nextPage&perPage=30&pages=${store.depth}")
+            if (loadGen.get() != gen) return
+            val code = res.intOf("_code")
+            val resError = res.str("error")
+            // 续页接口非 2xx（504/500/401 等）时 Api.get 仍会返回错误 JSON：
+            // 不能把它当成空列表推进页码并标 endReached，否则用户再也拉不出下一页
+            if (code !in 200..299 || resError.isNotEmpty()) {
+                warning = t("加载更多失败：","Failed to load more: ") + resError.ifEmpty { "HTTP $code" }
+                return
+            }
             val arr = res.arrOf("items")
             val more = if (arr == null) emptyList() else (0 until arr.length()).mapNotNull { i ->
                 arr.optJSONObject(i)?.toShopItem()
@@ -688,8 +718,14 @@ fun BrowseScreen() {
             throw c
         } catch (e: Exception) {
             // 续页失败不弹错误卡片：已加载的内容照样能看，再滑一次还会重试
+            if (loadGen.get() == gen) {
+                warning = t("加载更多失败，稍后再试：","Failed to load more — try again: ") + (e.message ?: "")
+            }
         } finally {
-            if (kotlinx.coroutines.currentCoroutineContext().isActive) loadingMore = false
+            if (loadGen.get() == gen) {
+                loadingMore = false
+                if (self != null) loadMoreJob.compareAndSet(self, null)
+            }
         }
     }
 
@@ -1068,7 +1104,9 @@ private fun groupsJson(groups: List<FilterGroup>, picked: Map<String, Set<String
             out.put(JSONObject().put("name", AGE_GROUP).put("tags", tags))
         }
     }
-    return if (out.length() == 0) "" else out.toString()
+    // 空数组代表「明确不加标签过滤」（用户清空筛选）；不能省成空串，否则服务端分不清
+    // 是主动清空还是参数丢失。后端对缺失的 groups/tags 会直接 400。
+    return out.toString()
 }
 
 data class FilterGroup(val name: String, val label: String, val tags: List<Pair<String, String>>)
@@ -1246,8 +1284,9 @@ internal fun WorkshopFloatBar() {
                     modifier = Modifier.weight(1f),
                     value = store.text,
                     onValueChange = { v ->
-                        store.text = v
-                        if (v.isEmpty()) {
+                        val limited = if (v.length > MaxSearchLength) v.take(MaxSearchLength) else v
+                        store.text = limited
+                        if (limited.isEmpty()) {
                             refreshHistory()
                             BrowseStore.historyOpen = true
                         } else {

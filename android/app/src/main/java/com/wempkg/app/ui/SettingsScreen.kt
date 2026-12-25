@@ -175,11 +175,11 @@ fun SettingsScreen(
             return@LaunchedEffect
         }
         val abi = if (android.os.Build.SUPPORTED_ABIS.any { it.contains("arm64") }) "arm64" else "armv7"
-        val name = "we-mpkg-rs-android-$abi-${p.ver}.apk"
+        val name = UpdateDownloader.apkFileName(abi, p.ver)
         pendingDone = withContext(Dispatchers.IO) {
             if (dl.version == p.ver) dl.file
             else UpdateDownloader.existing(context, name, p.sha256)
-                ?: UpdateDownloader.adoptLegacy(context, "we-mpkg-rs-android-${p.ver}.apk", name, p.sha256)
+                ?: UpdateDownloader.adoptLegacy(context, UpdateDownloader.legacyApkFileName(p.ver), name, p.sha256)
         }
     }
     val isLocal = !Api.remote
@@ -294,7 +294,7 @@ fun SettingsScreen(
     DisposableEffect(Unit) {
         Native.onOutputDir = { path ->
             scope.launch {
-                runCatching { Api.post("/api/settings", JSONObject().put("outputDir", path)) }
+                runCatching { Api.postOk("/api/settings", JSONObject().put("outputDir", path)) }
                     .onSuccess { dirMsg = t("✔ 输出目录已改为 $path","✔ Output folder set to $path"); refresh() }
                     .onFailure { dirMsg = t("✘ 写入失败：","✘ Write failed: ") + it.message }
             }
@@ -581,7 +581,7 @@ fun SettingsScreen(
                     // 附件名带 ABI（Release 里就是 arm64/armv7 两份），本地落盘也照这个命名，
                     // 免得下载目录里分不清下的是哪一份
                     val abi = if (android.os.Build.SUPPORTED_ABIS.any { it.contains("arm64") }) "arm64" else "armv7"
-                    val name = "we-mpkg-rs-android-$abi-$ver.apk"
+                    val name = UpdateDownloader.apkFileName(abi, ver)
                     // pendingDone 已由 IO 线程算好；这里不再同步对 APK 做 SHA-256
                     val done = if (UpdateDownloader.pending?.ver == ver) pendingDone else null
                     GlassButton(
@@ -768,7 +768,7 @@ fun SettingsScreen(
                             Spacer(Modifier.height(12.dp))
                             GlassButton(t("退出登录","Sign out"), modifier = Modifier.fillMaxWidth()) {
                                 scope.launch {
-                                    runCatching { Api.post("/api/logout") }
+                                    runCatching { Api.postOk("/api/logout") }
                                         .onSuccess { hint = t("已退出登录","Signed out"); qrUrl = null; guardCode = ""; useCode = false; login = JSONObject().put("state", "idle"); refresh() }
                                         .onFailure { hint = "✘ " + it.message }
                                 }
@@ -1002,7 +1002,7 @@ fun SettingsScreen(
                                 busy = true
                                 scope.launch {
                                     try {
-                                        runCatching { Api.post("/api/settings", JSONObject().put("outputDir", def)) }
+                                        runCatching { Api.postOk("/api/settings", JSONObject().put("outputDir", def)) }
                                             .onSuccess { dirMsg = t("✔ 已恢复默认目录","✔ Restored default folder"); refresh() }
                                             .onFailure { dirMsg = "✘ " + it.message }
                                     } finally {
@@ -1039,7 +1039,7 @@ fun SettingsScreen(
                             cacheBusy = true
                             scope.launch {
                                 try {
-                                    runCatching { Api.post("/api/play/cache", JSONObject().put("all", true)) }
+                                    runCatching { Api.postOk("/api/play/cache", JSONObject().put("all", true)) }
                                         .onSuccess { cacheMsg = t("✔ 播放缓存已清空","✔ Play cache cleared") }
                                         .onFailure { cacheMsg = "✘ " + it.message }
                                     loadCache()
@@ -1065,11 +1065,20 @@ fun SettingsScreen(
                             { proxyText = it },
                             t("http://127.0.0.1:7890（留空 = 跟随系统）","http://127.0.0.1:7890 (empty = follow system)"),
                         )
+                        if (d?.optBoolean("proxyHasAuth", false) == true) {
+                            Spacer(Modifier.height(6.dp))
+                            Text(
+                                t("已保存的代理包含账号密码（出于安全不回显）：不修改直接保存会保留原认证；修改或清空后保存会覆盖原代理。","The saved proxy includes a username and password (hidden for safety). Saving without edits keeps them; editing or clearing replaces the saved proxy."),
+                                color = Glass.InkFaint,
+                                fontSize = 11.sp,
+                            )
+                        }
                         Spacer(Modifier.height(10.dp))
                         GlassButton(t("保存","Save"), modifier = Modifier.fillMaxWidth(), primary = true, enabled = !busy) {
                             runBusy {
-                                val value = proxyText ?: d?.str("proxy").orEmpty()
-                                runCatching { Api.post("/api/settings", JSONObject().put("proxy", value)) }
+                                // 未编辑时不带 proxy 字段：服务端保留已保存的代理（含不回显的认证信息）
+                                val body = if (proxyText == null) JSONObject() else JSONObject().put("proxy", proxyText.orEmpty())
+                                runCatching { Api.postOk("/api/settings", body) }
                                     .onSuccess {
                                         proxyMsg = t("✔ 已保存","✔ Saved")
                                         proxyText = null
@@ -1081,23 +1090,27 @@ fun SettingsScreen(
                         Spacer(Modifier.height(8.dp))
                         GlassButton(t("测试","Test"), modifier = Modifier.fillMaxWidth(), enabled = !busy) {
                             runBusy {
-                                // 必须用输入框里的值测，不能测已保存的那份
-                                val value = proxyText ?: d?.str("proxy").orEmpty()
-                                val r = runCatching {
-                                    Api.post("/api/proxy/test", JSONObject().put("proxy", value))
-                                }.getOrNull()
-                                proxyMsg = when {
-                                    r == null -> t("✘ 测试失败","✘ Test failed")
-                                    r.optBoolean("ok", false) ->
-                                        t("✔ 可用：","✔ OK: ") + "HTTP " + r.intOf("status", 0) + " · " + r.intOf("ms", 0) + " ms"
-                                    else -> "✘ " + r.str("error").ifEmpty { r.str("message").ifEmpty { t("不可用","Unavailable") } }
+                                // 未编辑时测已保存的代理（服务端用完整凭据）；编辑后测输入框里的值
+                                val body = if (proxyText == null) JSONObject() else JSONObject().put("proxy", proxyText.orEmpty())
+                                val r = try {
+                                    Api.postOk("/api/proxy/test", body)
+                                } catch (e: Exception) {
+                                    proxyMsg = "✘ " + (e.message ?: t("测试失败","Test failed"))
+                                    null
+                                }
+                                if (r != null) {
+                                    proxyMsg = when {
+                                        r.optBoolean("ok", false) ->
+                                            t("✔ 可用：","✔ OK: ") + "HTTP " + r.intOf("status", 0) + " · " + r.intOf("ms", 0) + " ms"
+                                        else -> "✘ " + r.str("error").ifEmpty { r.str("message").ifEmpty { t("不可用","Unavailable") } }
+                                    }
                                 }
                             }
                         }
                         Spacer(Modifier.height(8.dp))
                         GlassButton(t("恢复默认","Reset"), modifier = Modifier.fillMaxWidth(), enabled = !busy) {
                             runBusy {
-                                runCatching { Api.post("/api/settings", JSONObject().put("proxy", "")) }
+                                runCatching { Api.postOk("/api/settings", JSONObject().put("proxy", "")) }
                                     .onSuccess {
                                         proxyMsg = t("✔ 已恢复跟随系统","✔ Back to system proxy")
                                         proxyText = null
@@ -1252,7 +1265,7 @@ fun SettingsScreen(
                         GlassButton(t("保存","Save"), modifier = Modifier.fillMaxWidth(), primary = true, enabled = !busy) {
                             runBusy {
                                 val value = (mirrorText ?: savedMirrors.joinToString(", ")).trim()
-                                runCatching { Api.post("/api/settings", JSONObject().put("githubMirrors", value)) }
+                                runCatching { Api.postOk("/api/settings", JSONObject().put("githubMirrors", value)) }
                                     .onSuccess {
                                         mirrorMsg = t("✔ 已保存，下次检查更新生效","✔ Saved; used on next update check")
                                         mirrorText = null
@@ -1264,7 +1277,7 @@ fun SettingsScreen(
                         Spacer(Modifier.height(8.dp))
                         GlassButton(t("恢复默认","Reset"), modifier = Modifier.fillMaxWidth(), enabled = !busy) {
                             runBusy {
-                                runCatching { Api.post("/api/settings", JSONObject().put("githubMirrors", "")) }
+                                runCatching { Api.postOk("/api/settings", JSONObject().put("githubMirrors", "")) }
                                     .onSuccess {
                                         mirrorMsg = t("✔ 已恢复内置默认","✔ Back to built-in default")
                                         mirrorText = null

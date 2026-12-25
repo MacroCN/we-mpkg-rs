@@ -364,15 +364,19 @@ test('parseBrowseHtml 提取 id/标题/预览/总数', () => {
   assert.strictEqual(res.total, 12345);
 });
 
-test('buildBrowseUrl 参数正确（标签过多时放弃过滤）', () => {
+test('buildBrowseUrl 参数正确（标签过多时报错而不是放弃过滤）', () => {
   const url = workshop.buildBrowseUrl({ search: 'city night', sort: 'recent', tags: ['Scene', 'Video'], page: 2 });
   assert.ok(url.startsWith('https://steamcommunity.com/workshop/browse/?appid=431960'));
   assert.ok(url.includes('browsesort=mostrecent'));
   assert.ok(url.includes('p=2'));
   assert.ok(url.includes('searchtext=city%20night'));
   assert.ok(url.includes('requiredtags%5B%5D=Scene'));
-  const many = workshop.buildBrowseUrl({ tags: Array.from({ length: 9 }, (_, i) => 't' + i) });
-  assert.ok(!many.includes('requiredtags'), '超过 8 个标签应放弃过滤');
+  assert.throws(
+    () => workshop.buildBrowseUrl({ tags: Array.from({ length: 9 }, (_, i) => 't' + i) }),
+    (e) => e.code === 'BAD_FILTERS' && e.statusCode === 400 && /最多 8 个/.test(e.message),
+    '超过 8 个标签必须报错，不能静默丢掉全部标签过滤'
+  );
+  assert.strictEqual(workshop.buildBrowseUrl({ sort: 'constructor' }).includes('browsesort=trend'), true, '原型属性名不能命中原型链');
 });
 
 console.log('\n[6] 新版 SSR 页面');
@@ -563,13 +567,59 @@ test('筛选分组：去重 / 去空格 / 剔除已下线标签', () => {
   assert.deepStrictEqual(r2.combos, [['Video']]);
 });
 
-test('筛选分组：组合过多退化为每组取第一个并标记 truncated', () => {
+test('筛选分组：组合过多退化为每组取第一个并保持组间「与」', () => {
   const r = workshop.expandTagGroups([
     { name: 'A', tags: ['1', '2', '3'] },
     { name: 'B', tags: ['4', '5', '6'] },
   ]);
   assert.strictEqual(r.truncated, true);
-  assert.deepStrictEqual(r.combos, [['1'], ['4']]);
+  assert.deepStrictEqual(r.combos, [['1', '4']], '必须是一个组合内保留所有分组的第一个标签，不能拆成单标签并集');
+});
+
+test('筛选分组：退化时年龄分级仍随每个组合生效', () => {
+  const r = workshop.expandTagGroups([
+    { name: 'Age Rating', tags: ['Everyone'] },
+    { name: 'Genre', tags: ['Anime', 'Fantasy', 'Sci-Fi', 'Girls', 'Meme'] },
+    { name: 'Category', tags: ['Scene', 'Video'] },
+  ]);
+  assert.strictEqual(r.truncated, true);
+  assert.deepStrictEqual(r.combos, [['Everyone', 'Anime', 'Scene']]);
+  assert.ok(r.combos.every((c) => c.includes('Everyone')), '任何退化组合都必须保留 Everyone');
+});
+
+test('筛选参数：parseFilterGroups 校验非法输入，不静默变无筛选', () => {
+  assert.deepStrictEqual(workshop.parseFilterGroups(''), []);
+  assert.deepStrictEqual(workshop.parseFilterGroups('[]'), []);
+  assert.deepStrictEqual(
+    workshop.parseFilterGroups(JSON.stringify([{ name: 'Age Rating', tags: [' Everyone '] }])),
+    [{ name: 'Age Rating', tags: ['Everyone'] }]
+  );
+  const bad = [
+    '{bad json',
+    '{"name":"Age Rating"}',
+    '[{"name":"Age Rating"}]',
+    '[{"name":"","tags":["Everyone"]}]',
+    '[{"name":"Age Rating","tags":[]}]',
+    '[{"name":"Age Rating","tags":[null]}]',
+    '[{"name":"Age Rating","tags":["Application"]}]',
+    JSON.stringify(Array.from({ length: 9 }, (_, i) => ({ name: 'G' + i, tags: ['t'] }))),
+    JSON.stringify([{ name: 'G', tags: Array.from({ length: 201 }, (_, i) => 't' + i) }]),
+  ];
+  for (const raw of bad) {
+    assert.throws(() => workshop.parseFilterGroups(raw), (e) => e.code === 'BAD_FILTERS' && e.statusCode === 400, raw.slice(0, 40));
+  }
+  assert.deepStrictEqual(workshop.parseLegacyTags(' Scene , Video '), ['Scene', 'Video']);
+  assert.deepStrictEqual(workshop.parseLegacyTags(''), []);
+  assert.throws(() => workshop.parseLegacyTags('1,2,3,4,5,6,7,8,9'), (e) => e.code === 'BAD_FILTERS');
+});
+
+test('安卓浏览缓存：默认筛选必须精确只有 Everyone，缓存键要带筛选条件', () => {
+  const src = fs.readFileSync(path.join(__dirname, '..', 'android', 'app', 'src', 'main', 'java', 'com', 'wempkg', 'app', 'ui', 'BrowseScreen.kt'), 'utf8');
+  assert.ok(src.includes('selected.size == 1 && selected.contains(AGE_DEFAULT)'), 'Everyone + 其他标签不能算默认筛选');
+  assert.ok(src.includes('browseCacheKey(picked)'), '读写缓存都要把筛选条件纳入 key');
+  assert.ok(src.includes('|${pickedKey(picked)}"'), '缓存 key 必须包含规范化筛选条件');
+  assert.ok(src.includes('return out.toString()'), '无筛选时必须上传 groups=[]，不能省略参数');
+  assert.ok(src.includes('MaxSearchLength'), '搜索输入要有长度上限');
 });
 
 console.log('\n[9] LZ4 块编解码');
@@ -1295,6 +1345,23 @@ function deferredRunner() {
 }
 
 const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
+
+test('dlhub：title 清理控制字符并限长，reference 只能指向 refs 下的 mpkg', () => {
+  const d = deferredRunner();
+  const hub = dlhub.createHub({ runner: d.runner, file: path.join(tmp('hub-guard'), 'state.json'), maxConcurrent: 1 });
+  try {
+    const job = hub.add({ id: '123', title: 'bad\nline\r\u0000' + 'x'.repeat(300) });
+    assert.ok(!/[\u0000-\u001f\u007f]/.test(job.title), '日志/任务标题不能带控制字符');
+    assert.ok(job.title.length <= 200, '标题长度要限制在 200 字符内');
+    assert.throws(() => hub.add({ id: '124', reference: '/etc/passwd' }), /refs/, '输出目录外路径必须拒绝');
+    assert.throws(() => hub.add({ id: '125', reference: path.join(tmp('hub-guard'), 'evil.mpkg') }), /refs/, 'refs 目录外 mpkg 必须拒绝');
+    const okRef = path.join(require('../src/config').config.ROOT, 'refs', '126.mpkg');
+    const job2 = hub.add({ id: '126', reference: okRef });
+    assert.strictEqual(job2.reference, okRef);
+  } finally {
+    hub.stop();
+  }
+});
 
 /**
  * 等到条件成立（最多 timeout 毫秒）。
@@ -3609,8 +3676,11 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
     for (const bad of ['android-node-prebuilt-v2', 'android-armv7-prebuilt-v1', '', null, 'nightly']) {
       assert.strictEqual(u.isAppTag(bad), false, `不该当版本号：${bad}`);
     }
-    for (const good of ['v3.2.26', '3.2.26', 'v3.2.26-beta.3', 'v3.2.26-rc.1']) {
+    for (const good of ['v3.2.26', '3.2.26', 'v3.2.26-beta.3', 'v3.2.26-rc.1', 'v3.2.26-beta.1+build.7']) {
       assert.strictEqual(u.isAppTag(good), true, `应识别为版本号：${good}`);
+    }
+    for (const bad of ['v3.2.26-../../evil', 'v3.2.26-beta.1/../../x', 'v3.2.26/evil', 'v3.2.26 beta', 'v3.2.26-', 'v3.2.26+', 'v3.2.26-beta..1']) {
+      assert.strictEqual(u.isAppTag(bad), false, `含路径/畸形后缀的 tag 不能当版本号：${bad}`);
     }
   });
   test('rust-tex 异步调用的失败原因：maxBuffer 不能误报成超时', () => {
@@ -4627,6 +4697,9 @@ await testAsync('畸形 JSON 请求体返回 400，不是 500', async () => {
   const empty = await readJsonBody(mkReq(['']));
   assert.deepStrictEqual(empty, {});
   await assert.rejects(() => readJsonBody(mkReq(['{"a":'])), (e) => e.statusCode === 400 && e.code === 'BAD_JSON');
+  await assert.rejects(() => readJsonBody(mkReq(['null'])), (e) => e.statusCode === 400 && e.code === 'BAD_JSON');
+  await assert.rejects(() => readJsonBody(mkReq(['[]'])), (e) => e.statusCode === 400 && e.code === 'BAD_JSON');
+  await assert.rejects(() => readJsonBody(mkReq(['"str"'])), (e) => e.statusCode === 400 && e.code === 'BAD_JSON');
   // 静态检查：请求体不再有裸 JSON.parse
   const srvSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'server.js'), 'utf8');
   assert.ok(!/JSON\.parse\(\(await readBody\(req\)\)/.test(srvSrc), '请求体解析要统一走 readJsonBody');
@@ -7323,6 +7396,153 @@ test('saveToken replace：换账号不继承旧账号名', () => {
         assert.ok(/id|数字/.test((await r2.json()).error || ''));
       });
 
+      await testAsync('HTTP：/api/browse 缺失/非法筛选参数回 400，groups=[] 才是主动清空', async () => {
+        const workshopMod = require('../src/workshop');
+        const origBrowse = workshopMod.browse;
+        const seen = [];
+        workshopMod.browse = async (opts) => {
+          seen.push(opts);
+          return { items: [], total: 0, backend: 'test', warning: '', url: '', pagesFetched: 1, pageStart: 1, pageEnd: 1 };
+        };
+        try {
+          let r = await req('/api/browse', {}, UI_TOKEN);
+          assert.strictEqual(r.status, 400, '缺少 groups/tags 必须 400，不能静默无筛选');
+          r = await req('/api/browse?groups=' + encodeURIComponent('{bad'), {}, UI_TOKEN);
+          assert.strictEqual(r.status, 400);
+          r = await req('/api/browse?groups=' + encodeURIComponent('[{"name":"Age Rating","tags":[]}]'), {}, UI_TOKEN);
+          assert.strictEqual(r.status, 400);
+          r = await req('/api/browse?groups=' + encodeURIComponent(JSON.stringify([{ name: 'Age Rating', tags: [' Everyone ', 'Adult'] }])) + '&sort=constructor', {}, UI_TOKEN);
+          assert.strictEqual(r.status, 200, await r.clone().text());
+          const last = seen[seen.length - 1];
+          assert.deepStrictEqual(last.groups, [{ name: 'Age Rating', tags: ['Everyone', 'Adult'] }]);
+          assert.strictEqual(last.sort, 'trend', 'sort 原型属性名要回落 trend');
+          r = await req('/api/browse?groups=', {}, UI_TOKEN);
+          assert.strictEqual(r.status, 200);
+          assert.deepStrictEqual(seen[seen.length - 1].groups, []);
+          assert.deepStrictEqual(seen[seen.length - 1].tags, []);
+          r = await req('/api/browse?groups=' + encodeURIComponent('[]'), {}, UI_TOKEN);
+          assert.strictEqual(r.status, 200);
+          r = await req('/api/browse?tags=Scene,Video', {}, UI_TOKEN);
+          assert.strictEqual(r.status, 200);
+          assert.deepStrictEqual(seen[seen.length - 1].tags, ['Scene', 'Video']);
+          assert.strictEqual(seen[seen.length - 1].groups, null, '旧版 tags 模式不能被空 groups 覆盖');
+          r = await req('/api/browse?tags=1,2,3,4,5,6,7,8,9', {}, UI_TOKEN);
+          assert.strictEqual(r.status, 400);
+          r = await req('/api/browse?groups=[]&search=' + encodeURIComponent('x'.repeat(201)), {}, UI_TOKEN);
+          assert.strictEqual(r.status, 400);
+        } finally {
+          workshopMod.browse = origBrowse;
+        }
+      });
+
+      await testAsync('HTTP：/api/jobs 校验 reference/title/preset/布尔字段，非法请求体 400', async () => {
+        const postJob = (body) => req('/api/jobs', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: typeof body === 'string' ? body : JSON.stringify(body),
+        }, UI_TOKEN);
+        const cases = [
+          [{ id: '123', reference: '/etc/passwd' }, /参考/],
+          [{ id: '123', reference: 'refs/123.mpkg' }, /参考/],
+          [{ id: '123', title: 'x'.repeat(201) }, /标题过长/],
+          [{ id: '123', title: 123 }, /title/],
+          [{ id: '123', preset: 'evil' }, /preset/],
+          [{ id: '123', videoPreset: 'evil' }, /videoPreset/],
+          [{ id: '123', videoMagic: '9999' }, /videoMagic/],
+          [{ id: '123', raw: 'yes' }, /raw/],
+          [{ id: '123', preserveAudio: 1 }, /preserveAudio/],
+          ['null', /JSON 对象/],
+          ['[]', /JSON 对象/],
+        ];
+        for (const [body, pattern] of cases) {
+          const r = await postJob(body);
+          assert.strictEqual(r.status, 400, `${JSON.stringify(body)} → ${r.status}`);
+          assert.ok(pattern.test((await r.json()).error || ''), `${JSON.stringify(body)} 错误提示不匹配`);
+        }
+      });
+
+      await testAsync('HTTP：任务动作只允许 POST，GET/查询接口不接受写方法', async () => {
+        let r = await req('/api/jobs/d1/cancel', {}, UI_TOKEN);
+        assert.strictEqual(r.status, 405);
+        assert.strictEqual(r.headers.get('allow'), 'POST');
+        r = await req('/api/jobs/d1/forget', {}, UI_TOKEN);
+        assert.strictEqual(r.status, 405);
+        r = await req('/api/jobs/d1', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: '{}',
+        }, UI_TOKEN);
+        assert.strictEqual(r.status, 405);
+        assert.strictEqual(r.headers.get('allow'), 'GET, HEAD');
+      });
+
+      await testAsync('HTTP：/api/proxy/test 拒绝非 http 代理协议', async () => {
+        for (const proxy of ['socks5://127.0.0.1:1080', 'https://127.0.0.1:443', 'ftp://127.0.0.1:21']) {
+          const r = await req('/api/proxy/test', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ proxy }),
+          }, UI_TOKEN);
+          assert.strictEqual(r.status, 400, `${proxy} 应被拒绝，实际 ${r.status}`);
+        }
+      });
+
+      await testAsync('HTTP：代理脱敏不回显密码，未编辑保存保留原认证，测试已保存代理带完整凭据', async () => {
+        const cfg = require('../src/config');
+        const net = require('../src/net');
+        const oldProxy = cfg.config.PROXY;
+        const oldTestProxy = net.testProxy;
+        const tested = [];
+        net.testProxy = async (proxy) => { tested.push(proxy); return { status: 200, ms: 5 }; };
+        try {
+          const setR = await req('/api/settings', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ proxy: 'http://alice:topsecret@127.0.0.1:7890' }),
+          }, UI_TOKEN);
+          assert.strictEqual(setR.status, 200);
+          const setJ = await setR.json();
+          assert.strictEqual(setJ.proxyHasAuth, true, '保存后要告知代理含认证信息');
+          assert.ok(!JSON.stringify(setJ).includes('topsecret'), '响应不能回显代理密码');
+          assert.ok(!JSON.stringify(setJ).includes('alice'), '响应不能回显代理账号');
+
+          const getJ = await (await req('/api/settings', {}, UI_TOKEN)).json();
+          assert.strictEqual(getJ.proxyHasAuth, true);
+          assert.ok(!JSON.stringify(getJ).includes('topsecret'), '设置接口也不能回显密码');
+
+          // 未编辑保存（不传 proxy 字段）不能把之前保存的认证信息清掉
+          const keepR = await req('/api/settings', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: '{}',
+          }, UI_TOKEN);
+          assert.strictEqual(keepR.status, 200);
+          assert.strictEqual(cfg.config.PROXY, 'http://alice:topsecret@127.0.0.1:7890', '未编辑保存必须保留已保存代理与认证');
+
+          // 测试已保存代理（空对象）时服务端要用完整凭据，而不是脱敏后的 host
+          const testSaved = await req('/api/proxy/test', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: '{}',
+          }, UI_TOKEN);
+          assert.strictEqual(testSaved.status, 200);
+          assert.deepStrictEqual(tested[0], 'http://alice:topsecret@127.0.0.1:7890', '测已保存代理要带完整认证');
+
+          // 显式传入新代理则按输入值测试
+          const testNew = await req('/api/proxy/test', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ proxy: 'http://127.0.0.1:9999' }),
+          }, UI_TOKEN);
+          assert.strictEqual(testNew.status, 200);
+          assert.strictEqual(tested[1], 'http://127.0.0.1:9999');
+        } finally {
+          net.testProxy = oldTestProxy;
+          cfg.config.PROXY = oldProxy;
+          cfg.writeSettings({ proxy: oldProxy || '' });
+        }
+      });
+
       await testAsync('HTTP：批量删成品只认 outputDir 下的 .mpkg，越界与不存在走 207 分项报告', async () => {
         const r = await req('/api/outputs/delete', {
           method: 'POST',
@@ -7336,6 +7556,7 @@ test('saveToken replace：换账号不继承旧账号名', () => {
         const reasons = j.failed.map((f) => f.error).join('｜');
         assert.ok(/只能删除 mpkg 成品/.test(reasons), `非 mpkg 要单独说明：${reasons}`);
         assert.ok(/不存在/.test(reasons), `未命中的文件要报不存在：${reasons}`);
+        assert.ok(/路径不合法/.test(reasons), `带 ../ 的项要直接按路径不合法拒绝，不能静默 basename：${reasons}`);
       });
 
       await testAsync('HTTP：验证码 + 二次确认组合，初始与提交验证码后都保留确认方式', async () => {
@@ -9121,6 +9342,284 @@ test('saveToken replace：换账号不继承旧账号名', () => {
       'release 的 armv7 过滤要基于实际 tag（含手动触发输入）');
   });
 
+  await testAsync('账号代次：退出/换号后旧连接的 refreshToken 不能写回凭据，clear 后旧代次 saveToken 丢弃', async () => {
+    const steamjs = require('../src/steamjs');
+    const tokenFile = path.join(__dirname, '..', '.cache', 'steam-token.json');
+    const bak = fs.existsSync(tokenFile) ? fs.readFileSync(tokenFile) : null;
+    try {
+      steamjs.clearToken();
+      assert.strictEqual(steamjs.saveToken({ refreshToken: 'a'.repeat(120), accountName: 'old-account' }, { replace: true, newAccount: true }), true);
+      const oldEpoch = steamjs.__accountEpoch();
+      assert.strictEqual(steamjs.saveToken({ refreshToken: 'b'.repeat(120), accountName: 'stale-account' }, { epoch: oldEpoch - 1 }), false, '旧代次回调必须被丢弃');
+      assert.strictEqual(steamjs.readToken().accountName, 'old-account', '旧回调不能覆盖当前账号');
+      assert.strictEqual(steamjs.saveToken({ refreshToken: 'b'.repeat(120), accountName: 'stale-account' }, { epoch: oldEpoch }), true, '同代次回调仍可更新 token');
+
+      steamjs.clearToken();
+      assert.strictEqual(steamjs.saveToken({ refreshToken: 'c'.repeat(120), accountName: 'stale-after-clear' }, { epoch: oldEpoch }), false, '退出后旧代次回调不能把凭据写回来');
+      assert.strictEqual(steamjs.readToken(), null, '退出后磁盘上不能残留凭据');
+
+      steamjs.saveToken({ refreshToken: 'd'.repeat(120), accountName: 'new-account' }, { replace: true, newAccount: true });
+      assert.strictEqual(steamjs.saveToken({ refreshToken: 'e'.repeat(120), accountName: 'old-account-again' }, { epoch: oldEpoch }), false, '换号后旧代次回调不能覆盖新账号');
+      assert.strictEqual(steamjs.readToken().accountName, 'new-account');
+      assert.strictEqual(steamjs.readToken().refreshToken, 'd'.repeat(120));
+    } finally {
+      if (bak) fs.writeFileSync(tokenFile, bak);
+      else { try { fs.unlinkSync(tokenFile); } catch { /* ignore */ } }
+    }
+  });
+
+  await testAsync('社区站 cookie：退出/换号后旧刷新不写缓存不返回，旧刷新收尾前新代次不并发建连接', async () => {
+    const wc = require('../src/webcookie');
+    const steamjs = require('../src/steamjs');
+    const securestore = require('../src/securestore');
+    const tokenFile = path.join(__dirname, '..', '.cache', 'steam-token.json');
+    const cookieFile = wc.COOKIE_FILE;
+    const bakToken = fs.existsSync(tokenFile) ? fs.readFileSync(tokenFile) : null;
+    const bakCookie = fs.existsSync(cookieFile) ? fs.readFileSync(cookieFile) : null;
+    const oldTok = 'o'.repeat(120);
+    const newTok = 'n'.repeat(120);
+    const calls = [];
+    let resolve1;
+    let resolve2;
+    try {
+      wc.__setFetcherForTest((token) => {
+        calls.push(token);
+        return new Promise((resolve) => {
+          if (calls.length === 1) resolve1 = resolve;
+          else resolve2 = resolve;
+        });
+      });
+      wc.clear();
+      steamjs.clearToken();
+      steamjs.saveToken({ refreshToken: oldTok, accountName: 'old-account' }, { replace: true, newAccount: true });
+      const p1 = wc.getLoginCookie({ force: true, onLog: () => {} });
+      await waitUntil(() => calls.length === 1, 2000, 5);
+      assert.strictEqual(calls[0], oldTok);
+
+      // 刷新在途时退出并换号
+      wc.clear();
+      steamjs.saveToken({ refreshToken: newTok, accountName: 'new-account' }, { replace: true, newAccount: true });
+      const p2 = wc.getLoginCookie({ force: true, onLog: () => {} });
+      await sleepMs(60);
+      assert.strictEqual(calls.length, 1, '旧代次刷新还没结束时，新代次不能并发拿同一 refresh token 建连接');
+
+      resolve1({ cookie: 'steamLoginSecure=76561198000000001%7C%7Cold', steamId: '76561198000000001', sessionId: 's-old' });
+      assert.strictEqual(await p1, null, '退出/换号后旧刷新结果不能交给调用方');
+      assert.ok(!fs.existsSync(cookieFile), '旧刷新不能把 cookie 写到缓存（原账号 cookie 已清）');
+
+      await waitUntil(() => calls.length === 2, 2000, 5);
+      assert.strictEqual(calls[1], newTok, '旧刷新释放后应使用新账号 token 刷新');
+      resolve2({ cookie: 'steamLoginSecure=76561198000000002%7C%7Cnew', steamId: '76561198000000002', sessionId: 's-new' });
+      const r2 = await p2;
+      assert.ok(r2 && r2.cookie.includes('76561198000000002'), '新账号刷新结果应正常返回');
+      const onDisk = securestore.readJson(cookieFile);
+      assert.ok(onDisk && String(onDisk.cookie).includes('76561198000000002'), '磁盘缓存必须是新账号 cookie');
+      assert.ok(!String(onDisk.cookie).includes('76561198000000001'), '磁盘缓存不能混入旧账号 cookie');
+    } finally {
+      wc.__setFetcherForTest(null);
+      wc.clear();
+      if (bakToken) fs.writeFileSync(tokenFile, bakToken); else { try { fs.unlinkSync(tokenFile); } catch { /* ignore */ } }
+      if (bakCookie) fs.writeFileSync(cookieFile, bakCookie); else { try { fs.unlinkSync(cookieFile); } catch { /* ignore */ } }
+    }
+  });
+
+  await testAsync('社区站 cookie：等跨进程登录锁期间退出，拿到锁后也不能继续旧账号刷新', async () => {
+    const wc = require('../src/webcookie');
+    const steamjs = require('../src/steamjs');
+    const tokenFile = path.join(__dirname, '..', '.cache', 'steam-token.json');
+    const cookieFile = wc.COOKIE_FILE;
+    const bakToken = fs.existsSync(tokenFile) ? fs.readFileSync(tokenFile) : null;
+    const bakCookie = fs.existsSync(cookieFile) ? fs.readFileSync(cookieFile) : null;
+    const lockFile = wc.LOCK_FILE;
+    let fetched = 0;
+    try {
+      wc.clear();
+      steamjs.clearToken();
+      steamjs.saveToken({ refreshToken: 'w'.repeat(120), accountName: 'waiting-account' }, { replace: true, newAccount: true });
+      wc.__setFetcherForTest(async () => { fetched++; throw new Error('不应发起刷新'); });
+      // 造一个新鲜的在跑锁（当前进程 pid，不会被判陈旧）
+      fs.mkdirSync(path.dirname(lockFile), { recursive: true });
+      fs.writeFileSync(lockFile, `${process.pid}-${Date.now()}-test-lock`, { mode: 0o600 });
+      const p = wc.getLoginCookie({ force: true, onLog: () => {} });
+      await sleepMs(250);
+      assert.strictEqual(fetched, 0, '等锁期间不应开始刷新');
+      wc.clear(); // 模拟等待期间退出/换号
+      try { fs.unlinkSync(lockFile); } catch { /* ignore */ }
+      assert.strictEqual(await p, null, '等锁期间退出后不能返回旧账号 cookie');
+      assert.strictEqual(fetched, 0, '等锁期间退出后即使拿到锁也不能继续刷新');
+      assert.ok(!fs.existsSync(cookieFile), '不能写回缓存');
+    } finally {
+      wc.__setFetcherForTest(null);
+      try { fs.unlinkSync(lockFile); } catch { /* ignore */ }
+      wc.clear();
+      if (bakToken) fs.writeFileSync(tokenFile, bakToken); else { try { fs.unlinkSync(tokenFile); } catch { /* ignore */ } }
+      if (bakCookie) fs.writeFileSync(cookieFile, bakCookie); else { try { fs.unlinkSync(cookieFile); } catch { /* ignore */ } }
+    }
+  });
+
+  await testAsync('工坊登录态：等待 cookie 期间 resetWebLogin 后旧 cookie 不能装到新会话', async () => {
+    const workshop = require('../src/workshop');
+    const wc = require('../src/webcookie');
+    const net = require('../src/net');
+    const oldGet = wc.getLoginCookie;
+    const oldBusy = workshop.setLoginBusyCheck;
+    let resolveCookie;
+    try {
+      workshop.setLoginBusyCheck(null);
+      wc.getLoginCookie = () => new Promise((resolve) => { resolveCookie = resolve; });
+      workshop.resetWebLogin();
+      const p = workshop.ensureWebLogin(() => {});
+      await waitUntil(() => typeof resolveCookie === 'function', 2000, 5);
+      workshop.resetWebLogin(); // 换号
+      resolveCookie({ cookie: 'steamLoginSecure=76561198000000009%7C%7Cold', steamId: '76561198000000009' });
+      await p;
+      assert.ok(!net.steamCookie().includes('76561198000000009'), '旧账号 cookie 不能装到 reset 后的新会话上');
+    } finally {
+      wc.getLoginCookie = oldGet;
+      workshop.setLoginBusyCheck(oldBusy);
+      workshop.resetWebLogin();
+    }
+  });
+
+  await testAsync('dlhub：账号切换立即中止 queued/downloading 并标可重试失败，旧 runner 退出前禁止同条目并发重试', async () => {
+    const d = deferredRunner();
+    const dir = tmp('hub-account-abort');
+    const hub = dlhub.createHub({ runner: d.runner, file: path.join(dir, 'state.json'), maxConcurrent: 1 });
+    try {
+      const job1 = hub.add({ id: '8801' });
+      const job2 = hub.add({ id: '8802' });
+      await waitUntil(() => job1.state === 'downloading' && d.calls.length === 1, 2000, 5);
+      assert.strictEqual(job2.state, 'queued');
+      const n = hub.abortForAccountChange('账号已切换，下载已停止');
+      assert.strictEqual(n, 2, '排队 + 在途两条任务都要立即标失败');
+      assert.strictEqual(job1.state, 'failed');
+      assert.match(job1.error, /账号已切换/);
+      assert.strictEqual(job1.workerActive, true, '旧 runner 未退出前 workerActive 保持 true');
+      assert.strictEqual(job2.state, 'failed');
+      assert.match(job2.error, /账号已切换/);
+      assert.strictEqual(d.calls[0].hooks.isCancelled(), true, 'runner 取消钩子要感知账号中止');
+      assert.throws(() => hub.add({ id: '8801' }), (e) => e && e.code === 'ITEM_BUSY', '旧 runner 未退出时同条目不能再开新任务');
+      assert.throws(() => hub.retry(job1.id), (e) => e && e.code === 'ITEM_BUSY', '旧 runner 未退出时不能重试同一条目');
+      const retried2 = hub.retry(job2.id);
+      assert.strictEqual(retried2.state, 'queued', '已中止且无 worker 的排队任务可立即重试');
+      assert.strictEqual(retried2.accountAbort, false);
+
+      // 旧 runner 即使「成功返回」，也不能覆盖账号切换导致的失败状态
+      d.calls[0].resolve({ result: { outFile: path.join(dir, 'old.mpkg'), size: 1 } });
+      await waitUntil(() => !job1.workerActive && job1.state === 'failed', 2000, 5);
+      assert.strictEqual(job1.state, 'failed', '被账号中止的旧任务不能被标成 done');
+      assert.match(job1.error, /账号已切换/);
+      await waitUntil(() => d.calls.length === 2 && job2.state === 'downloading', 2000, 5);
+
+      // 账号再次中止，并在 runner 收尾前移除任务：记录先隐藏，等 runner 真正退出再删
+      const n2 = hub.abortForAccountChange('退出登录');
+      assert.strictEqual(n2, 1);
+      assert.strictEqual(job2.state, 'failed');
+      assert.strictEqual(hub.forget(job2.id), true);
+      assert.strictEqual(job2.hidden, true);
+      assert.strictEqual(hub.get(job2.id), job2, '旧 runner 还在时不能立刻删记录');
+      assert.strictEqual(hub.list().some((j) => j.id === job2.id), false, '隐藏后列表立即看不到');
+      d.calls[1].resolve({ result: {} });
+      await waitUntil(() => hub.get(job2.id) === null, 2000, 5);
+      assert.strictEqual(hub.get(job2.id), null, 'runner 退出后才真正删除记录');
+    } finally {
+      hub.stop();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  await testAsync('dlhub HTTP：account-abort 中止任务并关闭播放会话；play/cache 拒绝数组请求体', async () => {
+    const http = require('http');
+    const d = deferredRunner();
+    const dir = tmp('hub-account-abort-http');
+    const hub = dlhub.createHub({ runner: d.runner, file: path.join(dir, 'state.json'), maxConcurrent: 1 });
+    const srv = dlhub.createServer({ hub, port: 0 });
+    await new Promise((r) => srv.once('listening', r));
+    const port = srv.address().port;
+    const post = (pth, body) => new Promise((resolve, reject) => {
+      const raw = typeof body === 'string' ? body : JSON.stringify(body);
+      const req = http.request({
+        host: '127.0.0.1', port, path: pth, method: 'POST',
+        headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(raw) },
+      }, (res) => {
+        let text = '';
+        res.setEncoding('utf8');
+        res.on('data', (c) => { text += c; });
+        res.on('end', () => {
+          let json = null;
+          try { json = JSON.parse(text); } catch { /* ignore */ }
+          resolve({ status: res.statusCode, json });
+        });
+      });
+      req.on('error', reject);
+      req.end(raw);
+    });
+    try {
+      const job = hub.add({ id: '8803' });
+      await waitUntil(() => job.state === 'downloading' && d.calls.length === 1, 2000, 5);
+      assert.strictEqual((await post('/api/hub/account-abort', [])).status, 400, 'account-abort 数组请求体要拒绝');
+      const r = await post('/api/hub/account-abort', { reason: 'HTTP 测试换号' });
+      assert.strictEqual(r.status, 200);
+      assert.strictEqual(r.json && r.json.ok, true);
+      assert.strictEqual(r.json.count, 1);
+      assert.strictEqual(job.state, 'failed');
+      assert.match(job.error, /HTTP 测试换号/);
+      assert.strictEqual(typeof r.json.playClosed, 'number');
+
+      assert.strictEqual((await post('/api/hub/play/cache', [])).status, 400, 'play/cache 数组请求体要拒绝');
+      assert.strictEqual((await post('/api/hub/play/close', [])).status, 400, 'play/close 数组请求体要拒绝');
+      assert.strictEqual((await post('/api/hub/play/close', 'null')).status, 400, 'play/close 原始值请求体要拒绝');
+      d.calls[0].resolve({ result: {} });
+      await waitUntil(() => !job.workerActive, 2000, 5);
+    } finally {
+      await new Promise((r) => srv.close(r));
+      hub.stop();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('远程 JSON 鉴权：客户端用 Bearer 且普通请求不再把 token 拼进 URL，非 2xx 有统一错误校验', () => {
+    const root = path.join(__dirname, '..');
+    const api = fs.readFileSync(path.join(root, 'android/app/src/main/java/com/wempkg/app/ui/Api.kt'), 'utf8');
+    assert.ok(api.includes('"Authorization"') && api.includes('Bearer $token'), '远程请求必须走 Authorization: Bearer');
+    const callOnceStart = api.indexOf('private fun callOnce');
+    const callOnceEnd = api.indexOf('/** 服务端明确返回非 2xx', callOnceStart);
+    assert.ok(callOnceStart > 0 && callOnceEnd > callOnceStart);
+    const callOnce = api.slice(callOnceStart, callOnceEnd);
+    assert.ok(!callOnce.includes('authedUrl'), '普通 JSON 请求不能再走带 query token 的 authedUrl');
+    assert.ok(api.includes('class ApiException') && api.includes('fun JSONObject.requireOk'), '非 2xx 要通过 ApiException/requireOk 暴露');
+    const srv = fs.readFileSync(path.join(root, 'src/server.js'), 'utf8');
+    assert.ok(/\/\^Bearer\\s\+\(\.\+\)\$\/i/.test(srv), '服务端 requestToken 要解析 Authorization: Bearer');
+    const settings = fs.readFileSync(path.join(root, 'android/app/src/main/java/com/wempkg/app/ui/SettingsScreen.kt'), 'utf8');
+    assert.ok(settings.includes('proxyHasAuth'), '代理含认证信息时界面要提示不会回显');
+    const outputs = fs.readFileSync(path.join(root, 'android/app/src/main/java/com/wempkg/app/ui/OutputsScreen.kt'), 'utf8');
+    assert.ok(outputs.includes('!= 207') && outputs.includes('requireOk'), '批量删除要保留 207 部分成功的明细展示');
+  });
+
+  test('输出目录：父级是软链指向 .cache 时，即使目标子目录尚未创建也必须拒绝，且先校验后创建', () => {
+    const cfg = require('../src/config');
+    const base = tmp('out-symlink');
+    try {
+      const fakeCache = path.join(base, '.cache');
+      fs.mkdirSync(fakeCache, { recursive: true });
+      const link = path.join(base, 'link-to-cache');
+      fs.symlinkSync(fakeCache, link, process.platform === 'win32' ? 'junction' : 'dir');
+      const target = path.join(link, 'nested', 'sub');
+      assert.throws(() => cfg.assertOutputDirAllowed(target), /应用私有数据目录/, '父级软链指向 .cache 必须拒绝');
+      assert.throws(() => cfg.setOutputDir(target), /应用私有数据目录/, 'setOutputDir 也不能通过父级软链绕过');
+      assert.ok(!fs.existsSync(path.join(fakeCache, 'nested')), '被拒绝的目录不能被提前创建');
+
+      // 普通目录的软链仍应允许（不能误伤正常把输出目录放在软链路径下的用户）
+      const normal = path.join(base, 'normal');
+      fs.mkdirSync(normal, { recursive: true });
+      const okLink = path.join(base, 'link-normal');
+      fs.symlinkSync(normal, okLink, process.platform === 'win32' ? 'junction' : 'dir');
+      assert.doesNotThrow(() => cfg.assertOutputDirAllowed(path.join(okLink, 'out')));
+    } finally {
+      fs.rmSync(base, { recursive: true, force: true });
+    }
+  });
+
   // 解码线程是 unref 的，但显式收掉更干净（也避免 CI 上留下 2 条线程的告警）
   try { require('../src/decodepool').shutdown(); } catch { /* 没有就算了 */ }
 
@@ -9379,7 +9878,7 @@ test('APK 文件名只锁前缀与后缀：三处模板 + CI 通配符消费必�
   const sites = [
     ['.github/workflows/release.yml', 'CI 产物命名与发版正文'],
     ['src/update.js', '应用内更新拼直链'],
-    ['android/app/src/main/java/com/wempkg/app/ui/SettingsScreen.kt', '安卓侧更新器'],
+    ['android/app/src/main/java/com/wempkg/app/ui/UpdateDownloader.kt', '安卓侧更新器'],
   ];
 
   // 只看代码里的模板：注释里会提到「3.2.6 之前那种不带 ABI 的老名字」，那是历史说明，不算约定
@@ -9411,7 +9910,7 @@ test('APK 文件名只锁前缀与后缀：三处模板 + CI 通配符消费必�
       // 例外：纯通配符（ls / path / files 里的 dist/...-*.apk）不是命名模板；
       //       adoptLegacy 那一行是给 3.2.6 之前的老文件名做兼容查找，本来就没有 ABI。
       if (mid.includes('*')) continue;
-      if (/adoptLegacy/.test(srcLines[mlines[i] - 1] || '')) continue;
+      if (/adoptLegacy|legacyApkFileName/.test(srcLines[mlines[i] - 1] || '')) continue;
       assert.ok(
         ABI_PREFIX.test(mid),
         `${label}（${file}）里的附件名缺 ABI 段：「${mid}」（应为 arm64-/armv7-/${'${ABI}'}- 开头）`,
