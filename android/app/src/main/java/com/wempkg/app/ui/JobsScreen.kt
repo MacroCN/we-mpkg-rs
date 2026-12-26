@@ -402,9 +402,14 @@ private fun JobCard(
             }
             "failed", "cancelled" -> {
                 Spacer(Modifier.height(6.dp))
+                val canRetry = job.errorInfo?.let { it.category == "cancelled" || it.retryable } ?: true
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                    GlassButton(t("重试","Retry"), primary = true) { onAction("retry") }
-                    Spacer(Modifier.weight(1f))
+                    if (canRetry) {
+                        GlassButton(t("重试","Retry"), primary = true) { onAction("retry") }
+                        Spacer(Modifier.weight(1f))
+                    } else {
+                        Spacer(Modifier.weight(1f))
+                    }
                     GlassButton(t("移除","Remove"), danger = true) { onAction("forget") }
                 }
             }

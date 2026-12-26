@@ -3622,6 +3622,14 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
     fs.writeFileSync(path.join(dir, 'a.mp4'), Buffer.alloc(32));
     assert.ok(!compat.inspect(dir).notes.some((n) => /HDR bloom/.test(n)));
     fs.rmSync(dir, { recursive: true, force: true });
+    // 历史/桌面工程的 project.json 把 file 写成 scene.pkg，但解包后实际是 scene.json：
+    // 读不到声明路径时要回退 scene.json，否则 HDR/阴影等兼容性提示会丢
+    const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'we-compat-pkgfile-'));
+    fs.writeFileSync(path.join(dir2, 'project.json'), JSON.stringify({ type: 'scene', file: 'scene.pkg' }));
+    fs.writeFileSync(path.join(dir2, 'scene.json'), JSON.stringify({ general: { hdr: true } }));
+    const r2 = compat.inspect(dir2);
+    assert.ok(r2.notes.some((n) => /HDR bloom/.test(n)), `project.file=scene.pkg 时应回退读取 scene.json：${JSON.stringify(r2.notes)}`);
+    fs.rmSync(dir2, { recursive: true, force: true });
   });
 
   test('兼容性报告：坏掉的 .tex 要报出文件名，不能只给个数', () => {
@@ -7389,6 +7397,32 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     fs.utimesSync(path.join(cache, 'import'), oldSec, oldSec);
     fs.mkdirSync(path.join(cache, 'pkg-fresh'), { recursive: true });
     fs.writeFileSync(path.join(cache, 'pkg-fresh', 'tmp.bin'), 'fresh');
+    // 本机导入：孤儿源包/解包目录应被清掉；被失败任务引用（待重试）与刚写入的要保留
+    const localImport = path.join(cache, 'local-import');
+    fs.mkdirSync(localImport, { recursive: true });
+    const orphanPkg = path.join(localImport, 'old_orphan.pkg');
+    fs.writeFileSync(orphanPkg, 'orphan-pkg'); fs.utimesSync(orphanPkg, oldSec, oldSec);
+    const refPkg = path.join(localImport, 'ref_failed.pkg');
+    fs.writeFileSync(refPkg, 'ref-pkg'); fs.utimesSync(refPkg, oldSec, oldSec);
+    const freshOrphanPkg = path.join(localImport, 'fresh_orphan.pkg');
+    fs.writeFileSync(freshOrphanPkg, 'fresh-orphan');
+    const localJobs = path.join(cache, 'local-jobs');
+    const orphanJobDir = path.join(localJobs, 'd99');
+    fs.mkdirSync(path.join(orphanJobDir, 'source'), { recursive: true });
+    fs.writeFileSync(path.join(orphanJobDir, 'source', 'a.bin'), 'orphan-job');
+    fs.utimesSync(path.join(orphanJobDir, 'source', 'a.bin'), oldSec, oldSec);
+    fs.utimesSync(path.join(orphanJobDir, 'source'), oldSec, oldSec);
+    fs.utimesSync(orphanJobDir, oldSec, oldSec);
+    const refJobDir = path.join(localJobs, 'd88');
+    fs.mkdirSync(path.join(refJobDir, 'source'), { recursive: true });
+    fs.writeFileSync(path.join(refJobDir, 'source', 'a.bin'), 'ref-job');
+    fs.utimesSync(path.join(refJobDir, 'source', 'a.bin'), oldSec, oldSec);
+    fs.utimesSync(path.join(refJobDir, 'source'), oldSec, oldSec);
+    fs.utimesSync(refJobDir, oldSec, oldSec);
+    fs.writeFileSync(path.join(cache, 'dlhub-state.json'), JSON.stringify({
+      version: 2,
+      jobs: [{ id: 'd88', localPkg: refPkg, state: 'failed' }],
+    }));
     const saved = { O: cfgMod.config.OUTPUT_DIR, C: cfgMod.config.CACHE_DIR, L: cfgMod.config.LOG_DIR };
     cfgMod.config.OUTPUT_DIR = out; cfgMod.config.CACHE_DIR = cache; cfgMod.config.LOG_DIR = logs;
     try {
@@ -7399,6 +7433,9 @@ test('saveToken replace：换账号不继承旧账号名', () => {
       assert.strictEqual(sum.duplicateGroups.length, 1);
       assert.strictEqual(sum.duplicateWastedBytes, Buffer.byteLength('same-bytes'));
       assert.ok(sum.cacheBytes > 0, '缓存分项要计入打包临时文件与旧播放缓存');
+      const localItem = sum.cacheItems.find((x) => x.key === 'local');
+      assert.ok(localItem && localItem.bytes > 0, '本机导入任务缓存应作为独立分项统计');
+      assert.ok(!sum.cacheItems.some((x) => x.key === 'temp' && x.label === '本机导入任务缓存'), '本机导入不能再混进打包临时文件');
 
       const dup = await storage.cleanStorage({ targets: ['duplicates'] });
       assert.strictEqual(dup.ok, true);
@@ -7416,6 +7453,11 @@ test('saveToken replace：换账号不继承旧账号名', () => {
       assert.ok(!fs.existsSync(path.join(cache, 'import')), '超时未用的导入暂存应清掉');
       assert.ok(!fs.existsSync(path.join(out, 'play')), '旧预览/播放缓存应清掉');
       assert.ok(fs.existsSync(path.join(cache, 'pkg-fresh')), '刚写入的缓存不能误清');
+      assert.ok(!fs.existsSync(orphanPkg), '无任务引用的旧本机导入源包应清掉');
+      assert.ok(!fs.existsSync(orphanJobDir), '无任务引用的旧解包目录应清掉');
+      assert.ok(fs.existsSync(refPkg), '失败待重试任务引用的源包必须保留');
+      assert.ok(fs.existsSync(refJobDir), '失败待重试任务引用的解包目录必须保留');
+      assert.ok(fs.existsSync(freshOrphanPkg), '刚写入的本机导入源包受 30 分钟活跃保护');
     } finally {
       cfgMod.config.OUTPUT_DIR = saved.O; cfgMod.config.CACHE_DIR = saved.C; cfgMod.config.LOG_DIR = saved.L;
       try { fs.rmSync(root, { recursive: true, force: true }); } catch { /* ignore */ }
@@ -8272,6 +8314,31 @@ test('saveToken replace：换账号不继承旧账号名', () => {
           assert.strictEqual(calls.length, 0, '坏包不能创建任务');
           assert.ok(!fs.existsSync(path.join(cache, 'local-import')), '坏包不能落 local-import');
 
+          // 容器有效但类型不支持（web / application）：入队前直接 422 拒绝，不创建必败任务
+          for (const [kind, project, entry] of [
+            ['web', { type: 'web', file: 'index.html', title: '网页壁纸' }, 'index.html'],
+            ['application', { type: 'application', file: 'app.exe', title: '程序壁纸' }, 'app.exe'],
+          ]) {
+            const unsupportedSrc = path.join(base, `src-${kind}`);
+            fs.mkdirSync(unsupportedSrc, { recursive: true });
+            fs.writeFileSync(path.join(unsupportedSrc, 'project.json'), JSON.stringify(project));
+            fs.writeFileSync(path.join(unsupportedSrc, entry), 'x');
+            const unsupportedPkg = path.join(base, `${kind}.pkg`);
+            rt.pkgPack(unsupportedSrc, unsupportedPkg, { magic: pkgformat.MAGIC_PC });
+            const unsupportedDir = path.join(cache, 'import', `req-${kind}`);
+            fs.mkdirSync(unsupportedDir, { recursive: true });
+            const unsupportedStaged = path.join(unsupportedDir, `${kind}.pkg`);
+            fs.copyFileSync(unsupportedPkg, unsupportedStaged);
+            r = await post('/api/outputs/import', { path: unsupportedStaged });
+            j = await r.json();
+            assert.strictEqual(r.status, 422, `不支持的 ${kind} 类型应在入队前拒绝：${JSON.stringify(j)}`);
+            assert.match(j.error || '', kind === 'web' ? /网页类型/ : /Application 类型/);
+            assert.ok(!fs.existsSync(unsupportedStaged), `${kind} 拒绝后也要清理暂存`);
+            assert.ok(!fs.existsSync(unsupportedDir), `${kind} 拒绝后也要清理空暂存目录`);
+          }
+          assert.strictEqual(calls.length, 0, '不支持的类型不能创建任务');
+          assert.ok(!fs.existsSync(path.join(cache, 'local-import')), '不支持的类型不能落 local-import');
+
           // 有效桌面 pkg：移入 local-import，调用下载中心创建本机任务
           r = await post('/api/outputs/import', { path: staged });
           j = await r.json();
@@ -8291,6 +8358,26 @@ test('saveToken replace：换账号不继承旧账号名', () => {
           assert.strictEqual(calls[0].body.title, '桌面导入');
           assert.ok(!fs.existsSync(staged), '成功导入后清理暂存副本');
           assert.ok(!fs.existsSync(stageDir), '暂存空目录也要清理');
+          fs.rmSync(moved, { force: true });
+
+          // 下载中心响应超时/异常：源包可能已被任务引用，不能删；保留给任务或后续存储清理
+          const hubStub = dlhubMod.hubJson;
+          dlhubMod.hubJson = async () => { throw new Error('timeout'); };
+          fs.mkdirSync(stageDir, { recursive: true });
+          const timeoutStaged = path.join(stageDir, '超时导入.pkg');
+          fs.copyFileSync(builtPkg, timeoutStaged);
+          try {
+            r = await post('/api/outputs/import', { path: timeoutStaged });
+            j = await r.json();
+            assert.strictEqual(r.status, 502, JSON.stringify(j));
+            assert.match(j.error || '', /任务可能已创建|任务页确认/);
+            assert.ok(!fs.existsSync(timeoutStaged), '超时异常也要清理暂存副本');
+            const leftovers = fs.readdirSync(path.join(cache, 'local-import')).filter((n) => n.endsWith('.pkg'));
+            assert.ok(leftovers.length >= 1, '响应超时不能删掉可能已被任务引用的 local-import 源包');
+            for (const n of leftovers) fs.rmSync(path.join(cache, 'local-import', n), { force: true });
+          } finally {
+            dlhubMod.hubJson = hubStub;
+          }
           // 暂存目录之外的路径必须拒绝
           fs.mkdirSync(stageDir, { recursive: true });
           const evil = path.join(base, 'evil.pkg');
@@ -8298,7 +8385,6 @@ test('saveToken replace：换账号不继承旧账号名', () => {
           r = await post('/api/outputs/import', { path: evil });
           assert.strictEqual(r.status, 400);
           assert.ok(!fs.existsSync(path.join(cache, 'local-import', path.basename(evil))));
-          fs.rmSync(moved, { force: true });
         } finally {
           dlhubMod.pingHub = orig.ping;
           dlhubMod.ensureHub = orig.ensure;
@@ -10351,6 +10437,21 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     }
   });
 
+  test('成品文件名：按 UTF-8 字节截断，超长中文标题仍可落盘', () => {
+    const packer = require('../src/pack');
+    const base = tmp('long-name');
+    try {
+      const name = packer.safeFileName('中'.repeat(100));
+      assert.ok(Buffer.byteLength(name, 'utf8') <= 180, `截断后应不超过 180 字节，实际 ${Buffer.byteLength(name, 'utf8')}`);
+      assert.ok(name.length > 10, '不能截成空名');
+      const full = path.join(base, `${name} (2).mpkg`);
+      fs.writeFileSync(full, 'ok');
+      assert.ok(fs.existsSync(full), '截断后的中文文件名应能正常写入');
+    } finally {
+      fs.rmSync(base, { recursive: true, force: true });
+    }
+  });
+
   await testAsync('本机导入任务：只接受导入目录的 .pkg，不参与账号中止，重载后仍可重试', async () => {
     const configMod = require('../src/config');
     const base = tmp('local-hub');
@@ -10412,6 +10513,41 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     }
   });
 
+  await testAsync('本机导入任务：成品产出后到达的取消请求按完成处理', async () => {
+    const configMod = require('../src/config');
+    const base = tmp('local-race');
+    const cache = path.join(base, 'cache');
+    const localDir = path.join(cache, 'local-import');
+    fs.mkdirSync(localDir, { recursive: true });
+    const pkg = path.join(localDir, 'race.pkg'); fs.writeFileSync(pkg, 'pkg-race');
+    const oldCache = configMod.config.CACHE_DIR;
+    configMod.config.CACHE_DIR = cache;
+    const result = { outFile: path.join(base, 'race.mpkg'), size: 1, type: 'scene' };
+    const runner = async (job, hooks) => {
+      // 模拟真实顺序：成品就绪 → done/result 预落盘 → 清理源包期间收到取消
+      if (hooks.onResultReady) await hooks.onResultReady(result);
+      job.cancelRequested = true;
+      await sleepMs(15);
+      return { result };
+    };
+    const statePath = path.join(base, 'state.json');
+    const hub = dlhub.createHub({ runner, file: statePath, maxConcurrent: 1 });
+    try {
+      const job = hub.add({ localPkg: pkg, title: '取消竞态' });
+      await waitUntil(() => hub.get(job.id).state === 'done' && !hub.get(job.id).workerActive, 5000);
+      assert.strictEqual(hub.get(job.id).state, 'done', '成品产出后到达的取消不能把任务标成 cancelled');
+      assert.ok(hub.get(job.id).log.some((l) => /按已完成处理/.test(l)), '日志应说明取消请求晚于成品产出');
+      const persisted = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+      const savedJob = persisted.jobs.find((x) => x.id === job.id);
+      assert.strictEqual(savedJob && savedJob.state, 'done', '清理前应先把 done 终态落盘');
+      assert.strictEqual(savedJob && savedJob.result && savedJob.result.outFile, result.outFile);
+    } finally {
+      hub.stop();
+      configMod.config.CACHE_DIR = oldCache;
+      fs.rmSync(base, { recursive: true, force: true });
+    }
+  });
+
   await testAsync('本机导入转换：解包桌面 pkg → 走转换管线输出 mpkg，同名自动编号并清理临时文件', async () => {
     const configMod = require('../src/config');
     const packjob = require('../src/packjob');
@@ -10442,35 +10578,76 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     });
     try {
       const job = hub.add({ localPkg: pkg1, title: '桌面导入壁纸', preset: 'high' });
-      await waitUntil(() => hub.get(job.id).state === 'done' || hub.get(job.id).state === 'failed', 30000);
+      await waitUntil(() => {
+        const j = hub.get(job.id);
+        return !!j && !j.workerActive && (j.state === 'done' || j.state === 'failed');
+      }, 30000);
       const doneJob = hub.get(job.id);
       assert.strictEqual(doneJob.state, 'done', doneJob.error || '本机导入转换应成功');
-      assert.strictEqual(doneJob.result.outFile, path.join(out, '桌面导入壁纸_2.mpkg'));
-      assert.ok(fs.existsSync(path.join(out, '桌面导入壁纸_2.mpkg')));
+      assert.strictEqual(doneJob.result.outFile, path.join(out, '桌面导入壁纸 (2).mpkg'));
+      assert.ok(fs.existsSync(path.join(out, '桌面导入壁纸 (2).mpkg')));
       assert.strictEqual(fs.readFileSync(existing, 'utf8'), 'old-output', '不能覆盖已有同名成品');
       assert.ok(!fs.existsSync(pkg1), '成功后应清理本机导入源 pkg');
       assert.ok(!fs.existsSync(path.join(cache, 'local-jobs', job.id)), '成功后应清理解包目录');
       const v = hub.view(doneJob);
       assert.strictEqual(v.local, true);
-      assert.strictEqual(v.outFile, '桌面导入壁纸_2.mpkg');
+      assert.strictEqual(v.outFile, '桌面导入壁纸 (2).mpkg');
+      assert.ok(doneJob.log.some((l) => /已清理本机导入/.test(l)), '成功日志应保留清理提示');
 
-      // 裸桌面 scene.pkg（只有场景资源没有 project.json）：自动补最小工程描述后转换
+      // 本机成品来源：重名 (2) 与标题本身以 _<数字> 结尾都不能被误判成工坊 ID
+      const oi = require('../src/outputinfo');
+      oi._clearCache();
+      const dupOut = path.join(out, '桌面导入壁纸 (2).mpkg');
+      const stDup = fs.statSync(dupOut);
+      const infoDup = await oi.describeOutput(dupOut, path.basename(dupOut), { size: stDup.size, mtime: stDup.mtimeMs }, new Map());
+      assert.strictEqual(infoDup.itemId, '', '重名 (2) 的本机成品不能被解析成工坊 ID');
+      assert.strictEqual(infoDup.type, 'scene');
+      const digitOut = path.join(out, '本地场景_3857284813.mpkg');
+      fs.copyFileSync(dupOut, digitOut);
+      oi.recordLocalOutput(digitOut, 'scene');
+      const infoDigit = await oi.describeOutput(digitOut, path.basename(digitOut), { size: fs.statSync(digitOut).size, mtime: fs.statSync(digitOut).mtimeMs }, new Map());
+      assert.strictEqual(infoDigit.itemId, '', '标题以 _<数字> 结尾的本机成品也不能误判');
+      const mapAfterPrune = oi.loadJobOutputMap();
+      assert.strictEqual(mapAfterPrune.get(path.basename(dupOut))?.itemId, '', '持久化本机元数据应在任务历史淘汰后仍保留来源');
+      assert.strictEqual(mapAfterPrune.get(path.basename(dupOut))?.local, true);
+      // 同名工坊成品完成后应清掉本机标记，避免以后误判
+      oi.forgetLocalOutput(digitOut);
+      assert.notStrictEqual(oi.loadJobOutputMap().get(path.basename(digitOut))?.local, true);
+
+      // 裸桌面 pkg：外层容器里只有一个嵌套的 scene.pkg，没有 project.json
+      // （之前夹具直接复制内含 scene.json 的 scenePkg，没覆盖真实嵌套包路径）
+      const bareOuterSrc = path.join(base, 'bare-outer-src');
+      fs.mkdirSync(bareOuterSrc);
+      fs.copyFileSync(scenePkg, path.join(bareOuterSrc, 'scene.pkg'));
       const barePkg = path.join(localDir, 'bare_scene.pkg');
-      fs.copyFileSync(scenePkg, barePkg);
+      rt.pkgPack(bareOuterSrc, barePkg, { magic: pkgformat.MAGIC_PC });
       const bareJob = hub.add({ localPkg: barePkg, title: '裸场景包', preset: 'high' });
-      await waitUntil(() => hub.get(bareJob.id).state === 'done' || hub.get(bareJob.id).state === 'failed', 30000);
+      await waitUntil(() => {
+        const j = hub.get(bareJob.id);
+        return !!j && !j.workerActive && (j.state === 'done' || j.state === 'failed');
+      }, 30000);
       const bareDone = hub.get(bareJob.id);
       assert.strictEqual(bareDone.state, 'done', bareDone.error || '裸 scene.pkg 也应能转换');
-      assert.ok(fs.existsSync(path.join(out, '裸场景包.mpkg')));
-      const bareEntries = rt.pkgList(path.join(out, '裸场景包.mpkg')).entries.map((e) => e.path);
+      const bareMpkg = path.join(out, '裸场景包.mpkg');
+      assert.ok(fs.existsSync(bareMpkg));
+      const bareList = rt.pkgList(bareMpkg).entries;
+      const bareEntries = bareList.map((e) => e.path);
       assert.ok(bareEntries.includes('project.json') && bareEntries.includes('scene.json'),
         `转换后的 mpkg 应带 project.json 与 scene.json：${bareEntries.join(', ')}`);
+      const bareProjEntry = bareList.find((e) => pkgformat.normalizeEntryPath(e.path) === 'project.json');
+      const bareProj = JSON.parse(rt.pkgRead(bareMpkg, bareList.indexOf(bareProjEntry)).toString('utf8'));
+      assert.strictEqual(bareProj.file, 'scene.json', '裸 scene.pkg 合成的 project.json 应指向解包后的 scene.json');
+      assert.ok(!bareDone.log.some((l) => /project\.json 引用的文件不存在/.test(l)),
+        `真实嵌套 scene.pkg 不应再出现工程引用缺失告警：${bareDone.log.join(' | ')}`);
 
       // 坏包：失败并归类到本机导入，源文件保留供排查；移除卡片后清理
       const badPkg = path.join(localDir, 'bad.pkg');
       fs.writeFileSync(badPkg, 'broken pkg bytes');
       const bad = hub.add({ localPkg: badPkg, title: '坏包' });
-      await waitUntil(() => hub.get(bad.id).state === 'failed' || hub.get(bad.id).state === 'done', 15000);
+      await waitUntil(() => {
+        const j = hub.get(bad.id);
+        return !!j && !j.workerActive && (j.state === 'failed' || j.state === 'done');
+      }, 15000);
       const badJob = hub.get(bad.id);
       assert.strictEqual(badJob.state, 'failed');
       assert.match(badJob.error, /桌面 pkg|本机导入/);
@@ -10480,8 +10657,28 @@ test('saveToken replace：换账号不继承旧账号名', () => {
       hub.forget(bad.id);
       await waitUntil(() => !fs.existsSync(badPkg));
       assert.strictEqual(fs.existsSync(badPkg), false, '移除失败任务后清理源包');
+
+      // 外层容器有效但嵌套 scene.pkg 损坏：失败应归类本机导入，而不是提示「删除缓存后重新下载」
+      const badNestedSrc = path.join(base, 'bad-nested-src');
+      fs.mkdirSync(badNestedSrc);
+      fs.writeFileSync(path.join(badNestedSrc, 'scene.pkg'), 'broken nested scene pkg');
+      const badNestedPkg = path.join(localDir, 'bad_nested.pkg');
+      rt.pkgPack(badNestedSrc, badNestedPkg, { magic: pkgformat.MAGIC_PC });
+      const badNested = hub.add({ localPkg: badNestedPkg, title: '嵌套坏场景' });
+      await waitUntil(() => {
+        const j = hub.get(badNested.id);
+        return !!j && !j.workerActive && (j.state === 'failed' || j.state === 'done');
+      }, 30000);
+      const badNestedJob = hub.get(badNested.id);
+      assert.strictEqual(badNestedJob.state, 'failed', '嵌套 scene.pkg 损坏应转换失败');
+      assert.match(badNestedJob.error, /本机导入转换失败/);
+      const nestedErr = require('../src/errors').classifyError(badNestedJob.error);
+      assert.strictEqual(nestedErr.category, 'local-import', `嵌套 scene.pkg 损坏不应归为 ${nestedErr.category}`);
+      assert.ok(!/重新下载/.test(nestedErr.hint), '本机导入失败提示不能误导为重新下载');
+      hub.forget(badNested.id);
+      await waitUntil(() => !fs.existsSync(badNestedPkg));
       assert.ok(fs.existsSync(existing));
-      assert.ok(fs.existsSync(path.join(out, '桌面导入壁纸_2.mpkg')));
+      assert.ok(fs.existsSync(path.join(out, '桌面导入壁纸 (2).mpkg')));
     } finally {
       hub.stop();
       configMod.config.CACHE_DIR = old.C; configMod.config.OUTPUT_DIR = old.O;

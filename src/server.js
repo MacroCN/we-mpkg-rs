@@ -1498,9 +1498,6 @@ const server = http.createServer(async (req, res) => {
         itemId = info.itemId || '';
         typeHint = info.type || '';
       } catch { /* ignore */ }
-      if (!itemId) {
-        try { itemId = outputInfo().parseOutputName(f.name).itemId || ''; } catch { /* ignore */ }
-      }
       let nearMeta = null;
       try { nearMeta = nearShare().getReceivedMeta()[f.name] || null; } catch { /* ignore */ }
       if (inspect.type === 'unknown' && typeHint) inspect.type = typeHint;
@@ -1586,6 +1583,10 @@ const server = http.createServer(async (req, res) => {
         if (!inspect.ok) {
           const firstErr = (inspect.issues || []).find((x) => x.level === 'error') || (inspect.issues || [])[0];
           out = { status: 422, body: { error: `不是有效的桌面 pkg 容器${firstErr && firstErr.message ? `：${firstErr.message}` : ''}` } };
+        } else if (inspect.type === 'web') {
+          out = { status: 422, body: { error: '网页类型 pkg 不支持转换为 MPKG：手机端没有桌面浏览器运行环境' } };
+        } else if (inspect.type === 'application') {
+          out = { status: 422, body: { error: 'Application 类型 pkg 是桌面端程序，手机端没有运行环境，无法转换' } };
         } else {
           const rawTitle = String(body.filename || path.basename(staged) || 'imported.pkg');
           const title = path.basename(rawTitle).replace(/\.pkg$/i, '').replace(/[\u0000-\u001f\u007f]+/g, ' ').trim().slice(0, 200) || 'imported';
@@ -1603,15 +1604,26 @@ const server = http.createServer(async (req, res) => {
           }
           await removeStagedFile(staged);
           const h = await hub();
-          const r = await dlhub.hubJson(h.port, 'POST', '/api/hub/jobs', {
-            localPkg: moved,
-            title,
-            preset: body.preset,
-            videoPreset: body.videoPreset,
-            preserveAudio: body.preserveAudio === true,
-            videoMagic: body.videoMagic,
-            engine: ENGINE_NAME,
-          });
+          let r;
+          try {
+            r = await dlhub.hubJson(h.port, 'POST', '/api/hub/jobs', {
+              localPkg: moved,
+              title,
+              preset: body.preset,
+              videoPreset: body.videoPreset,
+              preserveAudio: body.preserveAudio === true,
+              videoMagic: body.videoMagic,
+              engine: ENGINE_NAME,
+            });
+          } catch (e) {
+            // 请求可能已被下载中心接收但响应超时：不能删除源包，否则会留下「源包不存在」的必败任务。
+            // 未创建成功的孤儿文件由存储清理按 30 分钟活跃期回收。
+            const err = new Error('下载中心响应异常，任务可能已创建，请稍后在任务页确认；未出现时可重新导入');
+            err.statusCode = 502;
+            err.cause = e;
+            moved = null;
+            throw err;
+          }
           if (r.status !== 200 || !r.body || !r.body.jobId) {
             try { await fs.promises.unlink(moved); } catch { /* ignore */ }
             moved = null;

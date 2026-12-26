@@ -73,12 +73,18 @@ function rgbaBytes(texInfo, preset) {
  * 解不开就当没有：compat 只是给提示，不能因为场景文件读不了就挡住打包。
  */
 function readScene(projectDir, project) {
-  const name = project && typeof project.file === 'string' && project.file ? project.file : 'scene.json';
-  try {
-    return JSON.parse(fs.readFileSync(path.join(projectDir, name.replace(/\\/g, '/')), 'utf8').replace(/^\uFEFF/, ''));
-  } catch {
-    return null;
+  const declared = project && typeof project.file === 'string' && project.file.trim() ? project.file.trim() : 'scene.json';
+  // 工坊/桌面工程的 project.json 常把 file 写成 scene.pkg，但打包前 scene.pkg 已被解成 scene.json；
+  // 先按声明路径读，读不到再回退 scene.json，避免 HDR/阴影等兼容性提示丢失。
+  const names = [declared];
+  if (declared !== 'scene.json') names.push('scene.json');
+  for (const name of names) {
+    try {
+      const scene = JSON.parse(fs.readFileSync(path.join(projectDir, name.replace(/\\/g, '/')), 'utf8').replace(/^\uFEFF/, ''));
+      if (scene && typeof scene === 'object') return scene;
+    } catch { /* try next */ }
   }
+  return null;
 }
 
 /**

@@ -31,12 +31,30 @@ const VIDEO_EXT = new Set(['.mp4', '.webm', '.avi', '.wmv', '.mkv', '.mov', '.m4
 const SCENE_PKG = 'scene.pkg';
 const REFERENCE_OVERRIDE_EXT = new Set(['.tex', '.frag', '.vert']);
 
+/** 按 UTF-8 字节截断，避免 100 个中文字符在 255 字节的文件名上限下触发 ENAMETOOLONG */
+function truncateUtf8(s, maxBytes) {
+  const text = String(s || '');
+  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text;
+  let out = '';
+  let bytes = 0;
+  for (const ch of text) {
+    const b = Buffer.byteLength(ch, 'utf8');
+    if (bytes + b > maxBytes) break;
+    out += ch;
+    bytes += b;
+  }
+  return out;
+}
+
 function safeFileName(s) {
-  return String(s || '')
+  const cleaned = String(s || '')
     .replace(/[<>:"/\\|?*\u0000-\u001f]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim()
-    .slice(0, 100) || 'wallpaper';
+    .slice(0, 100)
+    .trim();
+  // 给重名后缀 " (2)" 与 ".mpkg" 留出余量，整体不超过 180 字节
+  return truncateUtf8(cleaned, 180).trim() || 'wallpaper';
 }
 
 function listFiles(dir) {

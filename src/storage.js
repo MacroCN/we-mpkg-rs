@@ -76,6 +76,7 @@ async function cacheBreakdown() {
   const root = config.CACHE_DIR;
   const groups = {
     temp: { bytes: 0, count: 0, label: '打包临时文件' },
+    local: { bytes: 0, count: 0, label: '本机导入任务缓存' },
     plans: { bytes: 0, count: 0, label: '续转计划' },
     shader: { bytes: 0, count: 0, label: '着色器缓存' },
     preview: { bytes: 0, count: 0, label: '旧预览/播放缓存' },
@@ -95,7 +96,10 @@ async function cacheBreakdown() {
     else if (name.startsWith('item-')) { groups.shader.bytes += bytes; groups.shader.count++; }
     else if (name === 'play' || /^preview/i.test(name)) { groups.preview.bytes += bytes; groups.preview.count++; }
     else if (name === 'manifests') { groups.manifests.bytes += bytes; groups.manifests.count++; }
-    else if (name.startsWith('pkg-') || name.startsWith('pack-') || name === 'import' || name === 'local-import' || name === 'local-jobs' || name.startsWith('wempkg-video-')) {
+    else if (name === 'local-import' || name === 'local-jobs') {
+      groups.local.bytes += bytes; groups.local.count++;
+    }
+    else if (name.startsWith('pkg-') || name.startsWith('pack-') || name === 'import' || name.startsWith('wempkg-video-')) {
       groups.temp.bytes += bytes; groups.temp.count++;
     } else if (name === 'downloads-complete') {
       groups.other.bytes += bytes; groups.other.count++;
@@ -231,6 +235,62 @@ async function clearPlayCache() {
   } catch { return { removed: 0, bytes: 0, skipped: true }; }
 }
 
+/** 当前下载中心状态里仍被引用的本机导入源包与解包工作目录（失败/取消/重试任务必须保留） */
+function activeLocalRefs() {
+  const refs = { pkgs: new Set(), jobDirs: new Set() };
+  try {
+    const state = JSON.parse(fs.readFileSync(path.join(config.CACHE_DIR, 'dlhub-state.json'), 'utf8'));
+    for (const j of (Array.isArray(state && state.jobs) ? state.jobs : [])) {
+      if (!j) continue;
+      // done 任务的成功路径本应已清理源包；若进程在清理前退出留下的残骸可当孤儿回收
+      if (j.localPkg && j.state !== 'done') {
+        refs.pkgs.add(path.basename(String(j.localPkg)));
+        refs.jobDirs.add(String(j.id || 'job').replace(/[^a-zA-Z0-9_-]/g, '_'));
+      }
+    }
+  } catch { /* 状态文件缺失/损坏时仅按 30 分钟活跃保护，宁可少清 */ }
+  return refs;
+}
+
+/** 清理本机导入的孤儿源包/解包目录：仅删未被任何任务引用且 30 分钟未活动的条目 */
+async function cleanLocalImportCache() {
+  const refs = activeLocalRefs();
+  const activeMs = 30 * 60 * 1000;
+  const now = Date.now();
+  let removed = 0;
+  let bytes = 0;
+  const importDir = path.join(config.CACHE_DIR, 'local-import');
+  try {
+    for (const ent of await fsp.readdir(importDir, { withFileTypes: true })) {
+      if (!ent.isFile() || refs.pkgs.has(ent.name)) continue;
+      const full = path.join(importDir, ent.name);
+      try {
+        const st = await fsp.lstat(full);
+        if (!st.isFile() || now - st.mtimeMs < activeMs) continue;
+        await fsp.unlink(full);
+        removed++;
+        bytes += st.size;
+      } catch { /* ignore */ }
+    }
+  } catch { /* 目录不存在 */ }
+  const jobsDir = path.join(config.CACHE_DIR, 'local-jobs');
+  try {
+    for (const ent of await fsp.readdir(jobsDir, { withFileTypes: true })) {
+      if (!ent.isDirectory() || refs.jobDirs.has(ent.name)) continue;
+      const full = path.join(jobsDir, ent.name);
+      try {
+        const st = await fsp.lstat(full);
+        if (!st.isDirectory() || now - st.mtimeMs < activeMs) continue;
+        const b = await pathBytes(full);
+        await fsp.rm(full, { recursive: true, force: true });
+        removed++;
+        bytes += b;
+      } catch { /* ignore */ }
+    }
+  } catch { /* 目录不存在 */ }
+  return { removed, bytes };
+}
+
 async function deleteOutputNames(names, opts = {}) {
   const near = require('./nearshare');
   const active = await activeNearNames();
@@ -299,6 +359,10 @@ async function cleanStorage(body = {}) {
         result.cacheBytes += bytes;
       } catch { /* ignore */ }
     }
+    // 本机导入残留：只清未被任务引用（失败待重试/运行中）且超过 30 分钟的孤儿
+    const lr = await cleanLocalImportCache();
+    result.cacheRemoved += lr.removed;
+    result.cacheBytes += lr.bytes;
     // 当前播放缓存 <输出目录>/play：优先交给下载中心关闭会话后再删
     const play = await clearPlayCache();
     result.cacheRemoved += play.removed;

@@ -727,8 +727,8 @@ fun OutputsScreen() {
         val sd = storageData
         val text = when (target) {
             "cache" -> t(
-                "将清空打包临时文件、旧预览/播放缓存与旧日志；正在写入的包和最近日志会保留。",
-                "Packing temp files, old preview/play cache and old logs will be removed; active files and recent logs are kept.",
+                "将清空打包临时文件、本机导入残留文件、旧预览/播放缓存与旧日志；正在写入的包、运行中或待重试的本机导入任务和最近日志会保留。",
+                "Packing temp files, orphaned local-import files, old preview/play cache and old logs will be removed; active files, queued/retryable local-import tasks and recent logs are kept.",
             )
             "old" -> {
                 val days = sd?.optInt("olderThanDays", 30) ?: 30
@@ -1044,6 +1044,7 @@ private fun durationLabel(sec: Double): String {
 
 private fun cacheGroupLabel(key: String, fallback: String): String = when (key) {
     "temp" -> t("打包临时文件", "Packing temp")
+    "local" -> t("本机导入任务缓存", "Local import tasks")
     "plans" -> t("续转计划", "Resume plans")
     "shader" -> t("着色器缓存", "Shader cache")
     "preview" -> t("播放/预览缓存", "Play/preview cache")

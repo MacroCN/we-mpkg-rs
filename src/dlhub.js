@@ -264,13 +264,14 @@ function createHub(opts = {}) {
   }
 
   function persistNow() {
-    // 先推 SSE（界面要立刻看到），再排队写盘
+    // 先推 SSE（界面要立刻看到），再排队写盘；返回 Promise 供关键终态等待落盘
     notifySse();
     try {
-      Promise.resolve(writeSnapshot(file, snapshotState()))
-        .catch((e) => logger(`⚠ 队列写盘失败: ${e.message}`));
+      return Promise.resolve(writeSnapshot(file, snapshotState()))
+        .catch((e) => { logger(`⚠ 队列写盘失败: ${e.message}`); });
     } catch (e) {
       logger(`⚠ 队列写盘失败: ${e.message}`);
+      return Promise.resolve();
     }
   }
 
@@ -614,17 +615,39 @@ function createHub(opts = {}) {
         onProgress,
         isCancelled: () => !!job.cancelRequested || !!job.accountAbort,
         isPaused: () => !!job.paused,
+        // 本机任务在清理源包前先把 done/result 落盘：清理阶段进程被杀也不会重启成缺源包的排队任务
+        onResultReady: async (ready) => {
+          if (!job.localPkg || !ready) return;
+          job.result = ready;
+          job.state = 'done';
+          job.finishedAt = Date.now();
+          job.progress = Object.assign(defaultProgress(), {
+            phase: 'done', percent: 100, detail: '完成',
+            bytes: job.progress.total || 0, total: job.progress.total || 0,
+            speed: 0, eta: 0, dlPercent: 100, packPercent: 100, updatedAt: Date.now(),
+          });
+          await persistNow();
+        },
       });
       job.result = result;
+      // 本机任务产出成品后会清理源包/解包目录（耗时阶段）；期间到达的取消请求按已完成处理，
+      // 否则状态会变成 cancelled 但源包已删，用户重试只会得到「源包已不存在」。
+      const localOutputReady = !!(job.localPkg && result && result.outFile);
       if (job.accountAbort) {
         // 账号退出/切换时已经提前把界面状态标成可重试的失败；即使 runner 在断开瞬间恰好跑完，
         // 也不能把旧账号下出来的成品标成新账号的成功结果
         job.state = 'failed';
         job.error = job.accountAbortReason || ACCOUNT_ABORT_DEFAULT;
-      } else if (job.cancelRequested) {
+      } else if (job.cancelRequested && !localOutputReady) {
         job.state = 'cancelled';
         pushLog(job, '任务在阶段边界被取消（成品若已生成会保留）');
       } else {
+        if (job.cancelRequested && localOutputReady) {
+          pushLog(job, '取消请求在成品产出后到达，按已完成处理');
+        }
+        if (!job.localPkg && result && result.outFile) {
+          try { require('./outputinfo').forgetLocalOutput(result.outFile); } catch { /* ignore */ }
+        }
         job.state = 'done';
         job.progress = Object.assign(defaultProgress(), {
           phase: 'done', percent: 100, detail: '完成',

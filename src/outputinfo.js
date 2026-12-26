@@ -47,7 +47,52 @@ function parseOutputName(name) {
   return { itemId: m[1], hint };
 }
 
-/** 读取下载中心落盘的任务结果，按成品文件名建立映射（成品被删后也不会失效）。 */
+function localOutputsFile() {
+  return path.join(config.CACHE_DIR, 'local-outputs.json');
+}
+
+function readLocalOutputs() {
+  try {
+    const obj = JSON.parse(fs.readFileSync(localOutputsFile(), 'utf8'));
+    return obj && typeof obj === 'object' && !Array.isArray(obj) ? obj : {};
+  } catch { return {}; }
+}
+
+function writeLocalOutputs(meta) {
+  fs.mkdirSync(config.CACHE_DIR, { recursive: true });
+  const tmp = `${localOutputsFile()}.tmp-${process.pid}`;
+  fs.writeFileSync(tmp, JSON.stringify(meta));
+  fs.renameSync(tmp, localOutputsFile());
+}
+
+/** 记录本机导入产出的成品，供任务历史被淘汰后仍能识别为「本机」而不是工坊 ID */
+function recordLocalOutput(outFile, type) {
+  const name = path.basename(String(outFile || ''));
+  if (!name) return;
+  try {
+    const meta = readLocalOutputs();
+    const nt = normalizeType(type);
+    meta[name] = { at: Date.now(), type: nt !== 'unknown' && TYPE_SET.has(nt) ? nt : '' };
+    const entries = Object.entries(meta)
+      .filter(([, v]) => v && typeof v === 'object')
+      .sort((a, b) => (Number(b[1].at) || 0) - (Number(a[1].at) || 0))
+      .slice(0, 300);
+    writeLocalOutputs(Object.fromEntries(entries));
+  } catch { /* 记录失败只影响历史淘汰后的来源提示，不影响成品本身 */ }
+}
+
+function forgetLocalOutput(outFile) {
+  const name = path.basename(String(outFile || ''));
+  if (!name) return;
+  try {
+    const meta = readLocalOutputs();
+    if (!Object.prototype.hasOwnProperty.call(meta, name)) return;
+    delete meta[name];
+    writeLocalOutputs(meta);
+  } catch { /* ignore */ }
+}
+
+/** 读取下载中心落盘的任务结果（以及本机成品元数据），按成品文件名建立映射。 */
 function loadJobOutputMap() {
   const map = new Map();
   try {
@@ -62,9 +107,16 @@ function loadJobOutputMap() {
       if (r.webExport) type = 'web';
       else if (r.rawExport) type = 'raw';
       else type = normalizeType(r.type);
-      map.set(out, { type, itemId: job.itemId ? String(job.itemId) : '' });
+      map.set(out, { type, itemId: job.itemId ? String(job.itemId) : '', local: !!job.localPkg || !job.itemId });
     }
   } catch { /* 状态文件不存在/还在写就回退文件名和内容检测 */ }
+  // 历史任务被淘汰后仍能从本机成品元数据确认来源，避免把文件名里的 _<数字> 当成工坊 ID
+  for (const [name, meta] of Object.entries(readLocalOutputs())) {
+    if (map.has(name)) continue;
+    if (!meta || typeof meta !== 'object') continue;
+    const type = normalizeType(meta.type);
+    map.set(name, { type: type !== 'unknown' && TYPE_SET.has(type) ? type : '', itemId: '', local: true });
+  }
   return map;
 }
 
@@ -178,7 +230,8 @@ async function describeOutput(full, name, stat, jobMap) {
     const inferred = await inferOutputInfo(full, name, stat);
     type = inferred.type;
   }
-  const itemId = (job && job.itemId) || parsed.itemId || '';
+  const isLocal = !!(job && job.local) || Object.prototype.hasOwnProperty.call(readLocalOutputs(), name);
+  const itemId = isLocal ? '' : ((job && job.itemId) || parsed.itemId || '');
   if (type === 'unknown' && parsed.hint === 'raw' && path.extname(name).toLowerCase() === '.zip') {
     // 内容读不出来时按命名兜底：_raw.zip 是原格式，_web.zip 是网页
     type = 'raw';
@@ -191,6 +244,8 @@ async function describeOutput(full, name, stat, jobMap) {
 module.exports = {
   parseOutputName,
   loadJobOutputMap,
+  recordLocalOutput,
+  forgetLocalOutput,
   detectMpkgType,
   detectZipType,
   listZipNames,

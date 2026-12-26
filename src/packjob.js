@@ -359,7 +359,7 @@ function resolveExtractedItemDir(sourceDir) {
   return sourceDir;
 }
 
-/** 给本机导入任务挑一个不重名的成品名：优先 <标题>.mpkg，冲突时追加 _2 / _3 */
+/** 给本机导入任务挑一个不重名的成品名：优先 <标题>.mpkg，冲突时追加 (2) / (3)（与通用成品命名一致） */
 function reserveLocalOutName(title) {
   const outDir = config.OUTPUT_DIR;
   try { fs.mkdirSync(outDir, { recursive: true }); } catch { /* ignore */ }
@@ -367,7 +367,7 @@ function reserveLocalOutName(title) {
   let name = `${base}.mpkg`;
   let n = 2;
   while (localOutReserved.has(name.toLowerCase()) || fs.existsSync(path.join(outDir, name))) {
-    name = `${base}_${n}.mpkg`;
+    name = `${base} (${n}).mpkg`;
     n++;
   }
   localOutReserved.add(name.toLowerCase());
@@ -408,8 +408,8 @@ async function runLocalPkgJob(job, hooks = {}) {
   } else {
     onProgress({ phase: 'prepare', detail: '解包桌面 pkg' });
     onLog('解包桌面 pkg ...');
-    try { fs.rmSync(workRoot, { recursive: true, force: true }); } catch { /* ignore */ }
-    fs.mkdirSync(workRoot, { recursive: true });
+    try { await fs.promises.rm(workRoot, { recursive: true, force: true }); } catch { /* ignore */ }
+    await fs.promises.mkdir(workRoot, { recursive: true });
     checkpoint();
     let ex;
     try {
@@ -438,7 +438,8 @@ async function runLocalPkgJob(job, hooks = {}) {
     if (!fs.existsSync(projFile)) {
       let synthetic = null;
       if (fs.existsSync(path.join(itemDir, 'scene.json'))) synthetic = { type: 'scene', file: 'scene.json', title };
-      else if (fs.existsSync(path.join(itemDir, 'scene.pkg'))) synthetic = { type: 'scene', file: 'scene.pkg', title };
+      // 裸 scene.pkg 会被打包管线解包成 scene.json；工程描述直接指向解包后的文件，避免「引用的文件不存在」告警
+      else if (fs.existsSync(path.join(itemDir, 'scene.pkg'))) synthetic = { type: 'scene', file: 'scene.json', title };
       if (synthetic) {
         fs.writeFileSync(projFile, JSON.stringify(synthetic, null, 2));
         onLog('未找到 project.json，按场景资源生成最小工程描述');
@@ -463,8 +464,14 @@ async function runLocalPkgJob(job, hooks = {}) {
   } catch (e) {
     if ((e && e.cancelled) || cancelled()) {
       try { fs.rmSync(path.join(config.OUTPUT_DIR, outName), { force: true }); } catch { /* ignore */ }
+      throw e;
     }
-    throw e;
+    // 统一带上本机导入上下文：失败分类据此给出「本机导入转换失败」而不是「删除缓存后重新下载」
+    // 存储/内存/类型不支持等规则排在 local-import 之前，仍保留更具体的分类。
+    const rawMsg = e && e.message ? String(e.message) : String(e);
+    const wrapped = new Error(/本机导入|桌面 pkg/.test(rawMsg) ? rawMsg : `本机导入转换失败：${rawMsg}`);
+    if (e && e.code) wrapped.code = e.code;
+    throw wrapped;
   } finally {
     localOutReserved.delete(outName.toLowerCase());
   }
@@ -472,8 +479,13 @@ async function runLocalPkgJob(job, hooks = {}) {
     try { if (res && res.outFile) fs.rmSync(res.outFile, { force: true }); } catch { /* ignore */ }
     throw new CancelledError('任务已取消（本次生成的成品已删除）');
   }
-  checkpoint();
+  // 成品已经生成：先记下本机来源，之后即使任务历史被淘汰也能正确显示为「本机」成品
+  try { require('./outputinfo').recordLocalOutput(res.outFile, res.type); } catch { /* 元数据写入失败不影响成品 */ }
   onLog('全部完成');
+  // 清理源包/解包目录可能耗时：先让下载中心把 done/result 落盘，期间到达的取消按完成处理。
+  if (hooks.onResultReady) {
+    try { await hooks.onResultReady(res); } catch (e) { onLog(`⚠ 任务终态预落盘失败: ${e && e.message ? e.message : e}`); }
+  }
   try {
     await clearLocalJobFiles(job);
     onLog('已清理本机导入的 pkg 与解包缓存');
