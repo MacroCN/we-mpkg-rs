@@ -6,6 +6,8 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -13,17 +15,24 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -38,6 +47,7 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -63,6 +73,7 @@ private data class OutputFile(
 )
 
 /** 成品库：列出输出目录下的 .mpkg / 离线网页 .zip，可导入/打开/附近分享，支持多选批量删除 */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun OutputsScreen() {
     val context = LocalContext.current
@@ -78,13 +89,31 @@ fun OutputsScreen() {
     var busy by remember { mutableStateOf(false) }
     var history by remember { mutableStateOf<List<JSONObject>>(emptyList()) }
     var historySig by remember { mutableStateOf("") }
+    // 工具箱 / 存储清理底部弹层
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var modal by remember { mutableStateOf<String?>(null) }
+    var toolboxFile by remember { mutableStateOf<OutputFile?>(null) }
+    var inspectData by remember { mutableStateOf<JSONObject?>(null) }
+    var inspectLoading by remember { mutableStateOf(false) }
+    var inspectErr by remember { mutableStateOf<String?>(null) }
+    var inspectToken by remember { mutableStateOf(0) }
+    var toolboxBusy by remember { mutableStateOf(false) }
+    var toolboxMsg by remember { mutableStateOf<String?>(null) }
+    var toolboxMsgErr by remember { mutableStateOf(false) }
+    var storageData by remember { mutableStateOf<JSONObject?>(null) }
+    var storageLoading by remember { mutableStateOf(false) }
+    var storageErr by remember { mutableStateOf<String?>(null) }
+    var storageBusy by remember { mutableStateOf(false) }
+    var storageMsg by remember { mutableStateOf<String?>(null) }
+    var storageMsgErr by remember { mutableStateOf(false) }
+    var confirmCleanTarget by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(tick, GlassBridge.nearMode) {
         loading = true
         error = null
         try {
-            dir = Api.get("/api/settings").str("outputDir")
-            val arr = Api.get("/api/outputs").arrOf("files")
+            dir = Api.getOk("/api/settings").str("outputDir")
+            val arr = Api.getOk("/api/outputs").arrOf("files")
             files = if (arr == null) emptyList() else (0 until arr.length()).mapNotNull { i ->
                 val o = arr.optJSONObject(i) ?: return@mapNotNull null
                 OutputFile(
@@ -97,7 +126,7 @@ fun OutputsScreen() {
                     fromNear = o.optBoolean("fromNear", false),
                 )
             }
-            val harr = Api.get("/api/near/history").arrOf("records")
+            val harr = Api.getOk("/api/near/history").arrOf("records")
             history = parseJsonObjects(harr)
             historySig = history.joinToString("|") { it.str("id") }
             sel = sel.filter { n -> files.any { it.name == n } }.toSet()
@@ -115,7 +144,8 @@ fun OutputsScreen() {
         while (isActive) {
             delay(1500)
             val list = try {
-                parseJsonObjects(Api.get("/api/near/history").arrOf("records"))
+                val harr = Api.getOk("/api/near/history").arrOf("records") ?: throw IllegalStateException("missing records")
+                parseJsonObjects(harr)
             } catch (c: kotlinx.coroutines.CancellationException) {
                 throw c
             } catch (_: Exception) {
@@ -132,10 +162,338 @@ fun OutputsScreen() {
         }
     }
 
-    // 和任务卡片一致：按工坊条目 id 打开条目详情；没有关联 id 的成品给出提示
+    fun openToolbox(f: OutputFile) {
+        toolboxFile = f
+        inspectData = null
+        inspectErr = null
+        toolboxMsg = null
+        toolboxMsgErr = false
+        toolboxBusy = false
+        inspectLoading = true
+        modal = "toolbox"
+        val token = ++inspectToken
+        scope.launch {
+            try {
+                val r = Api.post("/api/outputs/inspect", JSONObject().put("name", f.name))
+                if (token != inspectToken) return@launch
+                val err = r.str("error")
+                if (err.isNotEmpty()) {
+                    inspectErr = err
+                } else {
+                    val ins = r.objOf("inspect")
+                    inspectData = ins
+                    if (ins != null) {
+                        val itype = ins.str("type").ifEmpty { "unknown" }
+                        val iid = ins.str("itemId")
+                        if (itype != "unknown" || iid.isNotBlank()) {
+                            toolboxFile = f.copy(type = if (itype != "unknown") itype else f.type, itemId = iid.ifEmpty { f.itemId })
+                        }
+                    }
+                }
+            } catch (c: kotlinx.coroutines.CancellationException) {
+                throw c
+            } catch (e: Exception) {
+                if (token == inspectToken) inspectErr = e.message ?: t("预检失败","Inspection failed")
+            } finally {
+                if (token == inspectToken) inspectLoading = false
+            }
+        }
+    }
+
+    fun loadStorage() {
+        storageLoading = true
+        storageErr = null
+        scope.launch {
+            try {
+                val r = Api.get("/api/storage")
+                val err = r.str("error")
+                if (err.isNotEmpty()) storageErr = err else storageData = r
+            } catch (c: kotlinx.coroutines.CancellationException) {
+                throw c
+            } catch (e: Exception) {
+                storageErr = e.message ?: t("存储信息读取失败","Failed to read storage info")
+            } finally {
+                storageLoading = false
+            }
+        }
+    }
+
+    fun openStorage() {
+        storageMsg = null
+        storageMsgErr = false
+        modal = "storage"
+        loadStorage()
+    }
+
+    fun cleanStorage(target: String) {
+        if (storageBusy) return
+        storageBusy = true
+        storageMsg = null
+        storageMsgErr = false
+        scope.launch {
+            try {
+                val body = JSONObject().put("targets", JSONArray().put(target))
+                storageData?.let { if (target == "old") body.put("olderThanDays", it.optInt("olderThanDays", 30)) }
+                val r = Api.post("/api/storage/clean", body).requireOk()
+                val freed = r.optLong("bytesFreed", 0L)
+                val head = when (target) {
+                    "cache" -> t("已清理缓存", "Cache cleared")
+                    "old" -> t("已删除 ${r.objOf("old")?.arrOf("deleted")?.length() ?: 0} 个旧成品", "Deleted ${r.objOf("old")?.arrOf("deleted")?.length() ?: 0} old file(s)")
+                    else -> {
+                        val n = r.objOf("duplicates")?.arrOf("deleted")?.length() ?: 0
+                        t("已删除 $n 个重复成品", "Removed $n duplicate output(s)")
+                    }
+                }
+                storageMsg = head + if (freed > 0) t("，释放 ${humanSize(freed)}", " · freed ${humanSize(freed)}") else ""
+                tick++
+                loadStorage()
+            } catch (c: kotlinx.coroutines.CancellationException) {
+                throw c
+            } catch (e: Exception) {
+                storageMsg = "✘ " + (e.message ?: t("清理失败", "Cleanup failed"))
+                storageMsgErr = true
+            } finally {
+                storageBusy = false
+            }
+        }
+    }
+
+    fun runImportStaged(stagedPath: String) {
+        toolboxBusy = true
+        scope.launch {
+            try {
+                val r = Api.post("/api/outputs/import", JSONObject().put("path", stagedPath)).requireOk()
+                if (r.optBoolean("queued", false)) {
+                    // 桌面 .pkg：服务端已建好本地转换任务，直接切到任务页看解包/转换进度
+                    val taskTitle = r.objOf("task")?.str("title").orEmpty()
+                    val msg = r.str("message").ifEmpty {
+                        if (taskTitle.isNotBlank()) t("已加入任务转换：$taskTitle", "Added to conversion: $taskTitle")
+                        else t("已加入任务转换", "Added to conversion")
+                    }
+                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                    tick++
+                    GlassBridge.requestedTab = 1
+                    return@launch
+                }
+                val name = r.str("name")
+                val ins = r.objOf("inspect")
+                val nf = OutputFile(
+                    name = name,
+                    size = r.optLong("size", ins?.optLong("size", 0L) ?: 0L),
+                    mtime = System.currentTimeMillis(),
+                    kind = "mpkg",
+                    type = ins?.str("type").orEmpty().ifEmpty { "unknown" },
+                    itemId = ins?.str("itemId").orEmpty(),
+                    fromNear = false,
+                )
+                tick++
+                toolboxFile = nf
+                inspectData = ins
+                inspectErr = null
+                inspectLoading = false
+                inspectToken++
+                toolboxMsg = r.str("message").ifEmpty { t("已导入 $name", "Imported $name") }
+                toolboxMsgErr = false
+                modal = "toolbox"
+            } catch (c: kotlinx.coroutines.CancellationException) {
+                throw c
+            } catch (e: Exception) {
+                toolboxMsg = "✘ " + (e.message ?: t("导入失败", "Import failed"))
+                toolboxMsgErr = true
+                Toast.makeText(context, toolboxMsg, Toast.LENGTH_LONG).show()
+            } finally {
+                toolboxBusy = false
+            }
+        }
+    }
+
+    fun runImportPicker() {
+        val host = Native.get()
+        if (host == null) {
+            Toast.makeText(context, t("当前环境不支持系统文件选择", "System file picker is not available here"), Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (toolboxBusy || storageBusy) return
+        toolboxBusy = true
+        toolboxMsg = null
+        host.pickMpkgFile()
+    }
+
+    fun runReplaceStaged(entry: String, stagedPath: String) {
+        val cur = toolboxFile ?: return
+        scope.launch {
+            try {
+                val r = Api.post(
+                    "/api/outputs/replace",
+                    JSONObject().put("name", cur.name).put("entry", entry).put("path", stagedPath),
+                ).requireOk()
+                val newName = r.str("name")
+                val ins = r.objOf("inspect")
+                val nf = OutputFile(
+                    name = newName.ifEmpty { cur.name },
+                    size = r.optLong("size", ins?.optLong("size", 0L) ?: 0L),
+                    mtime = System.currentTimeMillis(),
+                    kind = "mpkg",
+                    type = ins?.str("type").orEmpty().ifEmpty { if (cur.type != "unknown") cur.type else "unknown" },
+                    itemId = cur.itemId,
+                    fromNear = false,
+                )
+                tick++
+                toolboxFile = nf
+                inspectData = ins
+                inspectErr = null
+                inspectLoading = false
+                inspectToken++
+                toolboxMsg = r.str("message").ifEmpty { t("已生成 $newName", "Created $newName") }
+                toolboxMsgErr = false
+            } catch (c: kotlinx.coroutines.CancellationException) {
+                throw c
+            } catch (e: Exception) {
+                toolboxMsg = "✘ " + (e.message ?: t("替换失败", "Replace failed"))
+                toolboxMsgErr = true
+            } finally {
+                toolboxBusy = false
+            }
+        }
+    }
+
+    fun repairCurrent() {
+        val f = toolboxFile ?: return
+        if (toolboxBusy) return
+        toolboxBusy = true
+        toolboxMsg = null
+        toolboxMsgErr = false
+        scope.launch {
+            try {
+                val r = Api.post("/api/outputs/repair", JSONObject().put("name", f.name)).requireOk()
+                tick++
+                val name = r.str("name")
+                val ins = r.objOf("inspect")
+                if (r.optBoolean("changed", true) && name.isNotBlank()) {
+                    toolboxFile = OutputFile(
+                        name = name,
+                        size = ins?.optLong("size", 0L) ?: f.size,
+                        mtime = System.currentTimeMillis(),
+                        kind = "mpkg",
+                        type = ins?.str("type").orEmpty().ifEmpty { f.type },
+                        itemId = f.itemId,
+                        fromNear = false,
+                    )
+                    inspectData = ins
+                    inspectErr = null
+                    inspectLoading = false
+                    inspectToken++
+                }
+                toolboxMsg = r.str("message").ifEmpty { t("已修复", "Repaired") }
+                toolboxMsgErr = false
+            } catch (c: kotlinx.coroutines.CancellationException) {
+                throw c
+            } catch (e: Exception) {
+                toolboxMsg = "✘ " + (e.message ?: t("修复失败", "Repair failed"))
+                toolboxMsgErr = true
+            } finally {
+                toolboxBusy = false
+            }
+        }
+    }
+
+    fun extractCurrent(which: String, entry: String = "") {
+        val f = toolboxFile ?: return
+        if (toolboxBusy) return
+        toolboxBusy = true
+        toolboxMsg = null
+        toolboxMsgErr = false
+        scope.launch {
+            try {
+                val body = JSONObject().put("name", f.name)
+                if (which.isNotEmpty()) body.put("which", which) else body.put("entry", entry)
+                val r = Api.post("/api/outputs/extract", body).requireOk()
+                tick++
+                toolboxMsg = r.str("message").ifEmpty { t("已提取", "Extracted") }
+                toolboxMsgErr = false
+            } catch (c: kotlinx.coroutines.CancellationException) {
+                throw c
+            } catch (e: Exception) {
+                toolboxMsg = "✘ " + (e.message ?: t("提取失败", "Extract failed"))
+                toolboxMsgErr = true
+            } finally {
+                toolboxBusy = false
+            }
+        }
+    }
+
+    fun unpackCurrent() {
+        val f = toolboxFile ?: return
+        if (toolboxBusy) return
+        toolboxBusy = true
+        toolboxMsg = null
+        toolboxMsgErr = false
+        scope.launch {
+            try {
+                val r = Api.post("/api/outputs/unpack", JSONObject().put("name", f.name)).requireOk()
+                tick++
+                toolboxMsg = r.str("message").ifEmpty { t("已解包", "Unpacked") }
+                toolboxMsgErr = false
+            } catch (c: kotlinx.coroutines.CancellationException) {
+                throw c
+            } catch (e: Exception) {
+                toolboxMsg = "✘ " + (e.message ?: t("解包失败", "Unpack failed"))
+                toolboxMsgErr = true
+            } finally {
+                toolboxBusy = false
+            }
+        }
+    }
+
+    fun pickReplacement(entry: String) {
+        if (toolboxBusy) return
+        val host = Native.get()
+        if (host == null) {
+            Toast.makeText(context, t("当前环境不支持系统文件选择", "System file picker is not available here"), Toast.LENGTH_SHORT).show()
+            return
+        }
+        toolboxBusy = true
+        toolboxMsg = null
+        toolboxMsgErr = false
+        host.pickReplacementFile(entry)
+    }
+
+    // 系统文件选择器/安卓壳拷贝完成后回到这里：暂存路径交给 Node 导入或替换重打包
+    DisposableEffect(Unit) {
+        Native.onMpkgImportResult = { path, err ->
+            if (err != null) {
+                toolboxBusy = false
+                toolboxMsg = "✘ $err"
+                toolboxMsgErr = true
+                Toast.makeText(context, "✘ $err", Toast.LENGTH_LONG).show()
+            } else if (path == null) {
+                toolboxBusy = false
+            } else {
+                runImportStaged(path)
+            }
+        }
+        Native.onReplacePickResult = { entry, path, err ->
+            if (err != null) {
+                toolboxBusy = false
+                toolboxMsg = "✘ $err"
+                toolboxMsgErr = true
+                Toast.makeText(context, "✘ $err", Toast.LENGTH_LONG).show()
+            } else if (path == null) {
+                toolboxBusy = false
+            } else {
+                runReplaceStaged(entry, path)
+            }
+        }
+        onDispose {
+            Native.onMpkgImportResult = null
+            Native.onReplacePickResult = null
+        }
+    }
+
+    // 和任务卡片一致：按工坊条目 id 打开条目详情；没有关联 id 的成品直接打开工具箱详情
     fun openDetail(f: OutputFile) {
         if (f.itemId.isBlank()) {
-            Toast.makeText(context, t("该成品没有关联的工坊 ID","This output has no linked Workshop ID"), Toast.LENGTH_SHORT).show()
+            openToolbox(f)
             return
         }
         scope.launch {
@@ -176,16 +534,26 @@ fun OutputsScreen() {
             GlassButton(t("刷新","Refresh"), enabled = !loading) { tick++ }
         }
 
-        // 附近分享入口：配对/已配对设备放在顶部常驻，发送入口在选中成品后出现
+        // 顶部入口：附近分享配对、从系统导入 .mpkg / 桌面 .pkg、缓存/旧成品/重复成品清理
         Row(
             Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 2.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             GlassButton(t("扫码配对","Pair devices"), primary = true) { GlassBridge.openNearPair() }
+            GlassButton(t("导入文件","Import"), enabled = !toolboxBusy && !storageBusy) { runImportPicker() }
+            GlassButton(t("清理","Clean up"), enabled = !toolboxBusy && !storageBusy) { openStorage() }
+        }
+        Text(
+            t("车机等设备展示二维码，手机扫码配对后可从已配对列表直接发送","Scan the device's QR once to pair, then send from the paired list"),
+            color = Glass.InkFaint, fontSize = 10.5.sp, lineHeight = 15.sp,
+            modifier = Modifier.padding(horizontal = 18.dp, vertical = 2.dp),
+        )
+        if (toolboxBusy && modal == null) {
             Text(
-                t("车机等设备展示二维码，手机扫码配对后可从已配对列表直接发送","Scan the device's QR once to pair, then send from the paired list"),
-                color = Glass.InkFaint, fontSize = 11.sp, modifier = Modifier.weight(1f),
+                t("正在处理文件，请稍候…","Processing file, please wait…"),
+                color = Glass.Blue, fontSize = 11.sp, fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.padding(horizontal = 18.dp, vertical = 2.dp),
             )
         }
         Spacer(Modifier.height(4.dp))
@@ -208,7 +576,7 @@ fun OutputsScreen() {
 
         Box(Modifier.weight(1f)) {
             when {
-                error != null -> GlassHint(error!!, Modifier.padding(16.dp)) {
+                error != null && files.isEmpty() && history.isEmpty() -> GlassHint(error!!, Modifier.padding(16.dp)) {
                     GlassButton(t("重试","Retry"), primary = true) { tick++ }
                 }
                 files.isEmpty() && history.isEmpty() && !loading -> GlassHint(
@@ -226,15 +594,32 @@ fun OutputsScreen() {
                     ),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
+                    if (error != null) {
+                        // 已有本地数据时不要把整页替换成错误页：顶部提示 + 重试，下面的成品和历史仍可操作
+                        item(key = "outputs-error") {
+                            GlassHint(error!!, Modifier.padding(horizontal = 0.dp)) {
+                                GlassButton(t("重试","Retry"), primary = true) { tick++ }
+                            }
+                        }
+                    }
                     if (history.isNotEmpty()) {
                         item(key = "near-history") {
                             NearHistoryPanel(
                                 records = history,
                                 onClear = {
                                     scope.launch {
-                                        runCatchingCancellable { Api.post("/api/near/history/clear") }
-                                        history = emptyList()
-                                        historySig = ""
+                                        runCatchingCancellable { Api.postOk("/api/near/history/clear") }
+                                            .onSuccess {
+                                                history = emptyList()
+                                                historySig = ""
+                                            }
+                                            .onFailure {
+                                                Toast.makeText(
+                                                    context,
+                                                    it.message ?: t("清空传输记录失败", "Failed to clear transfer history"),
+                                                    Toast.LENGTH_SHORT,
+                                                ).show()
+                                            }
                                     }
                                 },
                             )
@@ -259,6 +644,7 @@ fun OutputsScreen() {
                                 Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                             },
                             onShare = { GlassBridge.openNearSend(listOf(f.name)) },
+                            onToolbox = { openToolbox(f) },
                             onOpenDetail = { openDetail(f) },
                             onDelete = {
                                 sel = setOf(f.name)
@@ -348,6 +734,103 @@ fun OutputsScreen() {
             },
         )
     }
+
+    // 清理缓存/旧成品/重复成品前二次确认，避免误删
+    confirmCleanTarget?.let { target ->
+        val title = when (target) {
+            "cache" -> t("清理缓存？", "Clear cache?")
+            "old" -> t("清理旧成品？", "Delete old outputs?")
+            else -> t("删除重复成品？", "Remove duplicate outputs?")
+        }
+        val sd = storageData
+        val text = when (target) {
+            "cache" -> t(
+                "将清空打包临时文件、本机导入残留文件、旧预览/播放缓存与旧日志；正在写入的包、运行中或待重试的本机导入任务和最近日志会保留。",
+                "Packing temp files, orphaned local-import files, old preview/play cache and old logs will be removed; active files, queued/retryable local-import tasks and recent logs are kept.",
+            )
+            "old" -> {
+                val days = sd?.optInt("olderThanDays", 30) ?: 30
+                val n = sd?.arrOf("oldFiles")?.length() ?: 0
+                val b = sd?.optLong("oldBytes", 0L) ?: 0L
+                t("将删除 $days 天前的 $n 个成品（共 ${humanSize(b)}），正在附近分享或传输的文件会跳过。", "Delete $n outputs older than $days days (${humanSize(b)}); files being shared are skipped.")
+            }
+            else -> {
+                val n = sd?.arrOf("duplicateGroups")?.length() ?: 0
+                val b = sd?.optLong("duplicateWastedBytes", 0L) ?: 0L
+                t("将删除 $n 组中较旧的重复成品，每组只保留最新一份（可释放 ${humanSize(b)}）。", "Delete older copies in $n duplicate group(s), keeping the newest of each (frees ${humanSize(b)}).")
+            }
+        }
+        AlertDialog(
+            onDismissRequest = { if (!storageBusy) confirmCleanTarget = null },
+            containerColor = Glass.cardHigh,
+            title = { Text(title, color = Glass.Ink) },
+            text = { Text(text, color = Glass.InkDim) },
+            confirmButton = {
+                TextButton(
+                    enabled = !storageBusy,
+                    onClick = {
+                        confirmCleanTarget = null
+                        cleanStorage(target)
+                    },
+                ) { Text(if (storageBusy) t("清理中…", "Cleaning…") else t("清理", "Clean"), color = Glass.Danger) }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmCleanTarget = null }, enabled = !storageBusy) { Text(t("取消", "Cancel"), color = Glass.InkDim) }
+            },
+        )
+    }
+
+    if (modal != null) {
+        ModalBottomSheet(
+            onDismissRequest = {
+                if (!toolboxBusy && !storageBusy) {
+                    modal = null
+                    toolboxMsg = null
+                    storageMsg = null
+                }
+            },
+            sheetState = sheetState,
+            containerColor = Glass.cardHigh,
+            contentColor = Glass.Ink,
+        ) {
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(start = 20.dp, end = 20.dp, top = 4.dp, bottom = 28.dp),
+            ) {
+                when (modal) {
+                    "toolbox" -> ToolboxSheet(
+                        file = toolboxFile,
+                        inspect = inspectData,
+                        loading = inspectLoading,
+                        error = inspectErr,
+                        busy = toolboxBusy,
+                        message = toolboxMsg,
+                        messageErr = toolboxMsgErr,
+                        onRetry = { toolboxFile?.let { openToolbox(it) } },
+                        onRepair = { repairCurrent() },
+                        onExtractMain = { which -> extractCurrent(which) },
+                        onExtractEntry = { entry -> extractCurrent("", entry) },
+                        onReplaceEntry = { entry -> pickReplacement(entry) },
+                        onUnpack = { unpackCurrent() },
+                        onClose = { modal = null; toolboxMsg = null },
+                    )
+                    "storage" -> StorageSheet(
+                        data = storageData,
+                        loading = storageLoading,
+                        error = storageErr,
+                        busy = storageBusy,
+                        message = storageMsg,
+                        messageErr = storageMsgErr,
+                        onRefresh = { loadStorage() },
+                        onClean = { target -> confirmCleanTarget = target },
+                        onClose = { modal = null; storageMsg = null },
+                    )
+                }
+            }
+        }
+    }
 }
 
 @Composable
@@ -420,15 +903,7 @@ private fun NearHistoryPanel(
 /** 成品类型徽标：样式与工坊卡片一致，覆盖视频/场景/网页/原格式等所有类型 */
 @Composable
 private fun OutputTypeBadge(type: String) {
-    val label = when (type) {
-        "video" -> t("视频", "Video")
-        "scene" -> t("场景", "Scene")
-        "web" -> t("网页", "Web")
-        "raw" -> t("原格式", "Raw")
-        "application" -> t("应用", "App")
-        "preset" -> t("预设", "Preset")
-        else -> t("壁纸", "Wallpaper")
-    }
+    val label = outputTypeLabel(type)
     val bg = when (type) {
         "video" -> Color(0xD9268C6E)
         "scene" -> Color(0xD9BF6A1E)
@@ -448,6 +923,7 @@ private fun OutputTypeBadge(type: String) {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun OutputCard(
     file: OutputFile,
@@ -457,6 +933,7 @@ private fun OutputCard(
     onImport: () -> Unit,
     onOpen: () -> Unit,
     onShare: () -> Unit,
+    onToolbox: () -> Unit,
     onOpenDetail: () -> Unit,
     onDelete: () -> Unit,
 ) {
@@ -540,18 +1017,372 @@ private fun OutputCard(
             }
             if (!selecting) {
                 Spacer(Modifier.height(10.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
                     if (file.kind != "zip") {
                         GlassButton(t("导入","Import"), primary = true, onClick = onImport)
                     }
+                    GlassButton(t("工具","Tools"), onClick = onToolbox)
                     GlassButton(t("打开","Open"), onClick = onOpen)
                     GlassButton(t("分享","Share"), onClick = onShare)
-                    Spacer(Modifier.weight(1f))
                     GlassButton(t("删除","Delete"), danger = true, onClick = onDelete)
                 }
             }
         }
     }
+}
+
+private fun outputTypeLabel(type: String): String = when (type) {
+    "video" -> t("视频", "Video")
+    "scene" -> t("场景", "Scene")
+    "web" -> t("网页", "Web")
+    "raw" -> t("原格式", "Raw")
+    "application" -> t("应用", "App")
+    "preset" -> t("预设", "Preset")
+    else -> t("壁纸", "Wallpaper")
+}
+
+private fun outputSourceLabel(source: String, fromNear: Boolean, itemId: String): String = when {
+    source == "near" || fromNear -> t("附近分享", "Nearby share")
+    source == "workshop" || itemId.isNotBlank() -> t("创意工坊", "Workshop")
+    else -> t("本机", "Local")
+}
+
+private fun durationLabel(sec: Double): String {
+    if (sec <= 0.0 || !sec.isFinite()) return "—"
+    val total = sec.toLong().coerceAtLeast(0)
+    val h = total / 3600
+    val m = (total % 3600) / 60
+    val s = total % 60
+    return if (h > 0) String.format(Locale.US, "%d:%02d:%02d", h, m, s) else String.format(Locale.US, "%d:%02d", m, s)
+}
+
+private fun cacheGroupLabel(key: String, fallback: String): String = when (key) {
+    "temp" -> t("打包临时文件", "Packing temp")
+    "local" -> t("本机导入任务缓存", "Local import tasks")
+    "plans" -> t("续转计划", "Resume plans")
+    "shader" -> t("着色器缓存", "Shader cache")
+    "preview" -> t("播放/预览缓存", "Play/preview cache")
+    "manifests" -> t("清单缓存", "Manifest cache")
+    "logs" -> t("日志", "Logs")
+    "other" -> t("其他缓存", "Other cache")
+    else -> fallback.ifBlank { t("其他缓存", "Other cache") }
+}
+
+@Composable
+private fun ToolboxInfoRow(label: String, value: String) {
+    Row(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+        Text(label, color = Glass.InkFaint, fontSize = 12.sp, modifier = Modifier.weight(0.36f))
+        Text(
+            value,
+            color = Glass.InkDim,
+            fontSize = 12.sp,
+            textAlign = TextAlign.End,
+            maxLines = 3,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(0.64f).padding(start = 12.dp),
+        )
+    }
+}
+
+/** 成品详情与工具箱：预检元数据、问题列表、修复/提取/解包/替换媒体 */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ToolboxSheet(
+    file: OutputFile?,
+    inspect: JSONObject?,
+    loading: Boolean,
+    error: String?,
+    busy: Boolean,
+    message: String?,
+    messageErr: Boolean,
+    onRetry: () -> Unit,
+    onRepair: () -> Unit,
+    onExtractMain: (String) -> Unit,
+    onExtractEntry: (String) -> Unit,
+    onReplaceEntry: (String) -> Unit,
+    onUnpack: () -> Unit,
+    onClose: () -> Unit,
+) {
+    Text(t("MPKG 工具箱", "MPKG tools"), color = Glass.Ink, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+    Spacer(Modifier.height(8.dp))
+    if (file == null) {
+        Text(t("请选择成品", "Choose an output file"), color = Glass.InkDim, fontSize = 13.sp)
+        Spacer(Modifier.height(16.dp))
+        GlassButton(t("完成", "Done"), modifier = Modifier.fillMaxWidth(), onClick = onClose)
+        return
+    }
+    Text(file.name, color = Glass.Ink, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
+    Spacer(Modifier.height(10.dp))
+
+    if (loading) {
+        Text(t("正在预检容器并读取元数据…", "Inspecting container and reading metadata…"), color = Glass.InkDim, fontSize = 12.sp)
+    }
+    error?.let {
+        Text("✘ $it", color = Glass.Danger, fontSize = 12.sp)
+        Spacer(Modifier.height(8.dp))
+        GlassButton(t("重试", "Retry"), enabled = !busy, onClick = onRetry)
+    }
+
+    val ins = inspect
+    if (ins != null && !loading) {
+        val isZip = ins.str("kind").ifEmpty { file.kind } == "zip" || file.kind == "zip"
+        val ok = ins.optBoolean("ok", false)
+        val errors = ins.optInt("errorCount", 0)
+        val warns = ins.optInt("warnCount", 0)
+        val magic = ins.str("magic")
+        val magicCompatible = ins.optBoolean("magicCompatible", false)
+        val itemId = ins.str("itemId").ifEmpty { file.itemId }
+        val source = ins.str("source")
+        val fromNear = ins.optBoolean("fromNear", file.fromNear)
+        val title = ins.str("title")
+        val width = ins.optInt("width", 0)
+        val height = ins.optInt("height", 0)
+        val duration = ins.optDouble("durationSec", 0.0)
+        val hasAudio = ins.optBoolean("hasAudio", false)
+        val video = ins.objOf("media")?.objOf("video")
+        val preview = ins.objOf("preview")
+        val entryCount = ins.optInt("entryCount", 0)
+        val dataBytes = ins.optLong("dataBytes", 0L)
+        val dataStart = ins.optLong("dataStart", 0L)
+        val issues = parseJsonObjects(ins.arrOf("issues"))
+        val entries = parseJsonObjects(ins.arrOf("entriesPreview"))
+
+        if (isZip) {
+            ToolboxInfoRow(t("状态", "Status"), t("离线网页 ZIP（只读目录，不执行修复/替换）", "Web ZIP (read-only directory; repair/replace not supported)"))
+        } else {
+            ToolboxInfoRow(
+                t("预检", "Precheck"),
+                if (ok) t("通过", "Passed") else t("发现 $errors 项错误、$warns 项警告", "$errors error(s), $warns warning(s)"),
+            )
+        }
+        ToolboxInfoRow(t("类型", "Type"), outputTypeLabel(ins.str("type").ifEmpty { file.type }))
+        ToolboxInfoRow(t("来源", "Source"), outputSourceLabel(source, fromNear, itemId))
+        if (title.isNotBlank() && title != file.name.substringBeforeLast('.')) ToolboxInfoRow(t("标题", "Title"), title)
+        if (itemId.isNotBlank()) ToolboxInfoRow(t("工坊 ID", "Workshop ID"), itemId)
+        ToolboxInfoRow(t("大小", "Size"), sizeText(ins.optLong("size", file.size)))
+        if (!isZip) {
+            ToolboxInfoRow(
+                t("魔数", "Magic"),
+                if (magic.isBlank()) "—" else magic + " · " + if (magicCompatible) t("手机端兼容", "mobile compatible") else t("仅桌面端格式", "desktop only"),
+            )
+            if (width > 0 && height > 0) ToolboxInfoRow(t("分辨率", "Resolution"), "${width}×${height}")
+            if (duration > 0.0 || video != null) {
+                ToolboxInfoRow(t("时长", "Duration"), durationLabel(duration))
+                ToolboxInfoRow(t("音轨", "Audio"), if (hasAudio) t("有", "Yes") else t("无", "No"))
+            }
+            ToolboxInfoRow(t("容器条目", "Entries"), "$entryCount 个" + if (dataStart > 0 || dataBytes > 0) t(" · 数据 ${sizeText(dataBytes)}", " · ${sizeText(dataBytes)} data") else "")
+        }
+
+        if (!isZip) {
+            Spacer(Modifier.height(8.dp))
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (ins.optBoolean("repairable", false)) {
+                    GlassButton(t("修复坏包", "Repair"), primary = true, enabled = !busy) { onRepair() }
+                }
+                if (preview != null) {
+                    GlassButton(t("提取主图", "Extract preview"), enabled = !busy) { onExtractMain("preview") }
+                }
+                if (video != null) {
+                    GlassButton(t("提取主视频", "Extract video"), enabled = !busy) { onExtractMain("video") }
+                }
+                GlassButton(t("全部解包", "Unpack all"), enabled = !busy) { onUnpack() }
+            }
+        }
+
+        if (busy) {
+            Spacer(Modifier.height(8.dp))
+            Text(t("正在处理，大文件可能需要几十秒…", "Working… large files may take a while"), color = Glass.Blue, fontSize = 11.sp)
+        }
+        message?.let {
+            Spacer(Modifier.height(8.dp))
+            Text(it, color = if (messageErr) Glass.Danger else Glass.Ok, fontSize = 11.5.sp)
+        }
+
+        if (issues.isNotEmpty()) {
+            Spacer(Modifier.height(10.dp))
+            Text(t("预检问题", "Precheck issues"), color = Glass.Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+            Spacer(Modifier.height(2.dp))
+            issues.take(8).forEach { issue ->
+                val isErr = issue.str("level") == "error"
+                Text(
+                    "• " + issue.str("message"),
+                    color = if (isErr) Glass.Danger else Glass.InkDim,
+                    fontSize = 11.sp,
+                    lineHeight = 16.sp,
+                )
+            }
+            if (issues.size > 8) {
+                Text(t("…另有 ${issues.size - 8} 条未显示", "…${issues.size - 8} more"), color = Glass.InkFaint, fontSize = 10.sp)
+            }
+        } else if (!isZip && ok) {
+            Spacer(Modifier.height(8.dp))
+            Text(t("✔ 容器结构与媒体自检通过", "✔ Container and media checks passed"), color = Glass.Ok, fontSize = 11.sp)
+        }
+
+        if (!isZip) {
+            val replaceables = entries.filter { it.optBoolean("replaceable", false) }
+            Spacer(Modifier.height(12.dp))
+            Text(
+                if (replaceables.isNotEmpty()) t("媒体条目（可提取 / 替换）", "Media entries (extract / replace)")
+                else t("容器条目", "Container entries"),
+                color = Glass.Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+            )
+            if (replaceables.isEmpty()) {
+                Text(
+                    t("没有可替换的媒体/纹理条目", "No replaceable media or texture entries"),
+                    color = Glass.InkFaint, fontSize = 11.sp, modifier = Modifier.padding(top = 4.dp),
+                )
+            } else {
+                replaceables.take(12).forEach { e ->
+                    val p = e.str("path")
+                    Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text(p, color = Glass.Ink, fontSize = 11.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            Text(sizeText(e.optLong("size", 0L)), color = Glass.InkFaint, fontSize = 10.sp)
+                        }
+                        Spacer(Modifier.width(6.dp))
+                        GlassButton(t("提取", "Extract"), enabled = !busy) { onExtractEntry(p) }
+                        Spacer(Modifier.width(6.dp))
+                        GlassButton(t("替换", "Replace"), enabled = !busy) { onReplaceEntry(p) }
+                    }
+                }
+                if (replaceables.size > 12) {
+                    Text(t("仅显示前 12 个媒体条目，共 ${replaceables.size} 个", "Showing first 12 of ${replaceables.size} media entries"), color = Glass.InkFaint, fontSize = 10.sp)
+                }
+            }
+        } else if (entries.isNotEmpty()) {
+            Spacer(Modifier.height(12.dp))
+            Text(t("压缩包条目（前 ${minOf(entries.size, 20)} 个）", "ZIP entries (first ${minOf(entries.size, 20)})"), color = Glass.Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+            entries.take(20).forEach { e ->
+                Row(Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
+                    Text(e.str("path"), color = Glass.InkDim, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                    Text(sizeText(e.optLong("size", 0L)), color = Glass.InkFaint, fontSize = 10.sp)
+                }
+            }
+        }
+    }
+
+    Spacer(Modifier.height(18.dp))
+    GlassButton(t("完成", "Done"), modifier = Modifier.fillMaxWidth(), enabled = !busy, onClick = onClose)
+}
+
+/** 存储清理：缓存 / 旧成品 / 重复成品 */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun StorageSheet(
+    data: JSONObject?,
+    loading: Boolean,
+    error: String?,
+    busy: Boolean,
+    message: String?,
+    messageErr: Boolean,
+    onRefresh: () -> Unit,
+    onClean: (String) -> Unit,
+    onClose: () -> Unit,
+) {
+    Text(t("存储清理", "Storage cleanup"), color = Glass.Ink, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+    Spacer(Modifier.height(12.dp))
+    if (loading && data == null) {
+        Text(t("正在统计缓存与成品…", "Counting cache and outputs…"), color = Glass.InkDim, fontSize = 12.sp)
+    }
+    error?.let {
+        Text("✘ $it", color = Glass.Danger, fontSize = 12.sp)
+        Spacer(Modifier.height(8.dp))
+    }
+    data?.let { d ->
+        val outCount = d.optInt("outputCount", 0)
+        val outBytes = d.optLong("outputBytes", 0L)
+        val free = d.optLong("freeBytes", -1L)
+        val cacheBytes = d.optLong("cacheBytes", 0L)
+        val cacheItems = parseJsonObjects(d.arrOf("cacheItems"))
+        val oldDays = d.optInt("olderThanDays", 30)
+        val oldFiles = d.arrOf("oldFiles")
+        val oldCount = oldFiles?.length() ?: 0
+        val oldBytes = d.optLong("oldBytes", 0L)
+        val dupGroups = d.arrOf("duplicateGroups")
+        val dupCount = dupGroups?.length() ?: 0
+        val dupWasted = d.optLong("duplicateWastedBytes", 0L)
+        val dupIncomplete = d.optBoolean("duplicateScanIncomplete", false)
+
+        ToolboxInfoRow(t("成品库", "Outputs"), t("$outCount 个 · ${sizeText(outBytes)}", "$outCount files · ${sizeText(outBytes)}"))
+        ToolboxInfoRow(t("剩余空间", "Free space"), if (free >= 0) sizeText(free) else "—")
+        Spacer(Modifier.height(10.dp))
+
+        Text(t("缓存", "Cache"), color = Glass.Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+        ToolboxInfoRow(t("合计", "Total"), sizeText(cacheBytes))
+        cacheItems.forEach { item ->
+            val n = item.optInt("count", 0)
+            ToolboxInfoRow(cacheGroupLabel(item.str("key"), item.str("label")), sizeText(item.optLong("bytes", 0L)) + if (n > 1) t(" · $n 项", " · $n") else "")
+        }
+        if (cacheItems.isEmpty()) {
+            Text(t("没有可清理的缓存", "No cache to clear"), color = Glass.InkFaint, fontSize = 11.sp, modifier = Modifier.padding(vertical = 4.dp))
+        }
+        Spacer(Modifier.height(6.dp))
+        GlassButton(
+            t("清理缓存", "Clear cache") + if (cacheBytes > 0) t("（${sizeText(cacheBytes)}）", " (${sizeText(cacheBytes)})") else "",
+            modifier = Modifier.fillMaxWidth(),
+            primary = true,
+            enabled = !busy && cacheBytes > 0,
+        ) { onClean("cache") }
+
+        Spacer(Modifier.height(14.dp))
+        Text(t("旧成品", "Old outputs"), color = Glass.Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+        ToolboxInfoRow(t("${oldDays} 天前", "Older than $oldDays days"), t("$oldCount 个 · ${sizeText(oldBytes)}", "$oldCount files · ${sizeText(oldBytes)}"))
+        Spacer(Modifier.height(6.dp))
+        GlassButton(
+            t("清理旧成品", "Delete old outputs"),
+            modifier = Modifier.fillMaxWidth(),
+            enabled = !busy && oldCount > 0,
+        ) { onClean("old") }
+
+        Spacer(Modifier.height(14.dp))
+        Text(t("重复成品", "Duplicate outputs"), color = Glass.Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+        ToolboxInfoRow(t("重复组", "Duplicate groups"), t("$dupCount 组 · 可释放 ${sizeText(dupWasted)}", "$dupCount groups · ${sizeText(dupWasted)} reclaimable"))
+        if (dupIncomplete) {
+            Text(t("部分大文件或过多分组未参与哈希比对，结果可能不完整", "Some large files or groups were skipped while hashing; results may be incomplete"), color = Glass.InkFaint, fontSize = 10.5.sp)
+        }
+        parseJsonObjects(dupGroups).take(5).forEach { g ->
+            Column(Modifier.fillMaxWidth().padding(top = 6.dp)) {
+                Text(t("保留 ", "Keep ") + g.str("keep"), color = Glass.InkDim, fontSize = 10.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                parseJsonObjects(g.arrOf("duplicates")).forEach { dup ->
+                    Text(
+                        t("删除 ", "Delete ") + dup.str("name"),
+                        color = Glass.InkFaint, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+        if (dupCount > 5) {
+            Text(t("仅显示前 5 组", "Showing first 5 groups"), color = Glass.InkFaint, fontSize = 10.sp, modifier = Modifier.padding(top = 2.dp))
+        }
+        Spacer(Modifier.height(6.dp))
+        GlassButton(
+            t("删除重复成品（每组保留最新）", "Delete duplicates (keep newest)"),
+            modifier = Modifier.fillMaxWidth(),
+            enabled = !busy && dupCount > 0,
+        ) { onClean("duplicates") }
+    }
+
+    if (busy) {
+        Spacer(Modifier.height(10.dp))
+        Text(t("正在清理，请稍候…", "Cleaning, please wait…"), color = Glass.Blue, fontSize = 11.5.sp)
+    }
+    message?.let {
+        Spacer(Modifier.height(10.dp))
+        Text(it, color = if (messageErr) Glass.Danger else Glass.Ok, fontSize = 11.5.sp)
+    }
+    Spacer(Modifier.height(14.dp))
+    GlassButton(t("刷新", "Refresh"), modifier = Modifier.fillMaxWidth(), enabled = !busy && !loading) { onRefresh() }
+    Spacer(Modifier.height(8.dp))
+    GlassButton(t("完成", "Done"), modifier = Modifier.fillMaxWidth(), enabled = !busy, onClick = onClose)
 }
 
 private fun sizeText(bytes: Long): String = when {

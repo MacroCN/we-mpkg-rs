@@ -21,6 +21,7 @@ const { createSelfSignedCert } = require('./nearshare-tls');
 const { pinnedRequest, readJsonBody } = require('./https-pinned');
 const { sha256File } = require('./convertplan');
 const { writeJsonAtomic } = require('./atomic-file');
+const { truncateFileName } = require('./fsutil');
 
 const ALLOWED_EXTS = ['.mpkg', '.zip'];
 const MAX_FILES = 100;
@@ -30,6 +31,8 @@ const MAX_STREAMS = 2;
 const SLOT_WAIT_MS = 20000;
 const SESSION_IDLE_MS = 10 * 60 * 1000;
 const SESSION_MAX_MS = 2 * 60 * 60 * 1000;
+// 配对二维码里的 pairing token 有效期：展示后 10 分钟内可扫，配对成功或重新打开配对页即轮换
+const PAIR_TOKEN_TTL_MS = 10 * 60 * 1000;
 
 function httpError(statusCode, message, code) {
   const e = new Error(message);
@@ -94,10 +97,8 @@ function sanitizeFileName(raw) {
   const lower = base.toLowerCase();
   const ext = ALLOWED_EXTS.find((e) => lower.endsWith(e));
   if (!ext) throw httpError(400, '只支持分享 .mpkg 或离线网页 .zip 成品');
-  if (base.length > 110) {
-    const stem = base.slice(0, base.length - ext.length);
-    base = stem.slice(0, 110 - ext.length) + ext;
-  }
+  // 预留 " (999)" 重名后缀空间，按 UTF-8 字节截断，避免长中文文件名写盘失败
+  base = truncateFileName(base, 200);
   if (base === ext || base === `.${ext}`) throw httpError(400, '文件名无效');
   return base;
 }
@@ -536,10 +537,12 @@ async function chooseFinalName(desired, sha256) {
   for (let i = 0; i < 1000; i++) {
     const candidate = i === 0 ? safe : `${stem} (${i + 1})${ext}`;
     const full = path.join(dir, candidate);
-    if (!fs.existsSync(full)) return candidate;
+    if (!fs.existsSync(full)) return { name: candidate, existing: false };
     try {
       const st = await fs.promises.stat(full);
-      if (st.isFile() && st.size > 0 && await sha256Cached(candidate, full, st) === sha256) return candidate;
+      if (st.isFile() && st.size > 0 && await sha256Cached(candidate, full, st) === sha256) {
+        return { name: candidate, existing: true };
+      }
     } catch { /* 继续尝试下一个名字 */ }
   }
   throw httpError(409, '输出目录中同名文件过多');
@@ -1038,7 +1041,7 @@ async function pinnedJsonRequest(link, pathName, headers, bodyObj, timeoutMs) {
   });
   let data = null;
   try {
-    data = await readJsonBody(resp, 256 * 1024);
+    data = await readJsonBody(resp, 256 * 1024, timeoutMs || 15000);
   } catch (e) {
     if (resp.statusCode >= 200 && resp.statusCode < 300) throw httpError(502, `对方返回内容无效：${e && e.message ? e.message : e}`);
   }
@@ -1054,9 +1057,24 @@ async function pinnedJsonRequest(link, pathName, headers, bodyObj, timeoutMs) {
 /** @type {any|null} */
 let station = null;
 
+function rotatePairToken(s) {
+  s.pairToken = crypto.randomBytes(24).toString('base64url');
+  s.pairExpiresAt = Date.now() + PAIR_TOKEN_TTL_MS;
+  s.qr = encodePairQr({
+    deviceId: s.deviceId,
+    host: s.host,
+    port: s.port,
+    pairToken: s.pairToken,
+    fingerprint: s.fingerprint,
+    deviceName: s.deviceName,
+  });
+}
+
 function stationSnapshot() {
   const s = station;
   if (!s) return { ok: true, active: false, station: null };
+  // 过期二维码不再有效：轮换出新的 token/QR，下一次拉取状态时界面自动刷新
+  if (!s.pairExpiresAt || Date.now() >= s.pairExpiresAt) rotatePairToken(s);
   return {
     ok: true,
     active: true,
@@ -1067,6 +1085,7 @@ function stationSnapshot() {
       port: s.port,
       fingerprint: s.fingerprint,
       qr: s.qr,
+      pairExpiresAt: s.pairExpiresAt,
       createdAt: s.createdAt,
       paired: loadTrusted().map((d) => ({ id: d.id, name: d.name, pairedAt: d.pairedAt })),
     },
@@ -1102,19 +1121,13 @@ async function startStation(opts) {
   if (station) {
     if (explicitName && station.deviceName !== explicitName) {
       station.deviceName = explicitName;
-      station.qr = encodePairQr({
-        deviceId: station.deviceId,
-        host: station.host,
-        port: station.port,
-        pairToken: station.pairToken,
-        fingerprint: station.fingerprint,
-        deviceName: station.deviceName,
-      });
     }
     if (explicitName && identity.deviceName !== explicitName) {
       identity.deviceName = explicitName;
       saveIdentity(identity);
     }
+    // 每次重新打开配对页都换一枚新 pairing token，旧截图/旧二维码立即失效
+    rotatePairToken(station);
     return stationSnapshot();
   }
   const host = String(opts && opts.host || '').trim() || (() => {
@@ -1128,7 +1141,6 @@ async function startStation(opts) {
     identity.deviceName = deviceName;
     saveIdentity(identity);
   }
-  const pairToken = crypto.randomBytes(24).toString('base64url');
   const explicitPort = opts && Number.isInteger(opts.port);
   const desiredPort = explicitPort ? Number(opts.port) : STATION_PORT;
   if (!Number.isInteger(desiredPort) || desiredPort < 0 || desiredPort > 65535) throw httpError(400, '配对端口无效');
@@ -1139,7 +1151,8 @@ async function startStation(opts) {
     host,
     port: 0,
     fingerprint: identity.fingerprint,
-    pairToken,
+    pairToken: '',
+    pairExpiresAt: 0,
     qr: '',
     createdAt: Date.now(),
     identity,
@@ -1182,14 +1195,7 @@ async function startStation(opts) {
   const addr = srv.address();
   state.server = srv;
   state.port = addr && typeof addr === 'object' ? addr.port : 0;
-  state.qr = encodePairQr({
-    deviceId: state.deviceId,
-    host: state.host,
-    port: state.port,
-    pairToken: state.pairToken,
-    fingerprint: state.fingerprint,
-    deviceName: state.deviceName,
-  });
+  rotatePairToken(state);
   station = state;
   return stationSnapshot();
 }
@@ -1221,12 +1227,16 @@ function handleStationRequest(s, req, res) {
       if (station !== s) return fail(503, '配对服务已结束');
       if (pairRoute) {
         const got = String(req.headers['x-wempkg-pairing'] || '').trim();
-        if (!guard.safeEqual(got, s.pairToken)) return fail(401, '配对码无效或已过期');
+        if (!s.pairExpiresAt || Date.now() >= s.pairExpiresAt || !guard.safeEqual(got, s.pairToken)) {
+          return fail(401, '配对码无效或已过期');
+        }
         const dev = body && body.device;
         if (!body || body.v !== 1 || !dev || !isValidDeviceId(dev.id)) return fail(400, '配对信息无效');
         const name = cleanDeviceName(dev.name);
         const token = crypto.randomBytes(24).toString('base64url');
         addTrusted({ id: String(dev.id), name }, token);
+        // 配对码一次性：成功配对后立即轮换，界面下次拉取状态时展示新二维码
+        rotatePairToken(s);
         return sendShareJson(res, 200, {
           ok: true,
           v: 1,
@@ -1644,6 +1654,7 @@ async function startReceive(opts) {
     task.state = 'failed';
     task.finishedAt = Date.now();
     recordReceiveHistory(task);
+    void sendReceiveAck(task).catch(() => {});
   });
   return receiverSnapshot();
 }
@@ -1688,7 +1699,9 @@ async function runReceiveTask(task) {
     task.error = failed.length ? (failed.length === task.files.length ? (failed[0].error || '接收失败') : '') : '';
     task.finishedAt = Date.now();
     recordReceiveHistory(task);
-    if (!failed.length) await sendReceiveAck(task);
+    // 成功、部分失败、全部失败都要通知发送端收尾：
+    // 只等成功 ack 的话，有文件失败时发送端会一直挂到空闲超时（10 分钟）才停会话。
+    await sendReceiveAck(task);
   } finally {
     task.abortActive = null;
     if (task.pausedWaiters) {
@@ -1938,12 +1951,18 @@ function parseContentRange(v) {
   return { start, end, total };
 }
 
+function isReceiveCancelled(task) {
+  return !!(task && (task.cancelled || task.state === 'cancelled'));
+}
+
 async function finalizeReceived(task, f, part) {
-  if (task.cancelled || task.state === 'cancelled') return;
+  if (isReceiveCancelled(task)) return;
   // 下载完成后再查一次重名/重复内容，避免并发期间另一边刚好收到同文件
   const dup = await findDuplicateBySha(f.sha256, f.size);
+  if (isReceiveCancelled(task)) return;
   if (dup) {
     await cleanupPart(f.sha256);
+    if (isReceiveCancelled(task)) return; // 已有同内容成品不删除；取消时只清掉本次临时文件
     f.status = 'skipped';
     f.savedName = dup;
     f.done = f.size;
@@ -1951,29 +1970,63 @@ async function finalizeReceived(task, f, part) {
     f.eta = 0;
     return;
   }
-  const finalName = await chooseFinalName(f.name, f.sha256);
+  const pick = await chooseFinalName(f.name, f.sha256);
+  if (isReceiveCancelled(task)) return;
+  if (pick.existing) {
+    await cleanupPart(f.sha256);
+    if (isReceiveCancelled(task)) return;
+    f.status = 'skipped';
+    f.savedName = pick.name;
+    f.done = f.size;
+    f.speed = 0;
+    f.eta = 0;
+    return;
+  }
+  const finalName = pick.name;
   const dest = path.join(outputDirAbs(), finalName);
+  const removeNewDest = async () => {
+    try { await fs.promises.unlink(dest); } catch { /* 已经不存在 */ }
+  };
   try {
     await fs.promises.rename(part, dest);
   } catch (e) {
+    if (isReceiveCancelled(task)) { await removeNewDest(); await cleanupPart(f.sha256); return; }
     // 跨盘/被占用时改名失败：退回复制到同目录临时名再改名，避免留下半截成品
     const tmp = path.join(outputDirAbs(), `.recv-${crypto.randomBytes(6).toString('hex')}.tmp`);
     try {
       await fs.promises.copyFile(part, tmp);
+      if (isReceiveCancelled(task)) {
+        try { await fs.promises.unlink(tmp); } catch { /* ignore */ }
+        await cleanupPart(f.sha256);
+        return;
+      }
       await fs.promises.rename(tmp, dest);
       await cleanupPart(f.sha256);
     } catch (e2) {
       try { await fs.promises.unlink(tmp); } catch { /* ignore */ }
+      if (isReceiveCancelled(task)) { await cleanupPart(f.sha256); return; }
       f.status = 'failed';
       f.error = `写入成品库失败：${e2 && e2.message ? e2.message : e2}`;
       return;
     }
+  }
+  // rename/copy 是异步边界：期间若用户点了取消，不能把新生成的成品留在库里
+  // （取消前就存在的同内容成品走上面的 skipped 分支，不会进到这里）
+  if (isReceiveCancelled(task)) {
+    await removeNewDest();
+    await cleanupPart(f.sha256);
+    return;
   }
   // 更新哈希缓存，后续同内容文件查重无需重算
   try {
     const st = await fs.promises.stat(dest);
     hashCache.set(`${dest}\0${st.size}\0${Math.floor(st.mtimeMs)}`, f.sha256);
   } catch { /* ignore */ }
+  if (isReceiveCancelled(task)) {
+    await removeNewDest();
+    await cleanupPart(f.sha256);
+    return;
+  }
   markReceived(finalName, f.sha256);
   f.status = 'done';
   f.savedName = finalName;

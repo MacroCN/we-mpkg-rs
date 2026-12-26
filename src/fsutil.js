@@ -20,6 +20,43 @@ function relPath(root, abs) {
 }
 
 /**
+ * 按 UTF-8 字节截断，避免中文标题在 255 字节的文件名上限下触发 ENAMETOOLONG。
+ * 按 Unicode 码点迭代，不会截断代理对。
+ */
+function truncateUtf8(s, maxBytes) {
+  const text = String(s == null ? '' : s);
+  const limit = Math.max(0, Number(maxBytes) || 0);
+  if (Buffer.byteLength(text, 'utf8') <= limit) return text;
+  let out = '';
+  let bytes = 0;
+  for (const ch of text) {
+    const b = Buffer.byteLength(ch, 'utf8');
+    if (bytes + b > limit) break;
+    out += ch;
+    bytes += b;
+  }
+  return out;
+}
+
+/**
+ * 把完整文件名截到 maxBytes（默认 255 字节）以内，尽量保留末尾扩展名（.mpkg/.zip 等）。
+ * 调用方需要给重名后缀 " (2)" 预留空间时，传更小的 maxBytes。
+ */
+function truncateFileName(name, maxBytes = 255) {
+  const text = String(name == null ? '' : name);
+  const limit = Math.max(1, Number(maxBytes) || 255);
+  if (Buffer.byteLength(text, 'utf8') <= limit) return text;
+  const m = /\.[^./\\]{1,20}$/.exec(text);
+  const ext = m && m.index > 0 ? m[0] : '';
+  if (!ext) return truncateUtf8(text, limit);
+  const stem = text.slice(0, text.length - ext.length);
+  const stemBudget = limit - Buffer.byteLength(ext, 'utf8');
+  if (stemBudget <= 0) return truncateUtf8(text, limit);
+  const cut = truncateUtf8(stem, stemBudget);
+  return cut ? cut + ext : truncateUtf8(text, limit);
+}
+
+/**
  * 递归遍历目录里的普通文件，对每个文件回调 `onFile(abs, rel)`。
  *
  * @param {string} root 遍历起点
@@ -88,4 +125,4 @@ function diskErrorHint(e) {
   return '';
 }
 
-module.exports = { relPath, walkFiles, freeBytes, humanBytes, diskErrorHint };
+module.exports = { relPath, walkFiles, freeBytes, humanBytes, diskErrorHint, truncateUtf8, truncateFileName };

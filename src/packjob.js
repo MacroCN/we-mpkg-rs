@@ -240,9 +240,12 @@ function packInWorker(itemDir, opts, hooks = {}, mode = 'pack') {
 }
 
 function packInWorkerOnce(itemDir, opts, hooks, mode = 'pack') {
+  const cancelled = !!(hooks && typeof hooks.isCancelled === 'function' && hooks.isCancelled());
+  if (cancelled) return Promise.reject(new CancelledError());
+  const syncOpts = hooks && hooks.isCancelled ? Object.assign({}, opts, { isCancelled: hooks.isCancelled }) : opts;
   const fallbackSync = () => (mode === 'raw'
-    ? require('./rawexport').exportRaw(itemDir, opts)
-    : packer.packFromItemDir(itemDir, opts));
+    ? require('./rawexport').exportRaw(itemDir, syncOpts)
+    : packer.packFromItemDir(itemDir, syncOpts));
   if (!Worker) return fallbackSync();
   const onLog = hooks.onLog || (() => {});
   const onProgress = hooks.onProgress || (() => {});
@@ -265,9 +268,21 @@ function packInWorkerOnce(itemDir, opts, hooks, mode = 'pack') {
     }
     let settled = false;
     let sawMessage = false;
-    // 取消巡检的句柄：fail() 里也要能清（取消就是走 fail），所以提前声明
+    // 取消巡检的句柄：结算时统一清掉，避免空转到进程退出
+    let cancelRequested = false;
     let cancelTimer = null;
-    const clearCancel = () => { if (cancelTimer) { clearInterval(cancelTimer); cancelTimer = null; } };
+    let cancelKillTimer = null;
+    const clearCancel = () => {
+      if (cancelTimer) { clearInterval(cancelTimer); cancelTimer = null; }
+      if (cancelKillTimer) { clearTimeout(cancelKillTimer); cancelKillTimer = null; }
+    };
+    const finish = (e) => {
+      if (settled) return;
+      settled = true;
+      clearCancel();
+      try { worker.terminate(); } catch { /* ignore */ }
+      reject(e);
+    };
     const fail = (e) => {
       if (settled) return;
       // 少数 Android Node 构建能 new Worker，但初始化线程时失败；这时退回同步打包，
@@ -282,20 +297,18 @@ function packInWorkerOnce(itemDir, opts, hooks, mode = 'pack') {
         try { resolve(fallbackSync()); } catch (err) { reject(err); }
         return;
       }
-      settled = true;
-      // 取消路径也走这里：不清掉 500 ms 的取消巡检，它会一直空转到进程退出
-      clearCancel();
-      try { worker.terminate(); } catch { /* ignore */ }
-      reject(e);
+      finish(e);
     };
-    // 导出/打包期间主线程在等 worker：用户点取消要能真的停下来
+    // 导出/打包期间主线程在等 worker：用户点取消要先让线程在阶段边界自己收尾，
+    // 收不到再终止线程，避免主线程抢先硬杀留下半截临时目录。
     if (hooks.isCancelled) {
       cancelTimer = setInterval(() => {
-        if (settled || !hooks.isCancelled()) return;
+        if (settled || cancelRequested || !hooks.isCancelled()) return;
+        cancelRequested = true;
+        if (cancelTimer) { clearInterval(cancelTimer); cancelTimer = null; }
         try { worker.postMessage({ type: 'cancel' }); } catch { /* ignore */ }
-        // 给线程 500 ms 自己收尾，再硬停
-        setTimeout(() => { try { worker.terminate(); } catch { /* ignore */ } }, 500).unref?.();
-        fail(new CancelledError());
+        cancelKillTimer = setTimeout(() => { finish(new CancelledError()); }, 500);
+        if (cancelKillTimer.unref) cancelKillTimer.unref();
       }, 500);
       if (cancelTimer.unref) cancelTimer.unref();
     }
@@ -314,28 +327,204 @@ function packInWorkerOnce(itemDir, opts, hooks, mode = 'pack') {
         // 结果已经传回，worker 里没有需要保留的状态；主动回收线程，避免连续打包堆积线程
         try { worker.terminate(); } catch { /* ignore */ }
       } else if (msg.type === 'error') {
+        const code = msg.error && msg.error.code;
+        if (code === 'CANCELLED' || cancelRequested) {
+          finish(new CancelledError((msg.error && msg.error.message) || '任务已取消'));
+          return;
+        }
         const e = new Error((msg.error && msg.error.message) || '打包线程失败');
-        if (msg.error && msg.error.code) e.code = msg.error.code;
+        if (code) e.code = code;
         if (msg.error && msg.error.stack) e.stack = msg.error.stack;
         fail(e);
       }
     });
-    worker.once('error', (e) => { clearCancel(); fail(e); });
+    worker.once('error', (e) => {
+      if (cancelRequested) finish(new CancelledError());
+      else { clearCancel(); fail(e); }
+    });
     worker.once('exit', (code) => {
       if (settled) return;   // 取消导致的退出不算异常
+      if (cancelRequested) { finish(new CancelledError()); return; }
       clearCancel();
       fail(new Error(`${mode === 'raw' ? '导出' : '打包'}线程意外退出（code=${code}）`));
     });
   });
 }
 
+/** 正在占用的本机导入输出文件名（小写）；两条同名 pkg 同时转换时避免互相覆盖 */
+const localOutReserved = new Set();
+
+function localWorkRoot(job) {
+  const id = String((job && job.id) || 'job').replace(/[^a-zA-Z0-9_-]/g, '_');
+  // 从源 pkg 的 <cache>/local-import/ 位置反推缓存根，避免异步清理时读到后来变化的 config.CACHE_DIR
+  let cacheRoot = config.CACHE_DIR;
+  if (job && job.localPkg) {
+    const importDir = path.dirname(String(job.localPkg));
+    if (path.basename(importDir) === 'local-import') cacheRoot = path.dirname(importDir);
+  }
+  return path.join(cacheRoot, 'local-jobs', id);
+}
+
+/** 解包根目录若只套了一层文件夹，就往下找真正的项目目录 */
+function resolveExtractedItemDir(sourceDir) {
+  try {
+    const top = fs.readdirSync(sourceDir);
+    if (!top.includes('project.json') && !top.includes('scene.pkg') && !top.includes('scene.json') && top.length === 1) {
+      const only = path.join(sourceDir, top[0]);
+      if (fs.statSync(only).isDirectory() && (
+        fs.existsSync(path.join(only, 'project.json'))
+        || fs.existsSync(path.join(only, 'scene.pkg'))
+        || fs.existsSync(path.join(only, 'scene.json'))
+      )) return only;
+    }
+  } catch { /* 保持根目录 */ }
+  return sourceDir;
+}
+
+/** 给本机导入任务挑一个不重名的成品名：优先 <标题>.mpkg，冲突时追加 (2) / (3)（与通用成品命名一致） */
+function reserveLocalOutName(title) {
+  const outDir = config.OUTPUT_DIR;
+  try { fs.mkdirSync(outDir, { recursive: true }); } catch { /* ignore */ }
+  const base = packer.safeFileName(String(title || '')).replace(/\.mpkg$/i, '') || 'imported';
+  let name = `${base}.mpkg`;
+  let n = 2;
+  while (localOutReserved.has(name.toLowerCase()) || fs.existsSync(path.join(outDir, name))) {
+    name = `${base} (${n}).mpkg`;
+    n++;
+  }
+  localOutReserved.add(name.toLowerCase());
+  return name;
+}
+
+/** 移除本机导入任务的源 pkg 与解包目录（成功后 / 任务卡片移除时调用） */
+async function clearLocalJobFiles(job) {
+  if (!job || !job.localPkg) return;
+  try { await fs.promises.unlink(String(job.localPkg)); } catch { /* 已不存在 */ }
+  try { await fs.promises.rm(localWorkRoot(job), { recursive: true, force: true }); } catch { /* ignore */ }
+}
+
+/**
+ * 本机导入的桌面 .pkg：跳过 Steam 下载，先解包桌面容器，再走现有手机端转换管线。
+ * 失败时保留源包和解包目录以便原地重试；成功后清理。
+ */
+async function runLocalPkgJob(job, hooks = {}) {
+  const onLog = hooks.onLog || (() => {});
+  const onProgress = hooks.onProgress || (() => {});
+  const cancelled = () => !!(hooks.isCancelled && hooks.isCancelled());
+  const checkpoint = () => { if (cancelled()) throw new CancelledError(); };
+
+  const src = String(job.localPkg || '');
+  if (!src || !/\.pkg$/i.test(src)) throw new Error('本地任务缺少桌面 pkg 源文件');
+  let st;
+  try { st = fs.statSync(src); } catch { throw new Error('本机导入的 pkg 源文件已不存在，请重新导入'); }
+  if (!st.isFile() || st.size <= 0) throw new Error('本机导入的 pkg 源文件无效或为空');
+  onLog(`本机导入转换：${path.basename(src)}（${(st.size / 1048576).toFixed(1)} MB）`);
+
+  const workRoot = localWorkRoot(job);
+  const sourceDir = path.join(workRoot, 'source');
+  const readyMark = path.join(workRoot, 'extracted.ok');
+  let extractedCount = 0;
+  try { extractedCount = fs.readdirSync(sourceDir).length; } catch { /* 尚未解包 */ }
+  if (fs.existsSync(readyMark) && extractedCount > 0) {
+    onLog('复用上次已解包的目录');
+  } else {
+    onProgress({ phase: 'prepare', detail: '解包桌面 pkg' });
+    onLog('解包桌面 pkg ...');
+    try { await fs.promises.rm(workRoot, { recursive: true, force: true }); } catch { /* ignore */ }
+    await fs.promises.mkdir(workRoot, { recursive: true });
+    checkpoint();
+    let ex;
+    try {
+      ex = await require('./rusttex').pkgExtractAsync(src, sourceDir);
+    } catch (e) {
+      throw new Error(`桌面 pkg 解包失败：${e && e.message ? e.message : e}`);
+    }
+    checkpoint();
+    const count = ex && ex.entryCount ? ex.entryCount : 0;
+    if (!count) throw new Error('桌面 pkg 解包后没有文件');
+    try {
+      fs.writeFileSync(readyMark, JSON.stringify({ magic: ex.magic || '', entryCount: count, at: Date.now() }));
+    } catch { /* 标记写不了只是下次重新解包 */ }
+    onLog(`✔ 解包完成：${count} 个文件（${ex.magic || 'pkg'}）`);
+  }
+  checkpoint();
+  onProgress({ phase: 'prepare', detail: '准备转换' });
+
+  const fallbackTitle = path.basename(src, path.extname(src));
+  const title = job.title || fallbackTitle;
+  const itemDir = resolveExtractedItemDir(sourceDir);
+  // 有些桌面 pkg 只装了场景资源（相当于 scene.pkg），没有 project.json：
+  // 补一份最小工程描述，让转换管线能按 scene 类型产出手机端可识别的 mpkg。
+  try {
+    const projFile = path.join(itemDir, 'project.json');
+    if (!fs.existsSync(projFile)) {
+      let synthetic = null;
+      if (fs.existsSync(path.join(itemDir, 'scene.json'))) synthetic = { type: 'scene', file: 'scene.json', title };
+      // 裸 scene.pkg 会被打包管线解包成 scene.json；工程描述直接指向解包后的文件，避免「引用的文件不存在」告警
+      else if (fs.existsSync(path.join(itemDir, 'scene.pkg'))) synthetic = { type: 'scene', file: 'scene.json', title };
+      if (synthetic) {
+        fs.writeFileSync(projFile, JSON.stringify(synthetic, null, 2));
+        onLog('未找到 project.json，按场景资源生成最小工程描述');
+      }
+    }
+  } catch { /* 生成失败不影响后续打包，由打包阶段按原样处理 */ }
+  const outName = reserveLocalOutName(title);
+  let res = null;
+  try {
+    res = await packInWorker(itemDir, {
+      id: 'local',
+      title,
+      outName,
+      preset: job.preset,
+      videoPreset: job.videoPreset,
+      preserveAudio: job.preserveAudio,
+      videoMagic: job.videoMagic,
+      outDir: config.OUTPUT_DIR,
+      onLog,
+      onProgress: (p) => onProgress(Object.assign({ phase: p.phase }, p)),
+    }, { onLog, onProgress, isCancelled: hooks.isCancelled });
+  } catch (e) {
+    if ((e && e.cancelled) || cancelled()) {
+      try { fs.rmSync(path.join(config.OUTPUT_DIR, outName), { force: true }); } catch { /* ignore */ }
+      throw e;
+    }
+    // 统一带上本机导入上下文：失败分类据此给出「本机导入转换失败」而不是「删除缓存后重新下载」
+    // 存储/内存/类型不支持等规则排在 local-import 之前，仍保留更具体的分类。
+    const rawMsg = e && e.message ? String(e.message) : String(e);
+    const wrapped = new Error(/本机导入|桌面 pkg/.test(rawMsg) ? rawMsg : `本机导入转换失败：${rawMsg}`);
+    if (e && e.code) wrapped.code = e.code;
+    throw wrapped;
+  } finally {
+    localOutReserved.delete(outName.toLowerCase());
+  }
+  if (cancelled()) {
+    try { if (res && res.outFile) fs.rmSync(res.outFile, { force: true }); } catch { /* ignore */ }
+    throw new CancelledError('任务已取消（本次生成的成品已删除）');
+  }
+  // 成品已经生成：先记下本机来源，之后即使任务历史被淘汰也能正确显示为「本机」成品
+  try { require('./outputinfo').recordLocalOutput(res.outFile, res.type); } catch { /* 元数据写入失败不影响成品 */ }
+  onLog('全部完成');
+  // 清理源包/解包目录可能耗时：先让下载中心把 done/result 落盘，期间到达的取消按完成处理。
+  if (hooks.onResultReady) {
+    try { await hooks.onResultReady(res); } catch (e) { onLog(`⚠ 任务终态预落盘失败: ${e && e.message ? e.message : e}`); }
+  }
+  try {
+    await clearLocalJobFiles(job);
+    onLog('已清理本机导入的 pkg 与解包缓存');
+  } catch (e) {
+    onLog(`⚠ 清理本机导入临时文件失败: ${e && e.message ? e.message : e}`);
+  }
+  return { result: res, dlDir: null };
+}
+
 /**
  * 执行一条任务。
  * @param {{itemId:string,title:string,raw:boolean,reference?:string,preset?:string,
- *          videoPreset?:string,preserveAudio?:boolean,videoMagic?:string}} job
+ *          videoPreset?:string,preserveAudio?:boolean,videoMagic?:string,localPkg?:string}} job
  * @param {{onLog?:Function,onProgress?:Function,isCancelled?:Function}} hooks
  */
 async function runJob(job, hooks = {}) {
+  if (job.localPkg) return runLocalPkgJob(job, hooks);
   const onLog = hooks.onLog || (() => {});
   const onProgress = hooks.onProgress || (() => {});
   const cancelled = () => !!(hooks.isCancelled && hooks.isCancelled());
@@ -423,7 +612,7 @@ async function runJob(job, hooks = {}) {
     outDir: config.OUTPUT_DIR,
     onLog,
     onProgress: (p) => onProgress(Object.assign({ phase: p.phase }, p)),
-  }, { onLog, onProgress });
+  }, { onLog, onProgress, isCancelled: hooks.isCancelled });
   // 打包中途被「移除」：成品已经落盘了，删掉它，别留下没人认领的 mpkg（缓存保留可续传）
   if (cancelled()) {
     try { if (res.outFile) fs.rmSync(res.outFile, { force: true }); } catch { /* ignore */ }
@@ -440,4 +629,5 @@ module.exports = {
   getSharedClient, resetSharedClient,
   packInWorker, // 测试/诊断用：确认打包确实跑在 worker 线程
   downloadCacheDir, reusableDownloadDir, markDownloadComplete, clearDownloadCache,
+  clearLocalJobFiles,
 };

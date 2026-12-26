@@ -1162,8 +1162,8 @@ fun SettingsScreen(
                     "mirrors" -> {
                         SheetTitle(t("更新加速","Update mirrors"))
                         Text(
-                            t("按前缀填写（如 https://ghfast.top），下载时自动拼成“前缀 + 原始 GitHub 链接”；多个用逗号分隔。下载走全部候选，更新检查会自动跳过不支持网页的纯文件代理。",
-                              "Enter a prefix (e.g. https://ghfast.top); the original GitHub URL is appended. Separate multiple with commas. Downloads try all; update checks skip file-only proxies."),
+                            t("按前缀填写（如 https://ghfast.top），下载时自动拼成“前缀 + 原始 GitHub 链接”；多个用逗号分隔。下载走全部候选，过慢会自动换下一个节点；更新检查会自动跳过不支持网页的纯文件代理。",
+                              "Enter a prefix (e.g. https://ghfast.top); the original GitHub URL is appended. Separate multiple with commas. Downloads try all and switch away from slow nodes; update checks skip file-only proxies."),
                             color = Glass.InkFaint,
                             fontSize = 11.sp,
                         )

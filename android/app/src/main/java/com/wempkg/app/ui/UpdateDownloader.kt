@@ -76,6 +76,14 @@ object UpdateDownloader {
     private const val READ_TIMEOUT = 20000
     // 更新包大小硬上限：正常 APK 40MB 左右；异常/恶意镜像无限吐流时别把存储写满
     private const val MAX_APK_BYTES = 256L * 1024 * 1024
+    // 加速节点下载速度过低时的换节点阈值：连续采样窗口内均速低于阈值就断开换下一台；
+    // .part 保留，下一台带 Range 从断点续传。最后一个候选不启用慢速切换，慢也得把它跑完，
+    // 避免所有节点都触发阈值后一个也下不完。
+    private const val SLOW_SAMPLE_MS = 6000L
+    private const val SLOW_MIN_BYTES_PER_SEC = 150L * 1024L
+
+    private class SlowMirrorException(val speedBps: Long, message: String) : Exception(message)
+    private data class SlowCandidate(val url: String, val speedBps: Long)
 
     /** 进程级作用域：页面来去都不影响它 */
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -181,8 +189,8 @@ object UpdateDownloader {
     }
 
     /**
-     * @param urls 下载候选：先是 GitHub 加速地址，最后是直链。任何一个失败会自动换下一个，
-     *             `.part` 保留，换地址后从已下载字节继续。
+     * @param urls 下载候选：先是 GitHub 加速地址，最后是直链。任何一个失败或持续过慢会自动换下一个，
+     *             `.part` 保留，换地址后从已下载字节继续。全部试完仍无结果时，会回退到测到的较快的慢节点续传。
      */
     fun start(context: Context, urls: List<String>, fileName: String, version: String, sha256: String? = null) {
         if (state.running) return
@@ -323,13 +331,20 @@ object UpdateDownloader {
 
     private fun fetch(app: Context, urls: List<String>, fileName: String, version: String, sha256: String?, gen: Long): File {
         var last: Throwable? = null
+        val slowCandidates = ArrayList<SlowCandidate>()
         for ((index, url) in urls.withIndex()) {
             checkActive(gen)
             try {
                 if (index > 0) Logx.event("update", "下载地址切换 #" + (index + 1) + " " + url)
-                return fetchOne(app, url, fileName, version, sha256, gen)
+                return fetchOne(app, url, fileName, version, sha256, gen, allowSlowSwitch = index < urls.lastIndex)
             } catch (e: CancellationException) {
                 throw e
+            } catch (e: SlowMirrorException) {
+                // cancel() 主动 disconnect 也会让慢速判定前后的读抛错，先确认还是当前任务
+                if (!isCurrent(gen)) throw CancellationException("已取消")
+                last = e
+                slowCandidates.add(SlowCandidate(url, e.speedBps))
+                Logx.event("update", "节点速度过慢 #" + (index + 1) + " " + (e.speedBps / 1024) + "KB/s，切换下一个地址 " + url)
             } catch (e: Throwable) {
                 // cancel() 主动 disconnect 会让阻塞读抛 IOException；此时不是镜像失败，别换下一个地址
                 if (!isCurrent(gen)) throw CancellationException("已取消")
@@ -337,10 +352,34 @@ object UpdateDownloader {
                 Logx.e("update", "下载地址失败 #" + (index + 1) + " " + url + ": " + describe(e), e)
             }
         }
+        // 最后一个节点也失败时，至少回到测到的最快慢节点续传一次：
+        // 用户整体网络就慢时不能因为每台都触发阈值而彻底下不了；这次不再限速切换。
+        val fallback = slowCandidates.maxByOrNull { it.speedBps }
+        if (fallback != null) {
+            checkActive(gen)
+            try {
+                Logx.event("update", "回退到较快的慢节点 " + (fallback.speedBps / 1024) + "KB/s " + fallback.url)
+                return fetchOne(app, fallback.url, fileName, version, sha256, gen, allowSlowSwitch = false)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                if (!isCurrent(gen)) throw CancellationException("已取消")
+                last = e
+                Logx.e("update", "慢节点回退失败 " + fallback.url + ": " + describe(e), e)
+            }
+        }
         throw last ?: IllegalStateException("没有可用的下载地址")
     }
 
-    private fun fetchOne(app: Context, url: String, fileName: String, version: String, sha256: String?, gen: Long): File {
+    private fun fetchOne(
+        app: Context,
+        url: String,
+        fileName: String,
+        version: String,
+        sha256: String?,
+        gen: Long,
+        allowSlowSwitch: Boolean,
+    ): File {
         val dir = ApkProvider.updateDir(app)
         if (!dir.exists()) dir.mkdirs()
         val dest = File(dir, fileName)
@@ -348,7 +387,7 @@ object UpdateDownloader {
         val startAt = if (part.isFile) part.length() else 0L
         val conn = openFollowRedirects(url, startAt, gen)
         try {
-            return downloadFromConn(app, conn, part, dest, startAt, version, sha256, gen)
+            return downloadFromConn(app, conn, part, dest, startAt, version, sha256, gen, allowSlowSwitch)
         } finally {
             clearConnection(conn)
             try { conn.disconnect() } catch (_: Throwable) { }
@@ -364,6 +403,7 @@ object UpdateDownloader {
         version: String,
         sha256: String?,
         gen: Long,
+        allowSlowSwitch: Boolean,
     ): File {
         var startAt = startAt0
         checkActive(gen)
@@ -431,6 +471,10 @@ object UpdateDownloader {
 
         var lastNotify = 0L
         var lastPct = -2
+        // 慢速切节点的采样窗口：从拿到响应头开始计，每 SLOW_SAMPLE_MS 看一次窗口均速。
+        // 只对还有下一台候选的地址启用；窗口内已经下完整个包时不做慢速判定，避免误杀刚下完的节点。
+        var speedWindowAt = System.currentTimeMillis()
+        var speedWindowBytes = 0L
         conn.inputStream.use { input ->
             java.io.FileOutputStream(part, startAt > 0).use { out ->
                 val buf = ByteArray(64 * 1024)
@@ -444,8 +488,20 @@ object UpdateDownloader {
                     if (done > MAX_APK_BYTES) throw IllegalStateException("更新包超过大小上限（$MAX_APK_BYTES 字节）")
                     val pct = if (total > 0) ((done * 100) / total).toInt() else -1
                     updateState(gen) { it.copy(done = done, total = total, percent = pct) }
-                    // 通知一秒最多刷一次，别把系统通知栏打爆
                     val now = System.currentTimeMillis()
+                    if (allowSlowSwitch && (total <= 0 || done < total)) {
+                        speedWindowBytes += n
+                        val winMs = now - speedWindowAt
+                        if (winMs >= SLOW_SAMPLE_MS) {
+                            val bps = speedWindowBytes * 1000L / winMs
+                            if (bps < SLOW_MIN_BYTES_PER_SEC) {
+                                throw SlowMirrorException(bps, "节点速度过慢（${bps / 1024} KB/s），切换下一个地址")
+                            }
+                            speedWindowAt = now
+                            speedWindowBytes = 0L
+                        }
+                    }
+                    // 通知一秒最多刷一次，别把系统通知栏打爆
                     if (pct != lastPct && now - lastNotify > 1000) {
                         lastPct = pct
                         lastNotify = now

@@ -13,9 +13,11 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const zip = require('./zip');
+const { truncateUtf8 } = require('./fsutil');
 
 function safeName(s) {
-  return String(s || '').replace(/[\\/:*?"<>|\r\n\t]/g, '_').replace(/\s+/g, ' ').trim().slice(0, 80) || 'raw';
+  const cleaned = String(s || '').replace(/[\\/:*?"<>|\r\n\t]/g, '_').replace(/\s+/g, ' ').trim();
+  return truncateUtf8(cleaned, 120).trim() || 'raw';
 }
 
 function readProject(dir) {

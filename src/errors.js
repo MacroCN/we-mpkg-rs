@@ -97,5 +97,77 @@ function humanize(e) {
   return err;
 }
 
-module.exports = { humanize, humanizeMessage, eresultOf,
+const RULES = [
+  {
+    category: 'auth', title: 'Steam 登录失效', retryable: true,
+    re: /还没有登录|未登录|log ?in|refresh token|not logged|Access Denied|EResult (?:7|15|20|21|24|36|55)\b|\bHTTP\s*40[13]\b|\bUnauthorized\b|\bForbidden\b|登录已/i,
+    hint: '重新登录 Steam 后再点「重试」。',
+  },
+  {
+    category: 'storage', title: '存储空间不足', retryable: true,
+    re: /ENOSPC|No space left|磁盘空间不足|存储空间不足|空间不足|设备上没有空间/i,
+    hint: '清理手机存储或旧成品后重试，也可以在设置里把下载/输出目录换到大容量分区。',
+  },
+  {
+    category: 'memory', title: '内存不足', retryable: true,
+    re: /ENOMEM|Out of memory|\bOOM\b|allocation failed|内存不足|Cannot allocate/i,
+    hint: '关闭其他应用后重试；大壁纸建议把画质档位调到「均衡」或「流畅」。',
+  },
+  {
+    category: 'container', title: '成品超过 2 GiB 上限', retryable: true,
+    re: /2\s*GiB|PKG_TOO_LARGE|容器超过|单条目超过|装不下更大的容器|超过 mpkg 上限/i,
+    hint: '把视频画质档位调低（均衡/流畅），或换一条更短的视频后重试。',
+  },
+  {
+    category: 'unsupported', title: '手机端不支持此类型', retryable: false,
+    re: /Web 类型|Application 类型|application 类型|没有运行环境|不支持打包|网页类型/i,
+    hint: '重新下载时勾选「下载原始资源」，导出原始文件到其他设备使用。',
+  },
+  {
+    category: 'local-import', title: '本机导入转换失败', retryable: true,
+    re: /桌面 pkg|本机导入/,
+    hint: '展开任务日志查看详细原因；确认 pkg 完整后可重试，或重新导入 pkg。',
+  },
+  {
+    category: 'transcode', title: '视频/纹理转换失败', retryable: true,
+    re: /ffmpeg|转码|MediaCodec|视频.*失败|纹理.*失败|转换.*失败|无法读取视频尺寸|转码超时/i,
+    hint: '查看任务日志确认是哪个文件；必要时降低画质档位后重试。',
+  },
+  {
+    category: 'network', title: '网络连接失败', retryable: true,
+    re: /ETIMEDOUT|ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|socket hang up|timeout|timed out|连不上|请求超时|网络|连接失败|超时|CDN|TLS|证书/i,
+    hint: '检查网络/代理或切换 CDN 节点后重试。',
+  },
+  {
+    category: 'corrupt', title: '下载内容损坏', retryable: true,
+    re: /MP4.*自检|自检未通过|PRECHECK_FAILED|样本表|moov|mdat|容器目录|截断|损坏|校验失败|hash/i,
+    hint: '删除缓存后重新下载；如果仍失败，可能是源文件本身不完整。',
+  },
+  {
+    category: 'cancelled', title: '任务已取消', retryable: true,
+    re: /取消|cancelled|canceled/i,
+    hint: '需要时点「重试」继续。',
+  },
+];
+
+/**
+ * 给任务失败做展示层分类：原始错误文本不变，只补一个可读标题 + 下一步建议。
+ * @param {Error|string|null} err
+ */
+function classifyError(err) {
+  const message = rawText(err).trim();
+  if (!message) return null;
+  const code = String((err && err.code) || '');
+  for (const r of RULES) {
+    if ((code && r.re.test(code)) || r.re.test(message)) {
+      return { category: r.category, title: r.title, hint: r.hint, retryable: r.retryable };
+    }
+  }
+  return {
+    category: 'unknown', title: '处理失败',
+    hint: '展开任务日志查看详细原因；可清理下载缓存后重试。', retryable: true,
+  };
+}
+
+module.exports = { humanize, humanizeMessage, eresultOf, classifyError, RULES,
 };

@@ -65,13 +65,23 @@ object Api {
      * 按路由给读超时：/api/play 与 /api/item 在后端要等下载中心建 Steam 会话
      * （/api/play/meta 后端给了 110s），统一 25s 会让前端先放弃、后端却继续跑。
      */
-    private fun readTimeoutFor(path: String): Int = when {
-        // 工坊列表后端最多等 25s 再回 504；客户端留 5s 余量，避免先超时看不到后端提示
-        path.startsWith("/api/browse") -> 30000
-        path.startsWith("/api/play/") || path.startsWith("/api/item") -> 120000
-        // 附近分享：发送端要先算大文件 SHA-256，探测/开始接收要连对端局域网 HTTPS，留足超时
-        path.startsWith("/api/near/") -> 120000
-        else -> 25000
+    private fun readTimeoutFor(path: String): Int {
+        val p = path.substringBefore('?')
+        // 导入要拷贝大文件；工具箱写操作（修复/提取/解包/替换重打包）和存储清理要流式复制/扫描多 GB 文件，
+        // 客户端 120s 先超时会让后端继续跑、界面却报失败并允许重复触发，统一放宽到 10 分钟。
+        if (p == "/api/outputs/import" || p == "/api/outputs/repair" || p == "/api/outputs/extract" ||
+            p == "/api/outputs/unpack" || p == "/api/outputs/replace" || p == "/api/storage/clean"
+        ) return 600000
+        return when {
+            // 工坊列表后端最多等 25s 再回 504；客户端留 5s 余量，避免先超时看不到后端提示
+            path.startsWith("/api/browse") -> 30000
+            p.startsWith("/api/play/") || p.startsWith("/api/item") -> 120000
+            // 成品库列表/预检/删除和存储统计仍按 120s
+            p.startsWith("/api/outputs/") || p.startsWith("/api/storage") -> 120000
+            // 附近分享：发送端要先算大文件 SHA-256，探测/开始接收要连对端局域网 HTTPS，留足超时
+            p.startsWith("/api/near/") -> 120000
+            else -> 25000
+        }
     }
 
     /**
@@ -117,11 +127,14 @@ object Api {
 
     suspend fun postOk(path: String, body: JSONObject? = null): JSONObject = post(path, body).requireOk()
 
-    /** 会新启动/恢复 Node 任务的请求：在调用线程（通常是界面主线程）先拿短租约拉起保活 */
+    /** 会新启动/恢复 Node 任务或触发耗时文件操作的请求：在调用线程（通常是界面主线程）先拿短租约拉起保活 */
     private fun isJobStartPath(method: String, path: String): Boolean {
         if (method != "POST") return false
         val p = path.substringBefore('?')
         if (p == "/api/jobs") return true
+        if (p == "/api/outputs/import" || p == "/api/outputs/repair" || p == "/api/outputs/extract" ||
+            p == "/api/outputs/unpack" || p == "/api/outputs/replace" || p == "/api/storage/clean"
+        ) return true
         return p.startsWith("/api/jobs/") && (p.endsWith("/resume") || p.endsWith("/retry"))
     }
 
@@ -129,6 +142,7 @@ object Api {
     private fun isNodeWorkPath(path: String): Boolean {
         val p = path.substringBefore('?')
         if (p == "/api/jobs" || p == "/api/cdn/test") return true
+        if (p.startsWith("/api/outputs") || p.startsWith("/api/storage")) return true
         return p.startsWith("/api/jobs/") &&
             (p.endsWith("/pause") || p.endsWith("/resume") || p.endsWith("/retry") ||
                 p.endsWith("/cancel") || p.endsWith("/forget"))
@@ -275,6 +289,17 @@ data class Job(
     val packTotal: Int = 0,
     /** 工坊条目 id；旧任务可能为空 */
     val itemId: String = "",
+    /** 本机导入的桌面 pkg 转换任务（不来自工坊、不需要 Steam 账号） */
+    val local: Boolean = false,
+    /** 服务端失败分类：title/hint 可直接展示，category 用于图标/重试判断 */
+    val errorInfo: ErrorInfo? = null,
+)
+
+data class ErrorInfo(
+    val category: String = "",
+    val title: String = "",
+    val hint: String = "",
+    val retryable: Boolean = false,
 )
 
 fun JSONObject.toJob(): Job {
@@ -300,5 +325,14 @@ fun JSONObject.toJob(): Job {
         packDone = p?.intOf("packDone") ?: 0,
         packTotal = p?.intOf("packTotal") ?: 0,
         itemId = str("itemId"),
+        local = optBoolean("local", false),
+        errorInfo = optJSONObject("errorInfo")?.let {
+            ErrorInfo(
+                category = it.str("category"),
+                title = it.str("title"),
+                hint = it.str("hint"),
+                retryable = it.optBoolean("retryable", false),
+            )
+        },
     )
 }

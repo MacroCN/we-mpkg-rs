@@ -664,7 +664,8 @@ function shrinkVideoTex(buf, info, opts = {}) {
   for (const mode of [false, true]) {
     try {
       res = videoUtil.transcodeBuffer(video.data, {
-        width: video.width, height: video.height, target, ffmpeg, opts: { ...opts, frameOnly: mode },
+        width: video.width, height: video.height, target, ffmpeg,
+        opts: { ...opts, frameOnly: mode, keepAudio: !mode && opts.preserveAudio === true },
       });
       if (res && res.mp4) { frameOnly = mode; break; }
     } catch (e) {
@@ -852,6 +853,15 @@ function convertTexDir(dir, opts = {}) {
   const semanticFn = opts.semanticOf || semanticOf;
   const skip = opts.skipRelPaths || new Set();
   const checkpoint = opts.checkpoint || null;
+  const isCancelled = typeof opts.isCancelled === 'function' ? opts.isCancelled : null;
+  const checkCancelled = () => {
+    if (!isCancelled || !isCancelled()) return;
+    const e = new Error('任务已取消');
+    e.cancelled = true;
+    e.code = 'CANCELLED';
+    throw e;
+  };
+  checkCancelled();
   // 先算整包统一倍率：所有静态纹理乘同一个比例；autosize 图层在 pack 阶段补 scale
   const scale = measureUniformScale(dir, preset, semanticFn, skip, maxFileBytes);
   if (scale < 1) onLog(`  统一缩放: ${(scale * 100).toFixed(1)}%（整包静态纹理按同一比例缩小）`);
@@ -873,6 +883,7 @@ function convertTexDir(dir, opts = {}) {
 
   const pending = [];
   for (const { abs, rel } of files) {
+      checkCancelled();
       stats.total++;
       if (skip.has(rel)) { stats.kept++; continue; }
 
@@ -901,7 +912,11 @@ function convertTexDir(dir, opts = {}) {
       }
       let r;
       try {
-        r = convertTexBuffer(buf, { relPath: rel, preset, maxRgbaBytes, semantic: semanticFn(rel), scale, videoMaxWidth: opts.videoMaxWidth, videoPreset: opts.videoPreset });
+        r = convertTexBuffer(buf, {
+          relPath: rel, preset, maxRgbaBytes, semantic: semanticFn(rel), scale,
+          videoMaxWidth: opts.videoMaxWidth, videoPreset: opts.videoPreset,
+          preserveAudio: opts.preserveAudio === true,
+        });
       } catch (e) {
         stats.failed++;
         warnings.push(`${rel}: 转换失败，已保留原文件（${e.message}）`);
@@ -946,38 +961,48 @@ function convertTexDir(dir, opts = {}) {
   // 中途失败或校验不过就保留原文件（与单张转换语义一致）。
   if (pending.length) {
     const tmpPaths = pending.map((p) => `${p.abs}.wempkg.tmp`);
+    const cleanupTmp = () => {
+      for (const t of tmpPaths) { try { fs.unlinkSync(t); } catch { /* ignore */ } }
+    };
     // 分批 + 逐张兜底：一个进程崩了/超时不该让整包纹理全灭。
-    // 每批 32 张，批失败后该批逐张重跑（单次 timeout 也更短，慢图不会拖死整批）。
-    const BATCH_MAX = 32;
+    // 每批最多 32 张；低内存设备降到 8 张，避免单进程一次解太多大图把后台进程撑爆。
+    const BATCH_MAX = opts.lowMemory ? 8 : 32;
     let results = [];
-    for (let start = 0; start < pending.length; start += BATCH_MAX) {
-      const slice = pending.slice(start, start + BATCH_MAX);
-      const jobs = slice.map((p, i) => ({
-        inPath: p.abs,
-        outPath: `${p.abs}.wempkg.tmp`,
-        scale: p.job.scale,
-        framesTail: p.job.framesTail,
-      }));
-      let chunk = null;
-      try {
-        chunk = rusttex.texConvertBatch(jobs);
-      } catch (e) {
-        warnings.push(`纹理批处理失败，改为逐张重试（${e.message}）`);
+    try {
+      for (let start = 0; start < pending.length; start += BATCH_MAX) {
+        checkCancelled();
+        const slice = pending.slice(start, start + BATCH_MAX);
+        const jobs = slice.map((p, i) => ({
+          inPath: p.abs,
+          outPath: `${p.abs}.wempkg.tmp`,
+          scale: p.job.scale,
+          framesTail: p.job.framesTail,
+        }));
+        let chunk = null;
+        try {
+          chunk = rusttex.texConvertBatch(jobs);
+        } catch (e) {
+          warnings.push(`纹理批处理失败，改为逐张重试（${e.message}）`);
+        }
+        if (!chunk) {
+          chunk = slice.map((p, i) => {
+            try { fs.unlinkSync(jobs[i].outPath); } catch { /* ignore */ }
+            try {
+              const r = rusttex.texConvert(fs.readFileSync(p.abs), p.job.scale, p.job.framesTail);
+              if (!r) return { ok: false, error: '引擎不可用' };
+              fs.writeFileSync(jobs[i].outPath, r.bytes);
+              return { ok: true, verified: false, width: r.width, height: r.height, downsampled: r.downsampled, outBytes: r.bytes.length };
+            } catch (per) {
+              return { ok: false, error: per.message };
+            }
+          });
+        }
+        results = results.concat(chunk);
       }
-      if (!chunk) {
-        chunk = slice.map((p, i) => {
-          try { fs.unlinkSync(jobs[i].outPath); } catch { /* ignore */ }
-          try {
-            const r = rusttex.texConvert(fs.readFileSync(p.abs), p.job.scale, p.job.framesTail);
-            if (!r) return { ok: false, error: '引擎不可用' };
-            fs.writeFileSync(jobs[i].outPath, r.bytes);
-            return { ok: true, verified: false, width: r.width, height: r.height, downsampled: r.downsampled, outBytes: r.bytes.length };
-          } catch (per) {
-            return { ok: false, error: per.message };
-          }
-        });
-      }
-      results = results.concat(chunk);
+      checkCancelled();
+    } catch (e) {
+      if (e && e.cancelled) cleanupTmp();
+      throw e;
     }
     pending.forEach((p, i) => {
       const res = (results && results[i]) || { ok: false, error: '无结果' };
