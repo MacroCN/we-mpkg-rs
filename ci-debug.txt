@@ -1,0 +1,1245 @@
+=== typecheck ===
+
+> we-mpkg-rs@3.2.27 typecheck
+> tsc -p tsconfig.json
+
+TYPECHECK_EXIT=0
+=== test ===
+
+> we-mpkg-rs@3.2.27 test
+> node test/run-tests.js
+
+
+[1] 容器读写
+  ✔ 公开代理地址时移除用户名和密码
+  ✘ 打包 -> 目录表 -> 解包 往返一致（含中文路径）
+      未找到可用的 rust-tex（Rust 纹理引擎是必需组件）：请先 cargo build --release --manifest-path rust/tex-cli/Cargo.toml，或用 WE_RUST_TEX 指定可执行文件路径；上次探测: /home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex: ENOENT: no such file or directory, stat '/home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex'
+  ✘ offset/length 指向正确数据
+      未找到可用的 rust-tex（Rust 纹理引擎是必需组件）：请先 cargo build --release --manifest-path rust/tex-cli/Cargo.toml，或用 WE_RUST_TEX 指定可执行文件路径；上次探测: /home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex: ENOENT: no such file or directory, stat '/home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex'
+  ✘ 非法 magic 会被拒绝
+      The input did not match the regular expression /magic/. Input:
+
+"Error: 未找到可用的 rust-tex（Rust 纹理引擎是必需组件）：请先 cargo build --release --manifest-path rust/tex-cli/Cargo.toml，或用 WE_RUST_TEX 指定可执行文件路径；上次探测: /home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex: ENOENT: no such file or directory, stat '/home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex'"
+
+  ✘ Rust pkg-pack 与冻结的容器基准逐字节一致
+      容器测试需要 rust-tex 引擎
+  ✘ Rust pkg-list 与冻结的目录表一致
+      未找到可用的 rust-tex（Rust 纹理引擎是必需组件）：请先 cargo build --release --manifest-path rust/tex-cli/Cargo.toml，或用 WE_RUST_TEX 指定可执行文件路径；上次探测: /home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex: ENOENT: no such file or directory, stat '/home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex'
+  ✘ Rust pkg-convert 逐条与 JS convertTexBuffer 一致，magic 换成手机版
+      未找到可用的 rust-tex（Rust 纹理引擎是必需组件）：请先 cargo build --release --manifest-path rust/tex-cli/Cargo.toml，或用 WE_RUST_TEX 指定可执行文件路径；上次探测: /home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex: ENOENT: no such file or directory, stat '/home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex'
+  ✔ JS 侧不再有容器实现（只剩常量与路径工具）
+  ✘ Rust pkg-extract 拒绝路径穿越
+      The input did not match the regular expression /不安全|逃逸/. Input:
+
+"Error: 未找到可用的 rust-tex（Rust 纹理引擎是必需组件）：请先 cargo build --release --manifest-path rust/tex-cli/Cargo.toml，或用 WE_RUST_TEX 指定可执行文件路径；上次探测: /home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex: ENOENT: no such file or directory, stat '/home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex'"
+
+  ✔ 容器 magic 只有一个出处（pkgformat），config 不再重复
+
+[2] 解包与路径安全
+  ✘ extractPkg 写出全部条目
+      未找到可用的 rust-tex（Rust 纹理引擎是必需组件）：请先 cargo build --release --manifest-path rust/tex-cli/Cargo.toml，或用 WE_RUST_TEX 指定可执行文件路径；上次探测: /home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex: ENOENT: no such file or directory, stat '/home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex'
+  ✔ 路径穿越被拒绝
+
+[3] 打包
+  ✘ packDirToBuffer 把 project.json 放在最前
+      未找到可用的 rust-tex（Rust 纹理引擎是必需组件）：请先 cargo build --release --manifest-path rust/tex-cli/Cargo.toml，或用 WE_RUST_TEX 指定可执行文件路径；上次探测: /home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex: ENOENT: no such file or directory, stat '/home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex'
+
+[4] 参考 mpkg 替换
+  ✘ 参考 mpkg 的 tex/着色器被替换，preview.gif 被补入
+      未找到可用的 rust-tex（Rust 纹理引擎是必需组件）：请先 cargo build --release --manifest-path rust/tex-cli/Cargo.toml，或用 WE_RUST_TEX 指定可执行文件路径；上次探测: /home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex: ENOENT: no such file or directory, stat '/home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex'
+  ✘ 参考 mpkg 的路径穿越条目被跳过，不写到目录外
+      未找到可用的 rust-tex（Rust 纹理引擎是必需组件）：请先 cargo build --release --manifest-path rust/tex-cli/Cargo.toml，或用 WE_RUST_TEX 指定可执行文件路径；上次探测: /home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex: ENOENT: no such file or directory, stat '/home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex'
+
+[5] 创意工坊页面解析
+  ✔ parseBrowseHtml 提取 id/标题/预览/总数
+  ✔ buildBrowseUrl 参数正确（标签过多时报错而不是放弃过滤）
+
+[6] 新版 SSR 页面
+  ✔ SSR 页面（loaderData 嵌套 JSON 字符串）解析
+
+[7] 1.3 检索与筛选
+  ✔ 官方已下线的「应用」类型被剔掉
+  - 跳过「筛选分组解析」：缺少本地抓包夹具 logs/debug/ws.html（不进仓库）
+  ✔ 筛选分组磁盘缓存：启动读盘，不依赖网络
+  ✔ 内置筛选快照：无盘缓存也能出分组
+  ✔ days：trend 必须带时间窗，「全部」按 365 发
+
+[8] 创意工坊登录态（账号范围）
+  ✔ 从 cookie 里解析 steamID64
+  ✔ 登录 cookie 排在 steamCookie 最前，可置空退回匿名
+  ✔ 缓存状态与账号一致性
+  ✔ 社区站登录态连接：代理选项必须用 SteamUser 认的 httpProxy 字段
+  ✔ 筛选分组：空组 = 不过滤
+  ✔ 筛选分组：组内多选展开成「或」
+  ✔ 筛选分组：组间是「与」（笛卡尔积）
+  ✔ 筛选分组：去重 / 去空格 / 剔除已下线标签
+  ✔ 筛选分组：组合过多退化为每组取第一个并保持组间「与」
+  ✔ 筛选分组：退化时年龄分级仍随每个组合生效
+  ✔ 筛选参数：parseFilterGroups 校验非法输入，不静默变无筛选
+  ✔ 安卓浏览缓存：默认筛选必须精确只有 Everyone，缓存键要带筛选条件
+
+[9] LZ4 块编解码
+  ✘ LZ4 往返：随机数据 + 可压缩数据 + 空串
+      未找到可用的 rust-tex（Rust 纹理引擎是必需组件）：请先 cargo build --release --manifest-path rust/tex-cli/Cargo.toml，或用 WE_RUST_TEX 指定可执行文件路径；上次探测: /home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex: ENOENT: no such file or directory, stat '/home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex'
+  ✘ LZ4 解压会拒绝损坏的 offset
+      The input did not match the regular expression /offset/. Input:
+
+"Error: 未找到可用的 rust-tex（Rust 纹理引擎是必需组件）：请先 cargo build --release --manifest-path rust/tex-cli/Cargo.toml，或用 WE_RUST_TEX 指定可执行文件路径；上次探测: /home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex: ENOENT: no such file or directory, stat '/home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex'"
+
+
+[10] DXT 解码
+  ✘ DXT1 纯色块 -> RGBA 精确还原
+      未找到可用的 rust-tex（Rust 纹理引擎是必需组件）：请先 cargo build --release --manifest-path rust/tex-cli/Cargo.toml，或用 WE_RUST_TEX 指定可执行文件路径；上次探测: /home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex: ENOENT: no such file or directory, stat '/home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex'
+  ✘ DXT3 alpha 按标准 S3TC 排布（nibble 4y+x，不是每行 1 字节）
+      未找到可用的 rust-tex（Rust 纹理引擎是必需组件）：请先 cargo build --release --manifest-path rust/tex-cli/Cargo.toml，或用 WE_RUST_TEX 指定可执行文件路径；上次探测: /home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex: ENOENT: no such file or directory, stat '/home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex'
+  ✘ DXT5 显式 alpha 端点与 3bit 索引
+      未找到可用的 rust-tex（Rust 纹理引擎是必需组件）：请先 cargo build --release --manifest-path rust/tex-cli/Cargo.toml，或用 WE_RUST_TEX 指定可执行文件路径；上次探测: /home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex: ENOENT: no such file or directory, stat '/home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex'
+
+[11] 纹理路由与转换（2.0）
+  ✘ DXT1 纹理会被转成移动端形态（RGBA8 + 单 mip）
+      未找到可用的 rust-tex（Rust 纹理引擎是必需组件）：请先 cargo build --release --manifest-path rust/tex-cli/Cargo.toml，或用 WE_RUST_TEX 指定可执行文件路径；上次探测: /home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex: ENOENT: no such file or directory, stat '/home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex'
+  ✔ 已是移动端形态的纹理原样保留（不重复压缩）
+  ✔ 超预算纹理保留原文件并给出理由
+  ✘ 画质档位只对彩色图降采样，数据图保持原尺寸
+      未找到可用的 rust-tex（Rust 纹理引擎是必需组件）：请先 cargo build --release --manifest-path rust/tex-cli/Cargo.toml，或用 WE_RUST_TEX 指定可执行文件路径；上次探测: /home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex: ENOENT: no such file or directory, stat '/home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex'
+  ✘ 直通图逻辑尺寸大于载荷时按载荷缩放，不再报“裁剪尺寸大于原图”
+      未找到可用的 rust-tex（Rust 纹理引擎是必需组件）：请先 cargo build --release --manifest-path rust/tex-cli/Cargo.toml，或用 WE_RUST_TEX 指定可执行文件路径；上次探测: /home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex: ENOENT: no such file or directory, stat '/home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex'
+  ✘ 同一目录里的纹理按整包统一倍率缩放（不会各缩各的）
+      16->8，倍率 0.5
+
+16 !== 8
+
+  ✘ 无名/非英文文件名的大图也按画质档位降采样（unknown 不再锁死原尺寸）
+      2048 的 unknown 彩图按 0.5 缩到 1024
+
+2048 !== 1024
+
+  ✔ semanticOf 识别数据图 / 彩色图 / 未知
+  ✘ 纹理目录转换：统计与告警自洽
+      Expected values to be strictly equal:
+
+0 !== 1
+
+
+[12] 转换计划与断点
+  ✔ buildPlan 记录资源清单，Checkpoint 能判重与落盘
+  ✔ 损坏的 checkpoint 按"无断点"处理而不是抛错
+
+[13] 流式容器读取
+  ✘ 容器目录表与按条目读取（流式路径）
+      未找到可用的 rust-tex（Rust 纹理引擎是必需组件）：请先 cargo build --release --manifest-path rust/tex-cli/Cargo.toml，或用 WE_RUST_TEX 指定可执行文件路径；上次探测: /home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex: ENOENT: no such file or directory, stat '/home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex'
+
+[14] 着色器结构性补丁
+  ✔ sample 变量只在代码区改名，注释里不动
+  ✔ 音频频谱打包下标被展开成一维索引
+  ✔ vec3 颜色累加器只在结构吻合时改写
+  ✔ xray 不再注入 g_PointerState（引擎自带，重复声明会编译失败）
+  ✔ 预处理条件里的多余分号被去掉
+  ✔ 频谱 uniform 整数组拷贝展开成逐元素循环
+  ✔ 频谱动态下标改写成循环取值（移动端 GLSL ES 只接受常量下标）
+  ✔ 常量下标 / 循环变量下标不动
+  ✔ 赋值语句里的动态下标也能改写（不是声明就不能丢初值）
+  ✔ 引擎注入的指针/视差 uniform 重复声明被去掉（互动效果的编译杀手）
+  ✔ CRLF 文件里的 `* 2.0 - 1` 也补成 1.0（行尾 \r 曾让改写静默失效）
+  ✔ 整数表达式塞进 float 变量时包一层 float()
+  ✔ int / float 混型运算给 int 那侧套 float()
+  ✔ 重复改写是幂等的（否则复检会把 float() 套两层变成 floatfloat）
+
+[15] 图层兼容（音频频谱 / 叠加层 / 互动）与音频剥离
+  ✔ 音频频谱层：shader 可移植时保留（不再直接删掉）
+  ✔ 音频频谱层：shader 改写后仍不可移植时才移除，并把子层重挂到祖父层
+  ✔ 双主题图层：由用户属性控制的 visible 保留原样，交给 WE 运行时切换
+  ✔ 叠加层：alpha 字符串归一为数字，孤儿父级断开
+  ✔ 双主题图层：由用户属性控制的 visible 保留原样，交给 WE 运行时切换
+  ✔ --drop-audio-layers 可强制移除音频频谱层
+  ✔ 有音频交互时保留音频，否则剥离
+  ✔ 音频交互写在 JSON 属性里也算（同样保留音频）
+  ✔ 音频交互只写在未被引用的着色器里也算（保留音频）；--drop-audio 例外
+  ✔ 默认剥离音频，preserveAudio 时保留
+
+[16] 下载中心：队列 / 并发 / 断点
+  ✔ dlhub：title 清理控制字符并限长，reference 只能指向 refs 下的 mpkg
+  ✔ src / tools 下的 JS 不能带 UTF-8 BOM（只有 .ps1 需要 BOM）
+  ✔ cachegc 的临时目录保留份数容得下 3 并发
+  ✔ 安卓 assets 里的 JS 必须与仓库源码一致（防止提交旧 zip）
+  ✔ ffmpeg 候选：只认自备新版与随 APK 的原生库
+  ✔ mpkg 体积上限：超 2 GiB 要在写容器前就拦住，并说清是哪条太大
+  ✔ 视频体积预算：按时长反算码率，保底不糊成一片
+  ✔ ffmpeg 探测：源码里不再有 which 兜底
+  ✔ ffmpeg 探测：PATH 上的 ffmpeg 不会被选中
+  ✔ ffmpeg 缺失时指向内置库与重装，不静默降级
+  ✔ 发版说明集中在 release-notes/，根目录不再散落
+  ✔ APK 文件名只锁前缀与后缀：三处模板 + CI 通配符消费必须一致
+  ✔ 更新包带 sha256：CI 产出旁路文件、服务端透传、客户端下载后比对
+  ✔ 更新包下载：节点持续过慢会自动换下一台，全部失败还能回退到最快慢节点
+  ✔ 本机 ping 的 nonce HMAC：没有正确 proof 不能当成 Node 已就绪
+  ✔ 本机服务身份与下载登录锁：Android/Node 两侧都走 challenge-HMAC
+  ✔ 任务级保活：只在下载/打包/检测活跃时持前台服务与唤醒锁，空闲释放
+  ✔ 脚本里不留开发机绝对路径：node / 工具链 / 调试脚本都自动探测
+  ✔ PowerShell 脚本必须带 UTF-8 BOM（否则 Windows PowerShell 5.1 会把中文注释解成乱码并报语法错）
+  ✘ 纹理断点续转：二次运行只按文件形态判断，零转换
+      首轮应转换两张
+
+0 !== 2
+
+  ✘ Rust LZ4 压缩走 stdin/stdout，结果可原样还原
+      Rust 引擎是必需组件
+  ✔ tex-batch 默认线程数按内存预算收窄（大图单线程）
+  ✔ texConvert 单张接口返回 verified 字段
+  ✔ tex-batch 并行与单线程产物一致
+  ✘ 目录批量转换（Rust 一个进程跑完整包）
+      Rust 引擎是必需组件
+  ✔ 日志脱敏：账号与 SteamID 只留可辨认前缀
+  [job d1] done：用时 0 s
+  [job d2] done：用时 0 s
+  [job d3] done：用时 0 s
+  [job d4] done：用时 0 s
+  [job d5] done：用时 0 s
+  ✔ 并发上限 3：第 4 条任务排队，前一条结束后自动补位
+  ✔ 续传校验走异步读盘：块连续 / sha 不符 / 跳过已校验块 都有结论
+  ✔ 异步解包期间事件循环仍然可用（raw 导出不再卡接口）
+  ✔ raw 导出解包不得占住主线程（静态守卫）
+  ✔ zip 打包透传原始字节总和，raw 导出不再重复扫盘
+  [job d1] done：用时 0 s
+  ✔ 进度：下载阶段按字节算百分比，速度/ETA 随之更新
+  [job d1] done：用时 1 s
+  ✔ 速率：按采样窗口算，字节回退时作废
+  [job d1] cancelled：用时 0 s，原因：任务已取消
+  ✔ 取消：排队的立即取消，运行中的在阶段边界停
+  [job d1] failed：用时 0 s，原因：网络断了
+  [job d1] done：用时 0 s
+  ✔ 失败后重试会重新排队
+  [job d1] done：用时 0 s
+  [job d2] done：用时 0 s
+  ✔ 队列落盘：重启后未完成任务重新排队、完成记录保留
+  [job d1] done：用时 0 s
+  [job d2] done：用时 0 s
+  [job d3] done：用时 0 s
+  [job d4] done：用时 0 s
+  [job d5] done：用时 0 s
+  [job d6] done：用时 0 s
+  [job d7] done：用时 0 s
+  [job d8] done：用时 0 s
+  [job d9] done：用时 0 s
+  [job d10] done：用时 0 s
+  [job d11] done：用时 0 s
+  [job d12] done：用时 0 s
+  [job d13] done：用时 0 s
+  [job d14] done：用时 0 s
+  [job d15] done：用时 0 s
+  [job d16] done：用时 0 s
+  [job d17] done：用时 0 s
+  [job d18] done：用时 0 s
+  [job d19] done：用时 0 s
+  [job d20] done：用时 0 s
+  [job d21] done：用时 0 s
+  [job d22] done：用时 0 s
+  [job d23] done：用时 0 s
+  [job d24] done：用时 0 s
+  [job d25] done：用时 0 s
+  [job d26] done：用时 0 s
+  [job d27] done：用时 0 s
+  ✔ 历史超过 20 条会裁剪，运行中也能 forget（先取消再删记录）
+  [job d1] cancelled：用时 0 s，原因：任务已取消
+  ✔ 暂停 / 继续：只在下载中生效，暂停可被取消打断
+  [job d1] done：用时 0 s
+  ✔ 暂停成功后结束：不能把「已暂停」留在 done 卡片上
+  [job d1] failed：用时 0 s，原因：网络断了
+  [job d1] done：用时 0 s
+  ✔ 暂停中失败 → 重试不应继承暂停（否则一进下载就卡住）
+  [job d1] cancelled：用时 0 s，原因：任务已取消
+  ✔ 移除运行中任务：立刻从列表消失，但记录等停下来才删；同条目重下会被拒
+  [job d1] cancelled：用时 0 s，原因：任务已取消
+  [job d3] done：用时 0 s
+  ✔ 同条目互斥：hidden 未停稳不能重试/重下，打包中也不能再开
+  ✔ HTTP 接口：创建 / 列表 / 取消 / 文件
+  ✔ fsutil：relPath 统一 POSIX，walkFiles 严格/吞错按需切换
+  ✔ 工坊文本清洗：先解实体再删标签，SSR/API 出口都清洗
+  ✔ securestore：读到旧明文顺手迁移成密文；代理解析不再带原始 URL
+  ✔ query 整数参数兜底；--ui-auth 读不到口令拒绝启动
+  ✔ HTTP 文件下载：支持 Range 断点续传，越界回 416，If-Range 不符回整份
+  ✔ 工坊详情：基础数据与详情页并行取，慢的一路不再叠加等待
+  ✔ HTTP 鉴权：hub 默认拒绝无口令请求，ping 放行，内部 hubJson 自动带头
+  ✔ ensureHub：已有 hub 时直接复用（不重复拉起进程）
+  ✘ 整条流水线：工坊目录 -> mpkg（async）
+      未找到可用的 rust-tex（Rust 纹理引擎是必需组件）：请先 cargo build --release --manifest-path rust/tex-cli/Cargo.toml，或用 WE_RUST_TEX 指定可执行文件路径；上次探测: /home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex: ENOENT: no such file or directory, stat '/home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex'
+  ✘ 存储预检：空间不足时给「要清多少」的提示，写盘满盘也给同样口径
+      未找到可用的 rust-tex（Rust 纹理引擎是必需组件）：请先 cargo build --release --manifest-path rust/tex-cli/Cargo.toml，或用 WE_RUST_TEX 指定可执行文件路径；上次探测: /home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex: ENOENT: no such file or directory, stat '/home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex'
+  ✘ 打包 worker：outDir 穿过 worker 并产出成品
+      未找到可用的 rust-tex（Rust 纹理引擎是必需组件）：请先 cargo build --release --manifest-path rust/tex-cli/Cargo.toml，或用 WE_RUST_TEX 指定可执行文件路径；上次探测: /home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex: ENOENT: no such file or directory, stat '/home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex'
+  ✘ 打包失败不能留下半截成品，也不能截断同名旧成品
+      未找到可用的 rust-tex（Rust 纹理引擎是必需组件）：请先 cargo build --release --manifest-path rust/tex-cli/Cargo.toml，或用 WE_RUST_TEX 指定可执行文件路径；上次探测: /home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex: ENOENT: no such file or directory, stat '/home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex'
+  ✘ 打包接入档位 / 计划 / 音频 / 视频 magic（2.0）
+      未找到可用的 rust-tex（Rust 纹理引擎是必需组件）：请先 cargo build --release --manifest-path rust/tex-cli/Cargo.toml，或用 WE_RUST_TEX 指定可执行文件路径；上次探测: /home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex: ENOENT: no such file or directory, stat '/home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex'
+  ✘ 打包各阶段会推进度事件（prepare → inspect → convert → shader → write → verify → done）
+      未找到可用的 rust-tex（Rust 纹理引擎是必需组件）：请先 cargo build --release --manifest-path rust/tex-cli/Cargo.toml，或用 WE_RUST_TEX 指定可执行文件路径；上次探测: /home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex: ENOENT: no such file or directory, stat '/home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex'
+  ✘ 未知容器输入会报错
+      The input did not match the regular expression /magic|长度/. Input:
+
+"Error: 未找到可用的 rust-tex（Rust 纹理引擎是必需组件）：请先 cargo build --release --manifest-path rust/tex-cli/Cargo.toml，或用 WE_RUST_TEX 指定可执行文件路径；上次探测: /home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex: ENOENT: no such file or directory, stat '/home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex'"
+
+
+[17] CDN 节点分类 / 排序 / 失败换点
+  ✔ 主机名分类：阿里、Edgenext、Akamai、Fastly、就近集群
+  ✔ 国内客户端的地域优先级：国内 > 港台 > 日新韩 > 远端
+  ✔ 排序：同 tier 比延迟，慢太多会被更近的节点压过，失败垫底
+  ✔ 分流策略：Steam 元信息优先代理，资源 CDN 直连优先，本机强制直连
+  ✔ 网络指纹：相同网络匹配，排序文件不保存代理原文
+  ✔ 排序缓存按网络分槽：切换网络时只读当前网络槽，不误用别的网络
+  ✔ 失败换点：按排序依次换，全部失败后自动重置再来一轮
+  ✔ 切换网络后 picker 可按新排序重排，并给之前失败的节点一次机会
+  ✔ CDN 守卫不会在 keep-alive 的 socket 上累积 data 监听器
+
+[17b] 下载引擎：只剩纯 JS（SteamCMD 已移除）
+  ✔ 密码登录二次确认：从 validActions 区分设备确认与邮箱确认
+  ✔ 密码登录：真实 steam-session 形态的 validActions 应带出 needCode/codeType
+  ✔ 人机验证错误识别：EResult 101 / NeedCaptcha
+  ✔ 扫码登录：session 自身 timeout 与主动取消应立即结束等待并取消轮询
+  ✔ 扫码登录：createQrSession 把 loginTimeout 从默认 30 秒放宽到 3 分钟
+  ✔ 连接 Steam：超时默认 15 秒，可覆盖且越界回退（beta.5 起从 10 秒放宽）
+  ✔ 连接 Steam：超时/握手失败后，就地 logOff 并挡住后续 error
+  ✔ CM 443 优先：列表里有 :443 的 websocket 节点才打开 webCompatibilityMode
+  ⚠ 分块取数：未接管（client 上没有 downloadChunk，仍走 steam-user 的实现）
+  ✔ CM 443 优先：443 阶段超时后自动退回全部节点
+  ✔ CM 443 优先：两段都超时，报错仍是总超时（3 s）
+  ✔ CM 443 探测：并发测、去重、首个可达即返回，其余端点算不可达
+(node:2406) [DEP0123] DeprecationWarning: Setting the TLS ServerName to an IP address is not permitted by RFC 6066. This will be ignored in a future version.
+(Use `node --trace-deprecation ...` to show where the warning was created)
+  ✔ CM 443 探测：单个 TLS 探测超时能自己收住，不会卡死
+  ✔ CM 443 探测：配了 HTTP 代理时经代理走 CONNECT，测不通也能限时返回
+  ⚠ 分块取数：未接管（client 上没有 downloadChunk，仍走 steam-user 的实现）
+  ✔ CM 443 探测：可达节点留用、不可达拉黑、按实测延迟放宽握手超时
+  ⚠ 分块取数：未接管（client 上没有 downloadChunk，仍走 steam-user 的实现）
+  ✔ CM 443 探测：全部不可达时复用已取回的客户端与列表，不新建连接/不拉黑 443
+  ✔ 连接 Steam：认证/顶号类错误立刻失败，不换端口重试
+  ✔ steam-user 内部选点/缓存结构自检：升级依赖后私有键变化要立刻报错
+  ⚠ 分块取数：未接管（client 上没有 downloadChunk，仍走 steam-user 的实现）
+  ✔ CM 443 探测：配了 HTTP 代理也要探测（经代理，不能跳过）
+  ⚠ 分块取数：未接管（client 上没有 downloadChunk，仍走 steam-user 的实现）
+  ✔ CM 443 探测：logOn 重建缓存后，_doConnection 前补回 DQ 黑名单与 CM 列表缓存；重试仍钉在可达节点
+  ✔ 登录锁：持有者进程已死或空锁时立刻清掉旧锁，且不碰真实缓存目录
+  ✔ CM 443 阶段用满预算后不再白跑回退阶段（总耗时不超过总超时）
+  ✔ 连接超时文案：整秒报「10 s」，非整秒保留毫秒（与发版说明对齐）
+  ✔ activeEngine 固定 steamjs，旧的 WE_MPKG_ENGINE=steamcmd 不再生效
+
+[18] 视频纹理识别 / 重封装
+  ✔ 视频纹理不交给 rust 批处理（否则整段码流会被当裸像素）
+  ✔ 4K 视频纹理：1080p 档需要转码，2160p 档原样保留（不是 raw 像素）
+  ✔ 视频目标尺寸按档位（1080p/1440p/2160p）定上限，不再被固定 1920 压死
+  ✔ 码率跟随输出分辨率：1080p→8M、1440p→14M、2160p→24M
+  ✔ 视频档位优先级：显式指定 > 屏幕推荐 > high
+  ✔ 按屏幕最长边推荐档位
+  ✔ 临时根目录：候选不可写时回退到工程内可写目录
+  ✔ 均衡/流畅档位会缩视频纹理，原始档位保持字节不变
+  ✔ 1080p 视频纹理原样保留，不改写任何字节
+  ✔ 视频载荷体检：认出 H.264 / AV1 / 被截断
+  ✔ MP4 载荷被写成裸 RGBA（flags 缺 IsVideoTexture）时只补头，码流一个字节不动
+  ✔ AV1 与被截断的视频纹理不再原样保留
+  ✔ 视频纹理重封装后能被解析回同一个 MP4 载荷
+  ✘ 普通像素纹理转换后必须清掉 IsVideoTexture 位（否则手机端按视频纹理找流，整块黑）
+      未找到可用的 rust-tex（Rust 纹理引擎是必需组件）：请先 cargo build --release --manifest-path rust/tex-cli/Cargo.toml，或用 WE_RUST_TEX 指定可执行文件路径；上次探测: /home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex: ENOENT: no such file or directory, stat '/home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex'
+
+[19] 桌面下载中心：保存 .mpkg 的链接
+
+[20] 代理设置 / 错误人话
+  ✔ 代理字符串规范化：补 scheme、拒绝 socks
+  ✔ net.js 导出 testProxy，且不再导出写死的 PROXY
+  ✔ EResult 15/85/88 映射成人话
+  ✔ 安卓系统代理：net.json 解析只认 http，PAC/空值退回直连
+  ✔ 代理读取走 config 导出的函数，不再调用 config.config.effectiveProxy
+  ✔ Android 原生库必须解压到 nativeLibraryDir（rust-tex 是可执行文件）
+  ✔ 安卓外壳把系统代理/VPN 状态写给 Node
+
+[21] 凭据加密
+  ✔ securestore 写入后文件不含明文，读回来一致
+
+[22] P1：批量下载 / 兼容性报告 / 设备推荐 / 自动更新 / CI
+  ✔ 兼容性报告：application 判 bad，空 scene 判 warn
+  ✔ 兼容性报告：自称 scene 但 file 是 .exe 的条目按 application 判 bad
+  ✔ 音频剥离：project.json 的 supportsaudioprocessing 与文本扫描取并集
+  ✔ 兼容性报告：按官方文档标注手机端画质差异（HDR bloom / 阴影 / 体积光）
+  ✔ 兼容性报告：坏掉的 .tex 要报出文件名，不能只给个数
+  ✔ 兼容性报告：video 类型没有 .tex 属正常，不该报「没找到纹理」
+  ✔ 版本比较与更新检查（离线只验比较逻辑）
+  ✔ rust-tex 异步调用的失败原因：maxBuffer 不能误报成超时
+  ✔ releases/latest 页面解析：非版本 tag 要挡住
+  ✔ releases.atom 解析：只认本仓库 ID、版本 tag 且链接落回本仓库发布页
+  ✔ 更新通道：beta 包选稳定通道只查正式版，不检测/不串用 beta 更新
+  ✔ 更新检查：latest 指向预编译库时不能推出假版本，两条通道都要给出原因
+  ✔ 地域探测只走 https，不再把出口 IP 明文发给第三方
+  ✔ 地域探测只保留 countryCode，没人读的字段不再进 geo
+  ✔ GitHub 加速地址：默认模板、自定义与候选顺序
+  ✔ 更新检查：直连慢时并行镜像兜底，直连快或早失败时不空等
+  ✔ net.getText 默认不带 Cookie，跨域重定向会剥离 Cookie
+  ✔ net.request 的 maxBytes 会在探测时截断响应体
+  ✔ update.probeApk：HEAD 被拒时会回退到 1 字节 Range 探测
+  ✔ 并发的 getManifestFrom 不会污染共享 client 的节点选择
+  ✔ 分块断点按 offset 标识：相同 sha 的多块不会被误跳过
+  ✔ Steam manifest 使用 cb_original/sha_content 字段时也能下载校验
+  ✔ manifest 缺少逐块 cb_original 时按相邻 offset 推算最后一块
+  ✔ 旧的 sha 断点记录会被丢弃并按 offset 重下
+  ✔ 真实 40 位分块 sha 会在写入前校验，坏块不落盘
+  ✔ 伪造“全部 done”的断点不能绕过最终 SHA 校验
+  ✔ GitHub Actions 打 tag 自动构建 APK 并发布
+  ✔ 离线网页包：zip 写入器结构正确（可被系统解压）
+  ✔ 大目录走流式 store zip，且原子替换旧成品
+  ✘ 成品库：识别视频/场景/网页/原格式类型并关联工坊条目 ID
+      未找到可用的 rust-tex（Rust 纹理引擎是必需组件）：请先 cargo build --release --manifest-path rust/tex-cli/Cargo.toml，或用 WE_RUST_TEX 指定可执行文件路径；上次探测: /home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex: ENOENT: no such file or directory, stat '/home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex'
+  ✔ 成品库界面：所有类型都显示右上角徽标，点击标题可关联打开工坊详情
+  ✘ 离线网页包：注入 viewport / 触屏脚本 / manifest / sw，产出 zip
+      The expression evaluated to a falsy value:
+
+  assert.ok(fs.existsSync(path.join(out.dir, 'icon-192.png')))
+
+  ✔ 离线网页包：非 web 条目直接报错，不产出 zip
+  ✔ 原始资源：video 类型原样打成 zip（mp4 与 project.json 都在）
+  ✘ 原始资源：scene 类型先解包 scene.pkg 再打包
+      未找到可用的 rust-tex（Rust 纹理引擎是必需组件）：请先 cargo build --release --manifest-path rust/tex-cli/Cargo.toml，或用 WE_RUST_TEX 指定可执行文件路径；上次探测: /home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex: ENOENT: no such file or directory, stat '/home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex'
+  ✔ 原始资源：web 类型走离线网页包，并统一命名 _raw.zip
+  ✔ web 类型打包 mpkg 直接报错，不再转视频
+  ✔ 自称 scene 但 file 是 exe 的条目打 mpkg 直接报错
+
+[23] 安全：Host 白名单 / id 数字校验 / JSON Content-Type
+  ✔ Host 白名单：rebinding 域名一律拒，回环与 IP 字面量放行
+  ✔ 多版本并存：本地端口不写死，RS 版与主线错开
+  ✔ 条目 id 只接受纯数字，目录穿越写法抛 400
+  ✔ 写接口必须 application/json（text/plain 简单请求拦掉）
+  ✔ 回环判定：127/8、::1 的各种写法都认，局域网地址不认
+  ✔ 回环 host：只认完整 host，不能把 evil 域名当本机
+  ✔ warnOnce：同一类失败只报一次，且带错误摘要
+  ✔ http-util：正常请求体原样返回，超限回 413 且继续读完
+  ✔ http-util.json：已经发过响应头时只收尾，不再写第二份 JSON
+  ✔ 所有入口都接了 guard（server / dlhub / packjob / workshop / CLI / 前端）
+  ✔ 输出目录：拒绝缓存/系统目录，普通目录照常（SAF 自选不能被限制）
+  ✔ 工坊 504 超时要保留旧列表，客户端读超时不能先于服务端截止
+  ✔ atomic-file：成功覆盖，失败保留旧内容并清理 tmp
+  ✔ 设置写入失败：抛错，且不提前改内存配置
+
+[24] 健壮性收尾：SSE / 畸形 JSON / 绝对超时 / 缓存治理
+  ✔ SSE：下载中心主动推任务列表，不再靠轮询
+  ✔ 畸形 JSON 请求体返回 400，不是 500
+  ✔ 请求体超限回 413，响应只写一次、服务不被打死
+  ✔ net：服务端慢速滴漏数据也会被总超时打断
+  ✔ cachegc：临时目录 / 着色器缓存 / 续转计划 / 日志都会按策略限额
+  ✔ 安卓首启优化：node_modules 瘦身 + assets 单 zip + buildId 跳过解包
+  ✔ 依赖树：steam-appticket 的 protobufjs 被 override 到 7.x，不再嵌套 6.x
+  ✘ 导出原始资源：project.json 的 file 写成 scene.json 时，仍按目录里的 scene.pkg 导出
+      未找到可用的 rust-tex（Rust 纹理引擎是必需组件）：请先 cargo build --release --manifest-path rust/tex-cli/Cargo.toml，或用 WE_RUST_TEX 指定可执行文件路径；上次探测: /home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex: ENOENT: no such file or directory, stat '/home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex'
+  ✘ 纹理转换：像素行序保持原样，移动端形态不被二次编码
+      未找到可用的 rust-tex（Rust 纹理引擎是必需组件）：请先 cargo build --release --manifest-path rust/tex-cli/Cargo.toml，或用 WE_RUST_TEX 指定可执行文件路径；上次探测: /home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex: ENOENT: no such file or directory, stat '/home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex'
+  ✔ 筛选中英对照：官方中文页按 tag id 对齐生成译名，请求值仍是英文
+  ✘ 黄金样本集（阶段 0）：格式输出逐字节锁定（全部经 Rust 引擎）
+      Rust 引擎是必需组件：先 cargo build，或设置 WE_RUST_TEX
+  ✘ 纹理加速引擎状态：info() 给出引擎路径与计数（只有 Rust 一条路）
+      引擎是必需组件，info() 只应报告 Rust
+
+'JS' !== 'Rust'
+
+  ✘ Rust 纹理 CLI：探测候选含 .cache/toolchain，缺引擎时直接报错（没有 JS 回落）
+      当前环境应能探测到 rust-tex（先 cargo build 或设置 WE_RUST_TEX）
+  ✔ 黄金样本集标注来源并禁止重生成（防自证循环）
+  ✔ 手写解码器模糊自检：变异样本只报错，不 panic
+  ✔ 导入凭据解码：Base64 兼容与结构校验
+  ✔ saveToken replace：换账号不继承旧账号名
+
+[18] 容器自检：样本表必须与文件长度自洽
+  ✔ 正常 mp4（moov 在尾）：通过自检，并识别为非 faststart
+  ✔ 正常 mp4（moov 在头）：通过自检，faststart=true
+  ✔ 多个 mdat：chunk 分布在两个数据区也应通过自检
+  ✔ 分片 MP4（含 moof）：跳过自检，不判成容器损坏
+  ✔ stsc 第一条必须从 chunk 1 开始
+  ✔ 伪造 stsz 样本数（0x10000003）：被自检拦住，且给出具体数字
+  ✔ fixed stsz 的 200 万级样本数：走 coarse 放行，不逐样本扫描
+  ✔ fixed stsz 的样本数超过 coarse 硬上限：解析阶段拒绝
+  ✔ stsc 的超大 samplesPerChunk：解析阶段拒绝
+  ✔ chunk 偏移越出 mdat：被自检拦住
+  ✔ 缺 moov：判为不完整 mp4
+  ✔ box 长度越界：判为结构损坏，不抛异常
+  ✔ 非 mp4（webm 头）：跳过自检，不判死
+
+[19] 视频播放：条目更新作废旧副本、重排失败要有终态
+  ✔ 条目更新重建会话时，旧的 faststart 副本与版本标记一起删掉
+  ✔ 发现坏块后旧 faststart 副本和会话状态一起作废
+  ✔ Range 解析：多段取第一段、EOF 后一位夹到最后一个字节
+  ✔ 播放请求强制原始流：客户端初始/重试都带 raw=1，服务端会转发
+  ✔ prepare 被取消后 setupFromFile 不能再打开/泄漏 fd
+  ✔ 重排失败返回 failed 终态，客户端不必再等到超时
+  ✔ 完整缓存的 manifest 核对按 TTL 触发
+  ✔ 大文件未缓存完也立即判定为无法重排
+  ✔ 工坊列表单页请求带总超时，慢速滴漏不会拖到一分多钟
+  ✔ withDeadline：到点先回超时，底层晚失败也不会变成未处理异常
+  ✔ 下载缓存：完整标记 + 复用 + 清理
+  [job d1] done：用时 0 s
+  ✔ 移除任务卡片时清理下载缓存
+
+[20] 视频播放：后台补齐让路播放、取块退避与熔断
+  ✔ 单块失败退避：600ms 起翻倍，封顶 5s
+  ✔ 后台补齐令牌桶：先给一笔突发额度，用完要按 4MB/s 排队
+  ✔ 播放流还活着时不做整份预取，只排定时器；安静之后才把剩余块排上
+  ✔ 连续失败攒到阈值才熔断，成功后清零
+  ✔ 会话已关掉/已被替换时不再排后台补齐（定时器到点也不能复活）
+  ✔ 作废的会话不再发块（pump 直接返回）
+  ✔ 测速日志里的出口 IP 只保留前三段（诊断包会外发）
+  ✔ 播放会话到上限：只回收没在播的，正在播的一条都不动
+  ✔ 远程 manifest 的块大小要夹住：越界块丢弃、超限块夹到 8MB
+  ✔ 熔断期内取块直接快速失败，且不触发整条 Steam 重连
+  ✔ 取块调度：掉了头去要文件尾（moov 在尾部）不会被上一轮头部预读块饿死
+  ✔ 完整缓存整份校验真跑一遍：好块记账、坏块剔掉重下
+  ✔ 播放中不给 CDN 测速让路会卡画面：activeStreams 要能统计在途流
+  ✔ 完整缓存只整份验一次：验过的标记写进 meta，下次开播不再重算 sha
+  ⚠ 播放缓存元数据写入失败，断点信息可能丢失（ENOENT: no such file or directory, open '/home/runner/work/we-mpkg-rs/we-mpkg-rs/output/play/900001/meta.json.tmp'）
+  ✔ 分块取数：自己收包（预分配 Buffer、identity），不再走字符串+拼接
+  解码线程：2 条就绪（解密 / 解压 / sha1 都不在 Node 主线程上）
+  分块取数：已接管（自建收包，预分配 Buffer + 复用 zstd 解码器）；解码限速 900 ms/s（按约 52 ms/MB 折算上限约 17.3 MB/s，由解码线程并行解，settings.json 里 decodeBudgetMs: 0 可关掉）
+  ⚠ 自建取块失败（HTTP 403），已退回 steam-user 的实现；请把这条日志连同诊断包一起反馈
+  ✔ 分块取数：install 换掉 downloadChunk，出 4xx 自动退回原实现
+  ✔ 分块取数：同一 depot 的密钥只取一次（内存缓存）
+  ✔ 分块解码统计：按 MB 记账，超阈值落一行日志
+  ✔ 缓冲池容量：够 4 路并发周转（不能小到命中率归零）
+  ✔ 子进程 CPU：同步跑完的子进程也要记账（cutime，不依赖采样时机）
+  ✔ 子进程 CPU：能识别自己的子进程，别人的不算
+  ✔ TLS 套件偏好：ChaCha20 排第一，TLS1.2 等价套件也在列表里
+  ✔ AES-GCM 自检：能测出本机解密速度，且加解密可还原
+  ✔ 在途块全局封顶：多任务重叠时不会各自开满 4 路
+  ✔ 主线程分项：按 ms/MB 列开销，没采样的项不打印
+  LZMA 解码：lzma-wasm（wasm）就绪
+  ✔ VZip（LZMA）分块：自建解码器与 steam-user 的结果逐字节一致
+  ✔ VZip：无 ICU 的 Node（nodejs-mobile）上 wasm 仍能加载
+  ✔ 解码线程：解密+解压+sha1 整条链在线程里跑，结果与主线程一致
+  ✔ 解码线程：非 VZip 分块（ZIP）不能被误判成坏块，sha1 按解压后的明文算
+  ✔ VZstd：容器布局与官方实现一致，且能在线程里解到最终明文
+  ✔ 解码线程：能起、能解，结果与同步解逐字节一致
+  ✔ native 解码：主线程没加载过时，worker 不许抢先 dlopen（napi-rs 多 env 段错误防护）
+  ✔ 解码线程会把 tid 报上来：CPU 日志能把它标成 decode（与磁盘池区分）
+  ✔ 收包基准：独立线程连取两遍同一 URL，量出整块收包 CPU（连接复用）
+  ✔ 分块取数：连续取块复用同一条连接（不再每块握手一次）
+  ✔ 收包缓冲池：同尺寸复用、不放回超大块、命中率可统计
+  ✔ 解码限速：令牌桶按 CPU 记账，0 表示不限速
+  ✔ 解码限速：多路并发时总占空比受同一个预算约束
+  ✔ 解码限速：真实睡眠按预算兑现
+  ✔ 解码限速：等网络的墙钟不进 CPU 账（30 s 卡块不再罚睡）
+  ✔ 解码限速：并发等待按墙钟并集统计，跨窗口不重复记账
+  ✔ 解码限速：并发真实睡眠的重叠部分只记一次墙钟
+  ✔ 解码限速：让出超过半个窗口且窗口足够长时才自动放宽预算
+  ✔ 线程归因：启动时就有的线程记作 v8，新建的才算自己的线程
+  ✔ 后台重活闸门：同一时刻只跑一件，忙时让路而不是排队
+  ✔ 单调时钟：只增不减，且与墙钟基本对齐
+  解码线程：2 条就绪（解密 / 解压 / sha1 都不在 Node 主线程上）
+  解码线程：已补回 1 条（现有 2 条，第 1 次重建）
+  ✔ 解码线程崩溃后按退避自动补回（不永久降级）
+  ✔ 解码线程整体降级只通知一次，重复降级不重复回调
+  解码线程：2 条就绪（解密 / 解压 / sha1 都不在 Node 主线程上）
+  分块取数：已接管（自建收包，预分配 Buffer + 复用 zstd 解码器）；解码限速 1200 ms/s（按约 0 ms/MB 折算上限约 1200.0 MB/s，由解码线程并行解，settings.json 里 decodeBudgetMs: 0 可关掉）
+  ✔ 解码线程降级不覆盖 env 显式预算
+  ✔ 解码线程重建退避：5 s / 15 s / 45 s，之后不再重试
+  ✔ 线程 CPU 采样：能读到本进程的线程与名字
+  ✔ 出网地址族：默认只走 IPv4，WE_MPKG_IPV6=1 才放开双栈（VPN 的 IPv6 黑洞）
+  ✔ TLS 握手被断开：必须翻成「本地网络」的提示，而不是像 Steam 挂了
+  ✔ 卡顿归因：墙钟很长但没烧 CPU 的，必须报「进程被系统冻结」而不是主线程卡死
+  ✔ 播放 manifest 快照：同 manifestId 10 分钟内复用，换 id / 过期 / 超量都要失效
+  ✔ 直连取证：公网对端判直连、本机/局域网对端必须判「被中转」，且 IP 打码
+  ✔ 诊断开关：正式版默认全关，诊断模式/开发构建才开；env 可强制覆盖
+  ✔ TLS 错误分类：证书问题不能算「握手被断开」（否则会把人引到加速器/MTU 上）
+  ✘ MPKG 工具箱：预检、修复、提取、解包、替换重打包
+      工具箱测试需要 rust-tex 引擎
+  ✘ MPKG 工具箱：导入保留文件名并拒绝伪造/损坏的 .mpkg
+      未找到可用的 rust-tex（Rust 纹理引擎是必需组件）：请先 cargo build --release --manifest-path rust/tex-cli/Cargo.toml，或用 WE_RUST_TEX 指定可执行文件路径；上次探测: /home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex: ENOENT: no such file or directory, stat '/home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex'
+  ✔ 存储清理：统计缓存/旧成品/重复组，并只清理选定目标
+  ✔ 内存保护：低内存阈值判定与当前内存读数
+  ✔ 失败原因分类：常见报错映射到用户能看懂的标题与建议
+  ✔ 转码优化参数：CRF 随分辨率微调、默认保留音轨、单帧兜底静音
+
+  we-mpkg 已启动: http://localhost:0
+  node 冷启动: 18212ms（含 require 链与解包检查）
+  输出目录: /home/runner/work/we-mpkg-rs/we-mpkg-rs/output
+  （可用 WE_MPKG_PROXY / HTTPS_PROXY 指定代理）
+
+  ✔ HTTP：/api/ping 不需要口令，带 nonce 才回 HMAC 证明
+  ✔ HTTP：/api/activity 返回任务/测速/检查的活跃汇总
+  ✔ HTTP：autoResumeHub 走 warmHub 拉起下载中心（安卓恢复中断任务）
+  ✔ HTTP：开了本机鉴权后，其它接口没带口令一律 401
+  ✔ HTTP：所有 /api 路由都在口令与跨站守卫之内（路由表自动提取）
+  ✔ HTTP：Host 不是 localhost/IP 字面量时一律 403（DNS rebinding）
+  ✔ HTTP：带对口令（头或 query）能读设置
+  ✔ HTTP：设置 POST 任一字段非法时前面字段也不能生效
+  ✔ HTTP：跨站写请求 403（同机恶意网页不能关任务、改设置）
+  ✔ HTTP：写请求不是 application/json 时 415（简单请求不触发预检，只能靠服务端）
+  ✔ HTTP：请求体超过 2 MB 回 413，而不是把内存吃满
+  ✔ HTTP：非法 JSON 回 400，不是 500
+  ✔ HTTP：未知 /api 路径回 404 JSON，根路径提示界面已下线
+  ✔ HTTP：路径参数不当会拼进文件路径，必须被 guard 挡在 400
+  ✔ HTTP：/api/browse 缺失/非法筛选参数回 400，groups=[] 才是主动清空
+  ✔ HTTP：/api/jobs 校验 reference/title/preset/布尔字段，非法请求体 400
+  ✔ HTTP：任务动作只允许 POST，GET/查询接口不接受写方法
+  ✔ HTTP：/api/proxy/test 拒绝非 http 代理协议
+  ✔ HTTP：代理脱敏不回显密码，未编辑保存保留原认证，测试已保存代理带完整凭据
+  ✔ HTTP：批量删成品只认 outputDir 下的 .mpkg，越界与不存在走 207 分项报告
+  ✔ HTTP：验证码 + 二次确认组合，初始与提交验证码后都保留确认方式
+  ✔ HTTP：Steam 要求人机验证时返回 needCaptcha，不提示成密码错误
+  ✔ HTTP：重新生成/取消扫码登录会取消旧会话，旧会话完成不能覆盖新状态或写回 token
+  ⚠ 下载中心停止任务失败: connect ECONNREFUSED 127.0.0.1:3091
+  ✔ HTTP：退出登录会取消进行中的密码会话，旧会话 authenticated 不能写回 token
+  ⚠ 下载中心停止任务失败: connect ECONNREFUSED 127.0.0.1:3091
+  ✔ HTTP：新的密码登录取消旧会话，旧会话 timeout/error 不覆盖新登录状态
+  ✘ HTTP：成品库工具箱（预检/修复/提取/解包/替换/导入）与存储清理路由
+      未找到可用的 rust-tex（Rust 纹理引擎是必需组件）：请先 cargo build --release --manifest-path rust/tex-cli/Cargo.toml，或用 WE_RUST_TEX 指定可执行文件路径；上次探测: /home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex: ENOENT: no such file or directory, stat '/home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex'
+  ✘ HTTP：/api/outputs/import 支持桌面 pkg，校验后移入 local-import 并创建本机转换任务
+      未找到可用的 rust-tex（Rust 纹理引擎是必需组件）：请先 cargo build --release --manifest-path rust/tex-cli/Cargo.toml，或用 WE_RUST_TEX 指定可执行文件路径；上次探测: /home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex: ENOENT: no such file or directory, stat '/home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex'
+  ✔ crashguard：未处理的 rejection 只记录、不杀进程（libnode 一个进程只能起一次 node）
+  ✔ crashguard：未捕获异常先落盘并继续；一分钟内连抛三次判定崩溃环才退出
+  ✔ crashguard：__reset 后重新安装不会把同一个错误记两遍
+  ✔ android/*.java 里不能出现 Kotlin 专属的写法
+  ✔ 界面指纹：末位抖动不推 SSE，百分比/状态变了必须推
+  解码线程：2 条就绪（解密 / 解压 / sha1 都不在 Node 主线程上）
+  ✔ 解码线程直写磁盘：校验长度/sha 后自己写，明文不回主线程
+  ✔ 收包缓冲池：解码完密文缓冲会回池（否则每块都新分配 1 MB）
+  ✔ 解码缓冲池：连续多块复用同一块内存，内容逐字节一致
+  ✔ CPU 账单：主线程/平台线程分得清，窗口区间只算一遍
+  ✔ 任务汇总行：完成只报用时，失败必须带原因，冻结要写出来
+  ✔ 冻结记账：区间重叠求和、边界、乱序、无效区间
+  ✔ 冻结记账：迟到窗口的判定（抖动不算、真卡不算、冻结才算）
+  ✔ 冻结记账：install 幂等、frozenBetween 只算区间内、__reset 清零
+  ✔ 后台闸门：一次只放行一件、FIFO、出错不影响后续、卡死会被强制放行
+  ✔ Range 解析：表驱动覆盖两套档位的全部边界
+警告: v99.0.0 本地还不存在，按「打 tag 前预检」处理（只校验版本号）
+警告: package.json 是 3.2.27，本次发 v99.0.0（流水线会回写，仅提示）
+  ✔ 发版纪律脚本：格式错要失败，新版本号要放行
+  ✔ Memo：TTL 内命中、同 key 单飞只发一次、过期先给旧值再后台刷新
+  ✔ Memo：delete 能摘掉不值得缓存的结果
+  ✔ Memo：失败不写缓存，下一次还能重试；LRU 上限会淘汰最旧的
+  ✔ 浏览缓存 key：换账号后登录指纹变化，不能复用上一个号的结果
+  LZMA 解码：lzma-wasm（wasm）就绪
+  ⚠ lzma-wasm 解压失败，本块改用内置 JS 解码器（Decompression read failed: dist overflow）
+  ✔ fuzz：VZip / VZstd 解析器在随机变异下只许「解开或报错」，不许挂死
+  ✔ 线程取块：一条线程自己收包 / 解密 / 解压 / 校验 / 按偏移落盘，明文不回主线程
+  ✔ 线程取块：fetchAndDecode 默认就走线程收包（主线程收包一次都不该被调用）
+  ⚠ 线程取块失败，本块改在主线程收（connect ECONNREFUSED 127.0.0.1:1）
+  ✔ 线程取块：连不上节点时自动退回主线程收包，这块照样能下下来
+  ✔ 线程取块：sha 不符判坏块且一个字节都不写
+  ✔ 线程取块：不认识的容器不算坏块，交给主线程按原路径解
+  ✔ 线程取块：并发的块不走单任务队列（网络等待期间线程还能接下一块）
+  ✔ 日志脱敏：Node 侧打印 accountName 必须走 logsafe.account
+  ✔ 隐私：仓库与 assets 包内不得出现个人信息或凭据
+  ✔ 分块解密：与 steam-crypto 等价；坏密文只报坏块，不会打死解码线程
+  ✔ 分块解密：native 与 JS 回退结果一致，分路计数可对账
+  ✔ 原子写：异步版与串行写入器各自落到自己的文件（多 hub 不串写）
+  ✔ 原子写：更早发出的异步写不会盖掉更新的同步写
+  ✔ 原子写：同一毫秒并发写同一文件，临时文件不互相截断
+  ✔ manifest 缓存对播放可见：下完再点播放不必再走一次网络请求
+  ✔ 日志采集开关：关掉后普通日志整条丢弃，错误与崩溃照旧落盘
+  ✔ ping-auth：下载中心 proof 使用派生密钥，主服务 proof 不能冒充 hub
+  ✔ errors：InvalidPassword 映射到账号或密码错误，不提示 Steam Guard
+  ✔ atomic-file：原子写保留旧文件语义，独占创建不覆盖胜者
+  ✔ active-marker / cachegc：跨进程心跳保护长任务，过期心跳仍可回收
+[dlhub] 下载中心监听失败: EADDRINUSE
+  ✔ dlhub：ping 校验派生 proof，伪造/占端口的假 hub 被拒
+  ✔ packjob：共享连接建立途中被重置会丢弃旧连接并重试；条件重置不误伤新连接
+  ✔ videoplay：prewarm 首次重连要按传入 client 重置共享连接，不因 s.client 未赋值而空转
+  ✔ videoplay：关闭会话会叫醒等待中的分块任务，且不再打开句柄/写盘/改统计
+  ✔ VZstd：native 返回长度不符直接报错，不污染复用缓冲
+  ✔ CI：发版工作流手动触发必须带 tag 且不能取消正在上传的发布
+  ✔ 账号代次：退出/换号后旧连接的 refreshToken 不能写回凭据，clear 后旧代次 saveToken 丢弃
+  ✔ 社区站 cookie：退出/换号后旧刷新不写缓存不返回，旧刷新收尾前新代次不并发建连接
+  ✔ 社区站 cookie：等跨进程登录锁期间退出，拿到锁后也不能继续旧账号刷新
+  ✔ 工坊登录态：等待 cookie 期间 resetWebLogin 后旧 cookie 不能装到新会话
+  [job d1] failed：用时 0 s，原因：账号已切换，下载已停止
+  [job d2] failed：用时 0 s，原因：退出登录
+  ✔ dlhub：账号切换立即中止 queued/downloading 并标可重试失败，旧 runner 退出前禁止同条目并发重试
+  [job d1] failed：用时 0 s，原因：HTTP 测试换号
+  ✔ dlhub HTTP：account-abort 中止任务并关闭播放会话；play/cache 拒绝数组请求体
+  ✔ 本机 JSON 鉴权：客户端只走 X-Wempkg-Ui 且普通请求不把 token 拼进 URL，非 2xx 有统一错误校验
+  ✔ 输出目录：父级是软链指向 .cache 时，即使目标子目录尚未创建也必须拒绝，且先校验后创建
+
+[25] 附近分享：配对二维码 / 已配对列表 / 配对后直传 / 断点与校验
+  ✔ 附近分享：配对二维码协议、文件名清理与私网地址校验
+  📡 附近分享已停止：接收端已完成接收
+  📡 附近分享已停止：接收端已完成接收
+  📡 附近分享已停止：接收端已完成接收
+  📡 配对服务已停止：测试结束
+  📡 配对服务已停止：清理
+  ✔ 附近分享：扫码配对写入已配对列表、配对后发送、校验/入库/去重、凭据与指纹拒绝
+  📡 附近分享已停止：测试结束
+  📡 配对服务已停止：清理
+  ✔ 附近分享：一次扫码双向配对、反向发送、双向解除与旧版单向兼容
+  ✔ 成品文件名：按 UTF-8 字节截断，超长中文标题仍可落盘
+  [job d1] done：用时 0 s
+  [job d2] done：用时 0 s
+  ✔ 本机导入任务：只接受导入目录的 .pkg，不参与账号中止，重载后仍可重试
+  [job d1] done：用时 0 s
+  ✔ 本机导入任务：成品产出后到达的取消请求按完成处理
+  ✘ 本机导入转换：解包桌面 pkg → 走转换管线输出 mpkg，同名自动编号并清理临时文件
+      未找到可用的 rust-tex（Rust 纹理引擎是必需组件）：请先 cargo build --release --manifest-path rust/tex-cli/Cargo.toml，或用 WE_RUST_TEX 指定可执行文件路径；上次探测: /home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex: ENOENT: no such file or directory, stat '/home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex'
+  ✘ 文件名工具：按 UTF-8 字节截断并保留扩展名，长中文成品名不超系统上限
+      未找到可用的 rust-tex（Rust 纹理引擎是必需组件）：请先 cargo build --release --manifest-path rust/tex-cli/Cargo.toml，或用 WE_RUST_TEX 指定可执行文件路径；上次探测: /home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex: ENOENT: no such file or directory, stat '/home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex'
+  ✔ pinned HTTPS：响应体读取有总超时，首包后停住也能结束
+  已清理残留临时文件: /tmp/wempkg-test-stale-output-temps-1798273786740-e4zqz/.mpkgtool-repair-1-2-abcdef.tmp
+  已清理残留临时文件: /tmp/wempkg-test-stale-output-temps-1798273786740-e4zqz/.recv-abc123.tmp
+  已清理残留临时文件: /tmp/wempkg-test-stale-output-temps-1798273786740-e4zqz/成品.mpkg.tmp-123-456789-abcd1234
+  ✔ 成品目录：启动清理只删过期临时文件，不碰正常成品和新临时文件
+  ✔ 桌面 pkg 导入：preset / videoPreset / videoMagic 非法值校验
+
+结果: 389 通过 / 48 失败 / 1 跳过
+
+失败: 打包 -> 目录表 -> 解包 往返一致（含中文路径）
+Error: 未找到可用的 rust-tex（Rust 纹理引擎是必需组件）：请先 cargo build --release --manifest-path rust/tex-cli/Cargo.toml，或用 WE_RUST_TEX 指定可执行文件路径；上次探测: /home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex: ENOENT: no such file or directory, stat '/home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex'
+    at requireEngine (/home/runner/work/we-mpkg-rs/we-mpkg-rs/src/rusttex.js:195:11)
+    at Object.pkgPack (/home/runner/work/we-mpkg-rs/we-mpkg-rs/src/rusttex.js:365:15)
+    at buildPkgFile (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:112:29)
+    at /home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:155:16
+    at test (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:49:5)
+    at Object.<anonymous> (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:148:1)
+    at Module._compile (node:internal/modules/cjs/loader:1941:14)
+    at Object..js (node:internal/modules/cjs/loader:2072:10)
+    at Module.load (node:internal/modules/cjs/loader:1663:32)
+    at Module._load (node:internal/modules/cjs/loader:1453:12)
+
+失败: offset/length 指向正确数据
+Error: 未找到可用的 rust-tex（Rust 纹理引擎是必需组件）：请先 cargo build --release --manifest-path rust/tex-cli/Cargo.toml，或用 WE_RUST_TEX 指定可执行文件路径；上次探测: /home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex: ENOENT: no such file or directory, stat '/home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex'
+    at requireEngine (/home/runner/work/we-mpkg-rs/we-mpkg-rs/src/rusttex.js:195:11)
+    at Object.pkgPack (/home/runner/work/we-mpkg-rs/we-mpkg-rs/src/rusttex.js:365:15)
+    at buildPkgFile (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:112:29)
+    at /home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:168:16
+    at test (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:49:5)
+    at Object.<anonymous> (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:166:1)
+    at Module._compile (node:internal/modules/cjs/loader:1941:14)
+    at Object..js (node:internal/modules/cjs/loader:2072:10)
+    at Module.load (node:internal/modules/cjs/loader:1663:32)
+    at Module._load (node:internal/modules/cjs/loader:1453:12)
+
+失败: 非法 magic 会被拒绝
+AssertionError [ERR_ASSERTION]: The input did not match the regular expression /magic/. Input:
+
+"Error: 未找到可用的 rust-tex（Rust 纹理引擎是必需组件）：请先 cargo build --release --manifest-path rust/tex-cli/Cargo.toml，或用 WE_RUST_TEX 指定可执行文件路径；上次探测: /home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex: ENOENT: no such file or directory, stat '/home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex'"
+
+    at /home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:184:10
+    at test (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:49:5)
+    at Object.<anonymous> (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:178:1)
+    at Module._compile (node:internal/modules/cjs/loader:1941:14)
+    at Object..js (node:internal/modules/cjs/loader:2072:10)
+    at Module.load (node:internal/modules/cjs/loader:1663:32)
+    at Module._load (node:internal/modules/cjs/loader:1453:12)
+    at wrapModuleLoad (node:internal/modules/cjs/loader:261:19)
+    at Module.executeUserEntryPoint [as runMain] (node:internal/modules/run_main:154:5)
+    at node:internal/main/run_main_module:33:47
+
+失败: Rust pkg-pack 与冻结的容器基准逐字节一致
+AssertionError [ERR_ASSERTION]: 容器测试需要 rust-tex 引擎
+    at /home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:189:10
+    at test (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:49:5)
+    at Object.<anonymous> (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:187:1)
+    at Module._compile (node:internal/modules/cjs/loader:1941:14)
+    at Object..js (node:internal/modules/cjs/loader:2072:10)
+    at Module.load (node:internal/modules/cjs/loader:1663:32)
+    at Module._load (node:internal/modules/cjs/loader:1453:12)
+    at wrapModuleLoad (node:internal/modules/cjs/loader:261:19)
+    at Module.executeUserEntryPoint [as runMain] (node:internal/modules/run_main:154:5)
+    at node:internal/main/run_main_module:33:47
+
+失败: Rust pkg-list 与冻结的目录表一致
+Error: 未找到可用的 rust-tex（Rust 纹理引擎是必需组件）：请先 cargo build --release --manifest-path rust/tex-cli/Cargo.toml，或用 WE_RUST_TEX 指定可执行文件路径；上次探测: /home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex: ENOENT: no such file or directory, stat '/home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex'
+    at requireEngine (/home/runner/work/we-mpkg-rs/we-mpkg-rs/src/rusttex.js:195:11)
+    at Object.pkgList (/home/runner/work/we-mpkg-rs/we-mpkg-rs/src/rusttex.js:347:15)
+    at /home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:204:19
+    at test (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:49:5)
+    at Object.<anonymous> (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:200:1)
+    at Module._compile (node:internal/modules/cjs/loader:1941:14)
+    at Object..js (node:internal/modules/cjs/loader:2072:10)
+    at Module.load (node:internal/modules/cjs/loader:1663:32)
+    at Module._load (node:internal/modules/cjs/loader:1453:12)
+    at wrapModuleLoad (node:internal/modules/cjs/loader:261:19)
+
+失败: Rust pkg-convert 逐条与 JS convertTexBuffer 一致，magic 换成手机版
+Error: 未找到可用的 rust-tex（Rust 纹理引擎是必需组件）：请先 cargo build --release --manifest-path rust/tex-cli/Cargo.toml，或用 WE_RUST_TEX 指定可执行文件路径；上次探测: /home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex: ENOENT: no such file or directory, stat '/home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex'
+    at requireEngine (/home/runner/work/we-mpkg-rs/we-mpkg-rs/src/rusttex.js:195:11)
+    at Object.pkgPack (/home/runner/work/we-mpkg-rs/we-mpkg-rs/src/rusttex.js:365:15)
+    at buildPkgFile (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:112:29)
+    at /home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:221:18
+    at test (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:49:5)
+    at Object.<anonymous> (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:213:1)
+    at Module._compile (node:internal/modules/cjs/loader:1941:14)
+    at Object..js (node:internal/modules/cjs/loader:2072:10)
+    at Module.load (node:internal/modules/cjs/loader:1663:32)
+    at Module._load (node:internal/modules/cjs/loader:1453:12)
+
+失败: Rust pkg-extract 拒绝路径穿越
+AssertionError [ERR_ASSERTION]: The input did not match the regular expression /不安全|逃逸/. Input:
+
+"Error: 未找到可用的 rust-tex（Rust 纹理引擎是必需组件）：请先 cargo build --release --manifest-path rust/tex-cli/Cargo.toml，或用 WE_RUST_TEX 指定可执行文件路径；上次探测: /home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex: ENOENT: no such file or directory, stat '/home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex'"
+
+    at /home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:259:10
+    at test (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:49:5)
+    at Object.<anonymous> (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:254:1)
+    at Module._compile (node:internal/modules/cjs/loader:1941:14)
+    at Object..js (node:internal/modules/cjs/loader:2072:10)
+    at Module.load (node:internal/modules/cjs/loader:1663:32)
+    at Module._load (node:internal/modules/cjs/loader:1453:12)
+    at wrapModuleLoad (node:internal/modules/cjs/loader:261:19)
+    at Module.executeUserEntryPoint [as runMain] (node:internal/modules/run_main:154:5)
+    at node:internal/main/run_main_module:33:47
+
+失败: extractPkg 写出全部条目
+Error: 未找到可用的 rust-tex（Rust 纹理引擎是必需组件）：请先 cargo build --release --manifest-path rust/tex-cli/Cargo.toml，或用 WE_RUST_TEX 指定可执行文件路径；上次探测: /home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex: ENOENT: no such file or directory, stat '/home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex'
+    at requireEngine (/home/runner/work/we-mpkg-rs/we-mpkg-rs/src/rusttex.js:195:11)
+    at Object.pkgPack (/home/runner/work/we-mpkg-rs/we-mpkg-rs/src/rusttex.js:365:15)
+    at buildPkgFile (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:112:29)
+    at makeScenePkg (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:117:26)
+    at /home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:281:29
+    at test (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:49:5)
+    at Object.<anonymous> (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:278:1)
+    at Module._compile (node:internal/modules/cjs/loader:1941:14)
+    at Object..js (node:internal/modules/cjs/loader:2072:10)
+    at Module.load (node:internal/modules/cjs/loader:1663:32)
+
+失败: packDirToBuffer 把 project.json 放在最前
+Error: 未找到可用的 rust-tex（Rust 纹理引擎是必需组件）：请先 cargo build --release --manifest-path rust/tex-cli/Cargo.toml，或用 WE_RUST_TEX 指定可执行文件路径；上次探测: /home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex: ENOENT: no such file or directory, stat '/home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex'
+    at requireEngine (/home/runner/work/we-mpkg-rs/we-mpkg-rs/src/rusttex.js:195:11)
+    at Object.pkgPack (/home/runner/work/we-mpkg-rs/we-mpkg-rs/src/rusttex.js:365:15)
+    at /home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:305:41
+    at test (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:49:5)
+    at Object.<anonymous> (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:299:1)
+    at Module._compile (node:internal/modules/cjs/loader:1941:14)
+    at Object..js (node:internal/modules/cjs/loader:2072:10)
+    at Module.load (node:internal/modules/cjs/loader:1663:32)
+    at Module._load (node:internal/modules/cjs/loader:1453:12)
+    at wrapModuleLoad (node:internal/modules/cjs/loader:261:19)
+
+失败: 参考 mpkg 的 tex/着色器被替换，preview.gif 被补入
+Error: 未找到可用的 rust-tex（Rust 纹理引擎是必需组件）：请先 cargo build --release --manifest-path rust/tex-cli/Cargo.toml，或用 WE_RUST_TEX 指定可执行文件路径；上次探测: /home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex: ENOENT: no such file or directory, stat '/home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex'
+    at requireEngine (/home/runner/work/we-mpkg-rs/we-mpkg-rs/src/rusttex.js:195:11)
+    at Object.pkgPack (/home/runner/work/we-mpkg-rs/we-mpkg-rs/src/rusttex.js:365:15)
+    at buildPkgFile (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:112:29)
+    at makeScenePkg (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:117:26)
+    at makeItemDir (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:135:49)
+    at /home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:313:19
+    at test (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:49:5)
+    at Object.<anonymous> (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:312:1)
+    at Module._compile (node:internal/modules/cjs/loader:1941:14)
+    at Object..js (node:internal/modules/cjs/loader:2072:10)
+
+失败: 参考 mpkg 的路径穿越条目被跳过，不写到目录外
+Error: 未找到可用的 rust-tex（Rust 纹理引擎是必需组件）：请先 cargo build --release --manifest-path rust/tex-cli/Cargo.toml，或用 WE_RUST_TEX 指定可执行文件路径；上次探测: /home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex: ENOENT: no such file or directory, stat '/home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex'
+    at requireEngine (/home/runner/work/we-mpkg-rs/we-mpkg-rs/src/rusttex.js:195:11)
+    at Object.pkgPack (/home/runner/work/we-mpkg-rs/we-mpkg-rs/src/rusttex.js:365:15)
+    at buildPkgFile (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:112:29)
+    at makeScenePkg (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:117:26)
+    at makeItemDir (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:135:49)
+    at /home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:331:19
+    at test (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:49:5)
+    at Object.<anonymous> (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:330:1)
+    at Module._compile (node:internal/modules/cjs/loader:1941:14)
+    at Object..js (node:internal/modules/cjs/loader:2072:10)
+
+失败: LZ4 往返：随机数据 + 可压缩数据 + 空串
+Error: 未找到可用的 rust-tex（Rust 纹理引擎是必需组件）：请先 cargo build --release --manifest-path rust/tex-cli/Cargo.toml，或用 WE_RUST_TEX 指定可执行文件路径；上次探测: /home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex: ENOENT: no such file or directory, stat '/home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex'
+    at requireEngine (/home/runner/work/we-mpkg-rs/we-mpkg-rs/src/rusttex.js:195:11)
+    at Object.lz4Compress (/home/runner/work/we-mpkg-rs/we-mpkg-rs/src/rusttex.js:521:15)
+    at Object.compress (/home/runner/work/we-mpkg-rs/we-mpkg-rs/src/lz4.js:16:18)
+    at /home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:633:19
+    at test (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:49:5)
+    at Object.<anonymous> (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:627:1)
+    at Module._compile (node:internal/modules/cjs/loader:1941:14)
+    at Object..js (node:internal/modules/cjs/loader:2072:10)
+    at Module.load (node:internal/modules/cjs/loader:1663:32)
+    at Module._load (node:internal/modules/cjs/loader:1453:12)
+
+失败: LZ4 解压会拒绝损坏的 offset
+AssertionError [ERR_ASSERTION]: The input did not match the regular expression /offset/. Input:
+
+"Error: 未找到可用的 rust-tex（Rust 纹理引擎是必需组件）：请先 cargo build --release --manifest-path rust/tex-cli/Cargo.toml，或用 WE_RUST_TEX 指定可执行文件路径；上次探测: /home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex: ENOENT: no such file or directory, stat '/home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex'"
+
+    at /home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:646:10
+    at test (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:49:5)
+    at Object.<anonymous> (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:642:1)
+    at Module._compile (node:internal/modules/cjs/loader:1941:14)
+    at Object..js (node:internal/modules/cjs/loader:2072:10)
+    at Module.load (node:internal/modules/cjs/loader:1663:32)
+    at Module._load (node:internal/modules/cjs/loader:1453:12)
+    at wrapModuleLoad (node:internal/modules/cjs/loader:261:19)
+    at Module.executeUserEntryPoint [as runMain] (node:internal/modules/run_main:154:5)
+    at node:internal/main/run_main_module:33:47
+
+失败: DXT1 纯色块 -> RGBA 精确还原
+Error: 未找到可用的 rust-tex（Rust 纹理引擎是必需组件）：请先 cargo build --release --manifest-path rust/tex-cli/Cargo.toml，或用 WE_RUST_TEX 指定可执行文件路径；上次探测: /home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex: ENOENT: no such file or directory, stat '/home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex'
+    at requireEngine (/home/runner/work/we-mpkg-rs/we-mpkg-rs/src/rusttex.js:195:11)
+    at Object.dxtDecode (/home/runner/work/we-mpkg-rs/we-mpkg-rs/src/rusttex.js:496:15)
+    at Object.decode (/home/runner/work/we-mpkg-rs/we-mpkg-rs/src/dxt.js:36:24)
+    at /home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:658:20
+    at test (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:49:5)
+    at Object.<anonymous> (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:651:1)
+    at Module._compile (node:internal/modules/cjs/loader:1941:14)
+    at Object..js (node:internal/modules/cjs/loader:2072:10)
+    at Module.load (node:internal/modules/cjs/loader:1663:32)
+    at Module._load (node:internal/modules/cjs/loader:1453:12)
+
+失败: DXT3 alpha 按标准 S3TC 排布（nibble 4y+x，不是每行 1 字节）
+Error: 未找到可用的 rust-tex（Rust 纹理引擎是必需组件）：请先 cargo build --release --manifest-path rust/tex-cli/Cargo.toml，或用 WE_RUST_TEX 指定可执行文件路径；上次探测: /home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex: ENOENT: no such file or directory, stat '/home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex'
+    at requireEngine (/home/runner/work/we-mpkg-rs/we-mpkg-rs/src/rusttex.js:195:11)
+    at Object.dxtDecode (/home/runner/work/we-mpkg-rs/we-mpkg-rs/src/rusttex.js:496:15)
+    at Object.decode (/home/runner/work/we-mpkg-rs/we-mpkg-rs/src/dxt.js:36:24)
+    at /home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:674:20
+    at test (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:49:5)
+    at Object.<anonymous> (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:666:1)
+    at Module._compile (node:internal/modules/cjs/loader:1941:14)
+    at Object..js (node:internal/modules/cjs/loader:2072:10)
+    at Module.load (node:internal/modules/cjs/loader:1663:32)
+    at Module._load (node:internal/modules/cjs/loader:1453:12)
+
+失败: DXT5 显式 alpha 端点与 3bit 索引
+Error: 未找到可用的 rust-tex（Rust 纹理引擎是必需组件）：请先 cargo build --release --manifest-path rust/tex-cli/Cargo.toml，或用 WE_RUST_TEX 指定可执行文件路径；上次探测: /home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex: ENOENT: no such file or directory, stat '/home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex'
+    at requireEngine (/home/runner/work/we-mpkg-rs/we-mpkg-rs/src/rusttex.js:195:11)
+    at Object.dxtDecode (/home/runner/work/we-mpkg-rs/we-mpkg-rs/src/rusttex.js:496:15)
+    at Object.decode (/home/runner/work/we-mpkg-rs/we-mpkg-rs/src/dxt.js:36:24)
+    at /home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:691:20
+    at test (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:49:5)
+    at Object.<anonymous> (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:683:1)
+    at Module._compile (node:internal/modules/cjs/loader:1941:14)
+    at Object..js (node:internal/modules/cjs/loader:2072:10)
+    at Module.load (node:internal/modules/cjs/loader:1663:32)
+    at Module._load (node:internal/modules/cjs/loader:1453:12)
+
+失败: DXT1 纹理会被转成移动端形态（RGBA8 + 单 mip）
+Error: 未找到可用的 rust-tex（Rust 纹理引擎是必需组件）：请先 cargo build --release --manifest-path rust/tex-cli/Cargo.toml，或用 WE_RUST_TEX 指定可执行文件路径；上次探测: /home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex: ENOENT: no such file or directory, stat '/home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex'
+    at requireEngine (/home/runner/work/we-mpkg-rs/we-mpkg-rs/src/rusttex.js:195:11)
+    at Object.texConvert (/home/runner/work/we-mpkg-rs/we-mpkg-rs/src/rusttex.js:683:15)
+    at Object.convertTexBuffer (/home/runner/work/we-mpkg-rs/we-mpkg-rs/src/tex.js:781:26)
+    at /home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:795:20
+    at test (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:49:5)
+    at Object.<anonymous> (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:790:1)
+    at Module._compile (node:internal/modules/cjs/loader:1941:14)
+    at Object..js (node:internal/modules/cjs/loader:2072:10)
+    at Module.load (node:internal/modules/cjs/loader:1663:32)
+    at Module._load (node:internal/modules/cjs/loader:1453:12)
+
+失败: 画质档位只对彩色图降采样，数据图保持原尺寸
+Error: 未找到可用的 rust-tex（Rust 纹理引擎是必需组件）：请先 cargo build --release --manifest-path rust/tex-cli/Cargo.toml，或用 WE_RUST_TEX 指定可执行文件路径；上次探测: /home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex: ENOENT: no such file or directory, stat '/home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex'
+    at requireEngine (/home/runner/work/we-mpkg-rs/we-mpkg-rs/src/rusttex.js:195:11)
+    at Object.texConvert (/home/runner/work/we-mpkg-rs/we-mpkg-rs/src/rusttex.js:683:15)
+    at Object.convertTexBuffer (/home/runner/work/we-mpkg-rs/we-mpkg-rs/src/tex.js:781:26)
+    at /home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:838:24
+    at test (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:49:5)
+    at Object.<anonymous> (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:830:1)
+    at Module._compile (node:internal/modules/cjs/loader:1941:14)
+    at Object..js (node:internal/modules/cjs/loader:2072:10)
+    at Module.load (node:internal/modules/cjs/loader:1663:32)
+    at Module._load (node:internal/modules/cjs/loader:1453:12)
+
+失败: 直通图逻辑尺寸大于载荷时按载荷缩放，不再报“裁剪尺寸大于原图”
+Error: 未找到可用的 rust-tex（Rust 纹理引擎是必需组件）：请先 cargo build --release --manifest-path rust/tex-cli/Cargo.toml，或用 WE_RUST_TEX 指定可执行文件路径；上次探测: /home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex: ENOENT: no such file or directory, stat '/home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex'
+    at requireEngine (/home/runner/work/we-mpkg-rs/we-mpkg-rs/src/rusttex.js:195:11)
+    at Object.texConvert (/home/runner/work/we-mpkg-rs/we-mpkg-rs/src/rusttex.js:683:15)
+    at Object.convertTexBuffer (/home/runner/work/we-mpkg-rs/we-mpkg-rs/src/tex.js:781:26)
+    at /home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:858:20
+    at test (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:49:5)
+    at Object.<anonymous> (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:851:1)
+    at Module._compile (node:internal/modules/cjs/loader:1941:14)
+    at Object..js (node:internal/modules/cjs/loader:2072:10)
+    at Module.load (node:internal/modules/cjs/loader:1663:32)
+    at Module._load (node:internal/modules/cjs/loader:1453:12)
+
+失败: 同一目录里的纹理按整包统一倍率缩放（不会各缩各的）
+AssertionError [ERR_ASSERTION]: 16->8，倍率 0.5
+
+16 !== 8
+
+    at /home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:880:10
+    at test (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:49:5)
+    at Object.<anonymous> (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:866:1)
+    at Module._compile (node:internal/modules/cjs/loader:1941:14)
+    at Object..js (node:internal/modules/cjs/loader:2072:10)
+    at Module.load (node:internal/modules/cjs/loader:1663:32)
+    at Module._load (node:internal/modules/cjs/loader:1453:12)
+    at wrapModuleLoad (node:internal/modules/cjs/loader:261:19)
+    at Module.executeUserEntryPoint [as runMain] (node:internal/modules/run_main:154:5)
+    at node:internal/main/run_main_module:33:47
+
+失败: 无名/非英文文件名的大图也按画质档位降采样（unknown 不再锁死原尺寸）
+AssertionError [ERR_ASSERTION]: 2048 的 unknown 彩图按 0.5 缩到 1024
+
+2048 !== 1024
+
+    at /home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:909:10
+    at test (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:49:5)
+    at Object.<anonymous> (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:886:1)
+    at Module._compile (node:internal/modules/cjs/loader:1941:14)
+    at Object..js (node:internal/modules/cjs/loader:2072:10)
+    at Module.load (node:internal/modules/cjs/loader:1663:32)
+    at Module._load (node:internal/modules/cjs/loader:1453:12)
+    at wrapModuleLoad (node:internal/modules/cjs/loader:261:19)
+    at Module.executeUserEntryPoint [as runMain] (node:internal/modules/run_main:154:5)
+    at node:internal/main/run_main_module:33:47
+
+失败: 纹理目录转换：统计与告警自洽
+AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
+
+0 !== 1
+
+    at /home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:929:10
+    at test (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:49:5)
+    at Object.<anonymous> (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:919:1)
+    at Module._compile (node:internal/modules/cjs/loader:1941:14)
+    at Object..js (node:internal/modules/cjs/loader:2072:10)
+    at Module.load (node:internal/modules/cjs/loader:1663:32)
+    at Module._load (node:internal/modules/cjs/loader:1453:12)
+    at wrapModuleLoad (node:internal/modules/cjs/loader:261:19)
+    at Module.executeUserEntryPoint [as runMain] (node:internal/modules/run_main:154:5)
+    at node:internal/main/run_main_module:33:47
+
+失败: 容器目录表与按条目读取（流式路径）
+Error: 未找到可用的 rust-tex（Rust 纹理引擎是必需组件）：请先 cargo build --release --manifest-path rust/tex-cli/Cargo.toml，或用 WE_RUST_TEX 指定可执行文件路径；上次探测: /home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex: ENOENT: no such file or directory, stat '/home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex'
+    at requireEngine (/home/runner/work/we-mpkg-rs/we-mpkg-rs/src/rusttex.js:195:11)
+    at Object.pkgPack (/home/runner/work/we-mpkg-rs/we-mpkg-rs/src/rusttex.js:365:15)
+    at buildPkgFile (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:112:29)
+    at /home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:984:16
+    at test (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:49:5)
+    at Object.<anonymous> (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:978:1)
+    at Module._compile (node:internal/modules/cjs/loader:1941:14)
+    at Object..js (node:internal/modules/cjs/loader:2072:10)
+    at Module.load (node:internal/modules/cjs/loader:1663:32)
+    at Module._load (node:internal/modules/cjs/loader:1453:12)
+
+失败: 纹理断点续转：二次运行只按文件形态判断，零转换
+AssertionError [ERR_ASSERTION]: 首轮应转换两张
+
+0 !== 2
+
+    at /home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:11545:12
+    at test (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:49:5)
+    at Object.<anonymous> (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:11534:1)
+    at Module._compile (node:internal/modules/cjs/loader:1941:14)
+    at Object..js (node:internal/modules/cjs/loader:2072:10)
+    at Module.load (node:internal/modules/cjs/loader:1663:32)
+    at Module._load (node:internal/modules/cjs/loader:1453:12)
+    at wrapModuleLoad (node:internal/modules/cjs/loader:261:19)
+    at Module.executeUserEntryPoint [as runMain] (node:internal/modules/run_main:154:5)
+    at node:internal/main/run_main_module:33:47
+
+失败: Rust LZ4 压缩走 stdin/stdout，结果可原样还原
+AssertionError [ERR_ASSERTION]: Rust 引擎是必需组件
+    at /home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:11565:10
+    at test (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:49:5)
+    at Object.<anonymous> (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:11563:1)
+    at Module._compile (node:internal/modules/cjs/loader:1941:14)
+    at Object..js (node:internal/modules/cjs/loader:2072:10)
+    at Module.load (node:internal/modules/cjs/loader:1663:32)
+    at Module._load (node:internal/modules/cjs/loader:1453:12)
+    at wrapModuleLoad (node:internal/modules/cjs/loader:261:19)
+    at Module.executeUserEntryPoint [as runMain] (node:internal/modules/run_main:154:5)
+    at node:internal/main/run_main_module:33:47
+
+失败: 目录批量转换（Rust 一个进程跑完整包）
+AssertionError [ERR_ASSERTION]: Rust 引擎是必需组件
+    at /home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:11647:10
+    at test (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:49:5)
+    at Object.<anonymous> (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:11644:1)
+    at Module._compile (node:internal/modules/cjs/loader:1941:14)
+    at Object..js (node:internal/modules/cjs/loader:2072:10)
+    at Module.load (node:internal/modules/cjs/loader:1663:32)
+    at Module._load (node:internal/modules/cjs/loader:1453:12)
+    at wrapModuleLoad (node:internal/modules/cjs/loader:261:19)
+    at Module.executeUserEntryPoint [as runMain] (node:internal/modules/run_main:154:5)
+    at node:internal/main/run_main_module:33:47
+
+失败: 整条流水线：工坊目录 -> mpkg（async）
+Error: 未找到可用的 rust-tex（Rust 纹理引擎是必需组件）：请先 cargo build --release --manifest-path rust/tex-cli/Cargo.toml，或用 WE_RUST_TEX 指定可执行文件路径；上次探测: /home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex: ENOENT: no such file or directory, stat '/home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex'
+    at requireEngine (/home/runner/work/we-mpkg-rs/we-mpkg-rs/src/rusttex.js:195:11)
+    at Object.pkgPack (/home/runner/work/we-mpkg-rs/we-mpkg-rs/src/rusttex.js:365:15)
+    at buildPkgFile (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:112:29)
+    at makeScenePkg (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:117:26)
+    at makeItemDir (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:135:49)
+    at /home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:2117:81
+    at testAsync (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:11678:11)
+    at /home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:2117:9
+    at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+
+失败: 存储预检：空间不足时给「要清多少」的提示，写盘满盘也给同样口径
+Error: 未找到可用的 rust-tex（Rust 纹理引擎是必需组件）：请先 cargo build --release --manifest-path rust/tex-cli/Cargo.toml，或用 WE_RUST_TEX 指定可执行文件路径；上次探测: /home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex: ENOENT: no such file or directory, stat '/home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex'
+    at requireEngine (/home/runner/work/we-mpkg-rs/we-mpkg-rs/src/rusttex.js:195:11)
+    at Object.pkgPack (/home/runner/work/we-mpkg-rs/we-mpkg-rs/src/rusttex.js:365:15)
+    at buildPkgFile (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:112:29)
+    at makeScenePkg (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:117:26)
+    at makeItemDir (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:135:49)
+    at /home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:2126:21
+    at testAsync (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:11678:11)
+    at /home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:2123:9
+    at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+
+失败: 打包 worker：outDir 穿过 worker 并产出成品
+Error: 未找到可用的 rust-tex（Rust 纹理引擎是必需组件）：请先 cargo build --release --manifest-path rust/tex-cli/Cargo.toml，或用 WE_RUST_TEX 指定可执行文件路径；上次探测: /home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex: ENOENT: no such file or directory, stat '/home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex'
+    at requireEngine (/home/runner/work/we-mpkg-rs/we-mpkg-rs/src/rusttex.js:195:11)
+    at Object.pkgPack (/home/runner/work/we-mpkg-rs/we-mpkg-rs/src/rusttex.js:365:15)
+    at buildPkgFile (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:112:29)
+    at makeScenePkg (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:117:26)
+    at makeItemDir (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:135:49)
+    at /home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:2163:21
+    at testAsync (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:11678:11)
+    at /home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:2161:9
+    at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+
+失败: 打包失败不能留下半截成品，也不能截断同名旧成品
+Error: 未找到可用的 rust-tex（Rust 纹理引擎是必需组件）：请先 cargo build --release --manifest-path rust/tex-cli/Cargo.toml，或用 WE_RUST_TEX 指定可执行文件路径；上次探测: /home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex: ENOENT: no such file or directory, stat '/home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex'
+    at requireEngine (/home/runner/work/we-mpkg-rs/we-mpkg-rs/src/rusttex.js:195:11)
+    at Object.pkgPack (/home/runner/work/we-mpkg-rs/we-mpkg-rs/src/rusttex.js:365:15)
+    at buildPkgFile (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:112:29)
+    at makeScenePkg (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:117:26)
+    at makeItemDir (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:135:49)
+    at /home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:2174:21
+    at testAsync (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:11678:11)
+    at /home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:2173:9
+    at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+
+失败: 打包接入档位 / 计划 / 音频 / 视频 magic（2.0）
+Error: 未找到可用的 rust-tex（Rust 纹理引擎是必需组件）：请先 cargo build --release --manifest-path rust/tex-cli/Cargo.toml，或用 WE_RUST_TEX 指定可执行文件路径；上次探测: /home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex: ENOENT: no such file or directory, stat '/home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex'
+    at requireEngine (/home/runner/work/we-mpkg-rs/we-mpkg-rs/src/rusttex.js:195:11)
+    at Object.pkgPack (/home/runner/work/we-mpkg-rs/we-mpkg-rs/src/rusttex.js:365:15)
+    at buildPkgFile (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:112:29)
+    at makeScenePkg (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:117:26)
+    at makeItemDir (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:135:49)
+    at /home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:2200:21
+    at testAsync (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:11678:11)
+    at /home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:2199:9
+    at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+
+失败: 打包各阶段会推进度事件（prepare → inspect → convert → shader → write → verify → done）
+Error: 未找到可用的 rust-tex（Rust 纹理引擎是必需组件）：请先 cargo build --release --manifest-path rust/tex-cli/Cargo.toml，或用 WE_RUST_TEX 指定可执行文件路径；上次探测: /home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex: ENOENT: no such file or directory, stat '/home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex'
+    at requireEngine (/home/runner/work/we-mpkg-rs/we-mpkg-rs/src/rusttex.js:195:11)
+    at Object.pkgPack (/home/runner/work/we-mpkg-rs/we-mpkg-rs/src/rusttex.js:365:15)
+    at buildPkgFile (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:112:29)
+    at makeScenePkg (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:117:26)
+    at makeItemDir (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:135:49)
+    at /home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:2239:21
+    at testAsync (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:11678:11)
+    at /home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:2238:9
+    at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+
+失败: 未知容器输入会报错
+AssertionError [ERR_ASSERTION]: The input did not match the regular expression /magic|长度/. Input:
+
+"Error: 未找到可用的 rust-tex（Rust 纹理引擎是必需组件）：请先 cargo build --release --manifest-path rust/tex-cli/Cargo.toml，或用 WE_RUST_TEX 指定可执行文件路径；上次探测: /home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex: ENOENT: no such file or directory, stat '/home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex'"
+
+    at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+    at async /home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:2258:5
+    at async testAsync (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:11678:5)
+    at async /home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:2256:3
+
+失败: 普通像素纹理转换后必须清掉 IsVideoTexture 位（否则手机端按视频纹理找流，整块黑）
+Error: 未找到可用的 rust-tex（Rust 纹理引擎是必需组件）：请先 cargo build --release --manifest-path rust/tex-cli/Cargo.toml，或用 WE_RUST_TEX 指定可执行文件路径；上次探测: /home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex: ENOENT: no such file or directory, stat '/home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex'
+    at requireEngine (/home/runner/work/we-mpkg-rs/we-mpkg-rs/src/rusttex.js:195:11)
+    at Object.texConvert (/home/runner/work/we-mpkg-rs/we-mpkg-rs/src/rusttex.js:683:15)
+    at Object.convertTexBuffer (/home/runner/work/we-mpkg-rs/we-mpkg-rs/src/tex.js:781:26)
+    at /home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:3442:19
+    at test (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:49:5)
+    at /home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:3427:3
+
+失败: 成品库：识别视频/场景/网页/原格式类型并关联工坊条目 ID
+Error: 未找到可用的 rust-tex（Rust 纹理引擎是必需组件）：请先 cargo build --release --manifest-path rust/tex-cli/Cargo.toml，或用 WE_RUST_TEX 指定可执行文件路径；上次探测: /home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex: ENOENT: no such file or directory, stat '/home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex'
+    at requireEngine (/home/runner/work/we-mpkg-rs/we-mpkg-rs/src/rusttex.js:195:11)
+    at Object.pkgPack (/home/runner/work/we-mpkg-rs/we-mpkg-rs/src/rusttex.js:365:15)
+    at packTo (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:4324:10)
+    at /home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:4343:21
+    at testAsync (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:11678:11)
+    at /home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:4311:9
+
+失败: 离线网页包：注入 viewport / 触屏脚本 / manifest / sw，产出 zip
+AssertionError [ERR_ASSERTION]: The expression evaluated to a falsy value:
+
+  assert.ok(fs.existsSync(path.join(out.dir, 'icon-192.png')))
+
+    at /home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:4429:12
+    at async testAsync (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:11678:5)
+    at async /home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:4400:3
+
+失败: 原始资源：scene 类型先解包 scene.pkg 再打包
+Error: 未找到可用的 rust-tex（Rust 纹理引擎是必需组件）：请先 cargo build --release --manifest-path rust/tex-cli/Cargo.toml，或用 WE_RUST_TEX 指定可执行文件路径；上次探测: /home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex: ENOENT: no such file or directory, stat '/home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex'
+    at requireEngine (/home/runner/work/we-mpkg-rs/we-mpkg-rs/src/rusttex.js:195:11)
+    at Object.pkgPack (/home/runner/work/we-mpkg-rs/we-mpkg-rs/src/rusttex.js:365:15)
+    at /home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:4470:31
+    at testAsync (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:11678:11)
+    at /home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:4462:9
+
+失败: 导出原始资源：project.json 的 file 写成 scene.json 时，仍按目录里的 scene.pkg 导出
+Error: 未找到可用的 rust-tex（Rust 纹理引擎是必需组件）：请先 cargo build --release --manifest-path rust/tex-cli/Cargo.toml，或用 WE_RUST_TEX 指定可执行文件路径；上次探测: /home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex: ENOENT: no such file or directory, stat '/home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex'
+    at requireEngine (/home/runner/work/we-mpkg-rs/we-mpkg-rs/src/rusttex.js:195:11)
+    at Object.pkgPack (/home/runner/work/we-mpkg-rs/we-mpkg-rs/src/rusttex.js:365:15)
+    at buildPkgFile (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:112:29)
+    at /home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:5126:21
+    at testAsync (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:11678:11)
+    at /home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:5118:7
+
+失败: 纹理转换：像素行序保持原样，移动端形态不被二次编码
+Error: 未找到可用的 rust-tex（Rust 纹理引擎是必需组件）：请先 cargo build --release --manifest-path rust/tex-cli/Cargo.toml，或用 WE_RUST_TEX 指定可执行文件路径；上次探测: /home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex: ENOENT: no such file or directory, stat '/home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex'
+    at requireEngine (/home/runner/work/we-mpkg-rs/we-mpkg-rs/src/rusttex.js:195:11)
+    at Object.texConvert (/home/runner/work/we-mpkg-rs/we-mpkg-rs/src/rusttex.js:683:15)
+    at Object.convertTexBuffer (/home/runner/work/we-mpkg-rs/we-mpkg-rs/src/tex.js:781:26)
+    at /home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:5160:17
+    at test (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:49:5)
+    at /home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:5140:1
+
+失败: 黄金样本集（阶段 0）：格式输出逐字节锁定（全部经 Rust 引擎）
+AssertionError [ERR_ASSERTION]: Rust 引擎是必需组件：先 cargo build，或设置 WE_RUST_TEX
+    at /home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:5261:10
+    at test (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:49:5)
+    at /home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:5258:1
+
+失败: 纹理加速引擎状态：info() 给出引擎路径与计数（只有 Rust 一条路）
+AssertionError [ERR_ASSERTION]: 引擎是必需组件，info() 只应报告 Rust
+
+'JS' !== 'Rust'
+
+    at /home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:5274:10
+    at test (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:49:5)
+    at /home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:5272:1
+
+失败: Rust 纹理 CLI：探测候选含 .cache/toolchain，缺引擎时直接报错（没有 JS 回落）
+AssertionError [ERR_ASSERTION]: 当前环境应能探测到 rust-tex（先 cargo build 或设置 WE_RUST_TEX）
+    at /home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:5295:10
+    at test (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:49:5)
+    at /home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:5288:1
+
+失败: MPKG 工具箱：预检、修复、提取、解包、替换重打包
+AssertionError [ERR_ASSERTION]: 工具箱测试需要 rust-tex 引擎
+    at /home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:7325:12
+    at testAsync (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:11678:11)
+    at /home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:7322:9
+
+失败: MPKG 工具箱：导入保留文件名并拒绝伪造/损坏的 .mpkg
+Error: 未找到可用的 rust-tex（Rust 纹理引擎是必需组件）：请先 cargo build --release --manifest-path rust/tex-cli/Cargo.toml，或用 WE_RUST_TEX 指定可执行文件路径；上次探测: /home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex: ENOENT: no such file or directory, stat '/home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex'
+    at requireEngine (/home/runner/work/we-mpkg-rs/we-mpkg-rs/src/rusttex.js:195:11)
+    at Object.pkgPack (/home/runner/work/we-mpkg-rs/we-mpkg-rs/src/rusttex.js:365:15)
+    at /home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:7408:8
+    at testAsync (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:11678:11)
+    at /home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:7397:9
+
+失败: HTTP：成品库工具箱（预检/修复/提取/解包/替换/导入）与存储清理路由
+Error: 未找到可用的 rust-tex（Rust 纹理引擎是必需组件）：请先 cargo build --release --manifest-path rust/tex-cli/Cargo.toml，或用 WE_RUST_TEX 指定可执行文件路径；上次探测: /home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex: ENOENT: no such file or directory, stat '/home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex'
+    at requireEngine (/home/runner/work/we-mpkg-rs/we-mpkg-rs/src/rusttex.js:195:11)
+    at Object.pkgPack (/home/runner/work/we-mpkg-rs/we-mpkg-rs/src/rusttex.js:365:15)
+    at /home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:8220:12
+    at testAsync (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:11678:11)
+    at /home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:8207:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+
+失败: HTTP：/api/outputs/import 支持桌面 pkg，校验后移入 local-import 并创建本机转换任务
+Error: 未找到可用的 rust-tex（Rust 纹理引擎是必需组件）：请先 cargo build --release --manifest-path rust/tex-cli/Cargo.toml，或用 WE_RUST_TEX 指定可执行文件路径；上次探测: /home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex: ENOENT: no such file or directory, stat '/home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex'
+    at requireEngine (/home/runner/work/we-mpkg-rs/we-mpkg-rs/src/rusttex.js:195:11)
+    at Object.pkgPack (/home/runner/work/we-mpkg-rs/we-mpkg-rs/src/rusttex.js:365:15)
+    at /home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:8340:12
+    at testAsync (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:11678:11)
+    at /home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:8327:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+
+失败: 本机导入转换：解包桌面 pkg → 走转换管线输出 mpkg，同名自动编号并清理临时文件
+Error: 未找到可用的 rust-tex（Rust 纹理引擎是必需组件）：请先 cargo build --release --manifest-path rust/tex-cli/Cargo.toml，或用 WE_RUST_TEX 指定可执行文件路径；上次探测: /home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex: ENOENT: no such file or directory, stat '/home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex'
+    at requireEngine (/home/runner/work/we-mpkg-rs/we-mpkg-rs/src/rusttex.js:195:11)
+    at Object.pkgPack (/home/runner/work/we-mpkg-rs/we-mpkg-rs/src/rusttex.js:365:15)
+    at /home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:10863:8
+    at testAsync (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:11678:11)
+    at /home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:10849:9
+
+失败: 文件名工具：按 UTF-8 字节截断并保留扩展名，长中文成品名不超系统上限
+Error: 未找到可用的 rust-tex（Rust 纹理引擎是必需组件）：请先 cargo build --release --manifest-path rust/tex-cli/Cargo.toml，或用 WE_RUST_TEX 指定可执行文件路径；上次探测: /home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex: ENOENT: no such file or directory, stat '/home/runner/work/we-mpkg-rs/we-mpkg-rs/bin/rust-tex'
+    at requireEngine (/home/runner/work/we-mpkg-rs/we-mpkg-rs/src/rusttex.js:195:11)
+    at Object.pkgPack (/home/runner/work/we-mpkg-rs/we-mpkg-rs/src/rusttex.js:365:15)
+    at /home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:11011:10
+    at testAsync (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:11678:11)
+    at /home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:10990:9
+TEST_EXIT=1

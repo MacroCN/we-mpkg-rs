@@ -1764,7 +1764,8 @@ const server = http.createServer(async (req, res) => {
     }
     if (pn === '/api/near/pair/unpair' && req.method === 'POST') {
       const body = await readJsonBody(req);
-      return json(res, 200, nearShare().unpairTrusted(String(body.id || '')));
+      const out = await nearShare().unpairTrusted(String(body.id || ''));
+      return json(res, 200, out);
     }
     if (pn === '/api/near/paired' && req.method === 'GET') {
       return json(res, 200, { ok: true, devices: nearShare().listPaired() });
