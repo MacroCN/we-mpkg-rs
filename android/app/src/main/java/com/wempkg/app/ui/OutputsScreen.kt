@@ -262,6 +262,18 @@ fun OutputsScreen() {
         scope.launch {
             try {
                 val r = Api.post("/api/outputs/import", JSONObject().put("path", stagedPath)).requireOk()
+                if (r.optBoolean("queued", false)) {
+                    // 桌面 .pkg：服务端已建好本地转换任务，直接切到任务页看解包/转换进度
+                    val taskTitle = r.objOf("task")?.str("title").orEmpty()
+                    val msg = r.str("message").ifEmpty {
+                        if (taskTitle.isNotBlank()) t("已加入任务转换：$taskTitle", "Added to conversion: $taskTitle")
+                        else t("已加入任务转换", "Added to conversion")
+                    }
+                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                    tick++
+                    GlassBridge.requestedTab = 1
+                    return@launch
+                }
                 val name = r.str("name")
                 val ins = r.objOf("inspect")
                 val nf = OutputFile(
@@ -521,14 +533,14 @@ fun OutputsScreen() {
             GlassButton(t("刷新","Refresh"), enabled = !loading) { tick++ }
         }
 
-        // 顶部入口：附近分享配对、从系统导入 .mpkg、缓存/旧成品/重复成品清理
+        // 顶部入口：附近分享配对、从系统导入 .mpkg / 桌面 .pkg、缓存/旧成品/重复成品清理
         Row(
             Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 2.dp),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             GlassButton(t("扫码配对","Pair devices"), primary = true) { GlassBridge.openNearPair() }
-            GlassButton(t("导入 MPKG","Import MPKG"), enabled = !toolboxBusy && !storageBusy) { runImportPicker() }
+            GlassButton(t("导入文件","Import"), enabled = !toolboxBusy && !storageBusy) { runImportPicker() }
             GlassButton(t("清理","Clean up"), enabled = !toolboxBusy && !storageBusy) { openStorage() }
         }
         Text(

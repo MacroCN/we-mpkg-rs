@@ -210,7 +210,12 @@ fun JobsScreen() {
                             },
                             onOpenDetail = {
                                 if (job.itemId.isBlank()) {
-                                    Toast.makeText(context, t("该任务没有工坊 ID","This job has no Workshop ID"), Toast.LENGTH_SHORT).show()
+                                    val msg = if (job.local) {
+                                        t("本机导入任务没有关联的工坊详情","Local import jobs have no Workshop details")
+                                    } else {
+                                        t("该任务没有工坊 ID","This job has no Workshop ID")
+                                    }
+                                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                                 } else {
                                     scope.launch {
                                         val res = runCatchingCancellable {
@@ -406,8 +411,10 @@ private fun JobCard(
             else -> {
                 Spacer(Modifier.height(6.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                    if (job.paused) GlassButton(t("继续","Resume"), primary = true) { onAction("resume") }
-                    else GlassButton(t("暂停","Pause")) { onAction("pause") }
+                    if (!job.local) {
+                        if (job.paused) GlassButton(t("继续","Resume"), primary = true) { onAction("resume") }
+                        else GlassButton(t("暂停","Pause")) { onAction("pause") }
+                    }
                     GlassButton(t("取消","Cancel")) { onAction("cancel") }
                     Spacer(Modifier.weight(1f))
                     GlassButton(t("移除","Remove"), danger = true) { onAction("forget") }
@@ -674,7 +681,16 @@ fun ProgressBar(percent: Int) {
 private fun stateText(job: Job): String = when (job.state) {
     "queued" -> t("排队中", "Queued") + if (job.detail.isNotBlank()) " · ${job.detail}" else ""
     "downloading" -> t("下载中", "Downloading") + if (job.detail.isNotBlank()) " · ${job.detail}" else ""
-    "packing" -> (if (job.phase == "verify") t("校验成品", "Verifying") else t("打包中", "Packing")) + if (job.detail.isNotBlank()) " · ${job.detail}" else ""
+    "packing" -> {
+        val head = when {
+            job.local && job.phase == "prepare" -> t("解包准备", "Unpacking")
+            job.local && job.phase == "inspect" -> t("兼容性检查", "Inspecting")
+            job.phase == "verify" -> t("校验成品", "Verifying")
+            job.local -> t("转换中", "Converting")
+            else -> t("打包中", "Packing")
+        }
+        head + if (job.detail.isNotBlank()) " · ${job.detail}" else ""
+    }
     "done" -> t("已完成", "Done")
     "failed" -> t("失败", "Failed")
     "cancelled" -> t("已取消", "Cancelled")

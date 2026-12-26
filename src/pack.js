@@ -1095,7 +1095,14 @@ async function packFromItemDir(itemDir, opts = {}) {
   }
 
   const outDir = opts.outDir || config.OUTPUT_DIR;
-  const outFile = path.join(outDir, `${safeFileName(title)}_${id}.mpkg`);
+  let outFile;
+  if (opts.outName) {
+    const base = path.basename(String(opts.outName)).replace(/[<>:"/\\|?*\u0000-\u001f]/g, ' ').trim();
+    const name = base ? (base.toLowerCase().endsWith('.mpkg') ? base : `${base}.mpkg`) : '';
+    outFile = name ? path.join(outDir, name) : path.join(outDir, `${safeFileName(title)}_${id}.mpkg`);
+  } else {
+    outFile = path.join(outDir, `${safeFileName(title)}_${id}.mpkg`);
+  }
   const magic = pickMagic(prepared.type, opts.videoMagic);
   // 写容器前先量一遍真实体积：头部 offset 是 i32，数据区与单条目都封顶 2 GiB。
   // 在这里拦住能省掉「写到 2 GiB 才失败」的那几分钟，而且能直接点名是哪个文件太大。
@@ -1308,7 +1315,7 @@ function analyze(inputPath) {
 }
 
 module.exports = {
-  packFromItemDir, packFromPath, analyze, prepareProjectDir, applyReference,
+  packFromItemDir, packFromPath, analyze, prepareProjectDir, applyReference, safeFileName,
   detectType, listFiles, flattenSceneVisibility,
   stripAudio, pickMagic, repairSceneCompat, sceneUsesAudioSpectrum, sceneHasAudioReactive,
   collectAutosizeInfo, compensateAutosizeScale,

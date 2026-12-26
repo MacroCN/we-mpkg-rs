@@ -561,10 +561,14 @@ public class MainActivity extends ComponentActivity {
         if (name.isEmpty()) name = "picked";
         boolean importingPkg = replaceEntry == null;
         if (importingPkg) {
-            if (!name.toLowerCase(java.util.Locale.US).endsWith(".mpkg")) {
-                throw new IOException(uiText("请选择 .mpkg 文件", "Please choose an .mpkg file"));
+            String lower = name.toLowerCase(java.util.Locale.US);
+            if (lower.endsWith(".mpkg")) {
+                if (!name.endsWith(".mpkg")) name = name.substring(0, name.length() - 5) + ".mpkg";
+            } else if (lower.endsWith(".pkg")) {
+                if (!name.endsWith(".pkg")) name = name.substring(0, name.length() - 4) + ".pkg";
+            } else {
+                throw new IOException(uiText("请选择 .mpkg 或桌面 .pkg 文件", "Please choose an .mpkg or desktop .pkg file"));
             }
-            if (!name.endsWith(".mpkg")) name = name.substring(0, name.length() - 5) + ".mpkg";
         } else {
             String want = extLower(replaceEntry);
             String got = extLower(name);

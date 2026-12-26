@@ -95,7 +95,7 @@ async function cacheBreakdown() {
     else if (name.startsWith('item-')) { groups.shader.bytes += bytes; groups.shader.count++; }
     else if (name === 'play' || /^preview/i.test(name)) { groups.preview.bytes += bytes; groups.preview.count++; }
     else if (name === 'manifests') { groups.manifests.bytes += bytes; groups.manifests.count++; }
-    else if (name.startsWith('pkg-') || name.startsWith('pack-') || name === 'import' || name.startsWith('wempkg-video-')) {
+    else if (name.startsWith('pkg-') || name.startsWith('pack-') || name === 'import' || name === 'local-import' || name === 'local-jobs' || name.startsWith('wempkg-video-')) {
       groups.temp.bytes += bytes; groups.temp.count++;
     } else if (name === 'downloads-complete') {
       groups.other.bytes += bytes; groups.other.count++;

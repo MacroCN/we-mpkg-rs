@@ -1565,16 +1565,81 @@ const server = http.createServer(async (req, res) => {
     if (pn === '/api/outputs/import' && req.method === 'POST') {
       ensureDirs();
       const body = await readJsonBody(req);
-      const staged = resolveStagedInput(body.path, ['.mpkg']);
-      if (!staged) return json(res, 400, { error: '导入文件无效（只支持系统选择器选中的 .mpkg）' });
-      const mpkgtool = require('./mpkgtool');
-      let r;
-      try {
-        r = await runToolboxTask(() => mpkgtool.importMpkg(staged, config.OUTPUT_DIR, { name: body.filename || path.basename(staged) }));
-      } finally {
-        await removeStagedFile(staged);
+      const staged = resolveStagedInput(body.path, ['.mpkg', '.pkg']);
+      if (!staged) return json(res, 400, { error: '导入文件无效（只支持 .mpkg 或桌面 .pkg）' });
+      if (!staged.toLowerCase().endsWith('.pkg')) {
+        const mpkgtool = require('./mpkgtool');
+        let r;
+        try {
+          r = await runToolboxTask(() => mpkgtool.importMpkg(staged, config.OUTPUT_DIR, { name: body.filename || path.basename(staged) }));
+        } finally {
+          await removeStagedFile(staged);
+        }
+        return json(res, 200, { ok: true, ...r });
       }
-      return json(res, 200, { ok: true, ...r });
+      // 桌面 .pkg：先检查容器，再移入本机导入目录并创建本地转换任务（任务里解包后走手机端转换管线）
+      const mpkgtool = require('./mpkgtool');
+      let moved = null;
+      let out = null;
+      try {
+        const inspect = await mpkgtool.inspectMpkg(staged);
+        if (!inspect.ok) {
+          const firstErr = (inspect.issues || []).find((x) => x.level === 'error') || (inspect.issues || [])[0];
+          out = { status: 422, body: { error: `不是有效的桌面 pkg 容器${firstErr && firstErr.message ? `：${firstErr.message}` : ''}` } };
+        } else {
+          const rawTitle = String(body.filename || path.basename(staged) || 'imported.pkg');
+          const title = path.basename(rawTitle).replace(/\.pkg$/i, '').replace(/[\u0000-\u001f\u007f]+/g, ' ').trim().slice(0, 200) || 'imported';
+          const localDir = path.join(config.CACHE_DIR, 'local-import');
+          await fs.promises.mkdir(localDir, { recursive: true });
+          const token = require('crypto').randomBytes(8).toString('hex');
+          moved = path.join(localDir, `${Date.now()}_${token}.pkg`);
+          try {
+            await fs.promises.rename(staged, moved);
+          } catch (e) {
+            if (e && e.code === 'EXDEV') {
+              await fs.promises.copyFile(staged, moved);
+              await fs.promises.unlink(staged);
+            } else throw e;
+          }
+          await removeStagedFile(staged);
+          const h = await hub();
+          const r = await dlhub.hubJson(h.port, 'POST', '/api/hub/jobs', {
+            localPkg: moved,
+            title,
+            preset: body.preset,
+            videoPreset: body.videoPreset,
+            preserveAudio: body.preserveAudio === true,
+            videoMagic: body.videoMagic,
+            engine: ENGINE_NAME,
+          });
+          if (r.status !== 200 || !r.body || !r.body.jobId) {
+            try { await fs.promises.unlink(moved); } catch { /* ignore */ }
+            moved = null;
+            const status = r.status === 400 || r.status === 409 ? r.status : 502;
+            out = { status, body: { error: (r.body && r.body.error) || '下载中心拒绝了这条任务' } };
+          } else {
+            // 源包已归任务所有，失败/取消后再由任务清理，这里不能删
+            moved = null;
+            out = {
+              status: 200,
+              body: {
+                ok: true, queued: true, local: true, jobId: r.body.jobId,
+                task: { id: r.body.jobId, title },
+                message: `已加入任务转换：${title}`,
+              },
+            };
+          }
+        }
+      } catch (e) {
+        if (moved) { try { await fs.promises.unlink(moved); } catch { /* ignore */ } moved = null; }
+        const status = e && e.statusCode ? e.statusCode : 500;
+        out = { status, body: { error: e && e.message ? e.message : String(e) } };
+      } finally {
+        // 先把暂存副本清理干净再回响应，客户端拿到结果时源文件一定已不在 .cache/import
+        await removeStagedFile(staged);
+        if (moved) { try { await fs.promises.unlink(moved); } catch { /* ignore */ } }
+      }
+      return json(res, out.status, out.body);
     }
     // ---- 存储与缓存清理 ----
     if (pn === '/api/storage' && req.method === 'GET') {

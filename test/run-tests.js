@@ -8226,6 +8226,88 @@ test('saveToken replace：换账号不继承旧账号名', () => {
         }
       });
 
+      await testAsync('HTTP：/api/outputs/import 支持桌面 pkg，校验后移入 local-import 并创建本机转换任务', async () => {
+        const cfgMod = require('../src/config');
+        const rt = require('../src/rusttex');
+        const dlhubMod = require('../src/dlhub');
+        const base = tmp('http-local-pkg');
+        const out = path.join(base, 'out');
+        const cache = path.join(base, 'cache');
+        const logs = path.join(base, 'logs');
+        fs.mkdirSync(out); fs.mkdirSync(cache); fs.mkdirSync(logs);
+        const src = path.join(base, 'src'); fs.mkdirSync(src);
+        fs.writeFileSync(path.join(src, 'project.json'), JSON.stringify({ type: 'scene', file: 'scene.json', title: '桌面 Pkg HTTP' }));
+        fs.writeFileSync(path.join(src, 'scene.json'), '{"objects":[]}');
+        const builtPkg = path.join(base, 'desktop.pkg');
+        rt.pkgPack(src, builtPkg, { magic: pkgformat.MAGIC_PC });
+        const stageDir = path.join(cache, 'import', 'req-pkg');
+        fs.mkdirSync(stageDir, { recursive: true });
+        const staged = path.join(stageDir, '桌面导入.pkg');
+        fs.copyFileSync(builtPkg, staged);
+        const saved = { O: cfgMod.config.OUTPUT_DIR, C: cfgMod.config.CACHE_DIR, L: cfgMod.config.LOG_DIR };
+        cfgMod.config.OUTPUT_DIR = out; cfgMod.config.CACHE_DIR = cache; cfgMod.config.LOG_DIR = logs;
+        const orig = { ping: dlhubMod.pingHub, ensure: dlhubMod.ensureHub, hubJson: dlhubMod.hubJson };
+        const calls = [];
+        dlhubMod.pingHub = async () => null;
+        dlhubMod.ensureHub = async () => ({ port: 45555, url: 'http://127.0.0.1:45555', embedded: true });
+        dlhubMod.hubJson = async (port, method, pathname, body) => {
+          calls.push({ port, method, pathname, body });
+          return { status: 200, body: { jobId: 'd77' } };
+        };
+        const post = (p, body) => req(p, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+        }, UI_TOKEN);
+        try {
+          // 伪造的 .pkg：容器预检失败 422，暂存清掉，不创建任务、不落 local-import
+          const fakeDir = path.join(cache, 'import', 'req-badpkg');
+          fs.mkdirSync(fakeDir, { recursive: true });
+          const fake = path.join(fakeDir, 'bad.pkg');
+          fs.writeFileSync(fake, 'not a pkg container');
+          let r = await post('/api/outputs/import', { path: fake });
+          let j = await r.json();
+          assert.strictEqual(r.status, 422, JSON.stringify(j));
+          assert.match(j.error || '', /不是有效的桌面 pkg 容器/);
+          assert.ok(!fs.existsSync(fake), '失败的导入也要清理暂存文件');
+          assert.ok(!fs.existsSync(fakeDir), '暂存空目录也要清理');
+          assert.strictEqual(calls.length, 0, '坏包不能创建任务');
+          assert.ok(!fs.existsSync(path.join(cache, 'local-import')), '坏包不能落 local-import');
+
+          // 有效桌面 pkg：移入 local-import，调用下载中心创建本机任务
+          r = await post('/api/outputs/import', { path: staged });
+          j = await r.json();
+          assert.strictEqual(r.status, 200, JSON.stringify(j));
+          assert.strictEqual(j.ok, true);
+          assert.strictEqual(j.queued, true);
+          assert.strictEqual(j.local, true);
+          assert.strictEqual(j.jobId, 'd77');
+          assert.strictEqual(j.task && j.task.title, '桌面导入');
+          assert.strictEqual(calls.length, 1);
+          assert.strictEqual(calls[0].method, 'POST');
+          assert.strictEqual(calls[0].pathname, '/api/hub/jobs');
+          const moved = calls[0].body.localPkg;
+          assert.ok(moved.startsWith(path.join(cache, 'local-import') + path.sep) && moved.endsWith('.pkg'),
+            `应移入 local-import：${moved}`);
+          assert.ok(fs.existsSync(moved), '源 pkg 应保留给任务解包');
+          assert.strictEqual(calls[0].body.title, '桌面导入');
+          assert.ok(!fs.existsSync(staged), '成功导入后清理暂存副本');
+          assert.ok(!fs.existsSync(stageDir), '暂存空目录也要清理');
+          // 暂存目录之外的路径必须拒绝
+          fs.mkdirSync(stageDir, { recursive: true });
+          const evil = path.join(base, 'evil.pkg');
+          fs.copyFileSync(builtPkg, evil);
+          r = await post('/api/outputs/import', { path: evil });
+          assert.strictEqual(r.status, 400);
+          assert.ok(!fs.existsSync(path.join(cache, 'local-import', path.basename(evil))));
+          fs.rmSync(moved, { force: true });
+        } finally {
+          dlhubMod.pingHub = orig.ping;
+          dlhubMod.ensureHub = orig.ensure;
+          dlhubMod.hubJson = orig.hubJson;
+          cfgMod.config.OUTPUT_DIR = saved.O; cfgMod.config.CACHE_DIR = saved.C; cfgMod.config.LOG_DIR = saved.L;
+          try { fs.rmSync(base, { recursive: true, force: true }); } catch { /* ignore */ }
+        }
+      });
+
       srv.close();
       // close() 不关 keep-alive 连接，销毁一下免得测试进程挂着不退
       srv.closeAllConnections && srv.closeAllConnections();
@@ -10265,6 +10347,144 @@ test('saveToken replace：换账号不继承旧账号名', () => {
       try { await ns.cancelReceive(); } catch { /* ignore */ }
       cfg.config.OUTPUT_DIR = oldOut;
       cfg.config.CACHE_DIR = oldCache;
+      fs.rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  await testAsync('本机导入任务：只接受导入目录的 .pkg，不参与账号中止，重载后仍可重试', async () => {
+    const configMod = require('../src/config');
+    const base = tmp('local-hub');
+    const oldCache = configMod.config.CACHE_DIR;
+    const cache = path.join(base, 'cache');
+    const localDir = path.join(cache, 'local-import');
+    fs.mkdirSync(localDir, { recursive: true });
+    const pkg1 = path.join(localDir, 'a.pkg'); fs.writeFileSync(pkg1, 'pkg-a');
+    const pkg2 = path.join(localDir, 'b.pkg'); fs.writeFileSync(pkg2, 'pkg-b');
+    const notPkg = path.join(localDir, 'evil.zip'); fs.writeFileSync(notPkg, 'zip');
+    const outside = path.join(base, 'outside.pkg'); fs.writeFileSync(outside, 'x');
+    configMod.config.CACHE_DIR = cache;
+    const d = deferredRunner();
+    const stateFile = path.join(base, 'state.json');
+    const hub = dlhub.createHub({ runner: d.runner, file: stateFile, maxConcurrent: 1 });
+    try {
+      assert.throws(() => hub.add({ localPkg: outside }), /本机导入目录/);
+      assert.throws(() => hub.add({ localPkg: notPkg }), /本机导入目录/);
+      assert.throws(() => hub.add({ localPkg: path.join(localDir, 'missing.pkg') }), /不存在|清理/);
+      const job = hub.add({ localPkg: pkg1, title: '桌面 pkg 导入' });
+      const second = hub.add({ localPkg: pkg2, title: '第二条本机导入' });
+      assert.strictEqual(job.itemId, '');
+      assert.strictEqual(job.engine, 'local');
+      assert.strictEqual(hub.view(job).local, true);
+      await waitUntil(() => d.calls.length === 1 && hub.get(job.id).state === 'packing');
+      assert.strictEqual(hub.get(job.id).state, 'packing', '本机导入应直接进入转换态，不显示下载中');
+      assert.strictEqual(hub.abortForAccountChange('账号退出'), 0, '退出登录不能打断本机导入任务');
+      assert.strictEqual(hub.get(second.id).state, 'queued');
+      assert.strictEqual(hub.cancel(second.id), true);
+      assert.strictEqual(hub.get(second.id).state, 'cancelled');
+      d.calls[0].resolve({ result: { outFile: path.join(base, 'out.mpkg'), size: 1, type: 'scene' } });
+      await waitUntil(() => hub.get(job.id).state === 'done');
+      assert.strictEqual(hub.pause(job.id), false);
+
+      // 重载：本机任务不能因为 itemId 为空被丢掉
+      hub.stop();
+      const hub2 = dlhub.createHub({ runner: d.runner, file: stateFile, maxConcurrent: 1 });
+      try {
+        const r2 = hub2.list().map((x) => hub2.view(x)).find((x) => x.id === second.id);
+        assert.ok(r2 && r2.local === true && r2.itemId === '', '重载后本机任务不能丢');
+        const retried = hub2.retry(second.id);
+        assert.strictEqual(retried.state, 'queued');
+        await waitUntil(() => d.calls.length === 2 && hub2.get(second.id).state === 'packing');
+        d.calls[1].resolve({ result: { outFile: path.join(base, 'out2.mpkg'), size: 1, type: 'scene' } });
+        await waitUntil(() => hub2.get(second.id).state === 'done');
+        assert.strictEqual(hub2.forget(second.id), true);
+        await waitUntil(() => !fs.existsSync(pkg2));
+        assert.strictEqual(fs.existsSync(pkg2), false, '移除本机任务应清理源 pkg');
+        assert.strictEqual(fs.existsSync(pkg1), true, '别的任务的源包不能被误删');
+        hub2.forget(job.id);
+        await waitUntil(() => !fs.existsSync(pkg1));
+        assert.strictEqual(fs.existsSync(pkg1), false, '移除已完成任务也清理源包');
+      } finally {
+        hub2.stop();
+      }
+    } finally {
+      configMod.config.CACHE_DIR = oldCache;
+      fs.rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  await testAsync('本机导入转换：解包桌面 pkg → 走转换管线输出 mpkg，同名自动编号并清理临时文件', async () => {
+    const configMod = require('../src/config');
+    const packjob = require('../src/packjob');
+    const rt = require('../src/rusttex');
+    const base = tmp('local-pack');
+    const cache = path.join(base, 'cache');
+    const out = path.join(base, 'out');
+    const localDir = path.join(cache, 'local-import');
+    fs.mkdirSync(localDir, { recursive: true }); fs.mkdirSync(out, { recursive: true });
+    const old = { C: configMod.config.CACHE_DIR, O: configMod.config.OUTPUT_DIR };
+    configMod.config.CACHE_DIR = cache; configMod.config.OUTPUT_DIR = out;
+    const sceneSrc = path.join(base, 'scene-src'); fs.mkdirSync(sceneSrc);
+    fs.writeFileSync(path.join(sceneSrc, 'scene.json'), '{"camera":{"fov":50},"objects":[]}');
+    const scenePkg = path.join(base, 'scene.pkg');
+    rt.pkgPack(sceneSrc, scenePkg, { magic: pkgformat.MAGIC_PC });
+    const projSrc = path.join(base, 'proj-src'); fs.mkdirSync(projSrc);
+    fs.writeFileSync(path.join(projSrc, 'project.json'), JSON.stringify({
+      type: 'scene', file: 'scene.pkg', title: '桌面导入测试', workshopid: '123',
+    }));
+    fs.copyFileSync(scenePkg, path.join(projSrc, 'scene.pkg'));
+    const pkg1 = path.join(localDir, 'one.pkg');
+    rt.pkgPack(projSrc, pkg1, { magic: pkgformat.MAGIC_PC });
+    const existing = path.join(out, '桌面导入壁纸.mpkg');
+    fs.writeFileSync(existing, 'old-output');
+    const hub = dlhub.createHub({
+      runner: (job, hooks) => packjob.runJob(job, hooks),
+      file: path.join(base, 'state.json'), maxConcurrent: 1,
+    });
+    try {
+      const job = hub.add({ localPkg: pkg1, title: '桌面导入壁纸', preset: 'high' });
+      await waitUntil(() => hub.get(job.id).state === 'done' || hub.get(job.id).state === 'failed', 30000);
+      const doneJob = hub.get(job.id);
+      assert.strictEqual(doneJob.state, 'done', doneJob.error || '本机导入转换应成功');
+      assert.strictEqual(doneJob.result.outFile, path.join(out, '桌面导入壁纸_2.mpkg'));
+      assert.ok(fs.existsSync(path.join(out, '桌面导入壁纸_2.mpkg')));
+      assert.strictEqual(fs.readFileSync(existing, 'utf8'), 'old-output', '不能覆盖已有同名成品');
+      assert.ok(!fs.existsSync(pkg1), '成功后应清理本机导入源 pkg');
+      assert.ok(!fs.existsSync(path.join(cache, 'local-jobs', job.id)), '成功后应清理解包目录');
+      const v = hub.view(doneJob);
+      assert.strictEqual(v.local, true);
+      assert.strictEqual(v.outFile, '桌面导入壁纸_2.mpkg');
+
+      // 裸桌面 scene.pkg（只有场景资源没有 project.json）：自动补最小工程描述后转换
+      const barePkg = path.join(localDir, 'bare_scene.pkg');
+      fs.copyFileSync(scenePkg, barePkg);
+      const bareJob = hub.add({ localPkg: barePkg, title: '裸场景包', preset: 'high' });
+      await waitUntil(() => hub.get(bareJob.id).state === 'done' || hub.get(bareJob.id).state === 'failed', 30000);
+      const bareDone = hub.get(bareJob.id);
+      assert.strictEqual(bareDone.state, 'done', bareDone.error || '裸 scene.pkg 也应能转换');
+      assert.ok(fs.existsSync(path.join(out, '裸场景包.mpkg')));
+      const bareEntries = rt.pkgList(path.join(out, '裸场景包.mpkg')).entries.map((e) => e.path);
+      assert.ok(bareEntries.includes('project.json') && bareEntries.includes('scene.json'),
+        `转换后的 mpkg 应带 project.json 与 scene.json：${bareEntries.join(', ')}`);
+
+      // 坏包：失败并归类到本机导入，源文件保留供排查；移除卡片后清理
+      const badPkg = path.join(localDir, 'bad.pkg');
+      fs.writeFileSync(badPkg, 'broken pkg bytes');
+      const bad = hub.add({ localPkg: badPkg, title: '坏包' });
+      await waitUntil(() => hub.get(bad.id).state === 'failed' || hub.get(bad.id).state === 'done', 15000);
+      const badJob = hub.get(bad.id);
+      assert.strictEqual(badJob.state, 'failed');
+      assert.match(badJob.error, /桌面 pkg|本机导入/);
+      const errInfo = require('../src/errors').classifyError(badJob.error);
+      assert.strictEqual(errInfo.category, 'local-import');
+      assert.ok(fs.existsSync(badPkg), '失败时先保留源包');
+      hub.forget(bad.id);
+      await waitUntil(() => !fs.existsSync(badPkg));
+      assert.strictEqual(fs.existsSync(badPkg), false, '移除失败任务后清理源包');
+      assert.ok(fs.existsSync(existing));
+      assert.ok(fs.existsSync(path.join(out, '桌面导入壁纸_2.mpkg')));
+    } finally {
+      hub.stop();
+      configMod.config.CACHE_DIR = old.C; configMod.config.OUTPUT_DIR = old.O;
       fs.rmSync(base, { recursive: true, force: true });
     }
   });

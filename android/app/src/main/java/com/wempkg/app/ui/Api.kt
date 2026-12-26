@@ -277,6 +277,8 @@ data class Job(
     val packTotal: Int = 0,
     /** 工坊条目 id；旧任务可能为空 */
     val itemId: String = "",
+    /** 本机导入的桌面 pkg 转换任务（不来自工坊、不需要 Steam 账号） */
+    val local: Boolean = false,
     /** 服务端失败分类：title/hint 可直接展示，category 用于图标/重试判断 */
     val errorInfo: ErrorInfo? = null,
 )
@@ -311,6 +313,7 @@ fun JSONObject.toJob(): Job {
         packDone = p?.intOf("packDone") ?: 0,
         packTotal = p?.intOf("packTotal") ?: 0,
         itemId = str("itemId"),
+        local = optBoolean("local", false),
         errorInfo = optJSONObject("errorInfo")?.let {
             ErrorInfo(
                 category = it.str("category"),

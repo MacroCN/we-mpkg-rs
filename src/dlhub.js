@@ -230,6 +230,7 @@ function createHub(opts = {}) {
   function serializeJob(j) {
     return {
       id: j.id, itemId: j.itemId, title: j.title,
+      localPkg: j.localPkg || null,
       raw: !!j.raw, preset: j.preset, videoPreset: j.videoPreset, preserveAudio: !!j.preserveAudio,
       mode: j.mode || null,
       videoMagic: j.videoMagic, engine: j.engine || null, reference: j.reference || null,
@@ -343,10 +344,17 @@ function createHub(opts = {}) {
     const st = readJsonSafe(file);
     if (!st || !Array.isArray(st.jobs)) return;
     for (const raw of st.jobs) {
-      if (!raw || !raw.id || !raw.itemId) continue;
+      if (!raw || !raw.id) continue;
+      let localPkg = null;
+      if (raw.localPkg) {
+        try { localPkg = normalizeLocalPkg(raw.localPkg, { mustExist: false }); } catch { localPkg = null; }
+      }
+      if (!raw.itemId && !localPkg) continue;
+      const itemId = raw.itemId ? String(raw.itemId) : '';
       const job = {
-        id: raw.id, itemId: String(raw.itemId), title: raw.title || `wallpaper_${raw.itemId}`,
-        raw: !!raw.raw, preset: raw.preset || 'high', videoPreset: raw.videoPreset || defaultVideoPreset(),
+        id: raw.id, itemId, localPkg,
+        title: raw.title || (localPkg ? path.basename(localPkg, path.extname(localPkg)) : `wallpaper_${itemId}`),
+        raw: localPkg ? false : !!raw.raw, preset: raw.preset || 'high', videoPreset: raw.videoPreset || defaultVideoPreset(),
         preserveAudio: !!raw.preserveAudio,
         mode: raw.mode || null,
         videoMagic: raw.videoMagic || '0020', engine: raw.engine || null, reference: raw.reference || null,
@@ -358,7 +366,7 @@ function createHub(opts = {}) {
         workerActive: false, accountAbort: false, accountAbortReason: '',
       };
       if (raw.state === 'downloading' || raw.state === 'packing') {
-        job.log.push('上次进程中断，已重新排队（下载支持按块续传）');
+        job.log.push(localPkg ? '上次进程中断，已重新排队（将重新解包并转换）' : '上次进程中断，已重新排队（下载支持按块续传）');
         job.progress = Object.assign(defaultProgress(), { phase: 'queued', detail: '上次中断，重新排队' });
       }
       if (job.state === 'done' || job.state === 'failed' || job.state === 'cancelled') {
@@ -375,7 +383,10 @@ function createHub(opts = {}) {
       && (j.state === 'done' || j.state === 'failed' || j.state === 'cancelled'));
     if (finished.length <= KEEP_HISTORY) return;
     finished.sort((a, b) => (b.finishedAt || 0) - (a.finishedAt || 0));
-    for (const j of finished.slice(KEEP_HISTORY)) jobs.delete(j.id);
+    for (const j of finished.slice(KEEP_HISTORY)) {
+      jobs.delete(j.id);
+      if (j.localPkg) purgeJobCache(j);
+    }
   }
 
   function pushLog(job, line) {
@@ -585,7 +596,7 @@ function createHub(opts = {}) {
     job.workerActive = true;
     job.accountAbort = false;
     job.accountAbortReason = '';
-    job.state = 'downloading';
+    job.state = job.localPkg ? 'packing' : 'downloading';
     job.startedAt = job.startedAt || Date.now();
     job.error = null;
     const cpu0 = process.cpuUsage();
@@ -726,7 +737,9 @@ function createHub(opts = {}) {
         .filter((j) => j.state === 'queued' && !j.cancelRequested)
         .sort((a, b) => a.createdAt - b.createdAt)[0];
       if (!next) return;
-      next.progress = Object.assign(defaultProgress(), { phase: 'download', percent: 0, detail: '准备下载' });
+      next.progress = Object.assign(defaultProgress(), next.localPkg
+        ? { phase: 'prepare', percent: 0, detail: '准备解包转换' }
+        : { phase: 'download', percent: 0, detail: '准备下载' });
       run(next); // 不 await：并发由 running 计数控制
     }
   }
@@ -753,29 +766,72 @@ function createHub(opts = {}) {
     return abs;
   }
 
+  /**
+   * 本机导入的桌面 .pkg：只接受 <CACHE_DIR>/local-import 根目录下的 .pkg 文件，
+   * 防止任务接口被用来读取/解包任意本地文件。
+   */
+  function normalizeLocalPkg(raw, opts = {}) {
+    if (raw === undefined || raw === null || raw === '') return null;
+    if (typeof raw !== 'string') {
+      const err = new Error('localPkg 必须是字符串路径');
+      err.statusCode = 400;
+      throw err;
+    }
+    const baseDir = path.resolve(config.CACHE_DIR, 'local-import');
+    let realDir = baseDir;
+    try { realDir = fs.realpathSync(baseDir); } catch { /* 目录尚未创建时按字面校验 */ }
+    let abs = path.resolve(raw);
+    if (opts.mustExist !== false) {
+      try { abs = fs.realpathSync(abs); } catch {
+        const err = new Error('本机导入的 pkg 文件不存在或已被清理，请重新导入');
+        err.statusCode = 400;
+        throw err;
+      }
+    }
+    const rel = path.relative(realDir, abs);
+    if (!rel || rel.startsWith('..') || path.isAbsolute(rel) || rel.includes(path.sep) || !/\.pkg$/i.test(abs)) {
+      const err = new Error('本地 pkg 只允许来自本机导入目录');
+      err.statusCode = 400;
+      throw err;
+    }
+    if (opts.mustExist !== false) {
+      let st = null;
+      try { st = fs.statSync(abs); } catch { /* 不存在按无效处理 */ }
+      if (!st || !st.isFile() || st.size <= 0) {
+        const err = new Error('本机导入的 pkg 文件无效或为空');
+        err.statusCode = 400;
+        throw err;
+      }
+    }
+    return abs;
+  }
+
   function add(req = {}) {
     if (!req || typeof req !== 'object' || Array.isArray(req)) throw new Error('任务参数必须是对象');
     const input = /** @type {any} */ (req);
-    if (!input.id) throw new Error('缺少 id');
-    // 这个值会拼成 downloads/js-<id>，必须纯数字（防 "../evil" 写到下载目录之外）
-    const itemId = guard.assertItemId(input.id);
+    const localPkg = normalizeLocalPkg(input.localPkg);
+    const local = !!localPkg;
+    if (!local && !input.id) throw new Error('缺少 id');
+    // 这个值会拼成 downloads/js-<id>，必须纯数字（防 "../evil" 写到下载目录之外）；本机导入任务不需要工坊 ID
+    const itemId = local ? '' : guard.assertItemId(input.id);
     const job = {
       id: `d${++seq}`,
       itemId,
-      title: normalizeTitle(input.title, itemId),
-      raw: !!input.raw,
+      localPkg,
+      title: normalizeTitle(input.title, local ? path.basename(localPkg, path.extname(localPkg)) : itemId),
+      raw: local ? false : !!input.raw,
       mode: input.mode === 'web' ? 'web' : null,
       preset: typeof input.preset === 'string' && input.preset ? input.preset : 'high',
       videoPreset: typeof input.videoPreset === 'string' && input.videoPreset ? input.videoPreset : defaultVideoPreset(),
       preserveAudio: !!input.preserveAudio,
       videoMagic: typeof input.videoMagic === 'string' ? input.videoMagic : '0020',
-      engine: input.engine || null,
-      reference: normalizeReference(input.reference),
+      engine: local ? 'local' : (input.engine || null),
+      reference: local ? null : normalizeReference(input.reference),
       state: 'queued',
       progress: defaultProgress(),
       error: null,
       result: null,
-      log: [`已加入下载中心（并发上限 ${maxConcurrent}）`],
+      log: [local ? `已加入本机转换队列（并发上限 ${maxConcurrent}）` : `已加入下载中心（并发上限 ${maxConcurrent}）`],
       createdAt: Date.now(),
       startedAt: null,
       finishedAt: null,
@@ -788,12 +844,14 @@ function createHub(opts = {}) {
     };
     for (const k of JOB_PARAMS) if (job[k] === undefined) job[k] = input[k];
     // 同一个条目同时只允许一条任务：两条同时写 downloads/js-<id> 会互相截断文件、
-    // 互相删目录（尤其是「移除运行中任务后马上重新下载」这种操作）
-    const busy = [...jobs.values()].find((j) => j.itemId === itemId && isItemBusy(j));
-    if (busy) {
-      const err = new Error(`该条目已有任务在跑（${busy.id}，${busy.hidden ? '正在停止' : busy.state}），请等它结束再下`);
-      err.code = 'ITEM_BUSY';
-      throw err;
+    // 互相删目录（尤其是「移除运行中任务后马上重新下载」这种操作）；本机导入各自输出独立文件，不限同条目
+    if (!local) {
+      const busy = [...jobs.values()].find((j) => j.itemId === itemId && isItemBusy(j));
+      if (busy) {
+        const err = new Error(`该条目已有任务在跑（${busy.id}，${busy.hidden ? '正在停止' : busy.state}），请等它结束再下`);
+        err.code = 'ITEM_BUSY';
+        throw err;
+      }
     }
     jobs.set(job.id, job);
     persistNow();
@@ -839,7 +897,9 @@ function createHub(opts = {}) {
       err.code = 'ITEM_BUSY';
       throw err;
     }
-    const busy = [...jobs.values()].find((j) => j !== job && j.itemId === job.itemId && isItemBusy(j));
+    const busy = (!job.localPkg && job.itemId)
+      ? [...jobs.values()].find((j) => j !== job && j.itemId === job.itemId && isItemBusy(j))
+      : null;
     if (busy) {
       const err = new Error(`该条目已有任务在跑（${busy.id}，${busy.hidden ? '正在停止' : busy.state}），请等它结束再重试`);
       err.code = 'ITEM_BUSY';
@@ -872,6 +932,7 @@ function createHub(opts = {}) {
     let count = 0;
     const now = Date.now();
     for (const job of jobs.values()) {
+      if (job.localPkg) continue; // 本机导入不依赖 Steam 账号，退出/换号不应打断
       if (job.state === 'queued') {
         job.state = 'failed';
         job.error = msg;
@@ -933,7 +994,14 @@ function createHub(opts = {}) {
    * 同一条目换画质档位重打包时不重新下载。若还有同条目的活跃任务在跑，缓存先留着。
    */
   function purgeJobCache(job) {
-    if (!job || !job.itemId) return;
+    if (!job) return;
+    if (job.localPkg) {
+      try {
+        require('./packjob').clearLocalJobFiles(job).catch((e) => logger(`清理本机导入缓存失败: ${e.message}`));
+      } catch (e) { /* 清理失败不影响移除记录 */ }
+      return;
+    }
+    if (!job.itemId) return;
     const active = [...jobs.values()].some((j) => j !== job && j.itemId === job.itemId && isItemBusy(j));
     if (active) return;
     try {
@@ -981,6 +1049,7 @@ function createHub(opts = {}) {
   function view(j, { logs = false } = {}) {
     const base = {
       id: j.id, itemId: j.itemId, title: j.title, state: j.state,
+      local: !!j.localPkg,
       raw: j.raw, preset: j.preset, videoPreset: j.videoPreset, preserveAudio: j.preserveAudio, videoMagic: j.videoMagic,
       progress: j.progress, error: j.error,
       errorInfo: j.error ? classifyError(j.error) : null, createdAt: j.createdAt,
