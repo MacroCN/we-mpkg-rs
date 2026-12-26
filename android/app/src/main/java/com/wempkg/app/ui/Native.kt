@@ -7,7 +7,7 @@ interface NativeHost {
     fun pickFolder()
     fun quitApp()
 
-    /** 系统文件选择器选一个 .mpkg，拷到 Node 暂存目录后通过 Native.onMpkgImportResult 回传 */
+    /** 系统文件选择器选一个 .mpkg / .pkg / 原格式 .zip，拷到 Node 暂存目录后通过 Native.onMpkgImportResult 回传 */
     fun pickMpkgFile()
 
     /** 系统文件选择器选替换条目用的媒体文件，按 entry 回传暂存路径 */

@@ -1592,9 +1592,10 @@ const server = http.createServer(async (req, res) => {
     if (pn === '/api/outputs/import' && req.method === 'POST') {
       ensureDirs();
       const body = await readJsonBody(req);
-      const staged = resolveStagedInput(body.path, ['.mpkg', '.pkg']);
-      if (!staged) return json(res, 400, { error: '导入文件无效（只支持 .mpkg 或桌面 .pkg）' });
-      if (!staged.toLowerCase().endsWith('.pkg')) {
+      const staged = resolveStagedInput(body.path, ['.mpkg', '.pkg', '.zip']);
+      if (!staged) return json(res, 400, { error: '导入文件无效（只支持 .mpkg、桌面 .pkg 或原格式 .zip）' });
+      const stagedExt = path.extname(staged).toLowerCase();
+      if (stagedExt === '.mpkg') {
         const mpkgtool = require('./mpkgtool');
         let r;
         try {
@@ -1604,7 +1605,8 @@ const server = http.createServer(async (req, res) => {
         }
         return json(res, 200, { ok: true, ...r });
       }
-      // 桌面 .pkg：先检查容器，再移入本机导入目录并创建本地转换任务（任务里解包后走手机端转换管线）
+      // 桌面 .pkg / 原格式 .zip：先预检容器/工程类型，再移入本机导入目录并创建本地转换任务
+      // （任务里解包后走手机端转换管线）
       const parsedOpts = parsePackingOptions(body);
       if (parsedOpts.error) {
         await removeStagedFile(staged);
@@ -1614,21 +1616,48 @@ const server = http.createServer(async (req, res) => {
       let moved = null;
       let out = null;
       try {
-        const inspect = await mpkgtool.inspectMpkg(staged);
-        if (!inspect.ok) {
-          const firstErr = (inspect.issues || []).find((x) => x.level === 'error') || (inspect.issues || [])[0];
-          out = { status: 422, body: { error: `不是有效的桌面 pkg 容器${firstErr && firstErr.message ? `：${firstErr.message}` : ''}` } };
-        } else if (inspect.type === 'web') {
-          out = { status: 422, body: { error: '网页类型 pkg 不支持转换为 MPKG：手机端没有桌面浏览器运行环境' } };
-        } else if (inspect.type === 'application') {
-          out = { status: 422, body: { error: 'Application 类型 pkg 是桌面端程序，手机端没有运行环境，无法转换' } };
+        let inspect = null;
+        let inspectError = '';
+        if (stagedExt === '.zip') {
+          const zi = await runToolboxTask(() => require('./zipimport').inspectRawZip(staged));
+          if (!zi.ok) inspectError = zi.error || '不是有效的原格式 zip';
+          else inspect = { ok: true, type: zi.type };
         } else {
-          const rawTitle = String(body.filename || path.basename(staged) || 'imported.pkg');
-          const title = path.basename(rawTitle).replace(/\.pkg$/i, '').replace(/[\u0000-\u001f\u007f]+/g, ' ').trim().slice(0, 200) || 'imported';
+          inspect = await mpkgtool.inspectMpkg(staged);
+          if (!inspect.ok) {
+            const firstErr = (inspect.issues || []).find((x) => x.level === 'error') || (inspect.issues || [])[0];
+            inspectError = `不是有效的桌面 pkg 容器${firstErr && firstErr.message ? `：${firstErr.message}` : ''}`;
+          }
+        }
+        if (inspectError) {
+          out = { status: 422, body: { error: inspectError } };
+        } else if (inspect.type === 'web') {
+          out = {
+            status: 422,
+            body: {
+              error: stagedExt === '.zip'
+                ? '网页类型原格式 zip 不支持转换为 MPKG：手机端没有桌面浏览器运行环境'
+                : '网页类型 pkg 不支持转换为 MPKG：手机端没有桌面浏览器运行环境',
+            },
+          };
+        } else if (inspect.type === 'application') {
+          out = {
+            status: 422,
+            body: {
+              error: stagedExt === '.zip'
+                ? 'Application 类型原格式 zip 是桌面端程序，手机端没有运行环境，无法转换'
+                : 'Application 类型 pkg 是桌面端程序，手机端没有运行环境，无法转换',
+            },
+          };
+        } else {
+          const rawTitle = String(body.filename || path.basename(staged) || 'imported');
+          let baseTitle = path.basename(rawTitle).replace(/\.(pkg|zip)$/i, '');
+          if (stagedExt === '.zip') baseTitle = baseTitle.replace(/_raw$/i, '');
+          const title = baseTitle.replace(/[\u0000-\u001f\u007f]+/g, ' ').trim().slice(0, 200) || 'imported';
           const localDir = path.join(config.CACHE_DIR, 'local-import');
           await fs.promises.mkdir(localDir, { recursive: true });
           const token = require('crypto').randomBytes(8).toString('hex');
-          moved = path.join(localDir, `${Date.now()}_${token}.pkg`);
+          moved = path.join(localDir, `${Date.now()}_${token}${stagedExt}`);
           try {
             await fs.promises.rename(staged, moved);
           } catch (e) {

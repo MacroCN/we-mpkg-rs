@@ -5137,6 +5137,111 @@ await testAsync('导出原始资源：project.json 的 file 写成 scene.json �
   }
 });
 
+await testAsync('原格式 zip：预检识别 video/scene/web/套壳目录，流式解包校验 CRC 并拒绝危险条目', async () => {
+  const os = require('os');
+  const ziptool = require('../src/zipimport');
+  const zipMod = require('../src/zip');
+  const rawexport = require('../src/rawexport');
+  const rt = require('../src/rusttex');
+  const pkgformat = require('../src/pkgformat');
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'zipimport-'));
+  try {
+    // video 原始资源：project.json + mp4 原样打包
+    const vdir = path.join(base, 'v-src'); fs.mkdirSync(vdir);
+    fs.writeFileSync(path.join(vdir, 'project.json'), JSON.stringify({ type: 'video', file: 'a.mp4', title: 'v' }));
+    const mp4Bytes = Buffer.alloc(70000, 9);
+    fs.writeFileSync(path.join(vdir, 'a.mp4'), mp4Bytes);
+    const vraw = await rawexport.exportRaw(vdir, { id: '101', title: '视频原格式', outDir: base });
+    const vinspect = await ziptool.inspectRawZip(vraw.outFile);
+    assert.deepStrictEqual({ ok: vinspect.ok, type: vinspect.type, fileCount: vinspect.fileCount }, { ok: true, type: 'video', fileCount: 2 });
+    const vext = path.join(base, 'v-ext');
+    const vex = await ziptool.extractZip(vraw.outFile, vext);
+    assert.strictEqual(vex.entryCount, 2);
+    assert.strictEqual(Buffer.compare(fs.readFileSync(path.join(vext, 'a.mp4')), mp4Bytes), 0, '解包后的 mp4 应与原始字节一致');
+    assert.strictEqual(JSON.parse(fs.readFileSync(path.join(vext, 'project.json'), 'utf8')).type, 'video');
+
+    // scene 原始资源：zip 里只有解包后的 scene.json 等文件，没有 project.json
+    const sdir = path.join(base, 's-src'); fs.mkdirSync(path.join(sdir, 'inner'), { recursive: true });
+    fs.writeFileSync(path.join(sdir, 'inner', 'scene.json'), '{"objects":[]}');
+    rt.pkgPack(path.join(sdir, 'inner'), path.join(sdir, 'scene.pkg'), { magic: pkgformat.MAGIC_PC });
+    fs.writeFileSync(path.join(sdir, 'project.json'), JSON.stringify({ type: 'scene', file: 'scene.pkg', title: 's' }));
+    const sraw = await rawexport.exportRaw(sdir, { id: '102', title: '场景原格式', outDir: base });
+    const sinspect = await ziptool.inspectRawZip(sraw.outFile);
+    assert.strictEqual(sinspect.ok, true);
+    assert.strictEqual(sinspect.type, 'scene');
+    assert.strictEqual(sinspect.synthetic, true, '没有 project.json 的 scene 原始资源应标记 synthetic');
+
+    // web 原始资源：走离线网页包，明确识别为 web（导入时拒绝转换）
+    const wdir = path.join(base, 'w-src'); fs.mkdirSync(wdir);
+    fs.writeFileSync(path.join(wdir, 'project.json'), JSON.stringify({ type: 'web', file: 'index.html' }));
+    fs.writeFileSync(path.join(wdir, 'index.html'), '<html></html>');
+    const wraw = await rawexport.exportRaw(wdir, { id: '103', title: '网页原格式', outDir: base });
+    assert.strictEqual((await ziptool.inspectRawZip(wraw.outFile)).type, 'web');
+
+    // 用户自行重新压缩时套了一层顶层目录，也要按相对根识别
+    const wrapRoot = path.join(base, 'wrap-root');
+    const wrapProj = path.join(wrapRoot, '工程目录');
+    fs.mkdirSync(wrapProj, { recursive: true });
+    fs.writeFileSync(path.join(wrapProj, 'project.json'), JSON.stringify({ type: 'scene', file: 'scene.json' }));
+    fs.writeFileSync(path.join(wrapProj, 'scene.json'), '{"objects":[]}');
+    const wrapZip = path.join(base, 'wrapped.zip');
+    await zipMod.zipDirToFile(wrapRoot, wrapZip);
+    const winspect = await ziptool.inspectRawZip(wrapZip);
+    assert.strictEqual(winspect.ok, true);
+    assert.strictEqual(winspect.type, 'scene');
+
+    // 缺少工程描述的普通 zip 不能当原格式转换
+    const junk = path.join(base, 'junk'); fs.mkdirSync(junk);
+    fs.writeFileSync(path.join(junk, 'readme.txt'), 'hello');
+    const junkZip = path.join(base, 'junk.zip');
+    await zipMod.zipDirToFile(junk, junkZip);
+    const jinspect = await ziptool.inspectRawZip(junkZip);
+    assert.strictEqual(jinspect.ok, false);
+    assert.match(jinspect.error, /缺少 project\.json/);
+
+    // 路径穿越：目录名 aa 改成 .. 后，预检与解包都必须拒绝
+    const evilRoot = path.join(base, 'evil-src');
+    fs.mkdirSync(path.join(evilRoot, 'aa'), { recursive: true });
+    fs.writeFileSync(path.join(evilRoot, 'aa', 'evil.txt'), 'oops');
+    const evilZip = path.join(base, 'evil.zip');
+    await zipMod.zipDirToFile(evilRoot, evilZip);
+    const rawEvil = fs.readFileSync(evilZip);
+    const needle = Buffer.from('aa/evil.txt');
+    let at = rawEvil.indexOf(needle);
+    while (at >= 0) { rawEvil.write('../evil.txt', at, 'latin1'); at = rawEvil.indexOf(needle, at + 1); }
+    fs.writeFileSync(evilZip, rawEvil);
+    const einspect = await ziptool.inspectRawZip(evilZip);
+    assert.strictEqual(einspect.ok, false);
+    assert.match(einspect.error, /不安全的路径/);
+    let evilErr = null;
+    try { await ziptool.extractZip(evilZip, path.join(base, 'evil-out')); } catch (e) { evilErr = e; }
+    assert.ok(evilErr && /不安全的路径/.test(evilErr.message), '解包必须拒绝 zip-slip');
+    assert.ok(!fs.existsSync(path.join(base, 'evil.txt')), '不能在目标目录之外写出文件');
+
+    // 加密条目与符号链接条目都拒绝
+    const plainZip = path.join(base, 'plain.zip');
+    const plainRoot = path.join(base, 'plain-src'); fs.mkdirSync(plainRoot);
+    fs.writeFileSync(path.join(plainRoot, 'project.json'), JSON.stringify({ type: 'scene', file: 'scene.json' }));
+    fs.writeFileSync(path.join(plainRoot, 'scene.json'), '{"objects":[]}');
+    await zipMod.zipDirToFile(plainRoot, plainZip);
+    const cdAt = (buf) => buf.indexOf(Buffer.from([0x50, 0x4b, 0x01, 0x02]));
+    const encryptedZip = path.join(base, 'encrypted.zip');
+    const encBuf = fs.readFileSync(plainZip);
+    let cd = cdAt(encBuf); assert.ok(cd >= 0);
+    encBuf.writeUInt16LE(encBuf.readUInt16LE(cd + 8) | 1, cd + 8);
+    fs.writeFileSync(encryptedZip, encBuf);
+    assert.match((await ziptool.inspectRawZip(encryptedZip)).error, /加密/);
+    const linkZip = path.join(base, 'link.zip');
+    const linkBuf = fs.readFileSync(plainZip);
+    cd = cdAt(linkBuf); assert.ok(cd >= 0);
+    linkBuf.writeUInt32LE((0o120777 << 16) >>> 0, cd + 38);
+    fs.writeFileSync(linkZip, linkBuf);
+    assert.match((await ziptool.inspectRawZip(linkZip)).error, /符号链接/);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
 test('纹理转换：像素行序保持原样，移动端形态不被二次编码', () => {
   const t = require('../src/tex');
   const W = 4, H = 4;
@@ -8450,6 +8555,111 @@ test('saveToken replace：换账号不继承旧账号名', () => {
         }
       });
 
+      await testAsync('HTTP：/api/outputs/import 支持原格式 zip，预检 scene/video 后创建本地转换任务并拒绝网页/程序/坏包', async () => {
+        const cfgMod = require('../src/config');
+        const dlhubMod = require('../src/dlhub');
+        const rt = require('../src/rusttex');
+        const rawexport = require('../src/rawexport');
+        const zipMod = require('../src/zip');
+        const base = tmp('http-local-zip');
+        const out = path.join(base, 'out');
+        const cache = path.join(base, 'cache');
+        const logs = path.join(base, 'logs');
+        fs.mkdirSync(out); fs.mkdirSync(cache); fs.mkdirSync(logs);
+        const saved = { O: cfgMod.config.OUTPUT_DIR, C: cfgMod.config.CACHE_DIR, L: cfgMod.config.LOG_DIR };
+        cfgMod.config.OUTPUT_DIR = out; cfgMod.config.CACHE_DIR = cache; cfgMod.config.LOG_DIR = logs;
+        const orig = { ping: dlhubMod.pingHub, ensure: dlhubMod.ensureHub, hubJson: dlhubMod.hubJson };
+        const calls = [];
+        dlhubMod.pingHub = async () => null;
+        dlhubMod.ensureHub = async () => ({ port: 45555, url: 'http://127.0.0.1:45555', embedded: true });
+        dlhubMod.hubJson = async (port, method, pathname, body) => {
+          calls.push({ port, method, pathname, body });
+          return { status: 200, body: { jobId: 'd88' } };
+        };
+        const post = (p, body) => req(p, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+        }, UI_TOKEN);
+        const stage = (name, srcZip, dirName) => {
+          const dir = path.join(cache, 'import', dirName);
+          fs.mkdirSync(dir, { recursive: true });
+          const dest = path.join(dir, name);
+          fs.copyFileSync(srcZip, dest);
+          return dest;
+        };
+        try {
+          const localDir = path.join(cache, 'local-import');
+          // 网页原始资源包：明确拒绝转换
+          const webSrc = path.join(base, 'web-src'); fs.mkdirSync(webSrc);
+          fs.writeFileSync(path.join(webSrc, 'project.json'), JSON.stringify({ type: 'web', file: 'index.html' }));
+          fs.writeFileSync(path.join(webSrc, 'index.html'), '<html></html>');
+          const webZip = path.join(base, 'web_raw.zip');
+          await zipMod.zipDirToFile(webSrc, webZip);
+          let staged = stage('网页_1_raw.zip', webZip, 'req-zweb');
+          let r = await post('/api/outputs/import', { path: staged });
+          let j = await r.json();
+          assert.strictEqual(r.status, 422, JSON.stringify(j));
+          assert.match(j.error || '', /网页类型原格式 zip/);
+          assert.ok(!fs.existsSync(staged) && !fs.existsSync(path.dirname(staged)), '拒绝后清理暂存文件与空目录');
+
+          // Application 原始资源包：明确拒绝转换
+          const appSrc = path.join(base, 'app-src'); fs.mkdirSync(appSrc);
+          fs.writeFileSync(path.join(appSrc, 'project.json'), JSON.stringify({ type: 'application', file: 'app.exe' }));
+          fs.writeFileSync(path.join(appSrc, 'app.exe'), 'exe');
+          const appZip = path.join(base, 'app_raw.zip');
+          await zipMod.zipDirToFile(appSrc, appZip);
+          staged = stage('程序_2_raw.zip', appZip, 'req-zapp');
+          r = await post('/api/outputs/import', { path: staged });
+          j = await r.json();
+          assert.strictEqual(r.status, 422, JSON.stringify(j));
+          assert.match(j.error || '', /Application 类型原格式 zip/);
+          assert.ok(!fs.existsSync(staged));
+
+          // 缺少工程描述的普通 zip：预检直接拒绝
+          const junkSrc = path.join(base, 'junk-src'); fs.mkdirSync(junkSrc);
+          fs.writeFileSync(path.join(junkSrc, 'readme.txt'), 'hello');
+          const junkZip = path.join(base, 'junk.zip');
+          await zipMod.zipDirToFile(junkSrc, junkZip);
+          staged = stage('not-wallpaper.zip', junkZip, 'req-zjunk');
+          r = await post('/api/outputs/import', { path: staged });
+          j = await r.json();
+          assert.strictEqual(r.status, 422, JSON.stringify(j));
+          assert.match(j.error || '', /缺少 project\.json/);
+          assert.ok(!fs.existsSync(staged));
+          assert.strictEqual(calls.length, 0, '预检拒绝的包不能创建任务');
+          assert.ok(!fs.existsSync(localDir), '预检拒绝的包不能落 local-import');
+
+          // 有效 scene 原格式包：移入 local-import、创建本机任务，标题去掉 _raw
+          const sceneSrc = path.join(base, 'scene-src'); fs.mkdirSync(path.join(sceneSrc, 'inner'), { recursive: true });
+          fs.writeFileSync(path.join(sceneSrc, 'inner', 'scene.json'), '{"objects":[]}');
+          rt.pkgPack(path.join(sceneSrc, 'inner'), path.join(sceneSrc, 'scene.pkg'), { magic: pkgformat.MAGIC_PC });
+          fs.writeFileSync(path.join(sceneSrc, 'project.json'), JSON.stringify({ type: 'scene', file: 'scene.pkg', title: '场景测试' }));
+          const sceneRaw = await rawexport.exportRaw(sceneSrc, { id: '900002', title: '场景测试', outDir: base });
+          staged = stage('场景测试_900002_raw.zip', sceneRaw.outFile, 'req-zscene');
+          r = await post('/api/outputs/import', { path: staged });
+          j = await r.json();
+          assert.strictEqual(r.status, 200, JSON.stringify(j));
+          assert.strictEqual(j.ok, true);
+          assert.strictEqual(j.queued, true);
+          assert.strictEqual(j.local, true);
+          assert.strictEqual(j.jobId, 'd88');
+          assert.strictEqual(j.task && j.task.title, '场景测试_900002');
+          assert.strictEqual(calls.length, 1);
+          assert.strictEqual(calls[0].pathname, '/api/hub/jobs');
+          const moved = calls[0].body.localPkg;
+          assert.ok(moved.startsWith(path.join(cache, 'local-import') + path.sep) && /\.zip$/i.test(moved),
+            `原格式包应移入 local-import 并保留 .zip 后缀：${moved}`);
+          assert.ok(fs.existsSync(moved), '源 zip 应保留给任务解包');
+          assert.ok(!fs.existsSync(staged) && !fs.existsSync(path.dirname(staged)), '成功导入后清理暂存副本');
+          fs.rmSync(moved, { force: true });
+        } finally {
+          dlhubMod.pingHub = orig.ping;
+          dlhubMod.ensureHub = orig.ensure;
+          dlhubMod.hubJson = orig.hubJson;
+          cfgMod.config.OUTPUT_DIR = saved.O; cfgMod.config.CACHE_DIR = saved.C; cfgMod.config.LOG_DIR = saved.L;
+          try { fs.rmSync(base, { recursive: true, force: true }); } catch { /* ignore */ }
+        }
+      });
+
       srv.close();
       // close() 不关 keep-alive 连接，销毁一下免得测试进程挂着不退
       srv.closeAllConnections && srv.closeAllConnections();
@@ -10750,7 +10960,7 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     }
   });
 
-  await testAsync('本机导入任务：只接受导入目录的 .pkg，不参与账号中止，重载后仍可重试', async () => {
+  await testAsync('本机导入任务：只接受导入目录的 .pkg/.zip，不参与账号中止，重载后仍可重试', async () => {
     const configMod = require('../src/config');
     const base = tmp('local-hub');
     const oldCache = configMod.config.CACHE_DIR;
@@ -10759,7 +10969,7 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     fs.mkdirSync(localDir, { recursive: true });
     const pkg1 = path.join(localDir, 'a.pkg'); fs.writeFileSync(pkg1, 'pkg-a');
     const pkg2 = path.join(localDir, 'b.pkg'); fs.writeFileSync(pkg2, 'pkg-b');
-    const notPkg = path.join(localDir, 'evil.zip'); fs.writeFileSync(notPkg, 'zip');
+    const notPkg = path.join(localDir, 'evil.txt'); fs.writeFileSync(notPkg, 'txt');
     const outside = path.join(base, 'outside.pkg'); fs.writeFileSync(outside, 'x');
     configMod.config.CACHE_DIR = cache;
     const d = deferredRunner();
@@ -10977,6 +11187,76 @@ test('saveToken replace：换账号不继承旧账号名', () => {
       await waitUntil(() => !fs.existsSync(badNestedPkg));
       assert.ok(fs.existsSync(existing));
       assert.ok(fs.existsSync(path.join(out, '桌面导入壁纸 (2).mpkg')));
+    } finally {
+      hub.stop();
+      configMod.config.CACHE_DIR = old.C; configMod.config.OUTPUT_DIR = old.O;
+      fs.rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  await testAsync('原格式 zip 导入转换：scene 原始资源解包 → 补 project.json → 输出 mpkg 并清理源文件', async () => {
+    const configMod = require('../src/config');
+    const packjob = require('../src/packjob');
+    const rt = require('../src/rusttex');
+    const rawexport = require('../src/rawexport');
+    const base = tmp('local-zip-pack');
+    const cache = path.join(base, 'cache');
+    const out = path.join(base, 'out');
+    const localDir = path.join(cache, 'local-import');
+    fs.mkdirSync(localDir, { recursive: true }); fs.mkdirSync(out, { recursive: true });
+    const old = { C: configMod.config.CACHE_DIR, O: configMod.config.OUTPUT_DIR };
+    configMod.config.CACHE_DIR = cache; configMod.config.OUTPUT_DIR = out;
+    const sceneSrc = path.join(base, 'scene-src'); fs.mkdirSync(path.join(sceneSrc, 'inner'), { recursive: true });
+    fs.writeFileSync(path.join(sceneSrc, 'inner', 'scene.json'), '{"camera":{"fov":50},"objects":[]}');
+    rt.pkgPack(path.join(sceneSrc, 'inner'), path.join(sceneSrc, 'scene.pkg'), { magic: pkgformat.MAGIC_PC });
+    fs.writeFileSync(path.join(sceneSrc, 'project.json'), JSON.stringify({ type: 'scene', file: 'scene.pkg', title: '原格式场景' }));
+    const rawExport = await rawexport.exportRaw(sceneSrc, { id: '900001', title: '原格式场景', outDir: base });
+    const zip1 = path.join(localDir, 'raw_scene.zip');
+    fs.copyFileSync(rawExport.outFile, zip1);
+    const hub = dlhub.createHub({
+      runner: (job, hooks) => packjob.runJob(job, hooks),
+      file: path.join(base, 'state.json'), maxConcurrent: 1,
+    });
+    try {
+      const job = hub.add({ localPkg: zip1, title: '原格式场景转换', preset: 'high' });
+      await waitUntil(() => {
+        const j = hub.get(job.id);
+        return !!j && !j.workerActive && (j.state === 'done' || j.state === 'failed');
+      }, 30000);
+      const doneJob = hub.get(job.id);
+      assert.strictEqual(doneJob.state, 'done', doneJob.error || '原格式 zip 应转换成功');
+      const outFile = path.join(out, '原格式场景转换.mpkg');
+      assert.strictEqual(doneJob.result.outFile, outFile);
+      assert.ok(fs.existsSync(outFile));
+      const sentry = rt.pkgList(outFile).entries;
+      const names = sentry.map((e) => pkgformat.normalizeEntryPath(e.path));
+      assert.ok(names.includes('project.json') && names.includes('scene.json'), `输出 mpkg 应含 project.json 与 scene.json：${names.join(', ')}`);
+      const projEntry = sentry.find((e) => pkgformat.normalizeEntryPath(e.path) === 'project.json');
+      const proj = JSON.parse(rt.pkgRead(outFile, sentry.indexOf(projEntry)).toString('utf8'));
+      assert.strictEqual(proj.type, 'scene');
+      assert.strictEqual(proj.file, 'scene.json', '补出的 project.json 应指向解包后的 scene.json');
+      assert.ok(!fs.existsSync(zip1), '成功后应清理本机导入的原格式 zip');
+      assert.ok(!fs.existsSync(path.join(cache, 'local-jobs', job.id)), '成功后应清理本机解包目录');
+      assert.ok(doneJob.log.some((l) => /解包原格式 zip/.test(l)));
+      assert.ok(doneJob.log.some((l) => /已清理本机导入/.test(l)));
+      const v = hub.view(doneJob);
+      assert.strictEqual(v.local, true);
+
+      // 损坏的原格式 zip：任务失败、归类本机导入，源文件保留到移除任务
+      const badZip = path.join(localDir, 'bad_raw.zip');
+      fs.writeFileSync(badZip, 'not a zip archive');
+      const bad = hub.add({ localPkg: badZip, title: '坏原格式' });
+      await waitUntil(() => {
+        const j = hub.get(bad.id);
+        return !!j && !j.workerActive && (j.state === 'failed' || j.state === 'done');
+      }, 15000);
+      const badJob = hub.get(bad.id);
+      assert.strictEqual(badJob.state, 'failed');
+      assert.match(badJob.error, /原格式 zip 解包失败|本机导入/);
+      assert.strictEqual(require('../src/errors').classifyError(badJob.error).category, 'local-import');
+      assert.ok(fs.existsSync(badZip), '失败时保留源文件供排查');
+      hub.forget(bad.id);
+      await waitUntil(() => !fs.existsSync(badZip));
     } finally {
       hub.stop();
       configMod.config.CACHE_DIR = old.C; configMod.config.OUTPUT_DIR = old.O;

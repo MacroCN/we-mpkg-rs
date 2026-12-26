@@ -389,4 +389,4 @@ async function zipDirToFile(dir, outFile, opts = {}) {
   }
 }
 
-module.exports = { crc32, listFiles, zipDirToBuffer, zipDirToFile };
+module.exports = { crc32, crc32Update, listFiles, zipDirToBuffer, zipDirToFile };

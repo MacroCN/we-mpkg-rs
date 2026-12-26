@@ -125,8 +125,8 @@ const RULES = [
   },
   {
     category: 'local-import', title: '本机导入转换失败', retryable: true,
-    re: /桌面 pkg|本机导入/,
-    hint: '展开任务日志查看详细原因；确认 pkg 完整后可重试，或重新导入 pkg。',
+    re: /桌面 pkg|本机导入|原格式.*(?:zip|包)|zip 解包/i,
+    hint: '展开任务日志查看详细原因；确认 pkg 或原格式 zip 完整后可重试，或重新导入。',
   },
   {
     category: 'transcode', title: '视频/纹理转换失败', retryable: true,

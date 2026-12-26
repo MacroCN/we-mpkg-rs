@@ -790,7 +790,7 @@ function createHub(opts = {}) {
   }
 
   /**
-   * 本机导入的桌面 .pkg：只接受 <CACHE_DIR>/local-import 根目录下的 .pkg 文件，
+   * 本机导入的桌面 .pkg / 原格式 .zip：只接受 <CACHE_DIR>/local-import 根目录下的 .pkg/.zip 文件，
    * 防止任务接口被用来读取/解包任意本地文件。
    */
   function normalizeLocalPkg(raw, opts = {}) {
@@ -806,14 +806,14 @@ function createHub(opts = {}) {
     let abs = path.resolve(raw);
     if (opts.mustExist !== false) {
       try { abs = fs.realpathSync(abs); } catch {
-        const err = new Error('本机导入的 pkg 文件不存在或已被清理，请重新导入');
+        const err = new Error('本机导入的文件不存在或已被清理，请重新导入');
         err.statusCode = 400;
         throw err;
       }
     }
     const rel = path.relative(realDir, abs);
-    if (!rel || rel.startsWith('..') || path.isAbsolute(rel) || rel.includes(path.sep) || !/\.pkg$/i.test(abs)) {
-      const err = new Error('本地 pkg 只允许来自本机导入目录');
+    if (!rel || rel.startsWith('..') || path.isAbsolute(rel) || rel.includes(path.sep) || !/\.(pkg|zip)$/i.test(abs)) {
+      const err = new Error('本地导入文件只允许来自本机导入目录');
       err.statusCode = 400;
       throw err;
     }
@@ -821,7 +821,7 @@ function createHub(opts = {}) {
       let st = null;
       try { st = fs.statSync(abs); } catch { /* 不存在按无效处理 */ }
       if (!st || !st.isFile() || st.size <= 0) {
-        const err = new Error('本机导入的 pkg 文件无效或为空');
+        const err = new Error('本机导入的文件无效或为空');
         err.statusCode = 400;
         throw err;
       }
