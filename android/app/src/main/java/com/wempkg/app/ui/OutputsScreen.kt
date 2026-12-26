@@ -73,7 +73,7 @@ private data class OutputFile(
 )
 
 /** 成品库：列出输出目录下的 .mpkg / 离线网页 .zip，可导入/打开/附近分享，支持多选批量删除 */
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun OutputsScreen() {
     val context = LocalContext.current
@@ -107,6 +107,11 @@ fun OutputsScreen() {
     var storageMsg by remember { mutableStateOf<String?>(null) }
     var storageMsgErr by remember { mutableStateOf(false) }
     var confirmCleanTarget by remember { mutableStateOf<String?>(null) }
+    // 导入转换选项：桌面 .pkg / 原格式 .zip 走本地转换任务时生效；.mpkg 直接导入，不使用这些选项
+    var importOptionsOpen by remember { mutableStateOf(false) }
+    var importPreset by remember { mutableStateOf("high") }
+    var importVideoPreset by remember { mutableStateOf("") } // 空 = 跟随设备屏幕推荐
+    var importPreserveAudio by remember { mutableStateOf(false) }
 
     LaunchedEffect(tick, GlassBridge.nearMode) {
         loading = true
@@ -262,7 +267,15 @@ fun OutputsScreen() {
         toolboxBusy = true
         scope.launch {
             try {
-                val r = Api.post("/api/outputs/import", JSONObject().put("path", stagedPath)).requireOk()
+                val body = JSONObject().put("path", stagedPath)
+                // .mpkg 是成品直接导入；桌面 .pkg / 原格式 .zip 才需要把转换选项交给服务端建任务
+                val lower = stagedPath.lowercase(Locale.ROOT)
+                if (lower.endsWith(".pkg") || lower.endsWith(".zip")) {
+                    body.put("preset", importPreset)
+                    if (importVideoPreset.isNotEmpty()) body.put("videoPreset", importVideoPreset)
+                    body.put("preserveAudio", importPreserveAudio)
+                }
+                val r = Api.post("/api/outputs/import", body).requireOk()
                 if (r.optBoolean("queued", false)) {
                     // 桌面 .pkg / 原格式 .zip：服务端已建好本地转换任务，直接切到任务页看解包/转换进度
                     val taskTitle = r.objOf("task")?.str("title").orEmpty()
@@ -541,7 +554,9 @@ fun OutputsScreen() {
             verticalAlignment = Alignment.CenterVertically,
         ) {
             GlassButton(t("扫码配对","Pair devices"), primary = true) { GlassBridge.openNearPair() }
-            GlassButton(t("导入文件","Import"), enabled = !toolboxBusy && !storageBusy) { runImportPicker() }
+            GlassButton(t("导入文件","Import"), enabled = !toolboxBusy && !storageBusy) {
+                if (!toolboxBusy && !storageBusy) importOptionsOpen = true
+            }
             GlassButton(t("清理","Clean up"), enabled = !toolboxBusy && !storageBusy) { openStorage() }
         }
         Text(
@@ -731,6 +746,73 @@ fun OutputsScreen() {
             },
             dismissButton = {
                 TextButton(onClick = { confirmDelete = false }) { Text(t("取消", "Cancel"), color = Glass.InkDim) }
+            },
+        )
+    }
+
+    // 导入前弹出转换选项：选完选项再拉起系统文件选择器，避免先拷大文件再取消留下暂存
+    if (importOptionsOpen) {
+        AlertDialog(
+            onDismissRequest = { importOptionsOpen = false },
+            containerColor = Glass.cardHigh,
+            title = { Text(t("导入转换选项", "Import options"), color = Glass.Ink) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        t(
+                            "选择 .mpkg 会直接导入成品库；选择桌面 .pkg 或原格式 .zip 时按以下选项转换为 MPKG。",
+                            ".mpkg files are imported directly; desktop .pkg / raw .zip files are converted with the options below.",
+                        ),
+                        color = Glass.InkDim, fontSize = 12.sp, lineHeight = 18.sp,
+                    )
+                    Text(t("画质档位", "Quality"), color = Glass.InkFaint, fontSize = 11.sp)
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        listOf("smooth" to t("流畅", "Smooth"), "balanced" to t("均衡", "Balanced"), "high" to t("高画质", "High")).forEach { (k, label) ->
+                            GlassChoiceChip(label, importPreset == k, dense = true) { importPreset = k }
+                        }
+                    }
+                    Text(t("视频画质", "Video quality"), color = Glass.InkFaint, fontSize = 11.sp)
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        listOf(
+                            "" to t("跟随屏幕", "Auto"),
+                            "smooth" to "1080p",
+                            "balanced" to "1440p",
+                            "high" to "2160p",
+                        ).forEach { (k, label) ->
+                            GlassChoiceChip(label, importVideoPreset == k, dense = true) { importVideoPreset = k }
+                        }
+                    }
+                    Text(t("壁纸音频", "Wallpaper audio"), color = Glass.InkFaint, fontSize = 11.sp)
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        GlassChoiceChip(t("剥离音频", "Strip audio"), !importPreserveAudio, dense = true) { importPreserveAudio = false }
+                        GlassChoiceChip(t("保留音频", "Keep audio"), importPreserveAudio, dense = true) { importPreserveAudio = true }
+                    }
+                    Text(
+                        t(
+                            "默认剥离音频以减小体积；音频响应类壁纸会自动保留音频。",
+                            "Audio is stripped by default to save space; audio-reactive wallpapers keep it automatically.",
+                        ),
+                        color = Glass.InkFaint, fontSize = 10.5.sp, lineHeight = 15.sp,
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    importOptionsOpen = false
+                    runImportPicker()
+                }) { Text(t("选择文件", "Choose file"), color = Glass.Blue) }
+            },
+            dismissButton = {
+                TextButton(onClick = { importOptionsOpen = false }) { Text(t("取消", "Cancel"), color = Glass.InkDim) }
             },
         )
     }
