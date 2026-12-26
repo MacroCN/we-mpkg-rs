@@ -486,7 +486,7 @@ public class MainActivity extends ComponentActivity {
         }
     }
 
-    /** 系统文件选择器（SAF）：选 .mpkg 导入或替换媒体时用，选完拷到 Node 暂存目录再回传界面 */
+    /** 系统文件选择器（SAF）：选 .mpkg / .pkg / 原格式 .zip 导入或替换媒体时用，选完拷到 Node 暂存目录再回传界面 */
     private void openFilePicker(int req) {
         try {
             Intent it = new Intent(Intent.ACTION_OPEN_DOCUMENT);
@@ -605,8 +605,10 @@ public class MainActivity extends ComponentActivity {
                 if (!name.endsWith(".mpkg")) name = name.substring(0, name.length() - 5) + ".mpkg";
             } else if (lower.endsWith(".pkg")) {
                 if (!name.endsWith(".pkg")) name = name.substring(0, name.length() - 4) + ".pkg";
+            } else if (lower.endsWith(".zip")) {
+                if (!name.endsWith(".zip")) name = name.substring(0, name.length() - 4) + ".zip";
             } else {
-                throw new IOException(uiText("请选择 .mpkg 或桌面 .pkg 文件", "Please choose an .mpkg or desktop .pkg file"));
+                throw new IOException(uiText("请选择 .mpkg、桌面 .pkg 或原格式 .zip 文件", "Please choose an .mpkg, desktop .pkg, or raw-format .zip file"));
             }
         } else {
             String want = extLower(replaceEntry);

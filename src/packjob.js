@@ -396,7 +396,7 @@ function reserveLocalOutName(title) {
   return name;
 }
 
-/** 移除本机导入任务的源 pkg 与解包目录（成功后 / 任务卡片移除时调用） */
+/** 移除本机导入任务的源文件（.pkg / .zip）与解包目录（成功后 / 任务卡片移除时调用） */
 async function clearLocalJobFiles(job) {
   if (!job || !job.localPkg) return;
   try { await fs.promises.unlink(String(job.localPkg)); } catch { /* 已不存在 */ }
@@ -404,7 +404,7 @@ async function clearLocalJobFiles(job) {
 }
 
 /**
- * 本机导入的桌面 .pkg：跳过 Steam 下载，先解包桌面容器，再走现有手机端转换管线。
+ * 本机导入的桌面 .pkg / 原格式 .zip：跳过 Steam 下载，先解包源文件，再走现有手机端转换管线。
  * 失败时保留源包和解包目录以便原地重试；成功后清理。
  */
 async function runLocalPkgJob(job, hooks = {}) {
@@ -414,11 +414,13 @@ async function runLocalPkgJob(job, hooks = {}) {
   const checkpoint = () => { if (cancelled()) throw new CancelledError(); };
 
   const src = String(job.localPkg || '');
-  if (!src || !/\.pkg$/i.test(src)) throw new Error('本地任务缺少桌面 pkg 源文件');
+  if (!src || !/\.(pkg|zip)$/i.test(src)) throw new Error('本地任务缺少本机导入源文件');
+  const isZip = /\.zip$/i.test(src);
+  const kindLabel = isZip ? '原格式 zip' : '桌面 pkg';
   let st;
-  try { st = fs.statSync(src); } catch { throw new Error('本机导入的 pkg 源文件已不存在，请重新导入'); }
-  if (!st.isFile() || st.size <= 0) throw new Error('本机导入的 pkg 源文件无效或为空');
-  onLog(`本机导入转换：${path.basename(src)}（${(st.size / 1048576).toFixed(1)} MB）`);
+  try { st = fs.statSync(src); } catch { throw new Error('本机导入的源文件已不存在，请重新导入'); }
+  if (!st.isFile() || st.size <= 0) throw new Error('本机导入的源文件无效或为空');
+  onLog(`本机导入转换：${path.basename(src)}（${(st.size / 1048576).toFixed(1)} MB，${kindLabel}）`);
 
   const workRoot = localWorkRoot(job);
   const sourceDir = path.join(workRoot, 'source');
@@ -428,24 +430,36 @@ async function runLocalPkgJob(job, hooks = {}) {
   if (fs.existsSync(readyMark) && extractedCount > 0) {
     onLog('复用上次已解包的目录');
   } else {
-    onProgress({ phase: 'prepare', detail: '解包桌面 pkg' });
-    onLog('解包桌面 pkg ...');
+    onProgress({ phase: 'prepare', detail: `解包${kindLabel}` });
+    onLog(`解包${kindLabel} ...`);
     try { await fs.promises.rm(workRoot, { recursive: true, force: true }); } catch { /* ignore */ }
     await fs.promises.mkdir(workRoot, { recursive: true });
     checkpoint();
     let ex;
     try {
-      ex = await require('./rusttex').pkgExtractAsync(src, sourceDir);
+      if (isZip) {
+        ex = await require('./zipimport').extractZip(src, sourceDir, {
+          isCancelled: hooks.isCancelled,
+          onProgress: (p) => onProgress({
+            phase: 'prepare',
+            detail: `解包原格式 zip（${p.entriesDone}/${p.totalEntries}）`,
+            percent: p.totalBytes > 0 ? Math.min(100, Math.floor((p.doneBytes / p.totalBytes) * 100)) : 100,
+          }),
+        });
+      } else {
+        ex = await require('./rusttex').pkgExtractAsync(src, sourceDir);
+      }
     } catch (e) {
-      throw new Error(`桌面 pkg 解包失败：${e && e.message ? e.message : e}`);
+      if (e && (e.cancelled || e.code === 'CANCELLED')) throw e;
+      throw new Error(`${kindLabel} 解包失败：${e && e.message ? e.message : e}`);
     }
     checkpoint();
     const count = ex && ex.entryCount ? ex.entryCount : 0;
-    if (!count) throw new Error('桌面 pkg 解包后没有文件');
+    if (!count) throw new Error(`${kindLabel} 解包后没有文件`);
     try {
-      fs.writeFileSync(readyMark, JSON.stringify({ magic: ex.magic || '', entryCount: count, at: Date.now() }));
+      fs.writeFileSync(readyMark, JSON.stringify({ magic: isZip ? 'ZIP' : (ex.magic || ''), entryCount: count, at: Date.now() }));
     } catch { /* 标记写不了只是下次重新解包 */ }
-    onLog(`✔ 解包完成：${count} 个文件（${ex.magic || 'pkg'}）`);
+    onLog(`✔ 解包完成：${count} 个文件（${isZip ? 'ZIP' : (ex.magic || 'pkg')}）`);
   }
   checkpoint();
   onProgress({ phase: 'prepare', detail: '准备转换' });
@@ -453,7 +467,7 @@ async function runLocalPkgJob(job, hooks = {}) {
   const fallbackTitle = path.basename(src, path.extname(src));
   const title = job.title || fallbackTitle;
   const itemDir = resolveExtractedItemDir(sourceDir);
-  // 有些桌面 pkg 只装了场景资源（相当于 scene.pkg），没有 project.json：
+  // 桌面 pkg 可能只装了场景资源；scene 原格式 zip 导出时也只带解包后的 scene.json、不带 project.json：
   // 补一份最小工程描述，让转换管线能按 scene 类型产出手机端可识别的 mpkg。
   try {
     const projFile = path.join(itemDir, 'project.json');
@@ -491,7 +505,7 @@ async function runLocalPkgJob(job, hooks = {}) {
     // 统一带上本机导入上下文：失败分类据此给出「本机导入转换失败」而不是「删除缓存后重新下载」
     // 存储/内存/类型不支持等规则排在 local-import 之前，仍保留更具体的分类。
     const rawMsg = e && e.message ? String(e.message) : String(e);
-    const wrapped = new Error(/本机导入|桌面 pkg/.test(rawMsg) ? rawMsg : `本机导入转换失败：${rawMsg}`);
+    const wrapped = new Error(/本机导入|桌面 pkg|原格式/.test(rawMsg) ? rawMsg : `本机导入转换失败：${rawMsg}`);
     if (e && e.code) wrapped.code = e.code;
     throw wrapped;
   } finally {
@@ -510,7 +524,7 @@ async function runLocalPkgJob(job, hooks = {}) {
   }
   try {
     await clearLocalJobFiles(job);
-    onLog('已清理本机导入的 pkg 与解包缓存');
+    onLog(`已清理本机导入的${isZip ? '原格式 zip' : 'pkg'}与解包缓存`);
   } catch (e) {
     onLog(`⚠ 清理本机导入临时文件失败: ${e && e.message ? e.message : e}`);
   }
