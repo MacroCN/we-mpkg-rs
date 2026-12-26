@@ -10462,7 +10462,7 @@ test('saveToken replace：换账号不继承旧账号名', () => {
       assert.strictEqual(sendAgain.state, 'done');
       assert.strictEqual(sendAgain.files[0].status, 'skipped');
       assert.ok(ns.listPaired()[0].lastUsedAt > 0);
-      await assert.rejects(ns.sendToPaired({ deviceId: 'missing-device-id', names: ['测试 成品.mpkg'], host: hosts[0].address }), /扫码配对/);
+      await assert.rejects(ns.sendToPaired({ deviceId: 'missing-device-id', names: ['测试 成品.mpkg'], host: hosts[0].address }), /配对/);
 
       // 已验证的发送端文件：停止后内部链接立即失效
       ns.stopSender('测试结束');
@@ -10493,6 +10493,242 @@ test('saveToken replace：换账号不继承旧账号名', () => {
       try { ns.stopSender('清理'); } catch { /* ignore */ }
       try { ns.stopStation('清理'); } catch { /* ignore */ }
       try { await ns.cancelReceive(); } catch { /* ignore */ }
+      cfg.config.OUTPUT_DIR = oldOut;
+      cfg.config.CACHE_DIR = oldCache;
+      fs.rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  await testAsync('附近分享：一次扫码双向配对、反向发送、双向解除与旧版单向兼容', async () => {
+    const ns = require('../src/nearshare');
+    const cfg = require('../src/config');
+    const https = require('https');
+    const { pinnedRequest, readJsonBody } = require('../src/https-pinned');
+    const { createSelfSignedCert } = require('../src/nearshare-tls');
+    const hosts = ns.listLanAddresses();
+    if (!hosts.length) {
+      skipped++;
+      console.log('  - 跳过双向配对：当前环境没有可用的局域网 IPv4 地址');
+      return;
+    }
+    const base = tmp('nearshare-bi');
+    const out = path.join(base, 'out');
+    const cacheDir = path.join(base, 'cache');
+    fs.mkdirSync(out, { recursive: true });
+    fs.mkdirSync(cacheDir, { recursive: true });
+    const oldOut = cfg.config.OUTPUT_DIR;
+    const oldCache = cfg.config.CACHE_DIR;
+    cfg.config.OUTPUT_DIR = out;
+    cfg.config.CACHE_DIR = cacheDir;
+    fs.writeFileSync(path.join(out, '双向 成品.mpkg'), crypto.randomBytes(24 * 1024));
+    const host = hosts[0].address;
+    const readBody = (req) => new Promise((resolve) => {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => resolve(JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')));
+    });
+    const sendJson = (res, code, obj) => {
+      const text = JSON.stringify(obj);
+      res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': String(Buffer.byteLength(text)) });
+      res.end(text);
+    };
+    const listenServer = (srv) => new Promise((resolve, reject) => {
+      srv.once('error', reject);
+      srv.listen(0, host, () => resolve(srv.address().port));
+    });
+    const closeServer = (srv) => new Promise((resolve) => {
+      if (!srv) return resolve();
+      try { srv.close(() => resolve()); if (typeof srv.closeAllConnections === 'function') srv.closeAllConnections(); } catch { resolve(); }
+    });
+    const postStation = async (port, fingerprint, pathName, headers, bodyObj) => {
+      const bodyText = JSON.stringify(bodyObj);
+      const resp = await pinnedRequest({
+        host, port, path: pathName, method: 'POST',
+        headers: Object.assign({
+          'Content-Type': 'application/json',
+          'Content-Length': String(Buffer.byteLength(bodyText)),
+        }, headers || {}),
+        body: bodyText,
+        fingerprint,
+        timeoutMs: 5000,
+      });
+      const data = await readJsonBody(resp);
+      return { statusCode: resp.statusCode, data };
+    };
+
+    let phoneServer = null;
+    let carServer = null;
+    try {
+      // 待接收端（当前实例模拟车机）开启配对服务并展示二维码
+      const st0 = await ns.startStation({ deviceName: '车机双向', host, port: 0 });
+      const myId = ns.loadOrCreateIdentity().deviceId;
+
+      // 模拟扫码方手机：自带 HTTPS 监听服务，供车机反向发送
+      const phoneCert = createSelfSignedCert({ host, validDays: 30 });
+      const phoneId = 'peer-phone-0001';
+      const phoneSeen = { send: [], unpair: [] };
+      phoneServer = https.createServer({ key: phoneCert.keyPem, cert: phoneCert.certPem, minVersion: 'TLSv1.2' }, async (req, res) => {
+        const body = await readBody(req);
+        if (req.url === '/v1/send' && req.method === 'POST') {
+          phoneSeen.send.push({ token: String(req.headers['x-wempkg-pair'] || ''), body });
+          return sendJson(res, 200, { ok: true, v: 1, accepted: true, taskId: 'fake-task' });
+        }
+        if (req.url === '/v1/unpair' && req.method === 'POST') {
+          phoneSeen.unpair.push({ token: String(req.headers['x-wempkg-pair'] || ''), body });
+          return sendJson(res, 200, { ok: true, v: 1, removed: body && body.device ? body.device.id : '' });
+        }
+        return sendJson(res, 404, { error: 'Not Found' });
+      });
+      const phonePort = await listenServer(phoneServer);
+
+      // 非法监听信息应被拒绝，且不消耗配对码
+      const qr0 = ns.stationSnapshot().station.qr;
+      const link0 = ns.parsePairQr(qr0);
+      const badListen = await postStation(link0.port, link0.fingerprint, '/v1/pair', { 'X-Wempkg-Pairing': link0.pairToken }, {
+        v: 1,
+        device: { id: phoneId, name: '双向手机' },
+        listen: { host: '8.8.8.8', port: phonePort, fingerprint: phoneCert.fingerprint },
+      });
+      assert.strictEqual(badListen.statusCode, 400, '公网地址不能作为反向监听地址');
+      assert.strictEqual(ns.listPaired().length, 0);
+
+      // 一次 /v1/pair：车机同时得到「允许手机发来」和「可发往手机」的双向配对
+      const pairedResp = await postStation(link0.port, link0.fingerprint, '/v1/pair', { 'X-Wempkg-Pairing': link0.pairToken }, {
+        v: 1,
+        device: { id: phoneId, name: '双向手机' },
+        listen: { host, port: phonePort, fingerprint: phoneCert.fingerprint },
+      });
+      assert.strictEqual(pairedResp.statusCode, 200, JSON.stringify(pairedResp.data));
+      assert.ok(pairedResp.data.reverse && /^[A-Za-z0-9_-]{16,64}$/.test(pairedResp.data.reverse.token), '应返回反向发送凭据');
+      const phoneToCarToken = pairedResp.data.token;
+      const carToPhoneToken = pairedResp.data.reverse.token;
+
+      const targets0 = ns.listPaired();
+      assert.strictEqual(targets0.length, 1, '一次扫码后本机应能直接给扫码方发送');
+      assert.strictEqual(targets0[0].id, phoneId);
+      assert.strictEqual(targets0[0].name, '双向手机');
+      assert.strictEqual(targets0[0].host, host);
+      assert.strictEqual(targets0[0].port, phonePort);
+      const trusted0 = ns.stationSnapshot().station.paired;
+      assert.strictEqual(trusted0.length, 1);
+      assert.strictEqual(trusted0[0].id, phoneId);
+      assert.strictEqual(ns.__getTargetsForTest().find((t) => t.id === phoneId).token, carToPhoneToken, '反向目标应保存反向凭据');
+
+      // 车机 → 手机：使用反向凭据调用手机 /v1/send
+      const sent = await ns.sendToPaired({ deviceId: phoneId, names: ['双向 成品.mpkg'], deviceName: '车机双向', host });
+      assert.strictEqual(sent.active, true);
+      assert.strictEqual(sent.target.id, phoneId);
+      assert.strictEqual(phoneSeen.send.length, 1, '手机应收到反向发送请求');
+      assert.strictEqual(phoneSeen.send[0].token, carToPhoneToken, '反向发送应携带手机认可的反向凭据');
+      assert.strictEqual(phoneSeen.send[0].body.sender.id, myId);
+      assert.ok(String(phoneSeen.send[0].body.session.qr).startsWith('wempkg-near://v1?'));
+      ns.stopSender('测试结束');
+
+      // 车机端解除配对：本机双向清空，并通知手机撤销
+      await ns.removePaired(phoneId);
+      assert.strictEqual(ns.listPaired().length, 0);
+      assert.strictEqual(ns.stationSnapshot().station.paired.length, 0);
+      assert.strictEqual(phoneSeen.unpair.length, 1, '解除配对应通知对方');
+      assert.strictEqual(phoneSeen.unpair[0].token, carToPhoneToken);
+      assert.strictEqual(phoneSeen.unpair[0].body.device.id, myId);
+      assert.strictEqual(ns.activeActivity().armed, false);
+
+      // 再次配对后由手机端发起解除：/v1/unpair 同时移除本机信任与反向目标
+      const link1 = ns.parsePairQr(ns.stationSnapshot().station.qr);
+      const pairedResp2 = await postStation(link1.port, link1.fingerprint, '/v1/pair', { 'X-Wempkg-Pairing': link1.pairToken }, {
+        v: 1,
+        device: { id: phoneId, name: '双向手机' },
+        listen: { host, port: phonePort, fingerprint: phoneCert.fingerprint },
+      });
+      assert.strictEqual(pairedResp2.statusCode, 200);
+      const remoteUnpair = await postStation(link1.port, link1.fingerprint, '/v1/unpair', { 'X-Wempkg-Pair': pairedResp2.data.token }, {
+        v: 1,
+        device: { id: phoneId },
+      });
+      assert.strictEqual(remoteUnpair.statusCode, 200, JSON.stringify(remoteUnpair.data));
+      assert.strictEqual(ns.listPaired().length, 0, '对方解除后本机反向目标也应移除');
+      assert.strictEqual(ns.stationSnapshot().station.paired.length, 0, '对方解除后本机信任也应移除');
+
+      // 旧版扫码方不携带 listen：保持单向配对，不生成反向目标
+      const legacyId = 'legacy-phone-0002';
+      const link2 = ns.parsePairQr(ns.stationSnapshot().station.qr);
+      const legacyResp = await postStation(link2.port, link2.fingerprint, '/v1/pair', { 'X-Wempkg-Pairing': link2.pairToken }, {
+        v: 1,
+        device: { id: legacyId, name: '旧版手机' },
+      });
+      assert.strictEqual(legacyResp.statusCode, 200);
+      assert.strictEqual(legacyResp.data.reverse, null, '旧版请求不应返回反向凭据');
+      assert.strictEqual(ns.listPaired().length, 0, '旧版单向配对不应新增反向发送目标');
+      assert.strictEqual(ns.stationSnapshot().station.paired[0].id, legacyId);
+      await ns.unpairTrusted(legacyId);
+      assert.strictEqual(ns.stationSnapshot().station.paired.length, 0);
+      await assert.rejects(ns.unpairTrusted(legacyId), (e) => e.statusCode === 404);
+
+      // 反向场景：当前实例作为扫码手机，扫描会回发反向凭据的车机二维码
+      const carCert = createSelfSignedCert({ host, validDays: 30 });
+      const carId = 'fake-car-0003';
+      const carPairToken = crypto.randomBytes(24).toString('base64url');
+      const carToPhone = crypto.randomBytes(24).toString('base64url');
+      const phoneToCar = crypto.randomBytes(24).toString('base64url');
+      const carSeen = { pair: [], unpair: [], legacy: false };
+      carServer = https.createServer({ key: carCert.keyPem, cert: carCert.certPem, minVersion: 'TLSv1.2' }, async (req, res) => {
+        const body = await readBody(req);
+        if (req.url === '/v1/pair' && req.method === 'POST') {
+          carSeen.pair.push({ token: String(req.headers['x-wempkg-pairing'] || ''), body });
+          const out = { ok: true, v: 1, device: { id: carId, name: '远端车机' }, token: phoneToCar };
+          if (!carSeen.legacy) out.reverse = { token: carToPhone };
+          return sendJson(res, 200, out);
+        }
+        if (req.url === '/v1/unpair' && req.method === 'POST') {
+          carSeen.unpair.push({ token: String(req.headers['x-wempkg-pair'] || ''), body });
+          return sendJson(res, 200, { ok: true, v: 1, removed: body && body.device ? body.device.id : '' });
+        }
+        return sendJson(res, 404, { error: 'Not Found' });
+      });
+      const carPort = await listenServer(carServer);
+      const carQr = ns.encodePairQr({
+        deviceId: carId, host, port: carPort, pairToken: carPairToken,
+        fingerprint: carCert.fingerprint, deviceName: '远端车机',
+      });
+      const pairedBi = await ns.pairWithQr(carQr, { deviceName: '本机手机' });
+      assert.strictEqual(pairedBi.bidirectional, true, '对方支持反向配对时应标记双向');
+      assert.strictEqual(pairedBi.device.id, carId);
+      assert.strictEqual(carSeen.pair.length, 1);
+      assert.strictEqual(carSeen.pair[0].token, carPairToken);
+      const localStation = ns.stationSnapshot().station;
+      assert.deepStrictEqual(carSeen.pair[0].body.listen, {
+        host: localStation.host,
+        port: localStation.port,
+        fingerprint: localStation.fingerprint,
+      }, '扫码方应把本机监听地址与证书指纹交给对方');
+      assert.strictEqual(carSeen.pair[0].body.device.name, '本机手机');
+      assert.ok(ns.listPaired().some((d) => d.id === carId), '本机可发往车机');
+      assert.ok(ns.stationSnapshot().station.paired.some((d) => d.id === carId && d.name === '远端车机'), '本机应信任车机反向发来');
+      assert.strictEqual(ns.activeActivity().armed, true, '双向配对后本机应后台待接收');
+
+      // 车机用反向凭据来解除：本机信任与发往车机的目标同时清掉
+      const revUnpair = await postStation(localStation.port, localStation.fingerprint, '/v1/unpair', { 'X-Wempkg-Pair': carToPhone }, {
+        v: 1, device: { id: carId },
+      });
+      assert.strictEqual(revUnpair.statusCode, 200, JSON.stringify(revUnpair.data));
+      assert.ok(!ns.listPaired().some((d) => d.id === carId), '对方解除后本机目标应移除');
+      assert.ok(!ns.stationSnapshot().station.paired.some((d) => d.id === carId));
+
+      // 旧版车机不回发 reverse：退化为单向（仅本机可发给车机）
+      carSeen.legacy = true;
+      const pairedOneWay = await ns.pairWithQr(carQr, { deviceName: '本机手机' });
+      assert.strictEqual(pairedOneWay.bidirectional, false);
+      assert.ok(ns.listPaired().some((d) => d.id === carId));
+      assert.ok(!ns.stationSnapshot().station.paired.some((d) => d.id === carId), '旧版配对不应凭空信任对方发来');
+      await ns.removePaired(carId);
+      assert.ok(!ns.listPaired().some((d) => d.id === carId));
+      assert.strictEqual(carSeen.unpair.length, 1, '本机解除旧版单向配对也应通知对方');
+      assert.strictEqual(carSeen.unpair[0].token, phoneToCar);
+    } finally {
+      try { ns.stopSender('清理'); } catch { /* ignore */ }
+      try { ns.stopStation('清理'); } catch { /* ignore */ }
+      await closeServer(phoneServer);
+      await closeServer(carServer);
       cfg.config.OUTPUT_DIR = oldOut;
       cfg.config.CACHE_DIR = oldCache;
       fs.rmSync(base, { recursive: true, force: true });

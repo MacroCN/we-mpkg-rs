@@ -136,9 +136,10 @@ function parseQr(raw) {
 }
 
 // ---------------- 配对协议与持久化身份 ----------------
-// 对外二维码只用于「配对」：待接收设备（例如车机）展示配对码，手机扫码后把设备加入
-// 已配对列表，之后发送时由手机启动临时文件服务，并通知已配对设备来拉取。
-// 文件传输链接（wempkg-near://）只在配对后的 HTTPS 控制通道里传递，不再直接给用户扫。
+// 对外二维码只用于「配对」：展示方（例如车机）展示配对码，扫码方（例如手机）发起配对。
+// 新版配对时扫码方会同时携带自己的监听地址，展示方回发反向凭据，一次扫码即建立互相可发送的
+// 双向配对（旧版仅建立扫码方 → 展示方的单向发送）。文件传输链接（wempkg-near://）只在配对后的
+// HTTPS 控制通道里传递，不再直接给用户扫。
 
 const STATION_PORT = 47823;
 function isValidDeviceId(v) {
@@ -288,6 +289,32 @@ function publicPairedDevice(t) {
   };
 }
 
+function upsertTarget(rec) {
+  const list = loadTargets().filter((t) => t.id !== rec.id);
+  list.push({
+    id: String(rec.id),
+    name: cleanDeviceName(rec.name),
+    host: String(rec.host),
+    port: Number(rec.port),
+    fingerprint: String(rec.fingerprint).toLowerCase(),
+    token: String(rec.token),
+    pairedAt: Number(rec.pairedAt) || Date.now(),
+    lastUsedAt: Number(rec.lastUsedAt) || 0,
+  });
+  list.sort((a, b) => (b.pairedAt || 0) - (a.pairedAt || 0));
+  saveTargets(list);
+  return list.find((t) => t.id === rec.id);
+}
+
+function deleteTarget(deviceId) {
+  const want = String(deviceId || '').trim();
+  const list = loadTargets();
+  const target = list.find((t) => t.id === want) || null;
+  if (!target) return null;
+  saveTargets(list.filter((t) => t.id !== want));
+  return target;
+}
+
 let trustedCache = null;
 let trustedPath = '';
 
@@ -343,13 +370,25 @@ function checkTrusted(deviceId, token) {
   return guard.safeEqual(rec.tokenHash, tokenHash(token));
 }
 
-function removeTrusted(deviceId) {
+function deleteTrusted(deviceId) {
   const want = String(deviceId || '').trim();
   const list = loadTrusted();
   const next = list.filter((d) => d.id !== want);
-  if (next.length === list.length) throw httpError(404, '已配对的发送端不存在');
+  if (next.length === list.length) return false;
   saveTrusted(next);
-  return { ok: true, removed: want };
+  return true;
+}
+
+/** 校验并规整扫码方在配对请求里携带的自身监听信息（用于建立反向发送）。 */
+function normalizeListenInfo(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const host = String(raw.host || '').trim();
+  const port = Number(raw.port);
+  const fingerprint = String(raw.fingerprint || '').trim().toLowerCase();
+  if (!isPrivateIPv4(host)) return null;
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+  if (!/^[0-9a-f]{64}$/.test(fingerprint)) return null;
+  return { host, port, fingerprint };
 }
 
 // ---------------- 传输记录（发送/接收历史，展示在成品库） ----------------
@@ -1232,9 +1271,32 @@ function handleStationRequest(s, req, res) {
         }
         const dev = body && body.device;
         if (!body || body.v !== 1 || !dev || !isValidDeviceId(dev.id)) return fail(400, '配对信息无效');
+        const devId = String(dev.id);
         const name = cleanDeviceName(dev.name);
+        let listen = null;
+        if (body.listen != null) {
+          listen = normalizeListenInfo(body.listen);
+          if (!listen) return fail(400, '配对地址信息无效');
+        }
         const token = crypto.randomBytes(24).toString('base64url');
-        addTrusted({ id: String(dev.id), name }, token);
+        addTrusted({ id: devId, name }, token);
+        // 扫码方同时提供了自身监听信息时，直接为其生成反向发送凭据并保存为目标：
+        // 一次扫码即可双向发送，无需展示方（如车机）再扫码。同一设备自配对不建立反向目标。
+        let reverse = null;
+        if (listen && devId !== s.deviceId) {
+          const reverseToken = crypto.randomBytes(24).toString('base64url');
+          upsertTarget({
+            id: devId,
+            name,
+            host: listen.host,
+            port: listen.port,
+            fingerprint: listen.fingerprint,
+            token: reverseToken,
+            pairedAt: Date.now(),
+            lastUsedAt: 0,
+          });
+          reverse = { token: reverseToken };
+        }
         // 配对码一次性：成功配对后立即轮换，界面下次拉取状态时展示新二维码
         rotatePairToken(s);
         return sendShareJson(res, 200, {
@@ -1242,20 +1304,24 @@ function handleStationRequest(s, req, res) {
           v: 1,
           device: { id: s.deviceId, name: s.deviceName },
           token,
+          reverse,
         });
       }
       const got = String(req.headers['x-wempkg-pair'] || '').trim();
       if (unpairRoute) {
         const dev = body && body.device;
         if (!body || body.v !== 1 || !dev || !isValidDeviceId(dev.id) || !checkTrusted(String(dev.id), got)) {
-          return fail(401, '配对已失效，请重新扫码配对');
+          return fail(401, '配对已失效，请重新配对');
         }
-        removeTrusted(String(dev.id));
-        return sendShareJson(res, 200, { ok: true, v: 1, removed: String(dev.id) });
+        const devId = String(dev.id);
+        // 解除配对是双向的：同时撤销对方发往本机的凭据，以及本机发往对方的目标。
+        deleteTrusted(devId);
+        deleteTarget(devId);
+        return sendShareJson(res, 200, { ok: true, v: 1, removed: devId });
       }
       const sender = body && body.sender;
       if (!body || body.v !== 1 || !sender || !isValidDeviceId(sender.id) || !checkTrusted(String(sender.id), got)) {
-        return fail(401, '配对已失效，请重新扫码配对');
+        return fail(401, '配对已失效，请重新配对');
       }
       const sessionQr = body.session && typeof body.session.qr === 'string' ? body.session.qr : '';
       startReceive({ qr: sessionQr }).then((snap) => {
@@ -1278,17 +1344,26 @@ function handleStationRequest(s, req, res) {
   }
 }
 
-/** 扫描对方设备展示的配对二维码，加入已配对列表。 */
+/** 扫描对方设备展示的配对二维码，加入已配对列表；新版会同时交换本机监听信息完成双向配对。 */
 async function pairWithQr(qr, opts) {
   const link = parsePairQr(qr);
   const identity = loadOrCreateIdentity();
   const localName = cleanDeviceName(opts && opts.deviceName);
+  // 本机配对服务需要处于监听状态，才能把反向发送地址与证书指纹交给对方；
+  // 极端情况下启动失败时退化为旧版单向配对（仅本机可发给对方）。
+  if (!station) {
+    try { await startStation({ deviceName: localName }); } catch { /* 单向配对兜底 */ }
+  }
+  const listen = station ? {
+    host: station.host,
+    port: station.port,
+    fingerprint: station.fingerprint,
+  } : null;
+  const body = { v: 1, device: { id: identity.deviceId, name: localName } };
+  if (listen) body.listen = listen;
   let data;
   try {
-    data = await pinnedJsonRequest(link, '/v1/pair', { 'X-Wempkg-Pairing': link.pairToken }, {
-      v: 1,
-      device: { id: identity.deviceId, name: localName },
-    }, 8000);
+    data = await pinnedJsonRequest(link, '/v1/pair', { 'X-Wempkg-Pairing': link.pairToken }, body, 8000);
   } catch (e) {
     const msg = e && e.message ? e.message : String(e);
     if (/配对码/.test(msg)) throw httpError(403, '配对码无效或已过期，请在对方设备刷新配对二维码');
@@ -1301,21 +1376,29 @@ async function pairWithQr(qr, opts) {
     || String(data.device.id) !== link.deviceId || !isValidPairToken(data.token)) {
     throw httpError(502, '对方返回的配对信息无效');
   }
-  const list = loadTargets().filter((t) => t.id !== link.deviceId);
-  const rec = {
+  const peerName = cleanDeviceName(data.device.name || link.deviceName);
+  const rec = upsertTarget({
     id: link.deviceId,
-    name: cleanDeviceName(data.device.name || link.deviceName),
+    name: peerName,
     host: link.host,
     port: link.port,
     fingerprint: link.fingerprint,
     token: String(data.token),
     pairedAt: Date.now(),
     lastUsedAt: 0,
-  };
-  list.push(rec);
-  list.sort((a, b) => (b.pairedAt || 0) - (a.pairedAt || 0));
-  saveTargets(list);
-  return { ok: true, device: publicPairedDevice(rec) };
+  });
+  // 对方回发了反向发送凭据：本机信任该设备发来的文件，实现一次扫码双向互发。
+  // 旧版对方不回发 reverse 时清掉可能残留的旧反向信任，避免保留无效授权。
+  let bidirectional = false;
+  if (link.deviceId !== identity.deviceId) {
+    if (data.reverse && isValidPairToken(data.reverse.token)) {
+      addTrusted({ id: link.deviceId, name: peerName }, String(data.reverse.token));
+      bidirectional = true;
+    } else {
+      deleteTrusted(link.deviceId);
+    }
+  }
+  return { ok: true, device: publicPairedDevice(rec), bidirectional };
 }
 
 function listPaired() {
@@ -1337,24 +1420,30 @@ async function revokeTarget(target) {
 
 async function removePaired(id) {
   const want = String(id || '').trim();
-  const list = loadTargets();
-  const target = list.find((t) => t.id === want);
+  const target = deleteTarget(want);
   if (!target) throw httpError(404, '已配对设备不存在');
-  saveTargets(list.filter((t) => t.id !== want));
+  // 双向配对时本机也持有对方的反向信任，解除配对必须一起清掉；
+  // 再通知对方移除本机凭据与目标，任一端断开后两端列表同步消失。
+  deleteTrusted(want);
   await revokeTarget(target);
   return { ok: true, removed: want };
 }
 
-/** 待接收端主动断开某个已授权发送端。 */
-function unpairTrusted(id) {
-  return removeTrusted(id);
+/** 待接收端主动断开某个已授权发送端（兼容旧版单向配对；若存在反向目标一并解除）。 */
+async function unpairTrusted(id) {
+  const want = String(id || '').trim();
+  const hadTrusted = deleteTrusted(want);
+  const target = deleteTarget(want);
+  if (!hadTrusted && !target) throw httpError(404, '已配对的发送端不存在');
+  if (target) await revokeTarget(target);
+  return { ok: true, removed: want };
 }
 
-/** 启动临时文件服务并通知已配对设备来拉取（配对后手机端发送入口）。 */
+/** 启动临时文件服务并通知已配对设备来拉取（配对后发送入口）。 */
 async function sendToPaired(opts) {
   const deviceId = String(opts && opts.deviceId || '').trim();
   const target = loadTargets().find((t) => t.id === deviceId);
-  if (!target) throw httpError(404, '请先扫码配对设备');
+  if (!target) throw httpError(404, '请先完成设备配对');
   const names = Array.isArray(opts && opts.names) ? opts.names : [];
   await createSession({ names, deviceName: opts && opts.deviceName, host: opts && opts.host });
   const s = senderSession;
@@ -1371,11 +1460,14 @@ async function sendToPaired(opts) {
     stopSender('发送给已配对设备失败', 'failed');
     const msg = e && e.message ? e.message : String(e);
     if (e && e.statusCode === 403) {
-      // 对方已撤销这次配对：本机也移除失效目标，避免列表里一直留着点不动
-      try { saveTargets(loadTargets().filter((t) => t.id !== target.id)); } catch { /* ignore */ }
-      throw httpError(403, '配对已失效，请重新扫码配对');
+      // 对方已撤销这次配对：本机也移除失效目标与反向信任，避免残留条目和无效保活
+      try {
+        saveTargets(loadTargets().filter((t) => t.id !== target.id));
+        deleteTrusted(target.id);
+      } catch { /* ignore */ }
+      throw httpError(403, '配对已失效，请重新配对');
     }
-    if (/指纹/.test(msg)) throw httpError(502, '已配对设备证书指纹不匹配，请重新扫码配对');
+    if (/指纹/.test(msg)) throw httpError(502, '已配对设备证书指纹不匹配，请重新配对');
     if (/ECONNREFUSED/i.test(msg)) throw httpError(502, '已配对设备不在线，请确认对方 App 正在运行且两台设备在同一 Wi-Fi/热点');
     if (/timed? ?out|超时/i.test(msg)) throw httpError(504, '已配对设备无响应（可能 App 在后台被系统冻结，或不在同一 Wi-Fi/开启了 AP 隔离）；请打开对方 App 后重试');
     throw e && e.statusCode ? e : httpError(502, msg || '发送失败');

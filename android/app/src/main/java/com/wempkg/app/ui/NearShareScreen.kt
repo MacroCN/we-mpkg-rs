@@ -195,6 +195,9 @@ internal fun parseJsonObjects(arr: JSONArray?): List<JSONObject> =
 
 private fun parseDevices(root: JSONObject?): List<JSONObject> = parseJsonObjects(root?.arrOf("devices"))
 
+private fun stationPairedSig(station: JSONObject?): String =
+    parseJsonObjects(station?.arrOf("paired")).joinToString(",") { it.str("id") + ":" + it.str("name") }
+
 private suspend fun loadPairedDevices(): List<JSONObject> {
     return try {
         parseDevices(Api.get("/api/near/paired"))
@@ -283,6 +286,7 @@ private fun NearbyDevicesPane() {
     var scanError by remember { mutableStateOf<String?>(null) }
     var removingId by remember { mutableStateOf("") }
     var unpairingId by remember { mutableStateOf("") }
+    var pairedSig by remember { mutableStateOf("") }
 
     LaunchedEffect(startTick) {
         loading = true
@@ -292,6 +296,7 @@ private fun NearbyDevicesPane() {
             val body = JSONObject().put("deviceName", android.os.Build.MODEL ?: "Android")
             val r = Api.postOk("/api/near/pair/start", body)
             station = r.objOf("station")
+            pairedSig = stationPairedSig(station)
             KeepAliveService.syncNode(appCtx)
         } catch (c: CancellationException) {
             throw c
@@ -302,12 +307,17 @@ private fun NearbyDevicesPane() {
         }
     }
 
-    // 只轮询配对服务状态；关闭弹窗不会停止后台配对服务
+    // 只轮询配对服务状态；关闭弹窗不会停止后台配对服务。对方扫码/解除配对后自动刷新已配对列表。
     LaunchedEffect(startTick) {
         while (isActive) {
             delay(1200)
-            val st = runCatching { Api.get("/api/near/pair/status").objOf("station") }.getOrNull()
-            if (st != null) station = st
+            val st = runCatching { Api.get("/api/near/pair/status").objOf("station") }.getOrNull() ?: continue
+            val sig = stationPairedSig(st)
+            if (sig != pairedSig) {
+                pairedSig = sig
+                devices = loadPairedDevices()
+            }
+            station = st
         }
     }
 
@@ -320,14 +330,20 @@ private fun NearbyDevicesPane() {
                 val body = JSONObject().put("qr", text).put("deviceName", android.os.Build.MODEL ?: "Android")
                 val r = Api.postOk("/api/near/pair", body)
                 val dev = r.objOf("device")
-                Toast.makeText(
-                    appCtx,
-                    t("已配对：", "Paired: ") + (dev?.str("name") ?: ""),
-                    Toast.LENGTH_SHORT,
-                ).show()
+                val prefix = if (r.optBoolean("bidirectional", false)) {
+                    t("已双向配对：", "Paired both ways: ")
+                } else {
+                    t("已配对：", "Paired: ")
+                }
+                Toast.makeText(appCtx, prefix + (dev?.str("name") ?: ""), Toast.LENGTH_SHORT).show()
                 devices = loadPairedDevices()
+                val st = runCatching { Api.get("/api/near/pair/status").objOf("station") }.getOrNull()
+                if (st != null) {
+                    station = st
+                    pairedSig = stationPairedSig(st)
+                }
                 showScanner = false
-                // 本机作为接收端新增了已授权发送端：同步拉起后台待接收保活
+                // 双向配对后本机也会信任对方来发送：同步拉起后台待接收保活
                 KeepAliveService.syncNode(appCtx)
             } catch (c: CancellationException) {
                 throw c
@@ -346,10 +362,17 @@ private fun NearbyDevicesPane() {
             try {
                 Api.postOk("/api/near/paired/remove", JSONObject().put("id", id))
                 devices = loadPairedDevices()
+                val st = runCatching { Api.get("/api/near/pair/status").objOf("station") }.getOrNull()
+                if (st != null) {
+                    station = st
+                    pairedSig = stationPairedSig(st)
+                }
+                KeepAliveService.syncNode(appCtx)
             } catch (c: CancellationException) {
                 throw c
             } catch (e: Exception) {
-                Toast.makeText(appCtx, e.message ?: t("断开失败", "Disconnect failed"), Toast.LENGTH_SHORT).show()
+                val msg = e.message ?: t("断开失败", "Disconnect failed")
+                Toast.makeText(appCtx, msg, Toast.LENGTH_SHORT).show()
             } finally {
                 removingId = ""
             }
@@ -362,8 +385,12 @@ private fun NearbyDevicesPane() {
         scope.launch {
             try {
                 Api.postOk("/api/near/pair/unpair", JSONObject().put("id", id))
+                devices = loadPairedDevices()
                 val st = runCatching { Api.get("/api/near/pair/status").objOf("station") }.getOrNull()
-                if (st != null) station = st
+                if (st != null) {
+                    station = st
+                    pairedSig = stationPairedSig(st)
+                }
                 KeepAliveService.syncNode(appCtx)
             } catch (c: CancellationException) {
                 throw c
@@ -433,11 +460,11 @@ private fun NearbyDevicesPane() {
         }
 
         GlassPanel(Modifier.fillMaxWidth(), padding = PaddingValues(16.dp)) {
-            Text(t("已配对设备（本机可发送）", "Paired devices (this device can send)"), color = Glass.Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+            Text(t("已配对设备", "Paired devices"), color = Glass.Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
             Spacer(Modifier.height(8.dp))
             if (devices.isEmpty()) {
                 Text(
-                    t("还没有。扫描车机等设备的配对二维码，配对后会出现在这里。", "None yet. Scan a car head unit's pairing QR to add it here."),
+                    t("还没有。让对方扫描上方二维码，或扫描对方设备的配对二维码，配对后会出现在这里。", "None yet. Let the other device scan the QR above, or scan the other device's pairing QR to pair."),
                     color = Glass.InkDim, fontSize = 12.sp,
                 )
             } else {
@@ -459,7 +486,9 @@ private fun NearbyDevicesPane() {
             }
         }
 
-        val authorized = parseJsonObjects(station?.arrOf("paired"))
+        // 双向配对的设备已在上面的已配对列表里展示，这里只保留旧版单向配对留下的“仅允许发往本机”设备
+        val pairedIds = devices.map { it.str("id") }.toSet()
+        val authorized = parseJsonObjects(station?.arrOf("paired")).filter { it.str("id") !in pairedIds }
         if (authorized.isNotEmpty()) {
             GlassPanel(Modifier.fillMaxWidth(), padding = PaddingValues(16.dp)) {
                 Text(t("已授权向本机发送", "Allowed to send to this device"), color = Glass.Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
@@ -468,7 +497,7 @@ private fun NearbyDevicesPane() {
                     val id = d.str("id")
                     Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                         Text(
-                            t("手机", "Phone") + " · " + d.str("name"),
+                            d.str("name"),
                             color = Glass.InkDim, fontSize = 12.sp, modifier = Modifier.weight(1f), maxLines = 1,
                         )
                         Spacer(Modifier.width(8.dp))
@@ -513,12 +542,15 @@ private fun SendToPairedPane(names: List<String>) {
                 val body = JSONObject().put("qr", text).put("deviceName", android.os.Build.MODEL ?: "Android")
                 val r = Api.postOk("/api/near/pair", body)
                 val dev = r.objOf("device")
-                Toast.makeText(
-                    appCtx,
-                    t("已配对：", "Paired: ") + (dev?.str("name") ?: ""),
-                    Toast.LENGTH_SHORT,
-                ).show()
+                val prefix = if (r.optBoolean("bidirectional", false)) {
+                    t("已双向配对：", "Paired both ways: ")
+                } else {
+                    t("已配对：", "Paired: ")
+                }
+                Toast.makeText(appCtx, prefix + (dev?.str("name") ?: ""), Toast.LENGTH_SHORT).show()
                 devices = loadPairedDevices()
+                // 双向配对后本机开始监听对方来发：同步拉起后台待接收保活
+                KeepAliveService.syncNode(appCtx)
                 showScanner = false
             } catch (c: CancellationException) {
                 throw c
@@ -537,6 +569,7 @@ private fun SendToPairedPane(names: List<String>) {
             try {
                 Api.postOk("/api/near/paired/remove", JSONObject().put("id", id))
                 devices = loadPairedDevices()
+                KeepAliveService.syncNode(appCtx)
             } catch (c: CancellationException) {
                 throw c
             } catch (e: Exception) {
@@ -596,7 +629,7 @@ private fun SendToPairedPane(names: List<String>) {
             GlassHint(t("正在读取已配对设备…", "Loading paired devices…"), Modifier.fillMaxWidth())
         } else {
             if (devices.isEmpty()) {
-                GlassHint(t("还没有已配对设备。先扫描车机等设备展示的配对二维码。", "No paired devices yet. Scan the pairing QR shown on the car head unit first."), Modifier.fillMaxWidth())
+                GlassHint(t("还没有已配对设备。让对方扫码配对，或扫描对方设备展示的配对二维码。", "No paired devices yet. Let the other device scan your QR, or scan the pairing QR shown on the other device."), Modifier.fillMaxWidth())
             }
 
             if (showScanner) {
