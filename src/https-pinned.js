@@ -204,26 +204,46 @@ function pinnedRequest(opts) {
 
 /**
  * 读取一个有限 JSON 响应（上限 2MB）。
+ * pinnedRequest 的超时只覆盖到收到响应头；这里用总超时兜底响应体，
+ * 避免对端发完响应头后停住，调用方永远挂在 for-await 上。
  * @param {PinnedResponse} resp
  * @param {number} [maxBytes]
+ * @param {number} [timeoutMs]
  */
-async function readJsonBody(resp, maxBytes = 2 * 1024 * 1024) {
+async function readJsonBody(resp, maxBytes = 2 * 1024 * 1024, timeoutMs = 15000) {
+  const ms = Math.max(1, Number(timeoutMs) || 15000);
   const chunks = [];
   let size = 0;
-  for await (const chunk of resp.stream) {
-    const b = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-    size += b.length;
-    if (size > maxBytes) {
-      resp.destroy();
-      throw new Error('响应体过大');
+  let timer = null;
+  const timeoutPromise = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      try { resp.destroy(); } catch { /* ignore */ }
+      reject(new Error('读取发送端响应超时'));
+    }, ms);
+  });
+  const readPromise = (async () => {
+    for await (const chunk of resp.stream) {
+      const b = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      size += b.length;
+      if (size > maxBytes) {
+        resp.destroy();
+        throw new Error('响应体过大');
+      }
+      chunks.push(b);
     }
-    chunks.push(b);
-  }
-  const text = Buffer.concat(chunks).toString('utf8');
+    const text = Buffer.concat(chunks).toString('utf8');
+    try {
+      return JSON.parse(text);
+    } catch {
+      throw new Error('发送端返回的不是有效 JSON');
+    }
+  })();
+  // readPromise 始终由 race 接管，超时后 stream 被销毁产生的拒绝不会成为未处理异常
+  readPromise.catch(() => {});
   try {
-    return JSON.parse(text);
-  } catch {
-    throw new Error('发送端返回的不是有效 JSON');
+    return await Promise.race([readPromise, timeoutPromise]);
+  } finally {
+    if (timer) clearTimeout(timer);
   }
 }
 

@@ -460,6 +460,36 @@ function resolveStagedInput(rawPath, allowedExts) {
   return realFile;
 }
 
+/** 校验并归一化转换任务参数（/api/jobs 与桌面 pkg 导入共用口径） */
+function parsePackingOptions(body) {
+  const b = body && typeof body === 'object' && !Array.isArray(body) ? body : {};
+  const presetIds = ['high', 'balanced', 'smooth', 'original'];
+  const out = { preset: undefined, videoPreset: undefined, videoMagic: undefined, preserveAudio: false };
+  if (b.preset !== undefined && b.preset !== null && b.preset !== '') {
+    if (typeof b.preset !== 'string' || !presetIds.includes(b.preset.toLowerCase())) {
+      return { error: 'preset 不支持（可选 high / balanced / smooth / original）' };
+    }
+    out.preset = b.preset.toLowerCase();
+  }
+  if (b.videoPreset !== undefined && b.videoPreset !== null && b.videoPreset !== '') {
+    if (typeof b.videoPreset !== 'string' || !presetIds.includes(b.videoPreset.toLowerCase())) {
+      return { error: 'videoPreset 不支持（可选 high / balanced / smooth / original）' };
+    }
+    out.videoPreset = b.videoPreset.toLowerCase();
+  }
+  if (b.videoMagic !== undefined && b.videoMagic !== null && b.videoMagic !== '') {
+    if (typeof b.videoMagic !== 'string' || !['0014', '0020'].includes(b.videoMagic.toLowerCase())) {
+      return { error: 'videoMagic 不支持（可选 0014 / 0020）' };
+    }
+    out.videoMagic = b.videoMagic.toLowerCase();
+  }
+  if (b.preserveAudio !== undefined && b.preserveAudio !== null) {
+    if (typeof b.preserveAudio !== 'boolean') return { error: 'preserveAudio 必须是布尔值' };
+    out.preserveAudio = b.preserveAudio;
+  }
+  return out;
+}
+
 /** 删除暂存文件，并顺手移除安卓壳建的空子目录（不动暂存根目录） */
 async function removeStagedFile(staged) {
   try { await fs.promises.unlink(staged); } catch { /* ignore */ }
@@ -1575,6 +1605,11 @@ const server = http.createServer(async (req, res) => {
         return json(res, 200, { ok: true, ...r });
       }
       // 桌面 .pkg：先检查容器，再移入本机导入目录并创建本地转换任务（任务里解包后走手机端转换管线）
+      const parsedOpts = parsePackingOptions(body);
+      if (parsedOpts.error) {
+        await removeStagedFile(staged);
+        return json(res, 400, { error: parsedOpts.error });
+      }
       const mpkgtool = require('./mpkgtool');
       let moved = null;
       let out = null;
@@ -1609,10 +1644,10 @@ const server = http.createServer(async (req, res) => {
             r = await dlhub.hubJson(h.port, 'POST', '/api/hub/jobs', {
               localPkg: moved,
               title,
-              preset: body.preset,
-              videoPreset: body.videoPreset,
-              preserveAudio: body.preserveAudio === true,
-              videoMagic: body.videoMagic,
+              preset: parsedOpts.preset,
+              videoPreset: parsedOpts.videoPreset,
+              preserveAudio: parsedOpts.preserveAudio === true,
+              videoMagic: parsedOpts.videoMagic,
               engine: ENGINE_NAME,
             });
           } catch (e) {
@@ -1820,6 +1855,43 @@ async function pruneStaleDownloads(maxAgeMs = 24 * 3600 * 1000) {
   return removed;
 }
 
+/** 成品目录里的写入临时文件命名（异常退出后才可能残留） */
+function isStaleOutputTempName(name) {
+  if (!name) return false;
+  if (name.startsWith('.recv-') && name.endsWith('.tmp')) return true;
+  if (name.startsWith('.mpkgtool-') && name.endsWith('.tmp')) return true;
+  // pack.js / zip.js / tex.js / video.js 等：<成品名>.tmp-<pid>-<时间戳>-<随机>[.mp4]
+  if (/\.tmp-\d+(?:-\d+)?-[a-z0-9]{4,20}(?:\.mp4)?$/i.test(name)) return true;
+  if (name.endsWith('.wempkg.tmp')) return true;
+  return false;
+}
+
+/**
+ * 清掉成品目录里超过一定年龄的临时写入文件（.recv-* / .mpkgtool-* / *.tmp-<pid>-*）。
+ * 只扫成品目录一层，按批让出事件循环；正在写入的新临时文件有年龄保护不会被误删。
+ */
+async function pruneStaleOutputTemps(maxAgeMs = 24 * 3600 * 1000) {
+  const dir = config.OUTPUT_DIR;
+  let entries = [];
+  try { entries = await fs.promises.readdir(dir, { withFileTypes: true }); } catch { return 0; }
+  const now = Date.now();
+  let removed = 0;
+  for (const ent of entries) {
+    if (!ent.isFile() || !isStaleOutputTempName(ent.name)) continue;
+    const p = path.join(dir, ent.name);
+    try {
+      const st = await fs.promises.stat(p);
+      if (now - st.mtimeMs > maxAgeMs) {
+        await fs.promises.unlink(p);
+        console.log(`  已清理残留临时文件: ${p}`);
+        removed++;
+      }
+    } catch { /* 已被其他清理删掉/正在变化，忽略 */ }
+    await new Promise((r) => setImmediate(r));
+  }
+  return removed;
+}
+
 function start(port = config.PORT, opts = {}) {
   mainPort = port;
   // 进程级兜底：安卓上 libnode 就在 App 进程里，node::Start 只能调一次，
@@ -1844,6 +1916,8 @@ function start(port = config.PORT, opts = {}) {
     setImmediate(() => {
       pruneStaleDownloads()
         .catch((e) => console.log(`  ⚠ 过期缓存回收跳过: ${e.message}`));
+      pruneStaleOutputTemps()
+        .catch((e) => console.log(`  ⚠ 成品目录临时文件清理跳过: ${e.message}`));
       require('./cachegc')
         .run({ cacheDir: config.CACHE_DIR, logDir: config.LOG_DIR, logger: (m) => console.log(m) })
         .catch((e) => console.log(`  ⚠ 缓存治理跳过: ${e.message}`));
@@ -1944,7 +2018,7 @@ function start(port = config.PORT, opts = {}) {
   });
 }
 
-module.exports = { start, server, redactProxy, readJsonBody, __warmHub: () => hub() };
+module.exports = { start, server, redactProxy, readJsonBody, pruneStaleOutputTemps, isStaleOutputTempName, __warmHub: () => hub() };
 
 if (require.main === module) {
   start().catch((e) => { console.error('启动失败:', e.message); process.exit(1); });

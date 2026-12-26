@@ -10311,6 +10311,12 @@ test('saveToken replace：换账号不继承旧账号名', () => {
       const trusted = ns.stationSnapshot().station.paired;
       assert.strictEqual(trusted.length, 1);
       assert.strictEqual(trusted[0].name, '测试手机');
+      // 配对码一次性：成功后轮换二维码，旧二维码不能再次配对；重新打开配对页也会轮换
+      const qrAfterPair = ns.stationSnapshot().station.qr;
+      assert.notStrictEqual(qrAfterPair, st0.station.qr, '配对成功后应轮换配对二维码');
+      await assert.rejects(ns.pairWithQr(st0.station.qr, { deviceName: '另一台手机' }), /配对码/, '旧二维码应已失效');
+      assert.strictEqual(ns.listPaired().length, 1, '失效二维码不能新增已配对设备');
+      assert.ok(ns.stationSnapshot().station.pairExpiresAt > Date.now(), '配对二维码应带过期时间');
       assert.strictEqual(ns.activeActivity().armed, true);
       assert.strictEqual(ns.activeActivity().active, true, '存在已授权发送端时后台待接收必须计入保活活跃');
 
@@ -10688,6 +10694,92 @@ test('saveToken replace：换账号不继承旧账号名', () => {
 
   // 解码线程是 unref 的，但显式收掉更干净（也避免 CI 上留下 2 条线程的告警）
   try { require('../src/decodepool').shutdown(); } catch { /* 没有就算了 */ }
+
+  await testAsync('文件名工具：按 UTF-8 字节截断并保留扩展名，长中文成品名不超系统上限', async () => {
+    const { truncateUtf8, truncateFileName } = require('../src/fsutil');
+    const mpkgtool = require('../src/mpkgtool');
+    const base = tmp('fsutil-name');
+    const oldOut = cfg.config.OUTPUT_DIR;
+    cfg.config.OUTPUT_DIR = base;
+    try {
+      assert.ok(Buffer.byteLength(truncateUtf8('中文😀'.repeat(100), 40), 'utf8') <= 40);
+      assert.ok(!truncateUtf8('a😀b', 2).includes('\uFFFD'), '不能截断代理对');
+      const longZip = truncateFileName('超长标题'.repeat(80) + '.zip', 200);
+      assert.ok(longZip.endsWith('.zip'), '应保留扩展名');
+      assert.ok(Buffer.byteLength(longZip, 'utf8') <= 200);
+      const near = require('../src/nearshare');
+      const safe = near.sanitizeFileName('中'.repeat(200) + '.mpkg');
+      assert.ok(safe.endsWith('.mpkg') && Buffer.byteLength(safe, 'utf8') <= 220);
+      const rt = require('../src/rusttex');
+      const srcDir = path.join(base, 'src');
+      fs.mkdirSync(srcDir);
+      fs.writeFileSync(path.join(srcDir, 'project.json'), JSON.stringify({ type: 'scene', file: 'scene.json', title: '长文件名' }));
+      fs.writeFileSync(path.join(srcDir, 'scene.json'), '{"objects":[]}');
+      const validPkg = path.join(base, 'source.mpkg');
+      rt.pkgPack(srcDir, validPkg, { magic: pkgformat.MAGIC_MOBILE });
+      const imp = await mpkgtool.importMpkg(validPkg, base, { name: '长'.repeat(200) + '.mpkg' });
+      assert.ok(imp.name.endsWith('.mpkg'), '导入也要保留扩展名');
+      assert.ok(Buffer.byteLength(imp.name, 'utf8') <= 255, `导入文件名不能超过 255 字节：${Buffer.byteLength(imp.name, 'utf8')}`);
+    } finally {
+      cfg.config.OUTPUT_DIR = oldOut;
+      fs.rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  await testAsync('pinned HTTPS：响应体读取有总超时，首包后停住也能结束', async () => {
+    const { PassThrough } = require('stream');
+    const { readJsonBody } = require('../src/https-pinned');
+    const stream = new PassThrough();
+    let destroyed = false;
+    const resp = { stream, destroy() { destroyed = true; stream.destroy(); } };
+    const reading = readJsonBody(resp, 1024 * 1024, 60);
+    stream.write('{"partial":');
+    await assert.rejects(reading, /响应超时/);
+    assert.strictEqual(destroyed, true, '超时应销毁底层响应流');
+  });
+
+  await testAsync('成品目录：启动清理只删过期临时文件，不碰正常成品和新临时文件', async () => {
+    const serverMod = require('../src/server');
+    const dir = tmp('stale-output-temps');
+    const oldOut = cfg.config.OUTPUT_DIR;
+    cfg.config.OUTPUT_DIR = dir;
+    try {
+      const oldDate = new Date(Date.now() - 48 * 3600 * 1000);
+      const stale = ['.recv-abc123.tmp', '.mpkgtool-repair-1-2-abcdef.tmp', '成品.mpkg.tmp-123-456789-abcd1234'];
+      for (const n of stale) {
+        const p = path.join(dir, n);
+        fs.writeFileSync(p, 'tmp');
+        fs.utimesSync(p, oldDate, oldDate);
+      }
+      const fresh = path.join(dir, '.recv-fresh.tmp');
+      fs.writeFileSync(fresh, 'tmp');
+      const normal = path.join(dir, '正常成品.mpkg');
+      fs.writeFileSync(normal, 'mpkg');
+      fs.utimesSync(normal, oldDate, oldDate);
+      const removed = await serverMod.pruneStaleOutputTemps(24 * 3600 * 1000);
+      assert.strictEqual(removed, stale.length);
+      for (const n of stale) assert.ok(!fs.existsSync(path.join(dir, n)), `应清理 ${n}`);
+      assert.ok(fs.existsSync(fresh), '新临时文件可能有任务正在写，不能删');
+      assert.ok(fs.existsSync(normal), '正常成品不能删');
+    } finally {
+      cfg.config.OUTPUT_DIR = oldOut;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('桌面 pkg 导入：preset / videoPreset / videoMagic 非法值校验', () => {
+    const serverSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'server.js'), 'utf8');
+    assert.ok(serverSrc.includes('function parsePackingOptions(body)'), '应抽出统一的转换参数校验');
+    const m = serverSrc.match(/function parsePackingOptions\(body\) \{[\s\S]*?\n\}/);
+    assert.ok(m, '找不到 parsePackingOptions');
+    // 直接用源码里的函数体做行为断言，避免为了校验单独起服务
+    const parsePackingOptions = new Function('return (' + m[0] + ')')();
+    assert.strictEqual(parsePackingOptions({ preset: 'HIGH', videoMagic: '0014' }).preset, 'high');
+    assert.ok(parsePackingOptions({ preset: 'bad' }).error);
+    assert.ok(parsePackingOptions({ videoPreset: 'bad' }).error);
+    assert.ok(parsePackingOptions({ videoMagic: '9999' }).error);
+    assert.ok(parsePackingOptions({ preserveAudio: 'yes' }).error);
+  });
 
   console.log(`\n结果: ${passed} 通过 / ${failed} 失败${skipped ? ` / ${skipped} 跳过` : ''}`);
   if (failed) {

@@ -1495,7 +1495,16 @@ async function downloadItem({ id, outDir, refreshToken, client: extClient, onLog
     // 作者更新条目后 manifest 里的文件列表可能变了；旧版本下载留下的文件如果不清掉，
     // 打包时会把上一版的废弃资源/旧 project.json 一起带进去。只删 manifest 里没有的
     // 普通文件（不跟随符号链接），保留目录本身和本次要下载的目标。
-    const keep = new Set(files.map((f) => String(f.filename || '').replace(/\\/g, '/')));
+    // 断点记录 <文件>.part.json（以及写入中的 .part.json.tmp）不是旧版本残留：
+    // 重试/重启恢复时 downloadFileResumable() 要靠它跳过已完成分块，必须一并保留。
+    const keep = new Set();
+    for (const f of files) {
+      const rel = String(f.filename || '').replace(/\\/g, '/');
+      if (!rel) continue;
+      keep.add(rel);
+      keep.add(`${rel}.part.json`);
+      keep.add(`${rel}.part.json.tmp`);
+    }
     const stale = [];
     const sweep = (dir, relBase) => {
       let entries = [];

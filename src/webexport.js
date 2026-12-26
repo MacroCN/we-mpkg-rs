@@ -14,6 +14,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const zip = require('./zip');
+const { truncateUtf8 } = require('./fsutil');
 
 const TOUCH_SCRIPT = 'we-touch.js';
 const PWA_SCRIPT = 'we-pwa.js';
@@ -154,7 +155,8 @@ const README_TEXT = (title, id) => `【离线网页包】${title}（${id}）
 // 工具
 // ---------------------------------------------------------------------------
 function safeName(s) {
-  return String(s || '').replace(/[\\/:*?"<>|\r\n\t]/g, '_').replace(/\s+/g, ' ').trim().slice(0, 80) || 'web';
+  const cleaned = String(s || '').replace(/[\\/:*?"<>|\r\n\t]/g, '_').replace(/\s+/g, ' ').trim();
+  return truncateUtf8(cleaned, 120).trim() || 'web';
 }
 
 function copyTree(src, dst, onLog) {

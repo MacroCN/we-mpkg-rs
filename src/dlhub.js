@@ -945,9 +945,9 @@ function createHub(opts = {}) {
   }
 
   /**
-   * 账号退出/切换：立即停止仍在下载的任务并标为可重试的失败态。
-   * queued 直接失败；downloading 先把界面状态改成 failed（带原因与重试入口），
-   * 同时置 accountAbort 让 runner 在断连/阶段边界停下——workerActive 保持 true
+   * 账号退出/切换：立即停止仍在下载或打包的任务并标为可重试的失败态。
+   * queued 直接失败；downloading/packing 先把界面状态改成 failed（带原因与重试入口），
+   * 同时置 accountAbort 让 runner / worker 在断连或阶段边界停下——workerActive 保持 true
    * 直到 run 的 finally 执行，避免旧 runner 还没退出时就重试写同一目录。
    */
   function abortForAccountChange(reason) {
@@ -965,7 +965,7 @@ function createHub(opts = {}) {
         job.progress = Object.assign(defaultProgress(), { phase: 'failed', percent: 0, detail: msg });
         pushLog(job, `✘ ${msg}`);
         count++;
-      } else if (job.state === 'downloading') {
+      } else if (job.state === 'downloading' || job.state === 'packing') {
         job.accountAbort = true;
         job.accountAbortReason = msg;
         job.state = 'failed';

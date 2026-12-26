@@ -17,7 +17,7 @@ const rusttex = require('./rusttex');
 const pkgformat = require('./pkgformat');
 const mp4check = require('./mp4check');
 const compat = require('./compat');
-const { freeBytes, humanBytes } = require('./fsutil');
+const { freeBytes, humanBytes, truncateUtf8, truncateFileName } = require('./fsutil');
 
 const COPY_CHUNK = 1024 * 1024;
 const PROJECT_MAX_BYTES = 4 * 1024 * 1024;
@@ -618,19 +618,23 @@ function isReplaceablePath(p) {
 }
 
 function uniqueName(dir, stem, ext) {
-  const cleanStem = String(stem || 'output').replace(/[\u0000-\u001f\u007f<>:"/\\|?*]/g, '_').replace(/^\.+/, '').trim().slice(0, 90) || 'output';
   const cleanExt = ext.startsWith('.') ? ext : `.${ext}`;
+  const cleanStem = String(stem || 'output').replace(/[\u0000-\u001f\u007f<>:"/\\|?*]/g, '_').replace(/^\.+/, '').trim() || 'output';
+  // 给 " (999)" 最短重名后缀和扩展名预留字节，按 UTF-8 截断避免中文长标题触发 ENAMETOOLONG
+  const suffixBudget = Buffer.byteLength(cleanExt, 'utf8') + 8;
+  const baseStem = truncateUtf8(cleanStem, Math.max(1, 255 - suffixBudget)) || 'output';
   for (let i = 0; i < 1000; i++) {
-    const name = i === 0 ? `${cleanStem}${cleanExt}` : `${cleanStem} (${i + 1})${cleanExt}`;
+    const name = i === 0 ? `${baseStem}${cleanExt}` : `${baseStem} (${i + 1})${cleanExt}`;
     if (!fs.existsSync(path.join(dir, name))) return name;
   }
   throw httpError(409, '输出目录中同名文件过多');
 }
 
 function uniqueDir(dir, stem) {
-  const clean = String(stem || 'output').replace(/[\u0000-\u001f\u007f<>:"/\\|?*]/g, '_').replace(/^\.+/, '').trim().slice(0, 80) || 'output';
+  const clean = String(stem || 'output').replace(/[\u0000-\u001f\u007f<>:"/\\|?*]/g, '_').replace(/^\.+/, '').trim() || 'output';
+  const base = truncateUtf8(clean, Math.max(1, 255 - 16)) || 'output';
   for (let i = 0; i < 1000; i++) {
-    const name = i === 0 ? `${clean}_解包` : `${clean}_解包 (${i + 1})`;
+    const name = i === 0 ? `${base}_解包` : `${base}_解包 (${i + 1})`;
     const full = path.join(dir, name);
     if (!fs.existsSync(full)) { fs.mkdirSync(full, { recursive: false }); return { name, full }; }
   }
@@ -1027,8 +1031,8 @@ async function importMpkg(stagedPath, outDir, opts = {}) {
   if (st.size <= 0) throw httpError(400, '文件为空（0 字节）');
   if (st.size > MAX_IMPORT_BYTES) throw httpError(400, `文件过大（${humanBytes(st.size)}），超过 3 GiB 上限`);
   let base = path.basename(rawName).replace(/[\u0000-\u001f\u007f<>:"|?*]/g, '_').replace(/^\.+/, '').trim();
-  if (base.length > 110) base = base.slice(0, 104) + '.mpkg';
-  if (!base.toLowerCase().endsWith('.mpkg')) base += '.mpkg';
+  base = truncateFileName(base, 255);
+  if (!base.toLowerCase().endsWith('.mpkg')) base = truncateFileName(`${base}.mpkg`, 255);
   if (!base || base === '.mpkg') base = 'imported.mpkg';
   const free = freeBytes(outDir);
   if (free !== null && free < st.size + 64 * 1024 * 1024) {

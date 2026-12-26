@@ -112,8 +112,8 @@ fun OutputsScreen() {
         loading = true
         error = null
         try {
-            dir = Api.get("/api/settings").str("outputDir")
-            val arr = Api.get("/api/outputs").arrOf("files")
+            dir = Api.getOk("/api/settings").str("outputDir")
+            val arr = Api.getOk("/api/outputs").arrOf("files")
             files = if (arr == null) emptyList() else (0 until arr.length()).mapNotNull { i ->
                 val o = arr.optJSONObject(i) ?: return@mapNotNull null
                 OutputFile(
@@ -126,7 +126,7 @@ fun OutputsScreen() {
                     fromNear = o.optBoolean("fromNear", false),
                 )
             }
-            val harr = Api.get("/api/near/history").arrOf("records")
+            val harr = Api.getOk("/api/near/history").arrOf("records")
             history = parseJsonObjects(harr)
             historySig = history.joinToString("|") { it.str("id") }
             sel = sel.filter { n -> files.any { it.name == n } }.toSet()
@@ -144,7 +144,8 @@ fun OutputsScreen() {
         while (isActive) {
             delay(1500)
             val list = try {
-                parseJsonObjects(Api.get("/api/near/history").arrOf("records"))
+                val harr = Api.getOk("/api/near/history").arrOf("records") ?: throw IllegalStateException("missing records")
+                parseJsonObjects(harr)
             } catch (c: kotlinx.coroutines.CancellationException) {
                 throw c
             } catch (_: Exception) {
@@ -575,7 +576,7 @@ fun OutputsScreen() {
 
         Box(Modifier.weight(1f)) {
             when {
-                error != null -> GlassHint(error!!, Modifier.padding(16.dp)) {
+                error != null && files.isEmpty() && history.isEmpty() -> GlassHint(error!!, Modifier.padding(16.dp)) {
                     GlassButton(t("重试","Retry"), primary = true) { tick++ }
                 }
                 files.isEmpty() && history.isEmpty() && !loading -> GlassHint(
@@ -593,15 +594,32 @@ fun OutputsScreen() {
                     ),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
+                    if (error != null) {
+                        // 已有本地数据时不要把整页替换成错误页：顶部提示 + 重试，下面的成品和历史仍可操作
+                        item(key = "outputs-error") {
+                            GlassHint(error!!, Modifier.padding(horizontal = 0.dp)) {
+                                GlassButton(t("重试","Retry"), primary = true) { tick++ }
+                            }
+                        }
+                    }
                     if (history.isNotEmpty()) {
                         item(key = "near-history") {
                             NearHistoryPanel(
                                 records = history,
                                 onClear = {
                                     scope.launch {
-                                        runCatchingCancellable { Api.post("/api/near/history/clear") }
-                                        history = emptyList()
-                                        historySig = ""
+                                        runCatchingCancellable { Api.postOk("/api/near/history/clear") }
+                                            .onSuccess {
+                                                history = emptyList()
+                                                historySig = ""
+                                            }
+                                            .onFailure {
+                                                Toast.makeText(
+                                                    context,
+                                                    it.message ?: t("清空传输记录失败", "Failed to clear transfer history"),
+                                                    Toast.LENGTH_SHORT,
+                                                ).show()
+                                            }
                                     }
                                 },
                             )

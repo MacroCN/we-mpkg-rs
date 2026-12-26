@@ -240,9 +240,12 @@ function packInWorker(itemDir, opts, hooks = {}, mode = 'pack') {
 }
 
 function packInWorkerOnce(itemDir, opts, hooks, mode = 'pack') {
+  const cancelled = !!(hooks && typeof hooks.isCancelled === 'function' && hooks.isCancelled());
+  if (cancelled) return Promise.reject(new CancelledError());
+  const syncOpts = hooks && hooks.isCancelled ? Object.assign({}, opts, { isCancelled: hooks.isCancelled }) : opts;
   const fallbackSync = () => (mode === 'raw'
-    ? require('./rawexport').exportRaw(itemDir, opts)
-    : packer.packFromItemDir(itemDir, opts));
+    ? require('./rawexport').exportRaw(itemDir, syncOpts)
+    : packer.packFromItemDir(itemDir, syncOpts));
   if (!Worker) return fallbackSync();
   const onLog = hooks.onLog || (() => {});
   const onProgress = hooks.onProgress || (() => {});
@@ -265,9 +268,21 @@ function packInWorkerOnce(itemDir, opts, hooks, mode = 'pack') {
     }
     let settled = false;
     let sawMessage = false;
-    // 取消巡检的句柄：fail() 里也要能清（取消就是走 fail），所以提前声明
+    // 取消巡检的句柄：结算时统一清掉，避免空转到进程退出
+    let cancelRequested = false;
     let cancelTimer = null;
-    const clearCancel = () => { if (cancelTimer) { clearInterval(cancelTimer); cancelTimer = null; } };
+    let cancelKillTimer = null;
+    const clearCancel = () => {
+      if (cancelTimer) { clearInterval(cancelTimer); cancelTimer = null; }
+      if (cancelKillTimer) { clearTimeout(cancelKillTimer); cancelKillTimer = null; }
+    };
+    const finish = (e) => {
+      if (settled) return;
+      settled = true;
+      clearCancel();
+      try { worker.terminate(); } catch { /* ignore */ }
+      reject(e);
+    };
     const fail = (e) => {
       if (settled) return;
       // 少数 Android Node 构建能 new Worker，但初始化线程时失败；这时退回同步打包，
@@ -282,20 +297,18 @@ function packInWorkerOnce(itemDir, opts, hooks, mode = 'pack') {
         try { resolve(fallbackSync()); } catch (err) { reject(err); }
         return;
       }
-      settled = true;
-      // 取消路径也走这里：不清掉 500 ms 的取消巡检，它会一直空转到进程退出
-      clearCancel();
-      try { worker.terminate(); } catch { /* ignore */ }
-      reject(e);
+      finish(e);
     };
-    // 导出/打包期间主线程在等 worker：用户点取消要能真的停下来
+    // 导出/打包期间主线程在等 worker：用户点取消要先让线程在阶段边界自己收尾，
+    // 收不到再终止线程，避免主线程抢先硬杀留下半截临时目录。
     if (hooks.isCancelled) {
       cancelTimer = setInterval(() => {
-        if (settled || !hooks.isCancelled()) return;
+        if (settled || cancelRequested || !hooks.isCancelled()) return;
+        cancelRequested = true;
+        if (cancelTimer) { clearInterval(cancelTimer); cancelTimer = null; }
         try { worker.postMessage({ type: 'cancel' }); } catch { /* ignore */ }
-        // 给线程 500 ms 自己收尾，再硬停
-        setTimeout(() => { try { worker.terminate(); } catch { /* ignore */ } }, 500).unref?.();
-        fail(new CancelledError());
+        cancelKillTimer = setTimeout(() => { finish(new CancelledError()); }, 500);
+        if (cancelKillTimer.unref) cancelKillTimer.unref();
       }, 500);
       if (cancelTimer.unref) cancelTimer.unref();
     }
@@ -314,15 +327,24 @@ function packInWorkerOnce(itemDir, opts, hooks, mode = 'pack') {
         // 结果已经传回，worker 里没有需要保留的状态；主动回收线程，避免连续打包堆积线程
         try { worker.terminate(); } catch { /* ignore */ }
       } else if (msg.type === 'error') {
+        const code = msg.error && msg.error.code;
+        if (code === 'CANCELLED' || cancelRequested) {
+          finish(new CancelledError((msg.error && msg.error.message) || '任务已取消'));
+          return;
+        }
         const e = new Error((msg.error && msg.error.message) || '打包线程失败');
-        if (msg.error && msg.error.code) e.code = msg.error.code;
+        if (code) e.code = code;
         if (msg.error && msg.error.stack) e.stack = msg.error.stack;
         fail(e);
       }
     });
-    worker.once('error', (e) => { clearCancel(); fail(e); });
+    worker.once('error', (e) => {
+      if (cancelRequested) finish(new CancelledError());
+      else { clearCancel(); fail(e); }
+    });
     worker.once('exit', (code) => {
       if (settled) return;   // 取消导致的退出不算异常
+      if (cancelRequested) { finish(new CancelledError()); return; }
       clearCancel();
       fail(new Error(`${mode === 'raw' ? '导出' : '打包'}线程意外退出（code=${code}）`));
     });
@@ -590,7 +612,7 @@ async function runJob(job, hooks = {}) {
     outDir: config.OUTPUT_DIR,
     onLog,
     onProgress: (p) => onProgress(Object.assign({ phase: p.phase }, p)),
-  }, { onLog, onProgress });
+  }, { onLog, onProgress, isCancelled: hooks.isCancelled });
   // 打包中途被「移除」：成品已经落盘了，删掉它，别留下没人认领的 mpkg（缓存保留可续传）
   if (cancelled()) {
     try { if (res.outFile) fs.rmSync(res.outFile, { force: true }); } catch { /* ignore */ }

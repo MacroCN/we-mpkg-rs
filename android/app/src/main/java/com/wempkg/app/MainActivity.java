@@ -532,19 +532,58 @@ public class MainActivity extends ComponentActivity {
         return last == null ? "" : last;
     }
 
+    private static int utf8Bytes(String s) {
+        return s.getBytes(StandardCharsets.UTF_8).length;
+    }
+
+    /** 按 UTF-8 字节截断，按码点迭代，避免截断 emoji 等代理对 */
+    private static String takeUtf8Bytes(String s, int maxBytes) {
+        StringBuilder out = new StringBuilder();
+        int used = 0;
+        for (int i = 0; i < s.length(); ) {
+            int cp = s.codePointAt(i);
+            int n = Character.charCount(cp);
+            String ch = new String(Character.toChars(cp));
+            int bytes = utf8Bytes(ch);
+            if (used + bytes > maxBytes) break;
+            out.append(ch);
+            used += bytes;
+            i += n;
+        }
+        return out.toString();
+    }
+
+    /** 尽量保留末尾扩展名（.mpkg/.pkg/替换文件格式），把文件名压进 UTF-8 字节上限 */
+    private static String truncateFileNameUtf8(String name, int maxBytes) {
+        if (utf8Bytes(name) <= maxBytes) return name;
+        int dot = name.lastIndexOf('.');
+        if (dot > 0 && dot < name.length() - 1 && name.length() - dot <= 22) {
+            String ext = name.substring(dot);
+            int extBytes = utf8Bytes(ext);
+            if (extBytes < maxBytes) {
+                String stem = takeUtf8Bytes(name.substring(0, dot), maxBytes - extBytes);
+                if (!stem.isEmpty()) return stem + ext;
+            }
+        }
+        return takeUtf8Bytes(name, maxBytes);
+    }
+
     private static String safeFileName(String raw) {
         String n = raw == null ? "" : raw.trim();
         int slash = Math.max(n.lastIndexOf('/'), n.lastIndexOf('\\'));
         if (slash >= 0) n = n.substring(slash + 1);
         StringBuilder sb = new StringBuilder();
-        for (int i = 0; i < n.length() && sb.length() < 180; i++) {
-            char ch = n.charAt(i);
-            if (ch < 32 || ch == 127 || ch == '/' || ch == '\\' || ch == ':' || ch == '*' || ch == '?' || ch == '"' || ch == '<' || ch == '>' || ch == '|') sb.append('_');
-            else sb.append(ch);
+        for (int i = 0; i < n.length(); ) {
+            int cp = n.codePointAt(i);
+            i += Character.charCount(cp);
+            if (cp < 32 || cp == 127 || cp == '/' || cp == '\\' || cp == ':' || cp == '*' || cp == '?' ||
+                cp == '"' || cp == '<' || cp == '>' || cp == '|') sb.append('_');
+            else sb.appendCodePoint(cp);
         }
         String out = sb.toString().trim();
         while (out.startsWith(".")) out = out.substring(1);
-        return out;
+        // 暂存目录最终要落到 ext4/f2fs 等 255 字节文件名上限上：长中文标题按字节截断，并保留扩展名
+        return truncateFileNameUtf8(out, 200).trim();
     }
 
     private static String extLower(String name) {

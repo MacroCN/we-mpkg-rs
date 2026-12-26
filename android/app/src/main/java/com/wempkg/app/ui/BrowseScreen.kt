@@ -2262,7 +2262,8 @@ fun ShopDetail(card: ShopItem, onClose: () -> Unit) {
                         job = j,
                         onCancel = {
                             scope.launch {
-                                runCatchingCancellable { Api.post("/api/jobs/${j.id}/cancel") }
+                                runCatchingCancellable { Api.postOk("/api/jobs/${j.id}/cancel") }
+                                    .onFailure { Toast.makeText(context, it.message ?: t("操作失败", "Action failed"), Toast.LENGTH_SHORT).show() }
                             }
                         },
                         onOpen = { mode, path ->
@@ -2274,10 +2275,16 @@ fun ShopDetail(card: ShopItem, onClose: () -> Unit) {
                             Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                         },
                         onRetry = {
-                            scope.launch { runCatchingCancellable { Api.post("/api/jobs/${j.id}/retry") } }
+                            scope.launch {
+                                runCatchingCancellable { Api.postOk("/api/jobs/${j.id}/retry") }
+                                    .onFailure { Toast.makeText(context, it.message ?: t("操作失败", "Action failed"), Toast.LENGTH_SHORT).show() }
+                            }
                         },
                         onResume = {
-                            scope.launch { runCatchingCancellable { Api.post("/api/jobs/${j.id}/resume") } }
+                            scope.launch {
+                                runCatchingCancellable { Api.postOk("/api/jobs/${j.id}/resume") }
+                                    .onFailure { Toast.makeText(context, it.message ?: t("操作失败", "Action failed"), Toast.LENGTH_SHORT).show() }
+                            }
                         },
                     )
                 }

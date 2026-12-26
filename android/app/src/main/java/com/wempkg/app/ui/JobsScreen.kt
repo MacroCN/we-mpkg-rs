@@ -60,6 +60,9 @@ fun JobsScreen() {
     var dismissedRecvId by remember { mutableStateOf("") }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    fun toastFailure(e: Throwable?) {
+        Toast.makeText(context, e?.message ?: t("操作失败", "Action failed"), Toast.LENGTH_SHORT).show()
+    }
 
     // 附近传输（发送端/接收端）统一在任务页展示；关闭附近弹窗不影响这里轮询
     LaunchedEffect(Unit) {
@@ -93,15 +96,16 @@ fun JobsScreen() {
     // SSE 断线就重连；首次连接前先用一次普通查询垫底，避免空白
     LaunchedEffect(Unit) {
         runCatchingCancellable {
-            val arr = Api.get("/api/jobs").arrOf("jobs")
+            val arr = Api.getOk("/api/jobs").arrOf("jobs")
             jobs = if (arr == null) emptyList() else (0 until arr.length()).mapNotNull { arr.optJSONObject(it)?.toJob() }
-        }
+        }.onFailure { error = it.message }
         while (true) {
             try {
                 jobsEvents().collect { snap ->
                     connected = true
                     val err = snap.str("error")
-                    if (err.isNotEmpty()) error = err
+                    // 快照正常且没有错误时清掉历史错误，避免一次断线/动作失败后顶部提示一直挂着
+                    error = if (err.isNotEmpty()) err else null
                     val arr = snap.arrOf("jobs")
                     if (arr != null) {
                         jobs = (0 until arr.length()).mapNotNull { arr.optJSONObject(it)?.toJob() }
@@ -131,16 +135,33 @@ fun JobsScreen() {
             if (running + queued > 0) {
                 GlassButton(t("全部暂停","Pause all")) {
                     scope.launch {
-                        jobs.filter { it.state == "downloading" || it.state == "packing" || it.state == "queued" }
-                            .forEach { runCatchingCancellable { Api.post("/api/jobs/${it.id}/pause") } }
+                        val targets = jobs.filter { it.state == "downloading" }
+                        if (targets.isEmpty()) {
+                            Toast.makeText(
+                                context,
+                                t("排队中或转换中的任务暂不支持暂停", "Queued or converting jobs can't be paused"),
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                        } else {
+                            var firstErr: Throwable? = null
+                            for (j in targets) {
+                                runCatchingCancellable { Api.postOk("/api/jobs/${j.id}/pause") }
+                                    .onFailure { if (firstErr == null) firstErr = it }
+                            }
+                            if (firstErr != null) toastFailure(firstErr)
+                        }
                     }
                 }
                 Spacer(Modifier.width(8.dp))
             }
             GlassButton(t("清空","Clear")) {
                 scope.launch {
-                    jobs.filter { it.state == "done" || it.state == "failed" || it.state == "cancelled" }
-                        .forEach { runCatchingCancellable { Api.post("/api/jobs/${it.id}/forget") } }
+                    var firstErr: Throwable? = null
+                    for (j in jobs.filter { it.state == "done" || it.state == "failed" || it.state == "cancelled" }) {
+                        runCatchingCancellable { Api.postOk("/api/jobs/${j.id}/forget") }
+                            .onFailure { if (firstErr == null) firstErr = it }
+                    }
+                    if (firstErr != null) toastFailure(firstErr)
                 }
             }
         }
@@ -166,9 +187,12 @@ fun JobsScreen() {
                                 busy = false,
                                 onStop = {
                                     scope.launch {
-                                        runCatchingCancellable { Api.post("/api/near/stop") }
-                                        nearSend = null
-                                        KeepAliveService.syncNode(context.applicationContext)
+                                        runCatchingCancellable { Api.postOk("/api/near/stop") }
+                                            .onSuccess {
+                                                nearSend = null
+                                                KeepAliveService.syncNode(context.applicationContext)
+                                            }
+                                            .onFailure { toastFailure(it) }
                                     }
                                 },
                             )
@@ -180,16 +204,17 @@ fun JobsScreen() {
                                 task = task,
                                 onAction = { action ->
                                     scope.launch {
-                                        val r = runCatchingCancellable { Api.post("/api/near/receive/$action") }.getOrNull()
-                                        if (r != null) {
-                                            val next = r.objOf("task")
-                                            val keep = next != null && (
-                                                r.optBoolean("active", false) ||
-                                                    (next.optBoolean("hasFailed", false) && next.str("state") != "cancelled")
-                                                )
-                                            nearRecv = if (keep) next else null
-                                        }
-                                        KeepAliveService.syncNode(context.applicationContext)
+                                        runCatchingCancellable { Api.postOk("/api/near/receive/$action") }
+                                            .onSuccess { r ->
+                                                val next = r.objOf("task")
+                                                val keep = next != null && (
+                                                    r.optBoolean("active", false) ||
+                                                        (next.optBoolean("hasFailed", false) && next.str("state") != "cancelled")
+                                                    )
+                                                nearRecv = if (keep) next else null
+                                                KeepAliveService.syncNode(context.applicationContext)
+                                            }
+                                            .onFailure { toastFailure(it) }
                                     }
                                 },
                                 onDismiss = {
@@ -247,8 +272,8 @@ fun JobsScreen() {
                             },
                             onAction = { action ->
                                 scope.launch {
-                                    runCatchingCancellable { Api.post("/api/jobs/${job.id}/$action") }
-                                        .onFailure { error = it.message }
+                                    runCatchingCancellable { Api.postOk("/api/jobs/${job.id}/$action") }
+                                        .onFailure { toastFailure(it) }
                                 }
                             },
                             onOpen = { mode, path ->
