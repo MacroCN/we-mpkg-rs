@@ -3920,6 +3920,62 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
       cfg.config.GITHUB_MIRRORS = old;
     }
   });
+  await testAsync('更新检查：直连慢时并行镜像兜底，直连快或早失败时不空等', async () => {
+    const net = require('../src/net');
+    const u = require('../src/update');
+    const orig = net.getText;
+    const target = 'https://github.com/MacroCN/we-mpkg-rs/releases.atom';
+    const mirrors = ['https://m1.example/feed', 'https://m2.example/feed'];
+    const candidates = () => [...mirrors, target];
+    try {
+      // 1) 直连很快：直接返回，镜像一次都不发
+      let mirrorCalls = 0;
+      net.getText = async (url) => {
+        if (String(url) === target) return 'DIRECT_OK';
+        mirrorCalls++;
+        return 'MIRROR_OK';
+      };
+      const fast = await u.getGithubTextPreferDirect(target, { timeout: 1200 }, (x) => x === 'DIRECT_OK', candidates, 80);
+      assert.strictEqual(fast, 'DIRECT_OK');
+      assert.strictEqual(mirrorCalls, 0, '直连在 hedge 时间内成功时不该请求镜像');
+
+      // 2) 直连卡住超过 hedge：镜像先返回合法内容就立刻用，不白等直连 3 秒
+      let releaseDirect;
+      net.getText = (url) => {
+        if (String(url) === target) return new Promise((resolve) => { releaseDirect = resolve; });
+        return Promise.resolve('MIRROR_OK');
+      };
+      const t0 = Date.now();
+      const slow = await u.getGithubTextPreferDirect(target, { timeout: 1200 }, (x) => x === 'DIRECT_OK' || x === 'MIRROR_OK', candidates, 30);
+      assert.strictEqual(slow, 'MIRROR_OK', '直连太慢时应让镜像兜底');
+      assert.ok(Date.now() - t0 < 500, '不能等满直连超时');
+      if (releaseDirect) releaseDirect('DIRECT_LATE');
+
+      // 3) 直连很快报错/内容不合格：立刻切镜像，不等 hedge
+      net.getText = async (url) => {
+        if (String(url) === target) throw new Error('blocked');
+        return 'MIRROR_OK';
+      };
+      const t1 = Date.now();
+      const failed = await u.getGithubTextPreferDirect(target, { timeout: 1200 }, (x) => x === 'MIRROR_OK', candidates, 500);
+      assert.strictEqual(failed, 'MIRROR_OK');
+      assert.ok(Date.now() - t1 < 300, '直连失败应立即切镜像，不能空等 hedge');
+
+      // 4) 镜像先回但内容校验不过、直连稍后回合法内容：不能用坏镜像，也不能提前判失败
+      net.getText = (url) => {
+        if (String(url) === target) {
+          return new Promise((resolve) => setTimeout(() => resolve('DIRECT_OK'), 120));
+        }
+        return Promise.resolve('SPOOFED');
+      };
+      const validated = await u.getGithubTextPreferDirect(target, { timeout: 1200 }, (x) => x === 'DIRECT_OK', candidates, 20);
+      assert.strictEqual(validated, 'DIRECT_OK', '镜像伪造内容必须被拒，等待直连的合法结果');
+    } finally {
+      net.getText = orig;
+      u.clearCache();
+    }
+  });
+
   await testAsync('net.getText 默认不带 Cookie，跨域重定向会剥离 Cookie', async () => {
     const http = require('http');
     const net = require('../src/net');
@@ -11122,6 +11178,17 @@ test('更新包带 sha256：CI 产出旁路文件、服务端透传、客户端�
   const st = read(path.join('android', 'app', 'src', 'main', 'java', 'com', 'wempkg', 'app', 'ui', 'SettingsScreen.kt'));
   assert.ok(/apk\.str\("sha256"\)/.test(st), '设置页要从 /api/update/check 读 sha256');
   assert.match(st, /UpdateDownloader\.start\([^)]*apkSha\)/, '下载要带上 sha256');
+});
+
+test('更新包下载：节点持续过慢会自动换下一台，全部失败还能回退到最快慢节点', () => {
+  const dl = fs.readFileSync(path.join(__dirname, '..', 'android/app/src/main/java/com/wempkg/app/ui/UpdateDownloader.kt'), 'utf8');
+  assert.match(dl, /SLOW_SAMPLE_MS\s*=/, '要有慢速采样窗口');
+  assert.match(dl, /SLOW_MIN_BYTES_PER_SEC\s*=/, '要有慢速阈值');
+  assert.ok(dl.includes('SlowMirrorException') && dl.includes('allowSlowSwitch = index < urls.lastIndex'),
+    '非最后一个节点过慢时应中断并切下一个候选');
+  assert.ok(dl.includes('maxByOrNull { it.speedBps }') && dl.includes('allowSlowSwitch = false'),
+    '全部节点都只慢不挂时要能回退到较快慢节点，且不再反复切');
+  assert.ok(dl.includes('done < total'), '窗口内已经下完的包不能被慢速判定误杀');
 });
 
 test('本机 ping 的 nonce HMAC：没有正确 proof 不能当成 Node 已就绪', () => {

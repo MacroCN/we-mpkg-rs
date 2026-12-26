@@ -19,8 +19,11 @@ const API_LIST = `https://api.github.com/repos/${OWNER}/${REPO}/releases?per_pag
 // 匿名访问 api.github.com 很容易吃 403（限流），应用内检查更新不能赌运气。
 // releases.atom 是公开网页源，不用 token、不限流，正式版和预发布都在里面。
 const FEED = `https://github.com/${OWNER}/${REPO}/releases.atom`;
-// 直链只用于“优先信任”的探测：国内直连经常不可达，不能每次都白等 5 秒
+// 直链只用于“优先信任”的探测：国内直连经常不可达，不能每次都白等满超时。
+// 直连在 DIRECT_HEDGE_DELAY_MS 内成功就直接用它，不再发任何镜像请求；
+// 超过这个时间还没结果，就让加速节点并行兜底，谁先返回合法内容用谁（都要过仓库/链接校验）。
 const DIRECT_TEXT_TIMEOUT_MS = 3000;
+const DIRECT_HEDGE_DELAY_MS = 600;
 
 // Release 里除了应用版本，还挂着构建用的预编译原生库（android-node-prebuilt-v2 /
 // android-armv7-prebuilt-v1 这类 tag）。它们是 prerelease，又不在 feed 前 10 条之外，
@@ -397,10 +400,17 @@ async function getTextRetry(url, opt, tries = 3) {
 
 /**
  * 更新检查页（releases.atom / releases/latest）也走加速候选。
- * 直链先试（最多 3 秒），成功就用直链；直链失败/超时才用并行请求里最先返回的加速结果。
- * 加速节点只是通道，不能让它悄悄改写“最新版本”这种信任数据。
+ * 直链优先：在 hedge 时间内返回合法内容就直接用直链，不发镜像请求；
+ * 直连失败/校验不通过会立刻改走加速节点；直连只是慢（超过 hedge 时间）时让加速节点并行兜底，
+ * 直连和加速节点谁先返回合法内容用谁。加速节点只是通道，内容仍必须通过本仓库的校验。
  */
-async function getGithubTextPreferDirect(url, opt, validate, candidateFn = githubCandidates) {
+async function getGithubTextPreferDirect(
+  url,
+  opt,
+  validate,
+  candidateFn = githubCandidates,
+  hedgeMs = DIRECT_HEDGE_DELAY_MS,
+) {
   const candidates = candidateFn(url);
   const mirrors = candidates.filter((u) => u !== url);
   const check = (body) => {
@@ -410,43 +420,107 @@ async function getGithubTextPreferDirect(url, opt, validate, candidateFn = githu
       return null;
     }
   };
-  // 直链先试；失败或超时后再并行请求加速节点，避免直链已经成功还留一堆请求在后台
-  if (candidates.includes(url)) {
+  const fetchValid = (u, extra) => {
+    let request;
     try {
-      const direct = await net.getText(url, {
-        ...opt,
-        timeout: Math.min(Number(opt.timeout) || 12000, DIRECT_TEXT_TIMEOUT_MS),
-        retries: 0,
-      });
-      const body = check(direct);
-      if (body) return body;
-    } catch { /* 直链不通，用加速结果 */ }
-  }
-  if (!mirrors.length) throw new Error(`GitHub 不可达：${url}`);
-  // 谁先返回合法内容就用谁；慢节点不拖住检查（失败的请求各自被 catch，不会冒出 unhandled rejection）
-  return await new Promise((resolve, reject) => {
+      request = net.getText(u, { ...opt, ...extra });
+    } catch (e) {
+      request = Promise.reject(e);
+    }
+    return Promise.resolve(request).then((body) => {
+      const ok = check(body);
+      if (!ok) throw new Error(`GitHub 返回内容校验失败：${u}`);
+      return ok;
+    });
+  };
+  const raceMirrors = () => new Promise((resolve, reject) => {
+    if (!mirrors.length) {
+      reject(new Error(`GitHub 不可达：${url}`));
+      return;
+    }
     let left = mirrors.length;
     let settled = false;
     let lastErr = null;
     for (const u of mirrors) {
-      net.getText(u, { ...opt, retries: 0 }).then((body) => {
+      fetchValid(u, { ...opt, retries: 0 }).then((body) => {
         if (settled) return;
-        const ok = check(body);
-        if (ok) {
-          settled = true;
-          resolve(ok);
-        } else if (--left === 0) {
-          settled = true;
-          reject(lastErr || new Error(`所有 GitHub 加速地址都不可用：${url}`));
-        }
+        settled = true;
+        resolve(body);
       }).catch((e) => {
         lastErr = lastErr || e;
         if (!settled && --left === 0) {
           settled = true;
-          reject(lastErr);
+          reject(lastErr || new Error(`所有 GitHub 加速地址都不可用：${url}`));
         }
       });
     }
+  });
+
+  // 候选里没有直链（例如调用方只给了镜像）就直接并行竞速，不做直连等待
+  if (!candidates.includes(url)) return await raceMirrors();
+
+  const direct = fetchValid(url, {
+    timeout: Math.min(Number(opt.timeout) || 12000, DIRECT_TEXT_TIMEOUT_MS),
+    retries: 0,
+  });
+  if (!mirrors.length) {
+    try {
+      return await direct;
+    } catch {
+      throw new Error(`GitHub 不可达：${url}`);
+    }
+  }
+
+  // 直连先跑；它早成功就直接返回（镜像一个都不发），早失败就立刻启动镜像。
+  // 只有直连超过 hedgeMs 仍未返回时才让镜像并行追，避免弱网下每次白等满 3 秒。
+  return await new Promise((resolve, reject) => {
+    let settled = false;
+    let pending = 1;
+    let lastErr = null;
+    let mirrorStarted = false;
+    let timer = null;
+    const cleanup = () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    };
+    const succeed = (body) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(body);
+    };
+    const fail = (e) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(e || new Error(`所有 GitHub 加速地址都不可用：${url}`));
+    };
+    const trackMirror = (p) => {
+      pending += 1;
+      p.then(succeed, (e) => {
+        lastErr = lastErr || e;
+        pending -= 1;
+        if (!settled && pending === 0) fail(lastErr);
+      });
+    };
+    const startMirrors = () => {
+      if (mirrorStarted || settled) return;
+      mirrorStarted = true;
+      for (const u of mirrors) trackMirror(fetchValid(u, { ...opt, retries: 0 }));
+    };
+    direct.then(succeed, (e) => {
+      lastErr = lastErr || e;
+      pending -= 1;
+      if (settled) return;
+      startMirrors();
+      if (pending === 0) fail(lastErr);
+    });
+    timer = setTimeout(() => {
+      timer = null;
+      startMirrors();
+    }, Math.max(0, Number(hedgeMs) || 0));
   });
 }
 
@@ -754,4 +828,4 @@ async function check({ force = false, channel = 'stable', current: clientVersion
   return data;
 }
 
-module.exports = { check, currentVersion, compare, isNewer, isAppTag, parseStableHtml, parseFeedEntries, pickAssets, normSha, githubCandidates, githubCheckCandidates, mirrorUrl, clearCache, probeApk, REPO_ID };
+module.exports = { check, currentVersion, compare, isNewer, isAppTag, parseStableHtml, parseFeedEntries, pickAssets, normSha, githubCandidates, githubCheckCandidates, mirrorUrl, clearCache, probeApk, getGithubTextPreferDirect, REPO_ID };
