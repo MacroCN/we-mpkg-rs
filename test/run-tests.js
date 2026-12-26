@@ -4397,6 +4397,20 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
     assert.ok(srv.includes('type: info.type') && srv.includes('itemId: info.itemId'), '/api/outputs 要返回 type 与 itemId 供界面使用');
   });
 
+  test('成品库导入：弹出转换选项弹窗并把画质档位/视频画质/音频选项提交给服务端', () => {
+    const root = path.join(__dirname, '..');
+    const ui = fs.readFileSync(path.join(root, 'android/app/src/main/java/com/wempkg/app/ui/OutputsScreen.kt'), 'utf8');
+    assert.ok(ui.includes('导入转换选项') && ui.includes('importOptionsOpen'), '点击导入文件应先弹出转换选项弹窗');
+    assert.ok(ui.includes('GlassChoiceChip(label, importPreset == k'), '弹窗应提供画质档位选择');
+    assert.ok(ui.includes('GlassChoiceChip(label, importVideoPreset == k'), '弹窗应提供视频画质选择');
+    assert.ok(ui.includes('importPreserveAudio = true') && ui.includes('importPreserveAudio = false'), '弹窗应提供保留/剥离音频选择');
+    assert.ok(ui.includes('body.put("preset", importPreset)'), '提交导入时应带上画质档位');
+    assert.ok(ui.includes('body.put("videoPreset", importVideoPreset)'), '提交导入时应带上视频画质');
+    assert.ok(ui.includes('body.put("preserveAudio", importPreserveAudio)'), '提交导入时应带上音频选项');
+    assert.ok(ui.includes('lower.endsWith(".pkg") || lower.endsWith(".zip")'), '.mpkg 直接导入，只有 .pkg/.zip 才提交转换选项');
+    assert.ok(ui.includes('runImportPicker()'), '确认选项后应拉起系统文件选择器');
+  });
+
   await testAsync('离线网页包：注入 viewport / 触屏脚本 / manifest / sw，产出 zip', async () => {
     const webe = require('../src/webexport');
     const jpeg = require('jpeg-js');
@@ -8635,7 +8649,9 @@ test('saveToken replace：换账号不继承旧账号名', () => {
           fs.writeFileSync(path.join(sceneSrc, 'project.json'), JSON.stringify({ type: 'scene', file: 'scene.pkg', title: '场景测试' }));
           const sceneRaw = await rawexport.exportRaw(sceneSrc, { id: '900002', title: '场景测试', outDir: base });
           staged = stage('场景测试_900002_raw.zip', sceneRaw.outFile, 'req-zscene');
-          r = await post('/api/outputs/import', { path: staged });
+          r = await post('/api/outputs/import', {
+            path: staged, preset: 'smooth', videoPreset: 'balanced', preserveAudio: true,
+          });
           j = await r.json();
           assert.strictEqual(r.status, 200, JSON.stringify(j));
           assert.strictEqual(j.ok, true);
@@ -8645,6 +8661,9 @@ test('saveToken replace：换账号不继承旧账号名', () => {
           assert.strictEqual(j.task && j.task.title, '场景测试_900002');
           assert.strictEqual(calls.length, 1);
           assert.strictEqual(calls[0].pathname, '/api/hub/jobs');
+          assert.strictEqual(calls[0].body.preset, 'smooth', '导入时应透传画质档位');
+          assert.strictEqual(calls[0].body.videoPreset, 'balanced', '导入时应透传视频画质');
+          assert.strictEqual(calls[0].body.preserveAudio, true, '导入时应透传保留音频选项');
           const moved = calls[0].body.localPkg;
           assert.ok(moved.startsWith(path.join(cache, 'local-import') + path.sep) && /\.zip$/i.test(moved),
             `原格式包应移入 local-import 并保留 .zip 后缀：${moved}`);
@@ -10979,11 +10998,25 @@ test('saveToken replace：换账号不继承旧账号名', () => {
       assert.throws(() => hub.add({ localPkg: outside }), /本机导入目录/);
       assert.throws(() => hub.add({ localPkg: notPkg }), /本机导入目录/);
       assert.throws(() => hub.add({ localPkg: path.join(localDir, 'missing.pkg') }), /不存在|清理/);
-      const job = hub.add({ localPkg: pkg1, title: '桌面 pkg 导入' });
-      const second = hub.add({ localPkg: pkg2, title: '第二条本机导入' });
+      const job = hub.add({
+        localPkg: pkg1, title: '桌面 pkg 导入',
+        preset: 'smooth', videoPreset: 'balanced', preserveAudio: true, videoMagic: '0014',
+      });
+      const second = hub.add({
+        localPkg: pkg2, title: '第二条本机导入',
+        preset: 'balanced', videoPreset: 'high', preserveAudio: false,
+      });
       assert.strictEqual(job.itemId, '');
       assert.strictEqual(job.engine, 'local');
-      assert.strictEqual(hub.view(job).local, true);
+      assert.strictEqual(job.preset, 'smooth');
+      assert.strictEqual(job.videoPreset, 'balanced');
+      assert.strictEqual(job.preserveAudio, true);
+      assert.strictEqual(job.videoMagic, '0014');
+      const localView = hub.view(job);
+      assert.strictEqual(localView.local, true);
+      assert.strictEqual(localView.preset, 'smooth');
+      assert.strictEqual(localView.videoPreset, 'balanced');
+      assert.strictEqual(localView.preserveAudio, true);
       await waitUntil(() => d.calls.length === 1 && hub.get(job.id).state === 'packing');
       assert.strictEqual(hub.get(job.id).state, 'packing', '本机导入应直接进入转换态，不显示下载中');
       assert.strictEqual(hub.abortForAccountChange('账号退出'), 0, '退出登录不能打断本机导入任务');
@@ -11000,6 +11033,9 @@ test('saveToken replace：换账号不继承旧账号名', () => {
       try {
         const r2 = hub2.list().map((x) => hub2.view(x)).find((x) => x.id === second.id);
         assert.ok(r2 && r2.local === true && r2.itemId === '', '重载后本机任务不能丢');
+        assert.strictEqual(r2.preset, 'balanced', '重载后本机导入的转换选项不能丢');
+        assert.strictEqual(r2.videoPreset, 'high');
+        assert.strictEqual(r2.preserveAudio, false);
         const retried = hub2.retry(second.id);
         assert.strictEqual(retried.state, 'queued');
         await waitUntil(() => d.calls.length === 2 && hub2.get(second.id).state === 'packing');
