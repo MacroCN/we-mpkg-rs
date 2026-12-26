@@ -15,6 +15,8 @@
     <!-- 附近分享后台待接收：按 connectedDevice 前台服务保活，不受 Android 15+ dataSync 6 小时额度限制 -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
     <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
+    <!-- 附近分享自动发现：部分机型 Wi-Fi 会过滤局域网 UDP 广播/组播，需在待接收期间持有 MulticastLock -->
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- 应用内更新：下载完直接拉起系统安装器（首次要用户在系统里允许「安装未知应用」） -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />

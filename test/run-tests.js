@@ -10964,6 +10964,301 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     }
   });
 
+  test('附近分享：局域网自动发现协议认证、非法报文与广播地址', () => {
+    const d = require('../src/nearshare-discovery');
+    const token = 'abcdefghijklmnopQRSTUV12';
+    const key = d.discoveryKeyFor(token);
+    assert.ok(/^[0-9a-f]{64}$/.test(key), '发现密钥应由配对 token 派生');
+    assert.strictEqual(d.discoveryKeyFor('short'), '', '非法 token 不产生发现密钥');
+    const nonce = 'abcdefghijklmnop1234';
+    const to = 'device-target-0001';
+    const from = 'device-sender-0002';
+    const fp = 'a'.repeat(64);
+    const probeText = d.encodeProbe({ nonce, to, from, mode: 'peer', key });
+    assert.ok(probeText && Buffer.byteLength(probeText) <= d.MAX_PACKET_BYTES);
+    const probe = d.decodeProbe(probeText);
+    assert.ok(probe);
+    assert.strictEqual(probe.nonce, nonce);
+    assert.strictEqual(probe.to, to);
+    assert.strictEqual(probe.from, from);
+    assert.strictEqual(probe.mode, 'peer');
+    assert.strictEqual(d.verifyProbe(probe, key), true);
+    assert.strictEqual(d.verifyProbe(probe, d.discoveryKeyFor('other-token-1234567890')), false, '不同 token 不能通过探测 HMAC');
+    assert.strictEqual(d.verifyProbe(d.decodeProbe(probeText.replace(nonce, 'abcdefghijklmnop1235')), key), false, '篡改 nonce 必须校验失败');
+    assert.strictEqual(d.decodeProbe('not json'), null);
+    assert.strictEqual(d.decodeProbe(probeText.replace('"v":1', '"v":2')), null);
+    assert.strictEqual(d.decodeProbe('{"t":"wempkg-discover","v":1}'), null);
+    assert.strictEqual(d.decodeProbe(JSON.stringify({
+      t: 'wempkg-discover', v: 1, q: nonce, to, from, m: 'peer', a: '0'.repeat(64), pad: 'x'.repeat(600),
+    })), null, '超长发现包必须丢弃');
+
+    const replyText = d.encodeReply({ nonce, id: to, port: 47823, fp, key });
+    const reply = d.decodeReply(replyText);
+    assert.ok(reply && reply.nonce === nonce && reply.id === to && reply.port === 47823 && reply.fp === fp);
+    assert.strictEqual(d.verifyReply(reply, key), true);
+    assert.strictEqual(d.verifyReply(reply, d.discoveryKeyFor('other-token-1234567890')), false, '不同 token 不能伪造应答');
+    assert.strictEqual(d.verifyReply(d.decodeReply(replyText.replace('47823', '47824')), key), false, '篡改端口必须校验失败');
+    assert.ok(!replyText.includes('"name"'), '应答不携带设备名');
+
+    const targets = d.computeBroadcastTargets({
+      wlan0: [{ family: 'IPv4', address: '192.168.31.23', netmask: '255.255.255.0', internal: false }],
+      rmnet0: [{ family: 'IPv4', address: '10.12.3.4', netmask: '255.0.0.0', internal: false }],
+      lo: [{ family: 'IPv4', address: '127.0.0.1', netmask: '255.0.0.0', internal: true }],
+    });
+    assert.ok(targets.includes('192.168.31.255'));
+    assert.ok(targets.includes('10.255.255.255'));
+    assert.strictEqual(targets[targets.length - 1], '255.255.255.255');
+    assert.strictEqual(new Set(targets).size, targets.length, '广播目标不能重复');
+  });
+
+  test('附近分享：Android 组播锁权限与释放路径', () => {
+    const manifest = fs.readFileSync(path.join(__dirname, '..', 'android/app/src/main/AndroidManifest.xml'), 'utf8');
+    assert.ok(manifest.includes('android.permission.CHANGE_WIFI_MULTICAST_STATE'), 'Manifest 应声明组播锁权限');
+    const svc = fs.readFileSync(path.join(__dirname, '..', 'android/app/src/main/java/com/wempkg/app/KeepAliveService.java'), 'utf8');
+    assert.ok(svc.includes('createMulticastLock') && svc.includes('multicastLock.acquire()'), '附近分享保活期间应获取 MulticastLock');
+    assert.ok(/stopIdle[\s\S]*?releaseMulticastLock\(\)/.test(svc), '停止保活时必须释放 MulticastLock');
+    assert.ok(/onDestroy[\s\S]*?releaseMulticastLock\(\)/.test(svc), '服务销毁时必须释放 MulticastLock');
+  });
+
+  await testAsync('附近分享：UDP 发现应答器只回复已配对设备、限速且端口冲突可降级', async () => {
+    const ns = require('../src/nearshare');
+    const d = require('../src/nearshare-discovery');
+    const dgram = require('dgram');
+    const hosts = ns.listLanAddresses();
+    if (!hosts.length) {
+      skipped++;
+      console.log('  - 跳过 UDP 发现应答器测试：当前环境没有可用的局域网 IPv4 地址');
+      return;
+    }
+    const host = hosts[0].address;
+    const token = 'responder-test-token-123456';
+    const key = d.discoveryKeyFor(token);
+    const getReply = (p) => (d.verifyProbe(p, key)
+      ? d.encodeReply({ nonce: p.nonce, id: p.to, port: 47823, fp: 'b'.repeat(64), key })
+      : null);
+    const responder = await d.startResponder({ port: 0, rateBurst: 100, rateWindowMs: 5000, getReply });
+    const ask = (udpPort, probeText, waitMs) => new Promise((resolve) => {
+      const s = dgram.createSocket('udp4');
+      let done = false;
+      const finish = (v) => {
+        if (done) return;
+        done = true;
+        clearTimeout(t);
+        try { s.close(); } catch { /* ignore */ }
+        resolve(v);
+      };
+      const t = setTimeout(() => finish(null), waitMs);
+      s.on('message', (buf) => finish(buf.toString('utf8')));
+      s.bind(0, '0.0.0.0', () => {
+        try { s.send(Buffer.from(probeText, 'utf8'), udpPort, host); } catch { finish(null); }
+      });
+    });
+    let blocker = null;
+    let rateResponder = null;
+    try {
+      const nonce = 'responder-nonce-123456';
+      const base = { nonce, to: 'device-target-0001', from: 'device-sender-0002', mode: 'peer' };
+      const badProbe = d.encodeProbe(Object.assign({}, base, { key: d.discoveryKeyFor('wrong-token-1234567890') }));
+      assert.strictEqual(await ask(responder.port, badProbe, 300), null, '未通过 HMAC 校验的探测不能得到任何应答');
+      const okProbe = d.encodeProbe(Object.assign({}, base, { key }));
+      const replyText = await ask(responder.port, okProbe, 800);
+      assert.ok(replyText, '已配对设备应收到发现应答');
+      const reply = d.decodeReply(replyText);
+      assert.ok(reply && d.verifyReply(reply, key));
+      assert.strictEqual(reply.port, 47823);
+      assert.ok(!replyText.includes('"name"') && !replyText.includes(token), '应答不能泄露设备名或 token');
+
+      // 用独立应答器验证同一来源 IP 的限速（burst=2）
+      rateResponder = await d.startResponder({ port: 0, rateBurst: 2, rateWindowMs: 5000, getReply });
+      const replies = await Promise.all([1, 2, 3, 4].map((i) => ask(
+        rateResponder.port,
+        d.encodeProbe({ nonce: 'responder-nonce-12345' + i, to: 'device-target-0001', from: 'device-sender-0002', mode: 'peer', key }),
+        350,
+      )));
+      const count = replies.filter(Boolean).length;
+      assert.ok(count >= 1 && count <= 2, `限速后最多回复 2 条，实际 ${count}`);
+
+      // 发现端口被占用时启动失败但不应崩溃，由 startStation 降级处理
+      blocker = dgram.createSocket({ type: 'udp4', reuseAddr: false });
+      await new Promise((resolve, reject) => { blocker.once('error', reject); blocker.bind(0, '0.0.0.0', resolve); });
+      const blockedPort = blocker.address().port;
+      await assert.rejects(d.startResponder({ port: blockedPort, getReply: () => null }));
+    } finally {
+      try { if (blocker) blocker.close(); } catch { /* ignore */ }
+      try { if (rateResponder) await rateResponder.close(); } catch { /* ignore */ }
+      await responder.close();
+    }
+  });
+
+  await testAsync('附近分享：IP 变化自动发现新地址、二维码兜底、幂等发送与 Host 校验', async () => {
+    const ns = require('../src/nearshare');
+    const cfg = require('../src/config');
+    const { pinnedRequest, readJsonBody } = require('../src/https-pinned');
+    const net = require('net');
+    const https = require('https');
+    const hosts = ns.listLanAddresses();
+    if (!hosts.length) {
+      skipped++;
+      console.log('  - 跳过自动发现集成测试：当前环境没有可用的局域网 IPv4 地址');
+      return;
+    }
+    const host = hosts[0].address;
+    const base = tmp('nearshare-discover');
+    const out = path.join(base, 'out');
+    const cacheDir = path.join(base, 'cache');
+    fs.mkdirSync(out, { recursive: true });
+    fs.mkdirSync(cacheDir, { recursive: true });
+    const oldOut = cfg.config.OUTPUT_DIR;
+    const oldCache = cfg.config.CACHE_DIR;
+    cfg.config.OUTPUT_DIR = out;
+    cfg.config.CACHE_DIR = cacheDir;
+    fs.writeFileSync(path.join(out, '发现 成品.mpkg'), crypto.randomBytes(32 * 1024));
+    const waitUntil = async (fn, timeoutMs, label) => {
+      const until = Date.now() + timeoutMs;
+      while (Date.now() < until) {
+        if (fn()) return;
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      throw new Error(`等待超时：${label}`);
+    };
+    try {
+      const st0 = await ns.startStation({ deviceName: '发现车机', host, port: 0, discoveryPort: 0 });
+      const stationState = ns.__getStationForTest();
+      const discoveryPort = stationState && stationState.discoveryPort;
+      assert.ok(Number.isInteger(discoveryPort) && discoveryPort > 0, '测试配对服务应启用随机发现端口');
+      assert.strictEqual(st0.active, true);
+      const paired = await ns.pairWithQr(st0.station.qr, { deviceName: '发现手机' });
+      assert.strictEqual(paired.device.id, st0.station.deviceId);
+      const myId = ns.loadOrCreateIdentity().deviceId;
+      const target0 = ns.__getTargetsForTest().find((t) => t.id === st0.station.deviceId);
+      assert.ok(target0 && target0.token && target0.port === st0.station.port);
+
+      // 模拟旧的 IP/端口失效：把已配对地址改成同网段的已关闭端口
+      const stalePort = await new Promise((resolve, reject) => {
+        const srv = net.createServer();
+        srv.once('error', reject);
+        srv.listen(0, '0.0.0.0', () => {
+          const p = srv.address().port;
+          srv.close(() => resolve(p));
+        });
+      });
+      assert.notStrictEqual(stalePort, st0.station.port);
+      ns.__setTargetEndpointForTest(target0.id, host, stalePort);
+      assert.strictEqual(ns.listPaired().find((d) => d.id === target0.id).port, stalePort);
+
+      const sent = await ns.sendToPaired({
+        deviceId: target0.id,
+        names: ['发现 成品.mpkg'],
+        deviceName: '发现手机',
+        host,
+        discoveryPort,
+        discoveryTargets: [host],
+        discoveryTimeoutMs: 800,
+        cachedTimeoutMs: 500,
+      });
+      assert.strictEqual(sent.active, true);
+      assert.strictEqual(sent.target.host, host);
+      assert.strictEqual(sent.target.port, st0.station.port, '自动发现成功后应回写新端口');
+      const updated = ns.__getTargetsForTest().find((t) => t.id === target0.id);
+      assert.strictEqual(updated.host, host);
+      assert.strictEqual(updated.port, st0.station.port);
+      assert.strictEqual(updated.token, target0.token, '自动发现不能更换配对 token');
+      assert.ok(updated.lastUsedAt > 0);
+
+      await waitUntil(() => {
+        const r = ns.receiverSnapshot();
+        return r.task && r.task.state === 'done' && !r.active;
+      }, 12000, '自动发现后的接收完成');
+      const seenTaskId = ns.receiverSnapshot().task.id;
+      await waitUntil(() => !ns.senderSnapshot().active, 4000, '发送端收到 ack 后停止');
+
+      // 同一 requestId 重试：必须幂等返回已接受，不能启动第二个接收任务
+      const sess = await ns.createSession({ names: ['发现 成品.mpkg'], deviceName: '发现手机', host });
+      const postSend = async (requestId) => {
+        const bodyObj = {
+          v: 1,
+          sender: { id: myId, name: '发现手机' },
+          session: { qr: sess.session.qr },
+          requestId,
+        };
+        const text = JSON.stringify(bodyObj);
+        const resp = await pinnedRequest({
+          host,
+          port: st0.station.port,
+          path: '/v1/send',
+          method: 'POST',
+          headers: {
+            'X-Wempkg-Pair': target0.token,
+            'Content-Type': 'application/json',
+            'Content-Length': String(Buffer.byteLength(text)),
+          },
+          body: text,
+          fingerprint: st0.station.fingerprint,
+          timeoutMs: 8000,
+        });
+        return { statusCode: resp.statusCode, data: await readJsonBody(resp) };
+      };
+      const reqId = 'idem-' + 'a'.repeat(16);
+      const first = await postSend(reqId);
+      assert.strictEqual(first.statusCode, 200, JSON.stringify(first.data));
+      assert.strictEqual(first.data.accepted, true);
+      assert.ok(first.data.taskId);
+      await waitUntil(() => {
+        const r = ns.receiverSnapshot();
+        return r.task && r.task.id === first.data.taskId && r.task.state === 'done' && !r.active;
+      }, 12000, '幂等测试第一次接收完成');
+      await waitUntil(() => !ns.senderSnapshot().active, 4000, '幂等测试发送端停止');
+      const dup = await postSend(reqId);
+      assert.strictEqual(dup.statusCode, 200, JSON.stringify(dup.data));
+      assert.strictEqual(dup.data.accepted, true);
+      assert.strictEqual(dup.data.taskId, first.data.taskId, '重复 requestId 应返回同一任务');
+      assert.strictEqual(ns.receiverSnapshot().task.id, first.data.taskId, '重复 requestId 不能创建新接收任务');
+      assert.ok(seenTaskId !== first.data.taskId);
+
+      // Host 头必须等于实际命中的本机局域网 IP + 端口
+      const badHostStatus = await new Promise((resolve, reject) => {
+        const req = https.request({
+          host,
+          port: st0.station.port,
+          path: '/v1/ping',
+          method: 'GET',
+          rejectUnauthorized: false,
+          headers: { Host: '192.0.2.1:' + st0.station.port },
+        }, (res) => { res.resume(); resolve(res.statusCode); });
+        req.on('error', reject);
+        req.setTimeout(3000, () => req.destroy(new Error('Host 校验请求超时')));
+        req.end();
+      });
+      assert.strictEqual(badHostStatus, 403, '伪造 Host 头应被拒绝');
+
+      // 二维码里的旧端口失效时，pairWithQr 应通过发现新端口完成配对
+      const curLink = ns.parsePairQr(ns.stationSnapshot().station.qr);
+      const staleQr = ns.encodePairQr({
+        deviceId: curLink.deviceId,
+        host,
+        port: stalePort,
+        pairToken: curLink.pairToken,
+        fingerprint: curLink.fingerprint,
+        deviceName: curLink.deviceName,
+      });
+      const pairedAgain = await ns.pairWithQr(staleQr, {
+        deviceName: '发现手机2',
+        discoveryPort,
+        discoveryTargets: [host],
+        discoveryTimeoutMs: 800,
+      });
+      assert.strictEqual(pairedAgain.device.port, st0.station.port, '旧端口二维码应通过发现新端口完成配对');
+      assert.strictEqual(pairedAgain.device.host, host);
+    } finally {
+      try { ns.stopSender('清理'); } catch { /* ignore */ }
+      try { ns.stopStation('清理'); } catch { /* ignore */ }
+      try { await ns.cancelReceive(); } catch { /* ignore */ }
+      cfg.config.OUTPUT_DIR = oldOut;
+      cfg.config.CACHE_DIR = oldCache;
+      fs.rmSync(base, { recursive: true, force: true });
+    }
+  });
+
   test('成品文件名：按 UTF-8 字节截断，超长中文标题仍可落盘', () => {
     const packer = require('../src/pack');
     const base = tmp('long-name');
