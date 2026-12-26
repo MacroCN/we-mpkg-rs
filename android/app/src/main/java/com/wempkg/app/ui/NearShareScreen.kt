@@ -135,9 +135,9 @@ fun NearSharePopup(mode: String, sendNames: List<String>, onClose: () -> Unit) {
                             )
                             Text(
                                 if (mode == "send") {
-                                    t("选择已配对设备；传输进度和记录分别在「任务」「成品库」查看", "Pick a paired device; progress is in Jobs and history in Library")
+                                    t("选择已配对设备；同一 Wi-Fi/热点下会自动更新对方地址，无需重新配对", "Pick a paired device; its address is rediscovered automatically on the same Wi-Fi/hotspot")
                                 } else {
-                                    t("二维码用于配对；关闭弹窗后配对服务仍在后台运行", "QR is for pairing; the pairing service stays in the background after closing")
+                                    t("二维码用于配对；关闭弹窗后配对服务仍在后台运行，IP 变化会自动重新发现", "QR is for pairing; the service stays in the background and rediscovers changed IPs")
                                 },
                                 color = Glass.InkFaint, fontSize = 10.5.sp, lineHeight = 15.sp,
                             )
@@ -642,6 +642,11 @@ private fun SendToPairedPane(names: List<String>) {
             } else if (devices.isNotEmpty()) {
                 GlassPanel(Modifier.fillMaxWidth(), padding = PaddingValues(16.dp)) {
                     Text(t("选择要发送到的设备", "Choose a device"), color = Glass.Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        t("同一 Wi-Fi/热点下会自动寻找对方的新地址，无需重新配对", "On the same Wi-Fi/hotspot, a changed address is found automatically without re-pairing"),
+                        color = Glass.InkFaint, fontSize = 10.sp,
+                    )
                     Spacer(Modifier.height(8.dp))
                     for (d in devices) {
                         val id = d.str("id")

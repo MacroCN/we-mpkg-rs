@@ -12,6 +12,7 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.net.wifi.WifiManager;
 import android.os.PowerManager;
 import android.os.SystemClock;
 import android.util.Log;
@@ -80,6 +81,7 @@ public class KeepAliveService extends Service {
     private ExecutorService queryExecutor;
     private boolean queryInFlight = false;
     private PowerManager.WakeLock wakeLock;
+    private WifiManager.MulticastLock multicastLock;
     private String uiToken = "";
     private boolean foregroundStarted = false;
     private int foregroundType = 0;
@@ -215,6 +217,9 @@ public class KeepAliveService extends Service {
             }
         }
         if (!foregroundStarted) return;
+        // 附近分享待接收期间才持有 Wi-Fi 组播锁：让局域网 UDP 发现探测能被收到；切回普通任务或停止时立即释放。
+        if (foregroundType == TYPE_CONNECTED) acquireMulticastLock();
+        else releaseMulticastLock();
         try {
             if (wakeLock == null) {
                 PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
@@ -231,6 +236,26 @@ public class KeepAliveService extends Service {
         }
     }
 
+    private void acquireMulticastLock() {
+        try {
+            if (multicastLock == null) {
+                WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+                if (wm == null) return;
+                multicastLock = wm.createMulticastLock("wempkg:near-discovery");
+                multicastLock.setReferenceCounted(false);
+            }
+            if (!multicastLock.isHeld()) multicastLock.acquire();
+        } catch (Throwable t) {
+            Log.w(TAG, "multicast lock acquire failed: " + t.getMessage());
+        }
+    }
+
+    private void releaseMulticastLock() {
+        try {
+            if (multicastLock != null && multicastLock.isHeld()) multicastLock.release();
+        } catch (Throwable ignored) { }
+    }
+
     private void releaseWakeLock() {
         try {
             if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
@@ -244,6 +269,7 @@ public class KeepAliveService extends Service {
             LEASES.clear();
             cancelPoll();
             releaseWakeLock();
+            releaseMulticastLock();
             try {
                 stopForeground(STOP_FOREGROUND_REMOVE);
             } catch (Throwable ignored) { }
@@ -257,6 +283,7 @@ public class KeepAliveService extends Service {
         ensureForegroundAndLock(requestedType);
         if (!foregroundStarted) {
             releaseWakeLock();
+            releaseMulticastLock();
             stopSelf();
             return START_NOT_STICKY;
         }
@@ -399,6 +426,7 @@ public class KeepAliveService extends Service {
         Log.i(TAG, "keepalive stop: " + reason);
         cancelPoll();
         releaseWakeLock();
+        releaseMulticastLock();
         try {
             stopForeground(STOP_FOREGROUND_REMOVE);
         } catch (Throwable ignored) { }
@@ -418,6 +446,7 @@ public class KeepAliveService extends Service {
         Log.w(TAG, "dataSync foreground service timeout (Android 15+ 6h limit), stop foreground");
         cancelPoll();
         releaseWakeLock();
+        releaseMulticastLock();
         try {
             stopForeground(STOP_FOREGROUND_REMOVE);
         } catch (Throwable ignored) { }
@@ -430,6 +459,7 @@ public class KeepAliveService extends Service {
     public void onDestroy() {
         cancelPoll();
         releaseWakeLock();
+        releaseMulticastLock();
         foregroundStarted = false;
         foregroundType = 0;
         queryInFlight = false;

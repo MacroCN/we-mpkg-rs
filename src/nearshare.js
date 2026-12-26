@@ -19,6 +19,7 @@ const guard = require('./guard');
 const { sendFile } = require('./filesend');
 const { createSelfSignedCert } = require('./nearshare-tls');
 const { pinnedRequest, readJsonBody } = require('./https-pinned');
+const discovery = require('./nearshare-discovery');
 const { sha256File } = require('./convertplan');
 const { writeJsonAtomic } = require('./atomic-file');
 const { truncateFileName } = require('./fsutil');
@@ -306,6 +307,28 @@ function upsertTarget(rec) {
   return list.find((t) => t.id === rec.id);
 }
 
+/** 更新已配对目标的最近已知地址（自动发现成功后写回；token / 指纹 / 配对时间保持不变）。 */
+function updateTargetEndpoint(deviceId, host, port, opts) {
+  const want = String(deviceId || '').trim();
+  const nextHost = String(host || '').trim();
+  const nextPort = Number(port);
+  if (!isValidDeviceId(want) || !isPrivateIPv4(nextHost)
+    || !Number.isInteger(nextPort) || nextPort < 1 || nextPort > 65535) return null;
+  const list = loadTargets();
+  const idx = list.findIndex((t) => t.id === want);
+  if (idx < 0) return null;
+  const old = list[idx];
+  const changed = old.host !== nextHost || old.port !== nextPort;
+  const used = !!(opts && opts.used);
+  if (!changed && !used) return old;
+  const next = Object.assign({}, old, { host: nextHost, port: nextPort });
+  if (used) next.lastUsedAt = Date.now();
+  const copy = list.slice();
+  copy[idx] = next;
+  saveTargets(copy);
+  return next;
+}
+
 function deleteTarget(deviceId) {
   const want = String(deviceId || '').trim();
   const list = loadTargets();
@@ -337,6 +360,8 @@ function loadTrusted() {
     id: String(d.id),
     name: cleanDeviceName(d.name),
     tokenHash: String(d.tokenHash),
+    // 旧版配对记录没有 discoveryKey；首次成功鉴权通信或重新配对后补齐，之后即可自动发现新地址。
+    discoveryKey: /^[0-9a-f]{64}$/.test(String(d.discoveryKey || '')) ? String(d.discoveryKey) : '',
     pairedAt: Number(d.pairedAt) || 0,
   }));
   trustedPath = p;
@@ -359,7 +384,13 @@ function tokenHash(token) {
 
 function addTrusted(device, token) {
   const list = loadTrusted().filter((d) => d.id !== device.id);
-  list.push({ id: device.id, name: cleanDeviceName(device.name), tokenHash: tokenHash(token), pairedAt: Date.now() });
+  list.push({
+    id: device.id,
+    name: cleanDeviceName(device.name),
+    tokenHash: tokenHash(token),
+    discoveryKey: discovery.discoveryKeyFor(token),
+    pairedAt: Date.now(),
+  });
   saveTrusted(list);
 }
 
@@ -368,6 +399,30 @@ function checkTrusted(deviceId, token) {
   const rec = loadTrusted().find((d) => d.id === deviceId);
   if (!rec) return false;
   return guard.safeEqual(rec.tokenHash, tokenHash(token));
+}
+
+/**
+ * 旧版 trusted 记录只存 token 哈希；某次请求已通过 token 校验时顺手补齐 discoveryKey，
+ * 之后该设备也能参与 HMAC 认证的局域网自动发现（不保存 token 明文）。
+ */
+function learnTrustedDiscoveryKey(deviceId, token) {
+  const want = String(deviceId || '').trim();
+  const key = discovery.discoveryKeyFor(token);
+  if (!key) return false;
+  const list = loadTrusted();
+  const idx = list.findIndex((d) => d.id === want);
+  if (idx < 0) return false;
+  const rec = list[idx];
+  if (rec.discoveryKey === key) return false;
+  const next = list.slice();
+  next[idx] = Object.assign({}, rec, { discoveryKey: key });
+  saveTrusted(next);
+  return true;
+}
+
+function trustedDiscoveryKey(deviceId) {
+  const rec = loadTrusted().find((d) => d.id === String(deviceId || '').trim());
+  return rec && rec.discoveryKey ? rec.discoveryKey : '';
 }
 
 function deleteTrusted(deviceId) {
@@ -1095,6 +1150,21 @@ async function pinnedJsonRequest(link, pathName, headers, bodyObj, timeoutMs) {
 
 /** @type {any|null} */
 let station = null;
+/** 最近的 /v1/send 请求（按 senderId:requestId 幂等），防止自动发现重试导致重复接收。 */
+const SEND_REQUEST_TTL_MS = 10 * 60 * 1000;
+const SEND_REQUEST_MAX = 64;
+const recentSendRequests = new Map();
+
+function pruneRecentSendRequests(now) {
+  for (const [k, v] of recentSendRequests) {
+    if (!v.pending && v.expiresAt <= now) recentSendRequests.delete(k);
+  }
+  while (recentSendRequests.size >= SEND_REQUEST_MAX) {
+    const first = recentSendRequests.keys().next().value;
+    if (first == null) break;
+    recentSendRequests.delete(first);
+  }
+}
 
 function rotatePairToken(s) {
   s.pairToken = crypto.randomBytes(24).toString('base64url');
@@ -1109,9 +1179,31 @@ function rotatePairToken(s) {
   });
 }
 
+/** 当前首选局域网地址失效（换 Wi-Fi / 热点 / DHCP 重分配）时刷新展示地址与二维码，不轮换 token。 */
+function refreshStationHost(s) {
+  const list = listLanAddresses();
+  if (!list.length) return false;
+  if (list.some((x) => x.address === s.host)) return false;
+  const next = list[0].address;
+  if (!next || next === s.host) return false;
+  s.host = next;
+  if (s.pairToken) {
+    s.qr = encodePairQr({
+      deviceId: s.deviceId,
+      host: s.host,
+      port: s.port,
+      pairToken: s.pairToken,
+      fingerprint: s.fingerprint,
+      deviceName: s.deviceName,
+    });
+  }
+  return true;
+}
+
 function stationSnapshot() {
   const s = station;
   if (!s) return { ok: true, active: false, station: null };
+  refreshStationHost(s);
   // 过期二维码不再有效：轮换出新的 token/QR，下一次拉取状态时界面自动刷新
   if (!s.pairExpiresAt || Date.now() >= s.pairExpiresAt) rotatePairToken(s);
   return {
@@ -1140,6 +1232,10 @@ function stopStation(reason) {
   if (!s) return { ok: true, active: false, station: null };
   station = null;
   try {
+    if (s.discovery) s.discovery.close().catch(() => {});
+  } catch { /* ignore */ }
+  s.discovery = null;
+  try {
     s.server.close();
     if (typeof s.server.closeAllConnections === 'function') s.server.closeAllConnections();
   } catch { /* ignore */ }
@@ -1147,9 +1243,49 @@ function stopStation(reason) {
   return { ok: true, active: false, station: null };
 }
 
+/** 应答经过 HMAC 校验的局域网发现探测；返回原始 JSON 文本或 null。 */
+function discoveryReplyForProbe(probe) {
+  const s = station;
+  if (!s || !probe || probe.to !== s.deviceId) return null;
+  let key = '';
+  if (probe.mode === 'pair') {
+    if (!s.pairExpiresAt || Date.now() >= s.pairExpiresAt) return null;
+    key = discovery.discoveryKeyFor(s.pairToken);
+  } else {
+    key = trustedDiscoveryKey(probe.from);
+  }
+  if (!key || !discovery.verifyProbe(probe, key)) return null;
+  return discovery.encodeReply({
+    nonce: probe.nonce,
+    id: s.deviceId,
+    port: s.port,
+    fp: s.fingerprint,
+    key,
+  });
+}
+
+async function startStationResponder(state, opts) {
+  const port = opts && Number.isInteger(opts.discoveryPort) && opts.discoveryPort >= 0 && opts.discoveryPort <= 65535
+    ? Number(opts.discoveryPort)
+    : discovery.DISCOVERY_PORT;
+  try {
+    const responder = await discovery.startResponder({
+      port,
+      getReply: discoveryReplyForProbe,
+      log: (msg) => console.log(`  📡 ${msg}`),
+    });
+    state.discovery = responder;
+    state.discoveryPort = responder.port;
+  } catch (e) {
+    state.discovery = null;
+    console.log(`  📡 局域网自动发现暂不可用：${e && e.message ? e.message : e}`);
+  }
+}
+
 /**
- * 启动配对服务并展示配对二维码。服务用持久证书，重启后已配对设备仍可按原地址连接。
- * @param {{deviceName?:string, host?:string, port?:number}} opts
+ * 启动配对服务并展示配对二维码。HTTPS 与 UDP 发现都绑定所有局域网接口，
+ * 换 Wi-Fi / 热点或 IP 变化后无需重启服务；二维码里的 host 仅作为当前首选展示地址。
+ * @param {{deviceName?:string, host?:string, port?:number, discoveryPort?:number}} opts
  */
 async function startStation(opts) {
   ensureDirs();
@@ -1165,6 +1301,7 @@ async function startStation(opts) {
       identity.deviceName = explicitName;
       saveIdentity(identity);
     }
+    refreshStationHost(station);
     // 每次重新打开配对页都换一枚新 pairing token，旧截图/旧二维码立即失效
     rotatePairToken(station);
     return stationSnapshot();
@@ -1196,6 +1333,8 @@ async function startStation(opts) {
     createdAt: Date.now(),
     identity,
     server: null,
+    discovery: null,
+    discoveryPort: 0,
   };
   const makeServer = () => https.createServer({
     key: identity.keyPem,
@@ -1207,7 +1346,9 @@ async function startStation(opts) {
     const onOk = () => { srv.removeListener('error', onErr); resolve(); };
     srv.once('error', onErr);
     srv.once('listening', onOk);
-    srv.listen(p, host);
+    // 绑定所有接口：DHCP 换 IP / 切换 Wi-Fi 或热点后仍可被已配对设备连上；
+    // 请求入口再按当前局域网地址白名单 + Host 头校验，不向蜂窝 / VPN 等接口暴露。
+    srv.listen(p, '0.0.0.0');
   });
 
   let srv = makeServer();
@@ -1224,9 +1365,7 @@ async function startStation(opts) {
         throw httpError(500, msg);
       }
     } else {
-      const msg = e && e.code === 'EADDRNOTAVAIL'
-        ? `无法监听局域网地址 ${host}，请检查 Wi-Fi/热点连接`
-        : `配对服务启动失败：${e && e.message ? e.message : e}`;
+      const msg = `配对服务启动失败：${e && e.message ? e.message : e}`;
       throw httpError(500, msg);
     }
   }
@@ -1234,8 +1373,9 @@ async function startStation(opts) {
   const addr = srv.address();
   state.server = srv;
   state.port = addr && typeof addr === 'object' ? addr.port : 0;
-  rotatePairToken(state);
   station = state;
+  rotatePairToken(state);
+  await startStationResponder(state, opts);
   return stationSnapshot();
 }
 
@@ -1243,10 +1383,16 @@ function handleStationRequest(s, req, res) {
   const fail = (code, msg) => sendShareJson(res, code, { error: msg });
   try {
     if (station !== s) return fail(503, '配对服务已结束');
-    const expectedHost = `${s.host}:${s.port}`;
-    if (String(req.headers.host || '').toLowerCase() !== expectedHost.toLowerCase()) return fail(403, 'Host 无效');
+    // 服务绑定 0.0.0.0 后可被任意本机局域网 IP 访问：只接受当前 Wi-Fi/热点/有线网卡地址，
+    // Host 必须等于本次连接实际命中的本机 IP + 监听端口，避免 DNS rebinding / 蜂窝侧暴露。
+    const localAddr = String((req.socket && req.socket.localAddress) || '').replace(/^::ffff:/i, '');
+    const allowedLocal = isPrivateIPv4(localAddr) && listLanAddresses().some((x) => x.address === localAddr);
+    const expectedHost = `${localAddr}:${s.port}`;
+    if (!allowedLocal || String(req.headers.host || '').trim().toLowerCase() !== expectedHost.toLowerCase()) {
+      return fail(403, 'Host 无效');
+    }
     let u;
-    try { u = new URL(req.url, `https://${s.host}:${s.port}`); } catch { return fail(400, 'Bad Request'); }
+    try { u = new URL(req.url, `https://${localAddr}:${s.port}`); } catch { return fail(400, 'Bad Request'); }
     if (u.pathname === '/v1/ping') {
       if (req.method !== 'GET' && req.method !== 'HEAD') return fail(405, 'Method Not Allowed');
       const body = JSON.stringify({ ok: true, v: 1, device: { id: s.deviceId, name: s.deviceName } });
@@ -1320,18 +1466,64 @@ function handleStationRequest(s, req, res) {
         return sendShareJson(res, 200, { ok: true, v: 1, removed: devId });
       }
       const sender = body && body.sender;
-      if (!body || body.v !== 1 || !sender || !isValidDeviceId(sender.id) || !checkTrusted(String(sender.id), got)) {
+      const senderId = sender && isValidDeviceId(sender.id) ? String(sender.id) : '';
+      if (!body || body.v !== 1 || !sender || !senderId || !checkTrusted(senderId, got)) {
         return fail(401, '配对已失效，请重新配对');
       }
+      // 旧版 trusted 记录在首次成功鉴权时补齐 discoveryKey，之后无需重新配对即可参与自动发现。
+      learnTrustedDiscoveryKey(senderId, got);
+      const requestId = body.requestId == null ? '' : String(body.requestId).trim();
+      if (requestId && !/^[A-Za-z0-9_-]{8,64}$/.test(requestId)) return fail(400, '请求标识无效');
+      const dedupeKey = requestId ? `${senderId}:${requestId}` : '';
+      if (dedupeKey) {
+        pruneRecentSendRequests(Date.now());
+        const hit = recentSendRequests.get(dedupeKey);
+        if (hit) {
+          if (hit.pending && hit.promise) {
+            hit.promise.then((snap) => {
+              sendShareJson(res, 200, {
+                ok: true, v: 1, accepted: true,
+                taskId: snap && snap.task ? snap.task.id : '',
+              });
+            }).catch((e) => {
+              const code = e && e.statusCode ? e.statusCode : 500;
+              fail(code >= 400 && code < 600 ? code : 500, e && e.message ? e.message : '接收失败');
+            });
+          } else {
+            sendShareJson(res, 200, { ok: true, v: 1, accepted: true, taskId: hit.taskId || '' });
+          }
+          return;
+        }
+      }
       const sessionQr = body.session && typeof body.session.qr === 'string' ? body.session.qr : '';
-      startReceive({ qr: sessionQr }).then((snap) => {
+      const pending = startReceive({ qr: sessionQr });
+      if (dedupeKey) {
+        pruneRecentSendRequests(Date.now());
+        recentSendRequests.set(dedupeKey, {
+          pending: true,
+          promise: pending,
+          taskId: '',
+          expiresAt: Date.now() + SEND_REQUEST_TTL_MS,
+        });
+      }
+      pending.then((snap) => {
+        const taskId = snap && snap.task ? snap.task.id : '';
+        if (dedupeKey) {
+          recentSendRequests.set(dedupeKey, {
+            pending: false,
+            promise: null,
+            taskId,
+            expiresAt: Date.now() + SEND_REQUEST_TTL_MS,
+          });
+        }
         sendShareJson(res, 200, {
           ok: true,
           v: 1,
           accepted: true,
-          taskId: snap && snap.task ? snap.task.id : '',
+          taskId,
         });
       }).catch((e) => {
+        if (dedupeKey) recentSendRequests.delete(dedupeKey);
         const code = e && e.statusCode ? e.statusCode : 500;
         fail(code >= 400 && code < 600 ? code : 500, e && e.message ? e.message : '接收失败');
       });
@@ -1344,6 +1536,36 @@ function handleStationRequest(s, req, res) {
   }
 }
 
+/** 通过局域网发现按 deviceId + 证书指纹找已配对设备（或配对二维码兜底）的当前地址。 */
+function discoverPeerEndpoint(opts, identity, callOpts) {
+  const port = callOpts && Number.isInteger(callOpts.discoveryPort) && callOpts.discoveryPort >= 1 && callOpts.discoveryPort <= 65535
+    ? Number(callOpts.discoveryPort)
+    : discovery.DISCOVERY_PORT;
+  const timeoutMs = callOpts && Number.isFinite(Number(callOpts.discoveryTimeoutMs)) && Number(callOpts.discoveryTimeoutMs) > 0
+    ? Number(callOpts.discoveryTimeoutMs)
+    : discovery.DEFAULT_TIMEOUT_MS;
+  return discovery.discoverDevice({
+    deviceId: String(opts.id || ''),
+    fingerprint: String(opts.fingerprint || ''),
+    token: String(opts.token || ''),
+    from: identity.deviceId,
+    mode: opts.mode === 'pair' ? 'pair' : 'peer',
+    port,
+    timeoutMs,
+    targets: callOpts && Array.isArray(callOpts.discoveryTargets) ? callOpts.discoveryTargets : undefined,
+    resendMs: callOpts && Array.isArray(callOpts.discoveryResendMs) ? callOpts.discoveryResendMs : undefined,
+  }).catch(() => null);
+}
+
+function mapPairError(e) {
+  const msg = e && e.message ? e.message : String(e);
+  if (/配对码/.test(msg)) return httpError(403, '配对码无效或已过期，请在对方设备刷新配对二维码');
+  if (/指纹/.test(msg)) return httpError(502, '配对证书指纹不匹配，已拒绝连接');
+  if (/timed? ?out|超时/i.test(msg)) return httpError(504, '连接对方超时，请确认对方 App 在前台、两台设备在同一 Wi-Fi/热点并关闭 VPN/AP 隔离');
+  if (/ECONNREFUSED/i.test(msg)) return httpError(502, '对方 App 未运行或网络不可达，请确认对方已打开附近设备配对');
+  return e && e.statusCode ? e : httpError(502, msg || '配对失败');
+}
+
 /** 扫描对方设备展示的配对二维码，加入已配对列表；新版会同时交换本机监听信息完成双向配对。 */
 async function pairWithQr(qr, opts) {
   const link = parsePairQr(qr);
@@ -1352,8 +1574,9 @@ async function pairWithQr(qr, opts) {
   // 本机配对服务需要处于监听状态，才能把反向发送地址与证书指纹交给对方；
   // 极端情况下启动失败时退化为旧版单向配对（仅本机可发给对方）。
   if (!station) {
-    try { await startStation({ deviceName: localName }); } catch { /* 单向配对兜底 */ }
+    try { await startStation({ deviceName: localName, discoveryPort: opts && opts.discoveryPort }); } catch { /* 单向配对兜底 */ }
   }
+  if (station) refreshStationHost(station);
   const listen = station ? {
     host: station.host,
     port: station.port,
@@ -1361,16 +1584,31 @@ async function pairWithQr(qr, opts) {
   } : null;
   const body = { v: 1, device: { id: identity.deviceId, name: localName } };
   if (listen) body.listen = listen;
+  let resolvedHost = link.host;
+  let resolvedPort = link.port;
   let data;
   try {
-    data = await pinnedJsonRequest(link, '/v1/pair', { 'X-Wempkg-Pairing': link.pairToken }, body, 8000);
+    data = await pinnedJsonRequest({ host: link.host, port: link.port, fingerprint: link.fingerprint },
+      '/v1/pair', { 'X-Wempkg-Pairing': link.pairToken }, body, 8000);
   } catch (e) {
-    const msg = e && e.message ? e.message : String(e);
-    if (/配对码/.test(msg)) throw httpError(403, '配对码无效或已过期，请在对方设备刷新配对二维码');
-    if (/指纹/.test(msg)) throw httpError(502, '配对证书指纹不匹配，已拒绝连接');
-    if (/timed? ?out|超时/i.test(msg)) throw httpError(504, '连接对方超时，请确认对方 App 在前台、两台设备在同一 Wi-Fi/热点并关闭 VPN/AP 隔离');
-    if (/ECONNREFUSED/i.test(msg)) throw httpError(502, '对方 App 未运行或网络不可达，请确认对方已打开附近设备配对');
-    throw e && e.statusCode ? e : httpError(502, msg || '配对失败');
+    if (e && e.statusCode) throw mapPairError(e);
+    // 二维码是换 IP 前展示的 / 多网卡时直连地址可能过期：按二维码里的设备 ID + 证书指纹发现一次
+    const found = await discoverPeerEndpoint({
+      id: link.deviceId,
+      fingerprint: link.fingerprint,
+      token: link.pairToken,
+      mode: 'pair',
+    }, identity, opts);
+    if (!found) throw mapPairError(e);
+    try {
+      // 发现应答已通过 HMAC 认证；即使地址相同也重试一次，覆盖首次请求偶发超时
+      data = await pinnedJsonRequest({ host: found.host, port: found.port, fingerprint: link.fingerprint },
+        '/v1/pair', { 'X-Wempkg-Pairing': link.pairToken }, body, 8000);
+      resolvedHost = found.host;
+      resolvedPort = found.port;
+    } catch (e2) {
+      throw mapPairError(e2);
+    }
   }
   if (!data || data.ok !== true || data.v !== 1 || !data.device
     || String(data.device.id) !== link.deviceId || !isValidPairToken(data.token)) {
@@ -1380,8 +1618,8 @@ async function pairWithQr(qr, opts) {
   const rec = upsertTarget({
     id: link.deviceId,
     name: peerName,
-    host: link.host,
-    port: link.port,
+    host: resolvedHost,
+    port: resolvedPort,
     fingerprint: link.fingerprint,
     token: String(data.token),
     pairedAt: Date.now(),
@@ -1449,13 +1687,37 @@ async function sendToPaired(opts) {
   const s = senderSession;
   if (!s) throw httpError(500, '发送服务启动失败');
   const identity = loadOrCreateIdentity();
+  const requestId = crypto.randomBytes(12).toString('base64url');
+  const payload = {
+    v: 1,
+    sender: { id: identity.deviceId, name: s.deviceName },
+    session: { qr: s.qr },
+    requestId,
+  };
+  let finalHost = target.host;
+  let finalPort = target.port;
   let data;
   try {
-    data = await pinnedJsonRequest(target, '/v1/send', { 'X-Wempkg-Pair': target.token }, {
-      v: 1,
-      sender: { id: identity.deviceId, name: s.deviceName },
-      session: { qr: s.qr },
-    }, 8000);
+    const cachedTimeoutMs = Number(opts && opts.cachedTimeoutMs) > 0 ? Number(opts.cachedTimeoutMs) : 1500;
+    try {
+      // 先短超时尝试最近一次已知地址，避免旧 IP 卡满 8 秒
+      data = await pinnedJsonRequest(target, '/v1/send', { 'X-Wempkg-Pair': target.token }, payload, cachedTimeoutMs);
+    } catch (e1) {
+      // 收到对方 HTTP 响应（含 403 配对失效 / 4xx / 5xx）不重试发现；只有连接、超时、指纹等地址层失败才自动寻找新地址
+      if (e1 && e1.statusCode) throw e1;
+      const found = await discoverPeerEndpoint({
+        id: target.id,
+        fingerprint: target.fingerprint,
+        token: target.token,
+        mode: 'peer',
+      }, identity, opts);
+      if (!found) throw e1;
+      const candidate = { host: found.host, port: found.port, fingerprint: target.fingerprint };
+      // 发现应答已通过 HMAC 认证；地址相同也重试一次（同 requestId 幂等），覆盖首次短超时
+      data = await pinnedJsonRequest(candidate, '/v1/send', { 'X-Wempkg-Pair': target.token }, payload, 8000);
+      finalHost = found.host;
+      finalPort = found.port;
+    }
   } catch (e) {
     stopSender('发送给已配对设备失败', 'failed');
     const msg = e && e.message ? e.message : String(e);
@@ -1467,9 +1729,9 @@ async function sendToPaired(opts) {
       } catch { /* ignore */ }
       throw httpError(403, '配对已失效，请重新配对');
     }
-    if (/指纹/.test(msg)) throw httpError(502, '已配对设备证书指纹不匹配，请重新配对');
-    if (/ECONNREFUSED/i.test(msg)) throw httpError(502, '已配对设备不在线，请确认对方 App 正在运行且两台设备在同一 Wi-Fi/热点');
-    if (/timed? ?out|超时/i.test(msg)) throw httpError(504, '已配对设备无响应（可能 App 在后台被系统冻结，或不在同一 Wi-Fi/开启了 AP 隔离）；请打开对方 App 后重试');
+    if (/指纹/.test(msg)) throw httpError(502, '已配对设备证书指纹不匹配，已重新寻找地址但仍失败，请重新配对');
+    if (/ECONNREFUSED/i.test(msg)) throw httpError(502, '已配对设备不在线或未找到新地址，请确认对方 App 正在运行且两台设备在同一 Wi-Fi/热点');
+    if (/timed? ?out|超时/i.test(msg)) throw httpError(504, '已配对设备无响应（可能 App 在后台被系统冻结，或不在同一 Wi-Fi/开启了 AP 隔离）；已尝试自动寻找新地址，请打开对方 App 后重试');
     throw e && e.statusCode ? e : httpError(502, msg || '发送失败');
   }
   if (!data || data.ok !== true || data.accepted !== true) {
@@ -1477,10 +1739,9 @@ async function sendToPaired(opts) {
     throw httpError(502, '对方未接受发送请求');
   }
   s.target = { id: target.id, name: target.name };
-  const list = loadTargets().map((t) => (t.id === target.id ? Object.assign({}, t, { lastUsedAt: Date.now() }) : t));
-  saveTargets(list);
+  const updated = updateTargetEndpoint(target.id, finalHost, finalPort, { used: true }) || target;
   const out = senderSnapshot();
-  out.target = publicPairedDevice(list.find((t) => t.id === target.id) || target);
+  out.target = publicPairedDevice(updated);
   return out;
 }
 
@@ -2273,4 +2534,6 @@ module.exports = {
   __getSenderForTest: () => senderSession,
   __getReceiverForTest: () => receiverTask,
   __getTargetsForTest: () => loadTargets(),
+  __getStationForTest: () => station,
+  __setTargetEndpointForTest: (id, host, port) => updateTargetEndpoint(id, host, port, {}),
 };
