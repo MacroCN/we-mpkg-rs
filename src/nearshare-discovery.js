@@ -197,6 +197,43 @@ function computeBroadcastTargets(interfaces) {
   return out;
 }
 
+// 蜂窝 / VPN / 隧道接口不参与局域网发现：探测只应发到 Wi-Fi、热点或有线局域网。
+// 注意 computeBroadcastTargets 保留给旧调用/测试；实际发送使用下面带本机源地址的 links。
+const IGNORED_DISCOVERY_IFACE_RE = /^(lo|tun|tap|ppp|rmnet|ccmni|dummy|wg|clat|seth)/i;
+
+/**
+ * 列出可发发现探测的局域网接口，返回本机地址与对应子网广播地址。
+ * 发送时逐接口把 UDP socket 绑定到本机地址，避免手机开热点、默认走蜂窝时
+ * 广播被路由到 rmnet/默认网卡而到不了热点里的设备。
+ * @param {any} [interfaces]
+ * @returns {{iface:string, address:string, broadcast:string}[]}
+ */
+function computeDiscoveryLinks(interfaces) {
+  let nets = interfaces;
+  if (!nets) {
+    try { nets = os.networkInterfaces() || {}; } catch { nets = {}; }
+  }
+  const out = [];
+  const seen = new Set();
+  for (const [iface, addrs] of Object.entries(nets || {})) {
+    if (IGNORED_DISCOVERY_IFACE_RE.test(String(iface || ''))) continue;
+    for (const a of addrs || []) {
+      const family = typeof a.family === 'string' ? a.family : (a.family === 4 ? 'IPv4' : 'IPv6');
+      if (family !== 'IPv4' || a.internal) continue;
+      const address = String(a.address || '');
+      if (!isPrivateIPv4(address) || seen.has(address)) continue;
+      const ip = ipv4ToInt(address);
+      const mask = ipv4ToInt(a.netmask);
+      if (ip == null || mask == null) continue;
+      const bc = ((ip & mask) | (~mask >>> 0)) >>> 0;
+      const broadcast = bc === ip ? '255.255.255.255' : intToIpv4(bc);
+      seen.add(address);
+      out.push({ iface: String(iface || ''), address, broadcast });
+    }
+  }
+  return out;
+}
+
 /**
  * 启动 UDP 发现应答器（绑定所有接口，由 getReply 做认证与应答内容生成）。
  * @param {{port?:number, getReply:(probe:any, rinfo:any)=>string|null, log?:(msg:string)=>void, rateBurst?:number, rateWindowMs?:number}} opts
@@ -311,9 +348,9 @@ function discoverDevice(opts) {
   const resendMs = Array.isArray(opts && opts.resendMs)
     ? opts.resendMs.map((n) => Number(n)).filter((n) => Number.isFinite(n) && n >= 0 && n < timeoutMs)
     : DEFAULT_RESEND_MS;
-  const targets = Array.isArray(opts && opts.targets) && opts.targets.length
+  const explicitTargets = Array.isArray(opts && opts.targets) && opts.targets.length
     ? opts.targets.map((x) => String(x || '').trim()).filter(Boolean)
-    : computeBroadcastTargets();
+    : null;
   const key = discoveryKeyFor(token);
   if (!DEVICE_ID_RE.test(deviceId) || !DEVICE_ID_RE.test(from) || !FP_RE.test(fingerprint) || !key) {
     return Promise.resolve(null);
@@ -326,31 +363,26 @@ function discoverDevice(opts) {
   const probeBuf = Buffer.from(probeText, 'utf8');
 
   return new Promise((resolve) => {
-    /** @type {import('dgram').Socket|null} */
-    let sock = null;
+    /** @type {import('dgram').Socket[]} */
+    const socks = [];
+    /** @type {{sock:import('dgram').Socket, targets:string[]}[]} */
+    let senders = [];
     let settled = false;
     /** @type {NodeJS.Timeout|null} */
     let timer = null;
     /** @type {NodeJS.Timeout[]} */
     const resendTimers = [];
+    const closeSock = (s) => { try { s.close(); } catch { /* ignore */ } };
     const finish = (val) => {
       if (settled) return;
       settled = true;
       if (timer) clearTimeout(timer);
       for (const t of resendTimers) clearTimeout(t);
-      if (sock) {
-        try { sock.close(); } catch { /* ignore */ }
-      }
+      for (const s of socks) closeSock(s);
+      socks.length = 0;
       resolve(val);
     };
-    try {
-      sock = dgram.createSocket({ type: 'udp4' });
-    } catch {
-      resolve(null);
-      return;
-    }
-    sock.on('error', () => finish(null));
-    sock.on('message', (buf, rinfo) => {
+    const onMessage = (buf, rinfo) => {
       if (settled || !buf || buf.length <= 0 || buf.length > MAX_PACKET_BYTES) return;
       const reply = decodeReply(buf.toString('utf8'));
       if (!reply || !verifyReply(reply, key)) return;
@@ -358,25 +390,82 @@ function discoverDevice(opts) {
       const host = String(rinfo && rinfo.address || '');
       if (!isPrivateIPv4(host)) return;
       finish({ host, port: reply.port, fingerprint: reply.fp });
-    });
-    timer = setTimeout(() => finish(null), timeoutMs);
-    sock.bind(0, '0.0.0.0', () => {
-      if (settled) return;
-      try { sock.setBroadcast(true); } catch { /* 某些环境不允许广播时仍会尝试子网单播目标 */ }
-      const send = () => {
-        if (settled) return;
-        for (const host of targets) {
-          try {
-            sock.send(probeBuf, port, host, () => {});
-          } catch { /* 单个网卡目标失败不影响其它目标 */ }
-        }
+    };
+    const openBound = (bindAddr) => new Promise((res) => {
+      let s;
+      try {
+        s = dgram.createSocket({ type: 'udp4' });
+      } catch {
+        res(null);
+        return;
+      }
+      let done = false;
+      const onErr = () => {
+        if (done) return;
+        done = true;
+        closeSock(s);
+        res(null);
       };
+      s.once('error', onErr);
+      s.once('listening', () => {
+        if (done) return;
+        done = true;
+        s.removeListener('error', onErr);
+        s.on('error', () => { /* 单网卡异步错误不结束其它网卡的发现 */ });
+        res(s);
+      });
+      try { s.bind(0, bindAddr); } catch { onErr(); }
+    });
+    const send = () => {
+      if (settled) return;
+      for (const entry of senders) {
+        for (const host of entry.targets) {
+          try { entry.sock.send(probeBuf, port, host, () => {}); } catch { /* 单个目标失败不影响其它目标 */ }
+        }
+      }
+    };
+    const start = async () => {
+      const plan = [];
+      if (explicitTargets) {
+        plan.push({ bindAddr: '0.0.0.0', targets: explicitTargets });
+      } else {
+        const links = computeDiscoveryLinks();
+        for (const link of links.slice(0, 8)) {
+          const targets = link.broadcast === '255.255.255.255'
+            ? ['255.255.255.255']
+            : [link.broadcast, '255.255.255.255'];
+          plan.push({ bindAddr: link.address, targets });
+        }
+        if (!plan.length) plan.push({ bindAddr: '0.0.0.0', targets: ['255.255.255.255'] });
+      }
+      for (const item of plan) {
+        if (settled) return;
+        // 逐个网卡绑定本机地址：手机开热点且默认走蜂窝时，有限广播也会从热点接口发出，
+        // 不会因为默认路由落在 rmnet 上而让热点里的车机/设备收不到探测。
+        const s = await openBound(item.bindAddr);
+        if (settled) {
+          if (s) closeSock(s);
+          return;
+        }
+        if (!s) continue;
+        socks.push(s);
+        try { s.setBroadcast(true); } catch { /* 不允许广播时仍会尝试子网目标 */ }
+        s.on('message', onMessage);
+        senders.push({ sock: s, targets: item.targets });
+      }
+      if (settled) return;
+      if (!senders.length) {
+        finish(null);
+        return;
+      }
       if (resendMs.length) {
         for (const ms of resendMs) resendTimers.push(setTimeout(send, ms));
       } else {
         send();
       }
-    });
+    };
+    timer = setTimeout(() => finish(null), timeoutMs);
+    start().catch(() => finish(null));
   });
 }
 
@@ -394,6 +483,7 @@ module.exports = {
   decodeReply,
   verifyReply,
   computeBroadcastTargets,
+  computeDiscoveryLinks,
   startResponder,
   discoverDevice,
 };
