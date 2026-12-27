@@ -1,0 +1,50 @@
+name: Apply stage0 beta5
+
+on:
+  push:
+    branches: [beta]
+    paths:
+      - '.github/workflows/apply-stage0-beta5.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: beta
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: npm
+
+      - name: Download patch
+        run: curl -fL --retry 3 -o /tmp/stage0-beta5.tar.gz "https://aka.doubaocdn.com/s/Kg3gLxy2GT"
+
+      - name: Apply patch
+        run: tar -xzf /tmp/stage0-beta5.tar.gz -C "$GITHUB_WORKSPACE"
+
+      - name: Verify
+        run: |
+          set -e
+          node tools/check-release-tag.js v3.4.5-beta.5 --strict-version
+          npm ci
+          npm run typecheck
+          npm test
+          node tools/make-sbom.js /tmp/sbom.cdx.json 3.4.5-beta.5
+
+      - name: Commit and push
+        run: |
+          set -e
+          rm -f .github/workflows/apply-stage0-beta5.yml
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "feat(security): 阶段0安全基线（明文流量/依赖门禁/SBOM/运行时版本）"
+          git push origin HEAD:beta
