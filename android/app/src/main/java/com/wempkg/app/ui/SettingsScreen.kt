@@ -134,6 +134,7 @@ fun SettingsScreen(
     var logCapOn by remember { mutableStateOf(Native.get()?.logCapture() != false) }
     var logCapMsg by remember { mutableStateOf<String?>(null) }
     var logSize by remember { mutableStateOf("—") }
+    var runtimeText by remember { mutableStateOf("—") }
     var saveHistory by remember { mutableStateOf(BrowseHistory.enabled(context)) }
     var confirmDiagExport by remember { mutableStateOf(false) }
     var confirmExit by remember { mutableStateOf(false) }
@@ -143,7 +144,23 @@ fun SettingsScreen(
     var glassMsg by remember { mutableStateOf<String?>(null) }
     var glassCustom by remember { mutableStateOf(GlassConfigStore.hasLocal(context)) }
     var glassPreset by remember { mutableStateOf(GlassConfigStore.currentPreset(context)) }
-    LaunchedEffect(Unit) { logSize = Native.get()?.logStats() ?: "—" }
+    LaunchedEffect(Unit) {
+        logSize = Native.get()?.logStats() ?: "—"
+        // 本机运行时版本：Node / Rust 引擎 / assets buildId；拿不到就保持占位符，不影响其它设置
+        runtimeText = try {
+            val v = Api.get("/api/version")
+            val rt = v.optJSONObject("rust")
+            val parts = mutableListOf<String>()
+            v.optString("node").takeIf { it.isNotBlank() }?.let { parts.add("Node $it") }
+            rt?.optString("version")?.takeIf { it.isNotBlank() }?.let { parts.add("Rust $it") }
+            v.optString("buildId").takeIf { it.isNotBlank() }?.let { parts.add("build ${it.take(8)}") }
+            if (parts.isEmpty()) "—" else parts.joinToString(" · ")
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            "—"
+        }
+    }
     // 各面板自己的提示：之前都塞进 hint，导致「输出目录已改」跑到 Steam 账号卡片里
     var dirMsg by remember { mutableStateOf<String?>(null) }
     var cacheMsg by remember { mutableStateOf<String?>(null) }
@@ -453,6 +470,12 @@ fun SettingsScreen(
                 SettingRow(
                     t("当前版本","Current version"),
                     com.wempkg.app.BuildConfig.VERSION_NAME,
+                    chevron = false,
+                )
+                SettingsRowDivider()
+                SettingRow(
+                    t("本地运行时","Local runtime"),
+                    runtimeText,
                     chevron = false,
                 )
                 SettingsRowDivider()

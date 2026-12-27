@@ -76,7 +76,7 @@ jobs:
               echo "::error::checkout 的提交与 tag $tag 不一致"; exit 1
             fi
           fi
-          node tools/check-release-tag.js "$tag"
+          node tools/check-release-tag.js "$tag" --strict-version
 
       - name: Resolve version
         run: |
@@ -259,6 +259,11 @@ jobs:
       - name: Stamp version into package.json
         run: node tools/stamp-version.js "${VERSION}"
 
+      - name: Generate SBOM (CycloneDX)
+        run: |
+          mkdir -p dist
+          node tools/make-sbom.js "dist/we-mpkg-rs-sbom-${VERSION}.cdx.json"
+
       - name: Sync JS project into assets
         run: |
           ASSETS=android/app/src/main/assets/nodejs-project
@@ -354,12 +359,14 @@ jobs:
           # 结果 Release 上挂着两个字节完全相同的包，既占位又让人分不清该装哪个，已经去掉。
           ls -lh dist/we-mpkg-rs-android-*
 
-      # Release 挂了也还能从 Actions 产物里把包捡回来
+      # Release 挂了也还能从 Actions 产物里把包和 SBOM 捡回来
       - uses: actions/upload-artifact@v7
         with:
           name: android
           if-no-files-found: error
-          path: dist/we-mpkg-rs-android-*
+          path: |
+            dist/we-mpkg-rs-android-*
+            dist/we-mpkg-rs-sbom-*.cdx.json
 
       - name: Prepare release body
         run: |
@@ -401,8 +408,9 @@ jobs:
           make_latest: ${{ env.IS_BETA == '1' && 'false' || 'true' }}
           # 正文由上一步从 RELEASE-NOTES-<版本>.txt 拼出来，再附上下载说明
           body_path: dist/release-body.md
-          # 只挂 APK 与它的 .sha256：发版说明已经写在 body 里，再挂一份 txt 附件没有意义
+          # 附件：APK、它的 .sha256，以及本版本的 CycloneDX SBOM（发版说明写在 body 里）
           files: |
             dist/we-mpkg-rs-android-*.apk
             dist/we-mpkg-rs-android-*.apk.sha256
+            dist/we-mpkg-rs-sbom-*.cdx.json
           fail_on_unmatched_files: true

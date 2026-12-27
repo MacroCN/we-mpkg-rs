@@ -61,7 +61,7 @@ fn zstd_decode_impl(data: &[u8], expected_size: usize) -> Result<Vec<u8>, String
     if !(expected_size > 0) || expected_size > MAX_CHUNK {
         return Err(format!("Zstd: 解压长度异常（{expected_size}）"));
     }
-    let mut decoder = ruzstd::streaming_decoder::StreamingDecoder::new(data)
+    let mut decoder = ruzstd::decoding::StreamingDecoder::new(data)
         .map_err(|e| format!("Zstd: 初始化失败: {e}"))?;
     let mut out = Vec::with_capacity(expected_size);
     (&mut decoder)
@@ -290,6 +290,22 @@ pub fn fetch_https_start(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zstd_raw_block_ok() {
+        // 手工拼一个 zstd 帧（原始块 + 最后一块），与 test/run-tests.js 的 VZstd 用例一致。
+        let raw = b"vzstd raw-block payload 0123456789";
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&[0x28, 0xb5, 0x2f, 0xfd]); // magic
+        frame.push(0x00); // 无内容长度 / 无字典 / 无校验
+        frame.push(0x00); // 窗口 1 KB
+        let bh: u32 = ((raw.len() as u32) << 3) | 1;
+        frame.extend_from_slice(&bh.to_le_bytes()[..3]);
+        frame.extend_from_slice(raw);
+        let out = zstd_decode_impl(&frame, raw.len()).unwrap();
+        assert_eq!(out, raw);
+        assert!(zstd_decode_impl(&frame, raw.len() - 1).is_err());
+    }
 
     #[test]
     fn lzma_hello_world() {

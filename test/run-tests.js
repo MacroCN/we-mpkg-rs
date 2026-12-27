@@ -113,6 +113,36 @@ function buildPkgFile(entries, magic = pkgformat.MAGIC_MOBILE) {
   return out;
 }
 
+/** 手工拼一个原始 PKG/MPKG 容器（用于合法文件系统写不出的边界路径：超长组件、文件/目录同名等） */
+function buildRawPkgFile(entries, magic = pkgformat.MAGIC_MOBILE) {
+  const magicBuf = Buffer.from(magic, 'utf8');
+  const metas = entries.map((e) => {
+    const pb = Buffer.from(e.path, 'utf8');
+    const data = Buffer.isBuffer(e.data) ? e.data : Buffer.from(String(e.data));
+    return { pb, data, off: 0, len: data.length };
+  });
+  let dirLen = 4 + magicBuf.length + 4;
+  for (const m of metas) dirLen += 4 + m.pb.length + 8;
+  let off = 0;
+  for (const m of metas) { m.off = off; off += m.len; }
+  const buf = Buffer.alloc(dirLen + off);
+  let p = 0;
+  buf.writeInt32LE(magicBuf.length, p); p += 4;
+  magicBuf.copy(buf, p); p += magicBuf.length;
+  buf.writeInt32LE(metas.length, p); p += 4;
+  let dataPos = dirLen;
+  for (const m of metas) {
+    buf.writeInt32LE(m.pb.length, p); p += 4;
+    m.pb.copy(buf, p); p += m.pb.length;
+    buf.writeInt32LE(m.off, p); p += 4;
+    buf.writeInt32LE(m.len, p); p += 4;
+    m.data.copy(buf, dataPos); dataPos += m.len;
+  }
+  const out = path.join(tmp('rawpkg'), 'raw.mpkg');
+  fs.writeFileSync(out, buf);
+  return out;
+}
+
 function makeScenePkg() {
   return fs.readFileSync(buildPkgFile([
     { path: 'scene.json', data: Buffer.from('{"camera":{"fov":50},"objects":[]}') },
@@ -5251,6 +5281,25 @@ await testAsync('原格式 zip：预检识别 video/scene/web/套壳目录，流
     linkBuf.writeUInt32LE((0o120777 << 16) >>> 0, cd + 38);
     fs.writeFileSync(linkZip, linkBuf);
     assert.match((await ziptool.inspectRawZip(linkZip)).error, /符号链接/);
+
+    // macOS 打包附带的 __MACOSX 与 .DS_Store 不能在解包时落盘（否则本地转换会把垃圾一起打进 mpkg）
+    const macRoot = path.join(base, 'mac-src');
+    fs.mkdirSync(path.join(macRoot, '__MACOSX', 'engineering'), { recursive: true });
+    fs.writeFileSync(path.join(macRoot, 'project.json'), JSON.stringify({ type: 'scene', file: 'scene.json' }));
+    fs.writeFileSync(path.join(macRoot, 'scene.json'), '{"objects":[]}');
+    fs.writeFileSync(path.join(macRoot, '.DS_Store'), 'junk');
+    fs.writeFileSync(path.join(macRoot, '__MACOSX', 'engineering', '._scene.json'), 'junk');
+    const macZip = path.join(base, 'mac.zip');
+    await zipMod.zipDirToFile(macRoot, macZip);
+    const macInspect = await ziptool.inspectRawZip(macZip);
+    assert.strictEqual(macInspect.ok, true);
+    assert.strictEqual(macInspect.fileCount, 2, '预检计数不能包含 __MACOSX/.DS_Store');
+    const macExt = path.join(base, 'mac-ext');
+    const macEx = await ziptool.extractZip(macZip, macExt);
+    assert.strictEqual(macEx.entryCount, 2);
+    assert.ok(!fs.existsSync(path.join(macExt, '__MACOSX')), '__MACOSX 目录不能被解包落盘');
+    assert.ok(!fs.existsSync(path.join(macExt, '.DS_Store')), '.DS_Store 不能被解包落盘');
+    assert.ok(fs.existsSync(path.join(macExt, 'project.json')));
   } finally {
     fs.rmSync(base, { recursive: true, force: true });
   }
@@ -7488,6 +7537,27 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     assert.ok(fs.existsSync(path.join(out, unpacked.dir, 'scene.json')), '解包目录应保留目录结构');
     assert.strictEqual(fs.statSync(path.join(out, unpacked.dir, 'preview.png')).size, PNG.length);
 
+    // 畸形/冲突条目：超长扩展名提取不能 ENAMETOOLONG；解包遇到单段超长或文件/目录同名时跳过坏条目而不是整体 500
+    const rawEdgePkg = buildRawPkgFile([
+      { path: 'project.json', data: JSON.stringify({ type: 'scene', file: 'scene.json', title: 'raw-edge' }) },
+      { path: 'a', data: 'file-a' },
+      { path: 'a/b', data: 'nested-b' },
+      { path: 'long.' + 'x'.repeat(300), data: 'long-ext' },
+      { path: 'd/' + 'y'.repeat(260) + '.txt', data: 'long-component' },
+    ]);
+    const rawOut = path.join(base, 'raw-out');
+    fs.mkdirSync(rawOut);
+    const exLong = await mt.extractEntry(rawEdgePkg, 'long.' + 'x'.repeat(300), rawOut);
+    assert.ok(/\.bin$/.test(exLong.file), `不可信超长扩展名应落成 .bin：${exLong.file}`);
+    assert.ok(Buffer.byteLength(exLong.file, 'utf8') <= 255, '提取出的文件名不能超过 255 字节');
+    assert.ok(fs.existsSync(path.join(rawOut, exLong.file)));
+    const rawUnpacked = await mt.unpackMpkg(rawEdgePkg, rawOut);
+    assert.ok(rawUnpacked.entries >= 2, `合法条目应继续解出：${JSON.stringify(rawUnpacked)}`);
+    assert.ok(rawUnpacked.skipped.some((x) => x.path === 'a/b' && /冲突/.test(x.reason)), '文件/目录同名冲突只跳过冲突项');
+    assert.ok(rawUnpacked.skipped.some((x) => x.path.startsWith('d/') && /过长/.test(x.reason)), '超长单段文件名应记入 skipped');
+    assert.ok(fs.existsSync(path.join(rawOut, rawUnpacked.dir, 'project.json')));
+    assert.ok(fs.existsSync(path.join(rawOut, rawUnpacked.dir, 'a')));
+
     const repairedBytes = fs.readFileSync(repaired);
     const png2 = Buffer.concat([PNG, Buffer.from('replacement-payload')]);
     const newPreview = path.join(base, 'new-preview.png');
@@ -7572,6 +7642,33 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     fs.utimesSync(path.join(cache, 'import'), oldSec, oldSec);
     fs.mkdirSync(path.join(cache, 'pkg-fresh'), { recursive: true });
     fs.writeFileSync(path.join(cache, 'pkg-fresh', 'tmp.bin'), 'fresh');
+    // 成品目录残留：断点/临时文件与工具箱产物既不计入成品库，也必须能被统计与清理
+    const oldPart = path.join(out, '.near-' + 'a'.repeat(24) + '.part');
+    fs.writeFileSync(oldPart, 'old-part'); fs.utimesSync(oldPart, oldSec, oldSec);
+    const freshPart = path.join(out, '.near-' + 'b'.repeat(24) + '.part');
+    fs.writeFileSync(freshPart, 'fresh-part');
+    const activePartSha = 'c'.repeat(64);
+    const activePart = path.join(out, '.near-' + activePartSha.slice(0, 24) + '.part');
+    fs.writeFileSync(activePart, 'active-part'); fs.utimesSync(activePart, oldSec, oldSec);
+    const oldToolTmp = path.join(out, '.mpkgtool-extract-123-456-abcdef12.tmp');
+    fs.writeFileSync(oldToolTmp, 'tool-tmp'); fs.utimesSync(oldToolTmp, oldSec, oldSec);
+    const oldPackTmp = path.join(out, 'packed.mpkg.tmp-123-456-abcdef12');
+    fs.writeFileSync(oldPackTmp, 'pack-tmp'); fs.utimesSync(oldPackTmp, oldSec, oldSec);
+    const oldRecvTmp = path.join(out, '.recv-abcdef123456.tmp');
+    fs.writeFileSync(oldRecvTmp, 'recv-tmp'); fs.utimesSync(oldRecvTmp, oldSec, oldSec);
+    const toolboxDir = path.join(out, 'toolbox');
+    fs.mkdirSync(toolboxDir, { recursive: true });
+    fs.writeFileSync(path.join(toolboxDir, 'preview.png'), 'toolbox-preview');
+    fs.utimesSync(toolboxDir, oldSec, oldSec);
+    const legacyUnpack = path.join(out, 'legacy_解包');
+    fs.mkdirSync(legacyUnpack, { recursive: true });
+    fs.writeFileSync(path.join(legacyUnpack, 'scene.json'), '{}');
+    fs.utimesSync(legacyUnpack, oldSec, oldSec);
+    const freshUnpack = path.join(out, 'fresh_解包');
+    fs.mkdirSync(freshUnpack, { recursive: true });
+    fs.writeFileSync(path.join(freshUnpack, 'preview.png'), 'fresh-toolbox');
+    const nearMod = require('../src/nearshare');
+    nearMod.__setReceiverTaskForTest({ state: 'paused', files: [{ sha256: activePartSha, status: 'paused' }] });
     // 本机导入：孤儿源包/解包目录应被清掉；被失败任务引用（待重试）与刚写入的要保留
     const localImport = path.join(cache, 'local-import');
     fs.mkdirSync(localImport, { recursive: true });
@@ -7611,6 +7708,10 @@ test('saveToken replace：换账号不继承旧账号名', () => {
       const localItem = sum.cacheItems.find((x) => x.key === 'local');
       assert.ok(localItem && localItem.bytes > 0, '本机导入任务缓存应作为独立分项统计');
       assert.ok(!sum.cacheItems.some((x) => x.key === 'temp' && x.label === '本机导入任务缓存'), '本机导入不能再混进打包临时文件');
+      const residueItem = sum.cacheItems.find((x) => x.key === 'residue');
+      assert.ok(residueItem && residueItem.bytes > 0, '成品目录断点/临时文件要单独统计，不能在成品库之外消失');
+      const toolboxItem = sum.cacheItems.find((x) => x.key === 'toolbox');
+      assert.ok(toolboxItem && toolboxItem.bytes > 0, '工具箱提取/解包产物要计入存储统计');
 
       const dup = await storage.cleanStorage({ targets: ['duplicates'] });
       assert.strictEqual(dup.ok, true);
@@ -7630,10 +7731,24 @@ test('saveToken replace：换账号不继承旧账号名', () => {
       assert.ok(fs.existsSync(path.join(cache, 'pkg-fresh')), '刚写入的缓存不能误清');
       assert.ok(!fs.existsSync(orphanPkg), '无任务引用的旧本机导入源包应清掉');
       assert.ok(!fs.existsSync(orphanJobDir), '无任务引用的旧解包目录应清掉');
+      assert.ok(!fs.existsSync(oldPart), '超过 30 分钟的接收断点应清掉');
+      assert.ok(!fs.existsSync(oldToolTmp), '工具箱临时文件应清掉');
+      assert.ok(!fs.existsSync(oldPackTmp), '打包输出临时文件应清掉');
+      assert.ok(!fs.existsSync(oldRecvTmp), '接收临时文件应清掉');
+      assert.ok(!fs.existsSync(toolboxDir), '超过 30 分钟的工具箱目录应清掉');
+      assert.ok(!fs.existsSync(legacyUnpack), '旧版 _解包 目录应清掉');
+      assert.ok(fs.existsSync(freshUnpack), '刚生成/刚改动的工具箱产物受 30 分钟保护，不能被缓存清理立刻删掉');
+      assert.ok(fs.existsSync(freshPart), '刚写入的临时残留受 30 分钟活跃保护');
+      assert.ok(fs.existsSync(activePart), '接收任务仍可续传的断点 part 必须保留');
+      assert.ok(fs.existsSync(path.join(out, 'a.mpkg')), '清理缓存不能误删正式成品');
       assert.ok(fs.existsSync(refPkg), '失败待重试任务引用的源包必须保留');
       assert.ok(fs.existsSync(refJobDir), '失败待重试任务引用的解包目录必须保留');
       assert.ok(fs.existsSync(freshOrphanPkg), '刚写入的本机导入源包受 30 分钟活跃保护');
+      const serverSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'server.js'), 'utf8');
+      assert.ok(serverSrc.includes("require('./storage').isOutputResidueName"),
+        '启动清理与存储清理必须共用同一份临时残留判定，不能各维护一套正则');
     } finally {
+      try { require('../src/nearshare').__setReceiverTaskForTest(null); } catch { /* ignore */ }
       cfgMod.config.OUTPUT_DIR = saved.O; cfgMod.config.CACHE_DIR = saved.C; cfgMod.config.LOG_DIR = saved.L;
       try { fs.rmSync(root, { recursive: true, force: true }); } catch { /* ignore */ }
     }
@@ -7746,6 +7861,21 @@ test('saveToken replace：换账号不继承旧账号名', () => {
         assert.strictEqual(typeof j.cdn, 'boolean');
         assert.strictEqual(typeof j.updateCheck, 'boolean');
         assert.strictEqual(typeof j.dataSync, 'boolean');
+        assert.strictEqual(typeof j.holdLocks, 'boolean');
+        assert.strictEqual(typeof j.nearLocks, 'boolean');
+        assert.strictEqual(typeof j.nearStandby, 'boolean');
+      });
+
+      await testAsync('HTTP：/api/version 返回 App/Node/Rust/buildId 摘要且不泄露本机路径', async () => {
+        const r = await req('/api/version', {}, UI_TOKEN);
+        assert.strictEqual(r.status, 200, `期望 200，实际 ${r.status}`);
+        const j = await r.json();
+        assert.strictEqual(j.ok, true);
+        assert.strictEqual(j.app, require('../package.json').version, 'app 版本要跟 package.json 一致');
+        assert.strictEqual(j.node, process.versions.node, 'node 版本要跟运行时一致');
+        assert.ok(/^[0-9a-f]{40}$/i.test(String(j.buildId || '')), '应返回 assets buildId');
+        assert.ok(j.rust && typeof j.rust.enabled === 'boolean', 'rust 引擎信息必须是对象');
+        assert.ok(!('path' in j.rust) && !JSON.stringify(j).includes('/home/'), '不能带本机路径等内部细节');
       });
 
       await testAsync('HTTP：autoResumeHub 走 warmHub 拉起下载中心（安卓恢复中断任务）', async () => {
@@ -8083,6 +8213,47 @@ test('saveToken replace：换账号不继承旧账号名', () => {
         assert.ok(/路径不合法/.test(reasons), `带 ../ 的项要直接按路径不合法拒绝，不能静默 basename：${reasons}`);
       });
 
+      await testAsync('HTTP：删除成品清理本机元数据，并拒绝正在附近分享的文件', async () => {
+        const cfgMod = require('../src/config');
+        const ns = require('../src/nearshare');
+        const oi = require('../src/outputinfo');
+        const root = tmp('http-del');
+        const out = path.join(root, 'out');
+        const cache = path.join(root, 'cache');
+        const logs = path.join(root, 'logs');
+        fs.mkdirSync(out); fs.mkdirSync(cache); fs.mkdirSync(logs);
+        const saved = { O: cfgMod.config.OUTPUT_DIR, C: cfgMod.config.CACHE_DIR, L: cfgMod.config.LOG_DIR };
+        cfgMod.config.OUTPUT_DIR = out; cfgMod.config.CACHE_DIR = cache; cfgMod.config.LOG_DIR = logs;
+        const origSnap = ns.senderSnapshot;
+        try {
+          const localName = '本地删除_12345.mpkg';
+          const localFile = path.join(out, localName);
+          fs.writeFileSync(localFile, 'local');
+          oi.recordLocalOutput(localFile, 'scene');
+          const shareName = 'sharing.mpkg';
+          const shareFile = path.join(out, shareName);
+          fs.writeFileSync(shareFile, 'sharing');
+          ns.senderSnapshot = () => ({ session: { files: [{ name: shareName }] } });
+          const r = await req('/api/outputs/delete', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ names: [localName, shareName] }),
+          }, UI_TOKEN);
+          assert.strictEqual(r.status, 207, `部分成功应回 207，实际 ${r.status}`);
+          const j = await r.json();
+          assert.deepStrictEqual(j.deleted, [localName]);
+          assert.ok(j.failed.some((x) => x.name === shareName && /正在附近分享中/.test(x.error)), '正在邀请/发送中的文件不能被删除');
+          assert.ok(!fs.existsSync(localFile));
+          assert.ok(fs.existsSync(shareFile), '正在附近分享的文件必须留在磁盘上');
+          const meta = JSON.parse(fs.readFileSync(path.join(cache, 'local-outputs.json'), 'utf8'));
+          assert.ok(!Object.prototype.hasOwnProperty.call(meta, localName), '删除本机成品后必须清掉 local-outputs 标记，避免同名工坊成品被误判');
+        } finally {
+          ns.senderSnapshot = origSnap;
+          cfgMod.config.OUTPUT_DIR = saved.O; cfgMod.config.CACHE_DIR = saved.C; cfgMod.config.LOG_DIR = saved.L;
+          try { fs.rmSync(root, { recursive: true, force: true }); } catch { /* ignore */ }
+        }
+      });
+
       await testAsync('HTTP：验证码 + 二次确认组合，初始与提交验证码后都保留确认方式', async () => {
         const steamjs = require('../src/steamjs');
         const { EventEmitter } = require('events');
@@ -8366,13 +8537,14 @@ test('saveToken replace：换账号不继承旧账号名', () => {
           r = await post('/api/outputs/extract', { name: repaired, which: 'preview' });
           j = await r.json();
           assert.strictEqual(j.ok, true);
-          assert.ok(fs.existsSync(path.join(out, j.file)), '提取文件应落到成品库');
-          assert.strictEqual(Buffer.compare(fs.readFileSync(path.join(out, j.file)), PNG), 0);
+          assert.ok(/toolbox\//.test(j.message), `提取提示要说明落到 toolbox 目录：${j.message}`);
+          assert.ok(fs.existsSync(path.join(out, 'toolbox', j.file)), '提取文件应落到成品目录 toolbox/ 下');
+          assert.strictEqual(Buffer.compare(fs.readFileSync(path.join(out, 'toolbox', j.file)), PNG), 0);
 
           r = await post('/api/outputs/unpack', { name: repaired });
           j = await r.json();
           assert.strictEqual(j.ok, true);
-          assert.ok(fs.existsSync(path.join(out, j.dir, 'scene.json')));
+          assert.ok(fs.existsSync(path.join(out, 'toolbox', j.dir, 'scene.json')), '解包目录应落到成品目录 toolbox/ 下');
 
           // 替换媒体：只接受暂存目录里的文件，完成后删除暂存副本
           const stageDir = path.join(cache, 'import', 'req-1');
@@ -8425,6 +8597,7 @@ test('saveToken replace：换账号不继承旧账号名', () => {
           assert.strictEqual(typeof j.outputCount, 'number');
           assert.ok(Array.isArray(j.duplicateGroups));
           assert.strictEqual(typeof j.cacheBytes, 'number');
+          assert.ok((j.cacheItems || []).some((x) => x.key === 'toolbox' && x.bytes > 0), '工具箱提取/解包产物要在存储统计里可见');
 
           r = await post('/api/storage/clean', { targets: [] });
           assert.strictEqual(r.status, 400, '空清理目标要报 400');
@@ -9198,6 +9371,37 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     // 用一个远端不可能有的高版本：只验证「版本号往前进」这条分支放行
     const ok = execFileSync(process.execPath, [script, 'v99.0.0'], { encoding: 'utf8' });
     assert.ok(/校验通过/.test(ok), `高版本号应通过，实际: ${ok}`);
+    // 仓库里的 package.json / package-lock 版本必须一致，否则版本号和 SBOM 会漂移
+    const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8'));
+    const lock = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package-lock.json'), 'utf8'));
+    assert.strictEqual(lock.version, pkg.version, 'package-lock 根版本要跟 package.json 一致');
+    assert.strictEqual(lock.packages[''].version, pkg.version, 'package-lock packages[""].version 要跟 package.json 一致');
+    // --strict-version 下版本没回写必须拦住
+    const strictBad = spawnSync(process.execPath, [script, 'v99.0.0', '--strict-version'], { encoding: 'utf8' });
+    assert.strictEqual(strictBad.status, 1, '--strict-version 下版本不一致必须失败');
+    assert.ok(/stamp-version|版本/.test(strictBad.stderr), '错误信息要指出怎么回写版本');
+  });
+
+  await testAsync('SBOM 生成器：覆盖 npm 与 Rust 依赖、版本取 package.json 且无重复组件', async () => {
+    const { spawnSync } = require('child_process');
+    const script = path.join(__dirname, '..', 'tools', 'make-sbom.js');
+    const sbomDir = tmp('sbom');
+    const outFile = path.join(sbomDir, 'sbom.cdx.json');
+    try {
+      const r = spawnSync(process.execPath, [script, outFile], { encoding: 'utf8' });
+      assert.strictEqual(r.status, 0, `SBOM 生成失败: ${r.stderr}`);
+      const bom = JSON.parse(fs.readFileSync(outFile, 'utf8'));
+      assert.strictEqual(bom.bomFormat, 'CycloneDX');
+      assert.strictEqual(bom.specVersion, '1.5');
+      const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8'));
+      assert.strictEqual(bom.metadata.component.version, pkg.version);
+      const eco = new Set(bom.components.flatMap((c) => (c.properties || []).filter((x) => x.name === 'we-mpkg-rs:ecosystem').map((x) => x.value)));
+      assert.ok(eco.has('npm') && eco.has('cargo'), 'SBOM 必须同时包含 npm 与 Rust 依赖');
+      const refs = bom.components.map((c) => c['bom-ref']);
+      assert.strictEqual(new Set(refs).size, refs.length, 'bom-ref 不能重复');
+    } finally {
+      fs.rmSync(path.dirname(outFile), { recursive: true, force: true });
+    }
   });
 
   // ---------------- 通用缓存（浏览页/接口用） ----------------
@@ -10604,10 +10808,22 @@ test('saveToken replace：换账号不继承旧账号名', () => {
       assert.ok(ns.stationSnapshot().station.pairExpiresAt > Date.now(), '配对二维码应带过期时间');
       assert.strictEqual(ns.activeActivity().armed, true);
       assert.strictEqual(ns.activeActivity().active, true, '存在已授权发送端时后台待接收必须计入保活活跃');
+      assert.strictEqual(ns.activeActivity().standbyGrace, true, '刚配对后的限时待接收窗口应生效');
+      assert.strictEqual(ns.activeActivity().locks, true, '刚配对后的 30 分钟限时窗口内要持唤醒锁，避免息屏漏接');
+      const realDateNow = Date.now;
+      try {
+        Date.now = () => realDateNow() + 31 * 60 * 1000;
+        assert.strictEqual(ns.activeActivity().standbyGrace, false, '限时窗口结束后不再保活等待');
+        assert.strictEqual(ns.activeActivity().locks, false, '窗口结束后只保留 connectedDevice 前台服务、释放唤醒锁/组播锁');
+        assert.strictEqual(ns.activeActivity().active, true, '窗口结束后仍保持后台待接收状态');
+      } finally {
+        Date.now = realDateNow;
+      }
 
       // 发送端临时文件服务（内部传输链接）仍校验指纹与令牌
       const st = await ns.createSession({ names: ['测试 成品.mpkg', '离线 网页.zip'], deviceName: '测试手机', host: hosts[0].address });
       assert.strictEqual(st.active, true);
+      assert.strictEqual(ns.activeActivity().locks, true, '真实发送会话期间才需要持唤醒锁保活');
       assert.ok(st.session.qr.startsWith('wempkg-near://v1?'));
       const probed = await ns.probe(st.session.qr);
       assert.strictEqual(probed.sender.deviceName, '测试手机');
@@ -10634,10 +10850,19 @@ test('saveToken replace：换账号不继承旧账号名', () => {
       assert.strictEqual(unauthorized.statusCode, 401);
       await readJsonBody(unauthorized);
 
+      // 模拟多网卡/热点配对时写错的不可达反向地址：未鉴权请求不能回写，正确鉴权后按真实来源地址自动修复
+      ns.__setTargetEndpointForTest(target.id, '10.99.0.2', target.port);
+      const wrongStill = await callSend('wrong-token-1234567890');
+      assert.strictEqual(wrongStill.statusCode, 401);
+      await readJsonBody(wrongStill);
+      assert.strictEqual(ns.__getTargetsForTest()[0].host, '10.99.0.2', '鉴权失败的请求不能改写已配对设备地址');
+
       // 正确凭据：待接收端开始从发送端拉取，切到接收目录验证真实下载
       cfg.config.OUTPUT_DIR = out2;
       const accepted = await callSend(target.token);
       assert.strictEqual(accepted.statusCode, 200);
+      assert.strictEqual(ns.__getTargetsForTest()[0].host, hosts[0].address, '已鉴权请求应按真实来源地址自动回写反向发送地址');
+      assert.strictEqual(ns.__getTargetsForTest()[0].port, target.port, '自动回写地址不能改动配对端口');
       const acceptedBody = await readJsonBody(accepted);
       assert.strictEqual(acceptedBody.accepted, true);
       const waitDone = async (timeoutMs = 15000) => {
@@ -10693,10 +10918,28 @@ test('saveToken replace：换账号不继承旧账号名', () => {
       assert.ok(ns.listPaired()[0].lastUsedAt > 0);
       await assert.rejects(ns.sendToPaired({ deviceId: 'missing-device-id', names: ['测试 成品.mpkg'], host: hosts[0].address }), /配对/);
 
+      // 自动发现切换网段重建发送会话时必须静默替换，不能写出一条虚假的取消历史
+      await ns.createSession({ names: ['测试 成品.mpkg'], deviceName: '测试手机', host: hosts[0].address });
+      const historyBeforeReplace = ns.listHistory().length;
+      await ns.createSession({ names: ['测试 成品.mpkg'], deviceName: '测试手机', host: hosts[0].address, replaceSilent: true });
+      assert.strictEqual(ns.listHistory().length, historyBeforeReplace, '内部重建发送会话不应生成取消历史记录');
+
       // 已验证的发送端文件：停止后内部链接立即失效
       ns.stopSender('测试结束');
       await assert.rejects(ns.probe(st.session.qr), /失败|拒绝|超时|关闭|不可达|连接/);
       assert.strictEqual(ns.senderSnapshot().active, false);
+      assert.strictEqual(ns.activeActivity().locks, true, '传输结束后仍在 30 分钟限时待接收窗口内');
+
+      // 删除成品与创建分享会话共用输出锁，必须串行执行
+      const lockOrder = [];
+      const lockA = ns.runWithOutputLock(async () => {
+        lockOrder.push('a-start');
+        await new Promise((r) => setTimeout(r, 20));
+        lockOrder.push('a-end');
+      });
+      const lockB = ns.runWithOutputLock(async () => { lockOrder.push('b-start'); });
+      await Promise.all([lockA, lockB]);
+      assert.deepStrictEqual(lockOrder, ['a-start', 'a-end', 'b-start'], '输出锁必须让会话创建/删除串行执行');
 
       // 移除已配对设备：同时撤销待接收端对自己的信任
       await ns.removePaired(st0.station.deviceId);
@@ -10704,6 +10947,7 @@ test('saveToken replace：换账号不继承旧账号名', () => {
       assert.strictEqual(ns.stationSnapshot().station.paired.length, 0);
       assert.strictEqual(ns.activeActivity().armed, false);
       assert.strictEqual(ns.activeActivity().active, false, '移除全部已授权发送端后应释放后台待接收保活');
+      assert.strictEqual(ns.activeActivity().locks, false, '移除全部已配对设备后不能继续持锁');
       await assert.rejects(ns.removePaired(st0.station.deviceId), (e) => e.statusCode === 404);
 
       // 传输记录：接收/发送都落库，供成品库展示；清空后为空
@@ -11034,6 +11278,16 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     assert.strictEqual(d.localAddressForPeer('172.16.200.8', peerNets), '172.16.5.9', '按子网掩码匹配 /16 网段');
     assert.strictEqual(d.localAddressForPeer('192.168.88.2', peerNets), '', '不同网段不强行绑定源地址');
     assert.strictEqual(d.localAddressForPeer('8.8.8.8', peerNets), '', '公网地址不绑定局域网源地址');
+
+    // 双向配对时公布的本机监听地址必须与当前对端同网段；收到已鉴权请求时用真实来源地址自动回写
+    const ns = require('../src/nearshare');
+    assert.strictEqual(ns.__preferredListenHostForTest('192.168.43.77', '10.20.30.40', peerNets), '192.168.43.1', '对端在热点网段时应公布热点接口地址');
+    assert.strictEqual(ns.__preferredListenHostForTest('10.20.30.99', '192.168.43.1', peerNets), '10.20.30.40', '对端在 Wi-Fi 网段时应公布 Wi-Fi 接口地址');
+    assert.strictEqual(ns.__preferredListenHostForTest('192.168.88.2', '10.20.30.40', peerNets), '10.20.30.40', '无同网段接口时回退原监听地址');
+    assert.strictEqual(ns.__reachablePeerAddressForTest('192.168.43.77', peerNets), '192.168.43.77', '同网段真实来源地址可作为可达反向地址');
+    assert.strictEqual(ns.__reachablePeerAddressForTest('::ffff:10.20.30.99', peerNets), '10.20.30.99', 'IPv4-mapped 来源地址应归一化');
+    assert.strictEqual(ns.__reachablePeerAddressForTest('192.168.88.2', peerNets), '', '不同网段来源地址不用于回写');
+    assert.strictEqual(ns.__reachablePeerAddressForTest('127.0.0.1', peerNets), '', '回环地址不用于回写');
   });
 
   test('附近分享：Android 组播锁权限与释放路径', () => {
@@ -11155,6 +11409,7 @@ test('saveToken replace：换账号不继承旧账号名', () => {
       assert.strictEqual(ns.activeActivity().pairingUi, false, '后台常驻配对服务不应触发配对页临时保活');
       ns.stationSnapshot({ ui: true });
       assert.strictEqual(ns.activeActivity().pairingUi, true, '配对页展示/轮询期间应临时活跃以持有组播锁');
+      assert.strictEqual(ns.activeActivity().locks, true, '配对页发现期间需要持组播锁');
       const paired = await ns.pairWithQr(st0.station.qr, { deviceName: '发现手机' });
       assert.strictEqual(paired.device.id, st0.station.deviceId);
       const myId = ns.loadOrCreateIdentity().deviceId;
@@ -11277,6 +11532,33 @@ test('saveToken replace：换账号不继承旧账号名', () => {
       });
       assert.strictEqual(pairedAgain.device.port, st0.station.port, '旧端口二维码应通过发现新端口完成配对');
       assert.strictEqual(pairedAgain.device.host, host);
+
+      // 跨网段发送：已配对地址不在当前任何局域网子网时，页面标记 networkCompatible=false；
+      // 跳过旧地址直连，自动发现无果后立即给出明确提示，不再等长超时重试。
+      const discovery = require('../src/nearshare-discovery');
+      const sameLan = ns.listPaired().find((d) => d.id === target0.id);
+      assert.strictEqual(sameLan.networkCompatible, true, '与当前局域网同网段的已配对设备应标记 networkCompatible');
+      const offLan = ['10.254.254.254', '192.168.254.254', '172.31.254.254'].find((ip) => !discovery.localAddressForPeer(ip));
+      assert.ok(offLan, '测试环境应能找到一个不在本机局域网子网的私有地址');
+      ns.__setTargetEndpointForTest(target0.id, offLan, 47823);
+      assert.strictEqual(ns.listPaired().find((d) => d.id === target0.id).networkCompatible, false, '跨网段已配对设备应标记 networkCompatible=false');
+      const offLanStart = Date.now();
+      await assert.rejects(
+        () => ns.sendToPaired({
+          deviceId: target0.id,
+          names: ['发现 成品.mpkg'],
+          deviceName: '发现手机',
+          host,
+          discoveryPort: 1,
+          discoveryTargets: ['127.0.0.1'],
+          discoveryTimeoutMs: 250,
+          cachedTimeoutMs: 500,
+        }),
+        (e) => e && e.statusCode === 409 && /不在同一 Wi-Fi\/热点/.test(e.message),
+        '跨网段且自动发现不到对方时应返回明确的网络不一致提示'
+      );
+      assert.ok(Date.now() - offLanStart < 2500, '跨网段发送应快速失败并提示，不应等待长超时重试');
+      ns.__setTargetEndpointForTest(target0.id, host, st0.station.port);
     } finally {
       try { ns.stopSender('清理'); } catch { /* ignore */ }
       try { ns.stopStation('清理'); } catch { /* ignore */ }
@@ -11676,7 +11958,7 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     cfg.config.OUTPUT_DIR = dir;
     try {
       const oldDate = new Date(Date.now() - 48 * 3600 * 1000);
-      const stale = ['.recv-abc123.tmp', '.mpkgtool-repair-1-2-abcdef.tmp', '成品.mpkg.tmp-123-456789-abcd1234'];
+      const stale = ['.near-' + 'a'.repeat(24) + '.part', '.recv-abc123.tmp', '.mpkgtool-repair-1-2-abcdef.tmp', '成品.mpkg.tmp-123-456789-abcd1234'];
       for (const n of stale) {
         const p = path.join(dir, n);
         fs.writeFileSync(p, 'tmp');
@@ -11684,6 +11966,8 @@ test('saveToken replace：换账号不继承旧账号名', () => {
       }
       const fresh = path.join(dir, '.recv-fresh.tmp');
       fs.writeFileSync(fresh, 'tmp');
+      const freshPart = path.join(dir, '.near-' + 'b'.repeat(24) + '.part');
+      fs.writeFileSync(freshPart, 'part');
       const normal = path.join(dir, '正常成品.mpkg');
       fs.writeFileSync(normal, 'mpkg');
       fs.utimesSync(normal, oldDate, oldDate);
@@ -11691,6 +11975,7 @@ test('saveToken replace：换账号不继承旧账号名', () => {
       assert.strictEqual(removed, stale.length);
       for (const n of stale) assert.ok(!fs.existsSync(path.join(dir, n)), `应清理 ${n}`);
       assert.ok(fs.existsSync(fresh), '新临时文件可能有任务正在写，不能删');
+      assert.ok(fs.existsSync(freshPart), '新的接收断点 part 不能删');
       assert.ok(fs.existsSync(normal), '正常成品不能删');
     } finally {
       cfg.config.OUTPUT_DIR = oldOut;
@@ -12079,6 +12364,36 @@ test('本机 ping 的 nonce HMAC：没有正确 proof 不能当成 Node 已就�
   assert.strictEqual(pingAuth.verify('', nonce, p), false, '没有 token 时不能把 HMAC 当成可信');
 });
 
+test('阶段0安全基线：明文流量仅放行本机回环，依赖门禁、SBOM 与运行时版本接口在位', () => {
+  const root = path.join(__dirname, '..');
+  const read = (p) => fs.readFileSync(path.join(root, p), 'utf8');
+  const manifest = read('android/app/src/main/AndroidManifest.xml');
+  const nsc = read('android/app/src/main/res/xml/network_security_config.xml');
+  assert.ok(!/usesCleartextTraffic\s*=\s*"true"/.test(manifest), 'Manifest 不能继续全局放行明文 HTTP');
+  assert.ok(manifest.includes('android:networkSecurityConfig="@xml/network_security_config"'), 'Manifest 要挂上网络安全配置');
+  assert.ok(/<base-config\s+cleartextTrafficPermitted="false"\s*\/>/.test(nsc), '默认必须禁止明文 HTTP');
+  assert.ok(/<domain-config\s+cleartextTrafficPermitted="true">[\s\S]*<domain[^>]*>localhost<\/domain>[\s\S]*<domain[^>]*>127\.0\.0\.1<\/domain>/.test(nsc),
+    '只允许 localhost / 127.0.0.1 的明文例外');
+  const ci = read('.github/workflows/ci.yml');
+  assert.ok(ci.includes('npm audit --omit=dev --audit-level=high'), 'npm audit 高危/严重必须阻断');
+  assert.ok(ci.includes('cargo audit --file rust/tex-cli/Cargo.lock') && ci.includes('cargo audit --file rust/decode/Cargo.lock'),
+    '两个 Rust 锁文件都要做 cargo audit');
+  assert.ok(fs.existsSync(path.join(root, '.github/dependabot.yml')), '要有 Dependabot 依赖升级配置');
+  const dependabot = read('.github/dependabot.yml');
+  for (const eco of ['npm', 'cargo', 'gradle', 'github-actions']) assert.ok(dependabot.includes(`package-ecosystem: ${eco}`), `Dependabot 要覆盖 ${eco}`);
+  const release = read('.github/workflows/release.yml');
+  assert.ok(release.includes('--strict-version'), 'Release 要严格校验仓库版本与 tag 一致');
+  assert.ok(release.includes('tools/make-sbom.js') && release.includes('we-mpkg-rs-sbom-'), 'Release 要生成并上传 SBOM');
+  const server = read('src/server.js');
+  assert.ok(server.includes("pn === '/api/version'") && server.includes('function runtimeVersionInfo'), 'Node 要提供 /api/version');
+  const settings = read('android/app/src/main/java/com/wempkg/app/ui/SettingsScreen.kt');
+  assert.ok(settings.includes('/api/version') && settings.includes('本地运行时'), '设置页要展示本机运行时版本');
+  const diag = read('android/app/src/main/java/com/wempkg/app/DiagExport.kt');
+  assert.ok(diag.includes('runtime.json') && diag.includes('/api/version'), '诊断包要带 runtime.json');
+  assert.ok(!read('README.md').includes('切换网络/设备 IP 变化后需重新扫码配对'), 'README 不能再写 IP 变化必须重新配对');
+  assert.ok(!read('RELEASING.md').includes('AGP 8.13 还不兼容 Gradle 9'), 'RELEASING 不能保留旧构建栈描述');
+});
+
 test('本机服务身份与下载登录锁：Android/Node 两侧都走 challenge-HMAC', () => {
   const root = path.join(__dirname, '..');
   const act = fs.readFileSync(path.join(root, 'android/app/src/main/java/com/wempkg/app/MainActivity.java'), 'utf8');
@@ -12112,6 +12427,18 @@ test('任务级保活：只在下载/打包/检测活跃时持前台服务与唤
     '附近分享后台待接收要走 connectedDevice 前台服务，避免占用 dataSync 6 小时额度');
   assert.ok(keep.includes('FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE') && keep.includes('optBoolean("dataSync"'),
     '保活服务要按 Node 返回的 dataSync 标记在 dataSync / connectedDevice 之间切换');
+  assert.ok(keep.includes('EXTRA_HOLD_LOCKS') && keep.includes('holdLocks') && keep.includes('optBoolean("holdLocks"'),
+    '保活服务要区分「真实传输/发现需持锁」与「仅后台待接收不持锁」');
+  assert.ok(keep.includes('nodeActive == 5') && keep.includes('ensureForegroundAndLock(TYPE_CONNECTED, false)') && keep.includes('POLL_STANDBY_MS'),
+    '已配对后台待接收应走 connectedDevice 但释放唤醒锁/组播锁，并使用待接收轮询间隔');
+  const serverSrcForNear = read('src/server.js');
+  assert.ok(serverSrcForNear.includes('const nearLocks = !!(near && near.locks)'),
+    '服务端 holdLocks 必须直接采用附近分享的限时待接收锁判定');
+  const outUi = read('android/app/src/main/java/com/wempkg/app/ui/OutputsScreen.kt');
+  assert.ok(outUi.includes('if (toolboxBusy || storageBusy) return'), '工具箱/存储弹层打开前要避开选择器拷贝/导入进行中的状态竞争');
+  assert.ok(outUi.includes('"residue"') && outUi.includes('"toolbox"'), '成品库存储清理要展示残留与工具箱产物分项');
+  assert.ok(main.includes('STATE_PENDING_REPLACE') && main.includes('onSaveInstanceState'),
+    '替换选择器 pendingReplaceEntry 要保存/恢复，避免进程被杀后丢失目标条目');
   const nearUi = read('android/app/src/main/java/com/wempkg/app/ui/NearShareScreen.kt');
   assert.ok(nearUi.includes('KeepAliveService.hold(appCtx, "near-send")') && nearUi.includes('KeepAliveService.release(lease)'),
     '发送请求全过程必须持有保活租约，避免刚点发送就锁屏被冻结');

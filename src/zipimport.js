@@ -221,6 +221,13 @@ function safeDest(root, relPath) {
   return dest;
 }
 
+/** macOS 打包附带的 __MACOSX 资源叉与 .DS_Store 不是工程文件，解包时直接跳过。 */
+function isMacMetadataEntry(relPath) {
+  const low = String(relPath || '').replace(/\\/g, '/').toLowerCase();
+  const base = low.split('/').pop() || '';
+  return /(^|\/)__macosx(\/|$)/.test(low) || base === '.ds_store';
+}
+
 /**
  * 流式解包 ZIP 到目录（逐条校验 CRC 与声明大小）。
  * @param {string} file
@@ -232,7 +239,7 @@ async function extractZip(file, destDir, opts = {}) {
   const onProgress = typeof opts.onProgress === 'function' ? opts.onProgress : () => {};
   const checkCancelled = () => { if (isCancelled()) throw cancelledError(); };
   const { entries, archiveOffset } = await readZipDirectory(file);
-  const files = entries.filter((e) => !e.isDir);
+  const files = entries.filter((e) => !e.isDir && !isMacMetadataEntry(e.path));
   if (!files.length) throw new Error('ZIP 压缩包是空的');
   let totalBytes = 0;
   for (const e of files) totalBytes += e.uncompressedSize;
@@ -341,10 +348,7 @@ async function inspectRawZip(file) {
     return { ok: false, error: e && e.message ? e.message : String(e) };
   }
   const allFiles = dir.entries.filter((e) => !e.isDir);
-  const files = stripSingleRoot(allFiles).filter((f) => {
-    const low = f.rel.toLowerCase();
-    return !low.startsWith('__macosx/') && path.basename(low) !== '.ds_store';
-  });
+  const files = stripSingleRoot(allFiles).filter((f) => !isMacMetadataEntry(f.rel));
   if (!files.length) return { ok: false, error: '原格式 zip 是空的' };
   let totalBytes = 0;
   for (const f of files) totalBytes += f.entry.uncompressedSize;

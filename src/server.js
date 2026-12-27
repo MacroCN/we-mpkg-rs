@@ -81,6 +81,51 @@ function proxyHasAuth(raw) {
   }
 }
 
+/**
+ * 当前运行时的 assets buildId：
+ *   - 安卓：NodeRunner 解包时把 `zip:<buildId>` 写在 files/.nodejs-stamp（与 nodejs-project 同级）；
+ *   - 桌面/本地：读仓库里的 android/.../nodejs-build.json，方便诊断与测试。
+ * 读不到就返回空串，不影响版本接口。
+ */
+function readBuildId() {
+  const env = String(process.env.WE_MPKG_BUILD_ID || '').trim();
+  if (env) return env.slice(0, 128);
+  try {
+    const stamp = fs.readFileSync(path.resolve(__dirname, '..', '..', '.nodejs-stamp'), 'utf8').trim();
+    if (stamp.startsWith('zip:')) return stamp.slice(4).trim();
+  } catch { /* 桌面/测试环境没有戳文件 */ }
+  try {
+    const j = JSON.parse(fs.readFileSync(path.resolve(__dirname, '..', 'android', 'app', 'src', 'main', 'assets', 'nodejs-build.json'), 'utf8'));
+    return String(j.buildId || '').trim();
+  } catch { /* 清单缺失时返回空 */ }
+  return '';
+}
+
+/** 只暴露版本/引擎摘要，不返回本机路径、探测候选等内部细节 */
+function runtimeVersionInfo() {
+  let app = '';
+  try { app = String(require('../package.json').version || ''); } catch { /* ignore */ }
+  let rust = { enabled: false, engine: 'JS', mode: '', version: '' };
+  try {
+    const info = require('./rusttex').info();
+    rust = {
+      enabled: !!info.enabled,
+      engine: info.engine || (info.enabled ? 'Rust' : 'JS'),
+      mode: info.mode || '',
+      version: info.version || '',
+    };
+  } catch { /* ignore */ }
+  return {
+    ok: true,
+    app,
+    node: process.versions.node || '',
+    napi: process.versions.napi || '',
+    openssl: process.versions.openssl || '',
+    buildId: readBuildId(),
+    rust,
+  };
+}
+
 // 回环判定统一走 guard，避免两处正则各写一份（原来 :51 带 $、:413 不带，::1 的扩展形式判断不一致）
 const isLoopbackAddress = guard.isLoopbackAddress;
 
@@ -427,6 +472,13 @@ function outputFileByName(raw, { mpkgOnly = false } = {}) {
   return { name: rawName, full };
 }
 
+/** 工具箱的提取/解包产物统一写到成品目录 toolbox/ 下，纳入存储清理；不混进成品库列表。 */
+function toolboxOutputDir() {
+  const dir = path.join(config.OUTPUT_DIR, 'toolbox');
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
 /** 工具箱的重活（解包/修复/重打包/导入）按顺序执行，避免两个大复制同时把手机 I/O 打满 */
 let toolboxChain = Promise.resolve();
 let toolboxActive = 0;
@@ -543,6 +595,10 @@ const server = http.createServer(async (req, res) => {
       }
       return json(res, 200, { ok: true });
     }
+    // 运行时版本信息：给设置页和诊断包显示 App/Node/Rust/buildId，走和其它接口一样的本机口令守卫。
+    if (pn === '/api/version' && req.method === 'GET') {
+      return json(res, 200, runtimeVersionInfo());
+    }
     // Android 保活服务轮询：只读本机状态，绝不在这里启动下载中心或做网络请求。
     // 只有真正有任务在推进（排队/下载/打包、CDN 测速、检查更新）才返回 active=true。
     if (pn === '/api/activity' && req.method === 'GET') {
@@ -551,14 +607,20 @@ const server = http.createServer(async (req, res) => {
       const activeJobs = st ? Number(st.active) || 0 : 0;
       const cdnRunning = cdnTestState.state === 'running';
       const updateChecking = activeUpdateChecks > 0;
-      let near = { sending: false, receiving: false, station: false, armed: false, active: false };
+      let near = { sending: false, receiving: false, station: false, armed: false, active: false, locks: false };
       try { near = nearShare().activeActivity(); } catch { /* 附近分享模块异常不影响保活判定 */ }
       const toolboxRunning = toolboxActive > 0;
       const dataSync = activeJobs > 0 || cdnRunning || updateChecking || toolboxRunning;
+      // near.locks 已包含真实传输/配对页发现，以及最近配对或传输后的 30 分钟限时待接收窗口。
+      const nearLocks = !!(near && near.locks);
       return json(res, 200, {
         ok: true,
         active: dataSync || near.active || toolboxRunning,
         dataSync,
+        // 限时窗口内仍由 Java 侧持唤醒锁与组播锁；窗口结束后只保持 connectedDevice 前台服务、释放两把锁。
+        holdLocks: dataSync || nearLocks,
+        nearLocks,
+        nearStandby: !!(near && near.standbyGrace),
         toolbox: toolboxRunning,
         jobs: {
           active: activeJobs,
@@ -1487,28 +1549,40 @@ const server = http.createServer(async (req, res) => {
       const deleted = [];
       const failed = [];
       const near = nearShare();
-      for (const raw of names) {
-        const rawName = String(raw);
-        const name = path.basename(rawName);
-        // 以前会静默 basename 截断 ../evil.mpkg 后继续尝试删除；含路径分隔符的项直接拒绝
-        if (name !== rawName || !name || name === '.' || name === '..' || /[\\/\0]/.test(rawName)) {
-          failed.push({ name: rawName, error: '路径不合法' }); continue;
+      const storage = require('./storage');
+      const withLock = typeof near.runWithOutputLock === 'function' ? near.runWithOutputLock : (fn) => fn();
+      // 与 createSession 共用输出锁，避免「检查活跃分享 → unlink」之间刚好开始一个新的分享会话。
+      return await withLock(async () => {
+        let activeNear = new Set();
+        try { activeNear = await storage.activeNearNames(); } catch { /* 忽略，按未分享处理 */ }
+        for (const raw of names) {
+          const rawName = String(raw);
+          const name = path.basename(rawName);
+          // 以前会静默 basename 截断 ../evil.mpkg 后继续尝试删除；含路径分隔符的项直接拒绝
+          if (name !== rawName || !name || name === '.' || name === '..' || /[\\/\0]/.test(rawName)) {
+            failed.push({ name: rawName, error: '路径不合法' }); continue;
+          }
+          const full = path.join(config.OUTPUT_DIR, name);
+          const lower = name.toLowerCase();
+          if (!lower.endsWith('.mpkg') && !lower.endsWith('.zip')) { failed.push({ name: rawName, error: '只能删除 mpkg 或 zip 成品' }); continue; }
+          if (path.dirname(path.resolve(full)) !== path.resolve(config.OUTPUT_DIR)) { failed.push({ name, error: '路径不合法' }); continue; }
+          if (activeNear.has(name)) { failed.push({ name, error: '正在附近分享中，无法删除' }); continue; }
+          try {
+            await fs.promises.unlink(full);
+            deleted.push(name);
+          } catch (e) {
+            failed.push({ name, error: e && e.code === 'ENOENT' ? '文件不存在' : (e && e.message) });
+          }
         }
-        const full = path.join(config.OUTPUT_DIR, name);
-        const lower = name.toLowerCase();
-        if (!lower.endsWith('.mpkg') && !lower.endsWith('.zip')) { failed.push({ name: rawName, error: '只能删除 mpkg 或 zip 成品' }); continue; }
-        if (path.dirname(path.resolve(full)) !== path.resolve(config.OUTPUT_DIR)) { failed.push({ name, error: '路径不合法' }); continue; }
-        try {
-          await fs.promises.unlink(full);
-          deleted.push(name);
-        } catch (e) {
-          failed.push({ name, error: e && e.code === 'ENOENT' ? '文件不存在' : (e && e.message) });
+        if (deleted.length) {
+          try { near.forgetReceived(deleted); } catch { /* 元数据清理失败不影响删除结果 */ }
+          try {
+            const oi = outputInfo();
+            for (const name of deleted) oi.forgetLocalOutput(name);
+          } catch { /* 元数据清理失败不影响删除结果 */ }
         }
-      }
-      if (deleted.length) {
-        try { near.forgetReceived(deleted); } catch { /* 元数据清理失败不影响删除结果 */ }
-      }
-      return json(res, failed.length ? 207 : 200, { ok: failed.length === 0, deleted, failed });
+        return json(res, failed.length ? 207 : 200, { ok: failed.length === 0, deleted, failed });
+      });
     }
     // ---- 成品库工具箱：预检 / 元数据 / 修复 / 提取 / 解包 / 替换重打包 / 系统导入 ----
     if (pn === '/api/outputs/inspect' && req.method === 'POST') {
@@ -1555,12 +1629,12 @@ const server = http.createServer(async (req, res) => {
       const mpkgtool = require('./mpkgtool');
       let r;
       if (body.which === 'preview' || body.which === 'video') {
-        r = await runToolboxTask(() => mpkgtool.extractMain(f.full, body.which, config.OUTPUT_DIR));
+        r = await runToolboxTask(() => mpkgtool.extractMain(f.full, body.which, toolboxOutputDir()));
       } else {
         if (typeof body.entry !== 'string' || !body.entry) return json(res, 400, { error: '缺少要提取的条目路径' });
-        r = await runToolboxTask(() => mpkgtool.extractEntry(f.full, body.entry, config.OUTPUT_DIR));
+        r = await runToolboxTask(() => mpkgtool.extractEntry(f.full, body.entry, toolboxOutputDir()));
       }
-      return json(res, 200, { ok: true, ...r, message: `已提取到成品库：${r.file}` });
+      return json(res, 200, { ok: true, ...r, message: `已提取到工具箱目录 toolbox/${r.file}（可在「清理」中清除）` });
     }
     if (pn === '/api/outputs/unpack' && req.method === 'POST') {
       ensureDirs();
@@ -1568,8 +1642,8 @@ const server = http.createServer(async (req, res) => {
       const f = outputFileByName(body.name, { mpkgOnly: true });
       if (!f) return json(res, 404, { error: 'MPKG 不存在或文件名不合法' });
       const mpkgtool = require('./mpkgtool');
-      const r = await runToolboxTask(() => mpkgtool.unpackMpkg(f.full, config.OUTPUT_DIR));
-      return json(res, 200, { ok: true, ...r, message: `已解包到成品目录下的 ${r.dir}（${r.entries} 个文件）` });
+      const r = await runToolboxTask(() => mpkgtool.unpackMpkg(f.full, toolboxOutputDir()));
+      return json(res, 200, { ok: true, ...r, message: `已解包到工具箱目录 toolbox/${r.dir}（${r.entries} 个文件，可在「清理」中清除）` });
     }
     if (pn === '/api/outputs/replace' && req.method === 'POST') {
       ensureDirs();
@@ -1886,15 +1960,10 @@ async function pruneStaleDownloads(maxAgeMs = 24 * 3600 * 1000) {
   return removed;
 }
 
-/** 成品目录里的写入临时文件命名（异常退出后才可能残留） */
+/** 成品目录里的写入临时文件命名（异常退出后才可能残留）；与 storage.js 的清理统计共用一处规则。 */
 function isStaleOutputTempName(name) {
   if (!name) return false;
-  if (name.startsWith('.recv-') && name.endsWith('.tmp')) return true;
-  if (name.startsWith('.mpkgtool-') && name.endsWith('.tmp')) return true;
-  // pack.js / zip.js / tex.js / video.js 等：<成品名>.tmp-<pid>-<时间戳>-<随机>[.mp4]
-  if (/\.tmp-\d+(?:-\d+)?-[a-z0-9]{4,20}(?:\.mp4)?$/i.test(name)) return true;
-  if (name.endsWith('.wempkg.tmp')) return true;
-  return false;
+  return require('./storage').isOutputResidueName(name);
 }
 
 /**

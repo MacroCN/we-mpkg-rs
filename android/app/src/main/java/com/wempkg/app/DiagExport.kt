@@ -53,6 +53,8 @@ object DiagExport {
 
             written += put(zos, "device.json", deviceJson(ctx))
 
+            written += put(zos, "runtime.json", redact(runtimeJson()))
+
             val settings = File(NodeRunner.projectDir(ctx), ".cache/settings.json")
             if (settings.exists() && settings.length() < MAX_FILE_BYTES) {
                 written += put(zos, "settings.json", redact(settings.readText()))
@@ -140,6 +142,7 @@ object DiagExport {
 
         内容说明
         - device.json    机型、系统版本、ABI、版本号
+        - runtime.json   Node / Rust 引擎 / assets buildId（/api/version 原样导出）
         - settings.json  应用设置（代理账号密码等已脱敏）
         - logs/          App 日志：app.log 常规日志、crash-* 崩溃现场、anr-* 主线程卡死现场、
                          perf-* 性能采样（仅诊断模式）、boot-* 启动时间线
@@ -170,6 +173,14 @@ object DiagExport {
         sb.append("  \"nodeStarted\": ").append(NodeRunner.isStarted()).append("\n")
         sb.append("}\n")
         return sb.toString()
+    }
+
+    /** 运行时版本快照：Node 还没起来或口令失效时给一个可读的占位，不影响整包导出 */
+    private fun runtimeJson(): String = try {
+        val v = kotlinx.coroutines.runBlocking { com.wempkg.app.ui.Api.get("/api/version") }
+        v.toString(2)
+    } catch (_: Throwable) {
+        "{\"error\":\"/api/version unavailable\"}\n"
     }
 
     private fun esc(s: String): String = s.replace("\\", "\\\\").replace("\"", "\\\"")

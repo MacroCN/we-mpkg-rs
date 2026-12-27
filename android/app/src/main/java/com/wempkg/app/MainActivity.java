@@ -38,6 +38,7 @@ public class MainActivity extends ComponentActivity {
     private static final int REQ_PICK_TREE = 7001;
     private static final int REQ_PICK_MPKG = 7002;
     private static final int REQ_PICK_REPLACE = 7003;
+    private static final String STATE_PENDING_REPLACE = "pending_replace_entry";
     private static final long MAX_STAGED_BYTES = 3L * 1024 * 1024 * 1024;
     private String pendingReplaceEntry = null;
     private static final String TAG = "wempkg";
@@ -63,6 +64,9 @@ public class MainActivity extends ComponentActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        if (savedInstanceState != null) {
+            pendingReplaceEntry = savedInstanceState.getString(STATE_PENDING_REPLACE);
+        }
         BootTrace.init(this);
         BootTrace.mark("onCreate 开始");
         // 图片加载器先装好：工坊预览是 GIF/动态 WebP，默认解码器会黑屏
@@ -658,6 +662,12 @@ public class MainActivity extends ComponentActivity {
         File[] kids = f.listFiles();
         if (kids != null) for (File k : kids) deleteRecursive(k);
         try { f.delete(); } catch (Exception ignored) { }
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle outState) {
+        super.onSaveInstanceState(outState);
+        if (pendingReplaceEntry != null) outState.putString(STATE_PENDING_REPLACE, pendingReplaceEntry);
     }
 
     @Override
