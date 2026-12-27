@@ -856,7 +856,8 @@ function recordSendAck(s, body) {
 function stopSender(reason, historyState) {
   const s = senderSession;
   if (!s) return { ok: true, active: false, session: null };
-  recordSendHistory(s, historyState === 'failed' ? 'failed' : 'cancelled');
+  // 内部重建监听会话（如自动发现切换到另一网段）时静默替换，不生成额外的取消记录。
+  if (historyState !== 'silent') recordSendHistory(s, historyState === 'failed' ? 'failed' : 'cancelled');
   s.stopping = true;
   if (s.timer) { clearInterval(s.timer); s.timer = null; }
   denyQueued(s, httpError(503, '分享会话已结束'));
@@ -916,8 +917,11 @@ async function createSession(opts) {
     host = list[0].address;
   }
 
-  // 新会话覆盖旧会话
-  if (senderSession) stopSender('开始新的分享会话');
+  // 新会话覆盖旧会话；内部自动发现重建会话时传 replaceSilent，避免留下虚假的取消历史记录。
+  if (senderSession) {
+    const silent = !!(opts && opts.replaceSilent);
+    stopSender(silent ? '' : '开始新的分享会话', silent ? 'silent' : undefined);
+  }
   const cert = createSelfSignedCert({ host, now: Date.now() });
   const token = crypto.randomBytes(16).toString('base64url');
   const deviceName = cleanDeviceName(opts && opts.deviceName);
@@ -1656,7 +1660,7 @@ async function pairWithQr(qr, opts) {
   let data;
   try {
     data = await pinnedJsonRequest({ host: link.host, port: link.port, fingerprint: link.fingerprint },
-      '/v1/pair', { 'X-Wempkg-Pairing': link.pairToken }, makePairBody(link.host), 8000);
+      '/v1/pair', { 'X-Wempkg-Pairing': link.pairToken }, makePairBody(link.host), 3000);
   } catch (e) {
     if (e && e.statusCode) throw mapPairError(e);
     const firstMsg = e && e.message ? e.message : String(e);
@@ -1767,7 +1771,7 @@ async function sendToPaired(opts) {
   let s = senderSession;
   if (!s) throw httpError(500, '发送服务启动失败');
   const identity = loadOrCreateIdentity();
-  const requestId = crypto.randomBytes(12).toString('base64url');
+  let requestId = crypto.randomBytes(12).toString('base64url');
   const payload = {
     v: 1,
     sender: { id: identity.deviceId, name: s.deviceName },
@@ -1800,7 +1804,7 @@ async function sendToPaired(opts) {
         console.log(`  ⚠ 已配对发送自动发现未收到应答（本机 ${localLanSummary()}），改用长超时重试缓存地址`);
         try {
           data = await pinnedJsonRequest({ host: target.host, port: target.port, fingerprint: target.fingerprint },
-            '/v1/send', { 'X-Wempkg-Pair': target.token }, payload, 8000);
+            '/v1/send', { 'X-Wempkg-Pair': target.token }, payload, sendTimeoutMs);
         } catch (e3) {
           console.log(`  ⚠ 已配对发送重试 ${target.host}:${target.port} 失败：${e3 && e3.message ? e3.message : e3}`);
           throw e3;
@@ -1812,10 +1816,19 @@ async function sendToPaired(opts) {
         if (!explicitHost) {
           const nextHost = preferredListenHost(found.host, '');
           if (nextHost && s.host !== nextHost) {
-            await createSession({ names, deviceName: opts && opts.deviceName, host: nextHost });
+            const oldHost = s.host;
+            await createSession({
+              names,
+              deviceName: opts && opts.deviceName,
+              host: nextHost,
+              replaceSilent: true,
+            });
             s = senderSession;
             if (!s) throw httpError(500, '发送服务启动失败');
+            requestId = crypto.randomBytes(12).toString('base64url');
             payload.session = { qr: s.qr };
+            payload.requestId = requestId;
+            console.log(`  📡 已切换发送服务监听地址：${oldHost} -> ${nextHost}`);
           }
         }
         const candidate = { host: found.host, port: found.port, fingerprint: target.fingerprint };

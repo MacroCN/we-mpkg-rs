@@ -10702,6 +10702,12 @@ test('saveToken replace：换账号不继承旧账号名', () => {
       assert.ok(ns.listPaired()[0].lastUsedAt > 0);
       await assert.rejects(ns.sendToPaired({ deviceId: 'missing-device-id', names: ['测试 成品.mpkg'], host: hosts[0].address }), /配对/);
 
+      // 自动发现切换网段重建发送会话时必须静默替换，不能写出一条虚假的取消历史
+      await ns.createSession({ names: ['测试 成品.mpkg'], deviceName: '测试手机', host: hosts[0].address });
+      const historyBeforeReplace = ns.listHistory().length;
+      await ns.createSession({ names: ['测试 成品.mpkg'], deviceName: '测试手机', host: hosts[0].address, replaceSilent: true });
+      assert.strictEqual(ns.listHistory().length, historyBeforeReplace, '内部重建发送会话不应生成取消历史记录');
+
       // 已验证的发送端文件：停止后内部链接立即失效
       ns.stopSender('测试结束');
       await assert.rejects(ns.probe(st.session.qr), /失败|拒绝|超时|关闭|不可达|连接/);
