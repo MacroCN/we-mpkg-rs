@@ -1,0 +1,52 @@
+name: Apply Node 24 runtime integration
+
+on:
+  push:
+    branches: [feat/node-24-runtime]
+
+permissions:
+  contents: write
+
+jobs:
+  apply:
+    if: "!contains(github.event.head_commit.message, '[node24-assets]')"
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+
+      - name: Apply patch
+        run: git apply .ci-node24.patch
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Rebuild assets
+        run: |
+          set -euo pipefail
+          P=android/app/src/main/assets/nodejs-project
+          rm -rf "$P"
+          mkdir -p "$P"
+          cp -a bin src package.json "$P/"
+          cp -a node_modules "$P/"
+          node tools/prune-node-modules.js "$P/node_modules"
+          node tools/make-assets-bundle.js
+
+      - name: Run tests
+        run: node test/run-tests.js
+
+      - name: Commit generated assets and remove temp files
+        run: |
+          set -euo pipefail
+          rm -f .ci-node24.patch .github/workflows/apply-node24.yml
+          git config user.name github-actions[bot]
+          git config user.email 41898282+github-actions[bot]@users.noreply.github.com
+          git add -A
+          git commit -m "feat: 接入 Node.js 24.24.0 Android 运行时 [node24-assets]"
+          git push origin HEAD:feat/node-24-runtime
