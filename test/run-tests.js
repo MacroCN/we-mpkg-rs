@@ -10634,10 +10634,19 @@ test('saveToken replace：换账号不继承旧账号名', () => {
       assert.strictEqual(unauthorized.statusCode, 401);
       await readJsonBody(unauthorized);
 
+      // 模拟多网卡/热点配对时写错的不可达反向地址：未鉴权请求不能回写，正确鉴权后按真实来源地址自动修复
+      ns.__setTargetEndpointForTest(target.id, '10.99.0.2', target.port);
+      const wrongStill = await callSend('wrong-token-1234567890');
+      assert.strictEqual(wrongStill.statusCode, 401);
+      await readJsonBody(wrongStill);
+      assert.strictEqual(ns.__getTargetsForTest()[0].host, '10.99.0.2', '鉴权失败的请求不能改写已配对设备地址');
+
       // 正确凭据：待接收端开始从发送端拉取，切到接收目录验证真实下载
       cfg.config.OUTPUT_DIR = out2;
       const accepted = await callSend(target.token);
       assert.strictEqual(accepted.statusCode, 200);
+      assert.strictEqual(ns.__getTargetsForTest()[0].host, hosts[0].address, '已鉴权请求应按真实来源地址自动回写反向发送地址');
+      assert.strictEqual(ns.__getTargetsForTest()[0].port, target.port, '自动回写地址不能改动配对端口');
       const acceptedBody = await readJsonBody(accepted);
       assert.strictEqual(acceptedBody.accepted, true);
       const waitDone = async (timeoutMs = 15000) => {
@@ -11034,6 +11043,16 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     assert.strictEqual(d.localAddressForPeer('172.16.200.8', peerNets), '172.16.5.9', '按子网掩码匹配 /16 网段');
     assert.strictEqual(d.localAddressForPeer('192.168.88.2', peerNets), '', '不同网段不强行绑定源地址');
     assert.strictEqual(d.localAddressForPeer('8.8.8.8', peerNets), '', '公网地址不绑定局域网源地址');
+
+    // 双向配对时公布的本机监听地址必须与当前对端同网段；收到已鉴权请求时用真实来源地址自动回写
+    const ns = require('../src/nearshare');
+    assert.strictEqual(ns.__preferredListenHostForTest('192.168.43.77', '10.20.30.40', peerNets), '192.168.43.1', '对端在热点网段时应公布热点接口地址');
+    assert.strictEqual(ns.__preferredListenHostForTest('10.20.30.99', '192.168.43.1', peerNets), '10.20.30.40', '对端在 Wi-Fi 网段时应公布 Wi-Fi 接口地址');
+    assert.strictEqual(ns.__preferredListenHostForTest('192.168.88.2', '10.20.30.40', peerNets), '10.20.30.40', '无同网段接口时回退原监听地址');
+    assert.strictEqual(ns.__reachablePeerAddressForTest('192.168.43.77', peerNets), '192.168.43.77', '同网段真实来源地址可作为可达反向地址');
+    assert.strictEqual(ns.__reachablePeerAddressForTest('::ffff:10.20.30.99', peerNets), '10.20.30.99', 'IPv4-mapped 来源地址应归一化');
+    assert.strictEqual(ns.__reachablePeerAddressForTest('192.168.88.2', peerNets), '', '不同网段来源地址不用于回写');
+    assert.strictEqual(ns.__reachablePeerAddressForTest('127.0.0.1', peerNets), '', '回环地址不用于回写');
   });
 
   test('附近分享：Android 组播锁权限与释放路径', () => {

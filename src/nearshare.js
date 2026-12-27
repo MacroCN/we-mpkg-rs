@@ -1082,6 +1082,31 @@ function normalizeRemoteIp(addr) {
   return s.startsWith('::ffff:') ? s.slice(7) : s;
 }
 
+/**
+ * 若远端地址与某个本机受管局域网接口处于同一子网，返回该远端 IPv4；否则返回空串。
+ * 用于把「实际连上来的来源地址」当作对端一定可达的地址，修复多网卡/热点场景下的单向不可达。
+ * @param {string} remoteAddr
+ * @returns {string}
+ */
+function reachablePeerAddress(remoteAddr, interfaces) {
+  const ip = normalizeRemoteIp(remoteAddr);
+  if (!isPrivateIPv4(ip)) return '';
+  try { return discovery.localAddressForPeer(ip, interfaces) ? ip : ''; } catch { return ''; }
+}
+
+/**
+ * 选择根据对端地址可达的本机监听地址：优先与对端同网段的本机接口，找不到时回退默认地址。
+ * @param {string} peerHost
+ * @param {string} fallback
+ * @param {any} [interfaces]
+ * @returns {string}
+ */
+function preferredListenHost(peerHost, fallback, interfaces) {
+  let host = '';
+  try { host = discovery.localAddressForPeer(peerHost, interfaces); } catch { host = ''; }
+  return host || String(fallback || '').trim();
+}
+
 // ---------------- 配对服务（待接收端）与发送到已配对设备 ----------------
 
 function readReqJson(req, maxBytes) {
@@ -1402,6 +1427,7 @@ function handleStationRequest(s, req, res) {
     // 服务绑定 0.0.0.0 后可被任意本机局域网 IP 访问：只接受当前 Wi-Fi/热点/有线网卡地址，
     // Host 必须等于本次连接实际命中的本机 IP + 监听端口，避免 DNS rebinding / 蜂窝侧暴露。
     const localAddr = String((req.socket && req.socket.localAddress) || '').replace(/^::ffff:/i, '');
+    const peerLanIp = reachablePeerAddress(req.socket && req.socket.remoteAddress);
     const allowedLocal = isPrivateIPv4(localAddr) && listLanAddresses().some((x) => x.address === localAddr);
     const expectedHost = `${localAddr}:${s.port}`;
     if (!allowedLocal || String(req.headers.host || '').trim().toLowerCase() !== expectedHost.toLowerCase()) {
@@ -1450,7 +1476,9 @@ function handleStationRequest(s, req, res) {
           upsertTarget({
             id: devId,
             name,
-            host: listen.host,
+            // 以配对请求的真实来源地址为准：扫码方可能同时开着 Wi-Fi 与热点，
+            // 自报的 listen.host 不一定是能从这里访问到的那个网段，而来源地址一定可达。
+            host: peerLanIp || listen.host,
             port: listen.port,
             fingerprint: listen.fingerprint,
             token: reverseToken,
@@ -1488,6 +1516,16 @@ function handleStationRequest(s, req, res) {
       }
       // 旧版 trusted 记录在首次成功鉴权时补齐 discoveryKey，之后无需重新配对即可参与自动发现。
       learnTrustedDiscoveryKey(senderId, got);
+      console.log(`  📡 收到发送请求：${cleanDeviceName(sender.name)}（来源 ${peerLanIp || normalizeRemoteIp(req.socket && req.socket.remoteAddress) || '未知'}）`);
+      // 对方这次从哪个局域网地址连上来，哪个地址就一定可达；用最近一次真实来源地址自动纠正
+      // 反向发送目标，修复多网卡/「Wi-Fi + 热点」场景下配对时写进来的不可达地址（无需重新配对）。
+      if (peerLanIp) {
+        const knownTarget = loadTargets().find((t) => t.id === senderId);
+        if (knownTarget && knownTarget.host !== peerLanIp) {
+          const healed = updateTargetEndpoint(senderId, peerLanIp, knownTarget.port);
+          if (healed) console.log(`  📡 已自动更新已配对设备地址：${healed.name} ${knownTarget.host} -> ${peerLanIp}`);
+        }
+      }
       const requestId = body.requestId == null ? '' : String(body.requestId).trim();
       if (requestId && !/^[A-Za-z0-9_-]{8,64}$/.test(requestId)) return fail(400, '请求标识无效');
       const dedupeKey = requestId ? `${senderId}:${requestId}` : '';
@@ -1600,19 +1638,25 @@ async function pairWithQr(qr, opts) {
     try { await startStation({ deviceName: localName, discoveryPort: opts && opts.discoveryPort }); } catch { /* 单向配对兜底 */ }
   }
   if (station) refreshStationHost(station);
-  const listen = station ? {
-    host: station.host,
-    port: station.port,
-    fingerprint: station.fingerprint,
-  } : null;
-  const body = { v: 1, device: { id: identity.deviceId, name: localName } };
-  if (listen) body.listen = listen;
+  // 把本机监听信息告诉对方时，优先填与当前对端同网段的地址；否则在「Wi-Fi + 热点」等多网卡
+  // 场景下可能把另一个网段的地址写给对方，造成扫码方 → 展示方可用、反向却超时。
+  const makePairBody = (peerHost) => {
+    const body = { v: 1, device: { id: identity.deviceId, name: localName } };
+    if (station) {
+      body.listen = {
+        host: preferredListenHost(peerHost, station.host),
+        port: station.port,
+        fingerprint: station.fingerprint,
+      };
+    }
+    return body;
+  };
   let resolvedHost = link.host;
   let resolvedPort = link.port;
   let data;
   try {
     data = await pinnedJsonRequest({ host: link.host, port: link.port, fingerprint: link.fingerprint },
-      '/v1/pair', { 'X-Wempkg-Pairing': link.pairToken }, body, 8000);
+      '/v1/pair', { 'X-Wempkg-Pairing': link.pairToken }, makePairBody(link.host), 8000);
   } catch (e) {
     if (e && e.statusCode) throw mapPairError(e);
     const firstMsg = e && e.message ? e.message : String(e);
@@ -1632,7 +1676,7 @@ async function pairWithQr(qr, opts) {
     try {
       // 发现应答已通过 HMAC 认证；即使地址相同也重试一次，覆盖首次请求偶发超时
       data = await pinnedJsonRequest({ host: found.host, port: found.port, fingerprint: link.fingerprint },
-        '/v1/pair', { 'X-Wempkg-Pairing': link.pairToken }, body, 8000);
+        '/v1/pair', { 'X-Wempkg-Pairing': link.pairToken }, makePairBody(found.host), 8000);
       resolvedHost = found.host;
       resolvedPort = found.port;
     } catch (e2) {
@@ -1712,8 +1756,15 @@ async function sendToPaired(opts) {
   const target = loadTargets().find((t) => t.id === deviceId);
   if (!target) throw httpError(404, '请先完成设备配对');
   const names = Array.isArray(opts && opts.names) ? opts.names : [];
-  await createSession({ names, deviceName: opts && opts.deviceName, host: opts && opts.host });
-  const s = senderSession;
+  // 临时文件服务对外公布的地址要落在与目标设备同一网段：发送端同时有 Wi-Fi/热点/双 WLAN 时，
+  // 只按网卡名取第一个地址会把不可达网段写进分享二维码，接收端拉清单会卡到发送端超时。
+  const list = listLanAddresses();
+  const fallbackHost = list.length ? list[0].address : '';
+  const explicitHost = String(opts && opts.host || '').trim();
+  const sessionHost = explicitHost || preferredListenHost(target.host, fallbackHost);
+  if (!sessionHost) throw httpError(400, '没有找到局域网地址，请先连接 Wi-Fi 或开启热点');
+  await createSession({ names, deviceName: opts && opts.deviceName, host: sessionHost });
+  let s = senderSession;
   if (!s) throw httpError(500, '发送服务启动失败');
   const identity = loadOrCreateIdentity();
   const requestId = crypto.randomBytes(12).toString('base64url');
@@ -1728,24 +1779,56 @@ async function sendToPaired(opts) {
   let data;
   try {
     const cachedTimeoutMs = Number(opts && opts.cachedTimeoutMs) > 0 ? Number(opts.cachedTimeoutMs) : 1500;
+    // 接收端收到 /v1/send 后会先向本机临时文件服务拉清单（probeRemote 最多等 12 秒），
+    // 发送端等待 /v1/send 响应的超时必须大于它，否则接收端还在拉清单，发送端就先超时停掉会话。
+    const sendTimeoutMs = Math.max(15000, cachedTimeoutMs + 1000);
     try {
-      // 先短超时尝试最近一次已知地址，避免旧 IP 卡满 8 秒
+      // 先短超时尝试最近一次已知地址，避免旧 IP 卡满 15 秒
       data = await pinnedJsonRequest(target, '/v1/send', { 'X-Wempkg-Pair': target.token }, payload, cachedTimeoutMs);
     } catch (e1) {
       // 收到对方 HTTP 响应（含 403 配对失效 / 4xx / 5xx）不重试发现；只有连接、超时、指纹等地址层失败才自动寻找新地址
       if (e1 && e1.statusCode) throw e1;
+      const firstMsg = e1 && e1.message ? e1.message : String(e1);
+      console.log(`  📡 已配对发送直连 ${target.host}:${target.port} 失败：${firstMsg}；尝试自动发现（本机 ${localLanSummary()}）`);
       const found = await discoverPeerEndpoint({
         id: target.id,
         fingerprint: target.fingerprint,
         token: target.token,
         mode: 'peer',
       }, identity, opts);
-      if (!found) throw e1;
-      const candidate = { host: found.host, port: found.port, fingerprint: target.fingerprint };
-      // 发现应答已通过 HMAC 认证；地址相同也重试一次（同 requestId 幂等），覆盖首次短超时
-      data = await pinnedJsonRequest(candidate, '/v1/send', { 'X-Wempkg-Pair': target.token }, payload, 8000);
-      finalHost = found.host;
-      finalPort = found.port;
+      if (!found) {
+        console.log(`  ⚠ 已配对发送自动发现未收到应答（本机 ${localLanSummary()}），改用长超时重试缓存地址`);
+        try {
+          data = await pinnedJsonRequest({ host: target.host, port: target.port, fingerprint: target.fingerprint },
+            '/v1/send', { 'X-Wempkg-Pair': target.token }, payload, 8000);
+        } catch (e3) {
+          console.log(`  ⚠ 已配对发送重试 ${target.host}:${target.port} 失败：${e3 && e3.message ? e3.message : e3}`);
+          throw e3;
+        }
+      } else {
+        console.log(`  📡 已配对发送自动发现地址：${found.host}:${found.port}`);
+        // 自动发现到了另一个网段的地址时，本机临时文件服务公布地址也要切到对应网卡，
+        // 否则接收端虽然收到发送请求，却会去原二维码里不可达的地址拉清单而超时。
+        if (!explicitHost) {
+          const nextHost = preferredListenHost(found.host, '');
+          if (nextHost && s.host !== nextHost) {
+            await createSession({ names, deviceName: opts && opts.deviceName, host: nextHost });
+            s = senderSession;
+            if (!s) throw httpError(500, '发送服务启动失败');
+            payload.session = { qr: s.qr };
+          }
+        }
+        const candidate = { host: found.host, port: found.port, fingerprint: target.fingerprint };
+        // 发现应答已通过 HMAC 认证；地址相同也重试一次（同 requestId 幂等），覆盖首次短超时
+        try {
+          data = await pinnedJsonRequest(candidate, '/v1/send', { 'X-Wempkg-Pair': target.token }, payload, sendTimeoutMs);
+        } catch (e2) {
+          console.log(`  ⚠ 已配对发送重试 ${found.host}:${found.port} 失败：${e2 && e2.message ? e2.message : e2}`);
+          throw e2;
+        }
+        finalHost = found.host;
+        finalPort = found.port;
+      }
     }
   } catch (e) {
     stopSender('发送给已配对设备失败', 'failed');
@@ -2568,4 +2651,6 @@ module.exports = {
   __getTargetsForTest: () => loadTargets(),
   __getStationForTest: () => station,
   __setTargetEndpointForTest: (id, host, port) => updateTargetEndpoint(id, host, port, {}),
+  __preferredListenHostForTest: (peerHost, fallback, interfaces) => preferredListenHost(peerHost, fallback, interfaces),
+  __reachablePeerAddressForTest: (remoteAddr, interfaces) => reachablePeerAddress(remoteAddr, interfaces),
 };
