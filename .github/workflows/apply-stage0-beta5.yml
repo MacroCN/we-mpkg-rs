@@ -33,11 +33,20 @@ jobs:
       - name: Verify
         run: |
           set -e
-          node tools/check-release-tag.js v3.4.5-beta.5 --strict-version
-          npm ci
-          npm run typecheck
-          npm test
-          node tools/make-sbom.js /tmp/sbom.cdx.json 3.4.5-beta.5
+          step() {
+            echo "== $*"
+            if ! "$@" > /tmp/step.out 2>&1; then
+              tail -30 /tmp/step.out || true
+              while IFS= read -r line; do echo "::error::$line"; done < <(tail -15 /tmp/step.out)
+              exit 1
+            fi
+            tail -10 /tmp/step.out
+          }
+          step node tools/check-release-tag.js v3.4.5-beta.5 --strict-version
+          step npm ci
+          step npm run typecheck
+          step npm test
+          step node tools/make-sbom.js /tmp/sbom.cdx.json 3.4.5-beta.5
 
       - name: Commit and push
         run: |
