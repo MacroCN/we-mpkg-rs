@@ -7656,11 +7656,17 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     fs.writeFileSync(oldPackTmp, 'pack-tmp'); fs.utimesSync(oldPackTmp, oldSec, oldSec);
     const oldRecvTmp = path.join(out, '.recv-abcdef123456.tmp');
     fs.writeFileSync(oldRecvTmp, 'recv-tmp'); fs.utimesSync(oldRecvTmp, oldSec, oldSec);
-    fs.mkdirSync(path.join(out, 'toolbox'), { recursive: true });
-    fs.writeFileSync(path.join(out, 'toolbox', 'preview.png'), 'toolbox-preview');
+    const toolboxDir = path.join(out, 'toolbox');
+    fs.mkdirSync(toolboxDir, { recursive: true });
+    fs.writeFileSync(path.join(toolboxDir, 'preview.png'), 'toolbox-preview');
+    fs.utimesSync(toolboxDir, oldSec, oldSec);
     const legacyUnpack = path.join(out, 'legacy_解包');
     fs.mkdirSync(legacyUnpack, { recursive: true });
     fs.writeFileSync(path.join(legacyUnpack, 'scene.json'), '{}');
+    fs.utimesSync(legacyUnpack, oldSec, oldSec);
+    const freshUnpack = path.join(out, 'fresh_解包');
+    fs.mkdirSync(freshUnpack, { recursive: true });
+    fs.writeFileSync(path.join(freshUnpack, 'preview.png'), 'fresh-toolbox');
     const nearMod = require('../src/nearshare');
     nearMod.__setReceiverTaskForTest({ state: 'paused', files: [{ sha256: activePartSha, status: 'paused' }] });
     // 本机导入：孤儿源包/解包目录应被清掉；被失败任务引用（待重试）与刚写入的要保留
@@ -7729,14 +7735,18 @@ test('saveToken replace：换账号不继承旧账号名', () => {
       assert.ok(!fs.existsSync(oldToolTmp), '工具箱临时文件应清掉');
       assert.ok(!fs.existsSync(oldPackTmp), '打包输出临时文件应清掉');
       assert.ok(!fs.existsSync(oldRecvTmp), '接收临时文件应清掉');
-      assert.ok(!fs.existsSync(path.join(out, 'toolbox')), '工具箱提取/解包目录应清掉');
+      assert.ok(!fs.existsSync(toolboxDir), '超过 30 分钟的工具箱目录应清掉');
       assert.ok(!fs.existsSync(legacyUnpack), '旧版 _解包 目录应清掉');
+      assert.ok(fs.existsSync(freshUnpack), '刚生成/刚改动的工具箱产物受 30 分钟保护，不能被缓存清理立刻删掉');
       assert.ok(fs.existsSync(freshPart), '刚写入的临时残留受 30 分钟活跃保护');
       assert.ok(fs.existsSync(activePart), '接收任务仍可续传的断点 part 必须保留');
       assert.ok(fs.existsSync(path.join(out, 'a.mpkg')), '清理缓存不能误删正式成品');
       assert.ok(fs.existsSync(refPkg), '失败待重试任务引用的源包必须保留');
       assert.ok(fs.existsSync(refJobDir), '失败待重试任务引用的解包目录必须保留');
       assert.ok(fs.existsSync(freshOrphanPkg), '刚写入的本机导入源包受 30 分钟活跃保护');
+      const serverSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'server.js'), 'utf8');
+      assert.ok(serverSrc.includes("require('./storage').isOutputResidueName"),
+        '启动清理与存储清理必须共用同一份临时残留判定，不能各维护一套正则');
     } finally {
       try { require('../src/nearshare').__setReceiverTaskForTest(null); } catch { /* ignore */ }
       cfgMod.config.OUTPUT_DIR = saved.O; cfgMod.config.CACHE_DIR = saved.C; cfgMod.config.LOG_DIR = saved.L;
@@ -7853,6 +7863,7 @@ test('saveToken replace：换账号不继承旧账号名', () => {
         assert.strictEqual(typeof j.dataSync, 'boolean');
         assert.strictEqual(typeof j.holdLocks, 'boolean');
         assert.strictEqual(typeof j.nearLocks, 'boolean');
+        assert.strictEqual(typeof j.nearStandby, 'boolean');
       });
 
       await testAsync('HTTP：autoResumeHub 走 warmHub 拉起下载中心（安卓恢复中断任务）', async () => {
@@ -10754,7 +10765,17 @@ test('saveToken replace：换账号不继承旧账号名', () => {
       assert.ok(ns.stationSnapshot().station.pairExpiresAt > Date.now(), '配对二维码应带过期时间');
       assert.strictEqual(ns.activeActivity().armed, true);
       assert.strictEqual(ns.activeActivity().active, true, '存在已授权发送端时后台待接收必须计入保活活跃');
-      assert.strictEqual(ns.activeActivity().locks, false, '仅已配对后台待接收不能要求持唤醒锁/组播锁');
+      assert.strictEqual(ns.activeActivity().standbyGrace, true, '刚配对后的限时待接收窗口应生效');
+      assert.strictEqual(ns.activeActivity().locks, true, '刚配对后的 30 分钟限时窗口内要持唤醒锁，避免息屏漏接');
+      const realDateNow = Date.now;
+      try {
+        Date.now = () => realDateNow() + 31 * 60 * 1000;
+        assert.strictEqual(ns.activeActivity().standbyGrace, false, '限时窗口结束后不再保活等待');
+        assert.strictEqual(ns.activeActivity().locks, false, '窗口结束后只保留 connectedDevice 前台服务、释放唤醒锁/组播锁');
+        assert.strictEqual(ns.activeActivity().active, true, '窗口结束后仍保持后台待接收状态');
+      } finally {
+        Date.now = realDateNow;
+      }
 
       // 发送端临时文件服务（内部传输链接）仍校验指纹与令牌
       const st = await ns.createSession({ names: ['测试 成品.mpkg', '离线 网页.zip'], deviceName: '测试手机', host: hosts[0].address });
@@ -10864,6 +10885,18 @@ test('saveToken replace：换账号不继承旧账号名', () => {
       ns.stopSender('测试结束');
       await assert.rejects(ns.probe(st.session.qr), /失败|拒绝|超时|关闭|不可达|连接/);
       assert.strictEqual(ns.senderSnapshot().active, false);
+      assert.strictEqual(ns.activeActivity().locks, true, '传输结束后仍在 30 分钟限时待接收窗口内');
+
+      // 删除成品与创建分享会话共用输出锁，必须串行执行
+      const lockOrder = [];
+      const lockA = ns.runWithOutputLock(async () => {
+        lockOrder.push('a-start');
+        await new Promise((r) => setTimeout(r, 20));
+        lockOrder.push('a-end');
+      });
+      const lockB = ns.runWithOutputLock(async () => { lockOrder.push('b-start'); });
+      await Promise.all([lockA, lockB]);
+      assert.deepStrictEqual(lockOrder, ['a-start', 'a-end', 'b-start'], '输出锁必须让会话创建/删除串行执行');
 
       // 移除已配对设备：同时撤销待接收端对自己的信任
       await ns.removePaired(st0.station.deviceId);
@@ -10871,6 +10904,7 @@ test('saveToken replace：换账号不继承旧账号名', () => {
       assert.strictEqual(ns.stationSnapshot().station.paired.length, 0);
       assert.strictEqual(ns.activeActivity().armed, false);
       assert.strictEqual(ns.activeActivity().active, false, '移除全部已授权发送端后应释放后台待接收保活');
+      assert.strictEqual(ns.activeActivity().locks, false, '移除全部已配对设备后不能继续持锁');
       await assert.rejects(ns.removePaired(st0.station.deviceId), (e) => e.statusCode === 404);
 
       // 传输记录：接收/发送都落库，供成品库展示；清空后为空
@@ -12297,6 +12331,9 @@ test('任务级保活：只在下载/打包/检测活跃时持前台服务与唤
     '保活服务要区分「真实传输/发现需持锁」与「仅后台待接收不持锁」');
   assert.ok(keep.includes('nodeActive == 5') && keep.includes('ensureForegroundAndLock(TYPE_CONNECTED, false)') && keep.includes('POLL_STANDBY_MS'),
     '已配对后台待接收应走 connectedDevice 但释放唤醒锁/组播锁，并使用待接收轮询间隔');
+  const serverSrcForNear = read('src/server.js');
+  assert.ok(serverSrcForNear.includes('const nearLocks = !!(near && near.locks)'),
+    '服务端 holdLocks 必须直接采用附近分享的限时待接收锁判定');
   const outUi = read('android/app/src/main/java/com/wempkg/app/ui/OutputsScreen.kt');
   assert.ok(outUi.includes('if (toolboxBusy || storageBusy) return'), '工具箱/存储弹层打开前要避开选择器拷贝/导入进行中的状态竞争');
   assert.ok(outUi.includes('"residue"') && outUi.includes('"toolbox"'), '成品库存储清理要展示残留与工具箱产物分项');

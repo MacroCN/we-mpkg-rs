@@ -562,14 +562,16 @@ const server = http.createServer(async (req, res) => {
       try { near = nearShare().activeActivity(); } catch { /* 附近分享模块异常不影响保活判定 */ }
       const toolboxRunning = toolboxActive > 0;
       const dataSync = activeJobs > 0 || cdnRunning || updateChecking || toolboxRunning;
-      const nearLocks = !!(near.sending || near.receiving || near.pairingUi);
+      // near.locks 已包含真实传输/配对页发现，以及最近配对或传输后的 30 分钟限时待接收窗口。
+      const nearLocks = !!(near && near.locks);
       return json(res, 200, {
         ok: true,
         active: dataSync || near.active || toolboxRunning,
         dataSync,
-        // 只有真实传输/配对页发现才需要 Java 侧持唤醒锁与组播锁；仅已配对后台待接收只保持 connectedDevice 前台服务。
+        // 限时窗口内仍由 Java 侧持唤醒锁与组播锁；窗口结束后只保持 connectedDevice 前台服务、释放两把锁。
         holdLocks: dataSync || nearLocks,
         nearLocks,
+        nearStandby: !!(near && near.standbyGrace),
         toolbox: toolboxRunning,
         jobs: {
           active: activeJobs,
@@ -1499,35 +1501,39 @@ const server = http.createServer(async (req, res) => {
       const failed = [];
       const near = nearShare();
       const storage = require('./storage');
-      let activeNear = new Set();
-      try { activeNear = await storage.activeNearNames(); } catch { /* 忽略，按未分享处理 */ }
-      for (const raw of names) {
-        const rawName = String(raw);
-        const name = path.basename(rawName);
-        // 以前会静默 basename 截断 ../evil.mpkg 后继续尝试删除；含路径分隔符的项直接拒绝
-        if (name !== rawName || !name || name === '.' || name === '..' || /[\\/\0]/.test(rawName)) {
-          failed.push({ name: rawName, error: '路径不合法' }); continue;
+      const withLock = typeof near.runWithOutputLock === 'function' ? near.runWithOutputLock : (fn) => fn();
+      // 与 createSession 共用输出锁，避免「检查活跃分享 → unlink」之间刚好开始一个新的分享会话。
+      return await withLock(async () => {
+        let activeNear = new Set();
+        try { activeNear = await storage.activeNearNames(); } catch { /* 忽略，按未分享处理 */ }
+        for (const raw of names) {
+          const rawName = String(raw);
+          const name = path.basename(rawName);
+          // 以前会静默 basename 截断 ../evil.mpkg 后继续尝试删除；含路径分隔符的项直接拒绝
+          if (name !== rawName || !name || name === '.' || name === '..' || /[\\/\0]/.test(rawName)) {
+            failed.push({ name: rawName, error: '路径不合法' }); continue;
+          }
+          const full = path.join(config.OUTPUT_DIR, name);
+          const lower = name.toLowerCase();
+          if (!lower.endsWith('.mpkg') && !lower.endsWith('.zip')) { failed.push({ name: rawName, error: '只能删除 mpkg 或 zip 成品' }); continue; }
+          if (path.dirname(path.resolve(full)) !== path.resolve(config.OUTPUT_DIR)) { failed.push({ name, error: '路径不合法' }); continue; }
+          if (activeNear.has(name)) { failed.push({ name, error: '正在附近分享中，无法删除' }); continue; }
+          try {
+            await fs.promises.unlink(full);
+            deleted.push(name);
+          } catch (e) {
+            failed.push({ name, error: e && e.code === 'ENOENT' ? '文件不存在' : (e && e.message) });
+          }
         }
-        const full = path.join(config.OUTPUT_DIR, name);
-        const lower = name.toLowerCase();
-        if (!lower.endsWith('.mpkg') && !lower.endsWith('.zip')) { failed.push({ name: rawName, error: '只能删除 mpkg 或 zip 成品' }); continue; }
-        if (path.dirname(path.resolve(full)) !== path.resolve(config.OUTPUT_DIR)) { failed.push({ name, error: '路径不合法' }); continue; }
-        if (activeNear.has(name)) { failed.push({ name, error: '正在附近分享中，无法删除' }); continue; }
-        try {
-          await fs.promises.unlink(full);
-          deleted.push(name);
-        } catch (e) {
-          failed.push({ name, error: e && e.code === 'ENOENT' ? '文件不存在' : (e && e.message) });
+        if (deleted.length) {
+          try { near.forgetReceived(deleted); } catch { /* 元数据清理失败不影响删除结果 */ }
+          try {
+            const oi = outputInfo();
+            for (const name of deleted) oi.forgetLocalOutput(name);
+          } catch { /* 元数据清理失败不影响删除结果 */ }
         }
-      }
-      if (deleted.length) {
-        try { near.forgetReceived(deleted); } catch { /* 元数据清理失败不影响删除结果 */ }
-        try {
-          const oi = outputInfo();
-          for (const name of deleted) oi.forgetLocalOutput(name);
-        } catch { /* 元数据清理失败不影响删除结果 */ }
-      }
-      return json(res, failed.length ? 207 : 200, { ok: failed.length === 0, deleted, failed });
+        return json(res, failed.length ? 207 : 200, { ok: failed.length === 0, deleted, failed });
+      });
     }
     // ---- 成品库工具箱：预检 / 元数据 / 修复 / 提取 / 解包 / 替换重打包 / 系统导入 ----
     if (pn === '/api/outputs/inspect' && req.method === 'POST') {
@@ -1905,16 +1911,10 @@ async function pruneStaleDownloads(maxAgeMs = 24 * 3600 * 1000) {
   return removed;
 }
 
-/** 成品目录里的写入临时文件命名（异常退出后才可能残留） */
+/** 成品目录里的写入临时文件命名（异常退出后才可能残留）；与 storage.js 的清理统计共用一处规则。 */
 function isStaleOutputTempName(name) {
   if (!name) return false;
-  if (/^\.near-[0-9a-f]{24}\.part$/i.test(name)) return true;
-  if (name.startsWith('.recv-') && name.endsWith('.tmp')) return true;
-  if (name.startsWith('.mpkgtool-') && name.endsWith('.tmp')) return true;
-  // pack.js / zip.js / tex.js / video.js 等：<成品名>.tmp-<pid>-<时间戳>-<随机>[.mp4]
-  if (/\.tmp-\d+(?:-\d+)?-[a-z0-9]{4,20}(?:\.mp4)?$/i.test(name)) return true;
-  if (name.endsWith('.wempkg.tmp')) return true;
-  return false;
+  return require('./storage').isOutputResidueName(name);
 }
 
 /**

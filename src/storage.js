@@ -115,9 +115,11 @@ async function scanOutputResidues() {
 }
 
 /** 清理成品目录临时残留（30 分钟活跃保护 + 保护接收任务仍可续传的 .part）与工具箱产物 */
+const OUTPUT_RESIDUE_PROTECT_MS = 30 * 60 * 1000;
+
 async function cleanOutputResidues() {
   const scan = await scanOutputResidues();
-  const protectMs = 30 * 60 * 1000;
+  const protectMs = OUTPUT_RESIDUE_PROTECT_MS;
   const now = Date.now();
   let activeParts = new Set();
   try {
@@ -138,6 +140,8 @@ async function cleanOutputResidues() {
     }
   }
   for (const d of scan.toolboxDirs) {
+    // 与普通残留同样保留 30 分钟活跃保护：刚提取/解包出来的工具箱产物不能被缓存清理立刻删掉。
+    if (now - d.mtime < protectMs) continue;
     try {
       await fsp.rm(d.full, { recursive: true, force: true });
       removed++;
@@ -393,31 +397,34 @@ async function cleanLocalImportCache() {
 
 async function deleteOutputNames(names, opts = {}) {
   const near = require('./nearshare');
-  const active = await activeNearNames();
-  const deleted = [];
-  const failed = [];
-  for (const raw of names) {
-    const name = String(raw);
-    const full = safeChild(config.OUTPUT_DIR, name);
-    if (!full || !isOutputName(name)) { failed.push({ name, error: '路径不合法' }); continue; }
-    if (active.has(name)) { failed.push({ name, error: '正在附近分享中，无法删除' }); continue; }
-    try {
-      const st = await fsp.stat(full);
-      if (opts.cutoff && st.mtimeMs >= opts.cutoff) { failed.push({ name, error: '文件不够旧，已跳过' }); continue; }
-      await fsp.unlink(full);
-      deleted.push(name);
-    } catch (e) {
-      failed.push({ name, error: e && e.code === 'ENOENT' ? '文件不存在' : (e && e.message) });
+  const withLock = typeof near.runWithOutputLock === 'function' ? near.runWithOutputLock : (fn) => fn();
+  return withLock(async () => {
+    const active = await activeNearNames();
+    const deleted = [];
+    const failed = [];
+    for (const raw of names) {
+      const name = String(raw);
+      const full = safeChild(config.OUTPUT_DIR, name);
+      if (!full || !isOutputName(name)) { failed.push({ name, error: '路径不合法' }); continue; }
+      if (active.has(name)) { failed.push({ name, error: '正在附近分享中，无法删除' }); continue; }
+      try {
+        const st = await fsp.stat(full);
+        if (opts.cutoff && st.mtimeMs >= opts.cutoff) { failed.push({ name, error: '文件不够旧，已跳过' }); continue; }
+        await fsp.unlink(full);
+        deleted.push(name);
+      } catch (e) {
+        failed.push({ name, error: e && e.code === 'ENOENT' ? '文件不存在' : (e && e.message) });
+      }
     }
-  }
-  if (deleted.length) {
-    try { near.forgetReceived(deleted); } catch { /* ignore */ }
-    try {
-      const oi = require('./outputinfo');
-      for (const name of deleted) oi.forgetLocalOutput(name);
-    } catch { /* ignore */ }
-  }
-  return { deleted, failed };
+    if (deleted.length) {
+      try { near.forgetReceived(deleted); } catch { /* ignore */ }
+      try {
+        const oi = require('./outputinfo');
+        for (const name of deleted) oi.forgetLocalOutput(name);
+      } catch { /* ignore */ }
+    }
+    return { deleted, failed };
+  });
 }
 
 /**

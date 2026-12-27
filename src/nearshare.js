@@ -34,6 +34,14 @@ const SESSION_IDLE_MS = 10 * 60 * 1000;
 const SESSION_MAX_MS = 2 * 60 * 60 * 1000;
 // 配对二维码里的 pairing token 有效期：展示后 10 分钟内可扫，配对成功或重新打开配对页即轮换
 const PAIR_TOKEN_TTL_MS = 10 * 60 * 1000;
+// 已配对后台待接收的限时保活窗口：最近配对/传输/鉴权请求后的 30 分钟内仍持唤醒锁，
+// 超时后释放，兼顾息屏可被对方连接与不被无限耗电。
+const STANDBY_LOCK_MS = 30 * 60 * 1000;
+let lastNearActivityAt = 0;
+
+function touchNearActivity(now = Date.now()) {
+  lastNearActivityAt = now;
+}
 
 function httpError(statusCode, message, code) {
   const e = new Error(message);
@@ -392,6 +400,7 @@ function addTrusted(device, token) {
     pairedAt: Date.now(),
   });
   saveTrusted(list);
+  touchNearActivity();
 }
 
 function checkTrusted(deviceId, token) {
@@ -794,6 +803,7 @@ function startSessionExpiryTimer(s) {
 
 function recordSendHistory(s, stateOverride) {
   if (!s || s.historyRecorded) return;
+  touchNearActivity();
   s.historyRecorded = true;
   const doneById = new Map();
   for (const r of s.recentCompleted || []) {
@@ -884,8 +894,18 @@ function stopSender(reason, historyState) {
     if (typeof s.server.closeAllConnections === 'function') s.server.closeAllConnections();
   } catch { /* ignore */ }
   senderSession = null;
+  touchNearActivity();
   if (reason) console.log(`  📡 附近分享已停止：${reason}`);
   return { ok: true, active: false, session: null };
+}
+
+let outputGate = Promise.resolve();
+
+/** 串行化「创建分享会话」与「删除成品」，避免检查活跃分享后到真正 unlink 之间会话抢跑。 */
+function runWithOutputLock(fn) {
+  const p = outputGate.then(() => fn(), () => fn());
+  outputGate = p.then(() => undefined, () => undefined);
+  return p;
 }
 
 /**
@@ -893,6 +913,10 @@ function stopSender(reason, historyState) {
  * @param {{names:string[], deviceName?:string, host?:string, now?:number, port?:number}} opts
  */
 async function createSession(opts) {
+  return runWithOutputLock(() => createSessionInner(opts));
+}
+
+async function createSessionInner(opts) {
   const names = Array.isArray(opts && opts.names) ? opts.names : [];
   if (!names.length) throw httpError(400, '请选择要分享的成品');
   if (names.length > MAX_FILES) throw httpError(400, `一次最多分享 ${MAX_FILES} 个文件`);
@@ -983,6 +1007,7 @@ async function createSession(opts) {
   session.port = addr && typeof addr === 'object' ? addr.port : 0;
   session.qr = encodeQr({ host, port: session.port, token, fingerprint: cert.fingerprint, deviceName });
   senderSession = session;
+  touchNearActivity();
   startSessionExpiryTimer(session);
   return senderSnapshot();
 }
@@ -1533,6 +1558,7 @@ function handleStationRequest(s, req, res) {
       }
       // 旧版 trusted 记录在首次成功鉴权时补齐 discoveryKey，之后无需重新配对即可参与自动发现。
       learnTrustedDiscoveryKey(senderId, got);
+      touchNearActivity();
       console.log(`  📡 收到发送请求：${cleanDeviceName(sender.name)}（来源 ${peerLanIp || normalizeRemoteIp(req.socket && req.socket.remoteAddress) || '未知'}）`);
       // 对方这次从哪个局域网地址连上来，哪个地址就一定可达；用最近一次真实来源地址自动纠正
       // 反向发送目标，修复多网卡/「Wi-Fi + 热点」场景下配对时写进来的不可达地址（无需重新配对）。
@@ -2048,6 +2074,7 @@ function checkFreeSpace(needBytes) {
 
 function recordReceiveHistory(task) {
   if (!task || task.historyRecorded) return;
+  touchNearActivity();
   task.historyRecorded = true;
   const files = (task.files || []).map((f) => ({
     name: f.name,
@@ -2145,6 +2172,7 @@ async function startReceive(opts) {
     worker: null,
   };
   receiverTask = task;
+  touchNearActivity();
   task.worker = runReceiveTask(task).catch((e) => {
     if (task.cancelled) return;
     task.error = e && e.message ? e.message : String(e);
@@ -2623,20 +2651,29 @@ function activeActivity() {
   // 已授权发送端时配对服务必须保持可被局域网访问：计入活跃，避免息屏/切后台被系统冻结。
   // 仅启动监听但还没有任何已配对发送端时不常驻，避免空转耗电；
   // 但正在展示配对二维码时会临时计入活跃，让安卓端在配对页打开期间持有 MulticastLock 收发现广播。
-  const pairingUi = !!station && Date.now() < pairingUiUntil;
-  const armed = !!station && loadTrusted().length > 0;
+  const now = Date.now();
+  const pairingUi = !!station && now < pairingUiUntil;
+  const trusted = station ? loadTrusted() : [];
+  const armed = !!station && trusted.length > 0;
   const sending = isSending();
   const receiving = isReceiving();
+  if (sending || receiving || pairingUi) touchNearActivity(now);
+  const latestPairedAt = trusted.reduce((max, d) => Math.max(max, Number(d.pairedAt) || 0), 0);
+  const pairingUiMarkedAt = pairingUiUntil > 0 ? pairingUiUntil - PAIRING_UI_TTL_MS : 0;
+  const lastActivity = Math.max(lastNearActivityAt, latestPairedAt, pairingUiMarkedAt);
+  // 刚配对/刚传完后的限时窗口内仍持锁，保证息屏时已配对设备还能把文件发进来；超时自动释放。
+  const standbyGrace = armed && lastActivity > 0 && now - lastActivity < STANDBY_LOCK_MS;
   return {
     sending,
     receiving,
     station: isStationActive(),
     armed,
     pairingUi,
-    // active：后台待接收也保持 connectedDevice 前台服务，避免配对后息屏收不到；但不等于要一直持唤醒锁。
+    standbyGrace,
+    // active：后台待接收保持 connectedDevice 前台服务；但不等于任何时刻都要一直持唤醒锁。
     active: sending || receiving || armed || pairingUi,
-    // locks：只有真正传输/配对页发现期间才需要唤醒锁/组播锁；仅 armed 空闲不持锁。
-    locks: sending || receiving || pairingUi,
+    // locks：真实传输/配对页发现，或刚配对/活动后的限时待接收窗口内，才需要唤醒锁/组播锁。
+    locks: sending || receiving || pairingUi || standbyGrace,
   };
 }
 
@@ -2677,6 +2714,7 @@ module.exports = {
   retryReceive,
   isReceiving,
   activeActivity,
+  runWithOutputLock,
   activePartNames,
   getReceivedMeta,
   forgetReceived,

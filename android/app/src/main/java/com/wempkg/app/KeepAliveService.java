@@ -40,8 +40,8 @@ import java.util.concurrent.Executors;
  *    会先通过 {@link #hold} 或 {@link #syncNode} 拉起本服务；
  *  • 服务运行期间每 2.5 秒轮询 /api/activity（Node 的排队/下载/打包/测速/检查更新状态，
  *    以及附近分享「已配对等待接收」状态）。下载类任务走 dataSync，附近分享待接收走 connectedDevice；
- *    只有真实传输/配对页发现期间才持有 PARTIAL_WAKE_LOCK 与组播锁，仅「已配对等待接收」时
- *    只保留 connectedDevice 前台服务、不持唤醒锁，避免配对一个设备后息屏永久耗电；
+ *    真实传输/配对页发现期间，以及最近配对/传输后的 30 分钟限时待接收窗口内持有 PARTIAL_WAKE_LOCK
+ *    与组播锁；窗口结束后只保留 connectedDevice 前台服务并释放两把锁，避免息屏永久耗电；
  *  • 任务暂停、完成、失败、取消，或租约全部释放后，连续确认空闲两次就撤通知、
  *    释放唤醒锁并 stopSelf()，不再耗电也不再占前台服务额度；
  *  • 进程被杀后不自动拉起（START_NOT_STICKY）；没有 Node 进程时保活没有意义。
@@ -62,7 +62,7 @@ public class KeepAliveService extends Service {
 
     /** 活跃期间轮询 Node 状态的间隔 */
     private static final long POLL_ACTIVE_MS = 2500L;
-    /** 已配对后台待接收（仅保留 connectedDevice 前台服务、不持锁）时的轮询间隔；息屏时由系统休眠自动暂停 */
+    /** 限时待接收窗口结束后的已配对后台待接收（仅保留 connectedDevice 前台服务、不持锁）轮询间隔；息屏时由系统休眠自动暂停 */
     private static final long POLL_STANDBY_MS = 10000L;
     /** 首次看到空闲后的二次确认间隔（防止任务切换瞬间误停） */
     private static final long POLL_IDLE_MS = 800L;
@@ -349,8 +349,8 @@ public class KeepAliveService extends Service {
 
     /**
      * 查询 /api/activity。返回 1=下载/打包等任务活跃（dataSync + 锁）、
-     * 4=附近分享真实传输/配对页发现（connectedDevice + 锁）、
-     * 5=已配对后台待接收（仅 connectedDevice 前台服务，不持唤醒锁/组播锁）、
+     * 4=附近分享真实传输/配对页发现或 30 分钟限时待接收窗口（connectedDevice + 锁）、
+     * 5=窗口结束后的已配对后台待接收（仅 connectedDevice 前台服务，不持唤醒锁/组播锁）、
      * 0=空闲、-3=Node 已不在监听（连接被拒）、-1=读超时/其它（可能只是正忙，不能据此放锁）。
      */
     private int queryNodeActivity() {
@@ -417,7 +417,7 @@ public class KeepAliveService extends Service {
             unknownSince = 0L;
             schedule(POLL_ACTIVE_MS);
         } else if (nodeActive == 5) {
-            // 已配对等待接收：保持 connectedDevice 前台服务，但释放唤醒锁与组播锁，避免息屏持续耗电。
+            // 限时待接收窗口已结束：保持 connectedDevice 前台服务，但释放唤醒锁与组播锁，避免息屏持续耗电。
             ensureForegroundAndLock(TYPE_CONNECTED, false);
             idlePolls = 0;
             unknownSince = 0L;
@@ -532,7 +532,7 @@ public class KeepAliveService extends Service {
         return b.build();
     }
 
-    /** 返回 1=任务活跃，4=附近分享传输/发现（需持锁），5=附近分享已配对待接收（不持锁），0=空闲，-2=需要重读 ui-token，-3=连接被拒(Node 不在监听)，-1=读超时/其它 */
+    /** 返回 1=任务活跃，4=附近分享传输/发现或限时待接收窗口（需持锁），5=窗口结束后的已配对待接收（不持锁），0=空闲，-2=需要重读 ui-token，-3=连接被拒(Node 不在监听)，-1=读超时/其它 */
     private static int fetchActivity(Context ctx, String token) {
         HttpURLConnection conn = null;
         try {
