@@ -81,6 +81,51 @@ function proxyHasAuth(raw) {
   }
 }
 
+/**
+ * 当前运行时的 assets buildId：
+ *   - 安卓：NodeRunner 解包时把 `zip:<buildId>` 写在 files/.nodejs-stamp（与 nodejs-project 同级）；
+ *   - 桌面/本地：读仓库里的 android/.../nodejs-build.json，方便诊断与测试。
+ * 读不到就返回空串，不影响版本接口。
+ */
+function readBuildId() {
+  const env = String(process.env.WE_MPKG_BUILD_ID || '').trim();
+  if (env) return env.slice(0, 128);
+  try {
+    const stamp = fs.readFileSync(path.resolve(__dirname, '..', '..', '.nodejs-stamp'), 'utf8').trim();
+    if (stamp.startsWith('zip:')) return stamp.slice(4).trim();
+  } catch { /* 桌面/测试环境没有戳文件 */ }
+  try {
+    const j = JSON.parse(fs.readFileSync(path.resolve(__dirname, '..', 'android', 'app', 'src', 'main', 'assets', 'nodejs-build.json'), 'utf8'));
+    return String(j.buildId || '').trim();
+  } catch { /* 清单缺失时返回空 */ }
+  return '';
+}
+
+/** 只暴露版本/引擎摘要，不返回本机路径、探测候选等内部细节 */
+function runtimeVersionInfo() {
+  let app = '';
+  try { app = String(require('../package.json').version || ''); } catch { /* ignore */ }
+  let rust = { enabled: false, engine: 'JS', mode: '', version: '' };
+  try {
+    const info = require('./rusttex').info();
+    rust = {
+      enabled: !!info.enabled,
+      engine: info.engine || (info.enabled ? 'Rust' : 'JS'),
+      mode: info.mode || '',
+      version: info.version || '',
+    };
+  } catch { /* ignore */ }
+  return {
+    ok: true,
+    app,
+    node: process.versions.node || '',
+    napi: process.versions.napi || '',
+    openssl: process.versions.openssl || '',
+    buildId: readBuildId(),
+    rust,
+  };
+}
+
 // 回环判定统一走 guard，避免两处正则各写一份（原来 :51 带 $、:413 不带，::1 的扩展形式判断不一致）
 const isLoopbackAddress = guard.isLoopbackAddress;
 
@@ -549,6 +594,10 @@ const server = http.createServer(async (req, res) => {
         });
       }
       return json(res, 200, { ok: true });
+    }
+    // 运行时版本信息：给设置页和诊断包显示 App/Node/Rust/buildId，走和其它接口一样的本机口令守卫。
+    if (pn === '/api/version' && req.method === 'GET') {
+      return json(res, 200, runtimeVersionInfo());
     }
     // Android 保活服务轮询：只读本机状态，绝不在这里启动下载中心或做网络请求。
     // 只有真正有任务在推进（排队/下载/打包、CDN 测速、检查更新）才返回 active=true。

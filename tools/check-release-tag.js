@@ -12,19 +12,22 @@
  *   - tag 已存在：额外校验 tag 提交落在正确的分支线上（正式 → main，beta → beta）。
  *
  * 用法：
- *   node tools/check-release-tag.js v3.2.28          # 本地预检（缺远端分支只警告）
- *   node tools/check-release-tag.js v3.2.28 --strict # 缺远端信息也算失败（CI 用）
+ *   node tools/check-release-tag.js v3.2.28                    # 本地预检（缺远端分支只警告）
+ *   node tools/check-release-tag.js v3.2.28 --strict           # 缺远端信息也算失败（CI 用）
+ *   node tools/check-release-tag.js v3.2.28 --strict-version   # 仓库版本必须已按 tag 回写（Release 用）
  *
  * 退出码：0 通过（可能带警告）、1 失败。
  */
 
 const { execFileSync } = require('child_process');
+const fs = require('fs');
 const path = require('path');
 
 const repoRoot = path.join(__dirname, '..');
 const args = process.argv.slice(2);
 const tag = (args.find((a) => !a.startsWith('--')) || '').trim();
 const strict = args.includes('--strict');
+const strictVersion = args.includes('--strict-version');
 
 if (!tag) {
   console.error('用法: node tools/check-release-tag.js <tag> [--strict]');
@@ -115,13 +118,30 @@ if (tagSha) {
   warnings.push(`${tag} 本地还不存在，按「打 tag 前预检」处理（只校验版本号）`);
 }
 
-// ---- package.json 仅提示：正式值由流水线按 tag 回写 ----
+// ---- 仓库版本必须与 tag 一致：正式值由发版前 stamp-version 回写并提交 ----
 try {
   const pkgVer = require(path.join(repoRoot, 'package.json')).version;
   if (ver) {
     const cur = parseTag(`v${String(pkgVer).replace(/^v/, '')}`);
     if (cur && cmpVer(cur, ver) !== 0) {
-      warnings.push(`package.json 是 ${pkgVer}，本次发 ${tag}（流水线会回写，仅提示）`);
+      const msg = `package.json 是 ${pkgVer}，本次发 ${tag}`
+        + (strictVersion ? '：请先运行 node tools/stamp-version.js ' + tag + ' 并提交' : '（流水线会回写，仅提示）');
+      if (strictVersion) errors.push(msg);
+      else warnings.push(msg);
+    }
+    // package-lock 根版本也要跟 package.json 保持一致，避免版本号漂移进 SBOM / 本地构建
+    try {
+      const lock = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package-lock.json'), 'utf8'));
+      const lockVer = String(lock.version || '');
+      const rootVer = String((lock.packages && lock.packages[''] && lock.packages[''].version) || '');
+      if (lockVer !== String(pkgVer) || rootVer !== String(pkgVer)) {
+        const msg = `package-lock.json 版本（${lockVer || '?'} / ${rootVer || '?'}）与 package.json（${pkgVer}）不一致`
+          + (strictVersion ? '：请运行 node tools/stamp-version.js ' + tag + ' 回写' : '（仅提示）');
+        if (strictVersion) errors.push(msg);
+        else warnings.push(msg);
+      }
+    } catch {
+      /* 锁文件缺失时忽略 */
     }
   }
 } catch {

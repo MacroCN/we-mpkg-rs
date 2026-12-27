@@ -7866,6 +7866,18 @@ test('saveToken replace：换账号不继承旧账号名', () => {
         assert.strictEqual(typeof j.nearStandby, 'boolean');
       });
 
+      await testAsync('HTTP：/api/version 返回 App/Node/Rust/buildId 摘要且不泄露本机路径', async () => {
+        const r = await req('/api/version', {}, UI_TOKEN);
+        assert.strictEqual(r.status, 200, `期望 200，实际 ${r.status}`);
+        const j = await r.json();
+        assert.strictEqual(j.ok, true);
+        assert.strictEqual(j.app, require('../package.json').version, 'app 版本要跟 package.json 一致');
+        assert.strictEqual(j.node, process.versions.node, 'node 版本要跟运行时一致');
+        assert.ok(/^[0-9a-f]{40}$/i.test(String(j.buildId || '')), '应返回 assets buildId');
+        assert.ok(j.rust && typeof j.rust.enabled === 'boolean', 'rust 引擎信息必须是对象');
+        assert.ok(!('path' in j.rust) && !JSON.stringify(j).includes('/home/'), '不能带本机路径等内部细节');
+      });
+
       await testAsync('HTTP：autoResumeHub 走 warmHub 拉起下载中心（安卓恢复中断任务）', async () => {
         const dlhubMod = require('../src/dlhub');
         const origPing = dlhubMod.pingHub;
@@ -9359,6 +9371,37 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     // 用一个远端不可能有的高版本：只验证「版本号往前进」这条分支放行
     const ok = execFileSync(process.execPath, [script, 'v99.0.0'], { encoding: 'utf8' });
     assert.ok(/校验通过/.test(ok), `高版本号应通过，实际: ${ok}`);
+    // 仓库里的 package.json / package-lock 版本必须一致，否则版本号和 SBOM 会漂移
+    const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8'));
+    const lock = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package-lock.json'), 'utf8'));
+    assert.strictEqual(lock.version, pkg.version, 'package-lock 根版本要跟 package.json 一致');
+    assert.strictEqual(lock.packages[''].version, pkg.version, 'package-lock packages[""].version 要跟 package.json 一致');
+    // --strict-version 下版本没回写必须拦住
+    const strictBad = spawnSync(process.execPath, [script, 'v99.0.0', '--strict-version'], { encoding: 'utf8' });
+    assert.strictEqual(strictBad.status, 1, '--strict-version 下版本不一致必须失败');
+    assert.ok(/stamp-version|版本/.test(strictBad.stderr), '错误信息要指出怎么回写版本');
+  });
+
+  await testAsync('SBOM 生成器：覆盖 npm 与 Rust 依赖、版本取 package.json 且无重复组件', async () => {
+    const { spawnSync } = require('child_process');
+    const script = path.join(__dirname, '..', 'tools', 'make-sbom.js');
+    const sbomDir = tmp('sbom');
+    const outFile = path.join(sbomDir, 'sbom.cdx.json');
+    try {
+      const r = spawnSync(process.execPath, [script, outFile], { encoding: 'utf8' });
+      assert.strictEqual(r.status, 0, `SBOM 生成失败: ${r.stderr}`);
+      const bom = JSON.parse(fs.readFileSync(outFile, 'utf8'));
+      assert.strictEqual(bom.bomFormat, 'CycloneDX');
+      assert.strictEqual(bom.specVersion, '1.5');
+      const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8'));
+      assert.strictEqual(bom.metadata.component.version, pkg.version);
+      const eco = new Set(bom.components.flatMap((c) => (c.properties || []).filter((x) => x.name === 'we-mpkg-rs:ecosystem').map((x) => x.value)));
+      assert.ok(eco.has('npm') && eco.has('cargo'), 'SBOM 必须同时包含 npm 与 Rust 依赖');
+      const refs = bom.components.map((c) => c['bom-ref']);
+      assert.strictEqual(new Set(refs).size, refs.length, 'bom-ref 不能重复');
+    } finally {
+      fs.rmSync(path.dirname(outFile), { recursive: true, force: true });
+    }
   });
 
   // ---------------- 通用缓存（浏览页/接口用） ----------------
@@ -12292,6 +12335,36 @@ test('本机 ping 的 nonce HMAC：没有正确 proof 不能当成 Node 已就�
   assert.strictEqual(pingAuth.verify(token, nonce, bad), false);
   assert.strictEqual(pingAuth.verify(token, nonce, ''), false);
   assert.strictEqual(pingAuth.verify('', nonce, p), false, '没有 token 时不能把 HMAC 当成可信');
+});
+
+test('阶段0安全基线：明文流量仅放行本机回环，依赖门禁、SBOM 与运行时版本接口在位', () => {
+  const root = path.join(__dirname, '..');
+  const read = (p) => fs.readFileSync(path.join(root, p), 'utf8');
+  const manifest = read('android/app/src/main/AndroidManifest.xml');
+  const nsc = read('android/app/src/main/res/xml/network_security_config.xml');
+  assert.ok(!/usesCleartextTraffic\s*=\s*"true"/.test(manifest), 'Manifest 不能继续全局放行明文 HTTP');
+  assert.ok(manifest.includes('android:networkSecurityConfig="@xml/network_security_config"'), 'Manifest 要挂上网络安全配置');
+  assert.ok(/<base-config\s+cleartextTrafficPermitted="false"\s*\/>/.test(nsc), '默认必须禁止明文 HTTP');
+  assert.ok(/<domain-config\s+cleartextTrafficPermitted="true">[\s\S]*<domain[^>]*>localhost<\/domain>[\s\S]*<domain[^>]*>127\.0\.0\.1<\/domain>/.test(nsc),
+    '只允许 localhost / 127.0.0.1 的明文例外');
+  const ci = read('.github/workflows/ci.yml');
+  assert.ok(ci.includes('npm audit --omit=dev --audit-level=high'), 'npm audit 高危/严重必须阻断');
+  assert.ok(ci.includes('cargo audit --file rust/tex-cli/Cargo.lock') && ci.includes('cargo audit --file rust/decode/Cargo.lock'),
+    '两个 Rust 锁文件都要做 cargo audit');
+  assert.ok(fs.existsSync(path.join(root, '.github/dependabot.yml')), '要有 Dependabot 依赖升级配置');
+  const dependabot = read('.github/dependabot.yml');
+  for (const eco of ['npm', 'cargo', 'gradle', 'github-actions']) assert.ok(dependabot.includes(`package-ecosystem: ${eco}`), `Dependabot 要覆盖 ${eco}`);
+  const release = read('.github/workflows/release.yml');
+  assert.ok(release.includes('--strict-version'), 'Release 要严格校验仓库版本与 tag 一致');
+  assert.ok(release.includes('tools/make-sbom.js') && release.includes('we-mpkg-rs-sbom-'), 'Release 要生成并上传 SBOM');
+  const server = read('src/server.js');
+  assert.ok(server.includes("pn === '/api/version'") && server.includes('function runtimeVersionInfo'), 'Node 要提供 /api/version');
+  const settings = read('android/app/src/main/java/com/wempkg/app/ui/SettingsScreen.kt');
+  assert.ok(settings.includes('/api/version') && settings.includes('本地运行时'), '设置页要展示本机运行时版本');
+  const diag = read('android/app/src/main/java/com/wempkg/app/DiagExport.kt');
+  assert.ok(diag.includes('runtime.json') && diag.includes('/api/version'), '诊断包要带 runtime.json');
+  assert.ok(!read('README.md').includes('切换网络/设备 IP 变化后需重新扫码配对'), 'README 不能再写 IP 变化必须重新配对');
+  assert.ok(!read('RELEASING.md').includes('AGP 8.13 还不兼容 Gradle 9'), 'RELEASING 不能保留旧构建栈描述');
 });
 
 test('本机服务身份与下载登录锁：Android/Node 两侧都走 challenge-HMAC', () => {

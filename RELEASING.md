@@ -4,8 +4,8 @@
 
 ## 1. 升版本（版本口径一致）
 
-- 版本号以 tag 为唯一来源：CI 会用 tag 回写 `package.json` 并注入 Gradle；仓库里的 `package.json` 版本只是本地开发占位，不需要为发版手改
-- `android/app/build.gradle` 的 `versionName`；`versionCode` 由版本号自动推导，不再手改
+- 打 tag 前先用 `node tools/stamp-version.js v<版本>` 把版本号回写到 `package.json` 与 `package-lock.json` 并提交；Release 流水线用 `--strict-version` 校验仓库版本必须与 tag 一致，构建时也会再按 tag 回写一次并注入 Gradle
+- `android/app/build.gradle` 的 `versionName` 由 tag 注入；`versionCode` 由版本号自动推导，不再手改
 - `public/` 已在 3.2 移除，不再有静态资源 `?v=` 需要改
 
 ## 2. 写发版说明
@@ -48,14 +48,15 @@ git commit -m "chore(assets): 重打 nodejs-project.zip (<版本>)"
 git tag v<版本> && git push origin v<版本>
 ```
 
-`Release` 工作流只产出移动端资产：安卓 APK + 发版说明。
+`Release` 工作流只产出移动端资产：安卓 APK、它的 `.apk.sha256`、发版说明正文，以及本版本的 CycloneDX SBOM（`we-mpkg-rs-sbom-<版本>.cdx.json`）。
 tag 里带 `beta` 时一样会发 **预发布 Release**（`prerelease=true`），因为应用内 Beta 通道靠
 `/releases` 列表和 asset 直链升级；正式版与 beta 只差 `prerelease` / `make_latest` 两个字段。
 
 ## 6. 发完自查
 
-- Release 工作流是否全绿；只剩 `Gradle ... is out of date` 这条 notice 属正常（AGP 8.13 还不兼容 Gradle 9）。
-- 下载 `we-mpkg-rs-android-arm64-<版本>.apk`，拆 `assets/nodejs-project.zip` 看关键改动是否在里面
+- Release 工作流是否全绿（当前构建栈为 AGP 9.5.3 / Gradle 9.6.0 / Kotlin 2.4.21 / compileSdk 37.2）。
+- 下载 `we-mpkg-rs-android-arm64-<版本>.apk`、对应的 `.apk.sha256` 和 `we-mpkg-rs-sbom-<版本>.cdx.json`，确认附件齐全；
+  拆 `assets/nodejs-project.zip` 看关键改动是否在里面
   （`python -c "import zipfile..."`，或直接看 zip 里对应文件的修改）。
 - 本机仓库 `git status -sb` 应为 `main...origin/main`，不带 ahead/behind。
 

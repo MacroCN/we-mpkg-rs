@@ -1,0 +1,17 @@
+we-mpkg-rs 3.4.5-beta.5（测试版）
+
+本版是安全与可维护性整改的第一阶段（阶段 0）：收紧明文流量、补齐依赖安全门禁与 SBOM，并把运行时版本信息和版本一致性流程补上。
+
+本版改动
+
+- 明文流量收紧：Android 网络安全配置默认禁止明文 HTTP，仅对本机 Node 服务（localhost / 127.0.0.1）放行；更新下载、附近分享与工坊请求仍只走 HTTPS。
+- 依赖安全修复与门禁：通过 override 将 steam-user 传递依赖 adm-zip 升级到 0.6.1，清除已知高危漏洞（npm audit 生产依赖 0 漏洞）；CI 中 npm audit 改为高危/严重阻断，并新增两个 Rust 锁文件的 cargo audit 门禁与 Dependabot 周更配置。
+- 发版 SBOM：Release 流水线生成 CycloneDX 1.5 SBOM（覆盖 npm 与 Rust 依赖），随 APK 一起上传到 Actions 产物与 Release 附件。
+- 运行时版本信息：新增本机鉴权接口 `/api/version`（App / Node / Rust 引擎 / assets buildId）；设置页「更新」卡片显示「本地运行时」，诊断包新增 `runtime.json`，排障时可直接核对实际运行的版本。
+- 版本一致性：`stamp-version` 同时回写 `package.json` 与 `package-lock.json`，Release 流水线用 `--strict-version` 校验仓库版本与 tag 一致；本版仓库版本已同步为 3.4.5-beta.5。
+- 文档同步：修正 README 中「IP 变化必须重新扫码配对」的过时说明，更新 RELEASING 的构建栈与发版步骤，并修正 CI 覆盖率注释。
+
+验证
+
+- npm run typecheck 通过；npm test 449 通过 / 0 失败 / 1 跳过。
+- 安卓 assets 已按当前源码与依赖重打；本版为 beta 预发布，仅提供 arm64 APK，可在应用内 Beta 通道检查更新或从 Release 页下载覆盖安装。
