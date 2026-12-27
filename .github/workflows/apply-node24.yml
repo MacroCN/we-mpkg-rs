@@ -35,11 +35,18 @@ jobs:
           set -euo pipefail
           P=android/app/src/main/assets/nodejs-project
           rm -rf "$P"
+          rm -f bin/rust-tex bin/rust-tex.exe
           mkdir -p "$P"
           cp -a bin src package.json "$P/"
           cp -a node_modules "$P/"
           node tools/prune-node-modules.js "$P/node_modules"
           node tools/make-assets-bundle.js
+
+      - name: Build rust-tex for tests
+        run: |
+          cargo build --release --manifest-path rust/tex-cli/Cargo.toml
+          cp rust/tex-cli/target/release/rust-tex bin/rust-tex
+          chmod +x bin/rust-tex
 
       - name: Run tests
         run: node test/run-tests.js
