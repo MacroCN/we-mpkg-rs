@@ -654,6 +654,13 @@ private fun SendToPairedPane(names: List<String>) {
                             Column(Modifier.weight(1f)) {
                                 Text(d.str("name"), color = Glass.Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
                                 Text(d.str("host") + ":" + d.intOf("port"), color = Glass.InkFaint, fontSize = 10.sp)
+                                if (!d.optBoolean("networkCompatible", true)) {
+                                    Spacer(Modifier.height(2.dp))
+                                    Text(
+                                        t("当前手机网络与已配对设备不在同一 Wi-Fi/热点，请先切回同一网络", "Phone and paired device are on different Wi-Fi/hotspot networks — switch to the same network first"),
+                                        color = Glass.Danger, fontSize = 10.sp,
+                                    )
+                                }
                             }
                             Spacer(Modifier.width(8.dp))
                             GlassButton(

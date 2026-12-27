@@ -11532,6 +11532,33 @@ test('saveToken replace：换账号不继承旧账号名', () => {
       });
       assert.strictEqual(pairedAgain.device.port, st0.station.port, '旧端口二维码应通过发现新端口完成配对');
       assert.strictEqual(pairedAgain.device.host, host);
+
+      // 跨网段发送：已配对地址不在当前任何局域网子网时，页面标记 networkCompatible=false；
+      // 跳过旧地址直连，自动发现无果后立即给出明确提示，不再等长超时重试。
+      const discovery = require('../src/nearshare-discovery');
+      const sameLan = ns.listPaired().find((d) => d.id === target0.id);
+      assert.strictEqual(sameLan.networkCompatible, true, '与当前局域网同网段的已配对设备应标记 networkCompatible');
+      const offLan = ['10.254.254.254', '192.168.254.254', '172.31.254.254'].find((ip) => !discovery.localAddressForPeer(ip));
+      assert.ok(offLan, '测试环境应能找到一个不在本机局域网子网的私有地址');
+      ns.__setTargetEndpointForTest(target0.id, offLan, 47823);
+      assert.strictEqual(ns.listPaired().find((d) => d.id === target0.id).networkCompatible, false, '跨网段已配对设备应标记 networkCompatible=false');
+      const offLanStart = Date.now();
+      await assert.rejects(
+        () => ns.sendToPaired({
+          deviceId: target0.id,
+          names: ['发现 成品.mpkg'],
+          deviceName: '发现手机',
+          host,
+          discoveryPort: 1,
+          discoveryTargets: ['127.0.0.1'],
+          discoveryTimeoutMs: 250,
+          cachedTimeoutMs: 500,
+        }),
+        (e) => e && e.statusCode === 409 && /不在同一 Wi-Fi\/热点/.test(e.message),
+        '跨网段且自动发现不到对方时应返回明确的网络不一致提示'
+      );
+      assert.ok(Date.now() - offLanStart < 2500, '跨网段发送应快速失败并提示，不应等待长超时重试');
+      ns.__setTargetEndpointForTest(target0.id, host, st0.station.port);
     } finally {
       try { ns.stopSender('清理'); } catch { /* ignore */ }
       try { ns.stopStation('清理'); } catch { /* ignore */ }

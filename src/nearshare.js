@@ -287,6 +287,11 @@ function saveTargets(list) {
   } catch { /* 元数据写失败不影响本次发送 */ }
 }
 
+/** 当前局域网接口里是否存在与目标地址同网段的地址（无设备/多网卡切换时只影响提示，不阻止自动发现）。 */
+function isHostOnLocalLan(host) {
+  try { return !!discovery.localAddressForPeer(String(host || '')); } catch { return false; }
+}
+
 function publicPairedDevice(t) {
   return {
     id: t.id,
@@ -295,6 +300,7 @@ function publicPairedDevice(t) {
     port: t.port,
     pairedAt: t.pairedAt || 0,
     lastUsedAt: t.lastUsedAt || 0,
+    networkCompatible: isHostOnLocalLan(t.host),
   };
 }
 
@@ -1825,14 +1831,23 @@ async function sendToPaired(opts) {
     // 接收端收到 /v1/send 后会先向本机临时文件服务拉清单（probeRemote 最多等 12 秒），
     // 发送端等待 /v1/send 响应的超时必须大于它，否则接收端还在拉清单，发送端就先超时停掉会话。
     const sendTimeoutMs = Math.max(15000, cachedTimeoutMs + 1000);
-    try {
-      // 先短超时尝试最近一次已知地址，避免旧 IP 卡满 15 秒
-      data = await pinnedJsonRequest(target, '/v1/send', { 'X-Wempkg-Pair': target.token }, payload, cachedTimeoutMs);
-    } catch (e1) {
-      // 收到对方 HTTP 响应（含 403 配对失效 / 4xx / 5xx）不重试发现；只有连接、超时、指纹等地址层失败才自动寻找新地址
-      if (e1 && e1.statusCode) throw e1;
-      const firstMsg = e1 && e1.message ? e1.message : String(e1);
-      console.log(`  📡 已配对发送直连 ${target.host}:${target.port} 失败：${firstMsg}；尝试自动发现（本机 ${localLanSummary()}）`);
+    const cachedOnLocalLan = isHostOnLocalLan(target.host);
+    if (cachedOnLocalLan) {
+      try {
+        // 先短超时尝试最近一次已知地址，避免旧 IP 卡满 15 秒
+        data = await pinnedJsonRequest(target, '/v1/send', { 'X-Wempkg-Pair': target.token }, payload, cachedTimeoutMs);
+      } catch (e1) {
+        // 收到对方 HTTP 响应（含 403 配对失效 / 4xx / 5xx）不重试发现；只有连接、超时、指纹等地址层失败才自动寻找新地址
+        if (e1 && e1.statusCode) throw e1;
+        const firstMsg = e1 && e1.message ? e1.message : String(e1);
+        console.log(`  📡 已配对发送直连 ${target.host}:${target.port} 失败：${firstMsg}；尝试自动发现（本机 ${localLanSummary()}）`);
+      }
+    } else {
+      // 手机换了网络（例如从车机热点切回家里 Wi-Fi）时，旧地址必然不可达：
+      // 不再先直连等一轮超时，直接在当前局域网自动发现；若对方也换了网络仍可找回。
+      console.log(`  📡 已配对地址 ${target.host}:${target.port} 与当前手机网络（${localLanSummary()}）不在同一网段，跳过直连，尝试自动发现`);
+    }
+    if (!data) {
       const found = await discoverPeerEndpoint({
         id: target.id,
         fingerprint: target.fingerprint,
@@ -1840,6 +1855,10 @@ async function sendToPaired(opts) {
         mode: 'peer',
       }, identity, opts);
       if (!found) {
+        if (!cachedOnLocalLan) {
+          console.log(`  ⚠ 已配对发送未找到对方：当前网络（${localLanSummary()}）与已配对地址 ${target.host} 不在同一网段`);
+          throw httpError(409, `当前手机网络与已配对设备不在同一 Wi-Fi/热点（本机 ${localLanSummary()}，已配对地址 ${target.host}），请先切回同一网络后重试`);
+        }
         console.log(`  ⚠ 已配对发送自动发现未收到应答（本机 ${localLanSummary()}），改用长超时重试缓存地址`);
         try {
           data = await pinnedJsonRequest({ host: target.host, port: target.port, fingerprint: target.fingerprint },
@@ -2728,5 +2747,6 @@ module.exports = {
   __getStationForTest: () => station,
   __setTargetEndpointForTest: (id, host, port) => updateTargetEndpoint(id, host, port, {}),
   __preferredListenHostForTest: (peerHost, fallback, interfaces) => preferredListenHost(peerHost, fallback, interfaces),
+  __isHostOnLocalLanForTest: (host) => isHostOnLocalLan(host),
   __reachablePeerAddressForTest: (remoteAddr, interfaces) => reachablePeerAddress(remoteAddr, interfaces),
 };
