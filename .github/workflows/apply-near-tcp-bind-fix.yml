@@ -1,6 +1,8 @@
 name: Apply near tcp bind fix
 
 on:
+  push:
+    branches: [fix/near-tcp-local-bind]
   workflow_dispatch:
 
 permissions:
