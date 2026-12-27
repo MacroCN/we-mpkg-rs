@@ -1,0 +1,44 @@
+name: Trigger beta 3.4.5-beta.2 release
+
+on:
+  push:
+    branches: [beta]
+    paths:
+      - .github/workflows/trigger-beta-3-4-5-2.yml
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  tag-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: beta
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+
+      - name: Validate release tag
+        run: node tools/check-release-tag.js v3.4.5-beta.2
+
+      - name: Push beta tag
+        run: |
+          git tag -f v3.4.5-beta.2 "${{ github.sha }}"
+          git push origin refs/tags/v3.4.5-beta.2
+
+      - name: Dispatch release workflow
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          curl -fsS -X POST \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            https://api.github.com/repos/MacroCN/we-mpkg-rs/actions/workflows/release.yml/dispatches \
+            -d '{"ref":"beta","inputs":{"tag":"v3.4.5-beta.2","publish_beta":"true"}}'
