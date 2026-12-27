@@ -30,6 +30,13 @@ jobs:
       - name: Apply patch
         run: tar -xzf /tmp/stage0-beta5.tar.gz -C "$GITHUB_WORKSPACE"
 
+      - name: Build host rust-tex
+        run: |
+          cargo build --release --manifest-path rust/tex-cli/Cargo.toml
+          cp rust/tex-cli/target/release/rust-tex bin/rust-tex
+          chmod +x bin/rust-tex
+          bin/rust-tex version
+
       - name: Verify
         run: |
           set -e
