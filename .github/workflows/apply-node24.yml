@@ -54,6 +54,7 @@ jobs:
       - name: Commit generated assets
         run: |
           set -euo pipefail
+          git checkout -- .github/workflows/android-armv7.yml .github/workflows/ci.yml .github/workflows/release.yml
           rm -f .ci-node24.patch
           git config user.name github-actions[bot]
           git config user.email 41898282+github-actions[bot]@users.noreply.github.com
