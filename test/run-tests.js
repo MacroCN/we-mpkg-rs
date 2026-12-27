@@ -11020,6 +11020,20 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     assert.strictEqual(links.length, 2, '发现链路只包含局域网接口，排除蜂窝与 VPN');
     assert.deepStrictEqual(links.map((x) => x.address).sort(), ['192.168.43.1', '192.168.43.2']);
     assert.ok(links.every((x) => x.broadcast === '192.168.43.255'), '应算出各局域网接口的子网广播地址');
+    assert.ok(links.every((x) => x.netmask === '255.255.255.0'), '链路应保留子网掩码用于直连绑定');
+
+    const peerNets = {
+      swlan0: [{ family: 'IPv4', address: '192.168.43.1', netmask: '255.255.255.0', internal: false }],
+      wlan0: [{ family: 'IPv4', address: '10.20.30.40', netmask: '255.255.255.0', internal: false }],
+      eth0: [{ family: 'IPv4', address: '172.16.5.9', netmask: '255.255.0.0', internal: false }],
+      rmnet0: [{ family: 'IPv4', address: '10.12.3.4', netmask: '255.0.0.0', internal: false }],
+      tun0: [{ family: 'IPv4', address: '10.8.0.2', netmask: '255.255.255.0', internal: false }],
+    };
+    assert.strictEqual(d.localAddressForPeer('192.168.43.77', peerNets), '192.168.43.1', '直连同网段热点客户端应绑定热点接口');
+    assert.strictEqual(d.localAddressForPeer('10.20.30.99', peerNets), '10.20.30.40', '直连同网段 Wi-Fi 设备应绑定 Wi-Fi 接口');
+    assert.strictEqual(d.localAddressForPeer('172.16.200.8', peerNets), '172.16.5.9', '按子网掩码匹配 /16 网段');
+    assert.strictEqual(d.localAddressForPeer('192.168.88.2', peerNets), '', '不同网段不强行绑定源地址');
+    assert.strictEqual(d.localAddressForPeer('8.8.8.8', peerNets), '', '公网地址不绑定局域网源地址');
   });
 
   test('附近分享：Android 组播锁权限与释放路径', () => {

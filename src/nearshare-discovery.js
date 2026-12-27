@@ -206,7 +206,7 @@ const IGNORED_DISCOVERY_IFACE_RE = /^(lo|tun|tap|ppp|rmnet|ccmni|dummy|wg|clat|s
  * 发送时逐接口把 UDP socket 绑定到本机地址，避免手机开热点、默认走蜂窝时
  * 广播被路由到 rmnet/默认网卡而到不了热点里的设备。
  * @param {any} [interfaces]
- * @returns {{iface:string, address:string, broadcast:string}[]}
+ * @returns {{iface:string, address:string, netmask:string, broadcast:string}[]}
  */
 function computeDiscoveryLinks(interfaces) {
   let nets = interfaces;
@@ -228,10 +228,39 @@ function computeDiscoveryLinks(interfaces) {
       const bc = ((ip & mask) | (~mask >>> 0)) >>> 0;
       const broadcast = bc === ip ? '255.255.255.255' : intToIpv4(bc);
       seen.add(address);
-      out.push({ iface: String(iface || ''), address, broadcast });
+      out.push({ iface: String(iface || ''), address, netmask: String(a.netmask || ''), broadcast });
     }
   }
+  const score = (x) => {
+    if (/^(wlan|wifi|ap|swlan|hotspot)/i.test(x.iface)) return 0;
+    if (/^(eth|en)/i.test(x.iface)) return 1;
+    return 2;
+  };
+  out.sort((a, b) => score(a) - score(b) || a.iface.localeCompare(b.iface));
   return out;
+}
+
+/**
+ * 找到与目标局域网 IPv4 处于同一子网的本机接口地址，供 HTTPS 直连显式绑定源地址。
+ * 手机连接无互联网的 Wi-Fi/热点时，系统默认网络可能仍是蜂窝；绑定同网段本机地址
+ * 可以让内核选择正确的局域网接口，避免流量被默认路由/VPN 分流带走。
+ * 目标不在任何受管局域网子网内时返回空串，由调用方保持原行为。
+ * @param {string} peerHost
+ * @param {any} [interfaces]
+ * @returns {string}
+ */
+function localAddressForPeer(peerHost, interfaces) {
+  const peerIp = ipv4ToInt(peerHost);
+  if (peerIp == null || !isPrivateIPv4(peerHost)) return '';
+  let links;
+  try { links = computeDiscoveryLinks(interfaces); } catch { return ''; }
+  for (const link of links) {
+    const localIp = ipv4ToInt(link.address);
+    const mask = ipv4ToInt(link.netmask);
+    if (localIp == null || mask == null) continue;
+    if (((peerIp & mask) >>> 0) === ((localIp & mask) >>> 0)) return link.address;
+  }
+  return '';
 }
 
 /**
@@ -484,6 +513,7 @@ module.exports = {
   verifyReply,
   computeBroadcastTargets,
   computeDiscoveryLinks,
+  localAddressForPeer,
   startResponder,
   discoverDevice,
 };

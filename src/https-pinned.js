@@ -14,6 +14,7 @@
 const tls = require('tls');
 const { PassThrough } = require('stream');
 const { fingerprintMatches } = require('./nearshare-tls');
+const discovery = require('./nearshare-discovery');
 
 const MAX_HEADER_BYTES = 64 * 1024;
 
@@ -28,10 +29,32 @@ const MAX_HEADER_BYTES = 64 * 1024;
 
 /**
  * 发一个 GET/HEAD/POST 请求，校验对端证书指纹。
- * @param {{host:string, port:number, path:string, method?:string, headers?:Record<string,string>, body?:string|Buffer, fingerprint:string, timeoutMs?:number}} opts
+ * 目标为局域网 IPv4 时自动绑定同网段本机地址作为源地址：手机连无互联网的
+ * Wi-Fi/热点、系统仍以蜂窝为默认网络时，避免直连流量被默认路由或 VPN 分走。
+ * @param {{host:string, port:number, path:string, method?:string, headers?:Record<string,string>, body?:string|Buffer, fingerprint:string, timeoutMs?:number, localAddress?:string}} opts
  * @returns {Promise<PinnedResponse>}
  */
 function pinnedRequest(opts) {
+  const host = String(opts && opts.host || '').trim();
+  const explicitLocal = String(opts && opts.localAddress || '').trim();
+  let autoLocal = '';
+  if (!explicitLocal) {
+    try { autoLocal = discovery.localAddressForPeer(host); } catch { autoLocal = ''; }
+  }
+  const localAddress = explicitLocal || autoLocal;
+  if (!localAddress) return pinnedRequestOnce(opts, '');
+  return pinnedRequestOnce(opts, localAddress).catch((err) => {
+    // 部分 OEM 的多网络策略可能拒绝绑定非默认网络源地址；绑定型连接尚未发出任何数据就失败时，
+    // 立刻回退到不绑定源地址的旧路径，避免把原本可直连的场景反而打坏。
+    if (!explicitLocal && autoLocal && err
+      && (err.code === 'EADDRNOTAVAIL' || err.code === 'EINVAL' || err.code === 'ENETUNREACH' || err.code === 'EHOSTUNREACH')) {
+      return pinnedRequestOnce(opts, '');
+    }
+    throw err;
+  });
+}
+
+function pinnedRequestOnce(opts, localAddress) {
   return new Promise((resolve, reject) => {
     const host = String(opts.host || '').trim();
     const port = Number(opts.port) || 0;
@@ -55,6 +78,7 @@ function pinnedRequest(opts) {
       servername: 'we-mpkg-nearshare',
       rejectUnauthorized: false,
       ALPNProtocols: ['http/1.1'],
+      localAddress: localAddress || undefined,
     });
     const timer = setTimeout(() => {
       if (settled) return;
