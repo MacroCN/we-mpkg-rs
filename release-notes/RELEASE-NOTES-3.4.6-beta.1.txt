@@ -1,0 +1,21 @@
+we-mpkg-rs 3.4.6-beta.1
+
+本测试版将内嵌 Node.js 运行时从 18.20.4 升级到 24.24.0，运行时改由独立仓库 MacroCN/we-mpkg-node 构建与发布，同时补齐 Node 24 兼容处理并统一 CI 到 Node 24，供真机验证运行时升级后的兼容性、内存占用与转换稳定性。
+
+## 运行时升级
+
+- Node.js 运行时升级到 24.24.0：基于 nodejs-mobile / capawesome v24.x 移动端补丁迁移到官方 24.24.0 源码，Android API 24，NDK r28c，ICU 设为 none，构建后执行 llvm-strip。
+- 运行时仓库与供应链校验：libnode.so / libc++_shared.so / include/node 统一从 MacroCN/we-mpkg-node 的固定 Release 附件获取并校验 SHA256；arm64-v8a 保持 16 KB 页对齐，armeabi-v7a 按 32 位要求 4 KB 对齐。
+- JNI shim（libwempkg-node.so）改用 C++20 编译，满足 Node 24 头文件要求。
+
+## Node 24 兼容修补
+
+- TLS SNI：对 IP 字面量不再写入 servername，消除 Node 22+ 的 DEP0123 告警并避免无效 SNI。
+- 流缓冲：显式将非对象流默认 highWaterMark 保持为 16 KB，避免升级 Node 22+ 后常驻内存无谓上涨。
+- 工程约束：package.json engines 要求 Node >=24，@types/node 升级到 24.19.5，CI 测试矩阵统一为 Node 24。
+
+## 验证与说明
+
+- 本地 Node 24.24.0 下 npm run typecheck 通过，全量自动化测试 449 通过 / 0 失败 / 1 跳过，安卓 assets 已按 3.4.6-beta.1 重打。
+- 运行时 arm64-v8a / armeabi-v7a 编译与阶段校验均已通过，Release tag：node-v24.24.0-wempkg.1。
+- 本版为 beta 预发布，仅提供 arm64-v8a APK；正式版再补 armv7 兜底包。覆盖安装后如遇网页渲染、转换、下载或登录异常，请导出诊断包反馈。

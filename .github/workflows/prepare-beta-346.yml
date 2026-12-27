@@ -1,0 +1,47 @@
+name: Prepare 3.4.6-beta.1
+
+on:
+  push:
+    branches: [beta]
+
+permissions:
+  contents: write
+
+jobs:
+  prepare:
+    if: "!contains(github.event.head_commit.message, '[beta-3.4.6-beta.1]')"
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: beta
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Stamp version and rebuild assets
+        run: |
+          set -euo pipefail
+          node tools/stamp-version.js v3.4.6-beta.1
+          P=android/app/src/main/assets/nodejs-project
+          rm -rf "$P"
+          rm -f bin/rust-tex bin/rust-tex.exe
+          mkdir -p "$P"
+          cp -a bin src package.json "$P/"
+          cp -a node_modules "$P/"
+          node tools/prune-node-modules.js "$P/node_modules"
+          node tools/make-assets-bundle.js
+
+      - name: Commit version and assets
+        run: |
+          set -euo pipefail
+          git config user.name github-actions[bot]
+          git config user.email 41898282+github-actions[bot]@users.noreply.github.com
+          git add package.json package-lock.json android/app/src/main/assets/nodejs-build.json android/app/src/main/assets/nodejs-project.zip
+          git commit -m "chore(release): 回写 v3.4.6-beta.1 版本并重打 assets [beta-3.4.6-beta.1]"
+          git push origin HEAD:beta
