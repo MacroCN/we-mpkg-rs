@@ -11009,6 +11009,17 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     assert.ok(targets.includes('10.255.255.255'));
     assert.strictEqual(targets[targets.length - 1], '255.255.255.255');
     assert.strictEqual(new Set(targets).size, targets.length, '广播目标不能重复');
+
+    const links = d.computeDiscoveryLinks({
+      swlan0: [{ family: 'IPv4', address: '192.168.43.1', netmask: '255.255.255.0', internal: false }],
+      wlan0: [{ family: 'IPv4', address: '192.168.43.2', netmask: '255.255.255.0', internal: false }],
+      rmnet0: [{ family: 'IPv4', address: '10.12.3.4', netmask: '255.0.0.0', internal: false }],
+      tun0: [{ family: 'IPv4', address: '10.8.0.2', netmask: '255.255.255.0', internal: false }],
+      lo: [{ family: 'IPv4', address: '127.0.0.1', netmask: '255.0.0.0', internal: true }],
+    });
+    assert.strictEqual(links.length, 2, '发现链路只包含局域网接口，排除蜂窝与 VPN');
+    assert.deepStrictEqual(links.map((x) => x.address).sort(), ['192.168.43.1', '192.168.43.2']);
+    assert.ok(links.every((x) => x.broadcast === '192.168.43.255'), '应算出各局域网接口的子网广播地址');
   });
 
   test('附近分享：Android 组播锁权限与释放路径', () => {
@@ -11127,6 +11138,9 @@ test('saveToken replace：换账号不继承旧账号名', () => {
       const discoveryPort = stationState && stationState.discoveryPort;
       assert.ok(Number.isInteger(discoveryPort) && discoveryPort > 0, '测试配对服务应启用随机发现端口');
       assert.strictEqual(st0.active, true);
+      assert.strictEqual(ns.activeActivity().pairingUi, false, '后台常驻配对服务不应触发配对页临时保活');
+      ns.stationSnapshot({ ui: true });
+      assert.strictEqual(ns.activeActivity().pairingUi, true, '配对页展示/轮询期间应临时活跃以持有组播锁');
       const paired = await ns.pairWithQr(st0.station.qr, { deviceName: '发现手机' });
       assert.strictEqual(paired.device.id, st0.station.deviceId);
       const myId = ns.loadOrCreateIdentity().deviceId;

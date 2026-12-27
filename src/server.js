@@ -1782,6 +1782,7 @@ const server = http.createServer(async (req, res) => {
       const out = await nearShare().startStation({
         deviceName: body.deviceName,
         host: body.host,
+        ui: true,
       });
       return json(res, 200, out);
     }
@@ -1789,7 +1790,7 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, nearShare().stopStation('用户停止配对'));
     }
     if (pn === '/api/near/pair/status' && req.method === 'GET') {
-      return json(res, 200, nearShare().stationSnapshot());
+      return json(res, 200, nearShare().stationSnapshot({ ui: true }));
     }
     if (pn === '/api/near/pair/unpair' && req.method === 'POST') {
       const body = await readJsonBody(req);

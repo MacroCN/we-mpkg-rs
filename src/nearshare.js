@@ -1150,6 +1150,13 @@ async function pinnedJsonRequest(link, pathName, headers, bodyObj, timeoutMs) {
 
 /** @type {any|null} */
 let station = null;
+/** 打开配对页/轮询二维码状态时刷新；仅在这段时间内临时保活并持 MulticastLock 收发现广播。 */
+const PAIRING_UI_TTL_MS = 15 * 1000;
+let pairingUiUntil = 0;
+
+function markPairingUi() {
+  if (station) pairingUiUntil = Date.now() + PAIRING_UI_TTL_MS;
+}
 /** 最近的 /v1/send 请求（按 senderId:requestId 幂等），防止自动发现重试导致重复接收。 */
 const SEND_REQUEST_TTL_MS = 10 * 60 * 1000;
 const SEND_REQUEST_MAX = 64;
@@ -1200,9 +1207,13 @@ function refreshStationHost(s) {
   return true;
 }
 
-function stationSnapshot() {
+function stationSnapshot(opts) {
   const s = station;
-  if (!s) return { ok: true, active: false, station: null };
+  if (!s) {
+    pairingUiUntil = 0;
+    return { ok: true, active: false, station: null };
+  }
+  if (opts && opts.ui) markPairingUi();
   refreshStationHost(s);
   // 过期二维码不再有效：轮换出新的 token/QR，下一次拉取状态时界面自动刷新
   if (!s.pairExpiresAt || Date.now() >= s.pairExpiresAt) rotatePairToken(s);
@@ -1235,6 +1246,7 @@ function stopStation(reason) {
     if (s.discovery) s.discovery.close().catch(() => {});
   } catch { /* ignore */ }
   s.discovery = null;
+  pairingUiUntil = 0;
   try {
     s.server.close();
     if (typeof s.server.closeAllConnections === 'function') s.server.closeAllConnections();
@@ -1285,11 +1297,12 @@ async function startStationResponder(state, opts) {
 /**
  * 启动配对服务并展示配对二维码。HTTPS 与 UDP 发现都绑定所有局域网接口，
  * 换 Wi-Fi / 热点或 IP 变化后无需重启服务；二维码里的 host 仅作为当前首选展示地址。
- * @param {{deviceName?:string, host?:string, port?:number, discoveryPort?:number}} opts
+ * @param {{deviceName?:string, host?:string, port?:number, discoveryPort?:number, ui?:boolean}} opts
  */
 async function startStation(opts) {
   ensureDirs();
   const identity = loadOrCreateIdentity();
+  const uiActive = !!(opts && opts.ui);
   const explicitName = opts && typeof opts.deviceName === 'string' && opts.deviceName.trim()
     ? cleanDeviceName(opts.deviceName)
     : '';
@@ -1304,6 +1317,7 @@ async function startStation(opts) {
     refreshStationHost(station);
     // 每次重新打开配对页都换一枚新 pairing token，旧截图/旧二维码立即失效
     rotatePairToken(station);
+    if (uiActive) markPairingUi();
     return stationSnapshot();
   }
   const host = String(opts && opts.host || '').trim() || (() => {
@@ -1373,9 +1387,11 @@ async function startStation(opts) {
   const addr = srv.address();
   state.server = srv;
   state.port = addr && typeof addr === 'object' ? addr.port : 0;
+  pairingUiUntil = 0;
   station = state;
   rotatePairToken(state);
   await startStationResponder(state, opts);
+  if (uiActive) markPairingUi();
   return stationSnapshot();
 }
 
@@ -1557,11 +1573,18 @@ function discoverPeerEndpoint(opts, identity, callOpts) {
   }).catch(() => null);
 }
 
+function localLanSummary() {
+  const list = listLanAddresses();
+  return list.length ? list.map((x) => `${x.iface}:${x.address}`).join(', ') : '无';
+}
+
 function mapPairError(e) {
   const msg = e && e.message ? e.message : String(e);
   if (/配对码/.test(msg)) return httpError(403, '配对码无效或已过期，请在对方设备刷新配对二维码');
   if (/指纹/.test(msg)) return httpError(502, '配对证书指纹不匹配，已拒绝连接');
-  if (/timed? ?out|超时/i.test(msg)) return httpError(504, '连接对方超时，请确认对方 App 在前台、两台设备在同一 Wi-Fi/热点并关闭 VPN/AP 隔离');
+  if (/timed? ?out|超时/i.test(msg)) {
+    return httpError(504, '连接对方超时：请确认对方 App 在前台；手机开热点时确认对方已连上热点并刷新二维码，旧版对方需升级到 3.4.3+，并关闭 VPN/AP 隔离');
+  }
   if (/ECONNREFUSED/i.test(msg)) return httpError(502, '对方 App 未运行或网络不可达，请确认对方已打开附近设备配对');
   return e && e.statusCode ? e : httpError(502, msg || '配对失败');
 }
@@ -1592,6 +1615,8 @@ async function pairWithQr(qr, opts) {
       '/v1/pair', { 'X-Wempkg-Pairing': link.pairToken }, body, 8000);
   } catch (e) {
     if (e && e.statusCode) throw mapPairError(e);
+    const firstMsg = e && e.message ? e.message : String(e);
+    console.log(`  📡 附近配对直连 ${link.host}:${link.port} 失败：${firstMsg}；尝试局域网自动发现（本机 ${localLanSummary()}）`);
     // 二维码是换 IP 前展示的 / 多网卡时直连地址可能过期：按二维码里的设备 ID + 证书指纹发现一次
     const found = await discoverPeerEndpoint({
       id: link.deviceId,
@@ -1599,7 +1624,11 @@ async function pairWithQr(qr, opts) {
       token: link.pairToken,
       mode: 'pair',
     }, identity, opts);
-    if (!found) throw mapPairError(e);
+    if (!found) {
+      console.log(`  ⚠ 附近配对自动发现未收到对方应答（本机 ${localLanSummary()}）`);
+      throw mapPairError(e);
+    }
+    console.log(`  📡 附近配对自动发现新地址：${found.host}:${found.port}`);
     try {
       // 发现应答已通过 HMAC 认证；即使地址相同也重试一次，覆盖首次请求偶发超时
       data = await pinnedJsonRequest({ host: found.host, port: found.port, fingerprint: link.fingerprint },
@@ -2477,14 +2506,17 @@ function retryReceive() {
 
 function activeActivity() {
   // 已授权发送端时配对服务必须保持可被局域网访问：计入活跃，避免息屏/切后台被系统冻结。
-  // 仅启动监听但还没有任何已配对发送端时不常驻，避免空转耗电。
+  // 仅启动监听但还没有任何已配对发送端时不常驻，避免空转耗电；
+  // 但正在展示配对二维码时会临时计入活跃，让安卓端在配对页打开期间持有 MulticastLock 收发现广播。
+  const pairingUi = !!station && Date.now() < pairingUiUntil;
   const armed = !!station && loadTrusted().length > 0;
   return {
     sending: isSending(),
     receiving: isReceiving(),
     station: isStationActive(),
     armed,
-    active: isSending() || isReceiving() || armed,
+    pairingUi,
+    active: isSending() || isReceiving() || armed || pairingUi,
   };
 }
 
