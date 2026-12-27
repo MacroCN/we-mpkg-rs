@@ -18,6 +18,12 @@ const tls = require('tls');
 const { URL } = require('url');
 const { config, effectiveProxy } = require('./config');
 
+/** TLS SNI 不能写 IP 字面量（Node 22+ 会报 DEP0123）；IP 直接留空。 */
+function tlsServername(host) {
+  const h = String(host || '').trim().replace(/^\[|\]$/g, '');
+  return h && !net.isIP(h) ? h : undefined;
+}
+
 const DIRECT_TIMEOUT = Math.max(1000, parseInt(process.env.WE_MPKG_DIRECT_TIMEOUT_MS || '5000', 10));
 
 function parseProxy(raw) {
@@ -89,7 +95,7 @@ function proxyTlsOptions(options, host) {
     localAddress: _localAddress, localPort: _localPort, lookup: _lookup, hints: _hints,
     agent: _agent, createConnection: _createConnection, ...rest
   } = options || {};
-  return Object.assign(rest, { servername: (options && options.servername) || host });
+  return Object.assign(rest, { servername: tlsServername((options && options.servername) || host) });
 }
 
 // 元信息请求优先代理；资源 CDN 不在这些域名里，保持直连优先

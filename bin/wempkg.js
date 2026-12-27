@@ -15,6 +15,10 @@
  */
 const fs = require('fs');
 const path = require('path');
+// Node 22+ 把流默认 highWaterMark 从 16KB 提高到 64KB；安卓端并发下载/转换流多，
+// 显式保持旧版 16KB 口径，避免升级运行时后常驻内存无谓上涨。
+const stream = require('stream');
+if (typeof stream.setDefaultHighWaterMark === 'function') stream.setDefaultHighWaterMark(false, 16 * 1024);
 const { config, ensureDirs } = require('../src/config');
 // 日志采集总开关要在任何模块打日志之前装好：关了就丢弃 log/info/warn，
 // 只留 error 与崩溃栈（安卓设置页的「日志采集」写 .cache/logcap-off）

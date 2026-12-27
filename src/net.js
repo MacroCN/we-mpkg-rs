@@ -7,6 +7,7 @@
 const http = require('http');
 const https = require('https');
 const tls = require('tls');
+const net = require('net');
 const crypto = require('crypto');
 const { URL } = require('url');
 const fs = require('fs');
@@ -14,6 +15,12 @@ const path = require('path');
 const { config, effectiveProxy } = require('./config');
 const guard = require('./guard');
 const { withFamily } = require('./netpref');
+
+/** TLS SNI 不能写 IP 字面量（Node 22+ 会报 DEP0123）；IP 直接留空。 */
+function tlsServername(host) {
+  const h = String(host || '').trim().replace(/^\[|\]$/g, '');
+  return h && !net.isIP(h) ? h : undefined;
+}
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
 
@@ -215,7 +222,7 @@ function tunnelAgent(proxy, u, timeout) {
           localAddress: _localAddress, localPort: _localPort, lookup: _lookup, hints: _hints,
           agent: _agent, createConnection: _createConnection, ...tlsOpts
         } = options;
-        tlsOpts.servername = options.servername || u.hostname;
+        tlsOpts.servername = tlsServername(options.servername || u.hostname);
         const secure = tls.connect(Object.assign(tlsOpts, { socket }));
         secure.once('secureConnect', () => finish(null, secure));
         secure.once('error', (e) => { secure.destroy(); finish(e); });

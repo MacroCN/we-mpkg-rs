@@ -14,10 +14,10 @@ name: Android armv7
 # 只把 ABI 换成 armeabi-v7a、把 16 KB 页对齐去掉（32 位 ARM 设备是 4 KB 页）。
 #
 # 原生库来源：
-#   libnode.so / libc++_shared.so / libffmpeg.so（含 node 头文件）打成
-#   android-armv7-prebuilt-v1.tar.gz 挂在 release 的 android-armv7-prebuilt-v1 tag 下，
-#   与 arm64 的 android-node-prebuilt-v1 一个套路，下载后校验 sha256。
-#   libwempkg-node.so 每次用仓库里的 src/main/jni/shim.cpp 现场编译；
+#   libnode.so / libc++_shared.so / include/node 来自独立运行时仓库 MacroCN/we-mpkg-node
+#   的固定 Release 附件（Node.js 24.24.0，16 KB 页对齐，无 ICU），下载后校验 sha256；
+#   libffmpeg.so 仍取自 android-armv7-prebuilt-v1.tar.gz（旧预编译包只复用其中的 ffmpeg）。
+#   libwempkg-node.so 每次用仓库里的 src/main/jni/shim.cpp 现场编译（Node 24 头文件要求 C++20）；
 #   librusttex.so 每次用 rust/tex-cli 现场编（cargo cdylib，armv7-linux-androideabi），保证跟主线一致。
 #
 # 重新生成预编译包：bash tools/pack-armv7-prebuilt.sh <三个 .so 所在目录> <node 头文件目录>
@@ -54,6 +54,9 @@ env:
   PREBUILT_TAG: android-armv7-prebuilt-v1
   PREBUILT_FILE: android-armv7-prebuilt-v1.tar.gz
   PREBUILT_SHA256: 6c858f8accb5a05baf037a125e0d8d8fb7b34fcb26945bf27341640221c6579d
+  RUNTIME_TAG: node-v24.24.0-wempkg.1
+  RUNTIME_FILE: node-v24.24.0-wempkg.1-android-armeabi-v7a.tar.gz
+  RUNTIME_SHA256: 5d8595873eb283f3e82ec72f85972282cf4be418cfc864c86068ae60cefffd10
 
 jobs:
   armv7:
@@ -131,7 +134,7 @@ jobs:
         uses: actions/cache@v5
         with:
           path: .cache/armv7-prebuilt
-          key: armv7-prebuilt-v1-${{ runner.os }}
+          key: armv7-prebuilt-node24-v1-${{ runner.os }}
 
       - name: Fetch armv7 prebuilt native libs
         run: |
@@ -143,14 +146,23 @@ jobs:
             curl -L --retry 3 -o ".cache/armv7-prebuilt/${PREBUILT_FILE}" \
               "https://github.com/MacroCN/we-mpkg-rs/releases/download/${PREBUILT_TAG}/${PREBUILT_FILE}"
           fi
+          if [ ! -s ".cache/armv7-prebuilt/${RUNTIME_FILE}" ]; then
+            curl -L --retry 3 -o ".cache/armv7-prebuilt/${RUNTIME_FILE}" \
+              "https://github.com/MacroCN/we-mpkg-node/releases/download/${RUNTIME_TAG}/${RUNTIME_FILE}"
+          fi
           # 校验和始终跑一遍：缓存里的文件被污染也能当场发现
           echo "${PREBUILT_SHA256}  .cache/armv7-prebuilt/${PREBUILT_FILE}" | sha256sum -c -
-          rm -rf .cache/armv7-prebuilt/vendor
-          mkdir -p .cache/armv7-prebuilt/vendor
+          echo "${RUNTIME_SHA256}  .cache/armv7-prebuilt/${RUNTIME_FILE}" | sha256sum -c -
+          rm -rf .cache/armv7-prebuilt/vendor .cache/armv7-prebuilt/vendor-node
+          mkdir -p .cache/armv7-prebuilt/vendor .cache/armv7-prebuilt/vendor-node
           tar -xzf ".cache/armv7-prebuilt/${PREBUILT_FILE}" -C .cache/armv7-prebuilt/vendor
-          for lib in libnode.so libc++_shared.so libffmpeg.so; do
-            cp ".cache/armv7-prebuilt/vendor/${ABI}/${lib}" "android/app/src/main/jniLibs/${ABI}/${lib}"
-          done
+          tar -xzf ".cache/armv7-prebuilt/${RUNTIME_FILE}" -C .cache/armv7-prebuilt/vendor-node
+          # 旧包只取 ffmpeg；libnode / libc++ / 头文件一律用新的 Node 24 运行时，避免版本混装
+          cp ".cache/armv7-prebuilt/vendor/${ABI}/libffmpeg.so" "android/app/src/main/jniLibs/${ABI}/libffmpeg.so"
+          cp ".cache/armv7-prebuilt/vendor-node/${ABI}/libnode.so" \
+            ".cache/armv7-prebuilt/vendor-node/${ABI}/libc++_shared.so" \
+            "android/app/src/main/jniLibs/${ABI}/"
+          grep -aFq 'node.js/v24.24.0' "android/app/src/main/jniLibs/${ABI}/libnode.so"
           ls -lh "android/app/src/main/jniLibs/${ABI}"
 
       - name: Compile JNI shim (armv7a)
@@ -159,8 +171,8 @@ jobs:
           TOOLCHAIN="$ANDROID_HOME/ndk/${ANDROID_NDK_VERSION}/toolchains/llvm/prebuilt/linux-x86_64/bin"
           JNI="android/app/src/main/jniLibs/${ABI}"
           "$TOOLCHAIN/armv7a-linux-androideabi24-clang++" \
-            -shared -fPIC -O2 -std=c++17 \
-            -I .cache/armv7-prebuilt/vendor/include/node \
+            -shared -fPIC -O2 -std=c++20 \
+            -I .cache/armv7-prebuilt/vendor-node/include/node \
             android/app/src/main/jni/shim.cpp \
             -o "$JNI/libwempkg-node.so" \
             -L "$JNI" -lnode -llog -landroid

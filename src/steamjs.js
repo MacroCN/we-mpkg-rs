@@ -13,6 +13,7 @@
  */
 
 const fs = require('fs');
+const net = require('net');
 const path = require('path');
 const { config, ensureDirs, effectiveProxy } = require('./config');
 const netagent = require('./netagent');
@@ -21,6 +22,12 @@ const cdn = require('./cdn');
 const logsafe = require('./logsafe');
 const { warnOnce } = require('./warn');
 const mstats = require('./mstats');
+
+/** TLS SNI 不能写 IP 字面量（Node 22+ 会报 DEP0123 且握手本来就无法按 IP 做 SNI）；IP 直接留空。 */
+function tlsServername(host) {
+  const h = String(host || '').trim().replace(/^\[|\]$/g, '');
+  return h && !net.isIP(h) ? h : undefined;
+}
 
 const APP_ID = 431960;
 const DEPOT_ID = 431960;
@@ -609,7 +616,7 @@ function probeCmEndpoint(endpoint, timeoutMs) {
     const timer = setTimeout(() => finish(null), timeoutMs);
     try {
       const tls = require('tls');
-      sock = tls.connect({ host, port, servername: host, rejectUnauthorized: false });
+      sock = tls.connect({ host, port, servername: tlsServername(host), rejectUnauthorized: false });
       sock.once('secureConnect', () => finish(Date.now() - t0));
       sock.once('error', () => finish(null));
     } catch { finish(null); }
@@ -651,7 +658,7 @@ function probeCmEndpointViaProxy(endpoint, proxyUrl, timeoutMs) {
         path: '/',
         method: 'GET',
         agent,
-        servername: host,
+        servername: tlsServername(host),
         rejectUnauthorized: false,
         headers: { Connection: 'close' },
       });

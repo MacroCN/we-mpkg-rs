@@ -25,9 +25,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # 18 = 真机 libnode 的版本（18.20.4，且没有 ICU）；24 = 开发机/CI 的默认版本。
-        # 只在 24 上跑会漏掉「用到了新版本才有的 API」「和小 ICU 相关的行为差异」这类问题。
-        node: ['18', '24']
+        # 真机 libnode 与开发机/CI 统一为 Node 24（真机 runtime 为 24.24.0 无 ICU）。
+        # 运行时固定版本见 MacroCN/we-mpkg-node 的 Release。
+        node: ['24']
     steps:
       - uses: actions/checkout@v7
 

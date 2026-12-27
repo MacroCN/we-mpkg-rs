@@ -106,36 +106,36 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      # 预编译原生库（libnode 等）来自 release 附件，按附件版本做 key。
-      # v2 起包里带 include/node：JNI 桥改为在本流水线现场编译（见下一步），
-      # 不再直接用包里那份快照——否则 shim 一加参数（logPath / nativeLibDir / publicDownloads）
-      # 旧 .so 就静默按老签名取值，node.log 写不出来都没有报错。
+      # 预编译原生库（libnode / libc++_shared / include/node）来自独立运行时仓库
+      # MacroCN/we-mpkg-node 的固定 Release 附件（Node.js 24.24.0，16 KB 页对齐，无 ICU）。
+      # 包里带 include/node：JNI 桥在本流水线现场编译（见下一步），不能再沿用旧包里那份
+      # 快照，否则 shim 参数变化会静默按老签名取值，node.log 写不出来都没有报错。
       - name: Cache prebuilt native libraries
         uses: actions/cache@v5
         with:
           path: .cache/native-prebuilt
-          key: native-prebuilt-v2-${{ runner.os }}
+          key: native-prebuilt-node24-v1-${{ runner.os }}
 
       - name: Fetch prebuilt native libraries
         run: |
           set -e
           mkdir -p .cache/native-prebuilt android/app/src/main/jniLibs/arm64-v8a
-          FILE="android-node-prebuilt-v2.tar.gz"
+          FILE="node-v24.24.0-wempkg.1-android-arm64-v8a.tar.gz"
           if [ ! -s ".cache/native-prebuilt/$FILE" ]; then
             curl -L --retry 3 -o ".cache/native-prebuilt/$FILE" \
-              "https://github.com/MacroCN/we-mpkg-rs/releases/download/android-node-prebuilt-v2/$FILE"
+              "https://github.com/MacroCN/we-mpkg-node/releases/download/node-v24.24.0-wempkg.1/$FILE"
           fi
           # 校验和始终跑：缓存里的文件被污染也能当场发现
-          echo "F139A3BE1CE7D0D530902A270EB6B84480F2B203760BF128BABFB21363A04527  .cache/native-prebuilt/$FILE" | sha256sum -c -
+          echo "8d1b1bb22308b20230d18a3d7f343a6e28f2bafd2b2443f91bf10d9bc0a22991  .cache/native-prebuilt/$FILE" | sha256sum -c -
           rm -rf .cache/native-prebuilt/vendor
           mkdir -p .cache/native-prebuilt/vendor
           tar -xzf ".cache/native-prebuilt/$FILE" -C .cache/native-prebuilt/vendor
+          grep -aFq 'node.js/v24.24.0' .cache/native-prebuilt/vendor/arm64-v8a/libnode.so
           cp .cache/native-prebuilt/vendor/arm64-v8a/*.so android/app/src/main/jniLibs/arm64-v8a/
           ls -lh android/app/src/main/jniLibs/arm64-v8a
 
-      # 只 strip libc++_shared.so。
-      # libnode.so 的调试段是压缩存储（SHF_COMPRESSED），llvm-strip 会先解压再重写，
-      # 实测 62.5MB -> 75.8MB（APK 反而涨 7MB），所以不能直接 strip；要瘦它只能重编译。
+      # 只 strip libc++_shared.so。libnode.so 在运行时仓库构建时已经 llvm-strip 过；
+      # 对 libnode 再 strip 没有收益，旧包时代反而可能把压缩调试段解压导致体积上涨。
       - name: Strip prebuilt native libraries
         run: |
           TOOLCHAIN="$ANDROID_HOME/ndk/${ANDROID_NDK_VERSION}/toolchains/llvm/prebuilt/linux-x86_64/bin"
@@ -156,7 +156,7 @@ jobs:
           TOOLCHAIN="$ANDROID_HOME/ndk/${ANDROID_NDK_VERSION}/toolchains/llvm/prebuilt/linux-x86_64/bin"
           JNI=android/app/src/main/jniLibs/arm64-v8a
           "$TOOLCHAIN/clang++" --target=aarch64-linux-android24 \
-            -shared -fPIC -O2 -std=c++17 \
+            -shared -fPIC -O2 -std=c++20 \
             -I .cache/native-prebuilt/vendor/include/node \
             -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384 \
             android/app/src/main/jni/shim.cpp \
