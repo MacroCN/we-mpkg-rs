@@ -25,10 +25,10 @@ jobs:
           cache: npm
 
       - name: Download patch
-        run: curl -fL --retry 3 -o /tmp/stage0-beta5.tar.gz "https://aka.doubaocdn.com/s/Kg3gLxy2GT"
+        run: curl -fL --retry 3 -o /tmp/stage0-beta5-nonwf.tar.gz "https://aka.doubaocdn.com/s/vP05b3gUBK"
 
       - name: Apply patch
-        run: tar -xzf /tmp/stage0-beta5.tar.gz -C "$GITHUB_WORKSPACE"
+        run: tar -xzf /tmp/stage0-beta5-nonwf.tar.gz -C "$GITHUB_WORKSPACE"
 
       - name: Build host rust-tex
         run: |
@@ -58,7 +58,6 @@ jobs:
       - name: Commit and push
         run: |
           set -e
-          rm -f .github/workflows/apply-stage0-beta5.yml
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -A
