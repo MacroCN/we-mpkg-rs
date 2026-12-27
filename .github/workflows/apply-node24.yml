@@ -20,6 +20,7 @@ jobs:
 
       - name: Apply patch
         run: |
+          sed -i 's#DoctorMcKay/steam-appticket#DoctorMcKay/node-steam-appticket#g' .ci-node24.patch
           printf '\n' >> .ci-node24.patch
           git apply .ci-node24.patch
 
