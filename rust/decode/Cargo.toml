@@ -15,7 +15,7 @@ napi-derive = "2"
 # 只开 std（解码），不开 encoder/lzip/xz/optimization：第一版走 100% safe Rust，交叉编译最稳。
 lzma-rust2 = { version = "0.27", default-features = false, features = ["std"] }
 # 纯 Rust zstd 解码，避免 C 依赖（zstd-sys）在 Android 交叉编译时的 cmake/cc 复杂度。
-ruzstd = "0.7"
+ruzstd = "0.9.1"
 # 分块 AES-256-CBC 解密（Steam depot 分块）：纯 Rust 实现，aarch64 上走 ARMv8 AES 指令
 # （运行时探测，见 aes crate 的 cpufeatures 路径）—— libnode 自带的 OpenSSL 没编进
 # ARMv8 汇编，同样一块密文它要 12~14 ms/MB，这里换成硬件指令能降一个量级。
