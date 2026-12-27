@@ -51,10 +51,10 @@ jobs:
       - name: Run tests
         run: node test/run-tests.js
 
-      - name: Commit generated assets and remove temp files
+      - name: Commit generated assets
         run: |
           set -euo pipefail
-          rm -f .ci-node24.patch .github/workflows/apply-node24.yml
+          rm -f .ci-node24.patch
           git config user.name github-actions[bot]
           git config user.email 41898282+github-actions[bot]@users.noreply.github.com
           git add -A
