@@ -650,6 +650,19 @@ async function cleanupPart(sha256) {
   try { await fs.promises.unlink(partPathFor(sha256)); } catch { /* 不存在 */ }
 }
 
+/** 当前接收任务仍可能续传的断点文件名（含失败待重试），清理孤儿残留时必须保留。 */
+function activePartNames() {
+  const t = receiverTask;
+  if (!t || !Array.isArray(t.files)) return [];
+  const out = [];
+  for (const f of t.files) {
+    if (!f || !f.sha256) continue;
+    if (f.status === 'done' || f.status === 'skipped') continue;
+    out.push(path.basename(partPathFor(f.sha256)));
+  }
+  return out;
+}
+
 // ---------------- 发送端 ----------------
 
 /**
@@ -1955,8 +1968,12 @@ function validateManifest(raw) {
   return { deviceName: cleanDeviceName(raw.deviceName), files, maxStreams: Number(raw.maxStreams) || 2 };
 }
 
+const PROBE_TOTAL_TIMEOUT_MS = 12000;
+const PROBE_HEADER_TIMEOUT_MS = 8000;
+
 async function probeRemote(qr) {
   const link = parseQr(qr);
+  const probeStartedAt = Date.now();
   let resp;
   try {
     resp = await pinnedRequest({
@@ -1966,7 +1983,8 @@ async function probeRemote(qr) {
       method: 'GET',
       headers: { 'X-Wempkg-Share': link.token },
       fingerprint: link.fingerprint,
-      timeoutMs: 12000,
+      // 响应头 + 响应体合计不超过 PROBE_TOTAL_TIMEOUT_MS，必须小于发送端 /v1/send 的 15 秒等待预算。
+      timeoutMs: PROBE_HEADER_TIMEOUT_MS,
     });
   } catch (e) {
     const msg = e && e.message ? e.message : String(e);
@@ -1988,7 +2006,8 @@ async function probeRemote(qr) {
   }
   let body;
   try {
-    body = await readJsonBody(resp);
+    const remainMs = Math.max(500, PROBE_TOTAL_TIMEOUT_MS - (Date.now() - probeStartedAt));
+    body = await readJsonBody(resp, 2 * 1024 * 1024, remainMs);
   } catch (e) {
     throw httpError(502, `发送端清单无效：${e && e.message ? e.message : e}`);
   }
@@ -2606,13 +2625,18 @@ function activeActivity() {
   // 但正在展示配对二维码时会临时计入活跃，让安卓端在配对页打开期间持有 MulticastLock 收发现广播。
   const pairingUi = !!station && Date.now() < pairingUiUntil;
   const armed = !!station && loadTrusted().length > 0;
+  const sending = isSending();
+  const receiving = isReceiving();
   return {
-    sending: isSending(),
-    receiving: isReceiving(),
+    sending,
+    receiving,
     station: isStationActive(),
     armed,
     pairingUi,
-    active: isSending() || isReceiving() || armed || pairingUi,
+    // active：后台待接收也保持 connectedDevice 前台服务，避免配对后息屏收不到；但不等于要一直持唤醒锁。
+    active: sending || receiving || armed || pairingUi,
+    // locks：只有真正传输/配对页发现期间才需要唤醒锁/组播锁；仅 armed 空闲不持锁。
+    locks: sending || receiving || pairingUi,
   };
 }
 
@@ -2653,6 +2677,7 @@ module.exports = {
   retryReceive,
   isReceiving,
   activeActivity,
+  activePartNames,
   getReceivedMeta,
   forgetReceived,
   listOutputFiles,

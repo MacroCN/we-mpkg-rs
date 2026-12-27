@@ -168,6 +168,8 @@ fun OutputsScreen() {
     }
 
     fun openToolbox(f: OutputFile) {
+        // 选择器/拷贝/导入进行中时不抢弹层并复位 toolboxBusy，避免后台回调回来覆盖当前工具箱状态
+        if (toolboxBusy || storageBusy) return
         toolboxFile = f
         inspectData = null
         inspectErr = null
@@ -224,6 +226,7 @@ fun OutputsScreen() {
     }
 
     fun openStorage() {
+        if (toolboxBusy || storageBusy) return
         storageMsg = null
         storageMsgErr = false
         modal = "storage"
@@ -333,7 +336,13 @@ fun OutputsScreen() {
     }
 
     fun runReplaceStaged(entry: String, stagedPath: String) {
-        val cur = toolboxFile ?: return
+        val cur = toolboxFile
+        if (cur == null) {
+            toolboxBusy = false
+            Toast.makeText(context, t("找不到要替换的成品，请重新打开工具箱", "Target output is gone, please reopen the toolbox"), Toast.LENGTH_LONG).show()
+            return
+        }
+        toolboxBusy = true
         scope.launch {
             try {
                 val r = Api.post(
@@ -1149,6 +1158,8 @@ private fun cacheGroupLabel(key: String, fallback: String): String = when (key) 
     "shader" -> t("着色器缓存", "Shader cache")
     "preview" -> t("播放/预览缓存", "Play/preview cache")
     "manifests" -> t("清单缓存", "Manifest cache")
+    "residue" -> t("成品目录临时残留", "Output temp residue")
+    "toolbox" -> t("工具箱提取/解包", "Toolbox extract/unpack")
     "logs" -> t("日志", "Logs")
     "other" -> t("其他缓存", "Other cache")
     else -> fallback.ifBlank { t("其他缓存", "Other cache") }

@@ -617,14 +617,24 @@ function isReplaceablePath(p) {
   return REPLACE_EXT.has(ext);
 }
 
+function safeOutputExt(ext) {
+  const raw = String(ext == null ? '' : ext).trim();
+  const e = raw.startsWith('.') ? raw : `.${raw}`;
+  // 容器里的条目扩展名完全不可信：只保留短 ASCII 扩展名，否则统一落成 .bin，避免 ENAMETOOLONG / 怪文件名
+  return /^\.[A-Za-z0-9]{1,16}$/.test(e) ? e : '.bin';
+}
+
 function uniqueName(dir, stem, ext) {
-  const cleanExt = ext.startsWith('.') ? ext : `.${ext}`;
+  const cleanExt = safeOutputExt(ext);
   const cleanStem = String(stem || 'output').replace(/[\u0000-\u001f\u007f<>:"/\\|?*]/g, '_').replace(/^\.+/, '').trim() || 'output';
-  // 给 " (999)" 最短重名后缀和扩展名预留字节，按 UTF-8 截断避免中文长标题触发 ENAMETOOLONG
-  const suffixBudget = Buffer.byteLength(cleanExt, 'utf8') + 8;
-  const baseStem = truncateUtf8(cleanStem, Math.max(1, 255 - suffixBudget)) || 'output';
+  // 给 " (999)" 重名后缀和扩展名预留字节，按 UTF-8 截断避免中文长标题/超长扩展名触发 ENAMETOOLONG
+  const baseStem = cleanStem;
   for (let i = 0; i < 1000; i++) {
-    const name = i === 0 ? `${baseStem}${cleanExt}` : `${baseStem} (${i + 1})${cleanExt}`;
+    const suffix = i === 0 ? '' : ` (${i + 1})`;
+    const budget = 255 - Buffer.byteLength(suffix + cleanExt, 'utf8');
+    const useStem = truncateUtf8(baseStem, Math.max(1, budget)) || 'output';
+    const name = `${useStem}${suffix}${cleanExt}`;
+    if (Buffer.byteLength(name, 'utf8') > 255) continue;
     if (!fs.existsSync(path.join(dir, name))) return name;
   }
   throw httpError(409, '输出目录中同名文件过多');
@@ -917,20 +927,39 @@ async function unpackMpkg(filePath, outDir) {
   const srcFh = await fsp.open(filePath, 'r');
   let written = 0;
   const skipped = [];
+  const conflictCodes = new Set(['EEXIST', 'ENOTDIR', 'EISDIR', 'ENAMETOOLONG', 'ELOOP']);
   try {
     for (const e of chk.entries) {
+      const parts = String(e.path || '').split('/');
+      if (parts.some((part) => Buffer.byteLength(part, 'utf8') > 255)) {
+        skipped.push({ path: e.path, reason: '文件名组件过长' });
+        continue;
+      }
       let dest;
       try { dest = pkgformat.safeJoin(full, e.path); } catch { skipped.push({ path: e.path, reason: '路径不安全' }); continue; }
       const resolved = path.resolve(dest);
       if (resolved !== path.resolve(full) && !resolved.startsWith(path.resolve(full) + path.sep)) {
         skipped.push({ path: e.path, reason: '路径越界' }); continue;
       }
-      await fsp.mkdir(path.dirname(resolved), { recursive: true });
-      const dstFh = await fsp.open(resolved, 'wx', 0o644);
+      let dstFh = null;
+      let created = false;
       try {
+        await fsp.mkdir(path.dirname(resolved), { recursive: true });
+        dstFh = await fsp.open(resolved, 'wx', 0o644);
+        created = true;
         if (e.length > 0) await copyRange(srcFh, e.absStart, dstFh, 0, e.length);
-      } finally { try { await dstFh.close(); } catch { /* ignore */ } }
-      written++;
+        await dstFh.close(); dstFh = null;
+        written++;
+      } catch (err) {
+        if (dstFh) { try { await dstFh.close(); } catch { /* ignore */ } }
+        if (created) { try { await fsp.unlink(resolved); } catch { /* ignore */ } }
+        if (err && conflictCodes.has(err.code)) {
+          // 文件/目录同名冲突、重复条目、单段名称超长：只跳过坏条目，不能让整个解包报 500 并清空已解出的文件
+          skipped.push({ path: e.path, reason: err.code === 'ENAMETOOLONG' ? '文件名组件过长' : '路径冲突' });
+          continue;
+        }
+        throw err;
+      }
     }
   } catch (e) {
     try { await srcFh.close(); } catch { /* ignore */ }

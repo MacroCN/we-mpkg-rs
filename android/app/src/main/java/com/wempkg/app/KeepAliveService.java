@@ -39,8 +39,9 @@ import java.util.concurrent.Executors;
  *  • 界面发起下载/打包/继续/重试任务、CDN 测速、检查更新、导出诊断包、下载更新包时，
  *    会先通过 {@link #hold} 或 {@link #syncNode} 拉起本服务；
  *  • 服务运行期间每 2.5 秒轮询 /api/activity（Node 的排队/下载/打包/测速/检查更新状态，
- *    以及附近分享「已配对等待接收」状态），只有任务/附近分享仍活跃或还有 Java 侧租约时才保持
- *    前台服务并持有 PARTIAL_WAKE_LOCK；下载类任务走 dataSync，附近分享待接收走 connectedDevice；
+ *    以及附近分享「已配对等待接收」状态）。下载类任务走 dataSync，附近分享待接收走 connectedDevice；
+ *    只有真实传输/配对页发现期间才持有 PARTIAL_WAKE_LOCK 与组播锁，仅「已配对等待接收」时
+ *    只保留 connectedDevice 前台服务、不持唤醒锁，避免配对一个设备后息屏永久耗电；
  *  • 任务暂停、完成、失败、取消，或租约全部释放后，连续确认空闲两次就撤通知、
  *    释放唤醒锁并 stopSelf()，不再耗电也不再占前台服务额度；
  *  • 进程被杀后不自动拉起（START_NOT_STICKY）；没有 Node 进程时保活没有意义。
@@ -54,12 +55,15 @@ public class KeepAliveService extends Service {
     private static final int NOTIFICATION_ID = 1001;
     private static final String ACTION_STOP = "com.wempkg.app.STOP_KEEPALIVE";
     private static final String EXTRA_FG_TYPE = "fg_type";
+    private static final String EXTRA_HOLD_LOCKS = "hold_locks";
     private static final int TYPE_TASK = ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC;
     private static final int TYPE_CONNECTED = ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE;
     private static final int PORT = AppPorts.WEB;
 
     /** 活跃期间轮询 Node 状态的间隔 */
     private static final long POLL_ACTIVE_MS = 2500L;
+    /** 已配对后台待接收（仅保留 connectedDevice 前台服务、不持锁）时的轮询间隔；息屏时由系统休眠自动暂停 */
+    private static final long POLL_STANDBY_MS = 10000L;
     /** 首次看到空闲后的二次确认间隔（防止任务切换瞬间误停） */
     private static final long POLL_IDLE_MS = 800L;
     /** /api/activity 读超时（可能只是正忙）时再试的间隔 */
@@ -100,14 +104,15 @@ public class KeepAliveService extends Service {
      * 否则服务会在首次空闲确认后自行停止。
      */
     public static void start(Context ctx) {
-        start(ctx, TYPE_TASK);
+        start(ctx, TYPE_TASK, true);
     }
 
-    private static void start(Context ctx, int fgType) {
+    private static void start(Context ctx, int fgType, boolean holdLocks) {
         if (ctx == null) return;
         Context app = ctx.getApplicationContext();
         Intent i = new Intent(app, KeepAliveService.class);
         i.putExtra(EXTRA_FG_TYPE, fgType == TYPE_CONNECTED ? TYPE_CONNECTED : TYPE_TASK);
+        i.putExtra(EXTRA_HOLD_LOCKS, holdLocks);
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 app.startForegroundService(i);
@@ -132,7 +137,7 @@ public class KeepAliveService extends Service {
         String name = (tag == null || tag.trim().isEmpty()) ? "work" : tag.trim();
         String token = name + "#" + System.nanoTime();
         LEASES.put(token, SystemClock.elapsedRealtime() + LEASE_MAX_MS);
-        start(ctx, TYPE_TASK);
+        start(ctx, TYPE_TASK, true);
         return token;
     }
 
@@ -169,8 +174,9 @@ public class KeepAliveService extends Service {
                         }
                     }
                     if (INSTANCE == null) {
-                        if (r == 1) start(app, TYPE_TASK);
-                        else if (r == 4) start(app, TYPE_CONNECTED);
+                        if (r == 1) start(app, TYPE_TASK, true);
+                        else if (r == 4) start(app, TYPE_CONNECTED, true);
+                        else if (r == 5) start(app, TYPE_CONNECTED, false);
                     }
                 } catch (Throwable ignored) { /* 检查失败就保持现状，下次任务触达再试 */ }
             }
@@ -189,7 +195,7 @@ public class KeepAliveService extends Service {
         uiToken = NodeRunner.uiToken(this);
     }
 
-    private void ensureForegroundAndLock(int requestedType) {
+    private void ensureForegroundAndLock(int requestedType, boolean holdLocks) {
         int type = requestedType == TYPE_CONNECTED ? TYPE_CONNECTED : TYPE_TASK;
         if (!foregroundStarted) {
             Notification n = buildNotification(type);
@@ -217,7 +223,13 @@ public class KeepAliveService extends Service {
             }
         }
         if (!foregroundStarted) return;
-        // 附近分享待接收期间才持有 Wi-Fi 组播锁：让局域网 UDP 发现探测能被收到；切回普通任务或停止时立即释放。
+        if (!holdLocks) {
+            // 仅已配对后台待接收：连接已由 connectedDevice 前台服务保活，不需要 CPU 常亮与组播锁。
+            releaseMulticastLock();
+            releaseWakeLock();
+            return;
+        }
+        // 真实发送/接收或配对页发现期间才持有组播锁，让局域网 UDP 发现探测能被收到；切回普通任务立即释放。
         if (foregroundType == TYPE_CONNECTED) acquireMulticastLock();
         else releaseMulticastLock();
         try {
@@ -280,7 +292,8 @@ public class KeepAliveService extends Service {
             return START_NOT_STICKY;
         }
         int requestedType = intent != null ? intent.getIntExtra(EXTRA_FG_TYPE, TYPE_TASK) : TYPE_TASK;
-        ensureForegroundAndLock(requestedType);
+        boolean holdLocks = intent == null || intent.getBooleanExtra(EXTRA_HOLD_LOCKS, true);
+        ensureForegroundAndLock(requestedType, holdLocks);
         if (!foregroundStarted) {
             releaseWakeLock();
             releaseMulticastLock();
@@ -335,7 +348,9 @@ public class KeepAliveService extends Service {
     }
 
     /**
-     * 查询 /api/activity。返回 1=下载/打包等任务活跃（dataSync）、4=附近分享待接收（connectedDevice）、
+     * 查询 /api/activity。返回 1=下载/打包等任务活跃（dataSync + 锁）、
+     * 4=附近分享真实传输/配对页发现（connectedDevice + 锁）、
+     * 5=已配对后台待接收（仅 connectedDevice 前台服务，不持唤醒锁/组播锁）、
      * 0=空闲、-3=Node 已不在监听（连接被拒）、-1=读超时/其它（可能只是正忙，不能据此放锁）。
      */
     private int queryNodeActivity() {
@@ -354,7 +369,7 @@ public class KeepAliveService extends Service {
     private void evaluate() {
         if (!foregroundStarted || handler == null) return;
         if (hasActiveLease()) {
-            ensureForegroundAndLock(TYPE_TASK);
+            ensureForegroundAndLock(TYPE_TASK, true);
             idlePolls = 0;
             unknownSince = 0L;
             schedule(POLL_ACTIVE_MS);
@@ -390,17 +405,23 @@ public class KeepAliveService extends Service {
     private void applyActivity(int nodeActive) {
         if (!foregroundStarted || handler == null) return;
         if (hasActiveLease()) {
-            ensureForegroundAndLock(TYPE_TASK);
+            ensureForegroundAndLock(TYPE_TASK, true);
             idlePolls = 0;
             unknownSince = 0L;
             schedule(POLL_ACTIVE_MS);
             return;
         }
         if (nodeActive == 1 || nodeActive == 4) {
-            ensureForegroundAndLock(nodeActive == 4 ? TYPE_CONNECTED : TYPE_TASK);
+            ensureForegroundAndLock(nodeActive == 4 ? TYPE_CONNECTED : TYPE_TASK, true);
             idlePolls = 0;
             unknownSince = 0L;
             schedule(POLL_ACTIVE_MS);
+        } else if (nodeActive == 5) {
+            // 已配对等待接收：保持 connectedDevice 前台服务，但释放唤醒锁与组播锁，避免息屏持续耗电。
+            ensureForegroundAndLock(TYPE_CONNECTED, false);
+            idlePolls = 0;
+            unknownSince = 0L;
+            schedule(POLL_STANDBY_MS);
         } else if (nodeActive == 0 || nodeActive == -3) {
             // 空闲，或 Node 已不在监听（连接被拒 = 没有任务在跑）：按空闲连续确认后收尾
             unknownSince = 0L;
@@ -511,7 +532,7 @@ public class KeepAliveService extends Service {
         return b.build();
     }
 
-    /** 返回 1=任务活跃，4=附近分享待接收，0=空闲，-2=需要重读 ui-token，-3=连接被拒(Node 不在监听)，-1=读超时/其它 */
+    /** 返回 1=任务活跃，4=附近分享传输/发现（需持锁），5=附近分享已配对待接收（不持锁），0=空闲，-2=需要重读 ui-token，-3=连接被拒(Node 不在监听)，-1=读超时/其它 */
     private static int fetchActivity(Context ctx, String token) {
         HttpURLConnection conn = null;
         try {
@@ -529,7 +550,9 @@ public class KeepAliveService extends Service {
             JSONObject o = new JSONObject(body);
             if (!o.optBoolean("ok", false)) return -1;
             if (!o.optBoolean("active", false)) return 0;
-            return o.optBoolean("dataSync", true) ? 1 : 4;
+            if (o.optBoolean("dataSync", true)) return 1;
+            // 旧服务端没有 holdLocks 字段时按 true 处理，兼容原来的持锁行为
+            return o.optBoolean("holdLocks", true) ? 4 : 5;
         } catch (java.net.ConnectException t) {
             // 127.0.0.1 连接被拒 = Node 没在监听：没有下载中心/主服务，一定没有任务在跑
             return -3;

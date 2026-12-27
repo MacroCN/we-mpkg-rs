@@ -4,6 +4,8 @@
  *
  * 所有删除都只作用于：
  *  - config.CACHE_DIR 下的临时/续转/着色器/旧播放缓存（正在使用的由 mtime 保护）；
+ *  - config.OUTPUT_DIR 下的临时残留（断点 .part、.mpkgtool/.recv/pack 临时文件，保留活跃接收的 part）
+ *    与工具箱产物（toolbox/ 及旧版 *_解包 目录）；
  *  - config.OUTPUT_DIR 下的 .mpkg / .zip 成品（仅显式勾选旧成品或重复文件时）。
  * 不会碰设置、登录态、配对记录等小文件。
  */
@@ -56,6 +58,95 @@ async function pathBytes(p) {
   return total;
 }
 
+/** 成品目录里可能残留的传输/打包/工具箱临时文件（不是用户成品，需纳入统计与清理） */
+const RESIDUE_FILE_PATTERNS = [
+  /^\.near-[0-9a-f]{24}\.part$/i,
+  /^\.recv-.+\.tmp$/i,
+  /^\.mpkgtool-.+\.tmp$/i,
+  // 与 server.js 的启动清理保持一致：<成品>.tmp-<pid>-<时间戳>-<随机>[.mp4] / <成品>.tmp-<pid>-<随机>
+  /\.tmp-\d+(?:-\d+)?-[a-z0-9]{4,20}(?:\.mp4)?$/i,
+  /\.wempkg\.tmp$/i,
+];
+
+function isOutputResidueName(name) {
+  const n = String(name || '');
+  return RESIDUE_FILE_PATTERNS.some((re) => re.test(n));
+}
+
+function isToolboxUnpackDirName(name) {
+  return /^.+_解包(?: \(\d+\))?$/.test(String(name || ''));
+}
+
+/** 扫描 OUTPUT_DIR 下不入成品库的临时残留与工具箱提取/解包目录 */
+async function scanOutputResidues() {
+  ensureDirs();
+  const result = {
+    files: [],
+    toolboxDirs: [],
+    residueBytes: 0,
+    residueCount: 0,
+    toolboxBytes: 0,
+    toolboxCount: 0,
+  };
+  let ents = [];
+  try { ents = await fsp.readdir(config.OUTPUT_DIR, { withFileTypes: true }); } catch { return result; }
+  for (const ent of ents) {
+    const full = path.join(config.OUTPUT_DIR, ent.name);
+    if (ent.isFile() && isOutputResidueName(ent.name)) {
+      try {
+        const st = await fsp.lstat(full);
+        if (!st.isFile()) continue;
+        result.files.push({ name: ent.name, full, size: st.size, mtime: st.mtimeMs });
+        result.residueBytes += st.size;
+        result.residueCount++;
+      } catch { /* ignore */ }
+    } else if (ent.isDirectory() && (ent.name === 'toolbox' || isToolboxUnpackDirName(ent.name))) {
+      try {
+        const st = await fsp.lstat(full);
+        if (!st.isDirectory()) continue;
+        const bytes = await pathBytes(full);
+        result.toolboxDirs.push({ name: ent.name, full, size: bytes, mtime: st.mtimeMs });
+        result.toolboxBytes += bytes;
+        result.toolboxCount++;
+      } catch { /* ignore */ }
+    }
+  }
+  return result;
+}
+
+/** 清理成品目录临时残留（30 分钟活跃保护 + 保护接收任务仍可续传的 .part）与工具箱产物 */
+async function cleanOutputResidues() {
+  const scan = await scanOutputResidues();
+  const protectMs = 30 * 60 * 1000;
+  const now = Date.now();
+  let activeParts = new Set();
+  try {
+    const names = require('./nearshare').activePartNames();
+    if (Array.isArray(names)) activeParts = new Set(names);
+  } catch { /* 附近分享模块不可用时按 mtime 保护 */ }
+  let removed = 0;
+  let bytes = 0;
+  for (const f of scan.files) {
+    if (activeParts.has(f.name)) continue;
+    if (now - f.mtime < protectMs) continue;
+    try {
+      await fsp.unlink(f.full);
+      removed++;
+      bytes += f.size;
+    } catch (e) {
+      if (e && e.code === 'ENOENT') { removed++; bytes += f.size; }
+    }
+  }
+  for (const d of scan.toolboxDirs) {
+    try {
+      await fsp.rm(d.full, { recursive: true, force: true });
+      removed++;
+      bytes += d.size;
+    } catch { /* ignore */ }
+  }
+  return { removed, bytes };
+}
+
 async function listOutputEntries() {
   ensureDirs();
   let ents = [];
@@ -81,6 +172,8 @@ async function cacheBreakdown() {
     shader: { bytes: 0, count: 0, label: '着色器缓存' },
     preview: { bytes: 0, count: 0, label: '旧预览/播放缓存' },
     manifests: { bytes: 0, count: 0, label: '清单缓存' },
+    residue: { bytes: 0, count: 0, label: '成品目录临时残留' },
+    toolbox: { bytes: 0, count: 0, label: '工具箱提取/解包' },
     other: { bytes: 0, count: 0, label: '其他缓存' },
     logs: { bytes: 0, count: 0, label: '日志' },
   };
@@ -110,6 +203,13 @@ async function cacheBreakdown() {
     const outPlay = path.join(config.OUTPUT_DIR, 'play');
     const playBytes = await pathBytes(outPlay);
     if (playBytes > 0) { groups.preview.bytes += playBytes; groups.preview.count++; }
+  } catch { /* ignore */ }
+  try {
+    const outResidue = await scanOutputResidues();
+    groups.residue.bytes += outResidue.residueBytes;
+    groups.residue.count += outResidue.residueCount;
+    groups.toolbox.bytes += outResidue.toolboxBytes;
+    groups.toolbox.count += outResidue.toolboxCount;
   } catch { /* ignore */ }
   try { groups.logs.bytes = await pathBytes(config.LOG_DIR); groups.logs.count = groups.logs.bytes ? 1 : 0; } catch { /* ignore */ }
   const totalBytes = Object.values(groups).reduce((s, g) => s + g.bytes, 0);
@@ -312,6 +412,10 @@ async function deleteOutputNames(names, opts = {}) {
   }
   if (deleted.length) {
     try { near.forgetReceived(deleted); } catch { /* ignore */ }
+    try {
+      const oi = require('./outputinfo');
+      for (const name of deleted) oi.forgetLocalOutput(name);
+    } catch { /* ignore */ }
   }
   return { deleted, failed };
 }
@@ -367,6 +471,10 @@ async function cleanStorage(body = {}) {
     const play = await clearPlayCache();
     result.cacheRemoved += play.removed;
     result.cacheBytes += play.bytes;
+    // 成品目录里的断点/临时残留与工具箱提取/解包产物：以前完全不可见，长期会吃掉大量磁盘
+    const outResidue = await cleanOutputResidues();
+    result.cacheRemoved += outResidue.removed;
+    result.cacheBytes += outResidue.bytes;
     // 旧日志目录里也顺手回收一次（保留最近日志，不全部清空）
     try {
       const lr = await cachegc.pruneLogs(config.LOG_DIR);
@@ -416,6 +524,10 @@ module.exports = {
   cacheBreakdown,
   findDuplicateGroups,
   listOutputEntries,
+  activeNearNames,
+  scanOutputResidues,
+  cleanOutputResidues,
+  isOutputResidueName,
   isOutputName,
   safeChild,
   _summaryText: summaryText,
