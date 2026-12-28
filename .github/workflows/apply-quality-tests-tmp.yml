@@ -1,0 +1,29 @@
+name: Apply quality tests bundle (temp)
+
+on:
+  push:
+    branches: [feat/quality-tests-3.4.6-beta.4]
+
+permissions:
+  contents: write
+
+jobs:
+  apply:
+    if: "!contains(github.event.head_commit.message, '[apply-bundle-3464]') && !contains(github.event.head_commit.message, '[skip-apply]')"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: feat/quality-tests-3.4.6-beta.4
+          fetch-depth: 0
+
+      - name: Apply bundle
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 -o /tmp/wk-quality.tar.gz 'https://aka.doubaocdn.com/s/RUXZ4O1zGL'
+          tar -xzf /tmp/wk-quality.tar.gz -C .
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add android/app/build.gradle android/app/src/main/java/com/wempkg/app/ui/Api.kt android/app/src/test package-lock.json package.json release-notes/RELEASE-NOTES-3.4.6-beta.4.txt test/api-contract.js
+          git commit -m 'test: add Android JVM unit tests and Kotlin-Node API contract checks (3.4.6-beta.4) [apply-bundle-3464]'
+          git push origin HEAD:feat/quality-tests-3.4.6-beta.4
