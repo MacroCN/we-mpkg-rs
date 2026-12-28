@@ -15,7 +15,7 @@ name = "rusttex"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-napi-derive = "2"
+napi-derive = "3"
 
 [target.'cfg(target_os = "android")'.dependencies]
 napi = { version = "2", default-features = false, features = ["napi3", "compat-mode"] }
