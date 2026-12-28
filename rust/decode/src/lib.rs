@@ -12,9 +12,9 @@ use std::io::Read;
 
 use aes::cipher::{block_padding::Pkcs7, BlockCipherDecrypt, BlockModeDecrypt, KeyInit, KeyIvInit};
 use aes::Aes256;
-use napi::bindgen_prelude::Buffer;
-use napi::threadsafe_function::{ErrorStrategy, ThreadSafeCallContext, ThreadsafeFunction, ThreadsafeFunctionCallMode};
-use napi::{Env, JsFunction, JsObject};
+use napi::bindgen_prelude::{Buffer, Function};
+use napi::threadsafe_function::{ThreadsafeCallContext, ThreadsafeFunctionCallMode};
+use napi::{Env, JsObject};
 use napi_derive::napi;
 
 /// 单块解压长度上限（与 src/vzip.js / src/vzstd.js 一致）
@@ -241,11 +241,12 @@ pub fn fetch_https_start(
     vhost: String,
     timeout_ms: u32,
     family: u32,
-    callback: JsFunction,
+    callback: Function<'static>,
 ) -> napi::Result<()> {
     let port = port_to_u16(port)?;
-    let tsfn: ThreadsafeFunction<FetchEvent, ErrorStrategy::Fatal> = callback
-        .create_threadsafe_function(0, |ctx: ThreadSafeCallContext<FetchEvent>| {
+    let tsfn = callback
+        .build_threadsafe_function::<FetchEvent>()
+        .build_callback(|ctx: ThreadsafeCallContext<FetchEvent>| {
             let env = ctx.env;
             match ctx.value {
                 FetchEvent::Done(out) => {
