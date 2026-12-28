@@ -1,0 +1,14 @@
+we-mpkg-rs 3.5.1-beta.5
+
+本测试版在 3.5.1-beta.4 基础上修复诊断包确认的下载线程原生 TLS 收包回退问题，不包含依赖升级；内嵌 Node.js 运行时保持 24.24.0。
+
+## 修复内容
+
+- 下载解码线程：修复 napi 3 迁移后 threadsafe function 回调参数被包成单元素数组的问题。此前 Rust 原生 TLS 收包每次回调都会返回数组，JS 侧读不到事件对象而误报 `native TLS fetch 失败`，导致下载线程连续失败 3 次后整场退回主线程收包。现已改为直接传递事件对象，并让 JS 侧兼容解包单元素数组。
+- 回归保护：CI 增加 rust-decode addon 构建，并在 `npm test` 中直接校验 TSFN 回调载荷与真实错误原因，防止同类回调形状回归。
+
+## 验证与说明
+
+- 本地 `npm run typecheck` 通过，全量自动化测试 474 通过 / 0 失败 / 1 跳过（新增 1 项 native TLS 回调回归用例）。
+- 已重打 `android/app/src/main/assets/nodejs-project.zip` 与 `nodejs-build.json`；PR 的 CI（含 Rust 单测与 native 回调用例）与 JVM 单测 + Debug/Release APK 编译通过后发布。
+- 本版为 beta 预发布，仅提供 arm64-v8a APK；覆盖安装后下载时应看到「线程取块」正常计数，不再出现「线程取块失败 / 连续失败 3 次，改由主线程收包」。

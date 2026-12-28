@@ -59,6 +59,12 @@ jobs:
       - name: Rust unit tests (decode)
         run: cargo test --manifest-path rust/decode/Cargo.toml
 
+      # 编译 native 收包 addon 供 npm test 里的 TSFN 回调形状回归用例加载
+      - name: Build rust-decode addon
+        run: |
+          cargo build --release --manifest-path rust/decode/Cargo.toml
+          cp rust/decode/target/release/libwempkg_decode.so rust/decode/target/release/librustdecode.so
+
       # Rust 依赖漏洞门禁：两个 crate 各自有 Cargo.lock，必须分别审计。
       # 只在 24 这组安装一次，避免两个矩阵重复下载 cargo-audit。
       - name: Install cargo-audit
