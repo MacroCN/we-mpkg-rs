@@ -131,7 +131,7 @@ jobs:
         run: npm ci
 
       - name: Cache armv7 prebuilt
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: .cache/armv7-prebuilt
           key: armv7-prebuilt-node24-v1-${{ runner.os }}

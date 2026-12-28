@@ -111,7 +111,7 @@ jobs:
       # 包里带 include/node：JNI 桥在本流水线现场编译（见下一步），不能再沿用旧包里那份
       # 快照，否则 shim 参数变化会静默按老签名取值，node.log 写不出来都没有报错。
       - name: Cache prebuilt native libraries
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: .cache/native-prebuilt
           key: native-prebuilt-node24-v1-${{ runner.os }}
@@ -167,7 +167,7 @@ jobs:
           ls -lh "$JNI/libwempkg-node.so"
 
       - name: Cache Android ffmpeg
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: .cache/toolchain/ffmpeg-android
           key: ffmpeg-android-9.0-${{ runner.os }}-9085507b
