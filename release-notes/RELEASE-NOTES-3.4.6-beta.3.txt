@@ -1,0 +1,26 @@
+we-mpkg-rs 3.4.6-beta.3
+
+本测试版在 3.4.6-beta.2 基础上，补齐 P2-01 更新包可信链、例行依赖审计，并修正真机诊断里「分块解码」窗口把空闲与并发任务混入的口径问题。
+
+## 更新包可信链（P2-01）
+
+- 发布端新增签名更新清单：arm64 / armv7 流水线在签名 APK 后，使用现有 Android 发布密钥（RSA-4096）签发 `we-mpkg-rs-update-manifest-<abi>-<版本>.json`；清单绑定 schema、版本、ABI、APK 文件名、sha256 与体积，签名覆盖确定性 payload 的 UTF-8 字节。
+- 应用端内置发布证书公钥（RSA-4096，指纹 fd8a9ec0…76f7b）验签，不再把 GitHub API digest、`.apk.sha256` 旁路文件或加速镜像返回的内容当作更新信任来源；加速镜像只负责传输字节。
+- 仅当清单验签通过且版本/ABI/APK 名/体积全部匹配时，服务端才下发清单内的 sha256 与大小并允许应用内自动下载；清单缺失、验签失败或平台无 ABI 时清空 sha256 并置 `apkUnverified=true`，客户端只保留「诊断与维护 → 发布页」人工安装入口。
+- 无更新时不请求签名清单，不增加「已最新」检查延迟；签名清单请求同样走直连优先 + 加速候选，但坏内容会被校验回调拒绝。
+- 复用 Android 发布密钥而不新建 Ed25519 密钥：发布流水线已有受保护的 Android keystore secrets，复用同一把 4096 位 RSA 密钥可避免新增密钥托管面，也不把任何私钥放进仓库；安全边界等价（只有持有发布私钥才能签发客户端认可的清单）。
+
+## 例行依赖审计
+
+- 新增 `.github/workflows/audit.yml`：每周一自动（并支持手动）执行 `npm audit --omit=dev --audit-level=high` 与 `cargo audit --file rust/tex-cli/Cargo.lock`、`cargo audit --file rust/decode/Cargo.lock`，覆盖依赖事后披露的新漏洞。
+
+## 诊断口径修补
+
+- 分块解码窗口的墙钟与 Node CPU 打点改为从下一块真正开始解码时起算（`resetDecStats` 不再立刻打点），上一次结算后的空闲时间不再被算进下一窗口。
+-「分块解码」日志标题明确标注窗口结束触发方与「进程级统计，可能含并发任务」；线程分布改为打印本窗增量与累计值，避免并发任务/累计计数误读。
+
+## 验证与说明
+
+- 新增回归测试覆盖：更新清单签名/验签与字段篡改、坏外层/错密钥/错版本/错 ABI/错 APK 名拒绝、无更新不请求清单、失败时清空 sha256 并置 `apkUnverified`、合法镜像回退与全坏候选 fail-closed、发布端 Java 签名器端到端（含公钥不匹配拒绝产出）、诊断窗口空闲不污染与窗口标题口径、定时审计工作流。
+- 本地 Node 24.24.0 下已通过 `npm run typecheck` 与上述新增用例；完整 `npm test`（含纹理/容器与 Android assets 新鲜度校验）由发布流水线在编译宿主 `rust-tex`、同步并重打 Android assets 后执行。
+- 本版为 beta 预发布，仅提供 arm64-v8a APK；Android 端改动由发布流水线完成完整编译验证。

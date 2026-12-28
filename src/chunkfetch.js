@@ -1160,6 +1160,7 @@ function mainThreadNote(mb, mainMs = 0) {
   return `\n  主线程分项（ms/MB）：${parts.join(' / ')}${tail}`;
 }
 
+let poolThreadSeen = [];
 let aesPrinted = false;
 let benchAsked = false;
 let aesPrintedThread = false;
@@ -1266,7 +1267,7 @@ function emitDecodeWindow(winEndAt, tag = '') {
   const smallSample = mb < SMALL_SAMPLE_MB;
   const mbps = wallSec ? (mb / wallSec).toFixed(1) : '?';
   const cpuPerSec = wallSec ? decStats.offMs / wallSec : 0;
-  console.log(`  分块解码${tag ? `（${tag}）` : ''}：${decStats.chunks} 块 / ${mb.toFixed(0)} MB`
+  console.log(`  分块解码${tag ? `（窗口结束触发：${tag}；进程级统计，可能含并发任务）` : ''}：${decStats.chunks} 块 / ${mb.toFixed(0)} MB`
     + `（VZstd ${fmtStats.vzstd} / VZip ${fmtStats.vzip} / 其它 ${fmtStats.other}），`
     + `主线程占用 ${(decStats.ms / 1000).toFixed(1)} s`
     + (smallSample
@@ -1305,7 +1306,10 @@ function emitDecodeWindow(winEndAt, tag = '') {
         try {
           const s2 = require('./decodepool').snapshot();
           if (!s2.workers) return '';
-          return `\n  线程分布：${s2.workers} 条（累计 ${s2.perThread.join(' / ')} 块，各线程近似均分才说明真的在并行）`;
+          const cur = (s2.perThread || []).map((v) => Number(v) || 0);
+          const delta = cur.map((v, i) => Math.max(0, v - (Number(poolThreadSeen[i]) || 0)));
+          poolThreadSeen = cur;
+          return `\n  线程分布：${s2.workers} 条（本窗 ${delta.join(' / ')} 块；累计 ${cur.join(' / ')} 块，本窗近似均分才说明真的在并行）`;
         } catch { return ''; }
       })()
       : '')
@@ -1348,7 +1352,7 @@ function flushDecodeStats(reason = '') {
   return true;
 }
 
-/** 清零一屏统计（打印与否都要清，否则下一次会立刻再打一遍）；新窗口从 atMs 无缝开始 */
+/** 清零一屏统计（打印与否都要清，否则下一次会立刻再打一遍）；新窗口墙钟/CPU 打点推迟到下一块真正开始解码时 */
 function resetDecStats(atMs) {
   const now = Number.isFinite(atMs) ? atMs : clock.nowMs();
   decStats.bytes = 0;
@@ -1364,9 +1368,10 @@ function resetDecStats(atMs) {
   decStats.wShaMs = 0;
   recvStats.events = 0;
   mstats.reset();
-  // 窗口对齐：旧窗口结算的同一时刻就是新窗口的起点，紧跟着触发的 paceDecode 不会再落到没有墙钟的窗口里
-  decStats.wallStartAt = now;
-  try { decStats.cpuMark = diag.verbose() ? cpuMark() : null; } catch { decStats.cpuMark = null; }
+  // 墙钟和 CPU 打点都从下一块真正开始解码时起算（见 noteDecode），不能从结算时刻起算：
+  // 两次取块之间可能空置几十秒，拿结算时刻当起点会把空闲墙钟和整进程 CPU 都算进下一窗。
+  decStats.wallStartAt = 0;
+  decStats.cpuMark = null;
   decStats.cpuBill = null;
   recvPool.hits = 0;
   recvPool.misses = 0;
@@ -1390,6 +1395,7 @@ function resetDecStats(atMs) {
   zstdStats.nativeChunks = 0;
   zstdStats.wasmChunks = 0;
   resetPaceWindow(now);
+  try { poolThreadSeen = (require('./decodepool').snapshot().perThread || []).map(Number); } catch { /* 无解码池时忽略 */ }
   decPool.hits = 0;
   decPool.misses = 0;
 }
