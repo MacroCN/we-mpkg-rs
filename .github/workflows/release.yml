@@ -278,7 +278,9 @@ jobs:
           # Java 侧兜底逻辑要能 fallback，但正常路径只走 zip：先同步、再瘦身、最后打包
           node tools/prune-node-modules.js "$ASSETS/node_modules"
           node tools/make-assets-bundle.js "$ASSETS"
-          ls -lh android/app/src/main/assets
+          # 构建时实际打进 APK 的 assets 清单也随 Release 发布，诊断包里的 buildId 可直接对账
+          cp android/app/src/main/assets/nodejs-build.json "dist/we-mpkg-rs-nodejs-build-${VERSION}.json"
+          ls -lh android/app/src/main/assets dist/we-mpkg-rs-nodejs-build-*.json
           du -sh android/app/src/main/assets
 
       - name: Run self checks before packaging
@@ -367,6 +369,7 @@ jobs:
           path: |
             dist/we-mpkg-rs-android-*
             dist/we-mpkg-rs-sbom-*.cdx.json
+            dist/we-mpkg-rs-nodejs-build-*.json
 
       - name: Prepare release body
         run: |
@@ -413,4 +416,5 @@ jobs:
             dist/we-mpkg-rs-android-*.apk
             dist/we-mpkg-rs-android-*.apk.sha256
             dist/we-mpkg-rs-sbom-*.cdx.json
+            dist/we-mpkg-rs-nodejs-build-*.json
           fail_on_unmatched_files: true

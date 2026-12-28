@@ -1,0 +1,65 @@
+name: Rebuild beta assets (346b2)
+
+on:
+  push:
+    branches: [fix/beta-3.4.6-beta.2]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  apply:
+    if: "!contains(github.event.head_commit.message, '[rebuild-assets-346b2]')"
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: fix/beta-3.4.6-beta.2
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: npm
+
+      - name: Apply patch
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://aka.doubaocdn.com/s/OSHATl3S33" -o /tmp/fix-346b2.patch
+          git apply --whitespace=nowarn /tmp/fix-346b2.patch
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Rebuild assets
+        run: |
+          set -euo pipefail
+          P=android/app/src/main/assets/nodejs-project
+          rm -rf "$P"
+          mkdir -p "$P"
+          cp -a bin src package.json "$P/"
+          cp -a node_modules "$P/"
+          node tools/prune-node-modules.js "$P/node_modules"
+          node tools/make-assets-bundle.js
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Build host rust-tex for tests
+        run: |
+          cargo build --release --manifest-path rust/tex-cli/Cargo.toml
+          mkdir -p bin
+          cp rust/tex-cli/target/release/rust-tex bin/rust-tex
+
+      - name: Run tests
+        run: npm test
+
+      - name: Commit generated assets and fixes
+        run: |
+          set -euo pipefail
+          git config user.name github-actions[bot]
+          git config user.email 41898282+github-actions[bot]@users.noreply.github.com
+          git add android/app/src/main/assets
+          git add src test android package.json package-lock.json release-notes
+          git commit -m "fix: 修补全模块复核与诊断日志问题并重打 assets (3.4.6-beta.2) [rebuild-assets-346b2]"
+          git push origin HEAD:fix/beta-3.4.6-beta.2
