@@ -17,7 +17,6 @@ on:
 
 permissions:
   contents: read
-  pull-requests: write
 
 concurrency:
   group: android-compile-${{ github.ref }}
@@ -51,23 +50,4 @@ jobs:
         run: echo "sdk.dir=$ANDROID_HOME" > android/local.properties
 
       - name: Gradle JVM 单测 + assembleDebug + assembleRelease
-        id: gradle
-        continue-on-error: true
-        run: |
-          set +e
-          gradle -p android :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease --no-daemon --console=plain > /tmp/gradle.log 2>&1
-          rc=$?
-          cat /tmp/gradle.log
-          exit $rc
-
-      - name: Post Gradle failure log to PR
-        if: steps.gradle.outcome == 'failure' && github.event_name == 'pull_request'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          tail -c 30000 /tmp/gradle.log > /tmp/gradle-tail.log
-          gh pr comment "${{ github.event.pull_request.number }}" --body-file /tmp/gradle-tail.log
-
-      - name: Fail if Gradle failed
-        if: steps.gradle.outcome == 'failure'
-        run: exit 1
+        run: gradle -p android :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease --no-daemon --console=plain
