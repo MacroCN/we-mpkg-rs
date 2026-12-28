@@ -4293,6 +4293,48 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
     }
   });
 
+  await testAsync('分块长度/hash 校验失败时要把解码缓冲归还缓冲池', async () => {
+    const steamjs = require('../src/steamjs');
+    const crypto = require('crypto');
+    const chunkfetch = require('../src/chunkfetch');
+    const origRelease = chunkfetch.releaseDecoded;
+    let released = 0;
+    chunkfetch.releaseDecoded = () => { released++; };
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'we-mpkg-release-buf-'));
+    try {
+      // 1) 长度不符分支
+      const target1 = path.join(dir, 'len.bin');
+      let err1 = null;
+      try {
+        await steamjs.downloadFileResumable({
+          downloadChunk(appId, depotId, sha, server, cb) { setImmediate(() => cb(null, Buffer.from('AB'))); },
+        }, { size: 4, chunks: [{ offset: 0, sha: 'a', size: 4 }] }, target1, {
+          servers: [{ Host: 'fake' }], onLog: () => {},
+        });
+      } catch (e) { err1 = e; }
+      assert.ok(err1, '长度不符必须失败');
+      assert.ok(released >= 1, '长度不符时借来的解码缓冲必须归还（否则池子每次重新分配 1MB）');
+
+      // 2) hash 不符分支
+      released = 0;
+      const target2 = path.join(dir, 'hash.bin');
+      const badSha = crypto.createHash('sha1').update('CD').digest('hex');
+      let err2 = null;
+      try {
+        await steamjs.downloadFileResumable({
+          downloadChunk(appId, depotId, sha, server, cb) { setImmediate(() => cb(null, Buffer.from('AB'))); },
+        }, { size: 2, chunks: [{ offset: 0, sha: badSha, size: 2 }] }, target2, {
+          servers: [{ Host: 'fake' }], onLog: () => {},
+        });
+      } catch (e) { err2 = e; }
+      assert.ok(err2 && /hash 不一致/.test(err2.message), 'hash 不符必须失败');
+      assert.strictEqual(released, 1, 'hash 不符也只能归还一次，避免重复入池');
+    } finally {
+      chunkfetch.releaseDecoded = origRelease;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test('GitHub Actions 打 tag 自动构建 APK 并发布', () => {
     const wf = fs.readFileSync(path.join(__dirname, '..', '.github', 'workflows', 'release.yml'), 'utf8');
     assert.match(wf, /tags:\s*\n\s*- 'v\*'/);
@@ -5816,6 +5858,26 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     assert.strictEqual(r.ok, true, r.reason);
     assert.strictEqual(r.skipped, true);
     assert.strictEqual(r.notMp4, true);
+  });
+
+  await testAsync('顶层末尾 mdat 的 size=0（延伸到文件末尾）应通过自检', async () => {
+    const buf = buildMp4({ moovFirst: true });
+    const at = buf.lastIndexOf(Buffer.from('mdat'));
+    assert.ok(at > 4, '夹具最后应有 mdat');
+    buf.writeUInt32BE(0, at - 4); // ISO BMFF：size==0 表示该 box 一直到文件尾
+    const r = await mp4check.inspectBuffer(buf);
+    assert.strictEqual(r.ok, true, r.reason);
+    assert.strictEqual(r.mdat.offset, at - 4);
+    assert.strictEqual(r.mdat.size, buf.length - (at - 4), 'mdat 大小应覆盖到文件末尾而不是 8/16 字节');
+  });
+
+  await testAsync('分片 MP4 顶层 box 超过 64 个（含 moof）：仍按分片跳过自检', async () => {
+    const parts = [buildMp4(), mp4Box('moof', Buffer.alloc(8))];
+    for (let i = 0; i < 80; i++) parts.push(mp4Box('free', Buffer.alloc(4)));
+    const r = await mp4check.inspectBuffer(Buffer.concat(parts));
+    assert.strictEqual(r.ok, true, r.reason);
+    assert.strictEqual(r.skipped, true);
+    assert.strictEqual(r.fragmented, true);
   });
 
   console.log('\n[19] 视频播放：条目更新作废旧副本、重排失败要有终态');
@@ -10704,6 +10766,187 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     } finally {
       fs.rmSync(base, { recursive: true, force: true });
     }
+  });
+
+  test('启动设置逐项容错：非法 outputDir/proxy/githubMirrors 互不连坐', () => {
+    const cfg = require('../src/config');
+    const base = tmp('cfg-apply');
+    const outDir = path.join(base, 'out');
+    fs.mkdirSync(outDir, { recursive: true });
+    const saved = { OUT: cfg.config.OUTPUT_DIR, PROXY: cfg.config.PROXY, MIRRORS: cfg.config.GITHUB_MIRRORS };
+    try {
+      cfg.config.OUTPUT_DIR = cfg.DEFAULT_OUTPUT_DIR;
+      cfg.config.PROXY = cfg.config.PROXY_DEFAULT;
+      cfg.config.GITHUB_MIRRORS = [];
+      cfg.applySavedSettings({
+        outputDir: '/system/etc',
+        proxy: 'http://127.0.0.1:7890',
+        githubMirrors: ['https://mirror.example'],
+      });
+      assert.strictEqual(cfg.config.OUTPUT_DIR, cfg.DEFAULT_OUTPUT_DIR, '非法 outputDir 不能覆盖默认目录');
+      assert.strictEqual(cfg.config.PROXY, 'http://127.0.0.1:7890', '非法 outputDir 不能连坐合法 proxy');
+      assert.deepStrictEqual(cfg.config.GITHUB_MIRRORS, ['https://mirror.example'], '非法 outputDir 不能连坐 githubMirrors');
+
+      cfg.applySavedSettings({
+        outputDir: outDir,
+        proxy: 'socks5://127.0.0.1:1080',
+        githubMirrors: ['https://mirror2.example'],
+      });
+      assert.strictEqual(cfg.config.OUTPUT_DIR, path.resolve(outDir), '合法 outputDir 要生效');
+      assert.strictEqual(cfg.config.PROXY, 'http://127.0.0.1:7890', '非法 proxy 保持上一次合法值');
+      assert.deepStrictEqual(cfg.config.GITHUB_MIRRORS, ['https://mirror2.example'], '非法 proxy 不能连坐 githubMirrors');
+
+      cfg.applySavedSettings({
+        outputDir: outDir,
+        proxy: 'http://127.0.0.1:7891',
+        githubMirrors: ['http://plain-insecure.example'],
+      });
+      assert.strictEqual(cfg.config.PROXY, 'http://127.0.0.1:7891', '合法 proxy 要生效');
+      assert.deepStrictEqual(cfg.config.GITHUB_MIRRORS, ['https://mirror2.example'], '非法 githubMirrors 保持上一次合法值');
+    } finally {
+      cfg.config.OUTPUT_DIR = saved.OUT;
+      cfg.config.PROXY = saved.PROXY;
+      cfg.config.GITHUB_MIRRORS = saved.MIRRORS;
+      fs.rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  await testAsync('成品库：超大 project.json 不整块读取，且 zip 尾部/中央目录短读也能正确列出', async () => {
+    const oi = require('../src/outputinfo');
+    const rt = require('../src/rusttex');
+    const origList = rt.pkgList;
+    const origRead = rt.pkgRead;
+    let reads = 0;
+    try {
+      rt.pkgList = () => ({
+        entries: [
+          { path: 'project.json', length: 5 * 1024 * 1024 },
+          { path: 'video/chunk.mp4', length: 123 },
+        ],
+      });
+      rt.pkgRead = () => { reads++; return Buffer.from('{}'); };
+      assert.strictEqual(oi.detectMpkgType('/nonexistent/huge.mpkg'), 'video');
+      assert.strictEqual(reads, 0, '超过 4MB 的 project.json 不能进入 pkgRead');
+
+      rt.pkgList = () => ({ entries: [{ path: 'project.json', length: 20 }] });
+      rt.pkgRead = () => Buffer.from(JSON.stringify({ type: 'scene' }));
+      assert.strictEqual(oi.detectMpkgType('/nonexistent/small.mpkg'), 'scene', '小 project.json 仍要正常解析类型');
+    } finally {
+      rt.pkgList = origList;
+      rt.pkgRead = origRead;
+    }
+
+    const name = 'hello.txt';
+    const cd = Buffer.alloc(46 + name.length);
+    cd.writeUInt32LE(0x02014b50, 0);
+    cd.writeUInt16LE(name.length, 28);
+    Buffer.from(name, 'utf8').copy(cd, 46);
+    const eocd = Buffer.alloc(22);
+    eocd.writeUInt32LE(0x06054b50, 0);
+    eocd.writeUInt32LE(cd.length, 12);
+    eocd.writeUInt32LE(0, 16);
+    const zip = Buffer.concat([cd, eocd]);
+    const origOpen = fs.promises.open;
+    fs.promises.open = async () => ({
+      stat: async () => ({ size: zip.length }),
+      read: async (buf, off, len, pos) => {
+        const n = Math.max(0, Math.min(3, len, zip.length - pos));
+        if (n > 0) zip.copy(buf, off, pos, pos + n);
+        return { bytesRead: n };
+      },
+      close: async () => {},
+    });
+    try {
+      const names = await oi.listZipNames('/nonexistent/fake.zip');
+      assert.deepStrictEqual(names, [name], '每次只读到 3 字节时也要循环读满 EOCD 和中央目录');
+    } finally {
+      fs.promises.open = origOpen;
+    }
+  });
+
+  await testAsync('附近分享：取消/重试收口中间态，不再卡在 downloading 死循环', async () => {
+    const ns = require('../src/nearshare');
+    const cfg = require('../src/config');
+    const base = tmp('near-state');
+    const outDir = path.join(base, 'out');
+    const cacheDir = path.join(base, 'cache');
+    fs.mkdirSync(outDir, { recursive: true });
+    fs.mkdirSync(cacheDir, { recursive: true });
+    const saved = { OUT: cfg.config.OUTPUT_DIR, CACHE: cfg.config.CACHE_DIR, TASK: ns.__getReceiverForTest() };
+    cfg.config.OUTPUT_DIR = outDir;
+    cfg.config.CACHE_DIR = cacheDir;
+    try {
+      const mk = (sha) => sha.repeat(64);
+      const t1 = {
+        id: 't1', state: 'receiving', paused: false, cancelled: false,
+        senderName: 'peer', host: '', port: 0, token: '', fingerprint: '',
+        startedAt: Date.now(), finishedAt: 0, error: '', pausedWaiters: [], abortActive: null, worker: null,
+        files: [
+          { id: 'f1', name: 'a.mpkg', sha256: mk('a'), ext: 'mpkg', size: 10, status: 'failed', done: 0, error: 'bad' },
+          { id: 'f2', name: 'b.mpkg', sha256: mk('b'), ext: 'mpkg', size: 10, status: 'downloading', done: 5, speed: 100, eta: 1 },
+          { id: 'f3', name: 'c.mpkg', sha256: mk('c'), ext: 'mpkg', size: 10, status: 'paused', done: 2 },
+          { id: 'f4', name: 'd.mpkg', sha256: mk('d'), ext: 'mpkg', size: 10, status: 'done', done: 10 },
+        ],
+      };
+      ns.__setReceiverTaskForTest(t1);
+      await ns.cancelReceive();
+      assert.strictEqual(t1.files[0].status, 'failed', '此前失败的项保持失败，供重试');
+      assert.strictEqual(t1.files[1].status, 'cancelled', '下载中的文件取消后应为 cancelled');
+      assert.strictEqual(t1.files[2].status, 'cancelled', '暂停中的文件取消后应为 cancelled');
+      assert.strictEqual(t1.files[3].status, 'done');
+      assert.strictEqual(ns.receiverSnapshot().task.hasFailed, true);
+
+      const stuck = {
+        id: 't2', state: 'receiving', paused: false, cancelled: false, finishedAt: 0,
+        error: '', pausedWaiters: [], files: [
+          { id: 'g1', sha256: mk('e'), status: 'cancelled' },
+          { id: 'g2', sha256: mk('f'), status: 'downloading', size: 10, done: 1 },
+          { id: 'g3', sha256: mk('0'), status: 'failed', error: 'boom', size: 10 },
+        ],
+      };
+      await Promise.race([
+        ns.__runReceiveTaskForTest(stuck),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('runReceiveTask 死循环超时')), 1000)),
+      ]);
+      assert.strictEqual(stuck.files[0].status, 'cancelled');
+      assert.strictEqual(stuck.files[1].status, 'failed', '遗留 downloading 应落到 failed 而不是 while 空转');
+      assert.strictEqual(stuck.state, 'failed');
+
+      const t3 = {
+        id: 't3', state: 'cancelled', paused: false, cancelled: true,
+        senderName: 'peer', host: '', port: 0, token: '', fingerprint: '',
+        startedAt: Date.now(), finishedAt: 0, error: '', pausedWaiters: [], abortActive: null, worker: null,
+        files: [
+          { id: 'h1', name: 'x.mpkg', sha256: mk('1'), ext: 'mpkg', size: 4, status: 'failed', error: 'bad', done: 0 },
+          { id: 'h2', name: 'y.mpkg', sha256: mk('2'), ext: 'mpkg', size: 4, status: 'downloading', error: '', done: 2 },
+        ],
+      };
+      ns.__setReceiverTaskForTest(t3);
+      const snap = ns.retryReceive();
+      assert.strictEqual(t3.files[0].status, 'pending');
+      assert.strictEqual(t3.files[1].status, 'pending', '遗留 downloading 也要被归一化并重排');
+      assert.strictEqual(snap.task.state, 'receiving');
+      await ns.cancelReceive();
+      await Promise.race([t3.worker.catch(() => {}), new Promise((r) => setTimeout(r, 800))]);
+      assert.strictEqual(t3.files[0].status, 'cancelled', '取消后 worker 的异步查重不能把状态改回 downloading');
+      assert.strictEqual(t3.files[1].status, 'cancelled');
+      assert.strictEqual(t3.state, 'cancelled');
+    } finally {
+      ns.__setReceiverTaskForTest(saved.TASK || null);
+      cfg.config.OUTPUT_DIR = saved.OUT;
+      cfg.config.CACHE_DIR = saved.CACHE;
+      fs.rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  test('安卓更新器：416 分支必须核对 Content-Range 总长度', () => {
+    const dl = fs.readFileSync(path.join(__dirname, '..', 'android/app/src/main/java/com/wempkg/app/ui/UpdateDownloader.kt'), 'utf8');
+    assert.ok(dl.includes('parseUnsatisfiedContentRangeTotal'), '416 要解析 Content-Range: bytes */total');
+    assert.ok(/val\s+total416\s*=\s*parseUnsatisfiedContentRangeTotal\(conn\.getHeaderField\("Content-Range"\)\)/.test(dl),
+      '要从 416 响应头取完整包长度');
+    assert.ok(dl.includes('part.length() != total416'), '长度与服务器不一致时必须拒绝残留 .part');
+    assert.ok(/total416\s*<=\s*0[\s\S]{0,260}sha256\.isNullOrBlank\(\)/.test(dl) || dl.includes('服务端未给出完整包长度'),
+      '无总长度且无 sha256 时必须拒绝，不能把任意残留当完整包');
   });
 
   skipped += await require('./integration-tail-tests')({

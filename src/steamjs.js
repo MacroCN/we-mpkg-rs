@@ -1122,6 +1122,7 @@ async function downloadFileResumable(client, fileManifest, target, opts = {}) {
       const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
       const want = Number(c.size);
       if (!Number.isSafeInteger(want) || buf.length !== want) {
+        giveBack(buf);
         reject(new Error(`分块长度不一致：期望 ${want}，实际 ${buf.length}`));
         return;
       }
@@ -1131,6 +1132,7 @@ async function downloadFileResumable(client, fileManifest, target, opts = {}) {
       if (!client.__fastChunk) {
         const wantSha = String(c.sha || '').toLowerCase();
         if (/^[0-9a-f]{40}$/.test(wantSha) && sha1Hex(buf) !== wantSha) {
+          giveBack(buf);
           reject(new Error(`分块 hash 不一致：${c.offset}`));
           return;
         }
@@ -1149,7 +1151,7 @@ async function downloadFileResumable(client, fileManifest, target, opts = {}) {
         // 只记「提交写请求」的同步开销：等磁盘的时间不是 CPU，别混进来
         mstats.add('write', tW);
       };
-      next();
+      try { next(); } catch (e) { giveBack(buf); reject(e); }
     });
   
     const oneChunk = async (c) => {
@@ -1186,6 +1188,7 @@ async function downloadFileResumable(client, fileManifest, target, opts = {}) {
           // CDN 返回短块/长块时绝不能写进文件：否则会留下空洞或错位，
           // 最终 SHA 能兜底，但没有 sha 的分块只能靠这里拦住。
           if (res.data.length !== Number(c.size)) {
+            giveBack(res.data);
             lastErr = new Error(`分块长度不一致：期望 ${c.size}，实际 ${res.data.length}`);
             onLog(`分块长度异常：${server.Host || '?'} 返回 ${res.data.length}/${c.size} B，换下一台节点`);
             picker.fail(server, lastErr.message);

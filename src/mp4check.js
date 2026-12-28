@@ -79,7 +79,11 @@ async function readBoxAt(readAt, pos, fileSize) {
   if (!head || head.length < 8) return { error: '文件头读取不完整' };
   const h = boxHeader(head, 0, head.length);
   if (h.error) return h;
-  return { type: h.type, size: h.size, header: h.header };
+  // size==0 在 ISO BMFF 里表示「延伸到文件末尾」：头缓冲最多只读到 16 字节，
+  // 必须用真实文件长度计算，否则顶层 box 会被截成 8/16 字节。
+  const size = head.readUInt32BE(0) === 0 ? fileSize - pos : h.size;
+  if (!Number.isFinite(size) || size < h.header) return { error: `box ${h.type} 长度非法（${size}）` };
+  return { type: h.type, size, header: h.header };
 }
 
 /** 扫顶层 box：只读每个 box 的头，mdat 这种大块按 size 跳过，不读内容 */
@@ -96,7 +100,12 @@ async function topBoxes(readAt, fileSize) {
     boxes.push({ type: b.type, pos, size: b.size, header: b.header });
     pos += b.size;
   }
-  if (pos < fileSize) return { boxes, error: `顶层 box 没有覆盖整个文件（剩 ${fileSize - pos} 字节）` };
+  if (pos < fileSize) {
+    // 分片 MP4 通常有大量 moof/mdat 对，超过 64 个顶层 box 是正常形态；
+    // 只要前 64 个里已经看到 moof，就交给 inspectFile 按分片文件跳过校验。
+    if (boxes.some((b) => b.type === 'moof')) return { boxes, error: '' };
+    return { boxes, error: `顶层 box 没有覆盖整个文件（剩 ${fileSize - pos} 字节）` };
+  }
   return { boxes, error: '' };
 }
 

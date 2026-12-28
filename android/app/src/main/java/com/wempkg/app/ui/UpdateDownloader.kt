@@ -423,6 +423,22 @@ object UpdateDownloader {
                 runCatching { part.delete() }
                 throw IllegalStateException("本地缓存为空却返回 416，请重新下载")
             }
+            // 416 正常应带 Content-Range: bytes */完整长度；只凭「.part 非空」在无 sha256 时
+            // 会把任意长度残留当成完整包，必须按服务端给出的总长度再核一次。
+            val total416 = parseUnsatisfiedContentRangeTotal(conn.getHeaderField("Content-Range"))
+            if (total416 > MAX_APK_BYTES) {
+                runCatching { part.delete() }
+                throw IllegalStateException("服务端返回的更新包过大，已删除，请重新下载")
+            }
+            if (total416 > 0) {
+                if (part.length() != total416) {
+                    runCatching { part.delete() }
+                    throw IllegalStateException("本地缓存长度与服务端不一致（${part.length()}/$total416），已删除，请重新下载")
+                }
+            } else if (sha256.isNullOrBlank()) {
+                runCatching { part.delete() }
+                throw IllegalStateException("服务端未给出完整包长度，无法确认缓存完整，已删除，请重新下载")
+            }
             if (!sha256.isNullOrBlank() && !matches(part, sha256)) {
                 runCatching { part.delete() }
                 throw IllegalStateException("校验失败（内容与官方 sha256 不符，已删除，请重新下载）")
@@ -529,6 +545,15 @@ object UpdateDownloader {
             part.delete()
         }
         return dest
+    }
+
+    /**
+     * 解析 416 响应的 `Content-Range: bytes * /total`。
+     * 返回服务端声明的完整包长度；缺失/`*`/格式不对返回 -1（调用方在无 sha256 时必须拒绝）。
+     */
+    private fun parseUnsatisfiedContentRangeTotal(value: String?): Long {
+        val m = Regex("""bytes\s+\*/(\d+)""").find(value ?: return -1L) ?: return -1L
+        return m.groupValues[1].toLongOrNull() ?: -1L
     }
 
     /**
