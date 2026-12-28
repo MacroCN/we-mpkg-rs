@@ -26,7 +26,7 @@ node test/run-tests.js     # 全绿，0 失败
 
 ## 4. 重打 assets 并提交（容易忘的一步）
 
-`android/app/src/main/assets/nodejs-project.zip` 是**提交进仓库**的，Gradle / Android Studio 直接构建时打包的就是它；
+`nodejs-project.zip` 是**提交进仓库**的，Gradle / Android Studio 直接构建时打包的就是它；
 忘了重打，别人用 IDE 构建出来的 APK 里还是旧 JS（CI 会自己 sync，所以发布产物是好的）。
 
 ```
