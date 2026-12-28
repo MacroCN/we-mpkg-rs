@@ -326,22 +326,30 @@ function setGithubMirrors(raw) {
   return list;
 }
 
-/** 启动时应用已保存的目录与代理（失效就忽略，回退默认） */
-try {
-  const saved = readSettings();
-  if (saved.outputDir) {
+/**
+ * 应用启动时加载的单条设置：坏配置只丢弃自己那一项，不能连坐其它合法设置
+ * （例如旧版本残留的非法 outputDir 不应导致 proxy / githubMirrors 全部失效）。
+ */
+function applySavedSettings(saved) {
+  if (saved && saved.outputDir) {
     // 启动时不能只检查“可写”：settings.json 可能被手工改成 .cache、系统目录，
     // 或从旧版本保留了一个已经不安全的路径。与 setOutputDir 使用同一套校验。
-    assertOutputDirAllowed(saved.outputDir);
-    const abs = path.resolve(saved.outputDir);
-    fs.accessSync(abs, fs.constants.W_OK);
-    config.OUTPUT_DIR = abs;
+    try {
+      assertOutputDirAllowed(saved.outputDir);
+      const abs = path.resolve(saved.outputDir);
+      fs.accessSync(abs, fs.constants.W_OK);
+      config.OUTPUT_DIR = abs;
+    } catch { /* 目录已不存在/不可写或不安全 → 用默认 */ }
   }
-  if (saved.proxy) config.PROXY = normalizeProxy(saved.proxy);
-  if (Array.isArray(saved.githubMirrors) && saved.githubMirrors.length) {
-    config.GITHUB_MIRRORS = normalizeGithubMirrors(saved.githubMirrors);
+  if (saved && saved.proxy) {
+    try { config.PROXY = normalizeProxy(saved.proxy); } catch { /* 代理失效 → 用默认 */ }
   }
-} catch { /* 目录已不存在/不可写、代理失效 → 用默认 */ }
+  if (saved && Array.isArray(saved.githubMirrors) && saved.githubMirrors.length) {
+    try { config.GITHUB_MIRRORS = normalizeGithubMirrors(saved.githubMirrors); } catch { /* 旧/坏配置 → 用默认 */ }
+  }
+}
+
+applySavedSettings(readSettings());
 
 /** 下载缓存目录同样可以由 settings.json 指定（安卓外壳用它把缓存放到外置储存） */
 if (!env('WE_MPKG_DOWNLOAD_DIR')) {
@@ -404,5 +412,5 @@ function tempDir(prefix = 'run') {
 
 module.exports = { config, ensureDirs, tempDir, env, os, setOutputDir, setProxy, normalizeProxy, DEFAULT_OUTPUT_DIR, systemProxyFromNet, systemNetInfo, effectiveProxy, uiToken, assertOutputDirAllowed, canonicalOutputPath,
   DEFAULT_GITHUB_MIRRORS, normalizeGithubMirrors, effectiveGithubMirrors, setGithubMirrors,
-  readSettings, writeSettings,
+  readSettings, writeSettings, applySavedSettings,
 };

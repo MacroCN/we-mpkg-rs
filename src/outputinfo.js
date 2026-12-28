@@ -19,6 +19,8 @@ const compat = require('./compat');
 const { config } = configMod;
 
 const TYPE_SET = new Set(['video', 'scene', 'web', 'raw', 'application', 'preset', 'unknown']);
+// 与 mpkgtool 的 project.json 解析上限保持一致：超大工程文件不要整块读进成品库列表
+const PROJECT_MAX_BYTES = 4 * 1024 * 1024;
 const cache = new Map();
 
 function normalizeType(raw) {
@@ -131,12 +133,18 @@ function detectMpkgType(full) {
     const entries = pkg && Array.isArray(pkg.entries) ? pkg.entries : [];
     const idx = entries.findIndex((e) => pkgformat.normalizeEntryPath(e.path) === 'project.json');
     if (idx >= 0) {
-      try {
-        const project = JSON.parse(rusttex.pkgRead(full, idx).toString('utf8').replace(/^\uFEFF/, ''));
-        if (compat.desktopPayloadOf(project)) return 'application';
-        const declared = normalizeType(project && project.type);
-        if (declared !== 'unknown') return declared;
-      } catch { /* project.json 坏了就继续看条目 */ }
+      const entry = entries[idx];
+      const declaredLen = Number(entry && entry.length);
+      if (Number.isFinite(declaredLen) && declaredLen > PROJECT_MAX_BYTES) {
+        // 超大 project.json 不读：inspectMpkg 也只把它记成 warning，成品库列表不能因此整块载入
+      } else {
+        try {
+          const project = JSON.parse(rusttex.pkgRead(full, idx).toString('utf8').replace(/^\uFEFF/, ''));
+          if (compat.desktopPayloadOf(project)) return 'application';
+          const declared = normalizeType(project && project.type);
+          if (declared !== 'unknown') return declared;
+        } catch { /* project.json 坏了就继续看条目 */ }
+      }
     }
     const names = entries.map((e) => pkgformat.normalizeEntryPath(e.path).toLowerCase());
     if (names.some((n) => /\.(mp4|webm|mkv)$/.test(n))) return 'video';
@@ -144,6 +152,16 @@ function detectMpkgType(full) {
     if (names.some((n) => /(^|\/)scene\.json$/.test(n)) || names.some((n) => /\.tex$/.test(n))) return 'scene';
   } catch { /* 损坏/非常规容器不阻塞成品库 */ }
   return 'unknown';
+}
+
+async function readExact(fh, buf, offset, length, position) {
+  let done = 0;
+  while (done < length) {
+    const r = await fh.read(buf, offset + done, length - done, position + done);
+    if (!r || !r.bytesRead) break;
+    done += r.bytesRead;
+  }
+  return done;
 }
 
 /**
@@ -157,7 +175,7 @@ async function listZipNames(full) {
     const st = await fh.stat();
     const tailLen = Math.min(st.size, 66560);
     const tail = Buffer.alloc(tailLen);
-    await fh.read(tail, 0, tailLen, st.size - tailLen);
+    if (await readExact(fh, tail, 0, tailLen, st.size - tailLen) !== tailLen) return [];
     let eocd = -1;
     for (let i = tail.length - 22; i >= 0; i--) {
       if (tail.readUInt32LE(i) === 0x06054b50) { eocd = i; break; }
@@ -168,7 +186,7 @@ async function listZipNames(full) {
     if (!cdSize || !Number.isFinite(cdOffset) || cdSize > 64 * 1024 * 1024) return [];
     if (cdOffset + cdSize > st.size) return [];
     const cd = Buffer.alloc(cdSize);
-    await fh.read(cd, 0, cdSize, cdOffset);
+    if (await readExact(fh, cd, 0, cdSize, cdOffset) !== cdSize) return [];
     const names = [];
     let pos = 0;
     while (pos + 46 <= cd.length && cd.readUInt32LE(pos) === 0x02014b50) {
