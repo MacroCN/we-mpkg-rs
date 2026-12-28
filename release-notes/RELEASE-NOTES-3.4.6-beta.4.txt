@@ -1,0 +1,25 @@
+we-mpkg-rs 3.4.6-beta.4
+
+本测试版在 3.4.6-beta.3 基础上推进「质量与可维护性」计划：补齐 Android JVM 单元测试与 Kotlin↔Node 接口契约测试，并把它们接入 CI 门禁。无界面/行为改动。
+
+## Android JVM 单元测试
+
+- 新增 `android/app/src/test`（JUnit 4 + 真实 org.json）：
+  - `NetUrlTest`：回环 / 本机地址判定，覆盖 localhost、IPv4/IPv6 回环、IPv4-mapped IPv6、相似域名与私网地址拒绝、0.0.0.0/:: 占位语义。
+  - `ApiTest`：authedUrl 的 query token 拼接与编码、各路由读超时分组、任务启动/状态变化保活路由、`requireOk` 错误提取、JSON null/undefined 归一化、`toShopItem` 默认值与 `humanSize` 格式化。
+  - `HistoryAndTagTest`：Steam 工坊链接/纯数字 id 解析、短数字与普通关键词拒绝、标签中英文兜底与前缀规则。
+  - `UpdateDownloaderTest`：APK 文件名 ABI/版本清洗（防路径分隔符与 `..`）、旧命名兼容、状态文案。
+- `android/app/build.gradle` 增加 `testImplementation`（JUnit 4.13.2、org.json 20240303）与 `testOptions.unitTests.returnDefaultValues`；`android-compile.yml` 现在同时执行 `:app:testDebugUnitTest`。
+- 为可测性将 `Api.readTimeoutFor` / `isJobStartPath` / `isNodeWorkPath` 从 `private` 放宽为 `internal`（仍仅模块内可见）。
+- 单测顺手发现并修正：`/api/outputs`（成品库列表）读超时因匹配条件带尾斜杠落入默认 25s 档，现与成品库其它接口统一为 120s。
+
+## Kotlin↔Node 接口契约测试
+
+- 新增 `test/api-contract.js` 并接入 `npm test`：直接扫描 Android Kotlin/Java 源码里的全部 `/api/*` 调用（兼容动态段 `$id` / `${x}`、query、前缀路径），校验每条路径都能在 `src/server.js` 找到精确/前缀/模板路由承接；泛 `/api/` 鉴权守卫不计入覆盖，避免假通过。
+- 同时校验关键 query 参数在 Node 侧仍有读取点、`X-Wempkg-Ui` 请求头与 query token、非 2xx 的 `error` 字段、默认服务端口与 `AppPorts.WEB` / `Api.kt` 回环地址一致。
+- 现有 `test/run-tests.js` 的 Node HTTP 集成测试保持不变，与新静态契约互补。
+
+## 说明与验证
+
+- 模拟器 smoke 暂未加入：APK 仅内置 arm64-v8a / armeabi-v7a 的 libnode，GitHub Actions 的 x86_64 模拟器无法加载；当前以 Node HTTP 集成测试 + JVM 单测 + 接口契约覆盖，真机链路继续由 beta 诊断验证。
+- 本测试版仅提供 arm64-v8a APK；由 PR 的 CI、Android compile（含 JVM 单测）与 Release 流水线完成验证。

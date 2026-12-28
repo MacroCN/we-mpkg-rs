@@ -65,7 +65,7 @@ object Api {
      * 按路由给读超时：/api/play 与 /api/item 在后端要等下载中心建 Steam 会话
      * （/api/play/meta 后端给了 110s），统一 25s 会让前端先放弃、后端却继续跑。
      */
-    private fun readTimeoutFor(path: String): Int {
+    internal fun readTimeoutFor(path: String): Int {
         val p = path.substringBefore('?')
         // 导入要拷贝大文件；工具箱写操作（修复/提取/解包/替换重打包）和存储清理要流式复制/扫描多 GB 文件，
         // 客户端 120s 先超时会让后端继续跑、界面却报失败并允许重复触发，统一放宽到 10 分钟。
@@ -77,7 +77,7 @@ object Api {
             path.startsWith("/api/browse") -> 30000
             p.startsWith("/api/play/") || p.startsWith("/api/item") -> 120000
             // 成品库列表/预检/删除和存储统计仍按 120s
-            p.startsWith("/api/outputs/") || p.startsWith("/api/storage") -> 120000
+            p == "/api/outputs" || p.startsWith("/api/outputs/") || p.startsWith("/api/storage") -> 120000
             // 附近分享：发送端要先算大文件 SHA-256，探测/开始接收要连对端局域网 HTTPS，留足超时
             p.startsWith("/api/near/") -> 120000
             else -> 25000
@@ -128,7 +128,7 @@ object Api {
     suspend fun postOk(path: String, body: JSONObject? = null): JSONObject = post(path, body).requireOk()
 
     /** 会新启动/恢复 Node 任务或触发耗时文件操作的请求：在调用线程（通常是界面主线程）先拿短租约拉起保活 */
-    private fun isJobStartPath(method: String, path: String): Boolean {
+    internal fun isJobStartPath(method: String, path: String): Boolean {
         if (method != "POST") return false
         val p = path.substringBefore('?')
         if (p == "/api/jobs") return true
@@ -139,7 +139,7 @@ object Api {
     }
 
     /** 任务状态可能变化的接口：成功后让保活服务重新判断一次（暂停/取消后也能尽快释放） */
-    private fun isNodeWorkPath(path: String): Boolean {
+    internal fun isNodeWorkPath(path: String): Boolean {
         val p = path.substringBefore('?')
         if (p == "/api/jobs" || p == "/api/cdn/test") return true
         if (p.startsWith("/api/outputs") || p.startsWith("/api/storage")) return true

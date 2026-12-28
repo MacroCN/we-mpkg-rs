@@ -85,6 +85,21 @@ android {
         buildConfig true
     }
 
+    // JVM 单元测试（src/test）：纯 Kotlin/Java 逻辑直接在本机跑，不依赖模拟器。
+    // returnDefaultValues 让 android.jar 桩方法返回默认值（例如 org.json 桩），
+    // 需要真实 JSON 行为的测试用 testImplementation 的 org.json 覆盖。
+    testOptions {
+        unitTests {
+            returnDefaultValues = true
+            all {
+                testLogging {
+                    events 'passed', 'skipped', 'failed'
+                    exceptionFormat 'full'
+                }
+            }
+        }
+    }
+
     // 原生库必须解压到 nativeLibraryDir：
     //   - librusttex.so 是 rust-tex 可执行文件，Node 侧要用 execFileSync 启动它；
     //   - Android 10+ 禁止 exec 应用数据目录里的文件，nativeLibraryDir 是唯一合法位置；
@@ -141,6 +156,10 @@ dependencies {
     // 视频壁纸预览（边下边播）：/api/play/video 的 Range 流直接喂给 ExoPlayer
     implementation 'androidx.media3:media3-exoplayer:1.11.1'
     implementation 'androidx.media3:media3-ui:1.11.1'
+
+    testImplementation 'junit:junit:4.13.2'
+    // 本机 JVM 单测里用真实 org.json（android.jar 里的只是会抛异常的桩）
+    testImplementation 'org.json:json:20240303'
 }
 
 
