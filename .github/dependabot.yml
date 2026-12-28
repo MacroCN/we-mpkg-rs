@@ -1,37 +1,37 @@
 version: 2
 updates:
-  # 依赖升级 PR 都指向 beta 开发分支，不发版不直接动 main。
+  # 依赖升级 PR 统一指向 main 分支。
   - package-ecosystem: npm
     directory: /
-    target-branch: beta
+    target-branch: main
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
 
   - package-ecosystem: cargo
     directory: /rust/tex-cli
-    target-branch: beta
+    target-branch: main
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
 
   - package-ecosystem: cargo
     directory: /rust/decode
-    target-branch: beta
+    target-branch: main
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
 
   - package-ecosystem: gradle
     directory: /android
-    target-branch: beta
+    target-branch: main
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
 
   - package-ecosystem: github-actions
     directory: /
-    target-branch: beta
+    target-branch: main
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
