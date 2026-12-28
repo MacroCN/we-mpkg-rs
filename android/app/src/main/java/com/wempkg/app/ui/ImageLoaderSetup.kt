@@ -9,6 +9,7 @@ import coil3.gif.AnimatedImageDecoder
 import coil3.gif.GifDecoder
 import coil3.memory.MemoryCache
 import coil3.network.okhttp.OkHttpNetworkFetcherFactory
+import coil3.request.crossfade
 import okio.Path.Companion.toOkioPath
 
 /**
@@ -42,13 +43,13 @@ object ImageLoaderSetup {
                 }
                 .crossfade(true)
                 .memoryCache {
-                    MemoryCache.Builder(app)
-                        .maxSizePercent(0.20)
+                    MemoryCache.Builder()
+                        .maxSizePercent(app, 0.20)
                         .build()
                 }
                 .diskCache {
                     DiskCache.Builder()
-                        .directory(app.cacheDir.resolve("image_cache").absolutePath.toOkioPath())
+                        .directory(app.cacheDir.resolve("image_cache").toOkioPath())
                         .maxSizeBytes(200L * 1024 * 1024)
                         .build()
                 }
