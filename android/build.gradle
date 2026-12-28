@@ -1,6 +1,6 @@
 plugins {
     id 'com.android.application' version '9.5.3' apply false
     // AGP 9 起内置 Kotlin，不再声明 org.jetbrains.kotlin.android；
-    // Kotlin 与 Compose 编译器插件版本必须一致，built-in Kotlin 会自动对齐到这里的 2.4.21
-    id 'org.jetbrains.kotlin.plugin.compose' version '2.4.21' apply false
+    // Kotlin 与 Compose 编译器插件版本必须一致：AGP 9.5.3 内置 Kotlin 2.5.0，这里同步到 2.5.0
+    id 'org.jetbrains.kotlin.plugin.compose' version '2.5.0' apply false
 }
