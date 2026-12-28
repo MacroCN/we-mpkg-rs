@@ -282,16 +282,24 @@ jobs:
           ls -lh "dist/we-mpkg-rs-android-armv7-${VERSION}.apk"
           # apksigner 顺手会在旁边留一个 .idsig（v4 签名，增量安装用），Release 上不需要它
           rm -f "dist/we-mpkg-rs-android-armv7-${VERSION}.apk.idsig"
-          # 旁路 sha256：按命名规则猜直链的客户端拿不到 API 的 digest，只能捡这个文件比对
+          # 旁路 sha256：保留给人工核对与旧客户端；应用内更新以 P2-01 签名更新清单为准
           ( cd dist && sha256sum "we-mpkg-rs-android-armv7-${VERSION}.apk" > "we-mpkg-rs-android-armv7-${VERSION}.apk.sha256" )
           cat "dist/we-mpkg-rs-android-armv7-${VERSION}.apk.sha256"
+          # P2-01：与 arm64 同一把发布密钥签发 armv7 更新清单
+          node tools/sign-update-manifest.js \
+            --version "${VERSION}" --abi armv7 \
+            --apk "dist/we-mpkg-rs-android-armv7-${VERSION}.apk" \
+            --out "dist/we-mpkg-rs-update-manifest-armv7-${VERSION}.json"
+          cat "dist/we-mpkg-rs-update-manifest-armv7-${VERSION}.json"
 
       # Release 挂了也还能从 Actions 产物里把包捡回来
       - uses: actions/upload-artifact@v7
         with:
           name: android-armv7
           if-no-files-found: error
-          path: dist/we-mpkg-rs-android-armv7-*
+          path: |
+            dist/we-mpkg-rs-android-armv7-*
+            dist/we-mpkg-rs-update-manifest-armv7-*.json
 
       # 附件挂在 arm64 那条 Release 上（同一个 tag），不另开预发布。
       # 两条流水线并发，靠「等 Release 出现」避开同时创建同一个 tag 的 422：
@@ -314,12 +322,14 @@ jobs:
           done
           if [ -n "$FOUND" ]; then
             gh release upload "$TAG" dist/we-mpkg-rs-android-armv7-*.apk dist/we-mpkg-rs-android-armv7-*.apk.sha256 \
+              dist/we-mpkg-rs-update-manifest-armv7-*.json \
               --repo "$GITHUB_REPOSITORY" --clobber
           else
             echo "::warning::等不到 release $TAG，自己建一个兜底"
             PRERELEASE=""
             case "$VERSION" in *-*) PRERELEASE="--prerelease" ;; esac
             gh release create "$TAG" dist/we-mpkg-rs-android-armv7-*.apk dist/we-mpkg-rs-android-armv7-*.apk.sha256 \
+              dist/we-mpkg-rs-update-manifest-armv7-*.json \
               --repo "$GITHUB_REPOSITORY" \
               --title "we-mpkg-rs $VERSION" \
               --notes "we-mpkg-rs $VERSION（armv7 兜底包，自动构建 @ ${GITHUB_SHA:0:8}）" \
@@ -332,3 +342,6 @@ jobs:
           gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets \
             -q '.assets[].name' | grep -q "we-mpkg-rs-android-armv7-${VERSION}.apk.sha256" \
             || { echo "::error::Release $TAG 里没有 armv7 的 .sha256"; exit 1; }
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets \
+            -q '.assets[].name' | grep -q "we-mpkg-rs-update-manifest-armv7-${VERSION}.json" \
+            || { echo "::error::Release $TAG 里没有 armv7 的签名更新清单"; exit 1; }
