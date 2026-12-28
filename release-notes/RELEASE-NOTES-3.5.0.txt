@@ -1,0 +1,55 @@
+we-mpkg-rs 3.5.0
+
+本正式版汇总 3.4.5 之后的全部改动：内嵌 Node.js 运行时升级到 24.24.0，更新链路接入签名清单校验，补齐附近分享并发与网络异常处理，并完成一轮质量与可维护性重构。覆盖安装即可保留已有配对记录与登录凭据。
+
+## 内嵌运行时与构建链
+
+- Node.js 运行时由 18.20.4 升级到 24.24.0：`libnode.so`、`libc++_shared.so` 与头文件统一从独立运行时仓库 `MacroCN/we-mpkg-node` 的固定 Release（`node-v24.24.0-wempkg.1`）获取并校验 SHA-256；arm64-v8a 保持 16 KB 页对齐，armeabi-v7a 按 32 位要求 4 KB 对齐。
+- JNI shim（`libwempkg-node.so`）改用 C++20 编译，并在参数计数为 0、分配失败等边界补上内存安全保护。
+- 完成 Node 24 兼容处理：对 IP 字面量不再写入 TLS SNI，显式保持非对象流默认 highWaterMark 为 16 KB，`engines` 要求 Node >= 24，CI 测试矩阵统一到 Node 24。
+
+## 更新包可信链与依赖审计
+
+- 发布端在签名 APK 后使用现有 Android 发布密钥（RSA-4096）签发 `we-mpkg-rs-update-manifest-<abi>-<版本>.json`，绑定 schema、版本、ABI、APK 文件名、SHA-256 与体积。
+- 应用端内置发布证书公钥验签，不再把 GitHub API digest、`.apk.sha256` 或加速镜像返回内容当作信任来源；加速镜像只负责传输字节，清单缺失、验签失败或字段不匹配时不可进行应用内自动更新，只保留发布页人工安装入口。
+- 新增每周依赖审计工作流：自动执行 `npm audit --omit=dev --audit-level=high` 与两个 Rust 锁文件的 `cargo audit`，并且正式版仍随 Release 发布 CycloneDX SBOM。
+
+## 附近分享
+
+- 已配对发送增加并发互斥：重叠的 `POST /api/near/send` 直接返回 409「正在发送给已配对设备，请稍候」，不再互相覆盖分享会话。
+- 失败清理只针对当前请求创建的会话：等待期间用户新开的分享会话不会被旧请求误停；分享会话被替换后原请求返回「分享会话已取消，请重试」。
+- 统一归类局域网连接错误（`EHOSTUNREACH` / `ENETUNREACH` / `EHOSTDOWN` / `ECONNREFUSED` 等），已配对发送、扫码配对与接收端拉取清单都返回中文提示，不再透传 Node 原始错误码。
+- 配对服务启动补偿：Node 随 App 冷启动时无局域网地址的情况下每 3 秒后台重试，连上 Wi-Fi/热点后自动拉起配对服务与 UDP 发现应答器，不再依赖打开配对弹窗；用户显式停止配对或服务关闭时取消重试。
+- 接收启动增加同步占位：并发 `/v1/send` 只允许一个任务起跑，第二个立即返回 409，避免覆盖全局任务与争用同名 `.part`。
+- 接收落盘与工具箱、删除成品共用可重入输出锁；改名改为排他占位落位，绝不覆盖已有成品，跨盘改名失败时回退同目录临时拷贝再落位。
+- 协议与边界加固：`parseContentRange` 要求端点为安全整数且 `total > end`；清单校验将 `maxStreams` 钳制在 1..MAX_STREAMS；超长中文文件名按 200 字节截断并保留扩展名。
+
+## 网络、可靠性与存储
+
+- 固定证书 HTTPS：响应头到达后新增响应体空闲超时（默认 30 秒，可关闭），对端发一半停住或断流时会及时销毁流与连接。
+- 分块取数：失败路径统一归还收包缓冲，始终监听响应流错误，gzip 链路底层提前断开时快速失败，不再挂死。
+- 直连 TLS 保留 family、localAddress、lookup 等建连字段，并对域名默认套用 IPv4 偏好；CDN 探测与代理探测同步补齐地址族偏好，减少 VPN/加速器只接管 IPv4 时的 IPv6 黑洞。
+- 存储清理：下载中心状态文件缺失或损坏时跳过本机导入缓存清理；新增对目录内 `.active` 心跳的检查，保护活跃任务不被误删。
+- Android SAF 树路径：`docId` 只按首个冒号拆分，拒绝空卷、NUL、绝对路径与 `..` 段，并用 `getCanonicalFile` 校验目标位于卷根目录内，堵住路径穿越；同时修复 zip 清单不可用时构建指纹重复拼接 `zip:` 前缀的问题。
+
+## 诊断与发布可追溯性
+
+- 诊断口径：小于 4 MB 的样本不再折算吞吐/CPU 账单；解码窗口扣除系统冻结时间；播放拉流改用单调时钟、扣除冻结与客户端背压等待，暂停时结掉解码窗口；分块解码窗口从下一块真正开始解码时起算，并标注窗口结束触发方与进程级统计口径。
+- 日志噪声：SSE 事件流 `/api/events` 不计入慢请求日志；启动时没有局域网地址改为普通提示。
+- 发布产物新增 `we-mpkg-rs-nodejs-build-<版本>.json`，记录实际打入 APK 的 assets buildId/file 数量/体积，诊断包可直接对账。
+
+## 质量与可维护性
+
+- 大文件拆分：拆出 `src/nearshare-protocol.js`、`src/nearshare-store.js`、`src/server-info.js`、`src/server-files.js`，并将尾部集成测试拆到 `test/integration-tail-tests.js`，对外导出保持兼容。
+- 新增 `test/boundary-tests.js` 与 `test/api-contract.js`：覆盖 32 GiB 大包 Content-Range 边界、超长文件名、清单上限、地址回写校验、路径穿越、Kotlin↔Node 接口契约等。
+- 新增 Android JVM 单元测试（网络 URL 判定、API 超时分组、历史与标签解析、更新下载文件名清洗），并接入 Android compile 工作流；修正 `/api/outputs` 读超时未统一到 120 秒档的问题。
+
+## 升级与使用提示
+
+- 覆盖安装即可保留已有配对记录与登录凭据；升级后建议在真机确认附近分享已配对发送、接收与重启后自动发现。
+- 应用内自动更新依赖发布端签名清单，请确保客户端时间正常；若清单校验失败，可到发布页手动下载 APK 安装。
+
+## 验证
+
+- 发布前通过 `npm run typecheck`、接口契约、边界测试与附近分享回归，并重打 Android assets。
+- Release 工作流完成完整测试、Rust/Android 构建、arm64 与 armv7 签名 APK、更新清单、SBOM 与构建信息附件产出；CI 与 Android compile 工作流同步通过。
