@@ -1,0 +1,30 @@
+we-mpkg-rs 3.4.6-beta.5
+
+本测试版继续推进「质量与可维护性」计划：拆分大文件、补齐长稳/边界回归，并顺手收紧两处协议边界校验。无界面改动。
+
+## 大文件拆分
+
+- 附近分享：
+  - 新增 `src/nearshare-protocol.js`：二维码编解码、文件名清理、私网地址判断、配对/直传协议校验、清单校验与 Content-Range 解析等纯函数。
+  - 新增 `src/nearshare-store.js`：配对身份、已配对目标、信任凭据、传输记录、接收元数据，以及成品目录哈希/断点/落位辅助。
+  - `src/nearshare.js` 只保留发送端、配对站台与接收端等有状态流程，对外导出保持兼容（2780 → 约 2130 行）。
+- 服务端：
+  - 新增 `src/server-info.js`（代理脱敏/认证判断、buildId、运行时版本信息）与 `src/server-files.js`（成品文件选择、工具箱输出目录、暂存导入校验与清理）；`src/server.js` 继续作为路由入口与导出兼容层（2136 → 约 2020 行）。
+- 测试：
+  - 将 `test/run-tests.js` 末尾的附近分享集成测试与后续成品/导入/诊断回归拆到 `test/integration-tail-tests.js`，由原测试入口在共享 harness 中调用，保持原有执行顺序与配置/临时目录语义（`test/run-tests.js` 13260 → 约 11500 行）。
+
+## 长稳 / 边界回归
+
+- 新增 `test/boundary-tests.js` 并接入 `npm test`，覆盖：
+  - 32 GiB 大 `.mpkg` 的 Content-Range 计算、畸形/越界/非安全整数区间拒绝；
+  - 超长中文文件名按 200 字节截断且保留 `.mpkg/.zip` 扩展名，危险路径剥离；
+  - 100 文件/单文件 32 GiB/总大小 64 GiB 清单边界、重复 ID、校验值、协议版本与发送端并发数钳制；
+  - 反复切网后目标地址回写保留 token/指纹/配对时间，公网地址与非法端口拒绝改写；
+  - 旧版 trusted 记录校验通过后补齐 `discoveryKey`，且磁盘不落盘 token 明文；
+  - 成品目录路径穿越、隐藏文件、非支持格式与指向目录外的软链拒绝。
+- 协议加固：`parseContentRange` 要求端点为安全整数且 `total > end`；`validateManifest` 将 `maxStreams` 钳制在 1..MAX_STREAMS，避免异常清单值透传。
+
+## 验证说明
+
+- 本机通过：`npm run typecheck`、`test/api-contract.js`、`test/boundary-tests.js`；拆分后的附近分享集成测试与其余不依赖 Rust 引擎的尾部回归均通过（本机无原始构建产物时以完整 CI 的 Rust/Android 构建为准）。
+- 本测试版仅提供 arm64-v8a APK；由 PR 的 CI、Android compile 与 Release 流水线完成最终验证。

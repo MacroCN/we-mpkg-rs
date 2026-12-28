@@ -18,6 +18,7 @@ const crypto = require('crypto');
 const http = require('http');
 const https = require('https');
 const net = require('./net');
+const { withFamily } = require('./netpref');
 const { config, ensureDirs, effectiveProxy, systemNetInfo } = require('./config');
 const { writeJsonAtomicAsync, createJsonWriter } = require('./atomic-file');
 
@@ -207,7 +208,7 @@ function probeServer(server, { timeoutMs = 5000, sampleTimeoutMs = 1500, sampleB
     };
     let req;
     try {
-      req = mod.request({
+      req = mod.request(withFamily({
         hostname: host,
         port: secure ? 443 : 80,
         path: '/',
@@ -215,7 +216,7 @@ function probeServer(server, { timeoutMs = 5000, sampleTimeoutMs = 1500, sampleB
         headers,
         // 这里必须是“真直连”：不能用全局 Agent，否则排序里标了 proxy 的主机会把探测也带进代理
         agent: new mod.Agent({ keepAlive: false }),
-      }, (res) => {
+      }), (res) => {
         headersAt = process.hrtime.bigint();
         statusCode = res.statusCode;
         // 响应头到了就算节点延迟可用；body 只采一小段速度，最多再等 1.5 秒
@@ -455,14 +456,14 @@ function getJsonDirect(urlStr, timeoutMs = 6000) {
   const u = new URL(urlStr);
   const mod = u.protocol === 'https:' ? https : http;
   return new Promise((resolve, reject) => {
-    const req = mod.request({
+    const req = mod.request(withFamily({
       hostname: u.hostname,
       port: u.port || (u.protocol === 'https:' ? 443 : 80),
       path: u.pathname + u.search,
       method: 'GET',
       headers: { 'User-Agent': 'we-mpkg/2.0 (geo lookup)', Accept: 'application/json' },
       agent: new mod.Agent({ keepAlive: false }),
-    }, (res) => {
+    }), (res) => {
       const chunks = [];
       res.on('data', (c) => chunks.push(c));
       res.on('end', () => {

@@ -17,6 +17,7 @@ const net = require('net');
 const tls = require('tls');
 const { URL } = require('url');
 const { config, effectiveProxy } = require('./config');
+const { withFamily, family } = require('./netpref');
 
 /** TLS SNI 不能写 IP 字面量（Node 22+ 会报 DEP0123）；IP 直接留空。 */
 function tlsServername(host) {
@@ -67,7 +68,7 @@ function tunnelViaProxy(host, port, cb) {
   if (!p) return done(new Error('没有配置代理'));
   const headers = { Host: `${host}:${port}` };
   if (p.auth) headers['Proxy-Authorization'] = p.auth;
-  const req = http.request({
+  const req = http.request(withFamily({
     hostname: p.hostname,
     port: p.port,
     method: 'CONNECT',
@@ -75,7 +76,7 @@ function tunnelViaProxy(host, port, cb) {
     headers,
     // 代理连接本身必须直连，不能再走全局 Agent 的代理回退
     agent: new http.Agent({ keepAlive: false }),
-  });
+  }));
   req.setTimeout(DIRECT_TIMEOUT, () => req.destroy(new Error('Proxy CONNECT timed out')));
   req.once('error', (e) => done(e));
   req.once('connect', (res, socket) => {
@@ -96,6 +97,20 @@ function proxyTlsOptions(options, host) {
     agent: _agent, createConnection: _createConnection, ...rest
   } = options || {};
   return Object.assign(rest, { servername: tlsServername((options && options.servername) || host) });
+}
+
+/** 直连 TLS 选项：保留 TLS 参数，并把 proxyTlsOptions 剥掉的建连参数补回来，缺省时套用地址族偏好。 */
+function directTlsOptions(options, host, port) {
+  const base = proxyTlsOptions(options, host);
+  for (const k of ['family', 'localAddress', 'localPort', 'lookup', 'hints',
+    'autoSelectFamily', 'autoSelectFamilyAttemptTimeout']) {
+    if (options && options[k] !== undefined) base[k] = options[k];
+  }
+  if (base.family === undefined) {
+    const h = String(host || '').trim().replace(/^\[|\]$/g, '');
+    if (h && !net.isIP(h)) base.family = family();
+  }
+  return Object.assign(base, { host, port });
 }
 
 // 元信息请求优先代理；资源 CDN 不在这些域名里，保持直连优先
@@ -174,7 +189,7 @@ class DirectFirstHttpsAgent extends https.Agent {
       tunnelViaProxy(host, port, (err, socket) => {
         if (!err) return secureOverProxy(socket);
         if (settled) return;
-        const direct = tls.connect(Object.assign(proxyTlsOptions(options, host), { host, port }));
+        const direct = tls.connect(directTlsOptions(options, host, port));
         arm(direct, '直连回退超时');
         direct.once('secureConnect', () => finish(null, direct));
         direct.once('error', (e) => finish(e));
@@ -182,13 +197,13 @@ class DirectFirstHttpsAgent extends https.Agent {
       return;
     }
     if (route === 'direct') {
-      const direct = tls.connect(Object.assign(proxyTlsOptions(options, host), { host, port }));
+      const direct = tls.connect(directTlsOptions(options, host, port));
       arm(direct, '直连超时');
       direct.once('secureConnect', () => finish(null, direct));
       direct.once('error', (e) => finish(e));
       return;
     }
-    const direct = tls.connect(Object.assign(proxyTlsOptions(options, host), { host, port }));
+    const direct = tls.connect(directTlsOptions(options, host, port));
     const fallback = () => {
       if (settled || fallbackStarted) return;
       fallbackStarted = true;
@@ -291,4 +306,7 @@ function installDirectFirstAgents() {
   return true;
 }
 
-module.exports = { installDirectFirstAgents, parseProxy, currentProxy, routeFor, isMetaHost, isLocalHost };
+module.exports = {
+  installDirectFirstAgents, parseProxy, currentProxy, routeFor, isMetaHost, isLocalHost,
+  __directTlsOptionsForTest: directTlsOptions,
+};

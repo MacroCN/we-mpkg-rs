@@ -10,7 +10,6 @@
  * 两边都不访问公网、不依赖账号；会话结束/取消/超时即关闭端口并清理临时文件。
  */
 const fs = require('fs');
-const os = require('os');
 const path = require('path');
 const https = require('https');
 const crypto = require('crypto');
@@ -21,14 +20,23 @@ const { createSelfSignedCert } = require('./nearshare-tls');
 const { pinnedRequest, readJsonBody } = require('./https-pinned');
 const discovery = require('./nearshare-discovery');
 const { sha256File } = require('./convertplan');
-const { writeJsonAtomic } = require('./atomic-file');
-const { truncateFileName } = require('./fsutil');
+const { runWithOutputLock, commitTempExclusive } = require('./outputlock');
+const {
+  ALLOWED_EXTS, MAX_FILES, MAX_FILE_BYTES, MAX_TOTAL_BYTES, MAX_STREAMS,
+  httpError, isPrivateIPv4, listLanAddresses, cleanDeviceName, sanitizeFileName,
+  encodeQr, parseQr, isValidDeviceId, isValidPairToken, encodePairQr, parsePairQr,
+  normalizeListenInfo, validateManifest, parseContentRange, classifyLanError,
+} = require('./nearshare-protocol');
+const {
+  touchNearActivity, getLastNearActivityAt, loadOrCreateIdentity, saveIdentity, loadTargets, saveTargets,
+  isHostOnLocalLan, publicPairedDevice, upsertTarget, updateTargetEndpoint, deleteTarget,
+  loadTrusted, saveTrusted, addTrusted, checkTrusted, learnTrustedDiscoveryKey,
+  trustedDiscoveryKey, deleteTrusted, loadHistory, saveHistory, recordHistory,
+  listHistory, clearHistory, loadReceivedMeta, saveReceivedMeta, getReceivedMeta,
+  markReceived, forgetReceived, isAllowedOutputFile, outputDirAbs, resolveOutputFile,
+  sha256Cached, listOutputFiles, findDuplicateBySha, chooseFinalName, partPathFor, cleanupPart,
+} = require('./nearshare-store');
 
-const ALLOWED_EXTS = ['.mpkg', '.zip'];
-const MAX_FILES = 100;
-const MAX_FILE_BYTES = 32 * 1024 * 1024 * 1024;
-const MAX_TOTAL_BYTES = 64 * 1024 * 1024 * 1024;
-const MAX_STREAMS = 2;
 const SLOT_WAIT_MS = 20000;
 const SESSION_IDLE_MS = 10 * 60 * 1000;
 const SESSION_MAX_MS = 2 * 60 * 60 * 1000;
@@ -37,633 +45,13 @@ const PAIR_TOKEN_TTL_MS = 10 * 60 * 1000;
 // 已配对后台待接收的限时保活窗口：最近配对/传输/鉴权请求后的 30 分钟内仍持唤醒锁，
 // 超时后释放，兼顾息屏可被对方连接与不被无限耗电。
 const STANDBY_LOCK_MS = 30 * 60 * 1000;
-let lastNearActivityAt = 0;
-
-function touchNearActivity(now = Date.now()) {
-  lastNearActivityAt = now;
-}
-
-function httpError(statusCode, message, code) {
-  const e = new Error(message);
-  // @ts-ignore
-  e.statusCode = statusCode;
-  // @ts-ignore
-  if (code) e.code = code;
-  return e;
-}
 
 function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
-function isPrivateIPv4(host) {
-  const parts = String(host || '').split('.').map((s) => Number(s));
-  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
-  const [a, b] = parts;
-  if (a === 10) return true;
-  if (a === 172 && b >= 16 && b <= 31) return true;
-  if (a === 192 && b === 168) return true;
-  if (a === 100 && b >= 64 && b <= 127) return true; // 运营商/部分热点的 CGNAT 段
-  if (a === 169 && b === 254) return true; // 链路本地地址（测试环境/无 DHCP 的直连热点）
-  return false;
-}
-
-/** 列出可作为发送端的局域网 IPv4 地址，Wi-Fi/热点接口优先。 */
-function listLanAddresses() {
-  const out = [];
-  let nets = {};
-  try { nets = os.networkInterfaces() || {}; } catch { /* ignore */ }
-  for (const [iface, addrs] of Object.entries(nets)) {
-    for (const a of addrs || []) {
-      const family = typeof a.family === 'string' ? a.family : (a.family === 4 ? 'IPv4' : 'IPv6');
-      if (family !== 'IPv4' || a.internal) continue;
-      if (!isPrivateIPv4(a.address)) continue;
-      if (/^(lo|tun|tap|ppp|rmnet|ccmni|dummy|wg)/i.test(iface)) continue;
-      out.push({ iface, address: a.address });
-    }
-  }
-  const score = (x) => {
-    if (/^(wlan|wifi|ap|swlan|hotspot)/i.test(x.iface)) return 0;
-    if (/^(eth|en)/i.test(x.iface)) return 1;
-    return 2;
-  };
-  out.sort((a, b) => score(a) - score(b) || a.iface.localeCompare(b.iface));
-  // 去重（同一地址可能在多个逻辑接口上出现）
-  const seen = new Set();
-  return out.filter((x) => (seen.has(x.address) ? false : (seen.add(x.address), true)));
-}
-
-function cleanDeviceName(raw) {
-  const s = String(raw == null ? '' : raw).replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 48);
-  return s || 'Android 设备';
-}
-
-function sanitizeFileName(raw) {
-  let base = String(raw == null ? '' : raw).split(/[\\/]/).pop() || '';
-  base = base.replace(/[\u0000-\u001f\u007f<>:"|?*]/g, '_').trim();
-  base = base.replace(/^\.+/, '');
-  if (!base) throw httpError(400, '文件名无效');
-  const lower = base.toLowerCase();
-  const ext = ALLOWED_EXTS.find((e) => lower.endsWith(e));
-  if (!ext) throw httpError(400, '只支持分享 .mpkg 或离线网页 .zip 成品');
-  // 预留 " (999)" 重名后缀空间，按 UTF-8 字节截断，避免长中文文件名写盘失败
-  base = truncateFileName(base, 200);
-  if (base === ext || base === `.${ext}`) throw httpError(400, '文件名无效');
-  return base;
-}
-
-function encodeQr(link) {
-  const q = new URLSearchParams();
-  q.set('h', link.host);
-  q.set('p', String(link.port));
-  q.set('k', link.token);
-  q.set('f', link.fingerprint);
-  q.set('n', link.deviceName);
-  return `wempkg-near://v1?${q.toString()}`;
-}
-
-function parseQr(raw) {
-  const s = String(raw == null ? '' : raw).trim();
-  const m = /^wempkg-near:\/\/v1\?([^\s]+)$/.exec(s);
-  if (!m) throw httpError(400, '不是有效的附近分享二维码');
-  let q;
-  try {
-    q = new URLSearchParams(m[1]);
-  } catch {
-    throw httpError(400, '二维码内容无效');
-  }
-  const host = String(q.get('h') || '').trim();
-  const port = Number(q.get('p'));
-  const token = String(q.get('k') || '').trim();
-  const fingerprint = String(q.get('f') || '').trim().toLowerCase();
-  const deviceName = cleanDeviceName(q.get('n'));
-  if (!isPrivateIPv4(host)) throw httpError(400, '分享地址不是局域网地址');
-  if (!Number.isInteger(port) || port < 1 || port > 65535) throw httpError(400, '分享端口无效');
-  if (!/^[A-Za-z0-9_-]{16,64}$/.test(token)) throw httpError(400, '分享令牌无效');
-  if (!/^[0-9a-f]{64}$/.test(fingerprint)) throw httpError(400, '分享证书指纹无效');
-  return { host, port, token, fingerprint, deviceName, qr: s };
-}
-
-// ---------------- 配对协议与持久化身份 ----------------
-// 对外二维码只用于「配对」：展示方（例如车机）展示配对码，扫码方（例如手机）发起配对。
-// 新版配对时扫码方会同时携带自己的监听地址，展示方回发反向凭据，一次扫码即建立互相可发送的
-// 双向配对（旧版仅建立扫码方 → 展示方的单向发送）。文件传输链接（wempkg-near://）只在配对后的
-// HTTPS 控制通道里传递，不再直接给用户扫。
-
+// ---------------- 配对协议常量与状态 ----------------
 const STATION_PORT = 47823;
-function isValidDeviceId(v) {
-  return /^[A-Za-z0-9_-]{8,64}$/.test(String(v || ''));
-}
-
-function isValidPairToken(v) {
-  return /^[A-Za-z0-9_-]{16,64}$/.test(String(v || ''));
-}
-
-function encodePairQr(link) {
-  const q = new URLSearchParams();
-  q.set('d', link.deviceId);
-  q.set('h', link.host);
-  q.set('p', String(link.port));
-  q.set('k', link.pairToken);
-  q.set('f', link.fingerprint);
-  q.set('n', link.deviceName);
-  return `wempkg-pair://v1?${q.toString()}`;
-}
-
-function parsePairQr(raw) {
-  const s = String(raw == null ? '' : raw).trim();
-  const m = /^wempkg-pair:\/\/v1\?([^\s]+)$/.exec(s);
-  if (!m) {
-    if (/^wempkg-near:\/\//.test(s)) throw httpError(400, '这是旧版直传二维码，请更新两端后使用配对二维码');
-    throw httpError(400, '不是有效的附近设备配对二维码');
-  }
-  let q;
-  try {
-    q = new URLSearchParams(m[1]);
-  } catch {
-    throw httpError(400, '二维码内容无效');
-  }
-  const deviceId = String(q.get('d') || '').trim();
-  const host = String(q.get('h') || '').trim();
-  const port = Number(q.get('p'));
-  const pairToken = String(q.get('k') || '').trim();
-  const fingerprint = String(q.get('f') || '').trim().toLowerCase();
-  const deviceName = cleanDeviceName(q.get('n'));
-  if (!isValidDeviceId(deviceId)) throw httpError(400, '配对设备标识无效');
-  if (!isPrivateIPv4(host)) throw httpError(400, '配对地址不是局域网地址');
-  if (!Number.isInteger(port) || port < 1 || port > 65535) throw httpError(400, '配对端口无效');
-  if (!isValidPairToken(pairToken)) throw httpError(400, '配对码无效');
-  if (!/^[0-9a-f]{64}$/.test(fingerprint)) throw httpError(400, '配对证书指纹无效');
-  return { deviceId, host, port, pairToken, fingerprint, deviceName, qr: s };
-}
-
-let identityCache = null;
-let identityPath = '';
-
-function identityFile() {
-  return path.join(config.CACHE_DIR, 'near-identity.json');
-}
-
-function saveIdentity(identity) {
-  try {
-    fs.mkdirSync(config.CACHE_DIR, { recursive: true });
-    writeJsonAtomic(identityFile(), identity);
-    try { fs.chmodSync(identityFile(), 0o600); } catch { /* ignore */ }
-  } catch { /* 落盘失败仍允许本次使用内存身份 */ }
-}
-
-/** 读取（或首次生成）本机长期配对身份；固定证书指纹让已配对设备在重启后仍可直连。 */
-function loadOrCreateIdentity() {
-  const p = identityFile();
-  if (identityCache && identityPath === p) return identityCache;
-  try {
-    const v = JSON.parse(fs.readFileSync(p, 'utf8'));
-    if (v && isValidDeviceId(v.deviceId) && /^[0-9a-f]{64}$/.test(String(v.fingerprint || ''))
-      && typeof v.keyPem === 'string' && v.keyPem.includes('PRIVATE KEY')
-      && typeof v.certPem === 'string' && v.certPem.includes('CERTIFICATE')) {
-      identityCache = v;
-      identityPath = p;
-      return v;
-    }
-  } catch { /* 首次使用或文件损坏时重新生成 */ }
-  ensureDirs();
-  const cert = createSelfSignedCert({ host: '127.0.0.1', validDays: 3650 });
-  const identity = {
-    deviceId: crypto.randomBytes(12).toString('base64url'),
-    keyPem: cert.keyPem,
-    certPem: cert.certPem,
-    fingerprint: cert.fingerprint,
-    deviceName: 'Android 设备',
-    createdAt: Date.now(),
-  };
-  identityCache = identity;
-  identityPath = p;
-  saveIdentity(identity);
-  return identity;
-}
-
-let targetsCache = null;
-let targetsPath = '';
-
-function targetsFile() {
-  return path.join(config.CACHE_DIR, 'near-targets.json');
-}
-
-/** 已配对、允许本机发送过去的设备列表（含仅本机使用的发送凭据）。 */
-function loadTargets() {
-  const p = targetsFile();
-  if (targetsCache && targetsPath === p) return targetsCache;
-  let arr = [];
-  try {
-    const v = JSON.parse(fs.readFileSync(p, 'utf8'));
-    if (v && Array.isArray(v.targets)) arr = v.targets;
-  } catch { /* 首次使用 */ }
-  targetsCache = arr.filter((t) => t && typeof t === 'object'
-    && isValidDeviceId(t.id)
-    && isPrivateIPv4(t.host)
-    && Number.isInteger(Number(t.port)) && Number(t.port) >= 1 && Number(t.port) <= 65535
-    && /^[0-9a-f]{64}$/.test(String(t.fingerprint || ''))
-    && isValidPairToken(t.token)).map((t) => ({
-    id: String(t.id),
-    name: cleanDeviceName(t.name),
-    host: String(t.host),
-    port: Number(t.port),
-    fingerprint: String(t.fingerprint).toLowerCase(),
-    token: String(t.token),
-    pairedAt: Number(t.pairedAt) || 0,
-    lastUsedAt: Number(t.lastUsedAt) || 0,
-  }));
-  targetsPath = p;
-  return targetsCache;
-}
-
-function saveTargets(list) {
-  targetsCache = list;
-  targetsPath = targetsFile();
-  try {
-    fs.mkdirSync(config.CACHE_DIR, { recursive: true });
-    writeJsonAtomic(targetsPath, { version: 1, targets: list });
-    try { fs.chmodSync(targetsPath, 0o600); } catch { /* ignore */ }
-  } catch { /* 元数据写失败不影响本次发送 */ }
-}
-
-/** 当前局域网接口里是否存在与目标地址同网段的地址（无设备/多网卡切换时只影响提示，不阻止自动发现）。 */
-function isHostOnLocalLan(host) {
-  try { return !!discovery.localAddressForPeer(String(host || '')); } catch { return false; }
-}
-
-function publicPairedDevice(t) {
-  return {
-    id: t.id,
-    name: t.name,
-    host: t.host,
-    port: t.port,
-    pairedAt: t.pairedAt || 0,
-    lastUsedAt: t.lastUsedAt || 0,
-    networkCompatible: isHostOnLocalLan(t.host),
-  };
-}
-
-function upsertTarget(rec) {
-  const list = loadTargets().filter((t) => t.id !== rec.id);
-  list.push({
-    id: String(rec.id),
-    name: cleanDeviceName(rec.name),
-    host: String(rec.host),
-    port: Number(rec.port),
-    fingerprint: String(rec.fingerprint).toLowerCase(),
-    token: String(rec.token),
-    pairedAt: Number(rec.pairedAt) || Date.now(),
-    lastUsedAt: Number(rec.lastUsedAt) || 0,
-  });
-  list.sort((a, b) => (b.pairedAt || 0) - (a.pairedAt || 0));
-  saveTargets(list);
-  return list.find((t) => t.id === rec.id);
-}
-
-/** 更新已配对目标的最近已知地址（自动发现成功后写回；token / 指纹 / 配对时间保持不变）。 */
-function updateTargetEndpoint(deviceId, host, port, opts) {
-  const want = String(deviceId || '').trim();
-  const nextHost = String(host || '').trim();
-  const nextPort = Number(port);
-  if (!isValidDeviceId(want) || !isPrivateIPv4(nextHost)
-    || !Number.isInteger(nextPort) || nextPort < 1 || nextPort > 65535) return null;
-  const list = loadTargets();
-  const idx = list.findIndex((t) => t.id === want);
-  if (idx < 0) return null;
-  const old = list[idx];
-  const changed = old.host !== nextHost || old.port !== nextPort;
-  const used = !!(opts && opts.used);
-  if (!changed && !used) return old;
-  const next = Object.assign({}, old, { host: nextHost, port: nextPort });
-  if (used) next.lastUsedAt = Date.now();
-  const copy = list.slice();
-  copy[idx] = next;
-  saveTargets(copy);
-  return next;
-}
-
-function deleteTarget(deviceId) {
-  const want = String(deviceId || '').trim();
-  const list = loadTargets();
-  const target = list.find((t) => t.id === want) || null;
-  if (!target) return null;
-  saveTargets(list.filter((t) => t.id !== want));
-  return target;
-}
-
-let trustedCache = null;
-let trustedPath = '';
-
-function trustedFile() {
-  return path.join(config.CACHE_DIR, 'near-trusted.json');
-}
-
-/** 允许向本机发送文件的已配对设备（只存凭据哈希）。 */
-function loadTrusted() {
-  const p = trustedFile();
-  if (trustedCache && trustedPath === p) return trustedCache;
-  let arr = [];
-  try {
-    const v = JSON.parse(fs.readFileSync(p, 'utf8'));
-    if (v && Array.isArray(v.devices)) arr = v.devices;
-  } catch { /* 首次使用 */ }
-  trustedCache = arr.filter((d) => d && typeof d === 'object'
-    && isValidDeviceId(d.id)
-    && /^[0-9a-f]{64}$/.test(String(d.tokenHash || ''))).map((d) => ({
-    id: String(d.id),
-    name: cleanDeviceName(d.name),
-    tokenHash: String(d.tokenHash),
-    // 旧版配对记录没有 discoveryKey；首次成功鉴权通信或重新配对后补齐，之后即可自动发现新地址。
-    discoveryKey: /^[0-9a-f]{64}$/.test(String(d.discoveryKey || '')) ? String(d.discoveryKey) : '',
-    pairedAt: Number(d.pairedAt) || 0,
-  }));
-  trustedPath = p;
-  return trustedCache;
-}
-
-function saveTrusted(list) {
-  trustedCache = list;
-  trustedPath = trustedFile();
-  try {
-    fs.mkdirSync(config.CACHE_DIR, { recursive: true });
-    writeJsonAtomic(trustedPath, { version: 1, devices: list });
-    try { fs.chmodSync(trustedPath, 0o600); } catch { /* ignore */ }
-  } catch { /* ignore */ }
-}
-
-function tokenHash(token) {
-  return crypto.createHash('sha256').update(String(token || '')).digest('hex');
-}
-
-function addTrusted(device, token) {
-  const list = loadTrusted().filter((d) => d.id !== device.id);
-  list.push({
-    id: device.id,
-    name: cleanDeviceName(device.name),
-    tokenHash: tokenHash(token),
-    discoveryKey: discovery.discoveryKeyFor(token),
-    pairedAt: Date.now(),
-  });
-  saveTrusted(list);
-  touchNearActivity();
-}
-
-function checkTrusted(deviceId, token) {
-  if (!isValidDeviceId(deviceId) || !isValidPairToken(token)) return false;
-  const rec = loadTrusted().find((d) => d.id === deviceId);
-  if (!rec) return false;
-  return guard.safeEqual(rec.tokenHash, tokenHash(token));
-}
-
-/**
- * 旧版 trusted 记录只存 token 哈希；某次请求已通过 token 校验时顺手补齐 discoveryKey，
- * 之后该设备也能参与 HMAC 认证的局域网自动发现（不保存 token 明文）。
- */
-function learnTrustedDiscoveryKey(deviceId, token) {
-  const want = String(deviceId || '').trim();
-  const key = discovery.discoveryKeyFor(token);
-  if (!key) return false;
-  const list = loadTrusted();
-  const idx = list.findIndex((d) => d.id === want);
-  if (idx < 0) return false;
-  const rec = list[idx];
-  if (rec.discoveryKey === key) return false;
-  const next = list.slice();
-  next[idx] = Object.assign({}, rec, { discoveryKey: key });
-  saveTrusted(next);
-  return true;
-}
-
-function trustedDiscoveryKey(deviceId) {
-  const rec = loadTrusted().find((d) => d.id === String(deviceId || '').trim());
-  return rec && rec.discoveryKey ? rec.discoveryKey : '';
-}
-
-function deleteTrusted(deviceId) {
-  const want = String(deviceId || '').trim();
-  const list = loadTrusted();
-  const next = list.filter((d) => d.id !== want);
-  if (next.length === list.length) return false;
-  saveTrusted(next);
-  return true;
-}
-
-/** 校验并规整扫码方在配对请求里携带的自身监听信息（用于建立反向发送）。 */
-function normalizeListenInfo(raw) {
-  if (!raw || typeof raw !== 'object') return null;
-  const host = String(raw.host || '').trim();
-  const port = Number(raw.port);
-  const fingerprint = String(raw.fingerprint || '').trim().toLowerCase();
-  if (!isPrivateIPv4(host)) return null;
-  if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
-  if (!/^[0-9a-f]{64}$/.test(fingerprint)) return null;
-  return { host, port, fingerprint };
-}
-
-// ---------------- 传输记录（发送/接收历史，展示在成品库） ----------------
-
-let historyCache = null;
-let historyPath = '';
-
-function historyFile() {
-  return path.join(config.CACHE_DIR, 'near-history.json');
-}
-
-function loadHistory() {
-  const p = historyFile();
-  if (historyCache && historyPath === p) return historyCache;
-  let arr = [];
-  try {
-    const v = JSON.parse(fs.readFileSync(p, 'utf8'));
-    if (v && Array.isArray(v.records)) arr = v.records;
-  } catch { /* 首次使用 */ }
-  historyCache = arr.filter((r) => r && typeof r === 'object' && typeof r.id === 'string'
-    && (r.direction === 'send' || r.direction === 'receive')).slice(0, 100);
-  historyPath = p;
-  return historyCache;
-}
-
-function saveHistory(list) {
-  historyCache = list;
-  historyPath = historyFile();
-  try {
-    fs.mkdirSync(config.CACHE_DIR, { recursive: true });
-    writeJsonAtomic(historyPath, { version: 1, records: list });
-    try { fs.chmodSync(historyPath, 0o600); } catch { /* ignore */ }
-  } catch { /* 记录写失败不影响传输 */ }
-}
-
-function recordHistory(entry) {
-  try {
-    const list = loadHistory().slice();
-    list.unshift(Object.assign({ id: crypto.randomUUID() }, entry));
-    if (list.length > 100) list.length = 100;
-    saveHistory(list);
-  } catch { /* ignore */ }
-}
-
-function listHistory() {
-  return loadHistory().slice().sort((a, b) => Number(b.finishedAt || 0) - Number(a.finishedAt || 0));
-}
-
-function clearHistory() {
-  saveHistory([]);
-  return { ok: true };
-}
-
-// ---------------- 输出目录、哈希与元数据 ----------------
-
-const hashCache = new Map();
-/** @type {Record<string, {fromNear?:boolean, receivedAt?:number, sha256?:string}> | null} */
-let receivedMeta = null;
-let receivedMetaPath = '';
-function recvMetaFile() {
-  return path.join(config.CACHE_DIR, 'near-received.json');
-}
-
-function loadReceivedMeta() {
-  const p = recvMetaFile();
-  if (receivedMeta && receivedMetaPath === p) return receivedMeta;
-  try {
-    const v = JSON.parse(fs.readFileSync(p, 'utf8'));
-    receivedMeta = v && typeof v === 'object' && !Array.isArray(v) ? v : {};
-  } catch {
-    receivedMeta = {};
-  }
-  receivedMetaPath = p;
-  return receivedMeta;
-}
-
-function saveReceivedMeta() {
-  try {
-    fs.mkdirSync(config.CACHE_DIR, { recursive: true });
-    receivedMetaPath = recvMetaFile();
-    writeJsonAtomic(receivedMetaPath, receivedMeta || {});
-  } catch { /* 元数据写失败不影响文件本身 */ }
-}
-
-function getReceivedMeta() {
-  return loadReceivedMeta();
-}
-
-function markReceived(name, sha256) {
-  const m = loadReceivedMeta();
-  m[name] = { fromNear: true, receivedAt: Date.now(), sha256 };
-  saveReceivedMeta();
-}
-
-function forgetReceived(names) {
-  const m = loadReceivedMeta();
-  let changed = false;
-  for (const n of names || []) {
-    if (m[n]) { delete m[n]; changed = true; }
-  }
-  if (changed) saveReceivedMeta();
-}
-
-function isAllowedOutputFile(name) {
-  const lower = String(name || '').toLowerCase();
-  return !String(name || '').startsWith('.') && ALLOWED_EXTS.some((e) => lower.endsWith(e));
-}
-
-function outputDirAbs() {
-  return path.resolve(config.OUTPUT_DIR);
-}
-
-/** 校验 name 是输出目录里的普通文件，返回绝对路径与 stat。 */
-function resolveOutputFile(raw) {
-  const rawName = String(raw == null ? '' : raw);
-  if (!rawName || rawName !== path.basename(rawName) || /[\\/\0]/.test(rawName) || rawName === '.' || rawName === '..') {
-    throw httpError(400, '文件名不合法');
-  }
-  if (!isAllowedOutputFile(rawName)) throw httpError(400, '只支持分享 .mpkg 或离线网页 .zip 成品');
-  const dir = outputDirAbs();
-  const full = path.join(dir, rawName);
-  if (path.dirname(path.resolve(full)) !== dir) throw httpError(400, '路径不合法');
-  let st;
-  try { st = fs.statSync(full); } catch { throw httpError(404, `文件不存在：${rawName}`); }
-  if (!st.isFile()) throw httpError(400, `不是普通文件：${rawName}`);
-  // 真实路径也必须仍在输出目录内（防止输出目录里的软链指向外部文件）
-  try {
-    const realDir = fs.realpathSync(dir);
-    const realFile = fs.realpathSync(full);
-    if (realFile !== realDir && !realFile.startsWith(realDir + path.sep)) throw httpError(400, '路径不合法');
-  } catch (e) {
-    if (e && e.statusCode) throw e;
-    throw httpError(400, '无法读取文件路径');
-  }
-  return { name: rawName, full, stat: st };
-}
-
-async function sha256Cached(name, full, st) {
-  const key = `${full}\0${st.size}\0${Math.floor(st.mtimeMs)}`;
-  const hit = hashCache.get(key);
-  if (hit) return hit;
-  const h = await sha256File(full);
-  if (hashCache.size > 500) hashCache.clear();
-  hashCache.set(key, h);
-  return h;
-}
-
-async function listOutputFiles() {
-  ensureDirs();
-  let ents = [];
-  try { ents = await fs.promises.readdir(outputDirAbs(), { withFileTypes: true }); } catch { return []; }
-  const out = [];
-  for (const ent of ents) {
-    if (!ent.isFile() || !isAllowedOutputFile(ent.name)) continue;
-    try {
-      const st = await fs.promises.stat(path.join(outputDirAbs(), ent.name));
-      out.push({ name: ent.name, size: st.size, mtime: st.mtimeMs });
-    } catch { /* 读取瞬间被删 */ }
-  }
-  return out;
-}
-
-/**
- * 在输出目录里按内容哈希找重复成品（同大小才计算，避免全目录重哈希）。
- * @returns {Promise<string|null>} 已存在的文件名
- */
-async function findDuplicateBySha(sha256, size) {
-  const list = await listOutputFiles();
-  for (const f of list) {
-    if (f.size !== size) continue;
-    try {
-      const full = path.join(outputDirAbs(), f.name);
-      const st = await fs.promises.stat(full);
-      if (await sha256Cached(f.name, full, st) === sha256) return f.name;
-    } catch { /* 跳过读取失败的文件 */ }
-  }
-  return null;
-}
-
-async function chooseFinalName(desired, sha256) {
-  const dir = outputDirAbs();
-  const safe = sanitizeFileName(desired);
-  const ext = ALLOWED_EXTS.find((e) => safe.toLowerCase().endsWith(e)) || '';
-  const stem = safe.slice(0, safe.length - ext.length);
-  for (let i = 0; i < 1000; i++) {
-    const candidate = i === 0 ? safe : `${stem} (${i + 1})${ext}`;
-    const full = path.join(dir, candidate);
-    if (!fs.existsSync(full)) return { name: candidate, existing: false };
-    try {
-      const st = await fs.promises.stat(full);
-      if (st.isFile() && st.size > 0 && await sha256Cached(candidate, full, st) === sha256) {
-        return { name: candidate, existing: true };
-      }
-    } catch { /* 继续尝试下一个名字 */ }
-  }
-  throw httpError(409, '输出目录中同名文件过多');
-}
-
-function partPathFor(sha256) {
-  return path.join(outputDirAbs(), `.near-${String(sha256).slice(0, 24)}.part`);
-}
-
-async function cleanupPart(sha256) {
-  try { await fs.promises.unlink(partPathFor(sha256)); } catch { /* 不存在 */ }
-}
 
 /** 当前接收任务仍可能续传的断点文件名（含失败待重试），清理孤儿残留时必须保留。 */
 function activePartNames() {
@@ -704,6 +92,8 @@ function activePartNames() {
 
 /** @type {SenderSession|null} */
 let senderSession = null;
+/** 已配对发送请求互斥：避免并发请求互相覆盖 senderSession、失败时误停对方刚建好的会话。 */
+let pairedSendInFlight = false;
 
 function senderSnapshot() {
   const s = senderSession;
@@ -905,17 +295,15 @@ function stopSender(reason, historyState) {
   return { ok: true, active: false, session: null };
 }
 
-let outputGate = Promise.resolve();
-
-/** 串行化「创建分享会话」与「删除成品」，避免检查活跃分享后到真正 unlink 之间会话抢跑。 */
-function runWithOutputLock(fn) {
-  const p = outputGate.then(() => fn(), () => fn());
-  outputGate = p.then(() => undefined, () => undefined);
-  return p;
+/** 只停止仍属于当前请求的会话；若期间用户已开启新分享或新请求，不误停别人的 senderSession。 */
+function stopSenderIfCurrent(s, reason, historyState) {
+  if (!s || senderSession !== s) return { ok: true, active: false, session: null };
+  return stopSender(reason, historyState);
 }
 
 /**
  * 创建分享会话并监听局域网 HTTPS。
+ * 与删除成品、接收落盘共用 outputlock 的进程内锁，避免检查活跃分享后到真正 unlink 之间会话抢跑。
  * @param {{names:string[], deviceName?:string, host?:string, now?:number, port?:number}} opts
  */
 async function createSession(opts) {
@@ -1672,7 +1060,10 @@ function mapPairError(e) {
   if (/timed? ?out|超时/i.test(msg)) {
     return httpError(504, '连接对方超时：请确认对方 App 在前台；手机开热点时确认对方已连上热点并刷新二维码，旧版对方需升级到 3.4.3+，并关闭 VPN/AP 隔离');
   }
-  if (/ECONNREFUSED/i.test(msg)) return httpError(502, '对方 App 未运行或网络不可达，请确认对方已打开附近设备配对');
+  const kind = classifyLanError(e);
+  if (kind === 'refused' || kind === 'host-unreachable' || kind === 'net-unreachable' || kind === 'addr-unavailable') {
+    return httpError(502, '对方设备当前不可达：请确认两台设备在同一 Wi-Fi/热点、对方 App 正在运行，并关闭 VPN/AP 隔离后刷新二维码重试');
+  }
   return e && e.statusCode ? e : httpError(502, msg || '配对失败');
 }
 
@@ -1799,8 +1190,39 @@ async function unpairTrusted(id) {
   return { ok: true, removed: want };
 }
 
+/**
+ * 已配对发送错误 → 用户可读的中文提示。
+ * EHOSTUNREACH/ENETUNREACH 等网络层错误在这里统一收口，不把 Node 英文错误透传到界面。
+ */
+function mapPairedSendError(e) {
+  const kind = classifyLanError(e);
+  if (kind === 'fingerprint') return httpError(502, '已配对设备证书指纹不匹配，已重新寻找地址但仍失败，请重新配对');
+  if (kind === 'refused') return httpError(502, '已配对设备不在线或未找到新地址，请确认对方 App 正在运行且两台设备在同一 Wi-Fi/热点');
+  if (kind === 'host-unreachable') {
+    return httpError(502, '已配对设备当前网络不可达（可能已离线或地址已过期）；已尝试自动寻找新地址，请确认对方 App 正在运行且两台设备在同一 Wi-Fi/热点');
+  }
+  if (kind === 'net-unreachable' || kind === 'addr-unavailable') {
+    return httpError(502, '当前手机无法访问局域网（请检查 Wi-Fi/热点连接或 VPN 分流）');
+  }
+  if (kind === 'timeout') {
+    return httpError(504, '已配对设备无响应（可能 App 在后台被系统冻结，或不在同一 Wi-Fi/开启了 AP 隔离）；已尝试自动寻找新地址，请打开对方 App 后重试');
+  }
+  const msg = e && e.message ? e.message : String(e);
+  return e && e.statusCode ? e : httpError(502, msg || '发送失败');
+}
+
 /** 启动临时文件服务并通知已配对设备来拉取（配对后发送入口）。 */
 async function sendToPaired(opts) {
+  if (pairedSendInFlight) throw httpError(409, '正在发送给已配对设备，请稍候');
+  pairedSendInFlight = true;
+  try {
+    return await sendToPairedInner(opts);
+  } finally {
+    pairedSendInFlight = false;
+  }
+}
+
+async function sendToPairedInner(opts) {
   const deviceId = String(opts && opts.deviceId || '').trim();
   const target = loadTargets().find((t) => t.id === deviceId);
   if (!target) throw httpError(404, '请先完成设备配对');
@@ -1902,8 +1324,7 @@ async function sendToPaired(opts) {
       }
     }
   } catch (e) {
-    stopSender('发送给已配对设备失败', 'failed');
-    const msg = e && e.message ? e.message : String(e);
+    stopSenderIfCurrent(s, '发送给已配对设备失败', 'failed');
     if (e && e.statusCode === 403) {
       // 对方已撤销这次配对：本机也移除失效目标与反向信任，避免残留条目和无效保活
       try {
@@ -1912,15 +1333,13 @@ async function sendToPaired(opts) {
       } catch { /* ignore */ }
       throw httpError(403, '配对已失效，请重新配对');
     }
-    if (/指纹/.test(msg)) throw httpError(502, '已配对设备证书指纹不匹配，已重新寻找地址但仍失败，请重新配对');
-    if (/ECONNREFUSED/i.test(msg)) throw httpError(502, '已配对设备不在线或未找到新地址，请确认对方 App 正在运行且两台设备在同一 Wi-Fi/热点');
-    if (/timed? ?out|超时/i.test(msg)) throw httpError(504, '已配对设备无响应（可能 App 在后台被系统冻结，或不在同一 Wi-Fi/开启了 AP 隔离）；已尝试自动寻找新地址，请打开对方 App 后重试');
-    throw e && e.statusCode ? e : httpError(502, msg || '发送失败');
+    throw mapPairedSendError(e);
   }
   if (!data || data.ok !== true || data.accepted !== true) {
-    stopSender('发送给已配对设备失败', 'failed');
+    stopSenderIfCurrent(s, '发送给已配对设备失败', 'failed');
     throw httpError(502, '对方未接受发送请求');
   }
+  if (!s || senderSession !== s) throw httpError(409, '分享会话已取消，请重试');
   s.target = { id: target.id, name: target.name };
   const updated = updateTargetEndpoint(target.id, finalHost, finalPort, { used: true }) || target;
   const out = senderSnapshot();
@@ -1932,6 +1351,7 @@ async function sendToPaired(opts) {
 
 /** @type {any|null} */
 let receiverTask = null;
+let receiveStarting = false;
 
 function isReceiving() {
   return !!(receiverTask && (receiverTask.state === 'receiving' || receiverTask.state === 'paused'));
@@ -1983,38 +1403,21 @@ function receiverSnapshot() {
   };
 }
 
-function validateManifest(raw) {
-  if (!raw || typeof raw !== 'object' || raw.v !== 1) throw new Error('发送端协议版本不兼容');
-  const arr = Array.isArray(raw.files) ? raw.files : [];
-  if (!arr.length || arr.length > MAX_FILES) throw new Error('发送端文件清单无效');
-  const files = [];
-  let total = 0;
-  const seenIds = new Set();
-  for (const f of arr) {
-    if (!f || typeof f !== 'object') throw new Error('文件清单条目无效');
-    const id = String(f.id || '');
-    if (!/^f\d+$/.test(id) || seenIds.has(id)) throw new Error('文件清单 ID 无效');
-    seenIds.add(id);
-    const name = sanitizeFileName(f.name);
-    const size = Number(f.size);
-    if (!Number.isFinite(size) || size < 0 || size > MAX_FILE_BYTES) throw new Error(`文件大小无效：${name}`);
-    const sha256 = String(f.sha256 || '').toLowerCase();
-    if (!/^[0-9a-f]{64}$/.test(sha256)) throw new Error(`文件校验值无效：${name}`);
-    total += size;
-    if (total > MAX_TOTAL_BYTES) throw new Error('发送端文件总大小超出上限');
-    files.push({
-      id,
-      name,
-      size: Math.floor(size),
-      sha256,
-      ext: ALLOWED_EXTS.find((e) => name.toLowerCase().endsWith(e)) || '.mpkg',
-    });
-  }
-  return { deviceName: cleanDeviceName(raw.deviceName), files, maxStreams: Number(raw.maxStreams) || 2 };
-}
 
 const PROBE_TOTAL_TIMEOUT_MS = 12000;
 const PROBE_HEADER_TIMEOUT_MS = 8000;
+
+/** 接收端连接发送端的错误映射：网络不可达统一提示，不暴露 Node 原始错误。 */
+function mapProbeConnectError(e) {
+  const kind = classifyLanError(e);
+  if (kind === 'timeout') return httpError(504, '连接发送端超时，请确认两台设备在同一 Wi-Fi/热点并检查 VPN/AP 隔离');
+  if (kind === 'fingerprint') return httpError(502, '发送端证书指纹不匹配，已拒绝连接');
+  if (kind === 'refused' || kind === 'host-unreachable' || kind === 'net-unreachable' || kind === 'addr-unavailable') {
+    return httpError(502, '发送端已停止分享或网络不可达');
+  }
+  const msg = e && e.message ? e.message : String(e);
+  return httpError(502, msg || '连接发送端失败');
+}
 
 async function probeRemote(qr) {
   const link = parseQr(qr);
@@ -2032,10 +1435,7 @@ async function probeRemote(qr) {
       timeoutMs: PROBE_HEADER_TIMEOUT_MS,
     });
   } catch (e) {
-    const msg = e && e.message ? e.message : String(e);
-    if (/timed? ?out|超时/i.test(msg)) throw httpError(504, '连接发送端超时，请确认两台设备在同一 Wi-Fi/热点并检查 VPN/AP 隔离');
-    if (/ECONNREFUSED/i.test(msg)) throw httpError(502, '发送端已停止分享或网络不可达');
-    throw httpError(502, msg || '连接发送端失败');
+    throw mapProbeConnectError(e);
   }
   if (resp.statusCode === 401 || resp.statusCode === 403) {
     resp.destroy();
@@ -2149,58 +1549,66 @@ async function sendReceiveAck(task) {
  * @param {{qr:string, ids?:string[]}} opts
  */
 async function startReceive(opts) {
+  if (receiveStarting) throw httpError(409, '已有附近的接收任务正在进行');
   if (receiverTask && (receiverTask.state === 'receiving' || receiverTask.state === 'paused')) {
     throw httpError(409, '已有附近的接收任务正在进行');
   }
-  const qr = String(opts && opts.qr || '').trim();
-  if (!qr) throw httpError(400, '缺少分享二维码');
-  const link = parseQr(qr);
-  const manifest = await probeRemote(qr);
-  const wanted = opts && Array.isArray(opts.ids) ? new Set(opts.ids.map(String)) : null;
-  const picked = wanted ? manifest.files.filter((f) => wanted.has(f.id)) : manifest.files;
-  if (!picked.length) throw httpError(400, '没有选择要接收的文件');
-  ensureDirs();
-  const total = picked.reduce((n, f) => n + f.size, 0);
-  if (!checkFreeSpace(total)) throw httpError(507, '设备存储空间不足，无法接收这些文件');
-  const task = {
-    id: crypto.randomUUID(),
-    state: 'receiving',
-    paused: false,
-    cancelled: false,
-    senderName: manifest.deviceName,
-    host: link.host,
-    port: link.port,
-    token: link.token,
-    fingerprint: link.fingerprint,
-    qr,
-    files: picked.map((f) => Object.assign({}, f, {
-      status: 'pending',
-      done: 0,
-      speed: 0,
-      eta: 0,
+  // 同步占位必须放在任何 await 之前：两个不同 requestId 的 /v1/send 同时到达时，
+  // 否则都会通过上面的检查，后一个覆盖全局 receiverTask，两个下载任务争用同名 .part。
+  receiveStarting = true;
+  try {
+    const qr = String(opts && opts.qr || '').trim();
+    if (!qr) throw httpError(400, '缺少分享二维码');
+    const link = parseQr(qr);
+    const manifest = await probeRemote(qr);
+    const wanted = opts && Array.isArray(opts.ids) ? new Set(opts.ids.map(String)) : null;
+    const picked = wanted ? manifest.files.filter((f) => wanted.has(f.id)) : manifest.files;
+    if (!picked.length) throw httpError(400, '没有选择要接收的文件');
+    ensureDirs();
+    const total = picked.reduce((n, f) => n + f.size, 0);
+    if (!checkFreeSpace(total)) throw httpError(507, '设备存储空间不足，无法接收这些文件');
+    const task = {
+      id: crypto.randomUUID(),
+      state: 'receiving',
+      paused: false,
+      cancelled: false,
+      senderName: manifest.deviceName,
+      host: link.host,
+      port: link.port,
+      token: link.token,
+      fingerprint: link.fingerprint,
+      qr,
+      files: picked.map((f) => Object.assign({}, f, {
+        status: 'pending',
+        done: 0,
+        speed: 0,
+        eta: 0,
+        error: '',
+        savedName: '',
+        _speedAt: 0,
+        _speedDone: 0,
+      })),
+      startedAt: Date.now(),
+      finishedAt: 0,
       error: '',
-      savedName: '',
-      _speedAt: 0,
-      _speedDone: 0,
-    })),
-    startedAt: Date.now(),
-    finishedAt: 0,
-    error: '',
-    pausedWaiters: [],
-    abortActive: null,
-    worker: null,
-  };
-  receiverTask = task;
-  touchNearActivity();
-  task.worker = runReceiveTask(task).catch((e) => {
-    if (task.cancelled) return;
-    task.error = e && e.message ? e.message : String(e);
-    task.state = 'failed';
-    task.finishedAt = Date.now();
-    recordReceiveHistory(task);
-    void sendReceiveAck(task).catch(() => {});
-  });
-  return receiverSnapshot();
+      pausedWaiters: [],
+      abortActive: null,
+      worker: null,
+    };
+    receiverTask = task;
+    touchNearActivity();
+    task.worker = runReceiveTask(task).catch((e) => {
+      if (task.cancelled) return;
+      task.error = e && e.message ? e.message : String(e);
+      task.state = 'failed';
+      task.finishedAt = Date.now();
+      recordReceiveHistory(task);
+      void sendReceiveAck(task).catch(() => {});
+    });
+    return receiverSnapshot();
+  } finally {
+    receiveStarting = false;
+  }
 }
 
 function waitIfPaused(task) {
@@ -2485,99 +1893,117 @@ async function processReceiveFile(task, f) {
   }
 }
 
-function parseContentRange(v) {
-  const m = /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i.exec(String(v || '').trim());
-  if (!m) return null;
-  const start = Number(m[1]);
-  const end = Number(m[2]);
-  const total = m[3] === '*' ? -1 : Number(m[3]);
-  if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) return null;
-  return { start, end, total };
-}
 
 function isReceiveCancelled(task) {
   return !!(task && (task.cancelled || task.state === 'cancelled'));
 }
 
 async function finalizeReceived(task, f, part) {
-  if (isReceiveCancelled(task)) return;
-  // 下载完成后再查一次重名/重复内容，避免并发期间另一边刚好收到同文件
-  const dup = await findDuplicateBySha(f.sha256, f.size);
-  if (isReceiveCancelled(task)) return;
-  if (dup) {
-    await cleanupPart(f.sha256);
-    if (isReceiveCancelled(task)) return; // 已有同内容成品不删除；取消时只清掉本次临时文件
-    f.status = 'skipped';
-    f.savedName = dup;
-    f.done = f.size;
-    f.speed = 0;
-    f.eta = 0;
-    return;
-  }
-  const pick = await chooseFinalName(f.name, f.sha256);
-  if (isReceiveCancelled(task)) return;
-  if (pick.existing) {
-    await cleanupPart(f.sha256);
+  return runWithOutputLock(async () => {
     if (isReceiveCancelled(task)) return;
-    f.status = 'skipped';
-    f.savedName = pick.name;
-    f.done = f.size;
-    f.speed = 0;
-    f.eta = 0;
-    return;
-  }
-  const finalName = pick.name;
-  const dest = path.join(outputDirAbs(), finalName);
-  const removeNewDest = async () => {
-    try { await fs.promises.unlink(dest); } catch { /* 已经不存在 */ }
-  };
-  try {
-    await fs.promises.rename(part, dest);
-  } catch (e) {
-    if (isReceiveCancelled(task)) { await removeNewDest(); await cleanupPart(f.sha256); return; }
-    // 跨盘/被占用时改名失败：退回复制到同目录临时名再改名，避免留下半截成品
-    const tmp = path.join(outputDirAbs(), `.recv-${crypto.randomBytes(6).toString('hex')}.tmp`);
-    try {
-      await fs.promises.copyFile(part, tmp);
-      if (isReceiveCancelled(task)) {
-        try { await fs.promises.unlink(tmp); } catch { /* ignore */ }
-        await cleanupPart(f.sha256);
-        return;
-      }
-      await fs.promises.rename(tmp, dest);
+    // 下载完成后再查一次重名/重复内容，避免并发期间另一边刚好收到同文件
+    const dup = await findDuplicateBySha(f.sha256, f.size);
+    if (isReceiveCancelled(task)) return;
+    if (dup) {
       await cleanupPart(f.sha256);
-    } catch (e2) {
-      try { await fs.promises.unlink(tmp); } catch { /* ignore */ }
-      if (isReceiveCancelled(task)) { await cleanupPart(f.sha256); return; }
-      f.status = 'failed';
-      f.error = `写入成品库失败：${e2 && e2.message ? e2.message : e2}`;
+      if (isReceiveCancelled(task)) return; // 已有同内容成品不删除；取消时只清掉本次临时文件
+      f.status = 'skipped';
+      f.savedName = dup;
+      f.done = f.size;
+      f.speed = 0;
+      f.eta = 0;
       return;
     }
-  }
-  // rename/copy 是异步边界：期间若用户点了取消，不能把新生成的成品留在库里
-  // （取消前就存在的同内容成品走上面的 skipped 分支，不会进到这里）
-  if (isReceiveCancelled(task)) {
-    await removeNewDest();
-    await cleanupPart(f.sha256);
-    return;
-  }
-  // 更新哈希缓存，后续同内容文件查重无需重算
-  try {
-    const st = await fs.promises.stat(dest);
-    hashCache.set(`${dest}\0${st.size}\0${Math.floor(st.mtimeMs)}`, f.sha256);
-  } catch { /* ignore */ }
-  if (isReceiveCancelled(task)) {
-    await removeNewDest();
-    await cleanupPart(f.sha256);
-    return;
-  }
-  markReceived(finalName, f.sha256);
-  f.status = 'done';
-  f.savedName = finalName;
-  f.done = f.size;
-  f.speed = 0;
-  f.eta = 0;
-  f.error = '';
+    let finalName = '';
+    let dest = '';
+    let committed = false;
+    for (let tries = 0; tries < 1000 && !committed; tries++) {
+      if (isReceiveCancelled(task)) return;
+      const pick = await chooseFinalName(f.name, f.sha256);
+      if (isReceiveCancelled(task)) return;
+      if (pick.existing) {
+        await cleanupPart(f.sha256);
+        if (isReceiveCancelled(task)) return;
+        f.status = 'skipped';
+        f.savedName = pick.name;
+        f.done = f.size;
+        f.speed = 0;
+        f.eta = 0;
+        return;
+      }
+      const candidateName = pick.name;
+      const candidate = path.join(outputDirAbs(), candidateName);
+      try {
+        if (await commitTempExclusive(part, candidate)) {
+          finalName = candidateName;
+          dest = candidate;
+          committed = true;
+          break;
+        }
+        continue; // 目标刚被别人占走：重选下一个可用名
+      } catch (e) {
+        if (isReceiveCancelled(task)) { await cleanupPart(f.sha256); return; }
+        // 跨盘/被占用时改名失败：退回复制到同目录临时名再排他落位，避免覆盖已有成品
+        const tmp = path.join(outputDirAbs(), `.recv-${crypto.randomBytes(6).toString('hex')}.tmp`);
+        try {
+          await fs.promises.copyFile(part, tmp);
+          if (isReceiveCancelled(task)) {
+            try { await fs.promises.unlink(tmp); } catch { /* ignore */ }
+            await cleanupPart(f.sha256);
+            return;
+          }
+          const ok = await commitTempExclusive(tmp, candidate);
+          if (!ok) {
+            try { await fs.promises.unlink(tmp); } catch { /* ignore */ }
+            continue;
+          }
+          await cleanupPart(f.sha256);
+          finalName = candidateName;
+          dest = candidate;
+          committed = true;
+          break;
+        } catch (e2) {
+          try { await fs.promises.unlink(tmp); } catch { /* ignore */ }
+          if (isReceiveCancelled(task)) { await cleanupPart(f.sha256); return; }
+          f.status = 'failed';
+          f.error = `写入成品库失败：${e2 && e2.message ? e2.message : e2}`;
+          return;
+        }
+      }
+    }
+    if (!committed) {
+      f.status = 'failed';
+      f.error = '成品库中存在过多同名文件，无法写入';
+      return;
+    }
+    const removeNewDest = async () => {
+      try { await fs.promises.unlink(dest); } catch { /* 已经不存在 */ }
+    };
+    // rename/copy 是异步边界：期间若用户点了取消，不能把新生成的成品留在库里
+    // （取消前就存在的同内容成品走上面的 skipped 分支，不会进到这里）
+    if (isReceiveCancelled(task)) {
+      await removeNewDest();
+      await cleanupPart(f.sha256);
+      return;
+    }
+    // 更新哈希缓存，后续同内容文件查重无需重算
+    try {
+      const st = await fs.promises.stat(dest);
+      hashCache.set(`${dest}\0${st.size}\0${Math.floor(st.mtimeMs)}`, f.sha256);
+    } catch { /* ignore */ }
+    if (isReceiveCancelled(task)) {
+      await removeNewDest();
+      await cleanupPart(f.sha256);
+      return;
+    }
+    markReceived(finalName, f.sha256);
+    f.status = 'done';
+    f.savedName = finalName;
+    f.done = f.size;
+    f.speed = 0;
+    f.eta = 0;
+    f.error = '';
+  });
 }
 
 function pauseReceive() {
@@ -2679,7 +2105,7 @@ function activeActivity() {
   if (sending || receiving || pairingUi) touchNearActivity(now);
   const latestPairedAt = trusted.reduce((max, d) => Math.max(max, Number(d.pairedAt) || 0), 0);
   const pairingUiMarkedAt = pairingUiUntil > 0 ? pairingUiUntil - PAIRING_UI_TTL_MS : 0;
-  const lastActivity = Math.max(lastNearActivityAt, latestPairedAt, pairingUiMarkedAt);
+  const lastActivity = Math.max(getLastNearActivityAt(), latestPairedAt, pairingUiMarkedAt);
   // 刚配对/刚传完后的限时窗口内仍持锁，保证息屏时已配对设备还能把文件发进来；超时自动释放。
   const standbyGrace = armed && lastActivity > 0 && now - lastActivity < STANDBY_LOCK_MS;
   return {
@@ -2749,4 +2175,7 @@ module.exports = {
   __preferredListenHostForTest: (peerHost, fallback, interfaces) => preferredListenHost(peerHost, fallback, interfaces),
   __isHostOnLocalLanForTest: (host) => isHostOnLocalLan(host),
   __reachablePeerAddressForTest: (remoteAddr, interfaces) => reachablePeerAddress(remoteAddr, interfaces),
+  __mapPairErrorForTest: (e) => mapPairError(e),
+  __mapPairedSendErrorForTest: (e) => mapPairedSendError(e),
+  __mapProbeConnectErrorForTest: (e) => mapProbeConnectError(e),
 };

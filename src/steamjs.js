@@ -17,6 +17,7 @@ const net = require('net');
 const path = require('path');
 const { config, ensureDirs, effectiveProxy } = require('./config');
 const netagent = require('./netagent');
+const netpref = require('./netpref');
 const securestore = require('./securestore');
 const cdn = require('./cdn');
 const logsafe = require('./logsafe');
@@ -616,7 +617,9 @@ function probeCmEndpoint(endpoint, timeoutMs) {
     const timer = setTimeout(() => finish(null), timeoutMs);
     try {
       const tls = require('tls');
-      sock = tls.connect({ host, port, servername: tlsServername(host), rejectUnauthorized: false });
+      const opts = { host, port, servername: tlsServername(host), rejectUnauthorized: false };
+      if (!net.isIP(host)) opts.family = netpref.family();
+      sock = tls.connect(opts);
       sock.once('secureConnect', () => finish(Date.now() - t0));
       sock.once('error', () => finish(null));
     } catch { finish(null); }
@@ -652,8 +655,9 @@ function probeCmEndpointViaProxy(endpoint, proxyUrl, timeoutMs) {
       const { getProxyAgent } = require('@doctormckay/stdlib/http');
       const https = require('https');
       agent = getProxyAgent(true, proxyUrl, timeoutMs);
-      req = https.request({
+      const requestOpts = {
         host,
+        hostname: host,
         port,
         path: '/',
         method: 'GET',
@@ -661,7 +665,9 @@ function probeCmEndpointViaProxy(endpoint, proxyUrl, timeoutMs) {
         servername: tlsServername(host),
         rejectUnauthorized: false,
         headers: { Connection: 'close' },
-      });
+      };
+      if (!net.isIP(host)) requestOpts.family = netpref.family();
+      req = https.request(requestOpts);
       req.on('socket', (sock) => {
         if (!sock) return;
         if (sock.connecting === false) { finish(Date.now() - t0); return; }

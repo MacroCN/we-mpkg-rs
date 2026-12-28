@@ -717,10 +717,15 @@ public class MainActivity extends ComponentActivity {
     private String treeToPath(Uri tree) {
         try {
             String docId = DocumentsContract.getTreeDocumentId(tree);
-            String[] parts = docId.split(":");
+            if (docId == null) return null;
+            String[] parts = docId.split(":", 2);
             if (parts.length < 2) return null;
             String volume = parts[0];
             String rel = parts[1];
+            if (volume.isEmpty() || rel.indexOf('\0') >= 0 || rel.startsWith("/") || rel.startsWith("\\")) return null;
+            for (String seg : rel.split("/")) {
+                if ("..".equals(seg)) return null;
+            }
             String root;
             if ("primary".equalsIgnoreCase(volume)) {
                 root = Environment.getExternalStorageDirectory().getAbsolutePath();
@@ -731,7 +736,12 @@ public class MainActivity extends ComponentActivity {
                 root = storageVolumePath(volume);
                 if (root == null) return null;
             }
-            return rel.isEmpty() ? root : root + "/" + rel;
+            File base = new File(root).getCanonicalFile();
+            File target = rel.isEmpty() ? base : new File(base, rel).getCanonicalFile();
+            String basePath = base.getPath();
+            String targetPath = target.getPath();
+            if (!targetPath.equals(basePath) && !targetPath.startsWith(basePath + File.separator)) return null;
+            return targetPath;
         } catch (Exception e) {
             return null;
         }

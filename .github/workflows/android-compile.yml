@@ -1,6 +1,6 @@
 name: Android compile
 
-# 轻量编译门禁：只验证 Kotlin/Compose/AGP 构建配置能通过，不跑 Rust/Node、不产出 Release。
+# 轻量编译门禁：验证 Kotlin/Compose/AGP 构建配置与 JVM 单元测试能通过，不跑 Rust/Node、不产出 Release。
 # 之前只有打 tag 的 Release 流水线会编译安卓代码，构建栈升级或 Compose 依赖变更只能靠发版试错；
 # 这里把编译验证前移到 PR/push。
 on:
@@ -24,7 +24,7 @@ concurrency:
 
 jobs:
   compile:
-    name: 编译 Debug/Release APK
+    name: JVM 单测 + 编译 Debug/Release APK
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -49,5 +49,5 @@ jobs:
       - name: Write local.properties
         run: echo "sdk.dir=$ANDROID_HOME" > android/local.properties
 
-      - name: Gradle assembleDebug + assembleRelease
-        run: gradle -p android :app:assembleDebug :app:assembleRelease --no-daemon --console=plain
+      - name: Gradle JVM 单测 + assembleDebug + assembleRelease
+        run: gradle -p android :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease --no-daemon --console=plain

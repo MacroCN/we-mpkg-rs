@@ -538,10 +538,10 @@ fun SettingsScreen(
                         val apkUrls = apk?.arrOf("urls")?.let { a ->
                             (0 until a.length()).mapNotNull { i -> runCatching { a.getString(i) }.getOrNull() }
                         }.orEmpty()
-                        // 附件直链没探通或没有可信 sha256 时不把用户往可能 404/不可信的链接上引，改走「下载页」
+                        // 签名更新清单没验过、附件直链没探通或没有可信 sha256 时不自动下载，改走「下载页」
                         val unverified = r?.optBoolean("apkUnverified", false) == true
                         UpdateDownloader.pending = if (r != null && r.optBoolean("hasUpdate", false) && apk != null && !unverified) {
-                            // sha256 由服务端从 Release 附件透传（API 的 digest，或猜直链时的 .apk.sha256）
+                            // sha256/大小由服务端校验签名更新清单后下发（P2-01）；API digest 与 .sha256 旁路不再作为信任来源
                             Upd(r.str("latest"), apk.str("url"), r.objOf("release")?.str("url") ?: "", apk.str("sha256"), apkUrls)
                         } else null
                         val err = r?.str("error") ?: ""
@@ -555,7 +555,7 @@ fun SettingsScreen(
                                 t("发现 ","Update available: ") + r.str("latest") + t("，但该版本没有 APK 包"," but no APK asset")
                             r.optBoolean("hasUpdate", false) && unverified ->
                                 t("发现 ","Update available: ") + r.str("latest") +
-                                    t("，附件直链没校验通或缺少可信 sha256，去「诊断与维护 → 发布页」装"," — the APK link or its sha256 could not be verified, use Releases under Diagnostics & maintenance")
+                                    t("，签名更新清单校验失败或缺失，去「诊断与维护 → 发布页」装"," — the signed update manifest could not be verified, use Releases under Diagnostics & maintenance")
                             r.optBoolean("hasUpdate", false) ->
                                 t("发现新版本 ","Update available: ") + r.str("latest") + t("（当前 "," (current ") + r.str("current") + t("）",")")
                             channel == "stable" && cur.contains("-") && r.str("betaLatest").isNotEmpty() ->

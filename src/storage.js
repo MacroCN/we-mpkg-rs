@@ -341,10 +341,12 @@ async function clearPlayCache() {
 
 /** 当前下载中心状态里仍被引用的本机导入源包与解包工作目录（失败/取消/重试任务必须保留） */
 function activeLocalRefs() {
-  const refs = { pkgs: new Set(), jobDirs: new Set() };
+  const refs = { pkgs: new Set(), jobDirs: new Set(), ok: false };
   try {
     const state = JSON.parse(fs.readFileSync(path.join(config.CACHE_DIR, 'dlhub-state.json'), 'utf8'));
-    for (const j of (Array.isArray(state && state.jobs) ? state.jobs : [])) {
+    if (!state || !Array.isArray(state.jobs)) return refs;
+    refs.ok = true;
+    for (const j of state.jobs) {
       if (!j) continue;
       // done 任务的成功路径本应已清理源包；若进程在清理前退出留下的残骸可当孤儿回收
       if (j.localPkg && j.state !== 'done') {
@@ -352,7 +354,7 @@ function activeLocalRefs() {
         refs.jobDirs.add(String(j.id || 'job').replace(/[^a-zA-Z0-9_-]/g, '_'));
       }
     }
-  } catch { /* 状态文件缺失/损坏时仅按 30 分钟活跃保护，宁可少清 */ }
+  } catch { /* 状态文件缺失/损坏时 ok=false，清理侧直接跳过，避免误删活跃任务 */ }
   return refs;
 }
 
@@ -363,6 +365,9 @@ async function cleanLocalImportCache() {
   const now = Date.now();
   let removed = 0;
   let bytes = 0;
+  // 状态文件缺失/损坏时无法确认哪些任务仍活跃：宁可这次不清本机导入缓存
+  if (!refs.ok) return { removed: 0, bytes: 0, skipped: true };
+  const activeMarker = require('./active-marker');
   const importDir = path.join(config.CACHE_DIR, 'local-import');
   try {
     for (const ent of await fsp.readdir(importDir, { withFileTypes: true })) {
@@ -385,6 +390,8 @@ async function cleanLocalImportCache() {
       try {
         const st = await fsp.lstat(full);
         if (!st.isDirectory() || now - st.mtimeMs < activeMs) continue;
+        const markAt = await activeMarker.markerMtime(full);
+        if (markAt && now - markAt < activeMs) continue;
         const b = await pathBytes(full);
         await fsp.rm(full, { recursive: true, force: true });
         removed++;
@@ -538,4 +545,6 @@ module.exports = {
   isOutputName,
   safeChild,
   _summaryText: summaryText,
+  _activeLocalRefs: activeLocalRefs,
+  _cleanLocalImportCache: cleanLocalImportCache,
 };

@@ -43,6 +43,57 @@ function nearShare() {
   if (!nearMod) nearMod = require('./nearshare');
   return nearMod;
 }
+
+/**
+ * 后台常驻配对服务的启动补偿：Node 随 App 冷启动时 Wi-Fi/热点可能尚未就绪，
+ * 首次 startStation 会因没有局域网地址失败；仅靠打开配对弹窗重试会让已配对接收在重启后失效。
+ * 这里周期性重试，直到服务真正就绪或调用方显式停止；默认间隔 3 秒，定时器 unref 不阻塞退出。
+ * @param {any} near
+ * @param {number} retryMs
+ * @returns {() => void} 停止重试
+ */
+function ensureNearStationOnLan(near, retryMs) {
+  let timer = null;
+  let busy = false;
+  let lastState = '';
+  const stop = () => {
+    if (timer) { clearInterval(timer); timer = null; }
+  };
+  const attempt = () => {
+    if (busy) return;
+    if (near.isStationActive()) { stop(); return; }
+    busy = true;
+    Promise.resolve()
+      .then(() => near.startStation({}))
+      .then(() => {
+        busy = false;
+        stop();
+        const addrs = (near.listLanAddresses() || []).map((x) => `${x.iface}:${x.address}`).join(', ');
+        console.log(`  📡 附近配对服务已在局域网就绪${addrs ? `（本机 ${addrs}）` : ''}`);
+      })
+      .catch((e) => {
+        busy = false;
+        const msg = e && e.message ? e.message : String(e);
+        // 没有局域网（飞行模式/待机无 Wi-Fi）是正常环境，不记为异常，避免每次重试都刷告警
+        const noLan = /没有找到局域网地址|无可用局域网地址/.test(msg);
+        const state = noLan ? 'no-lan' : msg;
+        if (state === lastState) return;
+        lastState = state;
+        if (noLan) {
+          console.log('  · 附近配对服务待有局域网地址后可用（连上 Wi-Fi/热点或打开配对弹窗时会重试）');
+        } else {
+          console.log(`  ⚠ 附近配对服务后台启动失败（连上 Wi-Fi/热点或打开配对弹窗时会重试）: ${msg}`);
+        }
+      });
+  };
+  attempt();
+  timer = setInterval(attempt, Math.max(10, Number(retryMs) || 3000));
+  if (timer.unref) timer.unref();
+  return stop;
+}
+
+/** 后台自动启动配对服务的停止句柄；用户显式停止配对时一并取消重试。 */
+let stopAutoStation = null;
 let outputInfoMod = null;
 function outputInfo() {
   if (!outputInfoMod) outputInfoMod = require('./outputinfo');
@@ -52,79 +103,15 @@ const guard = require('./guard');
 const { json, readBody, withDeadline, intParam } = require('./http-util');
 const safeEqual = guard.safeEqual;
 
-function redactProxy(raw) {
-  if (!raw) return '';
-  return String(raw).split(';').map((entry) => {
-    const eq = entry.indexOf('=');
-    const prefix = eq > 0 && /^[a-z][a-z0-9+.-]*=$/i.test(entry.slice(0, eq + 1))
-      ? entry.slice(0, eq + 1)
-      : '';
-    const endpoint = entry.slice(prefix.length).trim();
-    try {
-      const url = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(endpoint) ? endpoint : `http://${endpoint}`);
-      return `${prefix}${url.host || '已配置'}`;
-    } catch {
-      return prefix ? `${prefix}已配置` : '已配置';
-    }
-  }).join(';');
-}
-
-/** 代理配置是否包含账号密码（界面只回显脱敏后的 host，保存时未编辑就保留原值） */
-function proxyHasAuth(raw) {
-  const v = String(raw || '').trim();
-  if (!v) return false;
-  try {
-    const url = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(v) ? v : `http://${v}`);
-    return !!(url.username || url.password);
-  } catch {
-    return false;
-  }
-}
-
-/**
- * 当前运行时的 assets buildId：
- *   - 安卓：NodeRunner 解包时把 `zip:<buildId>` 写在 files/.nodejs-stamp（与 nodejs-project 同级）；
- *   - 桌面/本地：读仓库里的 android/.../nodejs-build.json，方便诊断与测试。
- * 读不到就返回空串，不影响版本接口。
- */
-function readBuildId() {
-  const env = String(process.env.WE_MPKG_BUILD_ID || '').trim();
-  if (env) return env.slice(0, 128);
-  try {
-    const stamp = fs.readFileSync(path.resolve(__dirname, '..', '..', '.nodejs-stamp'), 'utf8').trim();
-    if (stamp.startsWith('zip:')) return stamp.slice(4).trim();
-  } catch { /* 桌面/测试环境没有戳文件 */ }
-  try {
-    const j = JSON.parse(fs.readFileSync(path.resolve(__dirname, '..', 'android', 'app', 'src', 'main', 'assets', 'nodejs-build.json'), 'utf8'));
-    return String(j.buildId || '').trim();
-  } catch { /* 清单缺失时返回空 */ }
-  return '';
-}
+const serverInfo = require('./server-info');
+const { redactProxy, proxyHasAuth } = serverInfo;
+const { outputFileByName, toolboxOutputDir, resolveStagedInput, removeStagedFile } = require('./server-files');
 
 /** 只暴露版本/引擎摘要，不返回本机路径、探测候选等内部细节 */
 function runtimeVersionInfo() {
-  let app = '';
-  try { app = String(require('../package.json').version || ''); } catch { /* ignore */ }
-  let rust = { enabled: false, engine: 'JS', mode: '', version: '' };
-  try {
-    const info = require('./rusttex').info();
-    rust = {
-      enabled: !!info.enabled,
-      engine: info.engine || (info.enabled ? 'Rust' : 'JS'),
-      mode: info.mode || '',
-      version: info.version || '',
-    };
-  } catch { /* ignore */ }
-  return {
-    ok: true,
-    app,
-    node: process.versions.node || '',
-    napi: process.versions.napi || '',
-    openssl: process.versions.openssl || '',
-    buildId: readBuildId(),
-    rust,
-  };
+  return serverInfo.runtimeVersionInfo();
 }
+
 
 // 回环判定统一走 guard，避免两处正则各写一份（原来 :51 带 $、:413 不带，::1 的扩展形式判断不一致）
 const isLoopbackAddress = guard.isLoopbackAddress;
@@ -458,58 +445,19 @@ function noUi(res) {
   });
 }
 
-/** 成品库工具箱：只允许输出目录里的 .mpkg / .zip 文件名（拒绝任何路径分隔符） */
-function outputFileByName(raw, { mpkgOnly = false } = {}) {
-  const rawName = String(raw == null ? '' : raw);
-  if (!rawName || rawName !== path.basename(rawName) || /[\\/\0]/.test(rawName) || rawName === '.' || rawName === '..') return null;
-  const lower = rawName.toLowerCase();
-  if (mpkgOnly ? !lower.endsWith('.mpkg') : (!lower.endsWith('.mpkg') && !lower.endsWith('.zip'))) return null;
-  const full = path.resolve(config.OUTPUT_DIR, rawName);
-  if (path.dirname(full) !== path.resolve(config.OUTPUT_DIR)) return null;
-  try {
-    if (!fs.statSync(full).isFile()) return null;
-  } catch { return null; }
-  return { name: rawName, full };
-}
-
-/** 工具箱的提取/解包产物统一写到成品目录 toolbox/ 下，纳入存储清理；不混进成品库列表。 */
-function toolboxOutputDir() {
-  const dir = path.join(config.OUTPUT_DIR, 'toolbox');
-  fs.mkdirSync(dir, { recursive: true });
-  return dir;
-}
-
-/** 工具箱的重活（解包/修复/重打包/导入）按顺序执行，避免两个大复制同时把手机 I/O 打满 */
 let toolboxChain = Promise.resolve();
 let toolboxActive = 0;
 function runToolboxTask(fn) {
   const run = async () => {
     toolboxActive++;
-    try { return await fn(); } finally { toolboxActive = Math.max(0, toolboxActive - 1); }
+    try {
+      // 与附近分享入库/删除成品共用输出锁（可重入，cleanStorage 内部 deleteOutputNames 不会自锁）
+      return await require('./outputlock').runWithOutputLock(() => fn());
+    } finally { toolboxActive = Math.max(0, toolboxActive - 1); }
   };
   const p = toolboxChain.then(run, run);
   toolboxChain = p.catch(() => {});
   return p;
-}
-
-/** 系统文件选择器选中的文件先由安卓壳拷到 .cache/import，服务端只接受这个暂存目录里的文件 */
-function resolveStagedInput(rawPath, allowedExts) {
-  const raw = String(rawPath == null ? '' : rawPath).trim();
-  if (!raw) return null;
-  const stage = path.resolve(config.CACHE_DIR, 'import');
-  let realStage, realFile;
-  try { realStage = fs.realpathSync(stage); } catch { return null; }
-  try {
-    const norm = path.resolve(raw);
-    realFile = fs.realpathSync(norm);
-    // 允许暂存根目录或安卓壳为单次选择建的一层子目录（<stage>/<uuid>/<原文件名>）
-    if (realFile !== realStage && !realFile.startsWith(realStage + path.sep)) return null;
-    if (!fs.statSync(realFile).isFile()) return null;
-    if (path.relative(realStage, realFile).split(path.sep).length > 2) return null;
-  } catch { return null; }
-  const lower = realFile.toLowerCase();
-  if (allowedExts && !allowedExts.some((e) => lower.endsWith(e))) return null;
-  return realFile;
 }
 
 /** 校验并归一化转换任务参数（/api/jobs 与桌面 pkg 导入共用口径） */
@@ -542,16 +490,6 @@ function parsePackingOptions(body) {
   return out;
 }
 
-/** 删除暂存文件，并顺手移除安卓壳建的空子目录（不动暂存根目录） */
-async function removeStagedFile(staged) {
-  try { await fs.promises.unlink(staged); } catch { /* ignore */ }
-  let dir = path.dirname(staged);
-  const stage = path.resolve(config.CACHE_DIR, 'import');
-  while (dir !== stage && dir.startsWith(stage + path.sep)) {
-    try { await fs.promises.rmdir(dir); } catch { break; }
-    dir = path.dirname(dir);
-  }
-}
 
 /** 登录 / 换账号后重新取一次社区站登录态（旧 cookie 属于旧账号，必须作废） */
 function refreshWebLogin() {
@@ -566,7 +504,8 @@ const server = http.createServer(async (req, res) => {
   const u = new URL(req.url, 'http://localhost');
   const pn = u.pathname;
   // 慢请求取证：界面「读取中…」到底卡多久、卡在哪个接口，看这条日志
-  if (pn.startsWith('/api/')) {
+  // SSE 长连接（/api/events）天然持续到页面关闭，不能按普通请求记成慢请求
+  if (pn.startsWith('/api/') && pn !== '/api/events') {
     const t0 = require('./clock').nowMs();
     res.on('finish', () => {
       const ms = require('./clock').nowMs() - t0;
@@ -1861,6 +1800,8 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, out);
     }
     if (pn === '/api/near/pair/stop' && req.method === 'POST') {
+      try { if (stopAutoStation) stopAutoStation(); } catch { /* ignore */ }
+      stopAutoStation = null;
       return json(res, 200, nearShare().stopStation('用户停止配对'));
     }
     if (pn === '/api/near/pair/status' && req.method === 'GET') {
@@ -2105,9 +2046,12 @@ function start(port = config.PORT, opts = {}) {
       if (opts.autoResumeHub === true) {
         setImmediate(() => {
           hub().catch((e) => console.log(`  ⚠ 下载中心拉起失败（启动恢复）: ${e.message}`));
-          // 附近配对服务后台常驻：打开 App 即监听，配对弹窗关闭后仍可接收已配对设备发来的文件
-          nearShare().startStation({}).catch((e) => {
-            console.log(`  ⚠ 附近配对服务后台启动失败（打开配对弹窗时会重试）: ${e.message}`);
+          // 附近配对服务后台常驻：打开 App 即监听，配对弹窗关闭后仍可接收已配对设备发来的文件。
+          // 启动时 Wi-Fi/热点可能还没连上，由 ensureNearStationOnLan 周期重试直到局域网可用。
+          stopAutoStation = ensureNearStationOnLan(nearShare(), 3000);
+          server.once('close', () => {
+            try { if (stopAutoStation) stopAutoStation(); } catch { /* ignore */ }
+            stopAutoStation = null;
           });
         });
       }
@@ -2118,7 +2062,7 @@ function start(port = config.PORT, opts = {}) {
   });
 }
 
-module.exports = { start, server, redactProxy, readJsonBody, pruneStaleOutputTemps, isStaleOutputTempName, __warmHub: () => hub() };
+module.exports = { start, server, redactProxy, readJsonBody, pruneStaleOutputTemps, isStaleOutputTempName, __warmHub: () => hub(), __ensureNearStationOnLanForTest: ensureNearStationOnLan };
 
 if (require.main === module) {
   start().catch((e) => { console.error('启动失败:', e.message); process.exit(1); });
