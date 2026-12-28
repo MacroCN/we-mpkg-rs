@@ -6,6 +6,9 @@
 /**
  * LZ4 块编解码（不是 LZ4 frame）。实现整体在 Rust（rust/tex-cli/src/lz4.rs），
  * 这里只做参数校验和转调：引擎是必需组件，缺引擎直接抛错，没有 JS 兜底。
+ *
+ * 使用范围：仅测试用。生产路径（tex.js / rusttex.js / pack.js 等）直接调用 rusttex，
+ * 不经过本文件；目前只有 test/run-tests.js 的译码一致性用例 require 本模块。
  */
 
 const rusttex = require('./rusttex');

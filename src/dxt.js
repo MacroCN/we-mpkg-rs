@@ -9,6 +9,9 @@
  * 解码器整体在 Rust（rust/tex-cli/src/dxt.rs），这里只保留格式常量、载荷尺寸计算
  * 和一个校验长度的薄封装。Rust 是必需组件：没有引擎直接抛错，不再有 JS 实现兜底。
  *
+ * 使用范围：仅测试用。生产路径（tex.js / rusttex.js / pack.js 等）直接调用 rusttex，
+ * 不经过本文件；目前只有 test/run-tests.js 的译码一致性用例 require 本模块。
+ *
  * 块布局（4x4 像素）：
  *   DXT1            8 字节：color0(565) color1(565) 4x4 个 2bit 索引
  *   DXT2/DXT3      16 字节：8 字节显式 alpha(4bit/像素) + 8 字节颜色块（4 色模式）
