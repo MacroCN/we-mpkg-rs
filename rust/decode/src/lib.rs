@@ -12,7 +12,7 @@ use std::io::Read;
 
 use aes::cipher::{block_padding::Pkcs7, BlockCipherDecrypt, BlockModeDecrypt, KeyInit, KeyIvInit};
 use aes::Aes256;
-use napi::bindgen_prelude::{Buffer, Function};
+use napi::bindgen_prelude::{Buffer, FnArgs, Function};
 use napi::threadsafe_function::{ThreadsafeCallContext, ThreadsafeFunctionCallMode};
 use napi::{Env, JsObject};
 use napi_derive::napi;
@@ -252,13 +252,17 @@ pub fn fetch_https_start(
                 FetchEvent::Done(out) => {
                     let mut obj = fetch_out_to_js(&env, out)?;
                     obj.set_named_property("ok", true)?;
-                    Ok(vec![obj.into_unknown()])
+                    Ok(FnArgs {
+                        data: (obj.into_unknown(),),
+                    })
                 }
                 FetchEvent::Err(msg) => {
                     let mut obj = env.create_object()?;
                     obj.set_named_property("ok", false)?;
                     obj.set_named_property("error", msg)?;
-                    Ok(vec![obj.into_unknown()])
+                    Ok(FnArgs {
+                        data: (obj.into_unknown(),),
+                    })
                 }
             }
         })?;

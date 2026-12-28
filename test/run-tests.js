@@ -9802,6 +9802,60 @@ test('saveToken replace：换账号不继承旧账号名', () => {
       cf.__setFetchImpl(null);
   });
 
+  await testAsync('native TLS 异步收包：TSFN 回调直接传事件对象，真实错误不能被包装丢失', async () => {
+      // 在子进程里加载 addon，避免污染同进程其他用例（例如强制走 wasm 解码的 VZip 用例）。
+      const addonName = process.platform === 'win32' ? 'librustdecode.node' : 'librustdecode.so';
+      const dirs = [
+        process.env.WEM_NATIVE_LIB_DIR,
+        path.join(__dirname, '..', 'rust', 'decode', 'target', 'release'),
+      ].filter(Boolean);
+      const dir = dirs.find((d) => { try { return fs.existsSync(path.join(d, addonName)); } catch { return false; } });
+      if (!dir) return;
+      const { execFileSync } = require('child_process');
+      const natPath = path.join(__dirname, '..', 'src', 'nativedecode.js');
+      const script = `
+        (async () => {
+          const nat = require(${JSON.stringify(natPath)});
+          if (!nat.fetchAvailable()) { console.log('RESULT ' + JSON.stringify({ available: false })); return; }
+          const addon = nat.load();
+          const args = await new Promise((resolve, reject) => {
+            try {
+              addon.fetchHttpsStart('127.0.0.1', 1, '/', '127.0.0.1', 1000, 4, (...a) => resolve(a));
+            } catch (e) { reject(e); }
+          });
+          let asyncErr = null;
+          try {
+            await nat.fetchHttpsAsync({ hostname: '127.0.0.1', port: 1, path: '/', vhost: '127.0.0.1', family: 4 }, 1000);
+          } catch (e) { asyncErr = e.message; }
+          const ev = args[0];
+          console.log('RESULT ' + JSON.stringify({
+            available: true,
+            argCount: args.length,
+            firstIsArray: Array.isArray(ev),
+            firstOk: ev && ev.ok,
+            firstError: ev && ev.error,
+            asyncErr,
+          }));
+        })().catch((e) => { console.log('RESULT ' + JSON.stringify({ error: String((e && e.message) || e) })); });
+      `;
+      const out = execFileSync(process.execPath, ['-e', script], {
+        encoding: 'utf8',
+        timeout: 30000,
+        env: { ...process.env, WEM_NATIVE_LIB_DIR: dir },
+      });
+      const line = String(out || '').split('\n').find((l) => l.startsWith('RESULT '));
+      assert.ok(line, '子进程应输出结果: ' + String(out).slice(0, 200));
+      const r = JSON.parse(line.slice(7));
+      assert.ok(!r.error, r.error || 'native TLS 用例子进程失败');
+      assert.ok(r.available, 'native TLS addon 应已加载');
+      assert.strictEqual(r.argCount, 1, '回调应恰好收到一个参数');
+      assert.strictEqual(r.firstIsArray, false, '回调参数必须是事件对象本身，不能是包了一层数组');
+      assert.strictEqual(r.firstOk, false, '1 号端口无人监听，应返回 ok=false');
+      assert.ok(typeof r.firstError === 'string' && r.firstError.length > 0, '必须带回真实错误原因');
+      assert.notStrictEqual(r.firstError, 'native TLS fetch 失败', '错误原因不能是缺省兜底文案');
+      assert.ok(r.asyncErr && r.asyncErr !== 'native TLS fetch 失败', '上层拿到的应是真实错误原因: ' + r.asyncErr);
+  });
+
   await testAsync('线程取块：sha 不符判坏块且一个字节都不写', async () => {
       const crypto = require('crypto');
       const SteamCrypto = require('@doctormckay/steam-crypto');
