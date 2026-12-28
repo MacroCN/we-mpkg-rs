@@ -25,7 +25,7 @@ const {
   ALLOWED_EXTS, MAX_FILES, MAX_FILE_BYTES, MAX_TOTAL_BYTES, MAX_STREAMS,
   httpError, isPrivateIPv4, listLanAddresses, cleanDeviceName, sanitizeFileName,
   encodeQr, parseQr, isValidDeviceId, isValidPairToken, encodePairQr, parsePairQr,
-  normalizeListenInfo, validateManifest, parseContentRange,
+  normalizeListenInfo, validateManifest, parseContentRange, classifyLanError,
 } = require('./nearshare-protocol');
 const {
   touchNearActivity, getLastNearActivityAt, loadOrCreateIdentity, saveIdentity, loadTargets, saveTargets,
@@ -92,6 +92,8 @@ function activePartNames() {
 
 /** @type {SenderSession|null} */
 let senderSession = null;
+/** 已配对发送请求互斥：避免并发请求互相覆盖 senderSession、失败时误停对方刚建好的会话。 */
+let pairedSendInFlight = false;
 
 function senderSnapshot() {
   const s = senderSession;
@@ -291,6 +293,12 @@ function stopSender(reason, historyState) {
   touchNearActivity();
   if (reason) console.log(`  📡 附近分享已停止：${reason}`);
   return { ok: true, active: false, session: null };
+}
+
+/** 只停止仍属于当前请求的会话；若期间用户已开启新分享或新请求，不误停别人的 senderSession。 */
+function stopSenderIfCurrent(s, reason, historyState) {
+  if (!s || senderSession !== s) return { ok: true, active: false, session: null };
+  return stopSender(reason, historyState);
 }
 
 /**
@@ -1052,7 +1060,10 @@ function mapPairError(e) {
   if (/timed? ?out|超时/i.test(msg)) {
     return httpError(504, '连接对方超时：请确认对方 App 在前台；手机开热点时确认对方已连上热点并刷新二维码，旧版对方需升级到 3.4.3+，并关闭 VPN/AP 隔离');
   }
-  if (/ECONNREFUSED/i.test(msg)) return httpError(502, '对方 App 未运行或网络不可达，请确认对方已打开附近设备配对');
+  const kind = classifyLanError(e);
+  if (kind === 'refused' || kind === 'host-unreachable' || kind === 'net-unreachable' || kind === 'addr-unavailable') {
+    return httpError(502, '对方设备当前不可达：请确认两台设备在同一 Wi-Fi/热点、对方 App 正在运行，并关闭 VPN/AP 隔离后刷新二维码重试');
+  }
   return e && e.statusCode ? e : httpError(502, msg || '配对失败');
 }
 
@@ -1179,8 +1190,39 @@ async function unpairTrusted(id) {
   return { ok: true, removed: want };
 }
 
+/**
+ * 已配对发送错误 → 用户可读的中文提示。
+ * EHOSTUNREACH/ENETUNREACH 等网络层错误在这里统一收口，不把 Node 英文错误透传到界面。
+ */
+function mapPairedSendError(e) {
+  const kind = classifyLanError(e);
+  if (kind === 'fingerprint') return httpError(502, '已配对设备证书指纹不匹配，已重新寻找地址但仍失败，请重新配对');
+  if (kind === 'refused') return httpError(502, '已配对设备不在线或未找到新地址，请确认对方 App 正在运行且两台设备在同一 Wi-Fi/热点');
+  if (kind === 'host-unreachable') {
+    return httpError(502, '已配对设备当前网络不可达（可能已离线或地址已过期）；已尝试自动寻找新地址，请确认对方 App 正在运行且两台设备在同一 Wi-Fi/热点');
+  }
+  if (kind === 'net-unreachable' || kind === 'addr-unavailable') {
+    return httpError(502, '当前手机无法访问局域网（请检查 Wi-Fi/热点连接或 VPN 分流）');
+  }
+  if (kind === 'timeout') {
+    return httpError(504, '已配对设备无响应（可能 App 在后台被系统冻结，或不在同一 Wi-Fi/开启了 AP 隔离）；已尝试自动寻找新地址，请打开对方 App 后重试');
+  }
+  const msg = e && e.message ? e.message : String(e);
+  return e && e.statusCode ? e : httpError(502, msg || '发送失败');
+}
+
 /** 启动临时文件服务并通知已配对设备来拉取（配对后发送入口）。 */
 async function sendToPaired(opts) {
+  if (pairedSendInFlight) throw httpError(409, '正在发送给已配对设备，请稍候');
+  pairedSendInFlight = true;
+  try {
+    return await sendToPairedInner(opts);
+  } finally {
+    pairedSendInFlight = false;
+  }
+}
+
+async function sendToPairedInner(opts) {
   const deviceId = String(opts && opts.deviceId || '').trim();
   const target = loadTargets().find((t) => t.id === deviceId);
   if (!target) throw httpError(404, '请先完成设备配对');
@@ -1282,8 +1324,7 @@ async function sendToPaired(opts) {
       }
     }
   } catch (e) {
-    stopSender('发送给已配对设备失败', 'failed');
-    const msg = e && e.message ? e.message : String(e);
+    stopSenderIfCurrent(s, '发送给已配对设备失败', 'failed');
     if (e && e.statusCode === 403) {
       // 对方已撤销这次配对：本机也移除失效目标与反向信任，避免残留条目和无效保活
       try {
@@ -1292,15 +1333,13 @@ async function sendToPaired(opts) {
       } catch { /* ignore */ }
       throw httpError(403, '配对已失效，请重新配对');
     }
-    if (/指纹/.test(msg)) throw httpError(502, '已配对设备证书指纹不匹配，已重新寻找地址但仍失败，请重新配对');
-    if (/ECONNREFUSED/i.test(msg)) throw httpError(502, '已配对设备不在线或未找到新地址，请确认对方 App 正在运行且两台设备在同一 Wi-Fi/热点');
-    if (/timed? ?out|超时/i.test(msg)) throw httpError(504, '已配对设备无响应（可能 App 在后台被系统冻结，或不在同一 Wi-Fi/开启了 AP 隔离）；已尝试自动寻找新地址，请打开对方 App 后重试');
-    throw e && e.statusCode ? e : httpError(502, msg || '发送失败');
+    throw mapPairedSendError(e);
   }
   if (!data || data.ok !== true || data.accepted !== true) {
-    stopSender('发送给已配对设备失败', 'failed');
+    stopSenderIfCurrent(s, '发送给已配对设备失败', 'failed');
     throw httpError(502, '对方未接受发送请求');
   }
+  if (!s || senderSession !== s) throw httpError(409, '分享会话已取消，请重试');
   s.target = { id: target.id, name: target.name };
   const updated = updateTargetEndpoint(target.id, finalHost, finalPort, { used: true }) || target;
   const out = senderSnapshot();
@@ -1368,6 +1407,18 @@ function receiverSnapshot() {
 const PROBE_TOTAL_TIMEOUT_MS = 12000;
 const PROBE_HEADER_TIMEOUT_MS = 8000;
 
+/** 接收端连接发送端的错误映射：网络不可达统一提示，不暴露 Node 原始错误。 */
+function mapProbeConnectError(e) {
+  const kind = classifyLanError(e);
+  if (kind === 'timeout') return httpError(504, '连接发送端超时，请确认两台设备在同一 Wi-Fi/热点并检查 VPN/AP 隔离');
+  if (kind === 'fingerprint') return httpError(502, '发送端证书指纹不匹配，已拒绝连接');
+  if (kind === 'refused' || kind === 'host-unreachable' || kind === 'net-unreachable' || kind === 'addr-unavailable') {
+    return httpError(502, '发送端已停止分享或网络不可达');
+  }
+  const msg = e && e.message ? e.message : String(e);
+  return httpError(502, msg || '连接发送端失败');
+}
+
 async function probeRemote(qr) {
   const link = parseQr(qr);
   const probeStartedAt = Date.now();
@@ -1384,10 +1435,7 @@ async function probeRemote(qr) {
       timeoutMs: PROBE_HEADER_TIMEOUT_MS,
     });
   } catch (e) {
-    const msg = e && e.message ? e.message : String(e);
-    if (/timed? ?out|超时/i.test(msg)) throw httpError(504, '连接发送端超时，请确认两台设备在同一 Wi-Fi/热点并检查 VPN/AP 隔离');
-    if (/ECONNREFUSED/i.test(msg)) throw httpError(502, '发送端已停止分享或网络不可达');
-    throw httpError(502, msg || '连接发送端失败');
+    throw mapProbeConnectError(e);
   }
   if (resp.statusCode === 401 || resp.statusCode === 403) {
     resp.destroy();
@@ -2127,4 +2175,7 @@ module.exports = {
   __preferredListenHostForTest: (peerHost, fallback, interfaces) => preferredListenHost(peerHost, fallback, interfaces),
   __isHostOnLocalLanForTest: (host) => isHostOnLocalLan(host),
   __reachablePeerAddressForTest: (remoteAddr, interfaces) => reachablePeerAddress(remoteAddr, interfaces),
+  __mapPairErrorForTest: (e) => mapPairError(e),
+  __mapPairedSendErrorForTest: (e) => mapPairedSendError(e),
+  __mapProbeConnectErrorForTest: (e) => mapProbeConnectError(e),
 };

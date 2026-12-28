@@ -170,6 +170,73 @@ function sha(seed) {
     }
   });
 
+  await test('附近分享：网络层异常统一归类并映射中文提示，不透传 EHOSTUNREACH/ENETUNREACH', () => {
+    const ns = require('../src/nearshare');
+    const mk = (message, code) => Object.assign(new Error(message), code ? { code } : {});
+    const cases = [
+      [mk('connect EHOSTUNREACH 10.23.161.130:47823', 'EHOSTUNREACH'), 'host-unreachable'],
+      [mk('connect EHOSTDOWN 192.168.0.123:47823', 'EHOSTDOWN'), 'host-unreachable'],
+      [mk('connect ENETUNREACH 10.0.0.1:443', 'ENETUNREACH'), 'net-unreachable'],
+      [mk('connect ECONNREFUSED 192.168.1.9:47823', 'ECONNREFUSED'), 'refused'],
+      [mk('连接发送端超时'), 'timeout'],
+      [mk('发送端证书指纹不匹配，已拒绝连接'), 'fingerprint'],
+    ];
+    for (const [err, expected] of cases) {
+      assert.strictEqual(proto.classifyLanError(err), expected, err.message);
+    }
+    const aggregate = new AggregateError([
+      mk('connect EHOSTUNREACH 10.23.161.130:47823', 'EHOSTUNREACH'),
+      mk('connect ENETUNREACH 10.23.161.130:47823', 'ENETUNREACH'),
+    ], 'connect failed');
+    assert.strictEqual(proto.classifyLanError(aggregate), 'host-unreachable', '聚合连接错误应识别子错误码');
+    assert.strictEqual(proto.classifyLanError(mk('other failure')), '');
+    for (const err of [
+      mk('connect EHOSTUNREACH 10.23.161.130:47823', 'EHOSTUNREACH'),
+      mk('connect EHOSTDOWN 192.168.0.123:47823', 'EHOSTDOWN'),
+      mk('connect ENETUNREACH 10.0.0.1:443', 'ENETUNREACH'),
+    ]) {
+      const mapped = [
+        ['发送', ns.__mapPairedSendErrorForTest(err)],
+        ['配对', ns.__mapPairErrorForTest(err)],
+        ['拉清单', ns.__mapProbeConnectErrorForTest(err)],
+      ];
+      for (const [label, out] of mapped) {
+        assert.strictEqual(out.statusCode, 502, label);
+        assert.ok(!/EHOSTUNREACH|ENETUNREACH|EHOSTDOWN/i.test(out.message), `${label}不能透传原始错误：${out.message}`);
+        assert.ok(/不可达|无法访问局域网/.test(out.message), `${label}应给出中文网络提示：${out.message}`);
+      }
+    }
+    assert.strictEqual(ns.__mapPairedSendErrorForTest(mk('连接发送端超时')).statusCode, 504);
+    assert.match(ns.__mapPairedSendErrorForTest(mk('发送端证书指纹不匹配，已拒绝连接')).message, /指纹/);
+  });
+
+  await test('附近分享：启动时无局域网会周期重试，联网后自动启动配对服务并停止重试', async () => {
+    const { __ensureNearStationOnLanForTest } = require('../src/server');
+    let attempts = 0;
+    let active = false;
+    const near = {
+      isStationActive: () => active,
+      startStation: async () => {
+        attempts++;
+        if (attempts < 3) throw new Error('没有找到局域网地址，请先连接 Wi-Fi 或开启热点');
+        active = true;
+        return { ok: true, active: true };
+      },
+      listLanAddresses: () => [{ iface: 'wlan0', address: '192.168.1.20' }],
+    };
+    const stop = __ensureNearStationOnLanForTest(near, 15);
+    try {
+      for (let i = 0; i < 100 && !active; i++) await new Promise((r) => setTimeout(r, 10));
+      assert.strictEqual(active, true, '局域网就绪后应自动启动配对服务');
+      assert.ok(attempts >= 3, `应经历至少两次无网失败重试，实际 ${attempts}`);
+      const settledAt = attempts;
+      await new Promise((r) => setTimeout(r, 60));
+      assert.strictEqual(attempts, settledAt, '配对服务就绪后应停止周期重试');
+    } finally {
+      stop();
+    }
+  });
+
   console.log(`\n边界结果: ${passed} 通过 / ${failed} 失败`);
   if (failed) {
     for (const f of failures) console.error(`\n失败: ${f.name}\n${f.error.stack}`);

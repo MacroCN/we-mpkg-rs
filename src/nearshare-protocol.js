@@ -198,6 +198,35 @@ function validateManifest(raw) {
 }
 
 /**
+ * 把 TLS/连接层异常归为稳定类别：各网络场景据此统一翻译成中文提示，
+ * 避免 EHOSTUNREACH/ENETUNREACH 等 Node 原始错误直接透传到界面。
+ * @param {any} raw
+ * @returns {'fingerprint'|'refused'|'host-unreachable'|'net-unreachable'|'addr-unavailable'|'timeout'|''}
+ */
+function classifyLanError(raw) {
+  const texts = [];
+  const add = (x, depth) => {
+    if (!x || depth > 3) return;
+    if (typeof x === 'object') {
+      if (x.code) texts.push(String(x.code));
+      if (x.message) texts.push(String(x.message));
+      if (Array.isArray(x.errors)) for (const sub of x.errors) add(sub, depth + 1);
+    } else {
+      texts.push(String(x));
+    }
+  };
+  add(raw, 0);
+  const msg = texts.join(' ');
+  if (/指纹/.test(msg)) return 'fingerprint';
+  if (/ECONNREFUSED|ECONNRESET|EPIPE/i.test(msg)) return 'refused';
+  if (/EHOSTUNREACH|EHOSTDOWN/i.test(msg)) return 'host-unreachable';
+  if (/ENETUNREACH|ENETDOWN/i.test(msg)) return 'net-unreachable';
+  if (/EADDRNOTAVAIL/i.test(msg)) return 'addr-unavailable';
+  if (/timed? ?out|超时/i.test(msg)) return 'timeout';
+  return '';
+}
+
+/**
  * 解析 206 Partial Content 的 Content-Range。
  * 端点一并校验为安全整数，避免大文件（>2^53）或畸形上界导致断点定位漂移。
  */
@@ -232,4 +261,5 @@ module.exports = {
   normalizeListenInfo,
   validateManifest,
   parseContentRange,
+  classifyLanError,
 };

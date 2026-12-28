@@ -43,6 +43,57 @@ function nearShare() {
   if (!nearMod) nearMod = require('./nearshare');
   return nearMod;
 }
+
+/**
+ * 后台常驻配对服务的启动补偿：Node 随 App 冷启动时 Wi-Fi/热点可能尚未就绪，
+ * 首次 startStation 会因没有局域网地址失败；仅靠打开配对弹窗重试会让已配对接收在重启后失效。
+ * 这里周期性重试，直到服务真正就绪或调用方显式停止；默认间隔 3 秒，定时器 unref 不阻塞退出。
+ * @param {any} near
+ * @param {number} retryMs
+ * @returns {() => void} 停止重试
+ */
+function ensureNearStationOnLan(near, retryMs) {
+  let timer = null;
+  let busy = false;
+  let lastState = '';
+  const stop = () => {
+    if (timer) { clearInterval(timer); timer = null; }
+  };
+  const attempt = () => {
+    if (busy) return;
+    if (near.isStationActive()) { stop(); return; }
+    busy = true;
+    Promise.resolve()
+      .then(() => near.startStation({}))
+      .then(() => {
+        busy = false;
+        stop();
+        const addrs = (near.listLanAddresses() || []).map((x) => `${x.iface}:${x.address}`).join(', ');
+        console.log(`  📡 附近配对服务已在局域网就绪${addrs ? `（本机 ${addrs}）` : ''}`);
+      })
+      .catch((e) => {
+        busy = false;
+        const msg = e && e.message ? e.message : String(e);
+        // 没有局域网（飞行模式/待机无 Wi-Fi）是正常环境，不记为异常，避免每次重试都刷告警
+        const noLan = /没有找到局域网地址|无可用局域网地址/.test(msg);
+        const state = noLan ? 'no-lan' : msg;
+        if (state === lastState) return;
+        lastState = state;
+        if (noLan) {
+          console.log('  · 附近配对服务待有局域网地址后可用（连上 Wi-Fi/热点或打开配对弹窗时会重试）');
+        } else {
+          console.log(`  ⚠ 附近配对服务后台启动失败（连上 Wi-Fi/热点或打开配对弹窗时会重试）: ${msg}`);
+        }
+      });
+  };
+  attempt();
+  timer = setInterval(attempt, Math.max(10, Number(retryMs) || 3000));
+  if (timer.unref) timer.unref();
+  return stop;
+}
+
+/** 后台自动启动配对服务的停止句柄；用户显式停止配对时一并取消重试。 */
+let stopAutoStation = null;
 let outputInfoMod = null;
 function outputInfo() {
   if (!outputInfoMod) outputInfoMod = require('./outputinfo');
@@ -1749,6 +1800,8 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, out);
     }
     if (pn === '/api/near/pair/stop' && req.method === 'POST') {
+      try { if (stopAutoStation) stopAutoStation(); } catch { /* ignore */ }
+      stopAutoStation = null;
       return json(res, 200, nearShare().stopStation('用户停止配对'));
     }
     if (pn === '/api/near/pair/status' && req.method === 'GET') {
@@ -1993,15 +2046,12 @@ function start(port = config.PORT, opts = {}) {
       if (opts.autoResumeHub === true) {
         setImmediate(() => {
           hub().catch((e) => console.log(`  ⚠ 下载中心拉起失败（启动恢复）: ${e.message}`));
-          // 附近配对服务后台常驻：打开 App 即监听，配对弹窗关闭后仍可接收已配对设备发来的文件
-          nearShare().startStation({}).catch((e) => {
-            const msg = e && e.message ? e.message : String(e);
-            // 没有局域网（飞行模式/待机无 Wi-Fi）是正常环境，不记为异常，避免每次启动都刷告警
-            if (/没有找到局域网地址|无可用局域网地址/.test(msg)) {
-              console.log('  · 附近配对服务待有局域网地址后可用（打开配对弹窗时会重试）');
-            } else {
-              console.log(`  ⚠ 附近配对服务后台启动失败（打开配对弹窗时会重试）: ${msg}`);
-            }
+          // 附近配对服务后台常驻：打开 App 即监听，配对弹窗关闭后仍可接收已配对设备发来的文件。
+          // 启动时 Wi-Fi/热点可能还没连上，由 ensureNearStationOnLan 周期重试直到局域网可用。
+          stopAutoStation = ensureNearStationOnLan(nearShare(), 3000);
+          server.once('close', () => {
+            try { if (stopAutoStation) stopAutoStation(); } catch { /* ignore */ }
+            stopAutoStation = null;
           });
         });
       }
@@ -2012,7 +2062,7 @@ function start(port = config.PORT, opts = {}) {
   });
 }
 
-module.exports = { start, server, redactProxy, readJsonBody, pruneStaleOutputTemps, isStaleOutputTempName, __warmHub: () => hub() };
+module.exports = { start, server, redactProxy, readJsonBody, pruneStaleOutputTemps, isStaleOutputTempName, __warmHub: () => hub(), __ensureNearStationOnLanForTest: ensureNearStationOnLan };
 
 if (require.main === module) {
   start().catch((e) => { console.error('启动失败:', e.message); process.exit(1); });

@@ -858,6 +858,18 @@ module.exports = async function runNearShareTests(ctx) {
       ns.__setTargetEndpointForTest(target0.id, offLan, 47823);
       assert.strictEqual(ns.listPaired().find((d) => d.id === target0.id).networkCompatible, false, '跨网段已配对设备应标记 networkCompatible=false');
       const offLanStart = Date.now();
+      let firstErr = null;
+      const firstSend = ns.sendToPaired({
+        deviceId: target0.id,
+        names: ['发现 成品.mpkg'],
+        deviceName: '发现手机',
+        host,
+        discoveryPort: 1,
+        discoveryTargets: ['127.0.0.1'],
+        discoveryTimeoutMs: 500,
+        cachedTimeoutMs: 500,
+      }).catch((e) => { firstErr = e; });
+      // 并发发送必须立即拒绝，不能再次 createSession 覆盖前一个请求的会话
       await assert.rejects(
         () => ns.sendToPaired({
           deviceId: target0.id,
@@ -866,13 +878,32 @@ module.exports = async function runNearShareTests(ctx) {
           host,
           discoveryPort: 1,
           discoveryTargets: ['127.0.0.1'],
-          discoveryTimeoutMs: 250,
+          discoveryTimeoutMs: 500,
           cachedTimeoutMs: 500,
         }),
-        (e) => e && e.statusCode === 409 && /不在同一 Wi-Fi\/热点/.test(e.message),
-        '跨网段且自动发现不到对方时应返回明确的网络不一致提示'
+        (e) => e && e.statusCode === 409 && /正在发送给已配对设备/.test(e.message),
+        '并发的已配对发送请求应返回 409 忙碌提示'
       );
+      await waitUntil(() => !!ns.__getSenderForTest(), 1500, '并发发送已建立临时会话');
+      // 模拟用户在旧请求等待期间手动开启新分享：旧请求失败后不得误停新会话
+      const manual = await ns.createSession({ names: ['发现 成品.mpkg'], deviceName: '手动会话', host });
+      assert.strictEqual(manual.active, true);
+      const manualId = manual.session.id;
+      await firstSend;
+      await waitUntil(() => !!firstErr, 3000, '旧配对发送失败返回');
+      assert.strictEqual(firstErr.statusCode, 409, firstErr.message);
+      assert.match(firstErr.message, /不在同一 Wi-Fi\/热点/);
       assert.ok(Date.now() - offLanStart < 2500, '跨网段发送应快速失败并提示，不应等待长超时重试');
+      const still = ns.senderSnapshot();
+      assert.strictEqual(still.active, true, '旧请求失败后不应误停新开启的分享会话');
+      assert.strictEqual(still.session.id, manualId, '新会话必须保持不变');
+      assert.strictEqual(ns.__getSenderForTest() && ns.__getSenderForTest().id, manualId);
+      // 锁必须随失败请求释放：再次调用不应继续报忙碌 409，而是正常校验设备 ID
+      await assert.rejects(
+        () => ns.sendToPaired({ deviceId: 'missing-device-id', names: ['发现 成品.mpkg'], host }),
+        /请先完成设备配对/
+      );
+      ns.stopSender('清理并发测试会话');
       ns.__setTargetEndpointForTest(target0.id, host, st0.station.port);
     } finally {
       try { ns.stopSender('清理'); } catch { /* ignore */ }
