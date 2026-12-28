@@ -10,7 +10,7 @@ mod tlsfetch;
 
 use std::io::Read;
 
-use aes::cipher::{block_padding::Pkcs7, BlockDecrypt, BlockDecryptMut, KeyInit, KeyIvInit};
+use aes::cipher::{block_padding::Pkcs7, BlockCipherDecrypt, BlockModeDecrypt, KeyInit, KeyIvInit};
 use aes::Aes256;
 use napi::bindgen_prelude::Buffer;
 use napi::threadsafe_function::{ErrorStrategy, ThreadSafeCallContext, ThreadsafeFunction, ThreadsafeFunctionCallMode};
@@ -121,7 +121,7 @@ fn decrypt_chunk_impl(input: &[u8], key: &[u8]) -> Result<Vec<u8>, String> {
     let dec = cbc::Decryptor::<Aes256>::new_from_slices(key, &iv)
         .map_err(|e| format!("分块解密失败：{e}"))?;
     let n = dec
-        .decrypt_padded_mut::<Pkcs7>(&mut out)
+        .decrypt_padded::<Pkcs7>(&mut out)
         .map_err(|e| format!("分块解密失败：{e}"))?
         .len();
     out.truncate(n);
