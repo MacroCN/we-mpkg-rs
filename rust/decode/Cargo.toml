@@ -10,7 +10,7 @@ license = "MIT"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-napi-derive = "2"
+napi-derive = "3"
 # 纯 Rust LZMA，lzma-wasm 的底层就是它（hasenbanck/lzma-rust2）。
 # 只开 std（解码），不开 encoder/lzip/xz/optimization：第一版走 100% safe Rust，交叉编译最稳。
 lzma-rust2 = { version = "0.27", default-features = false, features = ["std"] }
