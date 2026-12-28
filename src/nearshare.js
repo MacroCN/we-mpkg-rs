@@ -130,6 +130,7 @@ function isSending() {
 }
 
 function sendShareJson(res, code, obj) {
+  if (res.destroyed || res.writableEnded) return;
   const body = JSON.stringify(obj);
   res.writeHead(code, {
     'Content-Type': 'application/json; charset=utf-8',
@@ -152,20 +153,56 @@ function denyQueued(s, err) {
   }
 }
 
-function acquireSlot(s) {
+function acquireSlot(s, hooks) {
   if (s.stopping) return Promise.reject(httpError(503, '分享会话已结束'));
   if (s.activeStreams.size + (s.reservedSlots || 0) < MAX_STREAMS) {
     s.reservedSlots = (s.reservedSlots || 0) + 1;
     return Promise.resolve();
   }
+  const req = hooks && hooks.req;
+  const res = hooks && hooks.res;
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      const idx = s.slotQueue.findIndex((q) => q.timer === timer);
+    let timer = null;
+    let entry = null;
+    const cleanup = () => {
+      if (res) {
+        res.removeListener('close', onAbort);
+        res.removeListener('finish', onAbort);
+      }
+      if (req) req.removeListener('aborted', onAbort);
+    };
+    const onAbort = () => {
+      if (!entry) return;
+      const idx = s.slotQueue.indexOf(entry);
       if (idx >= 0) s.slotQueue.splice(idx, 1);
+      clearTimeout(timer);
+      cleanup();
+      reject(httpError(499, '客户端已断开'));
+    };
+    timer = setTimeout(() => {
+      if (!entry) return;
+      const idx = s.slotQueue.indexOf(entry);
+      if (idx >= 0) s.slotQueue.splice(idx, 1);
+      cleanup();
       reject(httpError(429, '发送端正在被其他设备下载，请稍后重试'));
     }, SLOT_WAIT_MS);
     if (timer.unref) timer.unref();
-    s.slotQueue.push({ resolve, reject, timer });
+    entry = {
+      timer,
+      abort: onAbort,
+      resolve: () => { cleanup(); resolve(); },
+      reject: (err) => { cleanup(); reject(err); },
+    };
+    s.slotQueue.push(entry);
+    if (res) {
+      res.once('close', onAbort);
+      res.once('finish', onAbort);
+      if (res.destroyed || res.writableEnded) return onAbort();
+    }
+    if (req) {
+      req.once('aborted', onAbort);
+      if (req.aborted) return onAbort();
+    }
   });
 }
 
@@ -461,10 +498,15 @@ function handleShareRequest(s, req, res) {
     let st;
     try { st = fs.statSync(file.full); } catch { return fail(404, '文件已被移除'); }
     if (!st.isFile()) return fail(404, '文件已被移除');
-    acquireSlot(s).then(() => {
+    if (res.destroyed || res.writableEnded) return;
+    acquireSlot(s, { req, res }).then(() => {
       if (s.stopping || senderSession !== s) {
         releaseSlot(s, true);
         return fail(503, '分享会话已结束');
+      }
+      if (res.destroyed || res.writableEnded) {
+        releaseSlot(s, true);
+        return;
       }
       const streamId = s.nextStreamId++;
       const ip = normalizeRemoteIp(req.socket && req.socket.remoteAddress);
@@ -501,6 +543,7 @@ function handleShareRequest(s, req, res) {
         release();
       }
     }).catch((e) => {
+      if (res.destroyed || res.writableEnded) return;
       const code = e && e.statusCode ? e.statusCode : 500;
       fail(code, e && e.message ? e.message : '发送端繁忙');
     });
@@ -1544,6 +1587,24 @@ async function sendReceiveAck(task) {
   } catch { /* 发送端已离开或已停止，不影响本地记录 */ }
 }
 
+/** 接收 worker 意外抛错时收尾：未完成文件统一落到 failed，避免界面卡在 downloading 且无法重试 */
+function failReceiveWorker(task, e) {
+  if (!task || task.cancelled || task.state === 'cancelled') return;
+  const msg = e && e.message ? e.message : String(e);
+  task.error = msg;
+  task.state = 'failed';
+  task.finishedAt = Date.now();
+  for (const f of task.files || []) {
+    if (f.status === 'done' || f.status === 'skipped' || f.status === 'failed' || f.status === 'cancelled') continue;
+    f.status = 'failed';
+    f.error = f.error || msg;
+    f.speed = 0;
+    f.eta = 0;
+  }
+  recordReceiveHistory(task);
+  void sendReceiveAck(task).catch(() => {});
+}
+
 /**
  * 开始接收会话：先探测发送端清单，再异步下载文件。
  * @param {{qr:string, ids?:string[]}} opts
@@ -1597,14 +1658,7 @@ async function startReceive(opts) {
     };
     receiverTask = task;
     touchNearActivity();
-    task.worker = runReceiveTask(task).catch((e) => {
-      if (task.cancelled) return;
-      task.error = e && e.message ? e.message : String(e);
-      task.state = 'failed';
-      task.finishedAt = Date.now();
-      recordReceiveHistory(task);
-      void sendReceiveAck(task).catch(() => {});
-    });
+    task.worker = runReceiveTask(task).catch((e) => failReceiveWorker(task, e));
     return receiverSnapshot();
   } finally {
     receiveStarting = false;
@@ -1630,18 +1684,38 @@ async function runReceiveTask(task) {
       while (true) {
         if (task.cancelled || task.state === 'cancelled') return;
         if (task.state === 'paused') {
-          if (f.status === 'downloading') f.status = 'paused';
+          if (f.status === 'downloading') { f.status = 'paused'; f.speed = 0; f.eta = 0; }
           await waitIfPaused(task);
           if (task.cancelled) return;
           if (f.status === 'paused') f.status = 'pending';
         }
-        if (f.status === 'done' || f.status === 'skipped' || f.status === 'failed') break;
-        if (f.status === 'pending') {
-          await processReceiveFile(task, f);
+        if (f.status === 'done' || f.status === 'skipped' || f.status === 'failed' || f.status === 'cancelled') break;
+        if (f.status !== 'pending') {
+          // 遗留的 downloading/paused 等中间态不能直接进入 while 空转，按失败收口后可重试续传
+          const bad = f.status;
+          f.status = 'failed';
+          f.speed = 0;
+          f.eta = 0;
+          f.error = f.error || `接收状态异常：${bad}`;
+          break;
         }
+        await processReceiveFile(task, f);
         if (task.cancelled || task.state === 'cancelled') return;
         if (task.state === 'paused') continue;
-        if (f.status === 'done' || f.status === 'skipped' || f.status === 'failed') break;
+        if (f.status === 'done' || f.status === 'skipped' || f.status === 'failed' || f.status === 'cancelled') break;
+        if (f.status === 'pending') {
+          f.status = 'failed';
+          f.speed = 0;
+          f.eta = 0;
+          f.error = f.error || '接收未产生结果';
+          break;
+        }
+        const bad = f.status;
+        f.status = 'failed';
+        f.speed = 0;
+        f.eta = 0;
+        f.error = f.error || `接收状态异常：${bad}`;
+        break;
       }
     }
     if (task.cancelled || task.state === 'cancelled') return;
@@ -1681,6 +1755,7 @@ async function processReceiveFile(task, f) {
       return;
     }
   } catch { /* 查重失败继续走下载 */ }
+  if (task.cancelled || task.state === 'cancelled') return;
 
   let attempt = 0;
   let busyWaits = 0;
@@ -2045,6 +2120,7 @@ async function cancelReceive() {
   const t = receiverTask;
   if (!t) throw httpError(404, '没有正在进行的接收任务');
   t.cancelled = true;
+  t.paused = false;
   t.state = 'cancelled';
   t.error = '';
   t.finishedAt = Date.now();
@@ -2052,6 +2128,11 @@ async function cancelReceive() {
     try { t.abortActive(); } catch { /* ignore */ }
   }
   for (const f of t.files) {
+    if (f.status !== 'done' && f.status !== 'skipped' && f.status !== 'failed') {
+      f.status = 'cancelled';
+      f.speed = 0;
+      f.eta = 0;
+    }
     if (f.status !== 'done' && f.status !== 'skipped') await cleanupPart(f.sha256);
   }
   recordReceiveHistory(t);
@@ -2063,6 +2144,15 @@ function retryReceive() {
   const t = receiverTask;
   if (!t) throw httpError(404, '没有可重试的接收任务');
   if (t.state === 'receiving' || t.state === 'paused') throw httpError(409, '接收任务仍在进行中');
+  // 异常中断可能留下 downloading/paused/pending：统一视作可重试的失败项，否则 runReceiveTask 会卡死
+  for (const f of t.files) {
+    if (f.status === 'downloading' || f.status === 'paused' || f.status === 'pending') {
+      f.status = 'failed';
+      f.speed = 0;
+      f.eta = 0;
+      if (!f.error) f.error = '上次接收被中断';
+    }
+  }
   const failed = t.files.filter((f) => f.status === 'failed');
   if (!failed.length) throw httpError(400, '没有需要重试的文件');
   for (const f of failed) {
@@ -2082,13 +2172,7 @@ function retryReceive() {
   t.state = 'receiving';
   t.finishedAt = 0;
   t.historyRecorded = false;
-  t.worker = runReceiveTask(t).catch((e) => {
-    if (t.cancelled) return;
-    t.error = e && e.message ? e.message : String(e);
-    t.state = 'failed';
-    t.finishedAt = Date.now();
-    recordReceiveHistory(t);
-  });
+  t.worker = runReceiveTask(t).catch((e) => failReceiveWorker(t, e));
   return receiverSnapshot();
 }
 
@@ -2166,7 +2250,10 @@ module.exports = {
   listOutputFiles,
   resolveOutputFile,
   // 测试辅助
+  __acquireSlotForTest: acquireSlot,
+  __releaseSlotForTest: releaseSlot,
   __setReceiverTaskForTest: (t) => { receiverTask = t; },
+  __runReceiveTaskForTest: (t) => runReceiveTask(t),
   __getSenderForTest: () => senderSession,
   __getReceiverForTest: () => receiverTask,
   __getTargetsForTest: () => loadTargets(),

@@ -1616,9 +1616,9 @@ async function readChunkVerified(s, c) {
     s.verified.add(key);
     return buf;
   }
-  // 坏块：抹掉重新拉
-  s.done.delete(key);
-  s.bytesDone = Math.max(0, s.bytesDone - c.size);
+  // 坏块：抹掉重新拉。两个流同时校验到同一坏块时，只有真正删掉 done 的那一个扣统计，
+  // 否则 bytesDone 会被重复扣减，重下补齐后进度一直偏小。
+  if (s.done.delete(key)) s.bytesDone = Math.max(0, s.bytesDone - c.size);
   s.complete = false;
   // 坏块说明现有缓存已经不可信，旧的 faststart 副本不能再用。
   dropFaststartState(s);
@@ -1657,7 +1657,7 @@ async function serveMedia(id, req, res) {
     }
   }
   if (s.serveMode === 'faststart') {
-    if (statFile(fast)) return serveFileRange(req, res, fast, mimeOf(s.fileRel));
+    if (statFile(fast)) return serveFileRange(req, res, fast, mimeOf(s.fileRel), s);
     // 副本中途被清掉了：本会话退回原始流，不再来回切
     s.serveMode = 'raw';
     s.copyChecked = '';
@@ -1741,9 +1741,7 @@ async function serveMedia(id, req, res) {
     if (s.complete) {
       const rs = fs.createReadStream(s.filePath, { start, end });
       rs.once('data', noteFirstByte);
-      rs.on('error', () => {
-        try { res.destroy(); } catch { /* ignore */ }
-      }).pipe(res);
+      pipeFileToResponse(rs, res);
       return;
     }
     const stats = await streamRange(s, res, start, end, () => closed, noteFirstByte);
@@ -1775,19 +1773,29 @@ async function serveMedia(id, req, res) {
       try { res.destroy(); } catch { /* ignore */ }
     }
   } finally {
-    s.streams = Math.max(0, (s.streams || 1) - 1);
-    s.lastStreamAt = Date.now();
-    // 后台核对发现作者更新了、但当时正在播：现在流结束了再换，绝不截断正在读的文件
-    if (s.refreshPending && s.streams === 0 && (s.activeFg || 0) + (s.activeBg || 0) === 0) {
-      const want = s.refreshPending;
-      s.refreshPending = null;
-      if (s.log) s.log(`完整缓存：播放已结束，按新 manifest（${want}）刷新缓存`);
-      s.revalidating = null;
-      scheduleRevalidate(s);
-    }
-    // 这条流结束（播完、拖走、或客户端断开）：安静 8 秒后接着把整份补齐
-    if (!s.complete) scheduleBgCatchup(s);
+    finishMediaStream(s);
   }
+}
+
+/**
+ * 一条播放流结束（播完、拖走或客户端断开）后的统一收尾。
+ * 原始分块流（serveMedia）与本地整文件流（serveFileRange 的 faststart/音频）共用，
+ * 保证 streams 计数、待刷新 manifest 和后台补齐的触发口径一致。
+ */
+function finishMediaStream(s) {
+  if (!s) return;
+  s.streams = Math.max(0, (s.streams || 1) - 1);
+  s.lastStreamAt = Date.now();
+  // 后台核对发现作者更新了、但当时正在播：现在流结束了再换，绝不截断正在读的文件
+  if (s.refreshPending && s.streams === 0 && (s.activeFg || 0) + (s.activeBg || 0) === 0) {
+    const want = s.refreshPending;
+    s.refreshPending = null;
+    if (s.log) s.log(`完整缓存：播放已结束，按新 manifest（${want}）刷新缓存`);
+    s.revalidating = null;
+    scheduleRevalidate(s);
+  }
+  // 这条流结束（播完、拖走、或客户端断开）：安静 8 秒后接着把整份补齐
+  if (!s.complete) scheduleBgCatchup(s);
 }
 
 /** 后台重活的全局闸门：校验、自检这类「整文件过一遍 CPU」的事一次只跑一件 */
@@ -2316,7 +2324,15 @@ function cancelAudioJob(id) {
 
 
 /** 单文件按 Range 输出（音频兜底专用，内容已经在本地） */
-function serveFileRange(req, res, file, contentType) {
+function pipeFileToResponse(stream, res) {
+  const stop = () => { try { stream.destroy(); } catch { /* ignore */ } };
+  res.once('close', stop);
+  res.once('error', stop);
+  stream.on('error', () => { try { res.destroy(); } catch { /* ignore */ } });
+  stream.pipe(res);
+}
+
+function serveFileRange(req, res, file, contentType, session) {
   let st = null;
   try { st = fs.statSync(file); } catch { /* ignore */ }
   if (!st || !st.isFile() || st.size <= 0) {
@@ -2341,9 +2357,20 @@ function serveFileRange(req, res, file, contentType) {
   if (range) headers['Content-Range'] = `bytes ${start}-${end}/${total}`;
   res.writeHead(range ? 206 : 200, headers);
   if (req.method === 'HEAD') return res.end();
-  fs.createReadStream(file, { start, end })
-    .on('error', () => { try { res.destroy(); } catch { /* ignore */ } })
-    .pipe(res);
+  let released = false;
+  const releaseStream = () => {
+    if (released || !session) return;
+    released = true;
+    finishMediaStream(session);
+  };
+  if (session) {
+    session.streams = (session.streams || 0) + 1;
+    session.lastStreamAt = Date.now();
+    res.once('finish', releaseStream);
+    res.once('close', releaseStream);
+  }
+  const stream = fs.createReadStream(file, { start, end });
+  pipeFileToResponse(stream, res);
 }
 
 function startAudioJob(id, filePath, out, generation) {
@@ -2423,7 +2450,7 @@ async function serveAudioFallback(id, req, res) {
     const st = fs.statSync(out);
     ready = st.isFile() && st.size > 0;
   } catch { ready = false; }
-  if (ready) return serveFileRange(req, res, out, 'audio/mp4');
+  if (ready) return serveFileRange(req, res, out, 'audio/mp4', s);
   const preparing = {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
@@ -2441,7 +2468,7 @@ async function serveAudioFallback(id, req, res) {
   const deadline = Date.now() + AUDIO_WAIT_MS;
   while (Date.now() < deadline) {
     await new Promise((resolve) => setTimeout(resolve, 100));
-    if (statFile(out)) return serveFileRange(req, res, out, 'audio/mp4');
+    if (statFile(out)) return serveFileRange(req, res, out, 'audio/mp4', s);
   }
   res.writeHead(202, preparing);
   res.end(JSON.stringify({ preparing: true }));
@@ -2579,4 +2606,6 @@ module.exports = {
   _memoGet: memoGet, _memoPut: memoPut,
   _clearMemo() { manifestMemo.clear(); },
   MANIFEST_MEMO_TTL_MS, MANIFEST_MEMO_MAX,
+  // 测试用：本地整文件 Range 的计数与读流释放
+  _serveFileRangeForTest: serveFileRange,
 };

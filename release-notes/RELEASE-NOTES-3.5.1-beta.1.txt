@@ -1,0 +1,21 @@
+we-mpkg-rs 3.5.1-beta.1
+
+本测试版汇总 3.5.0 之后的依赖与构建栈升级，重点验证 Coil 3 图片加载链路，以及 Android / Rust / JS 依赖升级后的下载、解密、纹理转换与打包稳定性。内嵌 Node.js 运行时仍保持 24.24.0，不做 Node 26 迁移。
+
+## 图片加载（Coil 3）
+
+- Coil 由 2.7.0 升级到 3.7.0：`coil-compose`、`coil-gif` 切到 `io.coil-kt.coil3`，并新增 `coil-network-okhttp` 负责工坊网络缩略图。
+- `ImageLoaderSetup` 改用 `SingletonImageLoader.setSafe`：API 28+ 使用 `AnimatedImageDecoder`，旧机型回落到 `GifDecoder`，同时显式注册 OkHttp 网络加载器；内存缓存与 200 MB 磁盘缓存配置保留。
+- 工坊卡片动图启停改为通过 Coil 3 的 `Image.asDrawable` 取回 Drawable 后控制。
+
+## 构建栈与依赖
+
+- Android 构建栈：Gradle 9.9.4、AGP 9.5.3、Kotlin Compose 插件 2.5.0、compileSdk 37.2、build-tools 37.0.0，Android NDK 由 r29 升级到 r30（30.0.16248370）。
+- Rust 运行时依赖：RustCrypto 升级到 `aes 0.9` / `cbc 0.2` / `sha1 0.11`，`webpki-roots` 升级到 1，`napi` / `napi-derive` 升级到 3，并刷新 Cargo.lock 中的兼容传递依赖。
+- JS 工具链：TypeScript 升级到 7.1.2，适配模块解析与 JSDoc 类型；`@types/node` 保持 24 线；重打 Android JS assets 并裁剪 TypeScript 7 平台包。
+- 清理不再调用的历史探针与构建脚本，日常检查统一走现有 CI。
+
+## 验证与说明
+
+- 本地 Node 24.24.0 下 `npm run typecheck` 通过，全量自动化测试 462 通过 / 0 失败 / 1 跳过；Rust host 单测通过，NDK r30 下 arm64 / armv7 Rust addon 与 JNI shim 编译通过。
+- 本版为 beta 预发布，仅提供 arm64-v8a APK；覆盖安装后请重点检查工坊缩略图与 GIF、下载解密、纹理转换、本机导入、更新检查和闪退情况。

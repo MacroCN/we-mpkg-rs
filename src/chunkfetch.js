@@ -702,13 +702,14 @@ function setMaxInflight(n) {
 async function acquireSlot() {
   if (inflight < maxInflight) { inflight += 1; return; }
   await new Promise((resolve) => { inflightWaiters.push(() => resolve(undefined)); });
-  inflight += 1;
+  // 许可由 releaseSlot 直接移交：inflight 已经算上这一路，不能再自增，
+  // 否则交接窗口里新来的 acquireSlot 会重复占用空位，实际并发超过 maxInflight。
 }
 
 function releaseSlot() {
-  inflight = Math.max(0, inflight - 1);
   const next = inflightWaiters.shift();
-  if (next) next();
+  if (next) { next(); return; }
+  inflight = Math.max(0, inflight - 1);
 }
 
 /**

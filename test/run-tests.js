@@ -4293,6 +4293,48 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
     }
   });
 
+  await testAsync('分块长度/hash 校验失败时要把解码缓冲归还缓冲池', async () => {
+    const steamjs = require('../src/steamjs');
+    const crypto = require('crypto');
+    const chunkfetch = require('../src/chunkfetch');
+    const origRelease = chunkfetch.releaseDecoded;
+    let released = 0;
+    chunkfetch.releaseDecoded = () => { released++; };
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'we-mpkg-release-buf-'));
+    try {
+      // 1) 长度不符分支
+      const target1 = path.join(dir, 'len.bin');
+      let err1 = null;
+      try {
+        await steamjs.downloadFileResumable({
+          downloadChunk(appId, depotId, sha, server, cb) { setImmediate(() => cb(null, Buffer.from('AB'))); },
+        }, { size: 4, chunks: [{ offset: 0, sha: 'a', size: 4 }] }, target1, {
+          servers: [{ Host: 'fake' }], onLog: () => {},
+        });
+      } catch (e) { err1 = e; }
+      assert.ok(err1, '长度不符必须失败');
+      assert.ok(released >= 1, '长度不符时借来的解码缓冲必须归还（否则池子每次重新分配 1MB）');
+
+      // 2) hash 不符分支
+      released = 0;
+      const target2 = path.join(dir, 'hash.bin');
+      const badSha = crypto.createHash('sha1').update('CD').digest('hex');
+      let err2 = null;
+      try {
+        await steamjs.downloadFileResumable({
+          downloadChunk(appId, depotId, sha, server, cb) { setImmediate(() => cb(null, Buffer.from('AB'))); },
+        }, { size: 2, chunks: [{ offset: 0, sha: badSha, size: 2 }] }, target2, {
+          servers: [{ Host: 'fake' }], onLog: () => {},
+        });
+      } catch (e) { err2 = e; }
+      assert.ok(err2 && /hash 不一致/.test(err2.message), 'hash 不符必须失败');
+      assert.strictEqual(released, 1, 'hash 不符也只能归还一次，避免重复入池');
+    } finally {
+      chunkfetch.releaseDecoded = origRelease;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test('GitHub Actions 打 tag 自动构建 APK 并发布', () => {
     const wf = fs.readFileSync(path.join(__dirname, '..', '.github', 'workflows', 'release.yml'), 'utf8');
     assert.match(wf, /tags:\s*\n\s*- 'v\*'/);
@@ -5571,6 +5613,10 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     return b;
   }
 
+  function validMoof() {
+    return mp4Box('moof', mp4Box('mfhd', Buffer.alloc(8)));
+  }
+
   /**
    * 合成最小可解析 mp4：ftyp + (moov) + mdat + (moov)。
    * 只有一条视频轨，样本都放在一个 chunk 里，够自检用。
@@ -5687,14 +5733,24 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     assert.strictEqual(r.tracks[0].chunks, 2);
   });
 
-  await testAsync('分片 MP4（含 moof）：跳过自检，不判成容器损坏', async () => {
+  await testAsync('分片 MP4（含合法 mfhd 的 moof）：跳过自检，不判成容器损坏', async () => {
     const r = await mp4check.inspectBuffer(Buffer.concat([
       buildMp4(),
-      mp4Box('moof', Buffer.alloc(8)),
+      validMoof(),
     ]));
     assert.strictEqual(r.ok, true, r.reason);
     assert.strictEqual(r.skipped, true);
     assert.strictEqual(r.fragmented, true);
+  });
+
+  await testAsync('伪造空壳 moof 不能绕过容器自检', async () => {
+    const bad = buildMp4();
+    // 破坏 stsz 样本数，让正常自检必须失败
+    const at = bad.indexOf('stsz', 0, 'latin1');
+    bad.writeUInt32BE(999999, at + 12);
+    const r = await mp4check.inspectBuffer(Buffer.concat([bad, mp4Box('moof', Buffer.alloc(8))]));
+    assert.strictEqual(r.ok, false, '空壳 moof 不应触发分片跳过');
+    assert.strictEqual(r.fragmented, undefined);
   });
 
   await testAsync('stsc 第一条必须从 chunk 1 开始', async () => {
@@ -5816,6 +5872,26 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     assert.strictEqual(r.ok, true, r.reason);
     assert.strictEqual(r.skipped, true);
     assert.strictEqual(r.notMp4, true);
+  });
+
+  await testAsync('顶层末尾 mdat 的 size=0（延伸到文件末尾）应通过自检', async () => {
+    const buf = buildMp4({ moovFirst: true });
+    const at = buf.lastIndexOf(Buffer.from('mdat'));
+    assert.ok(at > 4, '夹具最后应有 mdat');
+    buf.writeUInt32BE(0, at - 4); // ISO BMFF：size==0 表示该 box 一直到文件尾
+    const r = await mp4check.inspectBuffer(buf);
+    assert.strictEqual(r.ok, true, r.reason);
+    assert.strictEqual(r.mdat.offset, at - 4);
+    assert.strictEqual(r.mdat.size, buf.length - (at - 4), 'mdat 大小应覆盖到文件末尾而不是 8/16 字节');
+  });
+
+  await testAsync('分片 MP4 顶层 box 超过 64 个（含合法 moof）：仍按分片跳过自检', async () => {
+    const parts = [buildMp4(), validMoof()];
+    for (let i = 0; i < 80; i++) parts.push(mp4Box('free', Buffer.alloc(4)));
+    const r = await mp4check.inspectBuffer(Buffer.concat(parts));
+    assert.strictEqual(r.ok, true, r.reason);
+    assert.strictEqual(r.skipped, true);
+    assert.strictEqual(r.fragmented, true);
   });
 
   console.log('\n[19] 视频播放：条目更新作废旧副本、重排失败要有终态');
@@ -9726,6 +9802,60 @@ test('saveToken replace：换账号不继承旧账号名', () => {
       cf.__setFetchImpl(null);
   });
 
+  await testAsync('native TLS 异步收包：TSFN 回调直接传事件对象，真实错误不能被包装丢失', async () => {
+      // 在子进程里加载 addon，避免污染同进程其他用例（例如强制走 wasm 解码的 VZip 用例）。
+      const addonName = process.platform === 'win32' ? 'librustdecode.node' : 'librustdecode.so';
+      const dirs = [
+        process.env.WEM_NATIVE_LIB_DIR,
+        path.join(__dirname, '..', 'rust', 'decode', 'target', 'release'),
+      ].filter(Boolean);
+      const dir = dirs.find((d) => { try { return fs.existsSync(path.join(d, addonName)); } catch { return false; } });
+      if (!dir) return;
+      const { execFileSync } = require('child_process');
+      const natPath = path.join(__dirname, '..', 'src', 'nativedecode.js');
+      const script = `
+        (async () => {
+          const nat = require(${JSON.stringify(natPath)});
+          if (!nat.fetchAvailable()) { console.log('RESULT ' + JSON.stringify({ available: false })); return; }
+          const addon = nat.load();
+          const args = await new Promise((resolve, reject) => {
+            try {
+              addon.fetchHttpsStart('127.0.0.1', 1, '/', '127.0.0.1', 1000, 4, (...a) => resolve(a));
+            } catch (e) { reject(e); }
+          });
+          let asyncErr = null;
+          try {
+            await nat.fetchHttpsAsync({ hostname: '127.0.0.1', port: 1, path: '/', vhost: '127.0.0.1', family: 4 }, 1000);
+          } catch (e) { asyncErr = e.message; }
+          const ev = args[0];
+          console.log('RESULT ' + JSON.stringify({
+            available: true,
+            argCount: args.length,
+            firstIsArray: Array.isArray(ev),
+            firstOk: ev && ev.ok,
+            firstError: ev && ev.error,
+            asyncErr,
+          }));
+        })().catch((e) => { console.log('RESULT ' + JSON.stringify({ error: String((e && e.message) || e) })); });
+      `;
+      const out = execFileSync(process.execPath, ['-e', script], {
+        encoding: 'utf8',
+        timeout: 30000,
+        env: { ...process.env, WEM_NATIVE_LIB_DIR: dir },
+      });
+      const line = String(out || '').split('\n').find((l) => l.startsWith('RESULT '));
+      assert.ok(line, '子进程应输出结果: ' + String(out).slice(0, 200));
+      const r = JSON.parse(line.slice(7));
+      assert.ok(!r.error, r.error || 'native TLS 用例子进程失败');
+      assert.ok(r.available, 'native TLS addon 应已加载');
+      assert.strictEqual(r.argCount, 1, '回调应恰好收到一个参数');
+      assert.strictEqual(r.firstIsArray, false, '回调参数必须是事件对象本身，不能是包了一层数组');
+      assert.strictEqual(r.firstOk, false, '1 号端口无人监听，应返回 ok=false');
+      assert.ok(typeof r.firstError === 'string' && r.firstError.length > 0, '必须带回真实错误原因');
+      assert.notStrictEqual(r.firstError, 'native TLS fetch 失败', '错误原因不能是缺省兜底文案');
+      assert.ok(r.asyncErr && r.asyncErr !== 'native TLS fetch 失败', '上层拿到的应是真实错误原因: ' + r.asyncErr);
+  });
+
   await testAsync('线程取块：sha 不符判坏块且一个字节都不写', async () => {
       const crypto = require('crypto');
       const SteamCrypto = require('@doctormckay/steam-crypto');
@@ -10704,6 +10834,310 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     } finally {
       fs.rmSync(base, { recursive: true, force: true });
     }
+  });
+
+  test('启动设置逐项容错：非法 outputDir/proxy/githubMirrors 互不连坐', () => {
+    const cfg = require('../src/config');
+    const base = tmp('cfg-apply');
+    const outDir = path.join(base, 'out');
+    fs.mkdirSync(outDir, { recursive: true });
+    const saved = { OUT: cfg.config.OUTPUT_DIR, PROXY: cfg.config.PROXY, MIRRORS: cfg.config.GITHUB_MIRRORS };
+    try {
+      cfg.config.OUTPUT_DIR = cfg.DEFAULT_OUTPUT_DIR;
+      cfg.config.PROXY = cfg.config.PROXY_DEFAULT;
+      cfg.config.GITHUB_MIRRORS = [];
+      cfg.applySavedSettings({
+        outputDir: '/system/etc',
+        proxy: 'http://127.0.0.1:7890',
+        githubMirrors: ['https://mirror.example'],
+      });
+      assert.strictEqual(cfg.config.OUTPUT_DIR, cfg.DEFAULT_OUTPUT_DIR, '非法 outputDir 不能覆盖默认目录');
+      assert.strictEqual(cfg.config.PROXY, 'http://127.0.0.1:7890', '非法 outputDir 不能连坐合法 proxy');
+      assert.deepStrictEqual(cfg.config.GITHUB_MIRRORS, ['https://mirror.example'], '非法 outputDir 不能连坐 githubMirrors');
+
+      cfg.applySavedSettings({
+        outputDir: outDir,
+        proxy: 'socks5://127.0.0.1:1080',
+        githubMirrors: ['https://mirror2.example'],
+      });
+      assert.strictEqual(cfg.config.OUTPUT_DIR, path.resolve(outDir), '合法 outputDir 要生效');
+      assert.strictEqual(cfg.config.PROXY, 'http://127.0.0.1:7890', '非法 proxy 保持上一次合法值');
+      assert.deepStrictEqual(cfg.config.GITHUB_MIRRORS, ['https://mirror2.example'], '非法 proxy 不能连坐 githubMirrors');
+
+      cfg.applySavedSettings({
+        outputDir: outDir,
+        proxy: 'http://127.0.0.1:7891',
+        githubMirrors: ['http://plain-insecure.example'],
+      });
+      assert.strictEqual(cfg.config.PROXY, 'http://127.0.0.1:7891', '合法 proxy 要生效');
+      assert.deepStrictEqual(cfg.config.GITHUB_MIRRORS, ['https://mirror2.example'], '非法 githubMirrors 保持上一次合法值');
+    } finally {
+      cfg.config.OUTPUT_DIR = saved.OUT;
+      cfg.config.PROXY = saved.PROXY;
+      cfg.config.GITHUB_MIRRORS = saved.MIRRORS;
+      fs.rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  await testAsync('成品库：超大 project.json 不整块读取，且 zip 尾部/中央目录短读也能正确列出', async () => {
+    const oi = require('../src/outputinfo');
+    const rt = require('../src/rusttex');
+    const origList = rt.pkgList;
+    const origRead = rt.pkgRead;
+    let reads = 0;
+    try {
+      rt.pkgList = () => ({
+        entries: [
+          { path: 'project.json', length: 5 * 1024 * 1024 },
+          { path: 'video/chunk.mp4', length: 123 },
+        ],
+      });
+      rt.pkgRead = () => { reads++; return Buffer.from('{}'); };
+      assert.strictEqual(oi.detectMpkgType('/nonexistent/huge.mpkg'), 'video');
+      assert.strictEqual(reads, 0, '超过 4MB 的 project.json 不能进入 pkgRead');
+
+      rt.pkgList = () => ({ entries: [{ path: 'project.json', length: 20 }] });
+      rt.pkgRead = () => Buffer.from(JSON.stringify({ type: 'scene' }));
+      assert.strictEqual(oi.detectMpkgType('/nonexistent/small.mpkg'), 'scene', '小 project.json 仍要正常解析类型');
+    } finally {
+      rt.pkgList = origList;
+      rt.pkgRead = origRead;
+    }
+
+    const name = 'hello.txt';
+    const cd = Buffer.alloc(46 + name.length);
+    cd.writeUInt32LE(0x02014b50, 0);
+    cd.writeUInt16LE(name.length, 28);
+    Buffer.from(name, 'utf8').copy(cd, 46);
+    const eocd = Buffer.alloc(22);
+    eocd.writeUInt32LE(0x06054b50, 0);
+    eocd.writeUInt32LE(cd.length, 12);
+    eocd.writeUInt32LE(0, 16);
+    const zip = Buffer.concat([cd, eocd]);
+    const origOpen = fs.promises.open;
+    fs.promises.open = async () => ({
+      stat: async () => ({ size: zip.length }),
+      read: async (buf, off, len, pos) => {
+        const n = Math.max(0, Math.min(3, len, zip.length - pos));
+        if (n > 0) zip.copy(buf, off, pos, pos + n);
+        return { bytesRead: n };
+      },
+      close: async () => {},
+    });
+    try {
+      const names = await oi.listZipNames('/nonexistent/fake.zip');
+      assert.deepStrictEqual(names, [name], '每次只读到 3 字节时也要循环读满 EOCD 和中央目录');
+    } finally {
+      fs.promises.open = origOpen;
+    }
+  });
+
+  await testAsync('附近分享：取消/重试收口中间态，不再卡在 downloading 死循环', async () => {
+    const ns = require('../src/nearshare');
+    const cfg = require('../src/config');
+    const base = tmp('near-state');
+    const outDir = path.join(base, 'out');
+    const cacheDir = path.join(base, 'cache');
+    fs.mkdirSync(outDir, { recursive: true });
+    fs.mkdirSync(cacheDir, { recursive: true });
+    const saved = { OUT: cfg.config.OUTPUT_DIR, CACHE: cfg.config.CACHE_DIR, TASK: ns.__getReceiverForTest() };
+    cfg.config.OUTPUT_DIR = outDir;
+    cfg.config.CACHE_DIR = cacheDir;
+    try {
+      const mk = (sha) => sha.repeat(64);
+      const t1 = {
+        id: 't1', state: 'receiving', paused: false, cancelled: false,
+        senderName: 'peer', host: '', port: 0, token: '', fingerprint: '',
+        startedAt: Date.now(), finishedAt: 0, error: '', pausedWaiters: [], abortActive: null, worker: null,
+        files: [
+          { id: 'f1', name: 'a.mpkg', sha256: mk('a'), ext: 'mpkg', size: 10, status: 'failed', done: 0, error: 'bad' },
+          { id: 'f2', name: 'b.mpkg', sha256: mk('b'), ext: 'mpkg', size: 10, status: 'downloading', done: 5, speed: 100, eta: 1 },
+          { id: 'f3', name: 'c.mpkg', sha256: mk('c'), ext: 'mpkg', size: 10, status: 'paused', done: 2 },
+          { id: 'f4', name: 'd.mpkg', sha256: mk('d'), ext: 'mpkg', size: 10, status: 'done', done: 10 },
+        ],
+      };
+      ns.__setReceiverTaskForTest(t1);
+      await ns.cancelReceive();
+      assert.strictEqual(t1.files[0].status, 'failed', '此前失败的项保持失败，供重试');
+      assert.strictEqual(t1.files[1].status, 'cancelled', '下载中的文件取消后应为 cancelled');
+      assert.strictEqual(t1.files[2].status, 'cancelled', '暂停中的文件取消后应为 cancelled');
+      assert.strictEqual(t1.files[3].status, 'done');
+      assert.strictEqual(ns.receiverSnapshot().task.hasFailed, true);
+
+      const stuck = {
+        id: 't2', state: 'receiving', paused: false, cancelled: false, finishedAt: 0,
+        error: '', pausedWaiters: [], files: [
+          { id: 'g1', sha256: mk('e'), status: 'cancelled' },
+          { id: 'g2', sha256: mk('f'), status: 'downloading', size: 10, done: 1 },
+          { id: 'g3', sha256: mk('0'), status: 'failed', error: 'boom', size: 10 },
+        ],
+      };
+      await Promise.race([
+        ns.__runReceiveTaskForTest(stuck),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('runReceiveTask 死循环超时')), 1000)),
+      ]);
+      assert.strictEqual(stuck.files[0].status, 'cancelled');
+      assert.strictEqual(stuck.files[1].status, 'failed', '遗留 downloading 应落到 failed 而不是 while 空转');
+      assert.strictEqual(stuck.state, 'failed');
+
+      const t3 = {
+        id: 't3', state: 'cancelled', paused: false, cancelled: true,
+        senderName: 'peer', host: '', port: 0, token: '', fingerprint: '',
+        startedAt: Date.now(), finishedAt: 0, error: '', pausedWaiters: [], abortActive: null, worker: null,
+        files: [
+          { id: 'h1', name: 'x.mpkg', sha256: mk('1'), ext: 'mpkg', size: 4, status: 'failed', error: 'bad', done: 0 },
+          { id: 'h2', name: 'y.mpkg', sha256: mk('2'), ext: 'mpkg', size: 4, status: 'downloading', error: '', done: 2 },
+        ],
+      };
+      ns.__setReceiverTaskForTest(t3);
+      const snap = ns.retryReceive();
+      assert.strictEqual(t3.files[0].status, 'pending');
+      assert.strictEqual(t3.files[1].status, 'pending', '遗留 downloading 也要被归一化并重排');
+      assert.strictEqual(snap.task.state, 'receiving');
+      await ns.cancelReceive();
+      await Promise.race([t3.worker.catch(() => {}), new Promise((r) => setTimeout(r, 800))]);
+      assert.strictEqual(t3.files[0].status, 'cancelled', '取消后 worker 的异步查重不能把状态改回 downloading');
+      assert.strictEqual(t3.files[1].status, 'cancelled');
+      assert.strictEqual(t3.state, 'cancelled');
+    } finally {
+      ns.__setReceiverTaskForTest(saved.TASK || null);
+      cfg.config.OUTPUT_DIR = saved.OUT;
+      cfg.config.CACHE_DIR = saved.CACHE;
+      fs.rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  await testAsync('附近分享：排队请求断开后释放队列与预留槽位', async () => {
+    const ns = require('../src/nearshare');
+    const { EventEmitter } = require('events');
+    const s = { stopping: false, activeStreams: new Map([['a', {}], ['b', {}]]), reservedSlots: 0, slotQueue: [] };
+    const req = new EventEmitter(); req.aborted = false;
+    const res = new EventEmitter(); res.destroyed = false; res.writableEnded = false;
+    const p = ns.__acquireSlotForTest(s, { req, res });
+    assert.strictEqual(s.slotQueue.length, 1, '满槽时应进入等待队列');
+    res.destroyed = true;
+    res.emit('close');
+    await assert.rejects(p, /客户端已断开/);
+    assert.strictEqual(s.slotQueue.length, 0, '断开后排队项应移出队列');
+    assert.strictEqual(s.reservedSlots, 0, '断开请求不能占用预留槽位');
+    assert.strictEqual(res.listenerCount('close'), 0, '解除响应监听，避免泄漏');
+    s.activeStreams.delete('a');
+    ns.__releaseSlotForTest(s, false);
+    assert.strictEqual(s.reservedSlots, 0, '已断开请求不被分配新槽位');
+
+    s.activeStreams.set('c', {});
+    const req2 = new EventEmitter(); req2.aborted = false;
+    const res2 = new EventEmitter(); res2.destroyed = false; res2.writableEnded = false;
+    const p2 = ns.__acquireSlotForTest(s, { req: req2, res: res2 });
+    assert.strictEqual(s.slotQueue.length, 1);
+    s.activeStreams.delete('b');
+    ns.__releaseSlotForTest(s, false);
+    await p2;
+    assert.strictEqual(s.reservedSlots, 1, '存活等待者获得槽位');
+    assert.strictEqual(s.slotQueue.length, 0);
+    ns.__releaseSlotForTest(s, true);
+    assert.strictEqual(s.reservedSlots, 0, '释放预留槽位后归零');
+  });
+
+  await testAsync('videoplay：本地整文件 Range 正常结束/中途断开都释放计数与读流', async () => {
+    const vp = require('../src/videoplay');
+    const { EventEmitter } = require('events');
+    const { Writable } = require('stream');
+    const { once } = require('events');
+    const dir = tmp('serve-file-range');
+    const file = path.join(dir, 'a.mp4');
+    fs.writeFileSync(file, Buffer.alloc(2 * 1024 * 1024, 7));
+    const mkReq = (range) => Object.assign(new EventEmitter(), {
+      method: 'GET', headers: range ? { range } : {},
+    });
+    try {
+      const res = new Writable({ write(_c, _e, cb) { cb(); } });
+      res.writeHead = () => {};
+      const s = { streams: 0, lastStreamAt: 0 };
+      vp._serveFileRangeForTest(mkReq('bytes=0-1023'), res, file, 'video/mp4', s);
+      assert.strictEqual(s.streams, 1, '响应期间计入活动流');
+      await once(res, 'finish');
+      assert.strictEqual(s.streams, 0, '正常结束归零');
+
+      // faststart/音频本地流结束后同样要处理播放期间挂起的 manifest 刷新
+      const steamjs = require('../src/steamjs');
+      const origReadToken = steamjs.readToken;
+      steamjs.readToken = () => null;
+      try {
+        const resPending = new Writable({ write(_c, _e, cb) { cb(); } });
+        resPending.writeHead = () => {};
+        const sp = { streams: 0, lastStreamAt: 0, complete: true, refreshPending: 'm2', activeFg: 0, activeBg: 0 };
+        vp._serveFileRangeForTest(mkReq('bytes=0-1023'), resPending, file, 'video/mp4', sp);
+        await once(resPending, 'finish');
+        assert.strictEqual(sp.streams, 0, '流结束归零');
+        assert.strictEqual(sp.refreshPending, null, '流结束后应消费待刷新 manifest');
+        assert.ok(sp.manifestCheckedAt > 0, '应触发重新核对调度');
+      } finally {
+        steamjs.readToken = origReadToken;
+      }
+
+      const orig = fs.createReadStream;
+      let captured = null;
+      fs.createReadStream = (...args) => { captured = orig.apply(fs, args); return captured; };
+      try {
+        const res2 = new Writable({ write(_c, _e, _cb) { /* 模拟播放器断流：不消费 */ } });
+        res2.writeHead = () => {};
+        const s2 = { streams: 0, lastStreamAt: 0 };
+        vp._serveFileRangeForTest(mkReq(), res2, file, 'video/mp4', s2);
+        await new Promise((r) => setImmediate(r));
+        assert.ok(captured, '应创建文件读流');
+        assert.strictEqual(s2.streams, 1);
+        res2.destroy();
+        await new Promise((r) => setTimeout(r, 50));
+        assert.strictEqual(captured.destroyed, true, '客户端断开后必须销毁 ReadStream');
+        assert.strictEqual(s2.streams, 0, '断开后活动流计数归零');
+      } finally {
+        fs.createReadStream = orig;
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  await testAsync('路径边界：resolveInside 拒绝目录逃逸，outputFileByName 拒绝外指软链', async () => {
+    const { resolveInside } = require('../src/fsutil');
+    assert.ok(resolveInside('/tmp/root', 'a/b.json').endsWith(path.join('a', 'b.json')));
+    assert.strictEqual(resolveInside('/tmp/root', '../x.json'), null);
+    assert.strictEqual(resolveInside('/tmp/root', 'a/../../x'), null);
+    assert.strictEqual(resolveInside('/tmp/root', '/etc/passwd'), null);
+
+    const cfg = require('../src/config');
+    const sf = require('../src/server-files');
+    const base = tmp('out-symlink');
+    const outDir = path.join(base, 'out');
+    const outside = path.join(base, 'outside.mpkg');
+    fs.mkdirSync(outDir, { recursive: true });
+    fs.writeFileSync(path.join(outDir, 'ok.mpkg'), 'ok');
+    const saved = cfg.config.OUTPUT_DIR;
+    cfg.config.OUTPUT_DIR = outDir;
+    try {
+      // Windows 非管理员/未开开发者模式时创建文件软链会 EPERM；该平台跳过软链子断言，
+      // Linux CI 仍覆盖「输出目录外指软链必须拒绝」。
+      if (process.platform !== 'win32') {
+        fs.writeFileSync(outside, 'secret');
+        fs.symlinkSync(outside, path.join(outDir, 'evil.mpkg'));
+        assert.strictEqual(sf.outputFileByName('evil.mpkg'), null, '指向输出目录外的软链必须拒绝');
+      }
+      assert.ok(sf.outputFileByName('ok.mpkg'), '目录内普通文件仍可正常返回');
+    } finally {
+      cfg.config.OUTPUT_DIR = saved;
+      fs.rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  test('安卓更新器：416 分支必须核对 Content-Range 总长度', () => {
+    const dl = fs.readFileSync(path.join(__dirname, '..', 'android/app/src/main/java/com/wempkg/app/ui/UpdateDownloader.kt'), 'utf8');
+    assert.ok(dl.includes('parseUnsatisfiedContentRangeTotal'), '416 要解析 Content-Range: bytes */total');
+    assert.ok(/val\s+total416\s*=\s*parseUnsatisfiedContentRangeTotal\(conn\.getHeaderField\("Content-Range"\)\)/.test(dl),
+      '要从 416 响应头取完整包长度');
+    assert.ok(dl.includes('part.length() != total416'), '长度与服务器不一致时必须拒绝残留 .part');
+    assert.ok(/total416\s*<=\s*0[\s\S]{0,260}sha256\.isNullOrBlank\(\)/.test(dl) || dl.includes('服务端未给出完整包长度'),
+      '无总长度且无 sha256 时必须拒绝，不能把任意残留当完整包');
   });
 
   skipped += await require('./integration-tail-tests')({

@@ -225,6 +225,9 @@ function fetchHttpsAsync(req, idleTimeoutMs) {
       m.fetchHttpsStart(String(req.hostname || ''), Number(req.port) || 443, String(req.path || '/'),
         String(req.vhost || req.hostname || ''), fetchTimeoutMs(idleTimeoutMs),
         Number(req.family) === 0 ? 0 : 4, (ev) => {
+          // 兼容旧版/误包装的回调载荷：N-API TSFN 回调必须直接给事件对象，
+          // 若被包成单元素数组则先拆一层，避免真实错误被通用文案覆盖。
+          if (Array.isArray(ev) && ev.length === 1) ev = ev[0];
           if (ev && ev.ok) resolve(ev);
           else reject(new Error((ev && ev.error) || 'native TLS fetch 失败'));
         });

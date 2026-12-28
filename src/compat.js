@@ -6,6 +6,7 @@
  */
 const fs = require('fs');
 const path = require('path');
+const { resolveInside } = require('./fsutil');
 
 const tex = require('./tex');
 
@@ -80,7 +81,9 @@ function readScene(projectDir, project) {
   if (declared !== 'scene.json') names.push('scene.json');
   for (const name of names) {
     try {
-      const scene = JSON.parse(fs.readFileSync(path.join(projectDir, name.replace(/\\/g, '/')), 'utf8').replace(/^\uFEFF/, ''));
+      const scenePath = resolveInside(projectDir, name);
+      if (!scenePath) continue;
+      const scene = JSON.parse(fs.readFileSync(scenePath, 'utf8').replace(/^\uFEFF/, ''));
       if (scene && typeof scene === 'object') return scene;
     } catch { /* try next */ }
   }
