@@ -15,8 +15,8 @@
     "noEmit": true,
     "target": "ES2022",
     "lib": ["ES2022"],
-    "module": "commonjs",
-    "moduleResolution": "node",
+    "module": "preserve",
+    "moduleResolution": "bundler",
     "skipLibCheck": true,
     // package.json / filters-snapshot.json 是用 require 读的，类型检查需要它
     "resolveJsonModule": true,

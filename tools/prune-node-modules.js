@@ -158,6 +158,13 @@ function main() {
       ctx.drop(abs, 'dir');
       console.log(`  删除开发依赖: ${name}`);
     }
+    // TypeScript 7 把编译器拆成 @typescript/typescript-* 平台可选依赖（linux-x64 约 30 MB），
+    // 只在类型检查时需要；对运行时代码没有任何 require，不能跟着 APK 发出去。
+    const tsPlatformScope = path.join(root, '@typescript');
+    if (fs.existsSync(tsPlatformScope)) {
+      ctx.drop(tsPlatformScope, 'dir');
+      console.log('  删除开发依赖: @typescript（TypeScript 平台包）');
+    }
   } catch (e) {
     console.warn(`  开发依赖裁剪跳过: ${e.message}`);
   }

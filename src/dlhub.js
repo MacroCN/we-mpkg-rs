@@ -126,7 +126,7 @@ function defaultProgress() {
  *          phaseCpu?:Record<string,number>, phaseBill?:Record<string,any>,
  *          phaseChild?:Record<string,number>}} job
  * @param {{wallMs:number, frozenMs:number, cpuMs?:number|null, nodeMs?:number|null,
- *          mb?:number, mbTotal?:number, bill?:object|null}} stat
+ *          mb?:number, mbTotal?:number, bill?:Record<string,number>|null}} stat
  */
 function jobSummaryLine(job, stat) {
   const activeS = Math.max(0, stat.wallMs - stat.frozenMs) / 1000;
@@ -1155,7 +1155,7 @@ function sameOriginRequest(req) {
 
 /**
  * 给 hub 配一个 HTTP 服务。
- * @param {{hub?:object, port?:number, host?:string, mainPort?:number, onShutdown?:Function, logger?:Function}} opts
+ * @param {{hub?:ReturnType<typeof createHub>, port?:number, host?:string, mainPort?:number, onShutdown?:Function, logger?:Function}} opts
  */
 function createServer({ hub, port = DEFAULT_PORT, host = '127.0.0.1', onShutdown, mainPort = 3090, logger = () => {} } = {}) {
   const server = http.createServer(async (req, res) => {
@@ -1189,6 +1189,7 @@ function createServer({ hub, port = DEFAULT_PORT, host = '127.0.0.1', onShutdown
         });
       }
       if (pn === '/api/hub/ping') {
+        /** @type {Record<string, any>} */
         const payload = { ok: true, pid: process.pid, version: PKG_VERSION, maxConcurrent: hub.maxConcurrent, ...hub.stats() };
         const nonce = String(u.searchParams.get('nonce') || '').trim().slice(0, 128);
         if (nonce && HUB_UI_TOKEN) {

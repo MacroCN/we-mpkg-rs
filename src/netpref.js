@@ -27,7 +27,7 @@ function family() {
 
 /**
  * 给请求选项补地址族；主机是 IP 字面量时不动（显式 IP 就该按它来，别再改）。
- * @param {object} opts node 的 http/https 请求选项
+ * @param {Record<string, any>} opts node 的 http/https 请求选项
  */
 function withFamily(opts) {
   if (!opts || typeof opts.hostname !== 'string') return opts;
