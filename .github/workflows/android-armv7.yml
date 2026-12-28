@@ -82,12 +82,17 @@ jobs:
           java-version: '17'
 
       - name: Resolve version (tag 是唯一来源)
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_PUBLISH: ${{ inputs.publish }}
         run: |
           set -e
-          if [ "${{ github.event_name }}" = "push" ]; then
-            TAG="${GITHUB_REF_NAME}"
+          if [ "$EVENT_NAME" = "push" ]; then
+            TAG="$REF_NAME"
           else
-            TAG="${{ inputs.tag }}"
+            TAG="$INPUT_TAG"
             # 手动触发只允许已存在的正式版 tag，且不能是 beta/armv7；防止拿 main 或错 tag 覆盖 Release 附件
             case "$TAG" in
               v*-armv7) echo "::error::手动触发不能使用 -armv7 tag: $TAG"; exit 1 ;;
@@ -114,12 +119,12 @@ jobs:
           # 32/64 位靠附件名区分，不靠 versionName
           echo "VERSION=$V" >> "$GITHUB_ENV"
           echo "APP_VERSION=${V}" >> "$GITHUB_ENV"
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "PUBLISH=${{ inputs.publish }}" >> "$GITHUB_ENV"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            echo "PUBLISH=$INPUT_PUBLISH" >> "$GITHUB_ENV"
           else
             echo "PUBLISH=true" >> "$GITHUB_ENV"
           fi
-          echo "armv7: tag=$TAG version=$V appVersion=${V} publish=$( [ "${{ github.event_name }}" = "workflow_dispatch" ] && echo "${{ inputs.publish }}" || echo true )"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then echo "armv7: tag=$TAG version=$V appVersion=${V} publish=$INPUT_PUBLISH"; else echo "armv7: tag=$TAG version=$V appVersion=${V} publish=true"; fi
 
       - name: Install NDK & build-tools
         run: |

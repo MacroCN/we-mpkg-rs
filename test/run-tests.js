@@ -5613,6 +5613,10 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     return b;
   }
 
+  function validMoof() {
+    return mp4Box('moof', mp4Box('mfhd', Buffer.alloc(8)));
+  }
+
   /**
    * 合成最小可解析 mp4：ftyp + (moov) + mdat + (moov)。
    * 只有一条视频轨，样本都放在一个 chunk 里，够自检用。
@@ -5729,14 +5733,24 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     assert.strictEqual(r.tracks[0].chunks, 2);
   });
 
-  await testAsync('分片 MP4（含 moof）：跳过自检，不判成容器损坏', async () => {
+  await testAsync('分片 MP4（含合法 mfhd 的 moof）：跳过自检，不判成容器损坏', async () => {
     const r = await mp4check.inspectBuffer(Buffer.concat([
       buildMp4(),
-      mp4Box('moof', Buffer.alloc(8)),
+      validMoof(),
     ]));
     assert.strictEqual(r.ok, true, r.reason);
     assert.strictEqual(r.skipped, true);
     assert.strictEqual(r.fragmented, true);
+  });
+
+  await testAsync('伪造空壳 moof 不能绕过容器自检', async () => {
+    const bad = buildMp4();
+    // 破坏 stsz 样本数，让正常自检必须失败
+    const at = bad.indexOf('stsz', 0, 'latin1');
+    bad.writeUInt32BE(999999, at + 12);
+    const r = await mp4check.inspectBuffer(Buffer.concat([bad, mp4Box('moof', Buffer.alloc(8))]));
+    assert.strictEqual(r.ok, false, '空壳 moof 不应触发分片跳过');
+    assert.strictEqual(r.fragmented, undefined);
   });
 
   await testAsync('stsc 第一条必须从 chunk 1 开始', async () => {
@@ -5871,8 +5885,8 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     assert.strictEqual(r.mdat.size, buf.length - (at - 4), 'mdat 大小应覆盖到文件末尾而不是 8/16 字节');
   });
 
-  await testAsync('分片 MP4 顶层 box 超过 64 个（含 moof）：仍按分片跳过自检', async () => {
-    const parts = [buildMp4(), mp4Box('moof', Buffer.alloc(8))];
+  await testAsync('分片 MP4 顶层 box 超过 64 个（含合法 moof）：仍按分片跳过自检', async () => {
+    const parts = [buildMp4(), validMoof()];
     for (let i = 0; i < 80; i++) parts.push(mp4Box('free', Buffer.alloc(4)));
     const r = await mp4check.inspectBuffer(Buffer.concat(parts));
     assert.strictEqual(r.ok, true, r.reason);
@@ -10935,6 +10949,108 @@ test('saveToken replace：换账号不继承旧账号名', () => {
       ns.__setReceiverTaskForTest(saved.TASK || null);
       cfg.config.OUTPUT_DIR = saved.OUT;
       cfg.config.CACHE_DIR = saved.CACHE;
+      fs.rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  await testAsync('附近分享：排队请求断开后释放队列与预留槽位', async () => {
+    const ns = require('../src/nearshare');
+    const { EventEmitter } = require('events');
+    const s = { stopping: false, activeStreams: new Map([['a', {}], ['b', {}]]), reservedSlots: 0, slotQueue: [] };
+    const req = new EventEmitter(); req.aborted = false;
+    const res = new EventEmitter(); res.destroyed = false; res.writableEnded = false;
+    const p = ns.__acquireSlotForTest(s, { req, res });
+    assert.strictEqual(s.slotQueue.length, 1, '满槽时应进入等待队列');
+    res.destroyed = true;
+    res.emit('close');
+    await assert.rejects(p, /客户端已断开/);
+    assert.strictEqual(s.slotQueue.length, 0, '断开后排队项应移出队列');
+    assert.strictEqual(s.reservedSlots, 0, '断开请求不能占用预留槽位');
+    assert.strictEqual(res.listenerCount('close'), 0, '解除响应监听，避免泄漏');
+    s.activeStreams.delete('a');
+    ns.__releaseSlotForTest(s, false);
+    assert.strictEqual(s.reservedSlots, 0, '已断开请求不被分配新槽位');
+
+    s.activeStreams.set('c', {});
+    const req2 = new EventEmitter(); req2.aborted = false;
+    const res2 = new EventEmitter(); res2.destroyed = false; res2.writableEnded = false;
+    const p2 = ns.__acquireSlotForTest(s, { req: req2, res: res2 });
+    assert.strictEqual(s.slotQueue.length, 1);
+    s.activeStreams.delete('b');
+    ns.__releaseSlotForTest(s, false);
+    await p2;
+    assert.strictEqual(s.reservedSlots, 1, '存活等待者获得槽位');
+    assert.strictEqual(s.slotQueue.length, 0);
+    ns.__releaseSlotForTest(s, true);
+    assert.strictEqual(s.reservedSlots, 0, '释放预留槽位后归零');
+  });
+
+  await testAsync('videoplay：本地整文件 Range 正常结束/中途断开都释放计数与读流', async () => {
+    const vp = require('../src/videoplay');
+    const { EventEmitter } = require('events');
+    const { Writable } = require('stream');
+    const { once } = require('events');
+    const dir = tmp('serve-file-range');
+    const file = path.join(dir, 'a.mp4');
+    fs.writeFileSync(file, Buffer.alloc(2 * 1024 * 1024, 7));
+    const mkReq = (range) => Object.assign(new EventEmitter(), {
+      method: 'GET', headers: range ? { range } : {},
+    });
+    try {
+      const res = new Writable({ write(_c, _e, cb) { cb(); } });
+      res.writeHead = () => {};
+      const s = { streams: 0, lastStreamAt: 0 };
+      vp._serveFileRangeForTest(mkReq('bytes=0-1023'), res, file, 'video/mp4', s);
+      assert.strictEqual(s.streams, 1, '响应期间计入活动流');
+      await once(res, 'finish');
+      assert.strictEqual(s.streams, 0, '正常结束归零');
+
+      const orig = fs.createReadStream;
+      let captured = null;
+      fs.createReadStream = (...args) => { captured = orig.apply(fs, args); return captured; };
+      try {
+        const res2 = new Writable({ write(_c, _e, _cb) { /* 模拟播放器断流：不消费 */ } });
+        res2.writeHead = () => {};
+        const s2 = { streams: 0, lastStreamAt: 0 };
+        vp._serveFileRangeForTest(mkReq(), res2, file, 'video/mp4', s2);
+        await new Promise((r) => setImmediate(r));
+        assert.ok(captured, '应创建文件读流');
+        assert.strictEqual(s2.streams, 1);
+        res2.destroy();
+        await new Promise((r) => setTimeout(r, 50));
+        assert.strictEqual(captured.destroyed, true, '客户端断开后必须销毁 ReadStream');
+        assert.strictEqual(s2.streams, 0, '断开后活动流计数归零');
+      } finally {
+        fs.createReadStream = orig;
+      }
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  await testAsync('路径边界：resolveInside 拒绝目录逃逸，outputFileByName 拒绝外指软链', async () => {
+    const { resolveInside } = require('../src/fsutil');
+    assert.ok(resolveInside('/tmp/root', 'a/b.json').endsWith(path.join('a', 'b.json')));
+    assert.strictEqual(resolveInside('/tmp/root', '../x.json'), null);
+    assert.strictEqual(resolveInside('/tmp/root', 'a/../../x'), null);
+    assert.strictEqual(resolveInside('/tmp/root', '/etc/passwd'), null);
+
+    const cfg = require('../src/config');
+    const sf = require('../src/server-files');
+    const base = tmp('out-symlink');
+    const outDir = path.join(base, 'out');
+    const outside = path.join(base, 'outside.mpkg');
+    fs.mkdirSync(outDir, { recursive: true });
+    fs.writeFileSync(outside, 'secret');
+    fs.symlinkSync(outside, path.join(outDir, 'evil.mpkg'));
+    fs.writeFileSync(path.join(outDir, 'ok.mpkg'), 'ok');
+    const saved = cfg.config.OUTPUT_DIR;
+    cfg.config.OUTPUT_DIR = outDir;
+    try {
+      assert.strictEqual(sf.outputFileByName('evil.mpkg'), null, '指向输出目录外的软链必须拒绝');
+      assert.ok(sf.outputFileByName('ok.mpkg'), '目录内普通文件仍可正常返回');
+    } finally {
+      cfg.config.OUTPUT_DIR = saved;
       fs.rmSync(base, { recursive: true, force: true });
     }
   });

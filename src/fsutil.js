@@ -20,6 +20,17 @@ function relPath(root, abs) {
 }
 
 /**
+ * 把不可信工程文件里的相对路径解析到 root 内；越出 root（如 ../../etc/passwd）返回 null。
+ * 仅做词法边界检查，不要求目标存在；调用方仍应自己处理读取失败。
+ */
+function resolveInside(root, rel) {
+  const base = path.resolve(String(root));
+  const target = path.resolve(base, String(rel == null ? '' : rel).replace(/\\/g, '/'));
+  if (target === base || !target.startsWith(base + path.sep)) return null;
+  return target;
+}
+
+/**
  * 按 UTF-8 字节截断，避免中文标题在 255 字节的文件名上限下触发 ENAMETOOLONG。
  * 按 Unicode 码点迭代，不会截断代理对。
  */
@@ -125,4 +136,4 @@ function diskErrorHint(e) {
   return '';
 }
 
-module.exports = { relPath, walkFiles, freeBytes, humanBytes, diskErrorHint, truncateUtf8, truncateFileName };
+module.exports = { relPath, resolveInside, walkFiles, freeBytes, humanBytes, diskErrorHint, truncateUtf8, truncateFileName };

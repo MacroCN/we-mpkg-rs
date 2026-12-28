@@ -1616,9 +1616,9 @@ async function readChunkVerified(s, c) {
     s.verified.add(key);
     return buf;
   }
-  // 坏块：抹掉重新拉
-  s.done.delete(key);
-  s.bytesDone = Math.max(0, s.bytesDone - c.size);
+  // 坏块：抹掉重新拉。两个流同时校验到同一坏块时，只有真正删掉 done 的那一个扣统计，
+  // 否则 bytesDone 会被重复扣减，重下补齐后进度一直偏小。
+  if (s.done.delete(key)) s.bytesDone = Math.max(0, s.bytesDone - c.size);
   s.complete = false;
   // 坏块说明现有缓存已经不可信，旧的 faststart 副本不能再用。
   dropFaststartState(s);
@@ -1657,7 +1657,7 @@ async function serveMedia(id, req, res) {
     }
   }
   if (s.serveMode === 'faststart') {
-    if (statFile(fast)) return serveFileRange(req, res, fast, mimeOf(s.fileRel));
+    if (statFile(fast)) return serveFileRange(req, res, fast, mimeOf(s.fileRel), s);
     // 副本中途被清掉了：本会话退回原始流，不再来回切
     s.serveMode = 'raw';
     s.copyChecked = '';
@@ -1741,9 +1741,7 @@ async function serveMedia(id, req, res) {
     if (s.complete) {
       const rs = fs.createReadStream(s.filePath, { start, end });
       rs.once('data', noteFirstByte);
-      rs.on('error', () => {
-        try { res.destroy(); } catch { /* ignore */ }
-      }).pipe(res);
+      pipeFileToResponse(rs, res);
       return;
     }
     const stats = await streamRange(s, res, start, end, () => closed, noteFirstByte);
@@ -2316,7 +2314,15 @@ function cancelAudioJob(id) {
 
 
 /** 单文件按 Range 输出（音频兜底专用，内容已经在本地） */
-function serveFileRange(req, res, file, contentType) {
+function pipeFileToResponse(stream, res) {
+  const stop = () => { try { stream.destroy(); } catch { /* ignore */ } };
+  res.once('close', stop);
+  res.once('error', stop);
+  stream.on('error', () => { try { res.destroy(); } catch { /* ignore */ } });
+  stream.pipe(res);
+}
+
+function serveFileRange(req, res, file, contentType, session) {
   let st = null;
   try { st = fs.statSync(file); } catch { /* ignore */ }
   if (!st || !st.isFile() || st.size <= 0) {
@@ -2341,9 +2347,21 @@ function serveFileRange(req, res, file, contentType) {
   if (range) headers['Content-Range'] = `bytes ${start}-${end}/${total}`;
   res.writeHead(range ? 206 : 200, headers);
   if (req.method === 'HEAD') return res.end();
-  fs.createReadStream(file, { start, end })
-    .on('error', () => { try { res.destroy(); } catch { /* ignore */ } })
-    .pipe(res);
+  let released = false;
+  const releaseStream = () => {
+    if (released || !session) return;
+    released = true;
+    session.streams = Math.max(0, (session.streams || 1) - 1);
+    session.lastStreamAt = Date.now();
+  };
+  if (session) {
+    session.streams = (session.streams || 0) + 1;
+    session.lastStreamAt = Date.now();
+    res.once('finish', releaseStream);
+    res.once('close', releaseStream);
+  }
+  const stream = fs.createReadStream(file, { start, end });
+  pipeFileToResponse(stream, res);
 }
 
 function startAudioJob(id, filePath, out, generation) {
@@ -2423,7 +2441,7 @@ async function serveAudioFallback(id, req, res) {
     const st = fs.statSync(out);
     ready = st.isFile() && st.size > 0;
   } catch { ready = false; }
-  if (ready) return serveFileRange(req, res, out, 'audio/mp4');
+  if (ready) return serveFileRange(req, res, out, 'audio/mp4', s);
   const preparing = {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
@@ -2441,7 +2459,7 @@ async function serveAudioFallback(id, req, res) {
   const deadline = Date.now() + AUDIO_WAIT_MS;
   while (Date.now() < deadline) {
     await new Promise((resolve) => setTimeout(resolve, 100));
-    if (statFile(out)) return serveFileRange(req, res, out, 'audio/mp4');
+    if (statFile(out)) return serveFileRange(req, res, out, 'audio/mp4', s);
   }
   res.writeHead(202, preparing);
   res.end(JSON.stringify({ preparing: true }));
@@ -2579,4 +2597,6 @@ module.exports = {
   _memoGet: memoGet, _memoPut: memoPut,
   _clearMemo() { manifestMemo.clear(); },
   MANIFEST_MEMO_TTL_MS, MANIFEST_MEMO_MAX,
+  // 测试用：本地整文件 Range 的计数与读流释放
+  _serveFileRangeForTest: serveFileRange,
 };

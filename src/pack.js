@@ -23,7 +23,7 @@ const convertplan = require('./convertplan');
 const { writeJsonAtomic } = require('./atomic-file');
 const { config, ensureDirs, tempDir } = require('./config');
 const activeMarker = require('./active-marker');
-const { relPath, walkFiles, truncateUtf8 } = require('./fsutil');
+const { relPath, resolveInside, walkFiles, truncateUtf8 } = require('./fsutil');
 const fsutil = require('./fsutil');
 const memguard = require('./memguard');
 
@@ -206,8 +206,9 @@ function validateProject(projectDir, project, type) {
   if (!project || project.__parseError) return warnings;
   const declared = typeof project.file === 'string' ? project.file.replace(/\\/g, '/') : '';
   if (declared) {
-    const p = path.join(projectDir, declared);
-    if (!fs.existsSync(p)) warnings.push(`project.json 引用的文件不存在: ${declared}`);
+    const p = resolveInside(projectDir, declared);
+    if (!p) warnings.push(`project.json 引用的路径越出工程目录: ${declared}`);
+    else if (!fs.existsSync(p)) warnings.push(`project.json 引用的文件不存在: ${declared}`);
   }
   if (type === 'video') {
     const vids = listFiles(projectDir).filter((f) => VIDEO_EXT.has(path.extname(f).toLowerCase()));
@@ -245,15 +246,18 @@ function readScene(projectDir) {
 
 /** 收集某条 effect 依赖里的若非着色器文本 */
 function effectShaderTexts(projectDir, effectFile, cache) {
-  const effectRaw = readMaybe(path.join(projectDir, effectFile));
+  const effectPath = resolveInside(projectDir, effectFile);
+  if (!effectPath) return [];
+  const effectRaw = readMaybe(effectPath);
   if (!effectRaw) return [];
   let effect;
   try { effect = JSON.parse(effectRaw); } catch { return []; }
   const deps = Array.isArray(effect.dependencies) ? effect.dependencies : [];
   const out = [];
   for (const dep of deps) {
-    if (!/\.(frag|vert)$/i.test(dep)) continue;
-    const depPath = path.join(projectDir, dep);
+    if (typeof dep !== 'string' || !/\.(frag|vert)$/i.test(dep)) continue;
+    const depPath = resolveInside(projectDir, dep);
+    if (!depPath) continue;
     if (!cache.has(depPath)) cache.set(depPath, readMaybe(depPath) || '');
     const text = cache.get(depPath);
     if (text) out.push({ rel: dep, text });
@@ -467,7 +471,8 @@ function collectAutosizeInfo(projectDir) {
 
   const collectMaterial = (rel) => {
     if (!rel || typeof rel !== 'string') return [];
-    const matPath = path.join(projectDir, rel.split('/').join(path.sep));
+    const matPath = resolveInside(projectDir, rel);
+    if (!matPath) return [];
     let mat;
     try { mat = JSON.parse(fs.readFileSync(matPath, 'utf8')); } catch { return []; }
     const found = [];

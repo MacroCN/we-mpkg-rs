@@ -16,6 +16,7 @@ const { parseRangeStrict } = require('./range');
  * @param {{onBytes?: (n:number)=>void, headers?: Record<string,string>}} [opts]
  */
 function sendFile(req, res, file, opts = {}) {
+  if (res.destroyed || res.writableEnded) return;
   let st;
   try { st = fs.statSync(file); } catch { res.writeHead(404); return res.end('Not Found'); }
   if (!st.isFile()) { res.writeHead(404); return res.end('Not Found'); }

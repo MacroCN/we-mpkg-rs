@@ -146,7 +146,7 @@ object CrashHandler {
         // 万一哪天有人打了带 token/cookie 的调试输出，不能明文躺在设备上
         sb.append("\n== 内存日志（最近 200 条，含未落盘的 info） ==\n")
             .append(DiagExport.redact(Logx.ringDump())).append('\n')
-        sb.append("\n== app.log 尾部 ==\n").append(Logx.tail(200)).append('\n')
+        sb.append("\n== app.log 尾部 ==\n").append(DiagExport.redact(Logx.tail(200))).append('\n')
 
         val nodeLog = File(app.filesDir, "node.log")
         if (nodeLog.exists()) {
