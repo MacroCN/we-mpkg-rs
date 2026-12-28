@@ -353,10 +353,17 @@ jobs:
             --out output/_signed.apk output/_aligned.apk
           cp output/_signed.apk "dist/we-mpkg-rs-android-arm64-${VERSION}.apk"
           node tools/zipalign16.js "dist/we-mpkg-rs-android-arm64-${VERSION}.apk" --check
-          # 旁路 sha256：GitHub 的 asset 自带 digest，但按命名规则猜出来的直链拿不到 digest，
-          # 客户端就靠这个文件比对（原子写入的包被 CDN/代理改坏能当场发现）
+          # 旁路 sha256：保留给人工核对与旧客户端；应用内更新以 P2-01 签名更新清单为准
+          # （清单里带签名保护的 sha256/大小，镜像无法伪造）
           ( cd dist && sha256sum "we-mpkg-rs-android-arm64-${VERSION}.apk" > "we-mpkg-rs-android-arm64-${VERSION}.apk.sha256" )
           cat "dist/we-mpkg-rs-android-arm64-${VERSION}.apk.sha256"
+          # P2-01：发布端用同一把发布密钥签发更新清单（版本、ABI、sha256、大小）；
+          # 客户端内置公钥验签通过后才允许应用内自动下载，加速镜像只负责传字节。
+          node tools/sign-update-manifest.js \
+            --version "${VERSION}" --abi arm64 \
+            --apk "dist/we-mpkg-rs-android-arm64-${VERSION}.apk" \
+            --out "dist/we-mpkg-rs-update-manifest-arm64-${VERSION}.json"
+          cat "dist/we-mpkg-rs-update-manifest-arm64-${VERSION}.json"
           # 只发带 ABI 后缀的那一份。以前这里还留过一个不带后缀的同名副本给 3.2.6 之前的老客户端，
           # 结果 Release 上挂着两个字节完全相同的包，既占位又让人分不清该装哪个，已经去掉。
           ls -lh dist/we-mpkg-rs-android-*
@@ -368,6 +375,7 @@ jobs:
           if-no-files-found: error
           path: |
             dist/we-mpkg-rs-android-*
+            dist/we-mpkg-rs-update-manifest-*.json
             dist/we-mpkg-rs-sbom-*.cdx.json
             dist/we-mpkg-rs-nodejs-build-*.json
 
@@ -411,10 +419,11 @@ jobs:
           make_latest: ${{ env.IS_BETA == '1' && 'false' || 'true' }}
           # 正文由上一步从 RELEASE-NOTES-<版本>.txt 拼出来，再附上下载说明
           body_path: dist/release-body.md
-          # 附件：APK、它的 .sha256，以及本版本的 CycloneDX SBOM（发版说明写在 body 里）
+          # 附件：APK、它的 .sha256、P2-01 签名更新清单，以及本版本的 CycloneDX SBOM（发版说明写在 body 里）
           files: |
             dist/we-mpkg-rs-android-*.apk
             dist/we-mpkg-rs-android-*.apk.sha256
+            dist/we-mpkg-rs-update-manifest-*.json
             dist/we-mpkg-rs-sbom-*.cdx.json
             dist/we-mpkg-rs-nodejs-build-*.json
           fail_on_unmatched_files: true
