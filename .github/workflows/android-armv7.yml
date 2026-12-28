@@ -47,9 +47,9 @@ concurrency:
 
 env:
   ABI: armeabi-v7a
-  # NDK r29（29.0.14206865，stable 通道最新一版）：与 release.yml 统一
+  # NDK r30（30.0.16248370，stable 通道最新一版）：与 release.yml 统一
   # 预编译包里的 libc++_shared 虽来自 r26d，但 NDK 的 libc++ 保持 ABI 稳定（std::__ndk1），可混用
-  ANDROID_NDK_VERSION: '29.0.14206865'
+  ANDROID_NDK_VERSION: '30.0.16248370'
   ANDROID_BUILD_TOOLS: '37.0.0'
   PREBUILT_TAG: android-armv7-prebuilt-v1
   PREBUILT_FILE: android-armv7-prebuilt-v1.tar.gz
