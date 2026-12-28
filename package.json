@@ -27,7 +27,7 @@
   "devDependencies": {
     "@types/node": "^24.19.5",
     "jpeg-js": "^0.4.4",
-    "typescript": "^5.9.3"
+    "typescript": "^7.1.2"
   },
   "overrides": {
     "steam-appticket": {
