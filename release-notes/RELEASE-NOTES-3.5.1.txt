@@ -1,0 +1,45 @@
+we-mpkg-rs 3.5.1
+
+本正式版汇总 3.5.0 之后的全部改动：完成 Android 构建栈、Coil 3、Rust/N-API 与 TypeScript 等依赖升级，集中修复下载线程原生 TLS 收包、播放缓存收尾、附近分享并发与多项安全边界问题。内嵌 Node.js 运行时保持 24.24.0，不做 Node 26 迁移；覆盖安装即可保留已有配对记录与登录凭据。
+
+## 图片加载与构建栈升级
+
+- Coil 由 2.7.0 升级到 3.7.0（`coil-compose`、`coil-gif` 迁移到 `io.coil-kt.coil3`，新增 `coil-network-okhttp`）；ImageLoader 改用 `SingletonImageLoader.setSafe`，API 28+ 使用 `AnimatedImageDecoder`，旧机型回落 `GifDecoder`，保留内存缓存与 200 MB 磁盘缓存；工坊动图启停改为通过 `Image.asDrawable` 控制。
+- Android 构建栈：Gradle 9.9.4、AGP 9.5.3、Kotlin Compose 插件 2.5.0、compileSdk 37.2、build-tools 37.0.0、NDK r30（30.0.16248370）。
+- Rust 运行时依赖：RustCrypto 升级到 `aes 0.9` / `cbc 0.2` / `sha1 0.11`，`webpki-roots` 升级到 1，`napi` / `napi-derive` 升级到 3，并刷新 Cargo.lock 兼容传递依赖。
+- JS 工具链：TypeScript 升级到 7.1.2 并适配模块解析与 JSDoc 类型，`@types/node` 保持 24 线；清理不再调用的历史探针与构建脚本。
+
+## 下载与播放可靠性
+
+- 修复 napi 3 迁移后 threadsafe function 回调参数被包成单元素数组的问题：此前 Rust 原生 TLS 收包每次回调都会返回数组，JS 读不到事件对象而误报 `native TLS fetch 失败`，下载线程连续失败 3 次后整场退回主线程。现改为直接传递事件对象，并在 JS 侧兼容解包单元素数组；CI 增加 addon 构建与回调形状回归用例。
+- 抽离统一播放流结束收尾逻辑 `finishMediaStream`，原始分块流与 faststart/音频本地流共用：本地流播完或断开后同样会消费播放期间挂起的 `refreshPending`、调度重新核对，并在缓存不完整时安排后台补齐。
+- faststart 本地整文件 Range 计入活动流与最后流时间；播放器断流或拖动时销毁 `fs.ReadStream`，避免文件句柄泄漏；并发校验命中同一坏块时只扣减一次下载进度。
+- 分块下载全局并发信号量改为许可直接交接，消除交接窗口内实际并发超过上限的竞态；长度/hash/写请求失败路径归还收包缓冲，避免缓冲池泄漏。
+
+## 附近分享与安卓端
+
+- 附近分享排队等待槽位的请求在客户端断开后立即移出队列并释放监听，不再泄漏 `activeStreams` / `reservedSlots`；响应已销毁或已结束时不再写入错误响应。
+- 安卓系统代理在旧网络 `onLost` 时重新采样当前活动网络，并对 `getActiveNetwork()` 增加异常兜底，不再误清刚连上的代理/VPN 状态。
+- SSE 订阅取消时回收工作线程与连接；诊断包 `esc()` 转义全部控制字符；崩溃/ANR 现场中的 `app.log` 尾部落盘前同样脱敏；移除未使用且缺少校验的旧更新下载函数。
+- 更新器 HTTP 416 分支解析并核对 `Content-Range: bytes */total`；缓存长度与服务端不一致，或缺少总长度且无 `sha256` 时删除残留 `.part` 并拒绝安装。
+
+## 容器、成品库与状态容错
+
+- 容器自检：顶层 MP4 box 的 `size=0` 按真实文件长度计算，不再被误截；超过 64 个顶层 box 且包含分片 `moof` 的文件按分片文件跳过自检，避免误判缓存损坏。
+- 成品库：`project.json` 超过 4 MB 时不再整块读入内存，列表按条目类型回退识别；读取 zip 尾部与中央目录改为循环读满，避免短读导致类型误判。
+- 设置加载：`outputDir`、`proxy`、`githubMirrors` 改为逐项校验与容错，单项非法不再连坐其它合法设置。
+- 附近分享：取消时把下载中/暂停中的文件标记为 `cancelled`；重试前归一化遗留的 `downloading` / `paused` / `pending` 状态；worker 异常时把未完成文件收口为失败；修复取消/重试边界可能卡在 `downloading` 的死循环。
+
+## 安全加固
+
+- GitHub Actions 将 `inputs.tag`、`publish_beta` 等参数通过环境变量传入 shell，避免表达式注入。
+- `pack.js` / `compat.js` 对工程内相对路径做目录边界校验；成品库输出文件解析增加真实路径校验，拒绝指向输出目录外的软链接。
+- MP4 自检仅认可带合法 `mfhd` 的 `moof`，空壳 `moof` 不能再绕过结构校验。
+- Windows 下文件软链创建可能返回 `EPERM`，路径边界测试在该平台跳过软链子断言，Linux CI 继续覆盖输出目录外软链拒绝逻辑。
+
+## 验证与升级提示
+
+- 发布前通过 `npm run typecheck`、Rust `cargo test`（12 项）与全量自动化测试 474 通过 / 0 失败 / 1 跳过；PR 的 CI 与 Android compile（JVM 单测 + Debug/Release APK 编译）均通过。
+- 真机 beta.5 诊断确认：下载 60 块 / 58 MB 全部由解码线程完成，`TLS 收包 Rust 60 块 / Node 0 块`，两条解码线程 31 / 29 块均衡，无「线程取块失败」回退、无崩溃或 ANR。
+- 正式版 Release 提供 arm64-v8a 与 armeabi-v7a APK、签名更新清单、SBOM 与构建信息附件；覆盖安装即可保留已有配对记录与登录凭据。
+- 应用内自动更新依赖发布端签名清单，请保持客户端时间正常；若清单校验失败，可到发布页手动下载 APK 安装。
