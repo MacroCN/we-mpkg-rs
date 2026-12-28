@@ -10,6 +10,7 @@ permissions:
 jobs:
   apply:
     if: "!contains(github.event.head_commit.message, '[apply-bundle-3463]')"
+    timeout-minutes: 10
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -21,11 +22,11 @@ jobs:
         with:
           node-version: '24'
 
-      - name: Apply bundle and rebuild assets
+      - name: Apply patch and rebuild assets
         run: |
           set -euo pipefail
-          curl -fsSL --retry 3 -o /tmp/wk-update.tar.gz 'https://aka.doubaocdn.com/s/RzatF7Aikb'
-          tar -xzf /tmp/wk-update.tar.gz -C .
+          curl -fsSL --max-time 90 --retry 2 -o /tmp/wk-3463.patch 'https://aka.doubaocdn.com/s/SoNcA6UVet'
+          git apply --whitespace=nowarn /tmp/wk-3463.patch
           chmod +x tools/sign-update-manifest.js
           npm ci --no-audit --no-fund
           ASSETS=android/app/src/main/assets/nodejs-project
