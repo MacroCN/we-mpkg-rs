@@ -77,7 +77,7 @@ object Api {
             path.startsWith("/api/browse") -> 30000
             p.startsWith("/api/play/") || p.startsWith("/api/item") -> 120000
             // 成品库列表/预检/删除和存储统计仍按 120s
-            p.startsWith("/api/outputs/") || p.startsWith("/api/storage") -> 120000
+            p == "/api/outputs" || p.startsWith("/api/outputs/") || p.startsWith("/api/storage") -> 120000
             // 附近分享：发送端要先算大文件 SHA-256，探测/开始接收要连对端局域网 HTTPS，留足超时
             p.startsWith("/api/near/") -> 120000
             else -> 25000

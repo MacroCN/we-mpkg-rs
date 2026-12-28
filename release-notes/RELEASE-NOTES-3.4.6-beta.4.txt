@@ -11,6 +11,7 @@ we-mpkg-rs 3.4.6-beta.4
   - `UpdateDownloaderTest`：APK 文件名 ABI/版本清洗（防路径分隔符与 `..`）、旧命名兼容、状态文案。
 - `android/app/build.gradle` 增加 `testImplementation`（JUnit 4.13.2、org.json 20240303）与 `testOptions.unitTests.returnDefaultValues`；`android-compile.yml` 现在同时执行 `:app:testDebugUnitTest`。
 - 为可测性将 `Api.readTimeoutFor` / `isJobStartPath` / `isNodeWorkPath` 从 `private` 放宽为 `internal`（仍仅模块内可见）。
+- 单测顺手发现并修正：`/api/outputs`（成品库列表）读超时因匹配条件带尾斜杠落入默认 25s 档，现与成品库其它接口统一为 120s。
 
 ## Kotlin↔Node 接口契约测试
 
