@@ -158,7 +158,7 @@ function jobSummaryLine(job, stat) {
     const mbNode = stat.nodeMs != null ? stat.nodeMs : stat.cpuMs;
     const bill = stat.bill ? `（主线程 ${(stat.bill.main / 1000).toFixed(1)} / 解码 ${(stat.bill.decode / 1000).toFixed(1)} / V8 平台 ${(stat.bill.platform / 1000).toFixed(1)} / worker ${(stat.bill.worker / 1000).toFixed(1)} s）` : '';
     line += `，Node CPU ${(mbNode / 1000).toFixed(1)} s${bill} / 进程 ${(stat.cpuMs / 1000).toFixed(1)} s`;
-    if (stat.mb > 1) {
+    if (stat.mb >= 4) {
       const partial = stat.mbTotal > stat.mb * 1.05 ? `已下 ${stat.mb.toFixed(0)} / 共 ${stat.mbTotal.toFixed(0)} MB` : `${stat.mb.toFixed(0)} MB`;
       line += `（${partial} → ${(mbNode / stat.mb).toFixed(1)} ms/MB）`;
     }

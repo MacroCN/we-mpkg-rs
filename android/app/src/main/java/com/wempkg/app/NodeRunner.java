@@ -333,7 +333,9 @@ public final class NodeRunner {
         } catch (Exception e) {
             Log.i(TAG, "no usable " + ASSET_MANIFEST + ", use zip fingerprint");
         }
-        return "zip:" + zipLen + ":" + versionCode(ctx);
+        // 返回值不带 zip: 前缀：ensureProject 会统一拼成 "zip:" + want，
+        // 旧实现这里再加 zip: 会让 stamp 变成 zip:zip:...，且与清单 buildId 的键格式不一致。
+        return zipLen + ":" + versionCode(ctx);
     }
 
     /** 返回 assets 文件长度；不存在/不是可直接 mmap 的资源时返回 -1 */

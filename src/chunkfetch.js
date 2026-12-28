@@ -32,6 +32,7 @@ const CIPHER_PREF = ciphers.CIPHER_PREF;
 const diag = require('./diag');
 const os = require('os');
 const clock = require('./clock');
+const freeze = require('./freeze');
 // 窗口级 CPU 账单：按线程分栏统计，且只在窗口边界打点（逐块打点会被并发重复计数）
 const { cpuMark, cpuSince } = require('./threadstat');
 
@@ -347,11 +348,18 @@ function fetchEncrypted({ depotID, sha, server, token = '', idleTimeoutMs = IDLE
     const path = `/depot/${depotID}/chunk/${sha}${token || ''}`;
     let settled = false;
     let timer = null;
+    let out = null; // 收包缓冲：一旦分配，统一由 done 在失败路径归还、成功路径转交调用方
     const done = (err, buf) => {
       if (settled) return;
       settled = true;
       if (timer) { clearInterval(timer); timer = null; }
-      if (err) reject(err); else resolve(buf);
+      if (err) {
+        if (out) { giveRecvBuf(out); out = null; }
+        reject(err);
+      } else {
+        out = null;
+        resolve(buf);
+      }
     };
     let req = null;
     // 每块 1 MB、TLS 记录 16 KB，data 事件能到 60~70 次；每次都 clearTimeout+setTimeout
@@ -393,13 +401,16 @@ function fetchEncrypted({ depotID, sha, server, token = '', idleTimeoutMs = IDLE
         },
       }), (res) => {
         if (res.statusCode !== 200) {
-          res.resume();
+          res.on('error', () => { /* 已按状态码失败，忽略后续断流错误 */ });
           done(new Error('HTTP ' + res.statusCode));
+          res.resume();
           return;
         }
+        res.on('error', (e) => done(normalizeNetError(e)));
         noteDirect(host, vhost, res.socket, port);
         const gz = String(res.headers['content-encoding'] || '').toLowerCase() === 'gzip';
-        const stream = gz ? res.pipe(zlib.createGunzip()) : res;
+        const gunzip = gz ? zlib.createGunzip() : null;
+        const stream = gunzip ? res.pipe(gunzip) : res;
         let len = 0;
         if (!gz) {
           const rawLen = String(res.headers['content-length'] || '').trim();
@@ -420,7 +431,7 @@ function fetchEncrypted({ depotID, sha, server, token = '', idleTimeoutMs = IDLE
         }
         // 绝大多数节点都给 content-length：小块直接预分配，边收边拷，不再有任何拼接；
         // 超过缓冲池上限的大块不预分配，走 parts 累积（仍受 MAX_CHUNK_BYTES 约束）。
-        let out = len > 0 && len <= RECV_POOL_MAX ? takeRecvBuf(len) : null;
+        out = len > 0 && len <= RECV_POOL_MAX ? takeRecvBuf(len) : null;
         let off = 0;
         let parts = null;
         arm();
@@ -431,9 +442,8 @@ function fetchEncrypted({ depotID, sha, server, token = '', idleTimeoutMs = IDLE
             let buf = c;
             if (typeof c === 'string') buf = Buffer.from(c, 'binary'); // 正常不会走到：没有 setEncoding
             if (off + buf.length > MAX_CHUNK_BYTES) {
-              if (out) { giveRecvBuf(out); out = null; }
               done(new Error(`分块响应过大（超过 ${MAX_CHUNK_BYTES} 字节）`));
-              try { if (gz) stream.destroy(); else res.destroy(); } catch { /* ignore */ }
+              try { if (gz) { gunzip.destroy(); res.destroy(); } else res.destroy(); } catch { /* ignore */ }
               return;
             }
             if (out && off + buf.length <= out.length) {
@@ -456,19 +466,26 @@ function fetchEncrypted({ depotID, sha, server, token = '', idleTimeoutMs = IDLE
             parts.push(buf);
             off += buf.length;
           } catch (e) {
-            if (out) { giveRecvBuf(out); out = null; }
             done(e);
-            try { if (gz) stream.destroy(); else res.destroy(); } catch { /* ignore */ }
+            try { if (gz) { gunzip.destroy(); res.destroy(); } else res.destroy(); } catch { /* ignore */ }
           }
         });
-        stream.on('error', (e) => done(normalizeNetError(e)));
-        // 只有没走 gunzip 时才由 res 自己判断「提前断开」；gzip 链路下 res 先结束是正常的
-        if (!gz) res.on('close', () => { if (!res.complete) done(new Error('socket hang up')); });
+        stream.on('error', (e) => {
+          done(normalizeNetError(e));
+          if (gz) { try { res.destroy(); } catch { /* ignore */ } }
+        });
+        // gzip 链路下 res 先结束是正常的，但只要底层响应未完整收完（对端断流/被销毁）就必须失败，
+        // 否则 gunzip 可能永远等不到结束，调用方挂死。
+        res.on('close', () => {
+          if (!res.complete) {
+            done(new Error('socket hang up'));
+            if (gz) { try { gunzip.destroy(); } catch { /* ignore */ } }
+          }
+        });
         stream.on('end', () => {
           if (out) {
             if (off !== out.length) {
               done(new Error(`分块长度不符：期望 ${out.length}，实收 ${off}`));
-              giveRecvBuf(out);   // 这块没交出去，收回池里
               return;
             }
             done(null, out);
@@ -849,6 +866,8 @@ const lzmaStats = vzip.lzmaStats;
 // VZstd 里到底是谁解的（native / wasm）：主线程这一份直接读；解码线程各自那份经 decodepool 汇总
 const zstdStats = vzstd.zstdStats;
 const DEC_LOG_BYTES = 64 * 1024 * 1024;
+// 小于这个量不折算 MB/s、ms/MB、单核占比：1 MB 收尾补打窗口会算出 747 ms/MB、200% 单核之类的噪声
+const SMALL_SAMPLE_MB = 4;
 // 自检至少要观察这么久墙钟：网络快时 64 MB 窗口可能只有两三秒，突发并发很容易
 // 让短窗口超过一半，样本太短时只记录不自动放宽。
 const PACE_SELF_CHECK_MIN_WALL_SEC = 3;
@@ -1231,22 +1250,39 @@ function emitDecodeWindow(winEndAt, tag = '') {
     }
   }
   try { decStats.cpuBill = decStats.cpuMark ? cpuSince(decStats.cpuMark) : null; } catch { decStats.cpuBill = null; }
-  // 这一屏覆盖了多长的墙钟：只有算得出「MB/s 与占空比」，才看得出限速到底有没有生效
-  const wallSec = decStats.wallStartAt ? Math.max(0.001, (winEndAt - decStats.wallStartAt) / 1000) : 0;
+  // 这一屏覆盖了多长的有效墙钟：扣除系统冻结（后台挂起/Doze 等），否则 64 MB 窗口会被撑成几百秒、
+  // 吞吐被算成 0.1 MB/s；小样本则不折算速率，避免把收尾窗口的秒级抖动放大成噪声。
+  let rawWallMs = 0;
+  let frozenMs = 0;
+  if (decStats.wallStartAt) {
+    rawWallMs = Math.max(0, winEndAt - decStats.wallStartAt);
+    try {
+      const fz = Number(freeze.frozenBetween(decStats.wallStartAt, winEndAt)) || 0;
+      frozenMs = Math.max(0, Math.min(rawWallMs, fz));
+    } catch { frozenMs = 0; }
+  }
+  const wallMs = Math.max(1, rawWallMs - frozenMs);
+  const wallSec = decStats.wallStartAt ? wallMs / 1000 : 0;
+  const smallSample = mb < SMALL_SAMPLE_MB;
   const mbps = wallSec ? (mb / wallSec).toFixed(1) : '?';
   const cpuPerSec = wallSec ? decStats.offMs / wallSec : 0;
   console.log(`  分块解码${tag ? `（${tag}）` : ''}：${decStats.chunks} 块 / ${mb.toFixed(0)} MB`
     + `（VZstd ${fmtStats.vzstd} / VZip ${fmtStats.vzip} / 其它 ${fmtStats.other}），`
-    + `主线程占用 ${(decStats.ms / 1000).toFixed(1)} s（${(decStats.ms / mb).toFixed(1)} ms/MB：`
-    + `解密 ${per(decStats.aesMs)} / 解压 ${per(decStats.zstdMs)} / sha1 ${per(decStats.shaMs)}`
-    + `）`
-    + mainThreadNote(mb, decStats.cpuBill ? decStats.cpuBill.main : 0)
-    + (decStats.offMs > 0
+    + `主线程占用 ${(decStats.ms / 1000).toFixed(1)} s`
+    + (smallSample
+      ? '（样本过小，略过 ms/MB 折算）'
+      : `（${(decStats.ms / mb).toFixed(1)} ms/MB：`
+        + `解密 ${per(decStats.aesMs)} / 解压 ${per(decStats.zstdMs)} / sha1 ${per(decStats.shaMs)}`
+        + `）`
+        + mainThreadNote(mb, decStats.cpuBill ? decStats.cpuBill.main : 0))
+    + (!smallSample && decStats.offMs > 0
       ? `\n  解码线程：${(decStats.offMs / 1000).toFixed(1)} s（${per(decStats.offMs)} ms/MB，不在主线程`
         + `；解密 ${per(decStats.wAesMs)} / 解压 ${per(decStats.wUnzipMs)} / sha1 ${per(decStats.wShaMs)}）`
-      : '')
+      : (smallSample && decStats.offMs > 0
+        ? `\n  解码线程：${(decStats.offMs / 1000).toFixed(1)} s（样本过小，略过 ms/MB 分项）`
+        : ''))
     // 线程自己收包这条路：明文从头到尾没进过主线程（也就没有那 1 MB 的跨线程搬运）
-    + (wfetchStats.chunks
+    + (wfetchStats.chunks && !smallSample
       ? `\n  线程取块：${wfetchStats.chunks} 块 / ${(wfetchStats.bytes / 1048576).toFixed(0)} MB`
         + `（TLS 收包 Rust ${wfetchStats.rust} 块 / Node ${wfetchStats.node} 块；收包+解密+解压+校验+落盘全在解码线程；主线程只发描述、收凭据；`
         + `收包事件 ${(wfetchStats.evts / (wfetchStats.bytes / 1048576)).toFixed(1)} 次/MB，拷进缓冲 ${(wfetchStats.copyMs / (wfetchStats.bytes / 1048576)).toFixed(1)} ms/MB，落盘 ${(wfetchStats.writeMs / (wfetchStats.bytes / 1048576)).toFixed(1)} ms/MB，首包均 ${(wfetchStats.firstMs / Math.max(1, wfetchStats.chunks)).toFixed(0)} ms，读水位 ${Math.round(readRecvHwm() / 1024)} KB）`
@@ -1273,9 +1309,10 @@ function emitDecodeWindow(winEndAt, tag = '') {
         } catch { return ''; }
       })()
       : '')
-    + (wallSec
+    + (wallSec && !smallSample
       ? `\n  吞吐：${mb.toFixed(0)} MB / ${wallSec.toFixed(1)} s = ${mbps} MB/s；`
         + `解码占用 ${cpuPerSec.toFixed(0)} ms/s（约 ${((cpuPerSec / 1000) * 100).toFixed(0)}% 单核）`
+        + (frozenMs >= 100 ? `（已扣除系统冻结 ${(frozenMs / 1000).toFixed(1)} s）` : '')
         + (decStats.cpuBill
           ? (() => {
             const b = decStats.cpuBill;
@@ -1286,7 +1323,7 @@ function emitDecodeWindow(winEndAt, tag = '') {
               + ` ／ V8 平台 ${(b.platform / 1000).toFixed(1)} ／ worker ${(b.worker / 1000).toFixed(1)}`;
           })()
           : '')
-      : '')
+      : (smallSample ? `\n  小样本（${mb.toFixed(1)} MB < ${SMALL_SAMPLE_MB} MB）：略过吞吐与 Node CPU 账单折算` : ''))
     + (decPool.hits + decPool.misses
       ? `\n  解码缓冲池：命中 ${decPool.hits}/${decPool.hits + decPool.misses}`
         + `（池内 ${(decPool.bytes / 1048576).toFixed(0)} MB；命中高说明每块不再新分配 1 MB）`

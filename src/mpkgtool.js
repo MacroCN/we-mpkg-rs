@@ -646,7 +646,14 @@ function uniqueDir(dir, stem) {
   for (let i = 0; i < 1000; i++) {
     const name = i === 0 ? `${base}_解包` : `${base}_解包 (${i + 1})`;
     const full = path.join(dir, name);
-    if (!fs.existsSync(full)) { fs.mkdirSync(full, { recursive: false }); return { name, full }; }
+    try {
+      // 直接原子创建目录：并发/预占同名时由 EEXIST 决定重试，不再先 exists 再 mkdir 产生竞争
+      fs.mkdirSync(full, { recursive: false });
+      return { name, full };
+    } catch (e) {
+      if (e && e.code === 'EEXIST') continue;
+      throw e;
+    }
   }
   throw httpError(409, '同名目录过多');
 }

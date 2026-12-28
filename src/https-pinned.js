@@ -72,6 +72,11 @@ function pinnedRequestOnce(opts, localAddress) {
     }
     let settled = false;
     const timeoutMs = Math.max(1000, Number(opts.timeoutMs) || 15000);
+    // 响应体空闲超时：响应头到达后连接定时器已清掉，若对端发一半停住，
+    // 调用方的 for-await 会永远挂着；传 0 可显式关闭（测试/特殊流式场景）。
+    const bodyIdleMs = opts.bodyIdleTimeoutMs === undefined
+      ? 30000
+      : Math.max(0, Number(opts.bodyIdleTimeoutMs) || 0);
     const socket = tls.connect({
       host,
       port,
@@ -163,12 +168,36 @@ function pinnedRequestOnce(opts, localAddress) {
           return;
         }
         const stream = new PassThrough();
+        // 防止调用方尚未开始读取时，超时/断流 destroy(err) 触发未监听 error 导致进程崩溃；
+        // async iterator / readJsonBody 仍会通过自己的 error 监听拿到同一个错误。
+        stream.on('error', () => {});
         let sent = 0;
+        let idleTimer = null;
+        const clearIdle = () => {
+          if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; }
+        };
+        const failBody = (err) => {
+          clearIdle();
+          const e = err instanceof Error ? err : new Error(String(err));
+          if (!stream.destroyed) stream.destroy(e);
+          try { socket.destroy(); } catch { /* ignore */ }
+        };
+        const armIdle = () => {
+          if (!bodyIdleMs) return;
+          clearIdle();
+          idleTimer = setTimeout(() => {
+            idleTimer = null;
+            failBody(new Error('读取发送端响应超时'));
+          }, bodyIdleMs);
+          if (idleTimer.unref) idleTimer.unref();
+        };
         const finishBody = () => {
+          clearIdle();
           if (!stream.writableEnded) stream.end();
           socket.destroy();
         };
         const pump = (data) => {
+          armIdle();
           const b = Buffer.isBuffer(data) ? data : Buffer.from(data);
           if (expectedLen >= 0) {
             const room = expectedLen - sent;
@@ -177,17 +206,20 @@ function pinnedRequestOnce(opts, localAddress) {
             sent += take.length;
             if (!stream.write(take)) {
               socket.pause();
-              stream.once('drain', () => socket.resume());
+              stream.once('drain', () => { armIdle(); socket.resume(); });
             }
             if (sent >= expectedLen) finishBody();
           } else {
             sent += b.length;
             if (!stream.write(b)) {
               socket.pause();
-              stream.once('drain', () => socket.resume());
+              stream.once('drain', () => { armIdle(); socket.resume(); });
             }
           }
         };
+        stream.once('close', clearIdle);
+        socket.once('close', clearIdle);
+        armIdle();
         if (rest.length) pump(rest);
         if (expectedLen >= 0 && sent >= expectedLen) {
           // rest 已经覆盖完整响应体，不必再等 socket 关闭
@@ -199,13 +231,16 @@ function pinnedRequestOnce(opts, localAddress) {
         } else {
           socket.on('data', pump);
           socket.once('end', () => {
+            clearIdle();
             if (!stream.writableEnded) stream.end();
           });
           socket.once('close', () => {
+            clearIdle();
             if (!stream.writableEnded) stream.end();
           });
         }
         socket.once('error', (e) => {
+          clearIdle();
           if (!stream.destroyed) stream.destroy(e);
         });
         clearTimeout(timer);
@@ -216,6 +251,7 @@ function pinnedRequestOnce(opts, localAddress) {
           stream,
           socket,
           destroy: () => {
+            clearIdle();
             try { socket.destroy(); } catch { /* ignore */ }
             if (!stream.destroyed) stream.destroy();
           },

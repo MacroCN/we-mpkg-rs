@@ -485,7 +485,10 @@ let toolboxActive = 0;
 function runToolboxTask(fn) {
   const run = async () => {
     toolboxActive++;
-    try { return await fn(); } finally { toolboxActive = Math.max(0, toolboxActive - 1); }
+    try {
+      // 与附近分享入库/删除成品共用输出锁（可重入，cleanStorage 内部 deleteOutputNames 不会自锁）
+      return await require('./outputlock').runWithOutputLock(() => fn());
+    } finally { toolboxActive = Math.max(0, toolboxActive - 1); }
   };
   const p = toolboxChain.then(run, run);
   toolboxChain = p.catch(() => {});
@@ -566,7 +569,8 @@ const server = http.createServer(async (req, res) => {
   const u = new URL(req.url, 'http://localhost');
   const pn = u.pathname;
   // 慢请求取证：界面「读取中…」到底卡多久、卡在哪个接口，看这条日志
-  if (pn.startsWith('/api/')) {
+  // SSE 长连接（/api/events）天然持续到页面关闭，不能按普通请求记成慢请求
+  if (pn.startsWith('/api/') && pn !== '/api/events') {
     const t0 = require('./clock').nowMs();
     res.on('finish', () => {
       const ms = require('./clock').nowMs() - t0;
@@ -2107,7 +2111,13 @@ function start(port = config.PORT, opts = {}) {
           hub().catch((e) => console.log(`  ⚠ 下载中心拉起失败（启动恢复）: ${e.message}`));
           // 附近配对服务后台常驻：打开 App 即监听，配对弹窗关闭后仍可接收已配对设备发来的文件
           nearShare().startStation({}).catch((e) => {
-            console.log(`  ⚠ 附近配对服务后台启动失败（打开配对弹窗时会重试）: ${e.message}`);
+            const msg = e && e.message ? e.message : String(e);
+            // 没有局域网（飞行模式/待机无 Wi-Fi）是正常环境，不记为异常，避免每次启动都刷告警
+            if (/没有找到局域网地址|无可用局域网地址/.test(msg)) {
+              console.log('  · 附近配对服务待有局域网地址后可用（打开配对弹窗时会重试）');
+            } else {
+              console.log(`  ⚠ 附近配对服务后台启动失败（打开配对弹窗时会重试）: ${msg}`);
+            }
           });
         });
       }

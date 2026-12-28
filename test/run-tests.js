@@ -11997,6 +11997,353 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     assert.ok(parsePackingOptions({ preserveAudio: 'yes' }).error);
   });
 
+  await testAsync('输出锁：串行化、可重入，排他落位不覆盖已有成品', async () => {
+    const { runWithOutputLock, commitTempExclusive } = require('../src/outputlock');
+    const order = [];
+    let release;
+    const hold = new Promise((r) => { release = r; });
+    const p1 = runWithOutputLock(async () => {
+      order.push('a-start');
+      await hold;
+      await runWithOutputLock(async () => { order.push('nested'); });
+      order.push('a-end');
+    });
+    const p2 = runWithOutputLock(async () => { order.push('b'); });
+    await sleepMs(30);
+    assert.deepStrictEqual(order, ['a-start'], '第二条任务必须等第一条释放');
+    release();
+    await Promise.all([p1, p2]);
+    assert.deepStrictEqual(order, ['a-start', 'nested', 'a-end', 'b'], '重入不能死锁，外层释放后第二条才执行');
+
+    const dir = tmp('outputlock');
+    try {
+      const tmpFile = path.join(dir, 'one.tmp');
+      const dest = path.join(dir, 'final.bin');
+      fs.writeFileSync(tmpFile, 'new-content');
+      fs.writeFileSync(dest, 'old-content');
+      assert.strictEqual(await commitTempExclusive(tmpFile, dest), false, '目标已存在时排他落位必须返回 false');
+      assert.strictEqual(fs.readFileSync(dest, 'utf8'), 'old-content', '已有成品不能被覆盖');
+      assert.ok(fs.existsSync(tmpFile), '失败时临时文件保留给调用方处理');
+      const dest2 = path.join(dir, 'fresh.bin');
+      assert.strictEqual(await commitTempExclusive(tmpFile, dest2), true);
+      assert.strictEqual(fs.readFileSync(dest2, 'utf8'), 'new-content');
+      assert.ok(!fs.existsSync(tmpFile), '成功后临时文件已改名为成品');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  await testAsync('附近分享：并发 /v1/send 只能有一个接收任务起跑，第二个立即 409', async () => {
+    const ns = require('../src/nearshare');
+    const cfg = require('../src/config');
+    const tls = require('tls');
+    const { createSelfSignedCert } = require('../src/nearshare-tls');
+    const hosts = ns.listLanAddresses();
+    if (!hosts.length) {
+      skipped++;
+      console.log('  - 跳过并发 startReceive：当前环境没有可用的局域网 IPv4 地址');
+      return;
+    }
+    const host = hosts[0].address;
+    const cert = createSelfSignedCert({ host });
+    const sockets = new Set();
+    const srv = tls.createServer({ key: cert.keyPem, cert: cert.certPem }, (sock) => {
+      sockets.add(sock);
+      sock.on('close', () => sockets.delete(sock));
+      sock.on('error', () => {});
+      let buf = '';
+      let responded = false;
+      sock.on('data', (chunk) => {
+        if (responded) return;
+        buf += chunk.toString('latin1');
+        if (!buf.includes('\r\n\r\n')) return;
+        responded = true;
+        const first = buf.split('\r\n')[0] || '';
+        if (first.includes('/v1/manifest')) {
+          const body = JSON.stringify({
+            v: 1, deviceName: '慢发送端', maxStreams: 1,
+            files: [{ id: 'f1', name: 'a.mpkg', size: 1, sha256: 'a'.repeat(64) }],
+          });
+          setTimeout(() => {
+            try {
+              sock.end(`HTTP/1.1 200 OK\r\nContent-Length: ${Buffer.byteLength(body)}\r\nConnection: close\r\n\r\n${body}`);
+            } catch { /* ignore */ }
+          }, 180);
+        } else {
+          try { sock.end('HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n'); } catch { /* ignore */ }
+        }
+      });
+    });
+    await new Promise((resolve, reject) => {
+      srv.once('error', reject);
+      srv.listen(0, host, resolve);
+    });
+    const base = tmp('near-race');
+    const oldOut = cfg.config.OUTPUT_DIR;
+    const oldCache = cfg.config.CACHE_DIR;
+    cfg.config.OUTPUT_DIR = path.join(base, 'out');
+    cfg.config.CACHE_DIR = path.join(base, '.cache');
+    try {
+      const qr = ns.encodeQr({
+        host, port: srv.address().port, token: 'a'.repeat(24), fingerprint: cert.fingerprint, deviceName: '慢发送端',
+      });
+      const p1 = ns.startReceive({ qr });
+      const p2 = ns.startReceive({ qr });
+      const [r1, r2] = await Promise.allSettled([p1, p2]);
+      assert.strictEqual(r2.status, 'rejected', '第二个并发接收必须被拒绝');
+      assert.strictEqual(r2.reason && r2.reason.statusCode, 409, '并发冲突应返回 409');
+      assert.strictEqual(r1.status, 'fulfilled', '第一个接收任务应正常启动');
+      assert.strictEqual(r1.value.active, true);
+      try { await ns.cancelReceive(); } catch { /* ignore */ }
+      await waitUntil(() => !ns.receiverSnapshot().active, 2000, 10);
+    } finally {
+      cfg.config.OUTPUT_DIR = oldOut;
+      cfg.config.CACHE_DIR = oldCache;
+      ns.__setReceiverTaskForTest(null);
+      for (const s of sockets) { try { s.destroy(); } catch { /* ignore */ } }
+      await new Promise((r) => srv.close(() => r()));
+      fs.rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  await testAsync('pinned HTTPS：响应头后停住会按空闲超时断开，不能永久挂住 for-await', async () => {
+    const tls = require('tls');
+    const { createSelfSignedCert } = require('../src/nearshare-tls');
+    const { pinnedRequest } = require('../src/https-pinned');
+    const cert = createSelfSignedCert({ host: '127.0.0.1' });
+    const sockets = new Set();
+    const srv = tls.createServer({ key: cert.keyPem, cert: cert.certPem }, (sock) => {
+      sockets.add(sock);
+      sock.on('close', () => sockets.delete(sock));
+      sock.on('error', () => {});
+      sock.once('data', () => {
+        sock.write('HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nabc');
+      });
+    });
+    await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+    const port = srv.address().port;
+    try {
+      const resp = await pinnedRequest({
+        host: '127.0.0.1', port, path: '/', fingerprint: cert.fingerprint,
+        timeoutMs: 2000, bodyIdleTimeoutMs: 150,
+      });
+      const t0 = Date.now();
+      let err = null;
+      try {
+        for await (const _chunk of resp.stream) { /* drain */ }
+      } catch (e) { err = e; }
+      assert.ok(err, '响应体停住必须抛错');
+      assert.match(String(err && err.message), /超时/);
+      assert.ok(Date.now() - t0 < 1500, `空闲超时应及时触发，实际 ${Date.now() - t0} ms`);
+    } finally {
+      for (const s of sockets) { try { s.destroy(); } catch { /* ignore */ } }
+      await new Promise((r) => srv.close(() => r()));
+    }
+  });
+
+  await testAsync('分块取数：超时/断流会归还收包缓冲，gzip 半截响应不挂死', async () => {
+    const cf = require('../src/chunkfetch');
+    const http = require('http');
+    const gzBody = zlib.gzipSync(Buffer.alloc(20000, 5));
+    const srv = http.createServer((req, res) => {
+      const mode = String(req.url || '').split('/').pop().slice(0, 2);
+      if (mode === '11') {
+        res.writeHead(200, { 'Content-Length': 262144 });
+        res.write(Buffer.alloc(4096, 1));
+        return; // 停住，等空闲超时
+      }
+      if (mode === '22') {
+        res.writeHead(200, { 'Content-Encoding': 'gzip', 'Content-Length': gzBody.length });
+        res.write(gzBody.subarray(0, 20));
+        setTimeout(() => { try { res.destroy(); } catch { /* ignore */ } }, 20);
+        return;
+      }
+      res.writeHead(404); res.end();
+    });
+    await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+    const server = { Host: '127.0.0.1', Port: srv.address().port, https_support: 'none' };
+    cf.__dropRecvPool();
+    try {
+      await assert.rejects(
+        () => cf.fetchEncrypted({ depotID: 7, sha: '11'.repeat(20), server, idleTimeoutMs: 300 }),
+        /Request timed out/,
+      );
+      assert.ok(cf.__recvPool().list >= 1, '超时失败后收包缓冲必须回池，不能泄漏');
+
+      const t0 = Date.now();
+      await assert.rejects(
+        () => cf.fetchEncrypted({ depotID: 7, sha: '22'.repeat(20), server, idleTimeoutMs: 3000 }),
+        /socket hang up|ECONNRESET|aborted|分块长度不符/,
+      );
+      assert.ok(Date.now() - t0 < 1500, `gzip 断流应及时失败，实际 ${Date.now() - t0} ms`);
+    } finally {
+      cf.__dropRecvPool();
+      await new Promise((r) => srv.close(() => r()));
+    }
+  });
+
+  await testAsync('本机导入缓存：状态文件损坏/缺失时不误删活跃任务，活跃标记也受保护', async () => {
+    const storage = require('../src/storage');
+    const cfg = require('../src/config');
+    const base = tmp('storage-local-clean');
+    const cache = path.join(base, '.cache');
+    const importDir = path.join(cache, 'local-import');
+    const jobsDir = path.join(cache, 'local-jobs');
+    const oldCache = cfg.config.CACHE_DIR;
+    cfg.config.CACHE_DIR = cache;
+    const oldDate = new Date(Date.now() - 2 * 3600 * 1000);
+    const age = (p) => { fs.utimesSync(p, oldDate, oldDate); };
+    try {
+      fs.mkdirSync(importDir, { recursive: true });
+      const activePkg = path.join(importDir, 'active.pkg');
+      fs.writeFileSync(activePkg, 'pkg');
+      age(activePkg);
+      const job1 = path.join(jobsDir, 'job1');
+      const job2 = path.join(jobsDir, 'job2');
+      fs.mkdirSync(job1, { recursive: true });
+      fs.mkdirSync(job2, { recursive: true });
+      fs.writeFileSync(path.join(job1, 'part.bin'), 'x');
+      fs.writeFileSync(path.join(job2, 'part.bin'), 'x');
+      age(path.join(job1, 'part.bin')); age(job1);
+      age(path.join(job2, 'part.bin')); age(job2);
+      // job1 有新鲜活跃心跳（.active）；写完再把目录 mtime 拨老，模拟任务长时间不写根目录
+      fs.writeFileSync(path.join(job1, '.active'), JSON.stringify({ pid: process.pid, at: Date.now() }));
+      age(job1);
+
+      const statePath = path.join(cache, 'dlhub-state.json');
+      fs.writeFileSync(statePath, '{broken json');
+      let r = await storage._cleanLocalImportCache();
+      assert.strictEqual(r.skipped, true, '状态损坏应跳过清理');
+      assert.strictEqual(r.removed, 0);
+      assert.ok(fs.existsSync(activePkg) && fs.existsSync(job1) && fs.existsSync(job2), '状态损坏不能删任何本机导入文件');
+
+      fs.unlinkSync(statePath);
+      r = await storage._cleanLocalImportCache();
+      assert.strictEqual(r.skipped, true, '状态缺失也应跳过清理');
+      assert.ok(fs.existsSync(activePkg) && fs.existsSync(job1) && fs.existsSync(job2));
+
+      fs.writeFileSync(statePath, JSON.stringify({ jobs: [] }));
+      r = await storage._cleanLocalImportCache();
+      assert.ok(!r.skipped, '状态正常时照常清理孤儿');
+      assert.ok(!fs.existsSync(activePkg), '无引用的旧源包应清理');
+      assert.ok(!fs.existsSync(job2), '无引用且无活跃标记的旧目录应清理');
+      assert.ok(fs.existsSync(job1), '有新鲜 .active 心跳的目录不能删');
+
+      const keepPkg = path.join(importDir, 'keep.pkg');
+      const job3 = path.join(jobsDir, 'job3');
+      fs.mkdirSync(job3, { recursive: true });
+      fs.writeFileSync(keepPkg, 'pkg'); fs.writeFileSync(path.join(job3, 'part.bin'), 'x');
+      age(keepPkg); age(path.join(job3, 'part.bin')); age(job3);
+      fs.writeFileSync(statePath, JSON.stringify({
+        jobs: [{ id: 'job3', localPkg: keepPkg, state: 'failed' }],
+      }));
+      r = await storage._cleanLocalImportCache();
+      assert.ok(fs.existsSync(keepPkg) && fs.existsSync(job3), '状态文件引用的失败任务与源包必须保留');
+    } finally {
+      cfg.config.CACHE_DIR = oldCache;
+      fs.rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  await testAsync('诊断口径：小样本不折算速率/CPU，系统冻结从解码窗口墙钟扣除', async () => {
+    const cf = require('../src/chunkfetch');
+    const diag = require('../src/diag');
+    const freeze = require('../src/freeze');
+    const clock = require('../src/clock');
+    const oldVerbose = process.env.WE_MPKG_VERBOSE;
+    const logs = [];
+    const oldLog = console.log;
+    process.env.WE_MPKG_VERBOSE = '1';
+    diag.resetCache();
+    try {
+      cf.flushDecodeStats('测试前清窗');
+      console.log = (...args) => logs.push(args.join(' '));
+      cf.__noteDecode(1024 * 1024, 60, { aes: 40, offMain: 20 });
+      cf.flushDecodeStats('小样本测试');
+      const small = logs.join('\n');
+      const smallPart = small.split('\n').filter((l) => /分块解码|解码线程：|小样本/.test(l)).join('\n');
+      assert.ok(smallPart.includes('样本过小') && smallPart.includes('小样本（1.0 MB < 4 MB）'), smallPart);
+      assert.ok(!/\d+(\.\d+)? ms\/MB/.test(smallPart), `小样本不应输出 ms/MB：${smallPart}`);
+      assert.ok(!/\d+(\.\d+)? MB\/s/.test(smallPart), `小样本不应输出 MB/s：${smallPart}`);
+
+      logs.length = 0;
+      freeze.__reset();
+      const t0 = clock.nowMs();
+      cf.__noteDecode(8 * 1024 * 1024, 50, { aes: 50 });
+      await sleepMs(160);
+      const t1 = clock.nowMs();
+      freeze.__push(t0, t1 + 10000);
+      cf.flushDecodeStats('冻结测试');
+      const frozenLog = logs.join('\n');
+      assert.ok(/吞吐：8 MB/.test(frozenLog), `应正常输出冻结后的吞吐窗口：${frozenLog}`);
+      assert.ok(frozenLog.includes('已扣除系统冻结'), `吞吐行应标注已扣除系统冻结：${frozenLog}`);
+    } finally {
+      console.log = oldLog;
+      freeze.__reset();
+      if (oldVerbose === undefined) delete process.env.WE_MPKG_VERBOSE; else process.env.WE_MPKG_VERBOSE = oldVerbose;
+      diag.resetCache();
+      cf.flushDecodeStats('测试后清窗');
+    }
+  });
+
+  test('诊断口径：小任务汇总不输出 ms/MB；SSE 不计入慢请求', () => {
+    const { jobSummaryLine } = require('../src/dlhub');
+    const small = jobSummaryLine({ id: 's1', state: 'done' }, { wallMs: 5000, frozenMs: 0, cpuMs: 800, nodeMs: 500, mb: 2 });
+    assert.ok(small.includes('Node CPU 0.5 s') && !small.includes('ms/MB'), small);
+    const srvSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'server.js'), 'utf8');
+    assert.ok(srvSrc.includes("pn !== '/api/events'"), 'SSE 事件流必须排除在慢请求日志之外');
+    assert.ok(srvSrc.includes('附近配对服务待有局域网地址后可用'), '无局域网启动应降级为普通提示');
+  });
+
+  test('网络层：直连 TLS 保留建连字段并套用地址族偏好，CDN/CM 探测同步补齐', () => {
+    const na = require('../src/netagent');
+    const oldV6 = process.env.WE_MPKG_IPV6;
+    delete process.env.WE_MPKG_IPV6;
+    try {
+      const lookup = () => {};
+      const o = na.__directTlsOptionsForTest({
+        hostname: 'meta.example.com', family: 6, localAddress: '10.0.0.9', lookup,
+        rejectUnauthorized: true, servername: 'meta.example.com',
+      }, 'meta.example.com', 443);
+      assert.strictEqual(o.host, 'meta.example.com');
+      assert.strictEqual(o.port, 443);
+      assert.strictEqual(o.family, 6, '显式 family 不能在建连选项里丢失');
+      assert.strictEqual(o.localAddress, '10.0.0.9', 'localAddress 必须保留');
+      assert.strictEqual(o.lookup, lookup, '自定义 lookup 必须保留');
+      const o2 = na.__directTlsOptionsForTest({ hostname: 'cdn.example.com' }, 'cdn.example.com', 443);
+      assert.strictEqual(o2.family, 4, '未显式指定时默认套用 IPv4 偏好');
+      const o3 = na.__directTlsOptionsForTest({ hostname: '203.0.113.7' }, '203.0.113.7', 443);
+      assert.strictEqual(o3.family, undefined, 'IP 字面量不强行写 family');
+    } finally {
+      if (oldV6 === undefined) delete process.env.WE_MPKG_IPV6; else process.env.WE_MPKG_IPV6 = oldV6;
+    }
+    const cdnSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'cdn.js'), 'utf8');
+    assert.ok((cdnSrc.match(/mod\.request\(withFamily\(/g) || []).length >= 2, 'CDN 探测与 geo 直连都要套 withFamily');
+    const steamSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'steamjs.js'), 'utf8');
+    assert.ok(steamSrc.includes('opts.family = netpref.family()') && steamSrc.includes('requestOpts.family = netpref.family()'), 'CM 探测（直连/代理）都要带地址族偏好');
+  });
+
+  test('Android 边界：树路径拒绝穿越并校验 canonical 前缀，JNI argv 以 NULL 收尾且失败释放', () => {
+    const root = path.join(__dirname, '..');
+    const ma = fs.readFileSync(path.join(root, 'android/app/src/main/java/com/wempkg/app/MainActivity.java'), 'utf8');
+    assert.ok(ma.includes('docId.split(":", 2)'), 'tree docId 只允许按首个冒号拆成卷与相对路径');
+    assert.ok(ma.includes('"..".equals(seg)'), '相对路径必须逐段拒绝 ..');
+    assert.ok(ma.includes('getCanonicalFile()') && ma.includes('basePath + File.separator'), '必须做 canonical 前缀校验');
+    const nr = fs.readFileSync(path.join(root, 'android/app/src/main/java/com/wempkg/app/NodeRunner.java'), 'utf8');
+    assert.ok(nr.includes('return zipLen + ":" + versionCode(ctx);'), 'fallback 指纹不应再带 zip: 前缀');
+    assert.ok(!/return "zip:" \+ zipLen/.test(nr), '不能出现 zip:zip: 双前缀');
+    const shim = fs.readFileSync(path.join(root, 'android/app/src/main/jni/shim.cpp'), 'utf8');
+    assert.ok(shim.includes('(size_t) argc + 1'), 'argv 要预留 argv[argc] 槽位');
+    assert.ok(shim.includes('argv[argc] = NULL'), 'argv 必须以 NULL 收尾');
+    assert.ok(/free\(buf\);\s*free\(argv\);\s*return -1;/.test(shim), 'calloc 部分失败时两块都要释放');
+  });
+
+  test('发布可追溯性：Release 附带构建时 nodejs-build.json 清单', () => {
+    const rel = fs.readFileSync(path.join(__dirname, '..', '.github', 'workflows', 'release.yml'), 'utf8');
+    assert.ok(rel.includes('we-mpkg-rs-nodejs-build-${VERSION}.json'), '构建时复制 nodejs-build.json 到 dist');
+    assert.ok((rel.match(/we-mpkg-rs-nodejs-build-\*\.json/g) || []).length >= 2, 'Actions artifact 与 Release 附件都要包含构建清单');
+  });
+
   console.log(`\n结果: ${passed} 通过 / ${failed} 失败${skipped ? ` / ${skipped} 跳过` : ''}`);
   if (failed) {
     for (const f of failures) console.error(`\n失败: ${f.name}\n${f.error.stack}`);
