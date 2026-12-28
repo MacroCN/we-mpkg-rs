@@ -27,7 +27,7 @@ sha1 = "0.10"
 crc32fast = "1"
 # TLS 收包层：rustls + ring（aarch64 上走硬件 AES-GCM），根证书内置 Mozilla 集合
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
-webpki-roots = "0.26"
+webpki-roots = "1.0"
 rustls-pemfile = "2"
 
 # N-API 绑定分平台选符号解析方式（见 src/lib.rs 顶部与 build.rs）：
