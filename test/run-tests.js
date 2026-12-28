@@ -11005,6 +11005,23 @@ test('saveToken replace：换账号不继承旧账号名', () => {
       await once(res, 'finish');
       assert.strictEqual(s.streams, 0, '正常结束归零');
 
+      // faststart/音频本地流结束后同样要处理播放期间挂起的 manifest 刷新
+      const steamjs = require('../src/steamjs');
+      const origReadToken = steamjs.readToken;
+      steamjs.readToken = () => null;
+      try {
+        const resPending = new Writable({ write(_c, _e, cb) { cb(); } });
+        resPending.writeHead = () => {};
+        const sp = { streams: 0, lastStreamAt: 0, complete: true, refreshPending: 'm2', activeFg: 0, activeBg: 0 };
+        vp._serveFileRangeForTest(mkReq('bytes=0-1023'), resPending, file, 'video/mp4', sp);
+        await once(resPending, 'finish');
+        assert.strictEqual(sp.streams, 0, '流结束归零');
+        assert.strictEqual(sp.refreshPending, null, '流结束后应消费待刷新 manifest');
+        assert.ok(sp.manifestCheckedAt > 0, '应触发重新核对调度');
+      } finally {
+        steamjs.readToken = origReadToken;
+      }
+
       const orig = fs.createReadStream;
       let captured = null;
       fs.createReadStream = (...args) => { captured = orig.apply(fs, args); return captured; };
@@ -11041,13 +11058,17 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     const outDir = path.join(base, 'out');
     const outside = path.join(base, 'outside.mpkg');
     fs.mkdirSync(outDir, { recursive: true });
-    fs.writeFileSync(outside, 'secret');
-    fs.symlinkSync(outside, path.join(outDir, 'evil.mpkg'));
     fs.writeFileSync(path.join(outDir, 'ok.mpkg'), 'ok');
     const saved = cfg.config.OUTPUT_DIR;
     cfg.config.OUTPUT_DIR = outDir;
     try {
-      assert.strictEqual(sf.outputFileByName('evil.mpkg'), null, '指向输出目录外的软链必须拒绝');
+      // Windows 非管理员/未开开发者模式时创建文件软链会 EPERM；该平台跳过软链子断言，
+      // Linux CI 仍覆盖「输出目录外指软链必须拒绝」。
+      if (process.platform !== 'win32') {
+        fs.writeFileSync(outside, 'secret');
+        fs.symlinkSync(outside, path.join(outDir, 'evil.mpkg'));
+        assert.strictEqual(sf.outputFileByName('evil.mpkg'), null, '指向输出目录外的软链必须拒绝');
+      }
       assert.ok(sf.outputFileByName('ok.mpkg'), '目录内普通文件仍可正常返回');
     } finally {
       cfg.config.OUTPUT_DIR = saved;

@@ -1773,19 +1773,29 @@ async function serveMedia(id, req, res) {
       try { res.destroy(); } catch { /* ignore */ }
     }
   } finally {
-    s.streams = Math.max(0, (s.streams || 1) - 1);
-    s.lastStreamAt = Date.now();
-    // 后台核对发现作者更新了、但当时正在播：现在流结束了再换，绝不截断正在读的文件
-    if (s.refreshPending && s.streams === 0 && (s.activeFg || 0) + (s.activeBg || 0) === 0) {
-      const want = s.refreshPending;
-      s.refreshPending = null;
-      if (s.log) s.log(`完整缓存：播放已结束，按新 manifest（${want}）刷新缓存`);
-      s.revalidating = null;
-      scheduleRevalidate(s);
-    }
-    // 这条流结束（播完、拖走、或客户端断开）：安静 8 秒后接着把整份补齐
-    if (!s.complete) scheduleBgCatchup(s);
+    finishMediaStream(s);
   }
+}
+
+/**
+ * 一条播放流结束（播完、拖走或客户端断开）后的统一收尾。
+ * 原始分块流（serveMedia）与本地整文件流（serveFileRange 的 faststart/音频）共用，
+ * 保证 streams 计数、待刷新 manifest 和后台补齐的触发口径一致。
+ */
+function finishMediaStream(s) {
+  if (!s) return;
+  s.streams = Math.max(0, (s.streams || 1) - 1);
+  s.lastStreamAt = Date.now();
+  // 后台核对发现作者更新了、但当时正在播：现在流结束了再换，绝不截断正在读的文件
+  if (s.refreshPending && s.streams === 0 && (s.activeFg || 0) + (s.activeBg || 0) === 0) {
+    const want = s.refreshPending;
+    s.refreshPending = null;
+    if (s.log) s.log(`完整缓存：播放已结束，按新 manifest（${want}）刷新缓存`);
+    s.revalidating = null;
+    scheduleRevalidate(s);
+  }
+  // 这条流结束（播完、拖走、或客户端断开）：安静 8 秒后接着把整份补齐
+  if (!s.complete) scheduleBgCatchup(s);
 }
 
 /** 后台重活的全局闸门：校验、自检这类「整文件过一遍 CPU」的事一次只跑一件 */
@@ -2351,8 +2361,7 @@ function serveFileRange(req, res, file, contentType, session) {
   const releaseStream = () => {
     if (released || !session) return;
     released = true;
-    session.streams = Math.max(0, (session.streams || 1) - 1);
-    session.lastStreamAt = Date.now();
+    finishMediaStream(session);
   };
   if (session) {
     session.streams = (session.streams || 0) + 1;
