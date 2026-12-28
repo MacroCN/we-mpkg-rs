@@ -141,9 +141,11 @@ dependencies {
     // WindowCompat / WindowInsetsControllerCompat：沉浸式按 Android 15+ 的标准写法
     implementation 'androidx.core:core-ktx:1.20.0'
     // 工坊缩略图加载（Compose 版 Figure）
-    implementation 'io.coil-kt:coil-compose:2.7.0'
+    implementation 'io.coil-kt.coil3:coil-compose:3.7.0'
     // 工坊预览大量是 GIF/动态 WebP：不加这个解码器 Coil 只会解出第一帧或直接黑屏
-    implementation 'io.coil-kt:coil-gif:2.7.0'
+    implementation 'io.coil-kt.coil3:coil-gif:3.7.0'
+    // Coil 3 把网络加载拆成独立模块，OkHttp fetcher 负责工坊网络缩略图
+    implementation 'io.coil-kt.coil3:coil-network-okhttp:3.7.0'
     implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0'
     // 扫码登录 / 附近分享：把二维码画出来，并用 CameraX + ZXing 扫附近分享二维码
     implementation 'com.google.zxing:core:3.6.0'

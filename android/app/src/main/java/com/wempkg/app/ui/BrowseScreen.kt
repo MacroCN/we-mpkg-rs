@@ -99,8 +99,9 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import coil.compose.AsyncImage
-import coil.compose.AsyncImagePainter
+import coil3.asDrawable
+import coil3.compose.AsyncImage
+import coil3.compose.AsyncImagePainter
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -1895,12 +1896,15 @@ private fun ShopCard(
             ),
     ) {
         Box {
+            val context = LocalContext.current
             var thumbState by remember(item.preview) {
                 mutableStateOf<AsyncImagePainter.State>(AsyncImagePainter.State.Empty)
             }
             LaunchedEffect(animate, thumbState) {
-                val drawable = (thumbState as? AsyncImagePainter.State.Success)?.result?.drawable
-                val animatable = drawable as? Animatable ?: return@LaunchedEffect
+                val image = (thumbState as? AsyncImagePainter.State.Success)?.result?.image
+                    ?: return@LaunchedEffect
+                val animatable = image.asDrawable(context.resources) as? Animatable
+                    ?: return@LaunchedEffect
                 if (animate) animatable.start() else animatable.stop()
             }
             AsyncImage(
