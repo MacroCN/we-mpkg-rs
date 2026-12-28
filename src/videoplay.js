@@ -36,6 +36,8 @@ const { config } = require('./config');
 const { warnOnce } = require('./warn');
 const mp4check = require('./mp4check');
 const netpref = require('./netpref');
+const clock = require('./clock');
+const freeze = require('./freeze');
 const errors = require('./errors');
 const { Gate } = require('./bggate');
 
@@ -1514,7 +1516,24 @@ function drain(res) {
 
 /** 把 [start,end] 按分块边下边写出去 */
 async function streamRange(s, res, start, end, isClosed, onFirstByte) {
-  const tStart = Date.now();
+  const tStart = clock.nowMs();
+  let pausedMs = 0;
+  const waitDrain = async (r) => {
+    const w0 = clock.nowMs();
+    await drain(r);
+    const w1 = clock.nowMs();
+    const raw = Math.max(0, w1 - w0);
+    let fz = 0;
+    try { fz = Math.max(0, Math.min(raw, Number(freeze.frozenBetween(w0, w1)) || 0)); } catch { fz = 0; }
+    pausedMs += raw - fz; // 客户端背压等待（常见于用户暂停播放）不计入有效拉流耗时
+  };
+  const activeMs = () => {
+    const endAt = clock.nowMs();
+    const raw = Math.max(0, endAt - tStart);
+    let fz = 0;
+    try { fz = Math.max(0, Math.min(raw, Number(freeze.frozenBetween(tStart, endAt)) || 0)); } catch { fz = 0; }
+    return Math.max(0, Math.round(raw - fz - Math.min(raw - fz, pausedMs)));
+  };
   let pos = start;
   let written = 0;
   let first = true;
@@ -1542,7 +1561,7 @@ async function streamRange(s, res, start, end, isClosed, onFirstByte) {
         let left = gap;
         while (left > 0) {
           const n = Math.min(left, pad.length);
-          if (!res.write(n === pad.length ? pad : pad.subarray(0, n))) await drain(res);
+          if (!res.write(n === pad.length ? pad : pad.subarray(0, n))) await waitDrain(res);
           left -= n;
         }
         if (first) { first = false; if (onFirstByte) onFirstByte(); }
@@ -1559,13 +1578,13 @@ async function streamRange(s, res, start, end, isClosed, onFirstByte) {
     prefetch(s, idx + 1, READAHEAD_CHUNKS, 1);
     s.fgFrom = c.offset; // 读到哪里，前台的「最近请求位置」就跟到哪里
     const chunkBuf = await readChunkVerified(s, c);
-    if (isClosed()) return { written, ms: Date.now() - tStart, aborted: true };
+    if (isClosed()) return { written, ms: activeMs(), aborted: true };
     // 在整块里切出这一小段：播放器常按 64KB 一个 Range 来要，但读盘按整块更划算
     const from = Math.max(pos, c.offset) - c.offset;
     const to = Math.min(end, c.offset + c.size - 1) - c.offset;
     if (to >= from) {
       const slice = chunkBuf.subarray(from, to + 1);
-      if (!res.write(slice)) await drain(res);
+      if (!res.write(slice)) await waitDrain(res);
       if (first) { first = false; if (onFirstByte) onFirstByte(); }
       written += slice.length;
       pos = c.offset + to + 1;
@@ -1578,7 +1597,7 @@ async function streamRange(s, res, start, end, isClosed, onFirstByte) {
     if (s.log) s.log(msg);
     if (s.diag) s.diag.push(msg);
   }
-  return { written, ms: Date.now() - tStart, aborted: false };
+  return { written, ms: activeMs(), aborted: false };
 }
 
 /**
@@ -2438,6 +2457,8 @@ function pauseSession(id) {
   if (!s) return false;
   s.paused = true;
   if (s.pend) s.pend.clear();
+  // 播放暂停/关页时把解码窗口结掉，避免空闲墙钟被算进下一窗口的吞吐与限速自检
+  try { require('./chunkfetch').flushDecodeStats('播放暂停'); } catch { /* 诊断失败不影响播放 */ }
   // 定时器也要停：暂停期间不该再被定时唤醒去排队
   if (s.bgTimer) { clearTimeout(s.bgTimer); s.bgTimer = null; }
   if (s.pumpTimer) { clearTimeout(s.pumpTimer); s.pumpTimer = null; }

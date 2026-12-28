@@ -23,6 +23,7 @@ const discovery = require('./nearshare-discovery');
 const { sha256File } = require('./convertplan');
 const { writeJsonAtomic } = require('./atomic-file');
 const { truncateFileName } = require('./fsutil');
+const { runWithOutputLock, commitTempExclusive } = require('./outputlock');
 
 const ALLOWED_EXTS = ['.mpkg', '.zip'];
 const MAX_FILES = 100;
@@ -905,17 +906,9 @@ function stopSender(reason, historyState) {
   return { ok: true, active: false, session: null };
 }
 
-let outputGate = Promise.resolve();
-
-/** 串行化「创建分享会话」与「删除成品」，避免检查活跃分享后到真正 unlink 之间会话抢跑。 */
-function runWithOutputLock(fn) {
-  const p = outputGate.then(() => fn(), () => fn());
-  outputGate = p.then(() => undefined, () => undefined);
-  return p;
-}
-
 /**
  * 创建分享会话并监听局域网 HTTPS。
+ * 与删除成品、接收落盘共用 outputlock 的进程内锁，避免检查活跃分享后到真正 unlink 之间会话抢跑。
  * @param {{names:string[], deviceName?:string, host?:string, now?:number, port?:number}} opts
  */
 async function createSession(opts) {
@@ -1932,6 +1925,7 @@ async function sendToPaired(opts) {
 
 /** @type {any|null} */
 let receiverTask = null;
+let receiveStarting = false;
 
 function isReceiving() {
   return !!(receiverTask && (receiverTask.state === 'receiving' || receiverTask.state === 'paused'));
@@ -2149,58 +2143,66 @@ async function sendReceiveAck(task) {
  * @param {{qr:string, ids?:string[]}} opts
  */
 async function startReceive(opts) {
+  if (receiveStarting) throw httpError(409, '已有附近的接收任务正在进行');
   if (receiverTask && (receiverTask.state === 'receiving' || receiverTask.state === 'paused')) {
     throw httpError(409, '已有附近的接收任务正在进行');
   }
-  const qr = String(opts && opts.qr || '').trim();
-  if (!qr) throw httpError(400, '缺少分享二维码');
-  const link = parseQr(qr);
-  const manifest = await probeRemote(qr);
-  const wanted = opts && Array.isArray(opts.ids) ? new Set(opts.ids.map(String)) : null;
-  const picked = wanted ? manifest.files.filter((f) => wanted.has(f.id)) : manifest.files;
-  if (!picked.length) throw httpError(400, '没有选择要接收的文件');
-  ensureDirs();
-  const total = picked.reduce((n, f) => n + f.size, 0);
-  if (!checkFreeSpace(total)) throw httpError(507, '设备存储空间不足，无法接收这些文件');
-  const task = {
-    id: crypto.randomUUID(),
-    state: 'receiving',
-    paused: false,
-    cancelled: false,
-    senderName: manifest.deviceName,
-    host: link.host,
-    port: link.port,
-    token: link.token,
-    fingerprint: link.fingerprint,
-    qr,
-    files: picked.map((f) => Object.assign({}, f, {
-      status: 'pending',
-      done: 0,
-      speed: 0,
-      eta: 0,
+  // 同步占位必须放在任何 await 之前：两个不同 requestId 的 /v1/send 同时到达时，
+  // 否则都会通过上面的检查，后一个覆盖全局 receiverTask，两个下载任务争用同名 .part。
+  receiveStarting = true;
+  try {
+    const qr = String(opts && opts.qr || '').trim();
+    if (!qr) throw httpError(400, '缺少分享二维码');
+    const link = parseQr(qr);
+    const manifest = await probeRemote(qr);
+    const wanted = opts && Array.isArray(opts.ids) ? new Set(opts.ids.map(String)) : null;
+    const picked = wanted ? manifest.files.filter((f) => wanted.has(f.id)) : manifest.files;
+    if (!picked.length) throw httpError(400, '没有选择要接收的文件');
+    ensureDirs();
+    const total = picked.reduce((n, f) => n + f.size, 0);
+    if (!checkFreeSpace(total)) throw httpError(507, '设备存储空间不足，无法接收这些文件');
+    const task = {
+      id: crypto.randomUUID(),
+      state: 'receiving',
+      paused: false,
+      cancelled: false,
+      senderName: manifest.deviceName,
+      host: link.host,
+      port: link.port,
+      token: link.token,
+      fingerprint: link.fingerprint,
+      qr,
+      files: picked.map((f) => Object.assign({}, f, {
+        status: 'pending',
+        done: 0,
+        speed: 0,
+        eta: 0,
+        error: '',
+        savedName: '',
+        _speedAt: 0,
+        _speedDone: 0,
+      })),
+      startedAt: Date.now(),
+      finishedAt: 0,
       error: '',
-      savedName: '',
-      _speedAt: 0,
-      _speedDone: 0,
-    })),
-    startedAt: Date.now(),
-    finishedAt: 0,
-    error: '',
-    pausedWaiters: [],
-    abortActive: null,
-    worker: null,
-  };
-  receiverTask = task;
-  touchNearActivity();
-  task.worker = runReceiveTask(task).catch((e) => {
-    if (task.cancelled) return;
-    task.error = e && e.message ? e.message : String(e);
-    task.state = 'failed';
-    task.finishedAt = Date.now();
-    recordReceiveHistory(task);
-    void sendReceiveAck(task).catch(() => {});
-  });
-  return receiverSnapshot();
+      pausedWaiters: [],
+      abortActive: null,
+      worker: null,
+    };
+    receiverTask = task;
+    touchNearActivity();
+    task.worker = runReceiveTask(task).catch((e) => {
+      if (task.cancelled) return;
+      task.error = e && e.message ? e.message : String(e);
+      task.state = 'failed';
+      task.finishedAt = Date.now();
+      recordReceiveHistory(task);
+      void sendReceiveAck(task).catch(() => {});
+    });
+    return receiverSnapshot();
+  } finally {
+    receiveStarting = false;
+  }
 }
 
 function waitIfPaused(task) {
@@ -2500,84 +2502,111 @@ function isReceiveCancelled(task) {
 }
 
 async function finalizeReceived(task, f, part) {
-  if (isReceiveCancelled(task)) return;
-  // 下载完成后再查一次重名/重复内容，避免并发期间另一边刚好收到同文件
-  const dup = await findDuplicateBySha(f.sha256, f.size);
-  if (isReceiveCancelled(task)) return;
-  if (dup) {
-    await cleanupPart(f.sha256);
-    if (isReceiveCancelled(task)) return; // 已有同内容成品不删除；取消时只清掉本次临时文件
-    f.status = 'skipped';
-    f.savedName = dup;
-    f.done = f.size;
-    f.speed = 0;
-    f.eta = 0;
-    return;
-  }
-  const pick = await chooseFinalName(f.name, f.sha256);
-  if (isReceiveCancelled(task)) return;
-  if (pick.existing) {
-    await cleanupPart(f.sha256);
+  return runWithOutputLock(async () => {
     if (isReceiveCancelled(task)) return;
-    f.status = 'skipped';
-    f.savedName = pick.name;
-    f.done = f.size;
-    f.speed = 0;
-    f.eta = 0;
-    return;
-  }
-  const finalName = pick.name;
-  const dest = path.join(outputDirAbs(), finalName);
-  const removeNewDest = async () => {
-    try { await fs.promises.unlink(dest); } catch { /* 已经不存在 */ }
-  };
-  try {
-    await fs.promises.rename(part, dest);
-  } catch (e) {
-    if (isReceiveCancelled(task)) { await removeNewDest(); await cleanupPart(f.sha256); return; }
-    // 跨盘/被占用时改名失败：退回复制到同目录临时名再改名，避免留下半截成品
-    const tmp = path.join(outputDirAbs(), `.recv-${crypto.randomBytes(6).toString('hex')}.tmp`);
-    try {
-      await fs.promises.copyFile(part, tmp);
-      if (isReceiveCancelled(task)) {
-        try { await fs.promises.unlink(tmp); } catch { /* ignore */ }
-        await cleanupPart(f.sha256);
-        return;
-      }
-      await fs.promises.rename(tmp, dest);
+    // 下载完成后再查一次重名/重复内容，避免并发期间另一边刚好收到同文件
+    const dup = await findDuplicateBySha(f.sha256, f.size);
+    if (isReceiveCancelled(task)) return;
+    if (dup) {
       await cleanupPart(f.sha256);
-    } catch (e2) {
-      try { await fs.promises.unlink(tmp); } catch { /* ignore */ }
-      if (isReceiveCancelled(task)) { await cleanupPart(f.sha256); return; }
-      f.status = 'failed';
-      f.error = `写入成品库失败：${e2 && e2.message ? e2.message : e2}`;
+      if (isReceiveCancelled(task)) return; // 已有同内容成品不删除；取消时只清掉本次临时文件
+      f.status = 'skipped';
+      f.savedName = dup;
+      f.done = f.size;
+      f.speed = 0;
+      f.eta = 0;
       return;
     }
-  }
-  // rename/copy 是异步边界：期间若用户点了取消，不能把新生成的成品留在库里
-  // （取消前就存在的同内容成品走上面的 skipped 分支，不会进到这里）
-  if (isReceiveCancelled(task)) {
-    await removeNewDest();
-    await cleanupPart(f.sha256);
-    return;
-  }
-  // 更新哈希缓存，后续同内容文件查重无需重算
-  try {
-    const st = await fs.promises.stat(dest);
-    hashCache.set(`${dest}\0${st.size}\0${Math.floor(st.mtimeMs)}`, f.sha256);
-  } catch { /* ignore */ }
-  if (isReceiveCancelled(task)) {
-    await removeNewDest();
-    await cleanupPart(f.sha256);
-    return;
-  }
-  markReceived(finalName, f.sha256);
-  f.status = 'done';
-  f.savedName = finalName;
-  f.done = f.size;
-  f.speed = 0;
-  f.eta = 0;
-  f.error = '';
+    let finalName = '';
+    let dest = '';
+    let committed = false;
+    for (let tries = 0; tries < 1000 && !committed; tries++) {
+      if (isReceiveCancelled(task)) return;
+      const pick = await chooseFinalName(f.name, f.sha256);
+      if (isReceiveCancelled(task)) return;
+      if (pick.existing) {
+        await cleanupPart(f.sha256);
+        if (isReceiveCancelled(task)) return;
+        f.status = 'skipped';
+        f.savedName = pick.name;
+        f.done = f.size;
+        f.speed = 0;
+        f.eta = 0;
+        return;
+      }
+      const candidateName = pick.name;
+      const candidate = path.join(outputDirAbs(), candidateName);
+      try {
+        if (await commitTempExclusive(part, candidate)) {
+          finalName = candidateName;
+          dest = candidate;
+          committed = true;
+          break;
+        }
+        continue; // 目标刚被别人占走：重选下一个可用名
+      } catch (e) {
+        if (isReceiveCancelled(task)) { await cleanupPart(f.sha256); return; }
+        // 跨盘/被占用时改名失败：退回复制到同目录临时名再排他落位，避免覆盖已有成品
+        const tmp = path.join(outputDirAbs(), `.recv-${crypto.randomBytes(6).toString('hex')}.tmp`);
+        try {
+          await fs.promises.copyFile(part, tmp);
+          if (isReceiveCancelled(task)) {
+            try { await fs.promises.unlink(tmp); } catch { /* ignore */ }
+            await cleanupPart(f.sha256);
+            return;
+          }
+          const ok = await commitTempExclusive(tmp, candidate);
+          if (!ok) {
+            try { await fs.promises.unlink(tmp); } catch { /* ignore */ }
+            continue;
+          }
+          await cleanupPart(f.sha256);
+          finalName = candidateName;
+          dest = candidate;
+          committed = true;
+          break;
+        } catch (e2) {
+          try { await fs.promises.unlink(tmp); } catch { /* ignore */ }
+          if (isReceiveCancelled(task)) { await cleanupPart(f.sha256); return; }
+          f.status = 'failed';
+          f.error = `写入成品库失败：${e2 && e2.message ? e2.message : e2}`;
+          return;
+        }
+      }
+    }
+    if (!committed) {
+      f.status = 'failed';
+      f.error = '成品库中存在过多同名文件，无法写入';
+      return;
+    }
+    const removeNewDest = async () => {
+      try { await fs.promises.unlink(dest); } catch { /* 已经不存在 */ }
+    };
+    // rename/copy 是异步边界：期间若用户点了取消，不能把新生成的成品留在库里
+    // （取消前就存在的同内容成品走上面的 skipped 分支，不会进到这里）
+    if (isReceiveCancelled(task)) {
+      await removeNewDest();
+      await cleanupPart(f.sha256);
+      return;
+    }
+    // 更新哈希缓存，后续同内容文件查重无需重算
+    try {
+      const st = await fs.promises.stat(dest);
+      hashCache.set(`${dest}\0${st.size}\0${Math.floor(st.mtimeMs)}`, f.sha256);
+    } catch { /* ignore */ }
+    if (isReceiveCancelled(task)) {
+      await removeNewDest();
+      await cleanupPart(f.sha256);
+      return;
+    }
+    markReceived(finalName, f.sha256);
+    f.status = 'done';
+    f.savedName = finalName;
+    f.done = f.size;
+    f.speed = 0;
+    f.eta = 0;
+    f.error = '';
+  });
 }
 
 function pauseReceive() {

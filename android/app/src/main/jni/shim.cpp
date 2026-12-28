@@ -133,10 +133,13 @@ Java_com_wempkg_app_NodeRunner_startNode(JNIEnv *env, jclass clazz,
         env->DeleteLocalRef(a);
     }
 
-    char *buf = (char *) calloc((size_t) total, sizeof(char));
-    char **argv = (char **) calloc((size_t) argc, sizeof(char *));
+    char *buf = (char *) calloc((size_t) (total > 0 ? total : 1), sizeof(char));
+    // libuv/node 约定 argv[argc] == NULL，多分配一个槽位并显式补空
+    char **argv = (char **) calloc((size_t) argc + 1, sizeof(char *));
     if (buf == NULL || argv == NULL) {
         emit("[jni] calloc failed");
+        free(buf);
+        free(argv);
         return -1;
     }
 
@@ -151,8 +154,9 @@ Java_com_wempkg_app_NodeRunner_startNode(JNIEnv *env, jclass clazz,
         env->DeleteLocalRef(a);
     }
 
+    argv[argc] = NULL;
     char line[512];
-    snprintf(line, sizeof(line), "[jni] argc=%d argv=%s %s %s", (int) argc, argv[0],
+    snprintf(line, sizeof(line), "[jni] argc=%d argv=%s %s %s", (int) argc, argc > 0 ? argv[0] : "",
              argc > 1 ? argv[1] : "", argc > 2 ? argv[2] : "");
     emit(line);
 
