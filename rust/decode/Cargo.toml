@@ -10,7 +10,7 @@ license = "MIT"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-napi-derive = "2"
+napi-derive = "3"
 # 纯 Rust LZMA，lzma-wasm 的底层就是它（hasenbanck/lzma-rust2）。
 # 只开 std（解码），不开 encoder/lzip/xz/optimization：第一版走 100% safe Rust，交叉编译最稳。
 lzma-rust2 = { version = "0.27", default-features = false, features = ["std"] }
@@ -40,10 +40,10 @@ rustls-pemfile = "2"
 #   改成 DT_NEEDED libnode.so（build.rs 传 -lnode），由动态链接器在加载时直接解析 napi_*。
 # - 宿主编译（cargo test / 桌面）开 dyn-symbols：测试机上没有 libnode，也能链接并跑单测。
 [target.'cfg(target_os = "android")'.dependencies]
-napi = { version = "2", default-features = false, features = ["napi4", "compat-mode"] }
+napi = { version = "3", default-features = false, features = ["napi4", "compat-mode"] }
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
-napi = { version = "2", features = ["dyn-symbols", "napi4"] }
+napi = { version = "3", features = ["dyn-symbols", "napi4", "compat-mode"] }
 
 [profile.release]
 opt-level = 3
