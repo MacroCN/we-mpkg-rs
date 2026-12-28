@@ -26,7 +26,7 @@ node test/run-tests.js     # 全绿，0 失败
 
 ## 4. 重打 assets 并提交（容易忘的一步）
 
-`nodejs-project.zip` 是**提交进仓库**的，Gradle / Android Studio 直接构建时打包的就是它；
+`android/app/src/main/assets/nodejs-project.zip` 是**提交进仓库**的，Gradle / Android Studio 直接构建时打包的就是它；
 忘了重打，别人用 IDE 构建出来的 APK 里还是旧 JS（CI 会自己 sync，所以发布产物是好的）。
 
 ```
@@ -54,7 +54,7 @@ tag 里带 `beta` 时一样会发 **预发布 Release**（`prerelease=true`）�
 
 ## 6. 发完自查
 
-- Release 工作流是否全绿（当前构建栈为 AGP 9.5.3 / Gradle 9.6.0 / Kotlin 2.4.21 / compileSdk 37.2）。
+- Release 工作流是否全绿（当前构建栈为 AGP 9.5.3 / Gradle 9.9.4 / Kotlin 2.4.21 / compileSdk 37.2）。
 - 下载 `we-mpkg-rs-android-arm64-<版本>.apk`、对应的 `.apk.sha256` 和 `we-mpkg-rs-sbom-<版本>.cdx.json`，确认附件齐全；
   拆 `assets/nodejs-project.zip` 看关键改动是否在里面
   （`python -c "import zipfile..."`，或直接看 zip 里对应文件的修改）。

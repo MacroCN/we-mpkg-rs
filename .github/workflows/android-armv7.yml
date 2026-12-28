@@ -243,7 +243,7 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v6
         with:
-          gradle-version: '9.6.0'
+          gradle-version: '9.9.4'
 
       # 只出 armeabi-v7a：-Pabis 是 build.gradle 里的注入点，默认仍是 arm64-v8a
       - name: Gradle assembleRelease (armv7)

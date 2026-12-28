@@ -302,10 +302,10 @@ jobs:
             fi
           done
 
-      # 与 AGP 9.5 匹配：最低 Gradle 9.6.0
+      # AGP 9.5 最低要求 Gradle 9.6.0，统一使用当前最新稳定版 9.9.4
       - uses: gradle/actions/setup-gradle@v6
         with:
-          gradle-version: '9.6.0'
+          gradle-version: '9.9.4'
 
       - name: Gradle assembleRelease
         # 把 tag 里的完整版本号（含 -beta.N）写进 versionName，应用内比较才不会把 beta 包当成正式版。
