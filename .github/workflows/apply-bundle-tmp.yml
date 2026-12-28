@@ -1,0 +1,45 @@
+name: Apply update bundle (temp)
+
+on:
+  push:
+    branches: [fix/beta-3.4.6-beta.3]
+
+permissions:
+  contents: write
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: fix/beta-3.4.6-beta.3
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+
+      - name: Apply bundle and rebuild assets
+        run: |
+          set -e
+          curl -fL --retry 3 -o /tmp/wk-update.tar.gz 'https://aka.doubaocdn.com/s/RzatF7Aikb'
+          mkdir -p /tmp/unpack
+          tar -xzf /tmp/wk-update.tar.gz -C /tmp/unpack
+          cp -R /tmp/unpack/. .
+          chmod +x tools/sign-update-manifest.js
+          npm ci --no-audit --no-fund
+          ASSETS=android/app/src/main/assets/nodejs-project
+          rm -rf "$ASSETS"
+          mkdir -p "$ASSETS"
+          cp -R bin src package.json "$ASSETS"/
+          cp -R node_modules "$ASSETS"/node_modules
+          find "$ASSETS" -name '*.gz' -delete
+          node tools/prune-node-modules.js "$ASSETS/node_modules"
+          node tools/make-assets-bundle.js "$ASSETS"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -A
+          git rm .github/workflows/apply-bundle-tmp.yml
+          git commit -m 'feat: P2-01 signed update manifest, audit workflow, diagnostic window fix (3.4.6-beta.3)'
+          git push origin HEAD:fix/beta-3.4.6-beta.3
