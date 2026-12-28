@@ -1,0 +1,37 @@
+name: zz-cleanup-3-5-0
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/zz-cleanup-3-5-0.yml
+
+permissions:
+  contents: write
+
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          ref: main
+      - name: Delete merged and stale branches
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for b in beta release/v3.5.0 feat/node-24-runtime feat/quality-tests-3.4.6-beta.4 fix/beta-3.4.6-beta.3 tmp/release-346b3 tmp/release-346b4; do
+            echo "== delete branch $b"
+            git push origin --delete "$b" || true
+          done
+      - name: Delete v3.4.6 beta releases and tags
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for n in 1 2 3 4 5 6; do
+            tag="v3.4.6-beta.$n"
+            echo "== clean $tag"
+            gh release delete "$tag" --yes --cleanup-tag -R MacroCN/we-mpkg-rs || true
+            git push origin ":refs/tags/$tag" || true
+          done
