@@ -52,79 +52,15 @@ const guard = require('./guard');
 const { json, readBody, withDeadline, intParam } = require('./http-util');
 const safeEqual = guard.safeEqual;
 
-function redactProxy(raw) {
-  if (!raw) return '';
-  return String(raw).split(';').map((entry) => {
-    const eq = entry.indexOf('=');
-    const prefix = eq > 0 && /^[a-z][a-z0-9+.-]*=$/i.test(entry.slice(0, eq + 1))
-      ? entry.slice(0, eq + 1)
-      : '';
-    const endpoint = entry.slice(prefix.length).trim();
-    try {
-      const url = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(endpoint) ? endpoint : `http://${endpoint}`);
-      return `${prefix}${url.host || '已配置'}`;
-    } catch {
-      return prefix ? `${prefix}已配置` : '已配置';
-    }
-  }).join(';');
-}
-
-/** 代理配置是否包含账号密码（界面只回显脱敏后的 host，保存时未编辑就保留原值） */
-function proxyHasAuth(raw) {
-  const v = String(raw || '').trim();
-  if (!v) return false;
-  try {
-    const url = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(v) ? v : `http://${v}`);
-    return !!(url.username || url.password);
-  } catch {
-    return false;
-  }
-}
-
-/**
- * 当前运行时的 assets buildId：
- *   - 安卓：NodeRunner 解包时把 `zip:<buildId>` 写在 files/.nodejs-stamp（与 nodejs-project 同级）；
- *   - 桌面/本地：读仓库里的 android/.../nodejs-build.json，方便诊断与测试。
- * 读不到就返回空串，不影响版本接口。
- */
-function readBuildId() {
-  const env = String(process.env.WE_MPKG_BUILD_ID || '').trim();
-  if (env) return env.slice(0, 128);
-  try {
-    const stamp = fs.readFileSync(path.resolve(__dirname, '..', '..', '.nodejs-stamp'), 'utf8').trim();
-    if (stamp.startsWith('zip:')) return stamp.slice(4).trim();
-  } catch { /* 桌面/测试环境没有戳文件 */ }
-  try {
-    const j = JSON.parse(fs.readFileSync(path.resolve(__dirname, '..', 'android', 'app', 'src', 'main', 'assets', 'nodejs-build.json'), 'utf8'));
-    return String(j.buildId || '').trim();
-  } catch { /* 清单缺失时返回空 */ }
-  return '';
-}
+const serverInfo = require('./server-info');
+const { redactProxy, proxyHasAuth } = serverInfo;
+const { outputFileByName, toolboxOutputDir, resolveStagedInput, removeStagedFile } = require('./server-files');
 
 /** 只暴露版本/引擎摘要，不返回本机路径、探测候选等内部细节 */
 function runtimeVersionInfo() {
-  let app = '';
-  try { app = String(require('../package.json').version || ''); } catch { /* ignore */ }
-  let rust = { enabled: false, engine: 'JS', mode: '', version: '' };
-  try {
-    const info = require('./rusttex').info();
-    rust = {
-      enabled: !!info.enabled,
-      engine: info.engine || (info.enabled ? 'Rust' : 'JS'),
-      mode: info.mode || '',
-      version: info.version || '',
-    };
-  } catch { /* ignore */ }
-  return {
-    ok: true,
-    app,
-    node: process.versions.node || '',
-    napi: process.versions.napi || '',
-    openssl: process.versions.openssl || '',
-    buildId: readBuildId(),
-    rust,
-  };
+  return serverInfo.runtimeVersionInfo();
 }
+
 
 // 回环判定统一走 guard，避免两处正则各写一份（原来 :51 带 $、:413 不带，::1 的扩展形式判断不一致）
 const isLoopbackAddress = guard.isLoopbackAddress;
@@ -458,28 +394,6 @@ function noUi(res) {
   });
 }
 
-/** 成品库工具箱：只允许输出目录里的 .mpkg / .zip 文件名（拒绝任何路径分隔符） */
-function outputFileByName(raw, { mpkgOnly = false } = {}) {
-  const rawName = String(raw == null ? '' : raw);
-  if (!rawName || rawName !== path.basename(rawName) || /[\\/\0]/.test(rawName) || rawName === '.' || rawName === '..') return null;
-  const lower = rawName.toLowerCase();
-  if (mpkgOnly ? !lower.endsWith('.mpkg') : (!lower.endsWith('.mpkg') && !lower.endsWith('.zip'))) return null;
-  const full = path.resolve(config.OUTPUT_DIR, rawName);
-  if (path.dirname(full) !== path.resolve(config.OUTPUT_DIR)) return null;
-  try {
-    if (!fs.statSync(full).isFile()) return null;
-  } catch { return null; }
-  return { name: rawName, full };
-}
-
-/** 工具箱的提取/解包产物统一写到成品目录 toolbox/ 下，纳入存储清理；不混进成品库列表。 */
-function toolboxOutputDir() {
-  const dir = path.join(config.OUTPUT_DIR, 'toolbox');
-  fs.mkdirSync(dir, { recursive: true });
-  return dir;
-}
-
-/** 工具箱的重活（解包/修复/重打包/导入）按顺序执行，避免两个大复制同时把手机 I/O 打满 */
 let toolboxChain = Promise.resolve();
 let toolboxActive = 0;
 function runToolboxTask(fn) {
@@ -493,26 +407,6 @@ function runToolboxTask(fn) {
   const p = toolboxChain.then(run, run);
   toolboxChain = p.catch(() => {});
   return p;
-}
-
-/** 系统文件选择器选中的文件先由安卓壳拷到 .cache/import，服务端只接受这个暂存目录里的文件 */
-function resolveStagedInput(rawPath, allowedExts) {
-  const raw = String(rawPath == null ? '' : rawPath).trim();
-  if (!raw) return null;
-  const stage = path.resolve(config.CACHE_DIR, 'import');
-  let realStage, realFile;
-  try { realStage = fs.realpathSync(stage); } catch { return null; }
-  try {
-    const norm = path.resolve(raw);
-    realFile = fs.realpathSync(norm);
-    // 允许暂存根目录或安卓壳为单次选择建的一层子目录（<stage>/<uuid>/<原文件名>）
-    if (realFile !== realStage && !realFile.startsWith(realStage + path.sep)) return null;
-    if (!fs.statSync(realFile).isFile()) return null;
-    if (path.relative(realStage, realFile).split(path.sep).length > 2) return null;
-  } catch { return null; }
-  const lower = realFile.toLowerCase();
-  if (allowedExts && !allowedExts.some((e) => lower.endsWith(e))) return null;
-  return realFile;
 }
 
 /** 校验并归一化转换任务参数（/api/jobs 与桌面 pkg 导入共用口径） */
@@ -545,16 +439,6 @@ function parsePackingOptions(body) {
   return out;
 }
 
-/** 删除暂存文件，并顺手移除安卓壳建的空子目录（不动暂存根目录） */
-async function removeStagedFile(staged) {
-  try { await fs.promises.unlink(staged); } catch { /* ignore */ }
-  let dir = path.dirname(staged);
-  const stage = path.resolve(config.CACHE_DIR, 'import');
-  while (dir !== stage && dir.startsWith(stage + path.sep)) {
-    try { await fs.promises.rmdir(dir); } catch { break; }
-    dir = path.dirname(dir);
-  }
-}
 
 /** 登录 / 换账号后重新取一次社区站登录态（旧 cookie 属于旧账号，必须作废） */
 function refreshWebLogin() {
