@@ -130,6 +130,7 @@ function isSending() {
 }
 
 function sendShareJson(res, code, obj) {
+  if (res.destroyed || res.writableEnded) return;
   const body = JSON.stringify(obj);
   res.writeHead(code, {
     'Content-Type': 'application/json; charset=utf-8',
@@ -152,20 +153,56 @@ function denyQueued(s, err) {
   }
 }
 
-function acquireSlot(s) {
+function acquireSlot(s, hooks) {
   if (s.stopping) return Promise.reject(httpError(503, '分享会话已结束'));
   if (s.activeStreams.size + (s.reservedSlots || 0) < MAX_STREAMS) {
     s.reservedSlots = (s.reservedSlots || 0) + 1;
     return Promise.resolve();
   }
+  const req = hooks && hooks.req;
+  const res = hooks && hooks.res;
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      const idx = s.slotQueue.findIndex((q) => q.timer === timer);
+    let timer = null;
+    let entry = null;
+    const cleanup = () => {
+      if (res) {
+        res.removeListener('close', onAbort);
+        res.removeListener('finish', onAbort);
+      }
+      if (req) req.removeListener('aborted', onAbort);
+    };
+    const onAbort = () => {
+      if (!entry) return;
+      const idx = s.slotQueue.indexOf(entry);
       if (idx >= 0) s.slotQueue.splice(idx, 1);
+      clearTimeout(timer);
+      cleanup();
+      reject(httpError(499, '客户端已断开'));
+    };
+    timer = setTimeout(() => {
+      if (!entry) return;
+      const idx = s.slotQueue.indexOf(entry);
+      if (idx >= 0) s.slotQueue.splice(idx, 1);
+      cleanup();
       reject(httpError(429, '发送端正在被其他设备下载，请稍后重试'));
     }, SLOT_WAIT_MS);
     if (timer.unref) timer.unref();
-    s.slotQueue.push({ resolve, reject, timer });
+    entry = {
+      timer,
+      abort: onAbort,
+      resolve: () => { cleanup(); resolve(); },
+      reject: (err) => { cleanup(); reject(err); },
+    };
+    s.slotQueue.push(entry);
+    if (res) {
+      res.once('close', onAbort);
+      res.once('finish', onAbort);
+      if (res.destroyed || res.writableEnded) return onAbort();
+    }
+    if (req) {
+      req.once('aborted', onAbort);
+      if (req.aborted) return onAbort();
+    }
   });
 }
 
@@ -461,10 +498,15 @@ function handleShareRequest(s, req, res) {
     let st;
     try { st = fs.statSync(file.full); } catch { return fail(404, '文件已被移除'); }
     if (!st.isFile()) return fail(404, '文件已被移除');
-    acquireSlot(s).then(() => {
+    if (res.destroyed || res.writableEnded) return;
+    acquireSlot(s, { req, res }).then(() => {
       if (s.stopping || senderSession !== s) {
         releaseSlot(s, true);
         return fail(503, '分享会话已结束');
+      }
+      if (res.destroyed || res.writableEnded) {
+        releaseSlot(s, true);
+        return;
       }
       const streamId = s.nextStreamId++;
       const ip = normalizeRemoteIp(req.socket && req.socket.remoteAddress);
@@ -501,6 +543,7 @@ function handleShareRequest(s, req, res) {
         release();
       }
     }).catch((e) => {
+      if (res.destroyed || res.writableEnded) return;
       const code = e && e.statusCode ? e.statusCode : 500;
       fail(code, e && e.message ? e.message : '发送端繁忙');
     });
@@ -2207,6 +2250,8 @@ module.exports = {
   listOutputFiles,
   resolveOutputFile,
   // 测试辅助
+  __acquireSlotForTest: acquireSlot,
+  __releaseSlotForTest: releaseSlot,
   __setReceiverTaskForTest: (t) => { receiverTask = t; },
   __runReceiveTaskForTest: (t) => runReceiveTask(t),
   __getSenderForTest: () => senderSession,

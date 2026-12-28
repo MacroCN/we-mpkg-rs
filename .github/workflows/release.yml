@@ -63,10 +63,14 @@ jobs:
       # 不加 --strict：tag 触发的 checkout 里 origin/main 不一定存在，缺远端信息只告警，
       # 「tag 是不是从对的线上打的」仍由本地 npm run check:release 负责，别让发版卡在这。
       - name: Check release discipline
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          tag="${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then tag="$INPUT_TAG"; else tag="$REF_NAME"; fi
           # 手动输入必须是真实存在且与 checkout 提交一致的 tag，不能靠当前分支工作树冒充
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
             if ! git rev-parse --verify --quiet "refs/tags/$tag" > /dev/null; then
               git fetch --depth=1 origin "refs/tags/$tag:refs/tags/$tag" || {
                 echo "::error::tag 不存在或无法获取: $tag"; exit 1;
@@ -79,15 +83,20 @@ jobs:
           node tools/check-release-tag.js "$tag" --strict-version
 
       - name: Resolve version
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_PUBLISH_BETA: ${{ inputs.publish_beta }}
         run: |
-          tag="${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then tag="$INPUT_TAG"; else tag="$REF_NAME"; fi
           echo "VERSION=${tag#v}" >> "$GITHUB_ENV"
           echo "TAG=$tag" >> "$GITHUB_ENV"
           case "$tag" in *beta*) echo "IS_BETA=1" >> "$GITHUB_ENV" ;; *) echo "IS_BETA=0" >> "$GITHUB_ENV" ;; esac
           # beta 一律发成预发布 Release：应用内「Beta 通道」靠 /releases 列表 + asset 直链做升级，
           # 没有 Release 就没有可下载的包。手动触发仍可用 publish_beta 关掉。
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            if [ "${{ inputs.publish_beta }}" = "true" ]; then echo "PUBLISH_BETA=true" >> "$GITHUB_ENV"; else echo "PUBLISH_BETA=false" >> "$GITHUB_ENV"; fi
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            if [ "$INPUT_PUBLISH_BETA" = "true" ]; then echo "PUBLISH_BETA=true" >> "$GITHUB_ENV"; else echo "PUBLISH_BETA=false" >> "$GITHUB_ENV"; fi
           else
             echo "PUBLISH_BETA=true" >> "$GITHUB_ENV"
           fi

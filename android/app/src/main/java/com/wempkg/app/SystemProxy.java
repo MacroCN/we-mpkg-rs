@@ -58,8 +58,9 @@ public final class SystemProxy {
 
                     @Override
                     public void onLost(Network n) {
-                        // 默认网络断了：先按「无系统代理」写，Node 那边直连会自己失败/重试
-                        sample(app, cm, null);
+                        // 切换网络时旧网络的 onLost 可能晚于新网络的回调到达；不能直接按「无代理」覆盖，
+                        // 重新采样当前活动网络，避免把刚连上的 VPN/系统代理状态清空。
+                        sample(app, cm, cm.getActiveNetwork());
                     }
                 });
             }

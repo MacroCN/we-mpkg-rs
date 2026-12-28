@@ -13,9 +13,14 @@ function outputFileByName(raw, { mpkgOnly = false } = {}) {
   const lower = rawName.toLowerCase();
   if (mpkgOnly ? !lower.endsWith('.mpkg') : (!lower.endsWith('.mpkg') && !lower.endsWith('.zip'))) return null;
   const full = path.resolve(config.OUTPUT_DIR, rawName);
-  if (path.dirname(full) !== path.resolve(config.OUTPUT_DIR)) return null;
+  const outDir = path.resolve(config.OUTPUT_DIR);
+  if (path.dirname(full) !== outDir) return null;
   try {
     if (!fs.statSync(full).isFile()) return null;
+    // 与 nearShare 的输出文件解析保持一致：真实路径也必须在输出目录内，防止软链指向外部文件
+    const realDir = fs.realpathSync(outDir);
+    const realFile = fs.realpathSync(full);
+    if (realFile !== realDir && !realFile.startsWith(realDir + path.sep)) return null;
   } catch { return null; }
   return { name: rawName, full };
 }

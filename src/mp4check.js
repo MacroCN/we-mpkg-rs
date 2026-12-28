@@ -86,6 +86,17 @@ async function readBoxAt(readAt, pos, fileSize) {
   return { type: h.type, size, header: h.header };
 }
 
+/** moof 是否带合法 mfhd（movie fragment header）子 box：过滤伪造的空壳 moof，避免绕过容器自检 */
+async function moofHasMfhd(readAt, box) {
+  const inner = box.size - box.header;
+  if (inner < 16) return false;
+  let head;
+  try { head = await readAt(box.pos + box.header, 16); } catch { return false; }
+  if (!head || head.length < 16) return false;
+  const h = boxHeader(head, 0, head.length);
+  return !h.error && h.type === 'mfhd' && h.size >= 16 && h.size <= inner;
+}
+
 /** 扫顶层 box：只读每个 box 的头，mdat 这种大块按 size 跳过，不读内容 */
 async function topBoxes(readAt, fileSize) {
   const boxes = [];
@@ -97,13 +108,15 @@ async function topBoxes(readAt, fileSize) {
     if (pos + b.size > fileSize) {
       return { boxes, error: `顶层 box ${b.type} 超出文件末尾（${pos}+${b.size}>${fileSize}）` };
     }
-    boxes.push({ type: b.type, pos, size: b.size, header: b.header });
+    const entry = { type: b.type, pos, size: b.size, header: b.header };
+    if (b.type === 'moof') entry.validMoof = await moofHasMfhd(readAt, entry);
+    boxes.push(entry);
     pos += b.size;
   }
   if (pos < fileSize) {
     // 分片 MP4 通常有大量 moof/mdat 对，超过 64 个顶层 box 是正常形态；
-    // 只要前 64 个里已经看到 moof，就交给 inspectFile 按分片文件跳过校验。
-    if (boxes.some((b) => b.type === 'moof')) return { boxes, error: '' };
+    // 只要前 64 个里已经看到带 mfhd 的合法 moof，就交给 inspectFile 按分片文件跳过校验。
+    if (boxes.some((b) => b.type === 'moof' && b.validMoof)) return { boxes, error: '' };
     return { boxes, error: `顶层 box 没有覆盖整个文件（剩 ${fileSize - pos} 字节）` };
   }
   return { boxes, error: '' };
@@ -380,7 +393,7 @@ async function inspectFile(readAt, fileSize) {
 
   // 分片 MP4（moof/trun）用 moof 描述样本，moov 里通常没有完整 stsz/stco。
   // 这类文件是合法的，不能按传统 MP4 的样本表去判死；直接跳过结构校验。
-  if (top.boxes.some((b) => b.type === 'moof')) {
+  if (top.boxes.some((b) => b.type === 'moof' && b.validMoof)) {
     res.ok = true;
     res.skipped = true;
     res.fragmented = true;
