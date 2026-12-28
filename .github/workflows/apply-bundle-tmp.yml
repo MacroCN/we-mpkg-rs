@@ -24,11 +24,17 @@ jobs:
 
       - name: Apply patch and rebuild assets
         run: |
-          set -euo pipefail
+          exec > >(tee /tmp/apply.log) 2>&1
+          set -Eeuo pipefail
+          trap 'rc=$?; msg=$(tail -c 1200 /tmp/apply.log | tr "\n" " " || true); echo "::error title=apply-step-failed::$msg"; exit $rc' ERR
+          echo '--- download patch ---'
           curl -fsSL --max-time 90 --retry 2 -o /tmp/wk-3463.patch 'https://aka.doubaocdn.com/s/SoNcA6UVet'
+          echo '--- git apply ---'
           git apply --whitespace=nowarn /tmp/wk-3463.patch
           chmod +x tools/sign-update-manifest.js
+          echo '--- npm ci ---'
           npm ci --no-audit --no-fund
+          echo '--- rebuild assets ---'
           ASSETS=android/app/src/main/assets/nodejs-project
           rm -rf "$ASSETS"
           mkdir -p "$ASSETS"
@@ -37,8 +43,10 @@ jobs:
           find "$ASSETS" -name '*.gz' -delete
           node tools/prune-node-modules.js "$ASSETS/node_modules"
           node tools/make-assets-bundle.js "$ASSETS"
+          echo '--- commit ---'
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git add android/app/src/main/assets src test/run-tests.js tools package.json package-lock.json release-notes .github/workflows/android-armv7.yml .github/workflows/release.yml .github/workflows/audit.yml android/app/src/main/java/com/wempkg/app/ui/SettingsScreen.kt
           git commit -m 'feat: P2-01 signed update manifest, audit workflow, diagnostic window fix (3.4.6-beta.3) [apply-bundle-3463]'
+          echo '--- push ---'
           git push origin HEAD:fix/beta-3.4.6-beta.3
