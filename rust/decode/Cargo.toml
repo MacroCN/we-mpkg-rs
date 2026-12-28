@@ -40,7 +40,7 @@ rustls-pemfile = "2"
 #   改成 DT_NEEDED libnode.so（build.rs 传 -lnode），由动态链接器在加载时直接解析 napi_*。
 # - 宿主编译（cargo test / 桌面）开 dyn-symbols：测试机上没有 libnode，也能链接并跑单测。
 [target.'cfg(target_os = "android")'.dependencies]
-napi = { version = "2", default-features = false, features = ["napi4", "compat-mode"] }
+napi = { version = "3", default-features = false, features = ["napi4", "compat-mode"] }
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 napi = { version = "2", features = ["dyn-symbols", "napi4"] }
