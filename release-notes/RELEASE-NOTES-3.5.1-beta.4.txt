@@ -1,0 +1,15 @@
+we-mpkg-rs 3.5.1-beta.4
+
+本测试版在 3.5.1-beta.3 基础上补齐复核确认的播放流收尾一致性与平台兼容细节，不包含依赖升级；内嵌 Node.js 运行时保持 24.24.0。
+
+## 修复内容
+
+- 视频播放：抽离统一的流结束收尾逻辑，供原始分块流与本地整文件流（faststart 副本、音频 m4a）共用。本地流播完或断开后，同样会消费播放期间挂起的 `refreshPending`（按新 manifest 重新核对缓存）并在缓存不完整时调度后台补齐，不再让待刷新状态一直悬挂。
+- 安卓：系统代理 `onLost` 中对 `getActiveNetwork()` 的调用增加异常兜底，避免个别 OEM 抛异常打断回调线程。
+- 测试：Windows 下创建文件软链可能因权限返回 `EPERM`，路径边界测试在该平台跳过软链子断言，保留 Linux CI 覆盖；补充验证本地流结束后会消费待刷新 manifest 并触发重新核对调度。
+
+## 验证与说明
+
+- 本地 `npm run typecheck` 通过，全量自动化测试 473 通过 / 0 失败 / 1 跳过。
+- 已重打 `android/app/src/main/assets/nodejs-project.zip` 与 `nodejs-build.json`；PR 的 CI 与 JVM 单测 + Debug/Release APK 编译通过后发布。
+- 本版为 beta 预发布，仅提供 arm64-v8a APK；覆盖安装后请重点检查 faststart 本地播放/拖动、音频降级播放、播放期间作者更新后的缓存刷新，以及系统代理切换。
