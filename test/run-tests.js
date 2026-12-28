@@ -12277,6 +12277,27 @@ test('saveToken replace：换账号不继承旧账号名', () => {
       const frozenLog = logs.join('\n');
       assert.ok(/吞吐：8 MB/.test(frozenLog), `应正常输出冻结后的吞吐窗口：${frozenLog}`);
       assert.ok(frozenLog.includes('已扣除系统冻结'), `吞吐行应标注已扣除系统冻结：${frozenLog}`);
+
+      // 空闲时间不能污染下一窗口：结算后空置 30s 再取第一块，下一窗口墙钟只能从
+      // 第一块 noteDecode 开始算（beta.2 诊断里把空闲与并发任务混进 34.2s 的根因）
+      const origNow = clock.nowMs;
+      let fakeNow = 1000000;
+      try {
+        clock.nowMs = () => fakeNow;
+        freeze.__reset();
+        cf.flushDecodeStats('空闲窗口清理');
+        logs.length = 0;
+        fakeNow += 30000;
+        cf.__noteDecode(8 * 1024 * 1024, 50, { aes: 50 });
+        fakeNow += 1000;
+        cf.flushDecodeStats('空闲窗口测试');
+        const idleLog = logs.join('\n');
+        assert.ok(idleLog.includes('窗口结束触发：空闲窗口测试；进程级统计'), `窗口标题要标明触发方与进程级口径：${idleLog}`);
+        assert.match(idleLog, /吞吐：8 MB \/ 1\.0 s = 8\.0 MB\/s/, `空闲 30s 不能计入下一窗口：${idleLog}`);
+        assert.ok(!idleLog.includes('31.0 s'), `不能把结算后的空闲算进墙钟：${idleLog}`);
+      } finally {
+        clock.nowMs = origNow;
+      }
     } finally {
       console.log = oldLog;
       freeze.__reset();
@@ -12342,6 +12363,107 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     const rel = fs.readFileSync(path.join(__dirname, '..', '.github', 'workflows', 'release.yml'), 'utf8');
     assert.ok(rel.includes('we-mpkg-rs-nodejs-build-${VERSION}.json'), '构建时复制 nodejs-build.json 到 dist');
     assert.ok((rel.match(/we-mpkg-rs-nodejs-build-\*\.json/g) || []).length >= 2, 'Actions artifact 与 Release 附件都要包含构建清单');
+  });
+
+  await testAsync('P2-01 更新检查：签名清单通过才下发 sha256，失败/缺失关闭自动下载，无更新不请求', async () => {
+    const crypto = require('crypto');
+    const net = require('../src/net');
+    const u = require('../src/update');
+    const um = require('../src/update-manifest');
+    const { publicKey, privateKey } = crypto.generateKeyPairSync('rsa', {
+      modulusLength: 2048,
+      publicKeyEncoding: { type: 'spki', format: 'pem' },
+      privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+    });
+    const version = '3.4.6-beta.3';
+    const abi = 'arm64';
+    const apk = `we-mpkg-rs-android-arm64-${version}.apk`;
+    const sha = 'e'.repeat(64);
+    const size = 32 * 1024 * 1024;
+    const payload = um.payloadString({ version, abi, apk, sha256: sha, size });
+    const wrapped = um.wrapManifest(payload, um.signPayload(payload, privateKey));
+    const FEED = `<?xml version="1.0" encoding="utf-8"?><feed xmlns="http://www.w3.org/2005/Atom">
+      <entry><id>tag:github.com,2008:Repository/${u.REPO_ID}/v${version}</id><link rel="alternate" href="https://github.com/MacroCN/we-mpkg-rs/releases/tag/v${version}"/><updated>2026-12-28T00:00:00Z</updated><content type="html">beta notes</content></entry>
+    </feed>`;
+    const origGet = net.getText;
+    const origReq = net.request;
+    const origPub = um.UPDATE_MANIFEST_PUBLIC_KEY;
+    let manifestBody = wrapped;
+    let manifestCalls = 0;
+    try {
+      u.__setAbiForTest(abi);
+      um.UPDATE_MANIFEST_PUBLIC_KEY = publicKey;
+      net.getText = async (urlStr) => {
+        const s = String(urlStr);
+        if (s.includes('releases.atom')) return FEED;
+        if (s.includes('update-manifest-')) { manifestCalls++; return manifestBody; }
+        throw new Error('unexpected GET ' + s.slice(0, 100));
+      };
+      net.request = async () => ({
+        status: 200,
+        headers: { 'content-type': 'application/vnd.android.package-archive', 'content-length': String(size) },
+      });
+
+      // 直连返回合法签名清单：sha256/大小以清单为准，允许自动下载
+      u.clearCache();
+      manifestCalls = 0;
+      const r = await u.check({ channel: 'beta', force: true, current: '3.4.6-beta.2' });
+      assert.strictEqual(r.hasUpdate, true);
+      assert.strictEqual(r.apkUnverified, false, '验签通过后不应拦截自动下载');
+      assert.strictEqual(r.release.assets.manifestVerified, true);
+      assert.strictEqual(r.release.assets.apk.sha256, sha, '应以签名清单的 sha256 覆盖 API digest/空值');
+      assert.strictEqual(r.release.assets.apk.size, size, '应以签名清单的 size 覆盖大小');
+      assert.strictEqual(manifestCalls, 1, '正常检查只需请求一次直连清单');
+      assert.strictEqual(r.release.assets.manifest.keyId, um.MANIFEST_KEY_ID);
+
+      // 已是该版本：不请求签名清单（避免增加「已最新」延迟）
+      u.clearCache();
+      manifestCalls = 0;
+      const same = await u.check({ channel: 'beta', force: true, current: version });
+      assert.strictEqual(same.hasUpdate, false);
+      assert.strictEqual(manifestCalls, 0, '无更新时不应请求清单');
+      assert.strictEqual(same.apkUnverified, false, '无更新时不该弹校验失败提示');
+
+      // 清单被篡改（签名不匹配）或缺失：清空 sha256 并 apkUnverified=true，强制走发布页
+      const tamperedOuter = (() => { const o = JSON.parse(wrapped); o.schema = 2; return JSON.stringify(o); })();
+      for (const badBody of [tamperedOuter, '<html>404</html>']) {
+        u.clearCache();
+        manifestBody = badBody;
+        const bad = await u.check({ channel: 'beta', force: true, current: '3.4.6-beta.2' });
+        assert.strictEqual(bad.hasUpdate, true, '附件清单失败不能吞掉版本更新提示');
+        assert.strictEqual(bad.apkUnverified, true, '清单验签失败必须关闭自动下载');
+        assert.strictEqual(bad.release.assets.manifestVerified, false);
+        assert.strictEqual(bad.release.assets.apk.sha256, '', '验签失败必须清空 sha256');
+        assert.ok(bad.release.assets.manifest && bad.release.assets.manifest.error, '要留下失败原因');
+      }
+
+      // fetchVerifiedUpdateManifest：直连内容被篡改时会被拒，但合法镜像（内容同样通过验签）仍可用；
+      // 若所有候选都回坏内容，则必须 fail-closed 抛错
+      const badOuter = tamperedOuter;
+      net.getText = async (urlStr) => {
+        const s = String(urlStr);
+        if (s.startsWith('https://github.com/')) return badOuter;
+        if (s.includes('update-manifest-')) return wrapped;
+        throw new Error('unexpected ' + s);
+      };
+      const viaMirror = await u.fetchVerifiedUpdateManifest({
+        tag: 'v' + version, version, abi, apkName: apk, publicKeyPem: publicKey,
+      });
+      assert.strictEqual(viaMirror.sha256, sha, '直连坏清单被拒后，验签通过的镜像清单仍可用');
+      net.getText = async (urlStr) => {
+        if (String(urlStr).includes('update-manifest-')) return badOuter;
+        throw new Error('unexpected ' + urlStr);
+      };
+      await assert.rejects(() => u.fetchVerifiedUpdateManifest({
+        tag: 'v' + version, version, abi, apkName: apk, publicKeyPem: publicKey,
+      }), /校验失败|不可用|不可达/, '所有候选都回坏清单时必须失败');
+    } finally {
+      net.getText = origGet;
+      net.request = origReq;
+      um.UPDATE_MANIFEST_PUBLIC_KEY = origPub;
+      u.__setAbiForTest(null);
+      u.clearCache();
+    }
   });
 
   console.log(`\n结果: ${passed} 通过 / ${failed} 失败${skipped ? ` / ${skipped} 跳过` : ''}`);
@@ -12687,6 +12809,133 @@ test('更新包带 sha256：CI 产出旁路文件、服务端透传、客户端�
   assert.match(st, /UpdateDownloader\.start\([^)]*apkSha\)/, '下载要带上 sha256');
 });
 
+test('P2-01 更新清单：签名/验签、字段绑定与内置发布公钥', () => {
+  const crypto = require('crypto');
+  const um = require('../src/update-manifest');
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('rsa', {
+    modulusLength: 2048,
+    publicKeyEncoding: { type: 'spki', format: 'pem' },
+    privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+  });
+  const version = '3.4.6-beta.3';
+  const abi = 'arm64';
+  const apk = `we-mpkg-rs-android-arm64-${version}.apk`;
+  const sha = 'c'.repeat(64);
+  const size = 32 * 1024 * 1024;
+  assert.strictEqual(um.manifestName('arm64', 'v' + version), `we-mpkg-rs-update-manifest-arm64-${version}.json`);
+  assert.throws(() => um.manifestName('../x', version), /ABI/);
+  assert.throws(() => um.manifestName('arm64', '../3.4.6'), /版本号/);
+  const url = um.manifestUrl('v' + version, abi, version);
+  assert.ok(url.endsWith(`/releases/download/v${version}/we-mpkg-rs-update-manifest-arm64-${version}.json`));
+
+  const payload = um.payloadString({ version, abi, apk, sha256: sha, size });
+  assert.deepStrictEqual(Object.keys(JSON.parse(payload)), ['schema', 'version', 'abi', 'apk', 'sha256', 'size'], 'payload 键序必须固定');
+  assert.throws(() => um.payloadString({ version, abi, apk: 'evil.apk', sha256: sha, size }), /APK 文件名/);
+  assert.throws(() => um.payloadString({ version, abi, apk, sha256: 'bad', size }), /sha256/);
+  // 内置公钥必须是发布用的 RSA-4096（与 v3.4.6-beta.2 APK 发布证书一致）
+  const builtin = crypto.createPublicKey(um.UPDATE_MANIFEST_PUBLIC_KEY);
+  assert.strictEqual(builtin.asymmetricKeyType, 'rsa');
+  assert.strictEqual(builtin.asymmetricKeyDetails.modulusLength, 4096);
+  assert.ok(um.UPDATE_MANIFEST_PUBLIC_KEY.includes('MIICIjANBgkqhkiG9w0BAQEFAAOCAg8A'));
+
+  const sig = um.signPayload(payload, privateKey);
+  const wrapped = um.wrapManifest(payload, sig);
+  const ok = um.verifyManifest(wrapped, { version, abi, apk }, publicKey);
+  assert.ok(ok && ok.sha256 === sha && ok.size === size, '合法清单必须验签通过');
+  // 任何字段/结构/签名改动都必须 fail-closed
+  const tamperedPayload = um.payloadString({ version, abi, apk, sha256: 'd'.repeat(64), size });
+  assert.strictEqual(um.verifyManifest(um.wrapManifest(tamperedPayload, sig), { version, abi, apk }, publicKey), null,
+    '替换 payload 必须验签失败');
+  assert.strictEqual(um.verifyManifest(um.wrapManifest(payload, sig.slice(0, -4) + 'AAAA'), { version, abi, apk }, publicKey), null,
+    '篡改签名必须失败');
+  const other = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+  assert.strictEqual(um.verifyManifest(um.wrapManifest(payload, um.signPayload(payload, other.privateKey)), { version, abi, apk }, publicKey), null,
+    '非发布密钥签名必须失败');
+  assert.strictEqual(um.verifyManifest(wrapped, { version: '3.4.6-beta.4', abi, apk }, publicKey), null, '版本不匹配必须失败');
+  assert.strictEqual(um.verifyManifest(wrapped, { version, abi: 'armv7', apk }, publicKey), null, 'ABI 不匹配必须失败');
+  assert.strictEqual(um.verifyManifest(wrapped, { version, abi, apk: 'other.apk' }, publicKey), null, 'APK 名不匹配必须失败');
+  for (const badOuter of [
+    { ...JSON.parse(wrapped), schema: 2 },
+    { ...JSON.parse(wrapped), algorithm: 'none' },
+    { ...JSON.parse(wrapped), keyId: 'other' },
+    { ...JSON.parse(wrapped), signature: '' },
+  ]) {
+    assert.strictEqual(um.verifyManifest(JSON.stringify(badOuter), { version, abi, apk }, publicKey), null, `坏外层必须拒绝：${JSON.stringify(badOuter).slice(0, 80)}`);
+  }
+  assert.strictEqual(um.verifyManifest('not json', { version, abi, apk }, publicKey), null);
+  assert.strictEqual(um.verifyManifest('', { version, abi, apk }, publicKey), null);
+
+  // 发布流水线：两条 workflow 都要生成并上传签名清单
+  const root = path.join(__dirname, '..');
+  const releaseYml = fs.readFileSync(path.join(root, '.github/workflows/release.yml'), 'utf8');
+  const armv7Yml = fs.readFileSync(path.join(root, '.github/workflows/android-armv7.yml'), 'utf8');
+  assert.ok(releaseYml.includes('tools/sign-update-manifest.js') && releaseYml.includes('--abi arm64') && releaseYml.includes('we-mpkg-rs-update-manifest-*.json'),
+    'release.yml 要生成并上传 arm64 签名清单');
+  assert.ok(armv7Yml.includes('tools/sign-update-manifest.js') && armv7Yml.includes('--abi armv7') && armv7Yml.includes('we-mpkg-rs-update-manifest-armv7-*.json'),
+    'android-armv7.yml 要生成并上传 armv7 签名清单');
+  assert.ok(fs.existsSync(path.join(root, 'tools/UpdateManifestSigner.java')), '发布端 Java 签名器要在仓库里');
+});
+
+const hasJavaSignTools = (() => {
+  const { spawnSync } = require('child_process');
+  return ['java', 'keytool', 'openssl'].every((bin) => {
+    try { return spawnSync(bin, ['-version'], { encoding: 'utf8', timeout: 10000 }).status !== null; } catch { return false; }
+  });
+})();
+if (!hasJavaSignTools) {
+  skipped++;
+  console.log('  - 跳过「P2-01 发布端签名工具」：本机缺 java/keytool/openssl');
+} else {
+  test('P2-01 发布端签名工具：keystore 签出清单可被公钥验签，公钥不匹配时拒绝产出', () => {
+    const { spawnSync } = require('child_process');
+    const um = require('../src/update-manifest');
+    const root = path.join(__dirname, '..');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wempkg-sign-'));
+    try {
+      const ks = path.join(dir, 'release.p12');
+      const cert = path.join(dir, 'cert.pem');
+      const pub = path.join(dir, 'pub.pem');
+      const apk = path.join(dir, `we-mpkg-rs-android-arm64-9.9.9.apk`);
+      const out = path.join(dir, 'manifest.json');
+      fs.writeFileSync(apk, Buffer.alloc(4096, 7));
+      const run = (bin, args, env) => spawnSync(bin, args, { cwd: root, encoding: 'utf8', env: { ...process.env, ...(env || {}) } });
+      let r = run('keytool', ['-genkeypair', '-alias', 'release', '-keyalg', 'RSA', '-keysize', '2048', '-validity', '2',
+        '-dname', 'CN=test', '-keystore', ks, '-storetype', 'PKCS12', '-storepass', 'pass1234', '-keypass', 'pass1234', '-noprompt']);
+      assert.strictEqual(r.status, 0, r.stderr || r.stdout);
+      r = run('keytool', ['-exportcert', '-rfc', '-alias', 'release', '-keystore', ks, '-storepass', 'pass1234', '-file', cert]);
+      assert.strictEqual(r.status, 0, r.stderr || r.stdout);
+      r = run('openssl', ['x509', '-in', cert, '-pubkey', '-noout'], {});
+      assert.strictEqual(r.status, 0, r.stderr || r.stdout);
+      fs.writeFileSync(pub, r.stdout);
+      const env = {
+        ANDROID_KEYSTORE_PATH: ks,
+        ANDROID_KEYSTORE_PASSWORD: 'pass1234',
+        ANDROID_KEY_PASSWORD: 'pass1234',
+        ANDROID_KEY_ALIAS: 'release',
+        UPDATE_MANIFEST_PUBLIC_KEY_PATH: pub,
+      };
+      r = run(process.execPath, ['tools/sign-update-manifest.js', '--version', '9.9.9', '--abi', 'arm64', '--apk', apk, '--out', out], env);
+      assert.strictEqual(r.status, 0, r.stderr || r.stdout);
+      const text = fs.readFileSync(out, 'utf8');
+      const parsed = um.verifyManifest(text, { version: '9.9.9', abi: 'arm64', apk: path.basename(apk) }, fs.readFileSync(pub, 'utf8'));
+      assert.ok(parsed, '签出的清单必须能通过对应公钥验签');
+      assert.match(parsed.sha256, /^[0-9a-f]{64}$/);
+      assert.strictEqual(parsed.size, 4096);
+      assert.strictEqual(um.verifyManifest(text, { version: '9.9.9', abi: 'arm64', apk: path.basename(apk) }), null,
+        '临时测试密钥签的清单不能被内置发布公钥接受');
+      // 不指定测试公钥时，工具用内置发布公钥自验：临时密钥不匹配必须拒绝产出
+      const out2 = path.join(dir, 'manifest2.json');
+      const envNoPub = { ...env };
+      delete envNoPub.UPDATE_MANIFEST_PUBLIC_KEY_PATH;
+      r = run(process.execPath, ['tools/sign-update-manifest.js', '--version', '9.9.9', '--abi', 'arm64', '--apk', apk, '--out', out2], envNoPub);
+      assert.notStrictEqual(r.status, 0, '发布密钥与内置公钥不匹配时必须拒绝出清单');
+      assert.ok(!fs.existsSync(out2), '失败时不能留下半成品清单');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}
+
 test('更新包下载：节点持续过慢会自动换下一台，全部失败还能回退到最快慢节点', () => {
   const dl = fs.readFileSync(path.join(__dirname, '..', 'android/app/src/main/java/com/wempkg/app/ui/UpdateDownloader.kt'), 'utf8');
   assert.match(dl, /SLOW_SAMPLE_MS\s*=/, '要有慢速采样窗口');
@@ -12725,6 +12974,12 @@ test('阶段0安全基线：明文流量仅放行本机回环，依赖门禁、S
   assert.ok(ci.includes('npm audit --omit=dev --audit-level=high'), 'npm audit 高危/严重必须阻断');
   assert.ok(ci.includes('cargo audit --file rust/tex-cli/Cargo.lock') && ci.includes('cargo audit --file rust/decode/Cargo.lock'),
     '两个 Rust 锁文件都要做 cargo audit');
+  const auditWf = read('.github/workflows/audit.yml');
+  assert.ok(auditWf.includes('schedule:') && /cron:\s*['"][^'"]+['"]/.test(auditWf) && auditWf.includes('workflow_dispatch:'),
+    '依赖审计要有每周定时触发和手动触发');
+  assert.ok(auditWf.includes('npm audit --omit=dev --audit-level=high'), '定时巡检也要拦 npm 生产依赖高危/严重');
+  assert.ok(auditWf.includes('cargo audit --file rust/tex-cli/Cargo.lock') && auditWf.includes('cargo audit --file rust/decode/Cargo.lock'),
+    '定时巡检要覆盖两个 Rust 锁文件');
   assert.ok(fs.existsSync(path.join(root, '.github/dependabot.yml')), '要有 Dependabot 依赖升级配置');
   const dependabot = read('.github/dependabot.yml');
   for (const eco of ['npm', 'cargo', 'gradle', 'github-actions']) assert.ok(dependabot.includes(`package-ecosystem: ${eco}`), `Dependabot 要覆盖 ${eco}`);
@@ -12751,7 +13006,11 @@ test('本机服务身份与下载登录锁：Android/Node 两侧都走 challenge
   assert.ok(act.includes('PING_OCCUPIED'), '端口被其它进程占用要有显式分支');
   assert.ok(server.includes("require('./ping-auth').proof"), 'Node /api/ping 必须返回 HMAC proof');
   assert.ok(pack.includes('acquireLoginLock') && pack.includes('releaseLoginLock'), '下载中心建连必须复用 webcookie 登录锁');
-  assert.ok(update.includes('if (!sha256)') && /apk\.sha256/.test(update), '无可信 sha 时不能降级到只校验长度');
+  assert.ok(update.includes("require('./update-manifest')") && update.includes('fetchVerifiedUpdateManifest'),
+    '更新检查必须接入签名更新清单验签');
+  assert.ok(update.includes('manifestVerified') && update.includes('apkUnverified: !!(hasUpdate'),
+    '未通过签名清单校验时必须标记 apkUnverified，禁止自动下载');
+  assert.ok(!update.includes('fetchSidecarSha'), '不能再把 .apk.sha256 旁路文件当更新信任来源');
 });
 
 test('任务级保活：只在下载/打包/检测活跃时持前台服务与唤醒锁，空闲释放', () => {

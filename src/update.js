@@ -6,6 +6,7 @@
  */
 const net = require('./net');
 const configMod = require('./config');
+const updateManifest = require('./update-manifest');
 
 const OWNER = 'MacroCN';
 const REPO = 'we-mpkg-rs';
@@ -87,9 +88,14 @@ function githubCheckCandidates(url) {
  *   we-mpkg-rs-android-arm64-<v>.apk / we-mpkg-rs-android-armv7-<v>.apk
  * 3.2.6 之前那种不分 ABI 的 we-mpkg-rs-android-<v>.apk 已经不再发布，也不再兜底。
  */
-const ABI = process.platform === 'android'
+let ABI = process.platform === 'android'
   ? (process.arch === 'arm' ? 'armv7' : 'arm64')
   : null;
+
+/** 仅测试用：在非 Android 宿主上模拟不同 ABI（恢复时传 null） */
+function __setAbiForTest(abi) {
+  ABI = abi || null;
+}
 const TAG_ARMV7 = /-armv7$/i;
 // ARMv7 兜底包最小编译产物在 35MB 以上；比这还小说明拿到的不是 APK（比如 404 页面 / 占位文件）
 const MIN_APK_BYTES = 20 * 1024 * 1024;
@@ -349,38 +355,31 @@ async function resolveApk(assets) {
     if (!hit) continue;
     // 体积已知时才做「像不像 APK」的检查；未知（HEAD 给 0、也没有 content-range）按可达处理
     if (hit.size && hit.size < MIN_APK_BYTES) continue;
-    // 猜出来的链接没有 API 的 digest，只能去捡同目录的 .apk.sha256 旁路文件；
-    // 捡不到就不能把“镜像 + 长度校验”当成可信更新：镜像可以同时改包和长度。
-    // 这里返回 verified=false，让上层尝试 API digest；API 也不可用时客户端只给发布页，
-    // 不再降级到“只校验字节数”的自动下载。
-    const sha256 = await fetchSidecarSha(a.url);
     const urls = [hit.url, ...candidates.filter((u) => u !== hit.url)];
-    if (!sha256) {
-      return { ...assets, apk: { ...a, url: a.url, urls, sha256: '' }, verified: false, verifiedSize: hit.size || null };
-    }
+    // 旁路 .sha256 只用于人工核对，不作为更新信任来源；真正的 sha256/大小来自
+    // 随后签名更新清单校验（P2-01），在 check() 里覆盖到 apk 上。
     // url 仍保留 GitHub 直链：老客户端不认识 urls，不能被强行带到可能失效的加速节点
-    return { ...assets, apk: { ...a, url: a.url, urls, sha256 }, verified: true, verifiedSize: hit.size || null };
+    return { ...assets, reachable: true, apk: { ...a, url: a.url, urls, sha256: '' }, verifiedSize: hit.size || null };
   }
   // 一个候选都没探通：链接大概率是 404，标记出来，界面别把它当成可点的安装包
-  return { ...assets, verified: false };
+  return { ...assets, reachable: false };
 }
 
-/** 取 <apk>.sha256（CI 侧生成，内容是 "<hex>" 或 "<hex>  <文件名>"），失败返回空串 */
-async function fetchSidecarSha(apkUrl) {
-  // 校验值必须和 APK 的下载通道解耦：如果 APK 走了加速节点，旁路 sha256 又走同一个
-  // 节点，恶意/被污染的节点可以同时改包和改校验值，等于没校验。
-  // 这里只从 github.com 直链取；直链不可达时返回空串，上层会关闭自动下载（只给发布页），
-  // 不再把镜像提供的 sha256 或“只校验字节数”当成官方校验。
-  try {
-    const body = await net.getText(`${apkUrl}.sha256`, {
-      timeout: 3000,
-      cookie: false,
-      retries: 0,
-    });
-    return normSha(String(body || '').split(/\s+/)[0]);
-  } catch {
-    return '';
-  }
+async function fetchVerifiedUpdateManifest({ tag, version, abi, apkName, manifestUrl: customUrl, publicKeyPem } = {}) {
+  const target = customUrl || updateManifest.manifestUrl(tag, abi, version);
+  const expected = { version, abi, apk: apkName };
+  const pub = publicKeyPem || updateManifest.UPDATE_MANIFEST_PUBLIC_KEY;
+  const validate = (text) => !!updateManifest.verifyManifest(text, expected, pub);
+  const body = await getGithubTextPreferDirect(
+    target,
+    { timeout: 8000, cookie: false },
+    validate,
+    githubCandidates,
+    400,
+  );
+  const parsed = updateManifest.verifyManifest(body, expected, pub);
+  if (!parsed) throw new Error('更新包签名清单校验失败');
+  return parsed;
 }
 
 /** 网络抖动很常见（尤其手机挂着本地代理时），一次 CONNECT 超时不该直接判定「检查失败」 */
@@ -790,17 +789,76 @@ async function check({ force = false, channel = 'stable', current: clientVersion
   // 避免把另一个 ABI 的包（或 404 链接）推给用户
   if (release && release.assets) {
     release = { ...release, assets: await resolveApk(release.assets) };
-    // 猜出来的直链没探通时，用 API 拉一次真实附件清单（带 digest）兜底。
+    // 猜出来的直链没探通时，用 API 拉一次真实附件清单兜底。
     // API 有匿名限流，只在探测失败时用一次，不放在常规路径上。
-    if (release.assets && release.assets.verified === false) {
+    if (release.assets && release.assets.reachable === false) {
       try {
         const apiRel = ch === 'stable' ? await fetchStable() : await fetchBeta();
         if (apiRel && compare(apiRel.version, release.version) === 0 && apiRel.assets && apiRel.assets.apk) {
           release = apiRel;
         }
       } catch {
-        // 限流/断网就保持猜出来的链接，下面 hasUpdate 不再依赖 verified
+        // 限流/断网就保持猜出来的链接，下面 hasUpdate 不再依赖 reachable
       }
+    }
+  }
+
+  const hasUpdate = !!(release && isNewer(release.version, current, ch));
+
+  // P2-01：只有签名清单验签通过、且版本/ABI/APK 文件名/大小/sha256 都对得上，
+  // 才把 sha256 交给客户端自动下载；否则清空 sha256 并标记 apkUnverified，
+  // 界面只保留「去发布页」入口。API digest、.sha256 旁路和加速节点内容都不作为信任来源。
+  let manifestVerified = false;
+  let manifestError = '';
+  if (hasUpdate && release && release.assets && release.assets.apk) {
+    let trusted = null;
+    if (ABI) {
+      try {
+        trusted = await fetchVerifiedUpdateManifest({
+          tag: release.tag,
+          version: release.version,
+          abi: ABI,
+          apkName: release.assets.apk.name,
+        });
+        if (trusted.size < MIN_APK_BYTES) {
+          trusted = null;
+          manifestError = '签名更新清单里的 APK 体积异常';
+        }
+      } catch (e) {
+        manifestError = (e && e.message) ? e.message : '未取得签名更新清单';
+      }
+    } else {
+      manifestError = '当前平台没有可验证的 Android ABI';
+    }
+    if (trusted) {
+      manifestVerified = true;
+      release = {
+        ...release,
+        assets: {
+          ...release.assets,
+          verified: true,
+          reachable: release.assets.reachable !== false,
+          manifestVerified: true,
+          manifest: { keyId: updateManifest.MANIFEST_KEY_ID, version: trusted.version, abi: trusted.abi },
+          apk: {
+            ...release.assets.apk,
+            size: trusted.size,
+            sha256: trusted.sha256,
+            verified: true,
+          },
+        },
+      };
+    } else {
+      release = {
+        ...release,
+        assets: {
+          ...release.assets,
+          verified: false,
+          manifestVerified: false,
+          manifest: { verified: false, error: manifestError },
+          apk: { ...release.assets.apk, sha256: '', verified: false },
+        },
+      };
     }
   }
 
@@ -811,12 +869,13 @@ async function check({ force = false, channel = 'stable', current: clientVersion
     stableLatest,
     betaLatest,
     // 版本号说了算：附件探测只是给下载按钮用的，不能因为一次 HEAD 失败就把「有新版本」吞掉
-    hasUpdate: !!(release && isNewer(release.version, current, ch)),
-    // 附件直链没探通（可能 404）或没有可信 sha256 时给客户端一个提示位，仍然允许用户走「下载页」手工装。
-    // 没有 sha 不允许进入自动下载：镜像可以同时改 APK 和长度，长度校验不能当完整性校验。
-    apkUnverified: !!(release && release.assets && (
-      release.assets.verified === false
-      || (release.assets.apk && !release.assets.apk.sha256)
+    hasUpdate,
+    // 没有通过签名更新清单校验时关闭自动下载，只允许用户走「下载页」手工装。
+    apkUnverified: !!(hasUpdate && release && release.assets && (
+      !manifestVerified
+      || !release.assets.apk
+      || !release.assets.apk.sha256
+      || release.assets.reachable === false
     )),
     release,
     platform: process.platform,
@@ -828,4 +887,4 @@ async function check({ force = false, channel = 'stable', current: clientVersion
   return data;
 }
 
-module.exports = { check, currentVersion, compare, isNewer, isAppTag, parseStableHtml, parseFeedEntries, pickAssets, normSha, githubCandidates, githubCheckCandidates, mirrorUrl, clearCache, probeApk, getGithubTextPreferDirect, REPO_ID };
+module.exports = { check, __setAbiForTest, currentVersion, compare, isNewer, isAppTag, parseStableHtml, parseFeedEntries, pickAssets, normSha, githubCandidates, githubCheckCandidates, mirrorUrl, clearCache, probeApk, getGithubTextPreferDirect, fetchVerifiedUpdateManifest, REPO_ID };
