@@ -38,6 +38,7 @@
  */
 const fs = require('fs');
 const path = require('path');
+const zlib = require('zlib');
 const videoUtil = require('./video');
 const { walkFiles } = require('./fsutil');
 
@@ -1059,10 +1060,173 @@ function convertTexDir(dir, opts = {}) {
   return { stats, warnings, outcomes, scale };
 }
 
+
+// ---------- TEX -> 独立图片/视频文件（工具箱导出用） ----------
+const PNG_CRC_TABLE = (() => {
+  const t = new Int32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    t[n] = c;
+  }
+  return t;
+})();
+
+function pngCrc32(buf) {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) c = (c >>> 8) ^ PNG_CRC_TABLE[(c ^ buf[i]) & 0xff];
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function pngChunk(type, data) {
+  const head = Buffer.alloc(8);
+  head.writeUInt32BE(data.length, 0);
+  head.write(type, 4, 4, 'ascii');
+  const tail = Buffer.alloc(4);
+  tail.writeUInt32BE(pngCrc32(Buffer.concat([head.subarray(4), data])), 0);
+  return Buffer.concat([head, data, tail]);
+}
+
+/** 把直色 RGBA8 编码成无交错 PNG（filter 0，zlib 压缩）；尺寸与长度先做硬校验 */
+function encodePngRgba(width, height, rgba, opts = {}) {
+  if (!Number.isInteger(width) || !Number.isInteger(height) || width <= 0 || height <= 0) {
+    throw new Error(`PNG 尺寸非法: ${width}x${height}`);
+  }
+  if (!Buffer.isBuffer(rgba) || rgba.length !== width * height * 4) {
+    throw new Error(`PNG 像素数据长度不符: 期望 ${width * height * 4}，实际 ${rgba ? rgba.length : 0}`);
+  }
+  const stride = width * 4;
+  const raw = Buffer.allocUnsafe((stride + 1) * height);
+  for (let y = 0; y < height; y++) {
+    const row = y * (stride + 1);
+    raw[row] = 0;
+    rgba.copy(raw, row + 1, y * stride, (y + 1) * stride);
+  }
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 6; // RGBA
+  ihdr[10] = 0; ihdr[11] = 0; ihdr[12] = 0;
+  const level = Number.isFinite(opts.level) ? opts.level : 6;
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    pngChunk('IHDR', ihdr),
+    pngChunk('IDAT', zlib.deflateSync(raw, { level })),
+    pngChunk('IEND', Buffer.alloc(0)),
+  ]);
+}
+
+function mipPayload(mip) {
+  if (!mip) throw new Error('纹理没有图像数据');
+  if (mip.lz4 === 1) {
+    if (!Number.isInteger(mip.decompressedBytes) || mip.decompressedBytes < 0) throw new Error('mip 解压长度非法');
+    const out = rusttex.lz4Decompress(Buffer.from(mip.bytes), mip.decompressedBytes);
+    if (!out || out.length !== mip.decompressedBytes) throw new Error('mip LZ4 解压失败');
+    return Buffer.from(out);
+  }
+  return mip.bytes;
+}
+
+/**
+ * 把一份 .tex 解码为可独立查看的媒体文件。
+ * 直通 PNG/JPEG/GIF 保留原始图片字节；视频纹理取出 MP4/WebM；DXT/RGBA/R8/RG88 解码后用 PNG 无损写出。
+ * ETC2（当前 Rust 引擎未提供解码）等不支持的形态会抛错，由调用方跳过并汇总。
+ * @returns {{ext:string, bytes:Buffer, width:number, height:number, format:string}}
+ */
+function texToImage(buf, opts = {}) {
+  if (!Buffer.isBuffer(buf)) throw new Error('TEX 输入不是 Buffer');
+  const tex = parseTex(buf);
+  const video = videoPayload(tex);
+  if (video) {
+    const isMp4 = video.data.subarray(4, 8).toString('latin1') === 'ftyp';
+    return { ext: isMp4 ? '.mp4' : '.webm', bytes: video.data, width: video.width, height: video.height, format: isMp4 ? 'mp4' : 'webm' };
+  }
+  const img = tex.images[0];
+  const mip = img && img.mips[0];
+  if (!mip) throw new Error('纹理没有图像数据');
+  const width = mip.width || tex.header.imageWidth;
+  const height = mip.height || tex.header.imageHeight;
+  if (!Number.isInteger(width) || !Number.isInteger(height) || width <= 0 || height <= 0) throw new Error('纹理尺寸非法');
+  const maxDim = Number.isFinite(opts.maxDimension) ? opts.maxDimension : 8192;
+  if (width > maxDim || height > maxDim) throw new Error(`纹理尺寸 ${width}x${height} 超过导出上限 ${maxDim}px`);
+
+  const freeImage = tex.container.imageFormat;
+  if (freeImage >= 0) {
+    const payload = mipPayload(mip);
+    if (freeImage === FREE_IMAGE.PNG) {
+      if (payload.length < 24 || payload.readUInt32BE(0) !== 0x89504e47) throw new Error('直通 PNG 载荷无效');
+      return { ext: '.png', bytes: payload, width, height, format: 'png' };
+    }
+    if (freeImage === FREE_IMAGE.JPEG) {
+      if (payload.length < 4 || payload[0] !== 0xff || payload[1] !== 0xd8) throw new Error('直通 JPEG 载荷无效');
+      return { ext: '.jpg', bytes: payload, width, height, format: 'jpeg' };
+    }
+    if (freeImage === FREE_IMAGE.GIF) {
+      if (payload.length >= 6 && payload.subarray(0, 3).toString('latin1') === 'GIF') {
+        return { ext: '.gif', bytes: payload, width, height, format: 'gif' };
+      }
+      if (payload.length >= 24 && payload.readUInt32BE(0) === 0x89504e47) {
+        return { ext: '.png', bytes: payload, width, height, format: 'png' };
+      }
+      throw new Error('GIF 纹理载荷无法直接导出为静态图片');
+    }
+    throw new Error(`不支持的直通图片格式: ${freeImage}`);
+  }
+
+  const maxRgbaBytes = Number.isFinite(opts.maxRgbaBytes) ? opts.maxRgbaBytes : DEFAULT_MAX_RGBA_BYTES;
+  if (width * height * 4 > maxRgbaBytes) {
+    throw new Error(`纹理解码需要约 ${(width * height * 4 / 1048576).toFixed(1)}MB，超过导出预算`);
+  }
+  let rgba;
+  let format = '';
+  if (DXT_FORMATS.has(tex.header.format)) {
+    const blockBytes = tex.header.format === TEX_FORMAT.DXT1 ? 8 : 16;
+    const need = Math.ceil(width / 4) * Math.ceil(height / 4) * blockBytes;
+    const raw = mipPayload(mip);
+    if (raw.length < need) throw new Error(`DXT 载荷不足: 需要 ${need}，实际 ${raw.length}`);
+    const names = { [TEX_FORMAT.DXT1]: 'dxt1', [TEX_FORMAT.DXT3]: 'dxt3', [TEX_FORMAT.DXT5]: 'dxt5' };
+    rgba = Buffer.from(rusttex.dxtDecode(raw.subarray(0, need), names[tex.header.format], width, height));
+    format = names[tex.header.format];
+  } else if (tex.header.format === TEX_FORMAT.RGBA8888) {
+    const raw = mipPayload(mip);
+    if (raw.length < width * height * 4) throw new Error(`RGBA8 载荷不足: 需要 ${width * height * 4}，实际 ${raw.length}`);
+    rgba = raw.subarray(0, width * height * 4);
+    format = 'rgba8';
+  } else if (tex.header.format === TEX_FORMAT.R8) {
+    const raw = mipPayload(mip);
+    const need = width * height;
+    if (raw.length < need) throw new Error(`R8 载荷不足: 需要 ${need}，实际 ${raw.length}`);
+    rgba = Buffer.allocUnsafe(need * 4);
+    for (let i = 0; i < need; i++) {
+      const v = raw[i];
+      const o = i * 4;
+      rgba[o] = v; rgba[o + 1] = v; rgba[o + 2] = v; rgba[o + 3] = 255;
+    }
+    format = 'r8';
+  } else if (tex.header.format === TEX_FORMAT.RG88) {
+    const raw = mipPayload(mip);
+    const need = width * height * 2;
+    if (raw.length < need) throw new Error(`RG88 载荷不足: 需要 ${need}，实际 ${raw.length}`);
+    const pixels = width * height;
+    rgba = Buffer.allocUnsafe(pixels * 4);
+    for (let i = 0; i < pixels; i++) {
+      const v = raw[i * 2];
+      const o = i * 4;
+      rgba[o] = v; rgba[o + 1] = v; rgba[o + 2] = v; rgba[o + 3] = raw[i * 2 + 1];
+    }
+    format = 'rg88';
+  } else {
+    throw new Error(`不支持解码的纹理格式: ${tex.header.format}`);
+  }
+  if (!rgba || rgba.length !== width * height * 4) throw new Error('纹理解码输出长度异常');
+  return { ext: '.png', bytes: encodePngRgba(width, height, rgba, { level: 6 }), width, height, format };
+}
+
 module.exports = {
   parseTex, classify, isMobileCompatible, inspectTex, convertTexBuffer, convertTexDir, rustPacketJob,
   verifyMobileTex, buildVideoTex, videoPayload, semanticOf, presetOf, PRESETS,
-  decodePng, decodeJpeg,
+  decodePng, decodeJpeg, encodePngRgba, texToImage,
   FREE_IMAGE, TEX_FORMAT, TEX_FLAGS, videoHealth, verifyVideoTex,
 };
 

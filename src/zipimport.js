@@ -239,8 +239,14 @@ async function extractZip(file, destDir, opts = {}) {
   const onProgress = typeof opts.onProgress === 'function' ? opts.onProgress : () => {};
   const checkCancelled = () => { if (isCancelled()) throw cancelledError(); };
   const { entries, archiveOffset } = await readZipDirectory(file);
-  const files = entries.filter((e) => !e.isDir && !isMacMetadataEntry(e.path));
-  if (!files.length) throw new Error('ZIP 压缩包是空的');
+  const allFiles = entries.filter((e) => !e.isDir && !isMacMetadataEntry(e.path));
+  const files = typeof opts.filter === 'function' ? allFiles.filter((e) => !!opts.filter(e)) : allFiles;
+  if (!allFiles.length) throw new Error('ZIP 压缩包是空的');
+  if (!files.length) {
+    const err = new Error('ZIP 里没有符合条件的文件');
+    err.code = 'ZIP_EMPTY_SELECTION';
+    throw err;
+  }
   let totalBytes = 0;
   for (const e of files) totalBytes += e.uncompressedSize;
   if (totalBytes > MAX_TOTAL_UNCOMPRESSED) throw new Error('ZIP 解压后体积超过 4GB 上限');

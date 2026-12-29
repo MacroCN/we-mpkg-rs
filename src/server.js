@@ -106,6 +106,7 @@ const safeEqual = guard.safeEqual;
 const serverInfo = require('./server-info');
 const { redactProxy, proxyHasAuth } = serverInfo;
 const { outputFileByName, toolboxOutputDir, resolveStagedInput, removeStagedFile } = require('./server-files');
+const { humanBytes } = require('./fsutil');
 
 /** 只暴露版本/引擎摘要，不返回本机路径、探测候选等内部细节 */
 function runtimeVersionInfo() {
@@ -1658,17 +1659,30 @@ const server = http.createServer(async (req, res) => {
     if (pn === '/api/outputs/extract' && req.method === 'POST') {
       ensureDirs();
       const body = await readJsonBody(req);
-      const f = outputFileByName(body.name, { mpkgOnly: true });
-      if (!f) return json(res, 404, { error: 'MPKG 不存在或文件名不合法' });
+      const zipMedia = body.which === 'zip-media';
+      const f = outputFileByName(body.name, { mpkgOnly: !zipMedia });
+      if (!f) return json(res, 404, { error: zipMedia ? 'ZIP 成品不存在或文件名不合法' : 'MPKG 不存在或文件名不合法' });
       const mpkgtool = require('./mpkgtool');
       let r;
-      if (body.which === 'preview' || body.which === 'video') {
+      let message;
+      if (zipMedia) {
+        if (path.extname(f.name).toLowerCase() !== '.zip') return json(res, 400, { error: '只有离线网页 ZIP 支持导出媒体' });
+        r = await runToolboxTask(() => mpkgtool.extractZipMedia(f.full, toolboxOutputDir()));
+        message = `已导出 ${r.entries} 个媒体文件到 toolbox/${r.dir}/（${humanBytes(r.totalBytes)}，可在「清理」中清除）`;
+      } else if (body.which === 'main') {
+        r = await runToolboxTask(() => mpkgtool.extractMain(f.full, 'main', toolboxOutputDir()));
+        message = r.decoded
+          ? `已导出场景主图 ${r.entry} 的原始 TEX 与解码图片到 toolbox/${r.dir}/（可在「清理」中清除）`
+          : `已导出场景主图 ${r.entry} 的原始 TEX 到 toolbox/${r.dir}/，但解码失败：${r.decodeError || '未知原因'}`;
+      } else if (body.which === 'preview' || body.which === 'video') {
         r = await runToolboxTask(() => mpkgtool.extractMain(f.full, body.which, toolboxOutputDir()));
+        message = `已提取到工具箱目录 toolbox/${r.file}（可在「清理」中清除）`;
       } else {
         if (typeof body.entry !== 'string' || !body.entry) return json(res, 400, { error: '缺少要提取的条目路径' });
         r = await runToolboxTask(() => mpkgtool.extractEntry(f.full, body.entry, toolboxOutputDir()));
+        message = `已提取到工具箱目录 toolbox/${r.file}（可在「清理」中清除）`;
       }
-      return json(res, 200, { ok: true, ...r, message: `已提取到工具箱目录 toolbox/${r.file}（可在「清理」中清除）` });
+      return json(res, 200, { ok: true, ...r, message });
     }
     if (pn === '/api/outputs/unpack' && req.method === 'POST') {
       ensureDirs();
@@ -1677,7 +1691,11 @@ const server = http.createServer(async (req, res) => {
       if (!f) return json(res, 404, { error: 'MPKG 不存在或文件名不合法' });
       const mpkgtool = require('./mpkgtool');
       const r = await runToolboxTask(() => mpkgtool.unpackMpkg(f.full, toolboxOutputDir()));
-      return json(res, 200, { ok: true, ...r, message: `已解包到工具箱目录 toolbox/${r.dir}（${r.entries} 个文件，可在「清理」中清除）` });
+      let msg = `已解包到工具箱目录 toolbox/${r.dir}（${r.entries} 个文件，可在「清理」中清除）`;
+      if (r.decoded && (r.decoded.count || r.decoded.failed || r.decoded.skipped)) {
+        msg += `；纹理解码到 ${r.decoded.dir}/：成功 ${r.decoded.count}，失败 ${r.decoded.failed + r.decoded.skipped}`;
+      }
+      return json(res, 200, { ok: true, ...r, message: msg });
     }
     if (pn === '/api/outputs/replace' && req.method === 'POST') {
       ensureDirs();

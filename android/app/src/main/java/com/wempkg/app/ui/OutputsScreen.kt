@@ -1183,7 +1183,115 @@ private fun ToolboxInfoRow(label: String, value: String) {
     }
 }
 
-/** 成品详情与工具箱：预检元数据、问题列表、修复/提取/解包/替换媒体 */
+private data class ToolboxEntry(
+    val path: String,
+    val size: Long,
+    val kind: String,
+    val media: String,
+    val replaceable: Boolean,
+)
+
+private data class ToolboxTreeNode(
+    val name: String,
+    val path: String,
+    val entry: ToolboxEntry? = null,
+    val children: MutableList<ToolboxTreeNode> = mutableListOf(),
+)
+
+private fun buildToolboxTree(entries: List<ToolboxEntry>): ToolboxTreeNode {
+    val root = ToolboxTreeNode("", "")
+    for (e in entries) {
+        val parts = e.path.split('/').filter { it.isNotEmpty() }
+        if (parts.isEmpty()) continue
+        var cur = root
+        var acc = ""
+        for ((idx, part) in parts.withIndex()) {
+            acc = if (acc.isEmpty()) part else "$acc/$part"
+            if (idx == parts.lastIndex) {
+                cur.children.add(ToolboxTreeNode(part, e.path, entry = e))
+            } else {
+                val existing = cur.children.firstOrNull { it.entry == null && it.name == part }
+                val dir = existing ?: ToolboxTreeNode(part, acc).also { cur.children.add(it) }
+                cur = dir
+            }
+        }
+    }
+    fun sortNode(n: ToolboxTreeNode) {
+        n.children.sortWith(compareBy<ToolboxTreeNode> { it.entry != null }.thenBy { it.name.lowercase() })
+        n.children.forEach(::sortNode)
+    }
+    sortNode(root)
+    return root
+}
+
+private fun allToolboxDirs(node: ToolboxTreeNode, out: MutableSet<String>) {
+    if (node.entry == null && node.path.isNotEmpty()) out.add(node.path)
+    node.children.forEach { allToolboxDirs(it, out) }
+}
+
+private fun toolboxEntryMatches(e: ToolboxEntry, query: String, filter: String): Boolean {
+    if (query.isNotEmpty() && !e.path.lowercase().contains(query)) return false
+    return when (filter) {
+        "" -> true
+        "image" -> e.kind == "image" || e.kind == "preview"
+        "video" -> e.kind == "video"
+        "audio" -> e.kind == "audio"
+        "texture" -> e.kind == "texture"
+        else -> e.kind != "image" && e.kind != "preview" && e.kind != "video" && e.kind != "audio" && e.kind != "texture"
+    }
+}
+
+private fun flattenToolboxTree(
+    root: ToolboxTreeNode,
+    expanded: Set<String>,
+    query: String,
+    filter: String,
+    forceExpand: Boolean,
+    out: MutableList<Pair<ToolboxTreeNode, Int>>,
+) {
+    fun collect(node: ToolboxTreeNode, depth: Int): Boolean {
+        val e = node.entry
+        if (e != null) {
+            if (!toolboxEntryMatches(e, query, filter)) return false
+            out.add(node to depth)
+            return true
+        }
+        val before = out.size
+        val open = forceExpand || expanded.contains(node.path)
+        var any = false
+        if (node.path.isEmpty() || open) {
+            for (child in node.children) if (collect(child, depth + if (node.path.isEmpty()) 0 else 1)) any = true
+        } else {
+            fun hasMatch(n: ToolboxTreeNode): Boolean {
+                val en = n.entry
+                if (en != null) return toolboxEntryMatches(en, query, filter)
+                return n.children.any { hasMatch(it) }
+            }
+            any = node.children.any(::hasMatch)
+        }
+        if (any && node.path.isNotEmpty()) {
+            out.add(before, node to depth)
+        }
+        return any
+    }
+    for (child in root.children) collect(child, 0)
+}
+
+private fun toolboxKindLabel(kind: String): String = when (kind) {
+    "preview" -> t("预览图", "Preview")
+    "texture" -> t("纹理", "Texture")
+    "image" -> t("图片", "Image")
+    "video" -> t("视频", "Video")
+    "audio" -> t("音频", "Audio")
+    "scene" -> t("场景", "Scene")
+    "web" -> t("网页", "Web")
+    "shader" -> t("着色器", "Shader")
+    "project" -> t("工程", "Project")
+    "package" -> t("容器", "Package")
+    else -> t("文件", "File")
+}
+
+/** 成品详情与工具箱：预检元数据、问题列表、修复/提取/解包/替换媒体、媒体快捷区与统一文件树 */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ToolboxSheet(
@@ -1244,7 +1352,17 @@ private fun ToolboxSheet(
         val dataBytes = ins.optLong("dataBytes", 0L)
         val dataStart = ins.optLong("dataStart", 0L)
         val issues = parseJsonObjects(ins.arrOf("issues"))
-        val entries = parseJsonObjects(ins.arrOf("entriesPreview"))
+        val rawEntries = parseJsonObjects(ins.arrOf("entriesPreview"))
+        val entries = rawEntries.map { e ->
+            ToolboxEntry(
+                path = e.str("path"),
+                size = e.optLong("size", 0L),
+                kind = e.str("kind").ifEmpty { "other" },
+                media = e.str("media"),
+                replaceable = e.optBoolean("replaceable", false),
+            )
+        }.filter { it.path.isNotEmpty() }
+        val entriesTruncated = ins.optBoolean("entriesTruncated", false)
 
         if (isZip) {
             ToolboxInfoRow(t("状态", "Status"), t("离线网页 ZIP（只读目录，不执行修复/替换）", "Web ZIP (read-only directory; repair/replace not supported)"))
@@ -1264,12 +1382,14 @@ private fun ToolboxSheet(
                 t("魔数", "Magic"),
                 if (magic.isBlank()) "—" else magic + " · " + if (magicCompatible) t("手机端兼容", "mobile compatible") else t("仅桌面端格式", "desktop only"),
             )
-            if (width > 0 && height > 0) ToolboxInfoRow(t("分辨率", "Resolution"), "${width}×${height}")
+            if (width > 0 && height > 0) ToolboxInfoRow(t("分辨率", "Resolution"), "${width}x${height}")
             if (duration > 0.0 || video != null) {
                 ToolboxInfoRow(t("时长", "Duration"), durationLabel(duration))
                 ToolboxInfoRow(t("音轨", "Audio"), if (hasAudio) t("有", "Yes") else t("无", "No"))
             }
             ToolboxInfoRow(t("容器条目", "Entries"), "$entryCount 个" + if (dataStart > 0 || dataBytes > 0) t(" · 数据 ${sizeText(dataBytes)}", " · ${sizeText(dataBytes)} data") else "")
+        } else {
+            ToolboxInfoRow(t("文件数", "Files"), "$entryCount 个" + if (entriesTruncated) t("（列表仅显示前 ${entries.size} 个）", " (showing first ${entries.size})") else "")
         }
 
         if (!isZip) {
@@ -1283,7 +1403,11 @@ private fun ToolboxSheet(
                     GlassButton(t("修复坏包", "Repair"), primary = true, enabled = !busy) { onRepair() }
                 }
                 if (preview != null) {
-                    GlassButton(t("提取主图", "Extract preview"), enabled = !busy) { onExtractMain("preview") }
+                    GlassButton(t("提取缩略图", "Extract thumbnail"), enabled = !busy) { onExtractMain("preview") }
+                }
+                val sceneType = ins.str("type").ifEmpty { file.type } == "scene" || entries.any { it.path == "scene.json" }
+                if (sceneType && entries.any { it.kind == "texture" }) {
+                    GlassButton(t("提取场景主图", "Extract scene main image"), enabled = !busy) { onExtractMain("main") }
                 }
                 if (video != null) {
                     GlassButton(t("提取主视频", "Extract video"), enabled = !busy) { onExtractMain("video") }
@@ -1322,44 +1446,179 @@ private fun ToolboxSheet(
             Text(t("✔ 容器结构与媒体自检通过", "✔ Container and media checks passed"), color = Glass.Ok, fontSize = 11.sp)
         }
 
-        if (!isZip) {
-            val replaceables = entries.filter { it.optBoolean("replaceable", false) }
-            Spacer(Modifier.height(12.dp))
+        // ---- 媒体快捷区：按大小降序，默认过滤 <50KB，显示前 10 其余折叠 ----
+        val cutoff = 50L * 1024L
+        val mediaEntries = entries.filter { it.media.isNotEmpty() }
+        var showSmall by remember(ins) { mutableStateOf(false) }
+        var mediaExpanded by remember(ins) { mutableStateOf(false) }
+        val smallHidden = mediaEntries.filter { it.size < cutoff }
+        val sortedMedia = mediaEntries.filter { showSmall || it.size >= cutoff }.sortedByDescending { it.size }
+        val visibleMedia = if (mediaExpanded) sortedMedia else sortedMedia.take(10)
+
+        Spacer(Modifier.height(12.dp))
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text(t("媒体快捷区", "Media shortcuts"), color = Glass.Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+            if (isZip && mediaEntries.isNotEmpty()) {
+                GlassButton(t("导出媒体/图片", "Export media/images"), primary = true, compact = true, enabled = !busy) { onExtractMain("zip-media") }
+            }
+        }
+        if (mediaEntries.isEmpty()) {
             Text(
-                if (replaceables.isNotEmpty()) t("媒体条目（可提取 / 替换）", "Media entries (extract / replace)")
-                else t("容器条目", "Container entries"),
-                color = Glass.Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+                t("没有可列出的媒体/图片条目", "No media or image entries"),
+                color = Glass.InkFaint, fontSize = 11.sp, modifier = Modifier.padding(top = 4.dp),
             )
-            if (replaceables.isEmpty()) {
-                Text(
-                    t("没有可替换的媒体/纹理条目", "No replaceable media or texture entries"),
-                    color = Glass.InkFaint, fontSize = 11.sp, modifier = Modifier.padding(top = 4.dp),
-                )
-            } else {
-                replaceables.take(12).forEach { e ->
-                    val p = e.str("path")
-                    Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Column(Modifier.weight(1f)) {
-                            Text(p, color = Glass.Ink, fontSize = 11.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                            Text(sizeText(e.optLong("size", 0L)), color = Glass.InkFaint, fontSize = 10.sp)
-                        }
-                        Spacer(Modifier.width(6.dp))
-                        GlassButton(t("提取", "Extract"), enabled = !busy) { onExtractEntry(p) }
-                        Spacer(Modifier.width(6.dp))
-                        GlassButton(t("替换", "Replace"), enabled = !busy) { onReplaceEntry(p) }
-                    }
-                }
-                if (replaceables.size > 12) {
-                    Text(t("仅显示前 12 个媒体条目，共 ${replaceables.size} 个", "Showing first 12 of ${replaceables.size} media entries"), color = Glass.InkFaint, fontSize = 10.sp)
+        } else {
+            if (smallHidden.isNotEmpty()) {
+                Row(Modifier.fillMaxWidth().padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        if (showSmall) t("已显示 ${smallHidden.size} 个小于 50KB 的文件", "Showing ${smallHidden.size} files under 50KB")
+                        else t("已隐藏 ${smallHidden.size} 个小于 50KB 的文件", "Hidden ${smallHidden.size} files under 50KB"),
+                        color = Glass.InkFaint, fontSize = 10.5.sp, modifier = Modifier.weight(1f),
+                    )
+                    GlassButton(if (showSmall) t("过滤", "Filter") else t("显示", "Show"), compact = true, enabled = !busy) { showSmall = !showSmall }
                 }
             }
-        } else if (entries.isNotEmpty()) {
-            Spacer(Modifier.height(12.dp))
-            Text(t("压缩包条目（前 ${minOf(entries.size, 20)} 个）", "ZIP entries (first ${minOf(entries.size, 20)})"), color = Glass.Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-            entries.take(20).forEach { e ->
-                Row(Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
-                    Text(e.str("path"), color = Glass.InkDim, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                    Text(sizeText(e.optLong("size", 0L)), color = Glass.InkFaint, fontSize = 10.sp)
+            if (sortedMedia.isEmpty()) {
+                Text(t("符合条件的媒体文件为空", "No matching media files"), color = Glass.InkFaint, fontSize = 11.sp, modifier = Modifier.padding(top = 4.dp))
+            }
+            visibleMedia.forEach { e ->
+                Row(Modifier.fillMaxWidth().padding(vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(e.path, color = Glass.Ink, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text("${sizeText(e.size)} · ${toolboxKindLabel(e.kind)}", color = Glass.InkFaint, fontSize = 10.sp)
+                    }
+                    if (!isZip) {
+                        Spacer(Modifier.width(6.dp))
+                        GlassButton(t("提取", "Extract"), compact = true, enabled = !busy) { onExtractEntry(e.path) }
+                        if (e.replaceable) {
+                            Spacer(Modifier.width(6.dp))
+                            GlassButton(t("替换", "Replace"), compact = true, enabled = !busy) { onReplaceEntry(e.path) }
+                        }
+                    }
+                }
+            }
+            if (sortedMedia.size > 10) {
+                Text(
+                    if (mediaExpanded) t("收起", "Collapse")
+                    else t("展开剩余 ${sortedMedia.size - 10} 项", "Show ${sortedMedia.size - 10} more"),
+                    color = Glass.Blue, fontSize = 11.sp, fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable(enabled = !busy) { mediaExpanded = !mediaExpanded }
+                        .padding(vertical = 5.dp, horizontal = 2.dp),
+                )
+            }
+        }
+
+        // ---- 文件结构树：所有类型统一展示，目录可折叠，支持搜索与类型筛选 ----
+        Spacer(Modifier.height(14.dp))
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text(t("文件结构", "File structure"), color = Glass.Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+            if (entriesTruncated) {
+                Text(t("仅显示前 ${entries.size} 项", "First ${entries.size} only"), color = Glass.InkFaint, fontSize = 10.sp)
+            }
+        }
+        if (entries.isEmpty()) {
+            Text(t("没有可显示的文件条目", "No file entries to show"), color = Glass.InkFaint, fontSize = 11.sp, modifier = Modifier.padding(top = 4.dp))
+        } else {
+            val tree = remember(ins) { buildToolboxTree(entries) }
+            val allDirs = remember(ins) {
+                mutableSetOf<String>().also { allToolboxDirs(tree, it) }
+            }
+            var expanded by remember(ins) {
+                val initial = mutableSetOf<String>()
+                // 只有一个顶层目录（常见的网页/工程根目录）时默认展开，方便直接看到内部结构
+                val onlyTop = tree.children.singleOrNull()
+                if (onlyTop != null && onlyTop.entry == null) initial.add(onlyTop.path)
+                mutableStateOf(initial.toSet())
+            }
+            var query by remember(ins) { mutableStateOf("") }
+            var kindFilter by remember(ins) { mutableStateOf("") }
+
+            Spacer(Modifier.height(6.dp))
+            GlassInput(
+                value = query,
+                onValueChange = { query = it },
+                placeholder = t("搜索文件名或路径", "Search file name or path"),
+                modifier = Modifier.fillMaxWidth(),
+                minHeight = 40.dp,
+            )
+            Spacer(Modifier.height(6.dp))
+            val filters = listOf(
+                "" to t("全部", "All"),
+                "image" to t("图片", "Image"),
+                "video" to t("视频", "Video"),
+                "audio" to t("音频", "Audio"),
+                "texture" to t("纹理", "Texture"),
+                "other" to t("其他", "Other"),
+            )
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                filters.forEach { (key, label) ->
+                    GlassButton(label, compact = true, primary = kindFilter == key, enabled = !busy) { kindFilter = key }
+                }
+                if (allDirs.isNotEmpty()) {
+                    GlassButton(
+                        if (expanded.size >= allDirs.size) t("全部收起", "Collapse all") else t("全部展开", "Expand all"),
+                        compact = true, enabled = !busy,
+                    ) {
+                        expanded = if (expanded.size >= allDirs.size) emptySet() else allDirs.toSet()
+                    }
+                }
+            }
+            Spacer(Modifier.height(4.dp))
+            val q = query.trim().lowercase()
+            val forceExpand = q.isNotEmpty() || kindFilter.isNotEmpty()
+            val rows = remember(ins, expanded, q, kindFilter) {
+                val list = mutableListOf<Pair<ToolboxTreeNode, Int>>()
+                flattenToolboxTree(tree, expanded, q, kindFilter, forceExpand, list)
+                list
+            }
+            if (rows.isEmpty()) {
+                Text(t("没有匹配的文件", "No matching files"), color = Glass.InkFaint, fontSize = 11.sp, modifier = Modifier.padding(vertical = 6.dp))
+            }
+            rows.forEach { (node, depth) ->
+                val isDir = node.entry == null
+                val indent = (depth * 14).coerceAtMost(84).dp
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = indent)
+                        .clip(RoundedCornerShape(8.dp))
+                        .then(
+                            if (isDir) Modifier.clickable(enabled = !busy) {
+                                expanded = if (expanded.contains(node.path)) expanded - node.path else expanded + node.path
+                            } else Modifier
+                        )
+                        .padding(vertical = 3.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (isDir) {
+                        val open = forceExpand || expanded.contains(node.path)
+                        Text(if (open) "▾" else "▸", color = Glass.InkDim, fontSize = 11.sp, modifier = Modifier.width(16.dp))
+                        Text(
+                            node.name + "/",
+                            color = Glass.Ink, fontSize = 11.5.sp, fontWeight = FontWeight.Medium,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f),
+                        )
+                    } else {
+                        val e = node.entry!!
+                        Text("·", color = Glass.InkFaint, fontSize = 11.sp, modifier = Modifier.width(16.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                node.name,
+                                color = Glass.Ink, fontSize = 11.5.sp,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                "${sizeText(e.size)} · ${toolboxKindLabel(e.kind)}",
+                                color = Glass.InkFaint, fontSize = 9.5.sp,
+                            )
+                        }
+                    }
                 }
             }
         }
