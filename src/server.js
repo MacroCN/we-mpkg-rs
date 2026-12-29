@@ -1660,8 +1660,10 @@ const server = http.createServer(async (req, res) => {
       ensureDirs();
       const body = await readJsonBody(req);
       const zipMedia = body.which === 'zip-media';
-      const f = outputFileByName(body.name, { mpkgOnly: !zipMedia });
-      if (!f) return json(res, 404, { error: zipMedia ? 'ZIP 成品不存在或文件名不合法' : 'MPKG 不存在或文件名不合法' });
+      const zipEntry = body.which === 'zip-entry';
+      const zipRequest = zipMedia || zipEntry;
+      const f = outputFileByName(body.name, { mpkgOnly: !zipRequest });
+      if (!f) return json(res, 404, { error: zipRequest ? 'ZIP 成品不存在或文件名不合法' : 'MPKG 不存在或文件名不合法' });
       const mpkgtool = require('./mpkgtool');
       let r;
       let message;
@@ -1669,6 +1671,11 @@ const server = http.createServer(async (req, res) => {
         if (path.extname(f.name).toLowerCase() !== '.zip') return json(res, 400, { error: '只有离线网页 ZIP 支持导出媒体' });
         r = await runToolboxTask(() => mpkgtool.extractZipMedia(f.full, toolboxOutputDir()));
         message = `已导出 ${r.entries} 个媒体文件到 toolbox/${r.dir}/（${humanBytes(r.totalBytes)}，可在「清理」中清除）`;
+      } else if (zipEntry) {
+        if (path.extname(f.name).toLowerCase() !== '.zip') return json(res, 400, { error: '只有离线网页 ZIP 支持提取单个条目' });
+        if (typeof body.entry !== 'string' || !body.entry) return json(res, 400, { error: '缺少要提取的条目路径' });
+        r = await runToolboxTask(() => mpkgtool.extractZipEntry(f.full, body.entry, toolboxOutputDir()));
+        message = `已提取到工具箱目录 toolbox/${r.file}（可在「清理」中清除）`;
       } else if (body.which === 'main') {
         r = await runToolboxTask(() => mpkgtool.extractMain(f.full, 'main', toolboxOutputDir()));
         message = r.decoded

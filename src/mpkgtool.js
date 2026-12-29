@@ -1176,6 +1176,30 @@ async function extractZipMedia(filePath, outDir) {
   return { kind: 'zip-media', dir: name, entries: selected.length, totalBytes: total, skipped: [] };
 }
 
+/** 从 ZIP 中提取单个文件到工具箱目录（保留相对路径，走 ZIP 安全校验与 CRC 校验） */
+async function extractZipEntry(filePath, entrySelector, outDir) {
+  const zipimport = require('./zipimport');
+  let dir;
+  try { dir = await zipimport.readZipDirectory(filePath); } catch (e) { throw httpError(400, `ZIP 目录读取失败：${String((e && e.message) || e).slice(0, 160)}`); }
+  const wanted = normalizePath(String(entrySelector || '').trim());
+  const target = dir.entries.find((e) => !e.isDir && e.path === wanted) || null;
+  if (!target) throw httpError(404, '压缩包里没有这个文件');
+  const free = freeBytes(outDir);
+  if (free !== null && free < target.uncompressedSize + 32 * 1024 * 1024) {
+    throw httpError(507, `存储空间不足：提取该文件需要约 ${humanBytes(target.uncompressedSize)}`);
+  }
+  const baseStem = path.basename(filePath, path.extname(filePath));
+  const baseName = path.basename(target.path, path.extname(target.path)).slice(0, 40) || 'file';
+  const { name, full } = uniqueDir(outDir, `${baseStem}_${baseName}`, '_提取');
+  try {
+    await zipimport.extractZip(filePath, full, { filter: (e) => !e.isDir && e.path === target.path });
+  } catch (e) {
+    try { await fsp.rm(full, { recursive: true, force: true }); } catch { /* ignore */ }
+    throw httpError(400, `提取 ZIP 条目失败：${String((e && e.message) || e).slice(0, 180)}`);
+  }
+  return { kind: 'zip-entry', entry: target.path, dir: name, file: `${name}/${target.path}`, size: target.uncompressedSize, entries: 1, skipped: [] };
+}
+
 /** 提取主图/主视频（成品库工具箱的一键按钮）。 */
 async function extractMain(filePath, which, outDir) {
   const st = fs.statSync(filePath);
@@ -1454,6 +1478,7 @@ module.exports = {
   extractMain,
   extractSceneMain,
   extractZipMedia,
+  extractZipEntry,
   unpackMpkg,
   replaceMedia,
   validateReplacement,

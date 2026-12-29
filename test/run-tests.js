@@ -7748,6 +7748,24 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     assert.ok(fs.existsSync(path.join(out, mediaOut.dir, 'assets', 'img', 'a.png')));
     assert.ok(fs.existsSync(path.join(out, mediaOut.dir, 'assets', 'clip.mp4')));
     assert.ok(!fs.existsSync(path.join(out, mediaOut.dir, 'readme.txt')), '非媒体文件不应导出');
+
+    // ZIP 单条目提取：保留相对目录，只导出目标文件，拒绝不存在/越界路径
+    const one = await mt.extractZipEntry(zipFile, 'assets/img/a.png', out);
+    assert.strictEqual(one.entry, 'assets/img/a.png');
+    assert.strictEqual(one.entries, 1);
+    assert.ok(fs.existsSync(path.join(out, one.dir, 'assets', 'img', 'a.png')));
+    assert.ok(fs.readFileSync(path.join(out, one.dir, 'assets', 'img', 'a.png')).equals(bgPng));
+    assert.ok(!fs.existsSync(path.join(out, one.dir, 'assets', 'clip.mp4')), '单条目提取不应导出其他文件');
+    assert.ok(!fs.existsSync(path.join(out, one.dir, 'readme.txt')));
+    await assert.rejects(
+      () => mt.extractZipEntry(zipFile, 'missing.png', out),
+      (e) => e && e.statusCode === 404,
+    );
+    await assert.rejects(
+      () => mt.extractZipEntry(zipFile, '../outside.txt', out),
+      (e) => e && (e.statusCode === 400 || e.statusCode === 404),
+      'ZIP 单条目提取必须拒绝越界路径',
+    );
   });
 
   await testAsync('MPKG 工具箱：导入保留文件名并拒绝伪造/损坏的 .mpkg', async () => {
