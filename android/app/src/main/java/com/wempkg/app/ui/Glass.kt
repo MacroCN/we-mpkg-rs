@@ -30,7 +30,9 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.Text
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.mutableStateListOf
@@ -346,6 +348,116 @@ fun GlassPanel(
                 .background(Glass.highlight),
         )
         Column(Modifier.padding(padding), content = content)
+    }
+}
+
+/** 订阅/任务/成品共用的批量操作条：液态玻璃胶囊 + 统一“已选 N 项”文案与右侧操作按钮 */
+@Composable
+fun BatchActionBar(
+    selectedCount: Int,
+    modifier: Modifier = Modifier,
+    actions: @Composable RowScope.() -> Unit,
+) {
+    val density = LocalDensity.current
+    val fx = Glass.config.floatBar
+    LiquidGlass(
+        modifier = modifier.fillMaxWidth(),
+        radius = 30.dp,
+        backdrop = if (fx.samplesBackdrop()) GlassBridge.contentBackdrop else null,
+        blurPx = if (fx.blurEnabled) fx.blurRadiusPx else 0f,
+        shadowDp = fx.shadowRadiusDp.dp,
+        shadowLayers = fx.shadowLayers,
+        depth = fx.shadowDepth,
+        rimLayers = fx.rimLayers,
+        rimAlpha = fx.rimAlpha,
+        rimWidthDp = fx.rimWidthDp,
+        rimWidthScale = fx.rimWidthScale,
+        depthWidthScale = fx.depthWidthScale,
+        tintLayers = fx.tintLayers,
+        refract = if (fx.refractEnabled) with(density) { fx.refractShiftDp.dp.toPx() } else 0f,
+        chroma = if (fx.refractEnabled) fx.chroma else 0f,
+        refractBand = fx.refractBandDp.dp,
+        tint = Glass.FloatBarTint,
+        fallbackSurface = { drawRect(Glass.FloatPanelFallback) },
+    ) {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                t("已选 $selectedCount 项", "$selectedCount selected"),
+                color = Glass.InkDim,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                modifier = Modifier.weight(1f),
+            )
+            actions()
+        }
+    }
+}
+
+class BatchBarState(
+    val owner: Any,
+    val page: Int,
+    val count: Int,
+    val actions: @Composable RowScope.() -> Unit,
+)
+
+class BatchBackState(
+    val owner: Any,
+    val page: Int,
+    val handler: () -> Boolean,
+)
+
+/**
+ * 把当前页的批量操作条挂到 GlassApp 的顶层 overlay 里绘制：
+ * 页面本身在 contentBackdrop 录制层内，直接在里面用 LiquidGlass 取样自己会递归；
+ * 放到 overlay 后就能和底栏/筛选栏共用同一套液态玻璃材质。
+ */
+@Composable
+fun BindBatchBar(
+    owner: Any,
+    page: Int,
+    visible: Boolean,
+    selectedCount: Int,
+    actions: @Composable RowScope.() -> Unit,
+) {
+    val latest = rememberUpdatedState(actions)
+    DisposableEffect(owner) {
+        onDispose { GlassBridge.clearBatchBar(owner) }
+    }
+    SideEffect {
+        if (visible) {
+            GlassBridge.setBatchBar(owner, page, selectedCount) { latest.value().invoke(this) }
+        } else {
+            GlassBridge.clearBatchBar(owner)
+        }
+    }
+}
+
+/** 批量模式下拦截系统返回：只退出批量选择，不退出应用（含 API 33+ 的返回回调） */
+@Composable
+fun BindBatchBack(
+    owner: Any,
+    page: Int,
+    enabled: Boolean,
+    onExit: () -> Unit,
+) {
+    val latest = rememberUpdatedState(onExit)
+    DisposableEffect(owner, enabled) {
+        if (enabled) {
+            GlassBridge.batchBack = BatchBackState(owner, page) {
+                latest.value()
+                true
+            }
+        }
+        onDispose {
+            if (GlassBridge.batchBack?.owner === owner) GlassBridge.batchBack = null
+        }
     }
 }
 

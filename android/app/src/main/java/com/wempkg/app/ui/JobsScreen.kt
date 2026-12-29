@@ -1,6 +1,7 @@
 package com.wempkg.app.ui
 
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -157,6 +158,76 @@ fun JobsScreen() {
             toggleJob(id)
         }
     }
+    val selectedJobs = jobs.filter { it.id in selected }
+    val batchBarOwner = remember { Any() }
+    BindBatchBar(
+        owner = batchBarOwner,
+        page = 2,
+        visible = selecting && jobs.isNotEmpty(),
+        selectedCount = selectedJobs.size,
+    ) {
+        GlassButton(
+            if (selectedJobs.size == jobs.size) t("取消全选", "Clear") else t("全选", "All"),
+            compact = true,
+            enabled = !batchBusy,
+        ) {
+            selected = if (selectedJobs.size == jobs.size) emptySet() else jobs.map { it.id }.toSet()
+        }
+        GlassButton(
+            t("取消", "Cancel"),
+            compact = true,
+            enabled = !batchBusy && selectedJobs.any { it.state != "done" && it.state != "failed" && it.state != "cancelled" },
+        ) {
+            val targets = selectedJobs.filter { it.state != "done" && it.state != "failed" && it.state != "cancelled" }
+            if (targets.isNotEmpty()) {
+                batchBusy = true
+                scope.launch {
+                    var firstErr: Throwable? = null
+                    for (j in targets) {
+                        runCatchingCancellable { Api.postOk("/api/jobs/${j.id}/cancel") }
+                            .onFailure { if (firstErr == null) firstErr = it }
+                    }
+                    batchBusy = false
+                    if (firstErr != null) toastFailure(firstErr)
+                    selected = emptySet()
+                    selecting = false
+                }
+            }
+        }
+        GlassButton(
+            t("移除", "Remove"),
+            danger = true,
+            compact = true,
+            enabled = !batchBusy && selectedJobs.isNotEmpty(),
+        ) {
+            if (selectedJobs.isNotEmpty()) {
+                batchBusy = true
+                scope.launch {
+                    var firstErr: Throwable? = null
+                    for (j in selectedJobs) {
+                        runCatchingCancellable { Api.postOk("/api/jobs/${j.id}/forget") }
+                            .onFailure { if (firstErr == null) firstErr = it }
+                    }
+                    GlassBridge.libraryRefreshTick++
+                    batchBusy = false
+                    if (firstErr != null) toastFailure(firstErr)
+                    selected = emptySet()
+                    selecting = false
+                }
+            }
+        }
+    }
+
+    BindBatchBack(owner = batchBarOwner, page = 2, enabled = selecting) {
+        selecting = false
+        selected = emptySet()
+    }
+
+    BackHandler(enabled = selecting) {
+        selecting = false
+        selected = emptySet()
+    }
+
     Box(Modifier.fillMaxSize()) {
     Column(Modifier.fillMaxSize()) {
         val running = jobs.count { it.state == "downloading" || it.state == "packing" }
@@ -232,11 +303,21 @@ fun JobsScreen() {
                             start = 16.dp,
                             end = 16.dp,
                             top = 4.dp,
-                            bottom = if (GlassBridge.navVisible) 96.dp else 16.dp,
+                            bottom = if (selecting) 156.dp else if (GlassBridge.navVisible) 96.dp else 16.dp,
                         ),
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
+                        if (!selecting) {
+                            item(key = "jobs-select-hint", span = { GridItemSpan(maxLineSpan) }) {
+                                Text(
+                                    t("长按卡片进入批量操作", "Long press a card for batch actions"),
+                                    color = Glass.InkFaint,
+                                    fontSize = 11.sp,
+                                    modifier = Modifier.padding(horizontal = 4.dp),
+                                )
+                            }
+                        }
                         nearSend?.let { session ->
                             item(key = "near-send", span = { GridItemSpan(maxLineSpan) }) {
                                 NearSendCard(
@@ -333,77 +414,6 @@ fun JobsScreen() {
                                     Text(t("暂无转换任务", "No conversion jobs"), color = Glass.InkFaint, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 4.dp))
                                 }
                             }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if (selecting && jobs.isNotEmpty()) {
-        val selectedJobs = jobs.filter { it.id in selected }
-        Box(
-            Modifier
-                .fillMaxSize()
-                .padding(start = 16.dp, end = 16.dp, bottom = if (GlassBridge.navVisible) 92.dp else 14.dp),
-            contentAlignment = Alignment.BottomCenter,
-        ) {
-            Row(
-                Modifier.fillMaxWidth().miuixCard(20.dp).padding(10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Text(
-                    t("已选 ${selectedJobs.size} 项", "${selectedJobs.size} selected"),
-                    color = Glass.InkDim, fontSize = 12.sp, fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.weight(1f), maxLines = 1,
-                )
-                GlassButton(
-                    if (selectedJobs.size == jobs.size) t("取消全选", "Clear") else t("全选", "All"),
-                    compact = true,
-                    enabled = !batchBusy,
-                ) {
-                    selected = if (selectedJobs.size == jobs.size) emptySet() else jobs.map { it.id }.toSet()
-                }
-                GlassButton(
-                    t("取消", "Cancel"),
-                    compact = true,
-                    enabled = !batchBusy && selectedJobs.any { it.state != "done" && it.state != "failed" && it.state != "cancelled" },
-                ) {
-                    val targets = selectedJobs.filter { it.state != "done" && it.state != "failed" && it.state != "cancelled" }
-                    if (targets.isNotEmpty()) {
-                        batchBusy = true
-                        scope.launch {
-                            var firstErr: Throwable? = null
-                            for (j in targets) {
-                                runCatchingCancellable { Api.postOk("/api/jobs/${j.id}/cancel") }
-                                    .onFailure { if (firstErr == null) firstErr = it }
-                            }
-                            batchBusy = false
-                            if (firstErr != null) toastFailure(firstErr)
-                            selected = emptySet()
-                            selecting = false
-                        }
-                    }
-                }
-                GlassButton(
-                    t("移除", "Remove"),
-                    danger = true,
-                    compact = true,
-                    enabled = !batchBusy && selectedJobs.isNotEmpty(),
-                ) {
-                    if (selectedJobs.isNotEmpty()) {
-                        batchBusy = true
-                        scope.launch {
-                            var firstErr: Throwable? = null
-                            for (j in selectedJobs) {
-                                runCatchingCancellable { Api.postOk("/api/jobs/${j.id}/forget") }
-                                    .onFailure { if (firstErr == null) firstErr = it }
-                            }
-                            GlassBridge.libraryRefreshTick++
-                            batchBusy = false
-                            if (firstErr != null) toastFailure(firstErr)
-                            selected = emptySet()
-                            selecting = false
                         }
                     }
                 }

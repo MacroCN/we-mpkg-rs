@@ -1,6 +1,7 @@
 package com.wempkg.app.ui
 
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -561,16 +562,49 @@ fun OutputsScreen() {
         }
     }
 
+    val allSelected = files.isNotEmpty() && files.all { it.name in sel } && sel.size == files.size
+    val batchBarOwner = remember { Any() }
+    BindBatchBar(
+        owner = batchBarOwner,
+        page = 3,
+        visible = selectMode && sel.isNotEmpty(),
+        selectedCount = sel.size,
+    ) {
+        GlassButton(
+            if (allSelected) t("取消全选","Clear") else t("全选","All"),
+            compact = true,
+            enabled = !busy,
+        ) {
+            sel = if (allSelected) emptySet() else files.map { it.name }.toSet()
+        }
+        GlassButton(t("附近发送","Share"), primary = true, compact = true, enabled = !busy && sel.isNotEmpty()) {
+            GlassBridge.openNearSend(sel.toList())
+        }
+        GlassButton(if (busy) t("删除中…","Deleting…") else t("删除","Delete"), danger = true, compact = true, enabled = !busy) {
+            confirmDelete = true
+        }
+    }
+
+    BindBatchBack(owner = batchBarOwner, page = 3, enabled = selectMode) {
+        selectMode = false
+        sel = emptySet()
+    }
+
+    BackHandler(enabled = selectMode) {
+        selectMode = false
+        sel = emptySet()
+    }
+
     Column(Modifier.fillMaxSize()) {
         CollapsingTopBar(GlassBridge.topBarVisible) {
         GlassHeader(
             t("成品库","Library"),
             if (loading) t("读取中…","Loading…") else t("共 ${files.size} 个 · 合计 ${sizeText(files.sumOf { it.size })}","${files.size} files · ${sizeText(files.sumOf { it.size })}"),
         ) {
-            if (files.isNotEmpty()) {
-                GlassButton(if (selectMode) t("完成","Done") else t("选择","Select"), compact = true) {
-                    selectMode = !selectMode
-                    if (!selectMode) sel = emptySet()
+            if (selectMode) {
+                GlassButton(t("完成","Done"), compact = true) {
+                    selectMode = false
+                    sel = emptySet()
                 }
                 Spacer(Modifier.width(6.dp))
             }
@@ -642,11 +676,21 @@ fun OutputsScreen() {
                             start = 16.dp,
                             end = 16.dp,
                             top = 6.dp,
-                            bottom = if (GlassBridge.navVisible) 96.dp else 20.dp,
+                            bottom = if (selectMode) 156.dp else if (GlassBridge.navVisible) 96.dp else 20.dp,
                         ),
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
+                        if (!selectMode) {
+                            item(key = "outputs-select-hint", span = { GridItemSpan(maxLineSpan) }) {
+                                Text(
+                                    t("长按卡片进入批量操作", "Long press a card for batch actions"),
+                                    color = Glass.InkFaint,
+                                    fontSize = 11.sp,
+                                    modifier = Modifier.padding(horizontal = 4.dp),
+                                )
+                            }
+                        }
                         if (error != null) {
                             // 已有本地数据时不要把整页替换成错误页：顶部提示 + 重试，下面的成品和历史仍可操作
                             item(key = "outputs-error", span = { GridItemSpan(maxLineSpan) }) {
@@ -716,29 +760,6 @@ fun OutputsScreen() {
             }
         }
 
-        if (selectMode && sel.isNotEmpty()) {
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .padding(
-                        start = 16.dp,
-                        end = 16.dp,
-                        top = 6.dp,
-                        bottom = if (GlassBridge.navVisible) 88.dp else 6.dp,
-                    ),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(t("已选 ${sel.size} 项","${sel.size} selected"), color = Glass.InkDim, fontSize = 12.sp, modifier = Modifier.weight(1f))
-                GlassButton(t("清空","Clear"), compact = true, enabled = !busy) { sel = emptySet() }
-                GlassButton(t("附近发送","Share"), primary = true, compact = true, enabled = !busy && sel.isNotEmpty()) {
-                    GlassBridge.openNearSend(sel.toList())
-                }
-                GlassButton(if (busy) t("删除中…","Deleting…") else t("删除","Delete"), danger = true, compact = true, enabled = !busy) {
-                    confirmDelete = true
-                }
-            }
-        }
     }
 
     if (confirmDelete) {

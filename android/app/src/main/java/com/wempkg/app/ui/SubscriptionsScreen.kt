@@ -1,6 +1,7 @@
 package com.wempkg.app.ui
 
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -24,6 +25,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
@@ -215,6 +217,38 @@ fun SubscriptionsScreen() {
         }
     }
 
+    val batchBarOwner = remember { Any() }
+    BindBatchBar(
+        owner = batchBarOwner,
+        page = 1,
+        visible = selecting && items.isNotEmpty(),
+        selectedCount = selected.size,
+    ) {
+        GlassButton(
+            if (selected.size == items.size) t("取消全选", "Clear") else t("全选", "All"),
+            compact = true,
+            enabled = !batchBusy,
+        ) {
+            selected = if (selected.size == items.size) emptySet() else items.map { it.id }.toSet()
+        }
+        GlassButton(
+            t("取消订阅", "Unsubscribe"),
+            danger = true,
+            compact = true,
+            enabled = selected.isNotEmpty() && !batchBusy,
+        ) { removeSelected() }
+    }
+
+    BindBatchBack(owner = batchBarOwner, page = 1, enabled = selecting) {
+        selecting = false
+        selected = emptySet()
+    }
+
+    BackHandler(enabled = selecting) {
+        selecting = false
+        selected = emptySet()
+    }
+
     Box(Modifier.fillMaxSize()) {
     Column(Modifier.fillMaxSize()) {
         CollapsingTopBar(GlassBridge.topBarVisible) {
@@ -222,19 +256,15 @@ fun SubscriptionsScreen() {
                 t("订阅", "Subscriptions"),
                 t("共 ${items.size} 项 · 仅保存在本机", "${items.size} saved locally"),
             ) {
-                if (!selecting) {
+                if (selecting) {
+                    GlassButton(t("完成", "Done"), compact = true, enabled = !batchBusy) {
+                        selecting = false
+                        selected = emptySet()
+                    }
+                } else {
                     GlassButton(t("导入账号", "Import"), compact = true, enabled = !syncBusy) { syncAccount() }
                     Spacer(Modifier.width(6.dp))
                     GlassButton(t("导出 JSON", "Export JSON"), compact = true, enabled = !exportBusy && items.isNotEmpty()) { exportJson() }
-                    Spacer(Modifier.width(6.dp))
-                }
-                GlassButton(
-                    if (selecting) t("完成", "Done") else t("批量", "Batch"),
-                    compact = true,
-                    enabled = !batchBusy,
-                ) {
-                    selecting = !selecting
-                    if (!selecting) selected = emptySet()
                 }
             }
         }
@@ -264,6 +294,16 @@ fun SubscriptionsScreen() {
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
+                        if (!selecting) {
+                            item(key = "subs-select-hint", span = { GridItemSpan(maxLineSpan) }) {
+                                Text(
+                                    t("长按卡片进入批量操作", "Long press a card for batch actions"),
+                                    color = Glass.InkFaint,
+                                    fontSize = 11.sp,
+                                    modifier = Modifier.padding(horizontal = 4.dp),
+                                )
+                            }
+                        }
                         items(items, key = { it.id }) { item ->
                             SubscriptionCard(
                                 item = item,
@@ -291,41 +331,6 @@ fun SubscriptionsScreen() {
             }
         }
     }
-    // 批量选择操作条：悬浮在内容底部（导航栏上方）
-    if (selecting && items.isNotEmpty()) {
-        Box(
-            Modifier
-                .fillMaxSize()
-                .padding(start = 16.dp, end = 16.dp, bottom = if (GlassBridge.navVisible) 92.dp else 14.dp),
-            contentAlignment = Alignment.BottomCenter,
-        ) {
-            Row(
-                Modifier.fillMaxWidth().miuixCard(20.dp).padding(10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Text(
-                    t("已选 ${selected.size} 项", "${selected.size} selected"),
-                    color = Glass.InkDim, fontSize = 12.sp, fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.weight(1f),
-                    maxLines = 1,
-                )
-                GlassButton(
-                    if (selected.size == items.size) t("取消全选", "Clear") else t("全选", "All"),
-                    compact = true,
-                    enabled = !batchBusy,
-                ) {
-                    selected = if (selected.size == items.size) emptySet() else items.map { it.id }.toSet()
-                }
-                GlassButton(
-                    t("取消订阅", "Unsubscribe"),
-                    danger = true,
-                    compact = true,
-                    enabled = selected.isNotEmpty() && !batchBusy,
-                ) { removeSelected() }
-            }
-        }
-    }
     }
 }
 
@@ -346,7 +351,7 @@ private fun SubscriptionCard(
     Row(
         Modifier
             .fillMaxWidth()
-            .height(112.dp)
+            .height(132.dp)
             .miuixCard(20.dp)
             .combinedClickable(
                 onClick = { if (selecting) onToggleSelect() else onOpen() },

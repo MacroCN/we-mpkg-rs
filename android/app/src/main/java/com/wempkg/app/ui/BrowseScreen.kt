@@ -1159,8 +1159,15 @@ internal fun WorkshopFloatBar() {
     }
     val context = LocalContext.current
     val density = LocalDensity.current
-    // 横屏或矮屏时按可用高度收紧筛选面板，避免最底部被底栏盖住
-    val filterMaxHeight = (LocalConfiguration.current.screenHeightDp.dp - 300.dp).coerceIn(56.dp, 360.dp)
+    // 横屏/矮屏展开筛选时收起排序与翻页行，把纵向空间让给筛选列表；高度仍按可用空间收紧，避免被底栏盖住
+    val screenHeight = LocalConfiguration.current.screenHeightDp.dp
+    val shortScreen = LocalConfiguration.current.screenHeightDp < 500
+    val compactFilters = shortScreen && store.showFilters
+    val filterMaxHeight = if (shortScreen) {
+        (screenHeight - 230.dp).coerceIn(96.dp, 260.dp)
+    } else {
+        360.dp
+    }
     val fx = Glass.config.floatBar
     val scope = rememberCoroutineScope()
     val focus = LocalFocusManager.current
@@ -1367,59 +1374,61 @@ internal fun WorkshopFloatBar() {
                     },
                 )
             }
-            Spacer(Modifier.height(8.dp))
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                sorts().forEach { (k, label) ->
-                    GlassChoiceChip(label, store.sort == k, dense = true, solid = true) { store.sort = k; store.page = 1; onChange() }
-                }
-                if (store.sort == "trend") {
-                    daysList().forEach { (v, label) ->
-                        GlassChoiceChip(label, store.days == v, dense = true, solid = true) { store.days = v; store.page = 1; onChange() }
+            if (!compactFilters) {
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    sorts().forEach { (k, label) ->
+                        GlassChoiceChip(label, store.sort == k, dense = true, solid = true) { store.sort = k; store.page = 1; onChange() }
+                    }
+                    if (store.sort == "trend") {
+                        daysList().forEach { (v, label) ->
+                            GlassChoiceChip(label, store.days == v, dense = true, solid = true) { store.days = v; store.page = 1; onChange() }
+                        }
                     }
                 }
-            }
-            Spacer(Modifier.height(8.dp))
-            // 翻页条也挂在这一层：跟搜索/筛选一起收起、一起恢复
-            Row(
-                Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.Center,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                PageBtn("‹", enabled = store.page > 1, size = 30) {
-                    store.page = (store.page - store.depth).coerceAtLeast(1)
-                    onChange()
-                    GlassBridge.scrollTopTick++
-                }
-                Text(
-                    t("第 ${store.page} 页", "p${store.page}"),
-                    color = Glass.InkDim,
-                    fontSize = 9.sp,
-                    maxLines = 1,
-                    modifier = Modifier.padding(horizontal = 6.dp),
-                )
-                listOf(1 to 30, 3 to 90, 5 to 150).forEach { (v, n) ->
-                    MiniChip(t("$n 条", "$n"), store.depth == v) {
-                        store.depth = v
-                        store.page = 1
+                Spacer(Modifier.height(8.dp))
+                // 翻页条也挂在这一层：跟搜索/筛选一起收起、一起恢复
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    PageBtn("‹", enabled = store.page > 1, size = 30) {
+                        store.page = (store.page - store.depth).coerceAtLeast(1)
                         onChange()
                         GlassBridge.scrollTopTick++
                     }
-                    Spacer(Modifier.width(4.dp))
-                }
-                PageBtn(
-                    "›",
-                    enabled = (BrowseStore.items?.size ?: 0) >= 30 * store.depth,
-                    size = 30,
-                ) {
-                    store.page += store.depth
-                    onChange()
-                    GlassBridge.scrollTopTick++
+                    Text(
+                        t("第 ${store.page} 页", "p${store.page}"),
+                        color = Glass.InkDim,
+                        fontSize = 9.sp,
+                        maxLines = 1,
+                        modifier = Modifier.padding(horizontal = 6.dp),
+                    )
+                    listOf(1 to 30, 3 to 90, 5 to 150).forEach { (v, n) ->
+                        MiniChip(t("$n 条", "$n"), store.depth == v) {
+                            store.depth = v
+                            store.page = 1
+                            onChange()
+                            GlassBridge.scrollTopTick++
+                        }
+                        Spacer(Modifier.width(4.dp))
+                    }
+                    PageBtn(
+                        "›",
+                        enabled = (BrowseStore.items?.size ?: 0) >= 30 * store.depth,
+                        size = 30,
+                    ) {
+                        store.page += store.depth
+                        onChange()
+                        GlassBridge.scrollTopTick++
+                    }
                 }
             }
             AnimatedVisibility(

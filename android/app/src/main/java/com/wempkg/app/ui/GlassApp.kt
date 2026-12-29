@@ -28,6 +28,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
@@ -203,6 +204,20 @@ object GlassBridge {
     var libraryRefreshTick by mutableStateOf(0)
     /** 详情页内部子页面（如作者主页再打开作品详情）的返回拦截，返回 true 表示已消费 */
     var localDetailBack: (() -> Boolean)? = null
+    /** 当前页的批量操作条；由各列表页通过 BindBatchBar 挂载，在顶层 overlay 画成液态玻璃 */
+    var batchBar by mutableStateOf<BatchBarState?>(null)
+    /** 批量模式下系统返回的拦截状态，绑定到对应 tab 页 */
+    var batchBack by mutableStateOf<BatchBackState?>(null)
+    /** 当前 HorizontalPager 页，供全局返回逻辑判断 */
+    var currentTab by mutableStateOf(0)
+
+    fun setBatchBar(owner: Any, page: Int, count: Int, actions: @Composable RowScope.() -> Unit) {
+        batchBar = BatchBarState(owner, page, count, actions)
+    }
+
+    fun clearBatchBar(owner: Any) {
+        if (batchBar?.owner === owner) batchBar = null
+    }
 
     @JvmStatic
     fun openNearSend(names: List<String>) {
@@ -243,6 +258,8 @@ object GlassBridge {
             detailId = null
             return true
         }
+        val bb = batchBack
+        if (bb != null && bb.page == currentTab && bb.handler()) return true
         // 工坊长按多选时，返回先退出多选而不是退出应用
         if (BrowseStore.pickedItems.isNotEmpty()) {
             BrowseStore.pickedItems.clear()
@@ -420,6 +437,7 @@ fun GlassApp(baseUrl: String) {
         val focusManager = LocalFocusManager.current
         val keyboard = LocalSoftwareKeyboardController.current
         LaunchedEffect(pager.currentPage) {
+            GlassBridge.currentTab = pager.currentPage
             focusManager.clearFocus(force = true)
             keyboard?.hide()
         }
@@ -496,6 +514,23 @@ fun GlassApp(baseUrl: String) {
                     // 下拉刷新指示器画在悬浮栏之后：下拉时要在最前面，不能被搜索栏压住
                     if (pager.currentPage == 0 && GlassBridge.detailItem == null && GlassBridge.playingItem == null) {
                         WorkshopRefreshBadge(Modifier.align(Alignment.TopCenter))
+                    }
+                    val batchBar = GlassBridge.batchBar
+                    if (batchBar != null && batchBar.page == pager.currentPage &&
+                        GlassBridge.detailItem == null && GlassBridge.playingItem == null && GlassBridge.nearMode == null
+                    ) {
+                        Box(
+                            Modifier
+                                .fillMaxSize()
+                                .padding(
+                                    start = 16.dp,
+                                    end = 16.dp,
+                                    bottom = if (GlassBridge.navVisible) 92.dp else 14.dp,
+                                ),
+                            contentAlignment = Alignment.BottomCenter,
+                        ) {
+                            BatchActionBar(batchBar.count) { batchBar.actions(this) }
+                        }
                     }
                     AnimatedVisibility(
                         visible = splashAlpha < 0.02f && GlassBridge.navVisible,
