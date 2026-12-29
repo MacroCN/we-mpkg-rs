@@ -62,6 +62,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -1216,18 +1219,17 @@ private fun ToolboxCard(content: @Composable ColumnScope.() -> Unit) {
     )
 }
 
-/** 工具箱轻量标签：用于概览参数与状态提示，避免长表格占满首屏 */
+/** 工具箱状态提示：圆点加文字，不使用胶囊底与描边，避免被误认为可点击控件 */
 @Composable
-private fun ToolboxTag(text: String, color: Color = Glass.InkDim) {
-    Box(
-        Modifier
-            .clip(RoundedCornerShape(50))
-            .background(color.copy(alpha = 0.12f))
-            .border(1.dp, color.copy(alpha = 0.28f), RoundedCornerShape(50))
-            .padding(horizontal = 10.dp, vertical = 5.dp),
+private fun ToolboxStatus(text: String, color: Color) {
+    Row(
+        modifier = Modifier.padding(top = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
+        Box(Modifier.size(6.dp).clip(CircleShape).background(color))
+        Spacer(Modifier.width(5.dp))
         Text(
-            text, color = color, fontSize = 11.sp, fontWeight = FontWeight.SemiBold,
+            text, color = color, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold,
             maxLines = 1, overflow = TextOverflow.Ellipsis,
         )
     }
@@ -1281,7 +1283,7 @@ private fun ToolboxSheet(
             }
         }
         Spacer(Modifier.width(10.dp))
-        ToolboxTag(statusText, statusColor)
+        ToolboxStatus(statusText, statusColor)
     }
     Spacer(Modifier.height(12.dp))
 
@@ -1343,28 +1345,40 @@ private fun ToolboxSheet(
         var mediaExpanded by remember(ins) { mutableStateOf(false) }
         var treeOpen by remember(ins) { mutableStateOf(false) }
 
-        // ---- 概览卡片：参数用标签呈现，来源/ID 与只读提示放到次要信息行 ----
+        // ---- 概览卡片：参数用纯文本信息行呈现，避免胶囊样式被误认为可点击 ----
         ToolboxCard {
-            FlowRow(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                ToolboxTag(outputTypeLabel(ins.str("type").ifEmpty { file.type }), Glass.Blue)
-                ToolboxTag(sizeText(ins.optLong("size", file.size)))
+            val facts = buildList {
+                add(outputTypeLabel(ins.str("type").ifEmpty { file.type }) to Glass.Blue)
+                add(sizeText(ins.optLong("size", file.size)) to Glass.InkDim)
                 if (!isZip) {
-                    if (width > 0 && height > 0) ToolboxTag("${width}×${height}")
-                    if (duration > 0.0 || video != null) ToolboxTag(durationLabel(duration))
-                    if (video != null || duration > 0.0) ToolboxTag(if (hasAudio) t("含音轨", "Audio") else t("无音轨", "No audio"))
-                    if (magic.isNotBlank() && !magicCompatible) ToolboxTag(t("仅桌面端格式", "Desktop only"), Glass.Warn)
-                    else if (magicCompatible) ToolboxTag(t("手机端兼容", "Mobile ready"))
-                    ToolboxTag(t("$entryCount 个条目", "$entryCount entries"))
-                    if (dataBytes > 0) ToolboxTag(t("数据 ${sizeText(dataBytes)}", "${sizeText(dataBytes)} data"))
+                    if (width > 0 && height > 0) add("${width}×${height}" to Glass.InkDim)
+                    if (duration > 0.0 || video != null) add(durationLabel(duration) to Glass.InkDim)
+                    if (video != null || duration > 0.0) add((if (hasAudio) t("含音轨", "Audio") else t("无音轨", "No audio")) to Glass.InkDim)
+                    if (magic.isNotBlank() && !magicCompatible) add(t("仅桌面端格式", "Desktop only") to Glass.Warn)
+                    else if (magicCompatible) add(t("手机端兼容", "Mobile ready") to Glass.InkDim)
+                    add(t("$entryCount 个条目", "$entryCount entries") to Glass.InkDim)
+                    if (dataBytes > 0) add(t("数据 ${sizeText(dataBytes)}", "${sizeText(dataBytes)} data") to Glass.InkDim)
                 } else {
-                    ToolboxTag(t("$entryCount 个文件", "$entryCount files"))
-                    ToolboxTag(t("只读目录", "Read-only"))
+                    add(t("$entryCount 个文件", "$entryCount files") to Glass.InkDim)
+                    add(t("只读目录", "Read-only") to Glass.InkDim)
                 }
             }
+            Text(
+                buildAnnotatedString {
+                    facts.forEachIndexed { index, (label, color) ->
+                        if (index > 0) {
+                            withStyle(SpanStyle(color = Glass.InkFaint)) { append(" · ") }
+                        }
+                        withStyle(
+                            SpanStyle(
+                                color = color,
+                                fontWeight = if (index == 0) FontWeight.SemiBold else FontWeight.Normal,
+                            ),
+                        ) { append(label) }
+                    }
+                },
+                fontSize = 12.sp, lineHeight = 18.sp,
+            )
             Spacer(Modifier.height(9.dp))
             val metaLine = buildList {
                 add(t("来源：", "Source: ") + outputSourceLabel(source, fromNear, itemId))
@@ -1386,10 +1400,11 @@ private fun ToolboxSheet(
             ToolboxCard {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Text(t("预检问题", "Precheck issues"), color = Glass.Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
-                    ToolboxTag(
+                    Text(
                         if (errors > 0) t("$errors 错误 · $warns 警告", "$errors errors · $warns warnings")
                         else t("$warns 项警告", "$warns warnings"),
-                        if (errors > 0) Glass.Danger else Glass.Warn,
+                        color = if (errors > 0) Glass.Danger else Glass.Warn,
+                        fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1,
                     )
                 }
                 Spacer(Modifier.height(7.dp))
