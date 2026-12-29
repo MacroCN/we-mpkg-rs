@@ -197,12 +197,18 @@ function reusableDownloadDir(itemId) {
 }
 
 /** 下载完整后落一个标记，供下次「降画质重打包」跳过下载直接复用 */
-function markDownloadComplete(itemId, dir) {
+function markDownloadComplete(itemId, dir, meta = {}) {
   try {
-    const safeId = require('./guard').assertItemId(itemId);
-    const mdir = path.join(config.CACHE_DIR, 'downloads-complete');
-    fs.mkdirSync(mdir, { recursive: true });
-    fs.writeFileSync(path.join(mdir, `${safeId}.json`), JSON.stringify({ itemId: safeId, dir, completedAt: Date.now() }));
+    const lib = require('./library');
+    let info = {};
+    try {
+      const proj = JSON.parse(fs.readFileSync(path.join(dir, 'project.json'), 'utf8').replace(/^\uFEFF/, ''));
+      if (proj && typeof proj === 'object') {
+        if (typeof proj.type === 'string') info.type = proj.type.toLowerCase();
+        if (typeof proj.title === 'string') info.title = proj.title;
+      }
+    } catch { /* project.json 缺失/损坏时只记基础字段 */ }
+    lib.markDownloaded(itemId, dir, Object.assign(info, meta || {}));
   } catch { /* 标记写不进去只影响下次复用，不影响本次任务 */ }
 }
 
@@ -358,8 +364,9 @@ function localWorkRoot(job) {
   const id = String((job && job.id) || 'job').replace(/[^a-zA-Z0-9_-]/g, '_');
   // 从源 pkg 的 <cache>/local-import/ 位置反推缓存根，避免异步清理时读到后来变化的 config.CACHE_DIR
   let cacheRoot = config.CACHE_DIR;
-  if (job && job.localPkg) {
-    const importDir = path.dirname(String(job.localPkg));
+  const localSrc = job && (job.localPkg || job.localVideo);
+  if (localSrc) {
+    const importDir = path.dirname(String(localSrc));
     if (path.basename(importDir) === 'local-import') cacheRoot = path.dirname(importDir);
   }
   return path.join(cacheRoot, 'local-jobs', id);
@@ -398,9 +405,114 @@ function reserveLocalOutName(title) {
 
 /** 移除本机导入任务的源文件（.pkg / .zip）与解包目录（成功后 / 任务卡片移除时调用） */
 async function clearLocalJobFiles(job) {
-  if (!job || !job.localPkg) return;
-  try { await fs.promises.unlink(String(job.localPkg)); } catch { /* 已不存在 */ }
+  if (!job || !(job.localPkg || job.localVideo)) return;
+  if (job.localPkg) { try { await fs.promises.unlink(String(job.localPkg)); } catch { /* 已不存在 */ } }
+  if (job.localVideo) { try { await fs.promises.unlink(String(job.localVideo)); } catch { /* 已不存在 */ } }
   try { await fs.promises.rm(localWorkRoot(job), { recursive: true, force: true }); } catch { /* ignore */ }
+}
+
+const LOCAL_VIDEO_EXT = new Set(['.mp4', '.webm', '.mkv', '.mov', '.m4v', '.avi', '.wmv']);
+
+/**
+ * 本机视频导入：把选中的本地视频包装成官方 video 类型工程（project.json type=video + file）
+ * 后复用现有转换/打包管线（含按档位降分辨率与写入 mpkg）。
+ */
+async function runLocalVideoJob(job, hooks = {}) {
+  const onLog = hooks.onLog || (() => {});
+  const onProgress = hooks.onProgress || (() => {});
+  const cancelled = () => !!(hooks.isCancelled && hooks.isCancelled());
+  const checkpoint = () => { if (cancelled()) throw new CancelledError(); };
+  const src = String(job.localVideo || '');
+  const ext = path.extname(src).toLowerCase();
+  if (!src || !LOCAL_VIDEO_EXT.has(ext)) throw new Error('本地视频任务缺少本机视频文件');
+  let st;
+  try { st = fs.statSync(src); } catch { throw new Error('本机视频源文件已不存在，请重新导入'); }
+  if (!st.isFile() || st.size <= 0) throw new Error('本机视频源文件无效或为空');
+  if (st.size > 3 * 1024 * 1024 * 1024) throw new Error('本地视频超过 3 GB 上限，无法打包');
+  onLog(`本机视频导入：${path.basename(src)}（${(st.size / 1048576).toFixed(1)} MB）`);
+
+  const workRoot = localWorkRoot(job);
+  const sourceDir = path.join(workRoot, 'source');
+  const readyMark = path.join(workRoot, 'video.ok');
+  const title = job.title || path.basename(src, ext) || 'local_video';
+  const videoName = `video${ext}`;
+  let prepared = false;
+  try { prepared = fs.existsSync(readyMark) && fs.existsSync(path.join(sourceDir, videoName)) && fs.existsSync(path.join(sourceDir, 'project.json')); } catch { prepared = false; }
+  if (!prepared) {
+    onProgress({ phase: 'prepare', detail: '准备本地视频工程' });
+    try { await fs.promises.rm(workRoot, { recursive: true, force: true }); } catch { /* ignore */ }
+    await fs.promises.mkdir(sourceDir, { recursive: true });
+    checkpoint();
+    const dest = path.join(sourceDir, videoName);
+    // 同盘优先硬链接（不额外占空间），跨盘/不支持时退回复制
+    try { fs.linkSync(src, dest); } catch {
+      try { await fs.promises.copyFile(src, dest); } catch (e) { throw new Error(`读取本地视频失败：${e && e.message ? e.message : e}`); }
+    }
+    const project = {
+      title,
+      type: 'video',
+      file: videoName,
+      tags: ['Video'],
+      description: '',
+      contentrating: 'Everyone',
+      general: {
+        properties: {
+          schemecolor: { order: 0, text: 'ui_browse_properties_scheme_color', type: 'color', value: '0 0 0 1' },
+        },
+        supportsaudioprocessing: false,
+      },
+    };
+    fs.writeFileSync(path.join(sourceDir, 'project.json'), JSON.stringify(project, null, 2));
+    try { fs.writeFileSync(readyMark, JSON.stringify({ size: st.size, at: Date.now() })); } catch { /* ignore */ }
+    onLog('已按官方视频壁纸结构生成 project.json');
+  } else {
+    onLog('复用上次已准备的视频工程目录');
+  }
+  checkpoint();
+  onProgress({ phase: 'prepare', detail: '准备转换' });
+  const outName = reserveLocalOutName(title);
+  let res = null;
+  try {
+    res = await packInWorker(sourceDir, {
+      id: 'local',
+      title,
+      outName,
+      preset: job.preset,
+      videoPreset: job.videoPreset,
+      preserveAudio: job.preserveAudio,
+      videoMagic: job.videoMagic,
+      outDir: config.OUTPUT_DIR,
+      onLog,
+      onProgress: (p) => onProgress(Object.assign({ phase: p.phase }, p)),
+    }, { onLog, onProgress, isCancelled: hooks.isCancelled });
+  } catch (e) {
+    if ((e && e.cancelled) || cancelled()) {
+      try { fs.rmSync(path.join(config.OUTPUT_DIR, outName), { force: true }); } catch { /* ignore */ }
+      throw e;
+    }
+    const rawMsg = e && e.message ? String(e.message) : String(e);
+    const wrapped = new Error(/本机|本地视频/.test(rawMsg) ? rawMsg : `本地视频转换失败：${rawMsg}`);
+    if (e && e.code) wrapped.code = e.code;
+    throw wrapped;
+  } finally {
+    localOutReserved.delete(outName.toLowerCase());
+  }
+  if (cancelled()) {
+    try { if (res && res.outFile) fs.rmSync(res.outFile, { force: true }); } catch { /* ignore */ }
+    throw new CancelledError('任务已取消（本次生成的成品已删除）');
+  }
+  try { require('./outputinfo').recordLocalOutput(res.outFile, res.type); } catch { /* ignore */ }
+  onLog('全部完成');
+  if (hooks.onResultReady) {
+    try { await hooks.onResultReady(res); } catch (e) { onLog(`⚠ 任务终态预落盘失败: ${e && e.message ? e.message : e}`); }
+  }
+  try {
+    await clearLocalJobFiles(job);
+    onLog('已清理本地视频源文件与工程缓存');
+  } catch (e) {
+    onLog(`⚠ 清理本地视频临时文件失败: ${e && e.message ? e.message : e}`);
+  }
+  return { result: res, dlDir: null };
 }
 
 /**
@@ -531,14 +643,90 @@ async function runLocalPkgJob(job, hooks = {}) {
   return { result: res, dlDir: null };
 }
 
+/** 下载完成后的打包/导出（普通任务与下载库重转共用） */
+async function packDownloaded(job, itemId, dlDir, hooks, onLog, onProgress, checkpoint) {
+  const cancelled = () => !!(hooks.isCancelled && hooks.isCancelled());
+  // 「下载原始资源」：不产出 mpkg，把原始资源打成 zip（scene 先解包 pkg，web 走离线网页包）
+  if (job.raw) {
+    onLog('导出模式：下载原始资源（打包 zip）');
+    const res = await packInWorker(dlDir, {
+      id: itemId,
+      title: job.title,
+      outDir: config.OUTPUT_DIR,
+    }, {
+      onLog,
+      onProgress: (p) => onProgress(Object.assign({ phase: p.phase || 'rawexport' }, p)),
+      isCancelled: hooks.isCancelled,
+    }, 'raw');
+    if (cancelled()) {
+      try { if (res.outFile) fs.rmSync(res.outFile, { force: true }); } catch { /* ignore */ }
+      throw new CancelledError('任务已取消（本次导出的原始资源包已删除）');
+    }
+    checkpoint();
+    onLog('全部完成');
+    return { result: res, dlDir };
+  }
+
+  let reference = job.reference || null;
+  if (!reference) {
+    const refGuess = path.join(config.ROOT, 'refs', `${itemId}.mpkg`);
+    if (fs.existsSync(refGuess)) {
+      reference = refGuess;
+      onLog(`发现参考 mpkg: ${refGuess}`);
+    }
+  }
+  checkpoint();
+  const res = await packInWorker(dlDir, {
+    id: itemId,
+    title: job.title,
+    reference,
+    preset: job.preset,
+    videoPreset: job.videoPreset,
+    preserveAudio: job.preserveAudio,
+    videoMagic: job.videoMagic,
+    outDir: config.OUTPUT_DIR,
+    onLog,
+    onProgress: (p) => onProgress(Object.assign({ phase: p.phase }, p)),
+  }, { onLog, onProgress, isCancelled: hooks.isCancelled });
+  // 打包中途被「移除」：成品已经落盘了，删掉它，别留下没人认领的 mpkg（缓存保留可续传）
+  if (cancelled()) {
+    try { if (res.outFile) fs.rmSync(res.outFile, { force: true }); } catch { /* ignore */ }
+    throw new CancelledError('任务已取消（本次生成的成品已删除）');
+  }
+  checkpoint();
+  onLog('全部完成');
+  return { result: res, dlDir };
+}
+
+/** 下载库重转：直接复用已下载的原始资源，不重新下载 */
+async function runLibraryConvertJob(job, hooks = {}) {
+  const onLog = hooks.onLog || (() => {});
+  const onProgress = hooks.onProgress || (() => {});
+  const checkpoint = () => { if (hooks.isCancelled && hooks.isCancelled()) throw new CancelledError(); };
+  const itemId = String(job.itemId);
+  onLog(`开始从下载库重新转换条目 ${itemId}`);
+  const cachedDir = reusableDownloadDir(itemId);
+  if (!cachedDir) {
+    const e = new Error('下载库中没有该条目的完整原始资源，请重新下载后再转换');
+    e.code = 'LIBRARY_MISSING';
+    throw e;
+  }
+  onLog('下载库原始资源完整，跳过下载直接转换');
+  try { require('./library').updateMeta(itemId, { title: job.title }); } catch { /* ignore */ }
+  return packDownloaded(job, itemId, cachedDir, hooks, onLog, onProgress, checkpoint);
+}
+
 /**
  * 执行一条任务。
  * @param {{itemId:string,title:string,raw:boolean,reference?:string,preset?:string,
- *          videoPreset?:string,preserveAudio?:boolean,videoMagic?:string,localPkg?:string}} job
+ *          videoPreset?:string,preserveAudio?:boolean,videoMagic?:string,localPkg?:string,
+ *          localVideo?:string,fromLibrary?:boolean}} job
  * @param {{onLog?:Function,onProgress?:Function,isCancelled?:Function}} hooks
  */
 async function runJob(job, hooks = {}) {
+  if (job.localVideo) return runLocalVideoJob(job, hooks);
   if (job.localPkg) return runLocalPkgJob(job, hooks);
+  if (job.fromLibrary) return runLibraryConvertJob(job, hooks);
   const onLog = hooks.onLog || (() => {});
   const onProgress = hooks.onProgress || (() => {});
   const cancelled = () => !!(hooks.isCancelled && hooks.isCancelled());
@@ -575,67 +763,12 @@ async function runJob(job, hooks = {}) {
   checkpoint();
 
   const dlDir = dl.dir || null;
-  if (!dl.reused) markDownloadComplete(itemId, dlDir);
+  if (!dl.reused) markDownloadComplete(itemId, dlDir, { title: job.title, preset: job.preset, bytes: job.progress && job.progress.total ? job.progress.total : undefined });
 
   // 下载阶段到此结束：趁打包还没开始把下载窗口的解码统计结掉。
-  // 否则这屏会拖到任务收尾才打，把打包阶段的墙钟和 worker/线程池 CPU 全算进
-  // 「吞吐 / Node CPU 账单」，小任务看上去像下载被拖慢（诊断包 d2 曾出现 3.8 MB/s）。
   try { require('./chunkfetch').flushDecodeStats('下载结束'); } catch { /* 诊断失败不影响任务 */ }
 
-  // 「下载原始资源」：不产出 mpkg，把原始资源打成 zip（scene 先解包 pkg，web 走离线网页包）
-  if (job.raw) {
-    onLog('导出模式：下载原始资源（打包 zip）');
-    // 在线程里做：ZIP 写入的 CRC 是逐字节 JS，离线网页包还要 spawnSync 解预览图、
-    // 逐文件 writeFileSync —— 300 MB 壁纸留在主线程就是一两秒的全局停摆
-    const res = await packInWorker(dl.dir, {
-      id: itemId,
-      title: job.title,
-      outDir: config.OUTPUT_DIR,
-    }, {
-      onLog,
-      onProgress: (p) => onProgress(Object.assign({ phase: p.phase || 'rawexport' }, p)),
-      isCancelled: hooks.isCancelled,
-    }, 'raw');
-    if (cancelled()) {
-      try { if (res.outFile) fs.rmSync(res.outFile, { force: true }); } catch { /* ignore */ }
-      throw new CancelledError('任务已取消（本次导出的原始资源包已删除）');
-    }
-    checkpoint();
-    onLog('全部完成');
-    // 缓存保留：任务卡片移除时才清，便于同条目再次导出不用重新下载
-    return { result: res, dlDir };
-  }
-
-  let reference = job.reference || null;
-  if (!reference) {
-    const refGuess = path.join(config.ROOT, 'refs', `${itemId}.mpkg`);
-    if (fs.existsSync(refGuess)) {
-      reference = refGuess;
-      onLog(`发现参考 mpkg: ${refGuess}`);
-    }
-  }
-  checkpoint();
-  const res = await packInWorker(dl.dir, {
-    id: itemId,
-    title: job.title,
-    reference,
-    preset: job.preset,
-    videoPreset: job.videoPreset,
-    preserveAudio: job.preserveAudio,
-    videoMagic: job.videoMagic,
-    outDir: config.OUTPUT_DIR,
-    onLog,
-    onProgress: (p) => onProgress(Object.assign({ phase: p.phase }, p)),
-  }, { onLog, onProgress, isCancelled: hooks.isCancelled });
-  // 打包中途被「移除」：成品已经落盘了，删掉它，别留下没人认领的 mpkg（缓存保留可续传）
-  if (cancelled()) {
-    try { if (res.outFile) fs.rmSync(res.outFile, { force: true }); } catch { /* ignore */ }
-    throw new CancelledError('任务已取消（本次生成的成品已删除）');
-  }
-  checkpoint();
-  onLog('全部完成');
-  // 缓存保留：任务卡片移除时才清，便于同条目降画质/换档重打包不重新下载
-  return { result: res, dlDir };
+  return packDownloaded(job, itemId, dlDir, hooks, onLog, onProgress, checkpoint);
 }
 
 module.exports = {
@@ -644,4 +777,5 @@ module.exports = {
   packInWorker, // 测试/诊断用：确认打包确实跑在 worker 线程
   downloadCacheDir, reusableDownloadDir, markDownloadComplete, clearDownloadCache,
   clearLocalJobFiles,
+  runLocalVideoJob, runLibraryConvertJob, LOCAL_VIDEO_EXT,
 };

@@ -1249,6 +1249,284 @@ function extractFilterGroups(html) {
 }
 
 
+// ---------------------------------------------------------------------------
+// 作者主页 / 账号订阅 / 详情评论（只读）
+// HTML 结构与工坊列表复用同一套 SSR 解析；所有文本先 cleanText 再返回。
+// ---------------------------------------------------------------------------
+const STEAM_ID_RE = /^\d{17}$/;
+const authorPageMemo = new Memo({ ttlMs: 60_000, staleMs: 0, max: 16 });
+const profileMemo = new Memo({ ttlMs: 10 * 60_000, staleMs: 0, max: 16 });
+const commentsMemo = new Memo({ ttlMs: 120_000, staleMs: 0, max: 32 });
+
+function assertSteamId(v) {
+  const id = String(v == null ? '' : v).trim();
+  if (!STEAM_ID_RE.test(id)) {
+    const err = new Error('作者 Steam ID 不合法');
+    err.statusCode = 400;
+    err.code = 'BAD_STEAM_ID';
+    throw err;
+  }
+  return id;
+}
+
+async function fetchWorkshopPageHtml(url, opts = {}) {
+  const useAccountCookie = opts.account === true && net.hasLoginCookie();
+  return withWorkshopLock(() => net.getText(url, {
+    timeout: 15000,
+    totalTimeout: 22_000,
+    retries: 0,
+    headers: {
+      Cookie: net.steamCookie(useAccountCookie ? {} : { anon: true }),
+      'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+    },
+  }));
+}
+
+async function parseWorkshopPage(html, hintAuthor = '') {
+  const parsed = parseBrowseHtml(html);
+  const hints = parsed.items || [];
+  if (!hints.length) return { items: [], total: parsed.total || 0, backend: 'html', legacy: !!parsed.legacy };
+  if (!parsed.legacy) {
+    const items = hints.map((it) => Object.assign({}, it, {
+      author: it.author || hintAuthor || '',
+      creator: it.creator || '',
+    }));
+    return { items, total: parsed.total || items.length, backend: 'html-ssr', legacy: false };
+  }
+  let details = [];
+  try { details = await getFileDetails(hints.map((h) => h.id)); } catch { /* 详情失败退回卡片数据 */ }
+  const map = new Map(details.map((d) => [String(d.publishedfileid), d]));
+  const items = hints.map((h) => {
+    const it = normalizeDetail(Object.assign({ publishedfileid: h.id }, map.get(h.id) || {}), h);
+    if (!it.author) it.author = hintAuthor || '';
+    return it;
+  });
+  return { items, total: parsed.total || items.length, backend: 'html', legacy: true };
+}
+
+/** 作者资料（公开 XML，无 API key 也能用；失败时降级为只有 steamId） */
+async function getAuthorProfile(steamId) {
+  const id = assertSteamId(steamId);
+  const r = await profileMemo.run(id, async () => {
+    let xml = '';
+    try {
+      xml = await net.getText(`https://steamcommunity.com/profiles/${id}/?xml=1`, {
+        timeout: 8000,
+        totalTimeout: 12_000,
+        retries: 0,
+        headers: { 'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8' },
+      });
+    } catch { /* 资料缺失不影响作品列表 */ }
+    const pick = (tag) => {
+      const m = xml.match(new RegExp(`<${tag}>\\s*(?:<!\\[CDATA\\[([\\s\\S]*?)\\]\\]>|([^<]*))\\s*</${tag}>`, 'i'));
+      return m ? cleanText(m[1] != null ? m[1] : m[2]).slice(0, 160) : '';
+    };
+    return {
+      id,
+      name: pick('steamID') || pick('realname') || `Steam 用户 ${id}`,
+      avatar: pick('avatarFull'),
+      onlineState: pick('onlineState'),
+      summary: pick('summary').slice(0, 600),
+      profileUrl: `https://steamcommunity.com/profiles/${id}/`,
+    };
+  });
+  return r.value;
+}
+
+/**
+ * 作者主页作品列表（只读）：profiles/<steamId>/myworkshopfiles/?appid=431960
+ */
+async function getAuthorPage(steamId, page = 1) {
+  const id = assertSteamId(steamId);
+  const p = Math.max(1, Math.min(50, Number.parseInt(String(page), 10) || 1));
+  const pageRes = await authorPageMemo.run(JSON.stringify([id, p]), async () => {
+    const profile = await getAuthorProfile(id);
+    const url = `https://steamcommunity.com/profiles/${id}/myworkshopfiles/?appid=${APP_ID}&numperpage=30&p=${p}`;
+    const html = await fetchWorkshopPageHtml(url, { account: false });
+    const parsed = await parseWorkshopPage(html, profile.name);
+    const items = parsed.items.slice(0, 30);
+    const total = parsed.total || 0;
+    const hasMore = items.length >= 30 && (total ? p * 30 < total : p < 50);
+    return { profile, items, total, page: p, hasMore, backend: parsed.backend };
+  });
+  return Object.assign({}, pageRes.value, { cached: pageRes.state !== 'miss' });
+}
+
+/**
+ * 读取当前登录账号的工坊订阅（只读 HTML 翻页），用于「首次登录后询问是否导入」。
+ * 返回原始条目数组；调用方（subs.js）负责去重并保存到本机。
+ */
+/** 判断返回页是否其实是登录/跳转页（登录态失效时 Steam 会回 200 的登录页，不能当成 0 条订阅） */
+function looksLikeLoginPage(html) {
+  const h = String(html || '');
+  return /id=["']loginForm["']/i.test(h) || /<title>\s*(?:Sign In|登录)/i.test(h);
+}
+
+/** 从任意版式的订阅页里抠出 publishedfileid（新老页面结构兜底，随后统一补详情） */
+function extractPublishedFileIds(html) {
+  const h = String(html || '');
+  const seen = new Set();
+  const out = [];
+  const patterns = [
+    /data-publishedfileid=["'](\d{1,20})["']/gi,
+    /publishedfileid\\?["']?\s*[:=]\s*\\?["']?(\d{1,20})/gi,
+    /sharedfile_(\d{1,20})/gi,
+    /[?&]id=(\d{1,20})(?:["'&\s<]|$)/gi,
+  ];
+  for (const re of patterns) {
+    let m;
+    while ((m = re.exec(h))) {
+      const id = m[1];
+      if (!require('./guard').isValidItemId(id) || seen.has(id)) continue;
+      seen.add(id);
+      out.push(id);
+      if (out.length >= 200) return out;
+    }
+  }
+  return out;
+}
+
+/** 解析订阅列表一页：先走通用工坊解析，失败时从 HTML/JSON 提取 ID 再用详情接口补齐 */
+async function parseSubscriptionPage(html) {
+  const parsed = await parseWorkshopPage(html);
+  if (parsed.items.length) return parsed;
+  const ids = extractPublishedFileIds(html);
+  if (!ids.length) return { items: [], total: parsed.total || 0, backend: 'empty' };
+  let details = [];
+  try { details = await getFileDetails(ids); } catch { /* 详情失败仍用 ID 占位 */ }
+  const map = new Map(details.map((d) => [String(d.publishedfileid), d]));
+  const items = ids.map((id) => normalizeDetail(Object.assign({ publishedfileid: id }, map.get(id) || {})));
+  return { items, total: Math.max(parsed.total || 0, items.length), backend: 'html-ids' };
+}
+
+async function fetchMySubscriptions(opts = {}) {
+  await ensureWebLogin();
+  const cookie = net.steamCookie();
+  const steamId = require('./webcookie').steamIdFromCookie(cookie);
+  if (!steamId || !STEAM_ID_RE.test(steamId)) {
+    const err = new Error('Steam 社区登录态尚未就绪，请稍后再试或重新登录');
+    err.statusCode = 409;
+    err.code = 'WEB_LOGIN_PENDING';
+    throw err;
+  }
+  const maxPages = Math.max(1, Math.min(20, Number.parseInt(opts.maxPages, 10) || 10));
+  const deadline = Date.now() + Math.max(10_000, Math.min(90_000, Number.parseInt(opts.timeoutMs, 10) || 55_000));
+  const out = [];
+  let pages = 0;
+  let total = 0;
+  // 首选创意工坊「已订阅」浏览页（与现有浏览解析链路同一套页面结构）；历史个人资料页与 /my/ 作为兜底。
+  const pageUrls = (p) => [
+    `https://steamcommunity.com/workshop/browse/?appid=${APP_ID}&browsefilter=mysubscriptions&section=readytouseitems&numperpage=30&p=${p}`,
+    `https://steamcommunity.com/profiles/${steamId}/myworkshopfiles/?appid=${APP_ID}&browsefilter=mysubscriptions&sortmethod=lastupdated&numperpage=30&p=${p}`,
+    `https://steamcommunity.com/my/myworkshopfiles/?appid=${APP_ID}&browsefilter=mysubscriptions&sortmethod=lastupdated&numperpage=30&p=${p}`,
+  ];
+  for (let p = 1; p <= maxPages; p++) {
+    if (Date.now() > deadline) break;
+    let parsed = null;
+    let sawLogin = false;
+    for (const url of pageUrls(p)) {
+      const html = await fetchWorkshopPageHtml(url, { account: true });
+      if (looksLikeLoginPage(html)) { sawLogin = true; continue; }
+      parsed = await parseSubscriptionPage(html);
+      if (parsed.items.length) break;
+    }
+    if (!parsed || !parsed.items.length) {
+      if (p === 1 && sawLogin) {
+        const err = new Error('Steam 社区登录态已失效，请重新登录后再导入订阅');
+        err.statusCode = 401;
+        err.code = 'WEB_LOGIN_EXPIRED';
+        throw err;
+      }
+      break;
+    }
+    pages = p;
+    if (parsed.total) total = Math.max(total, parsed.total);
+    out.push(...parsed.items);
+    if (parsed.items.length < 30) break;
+    if (total && out.length >= total) break;
+    if (p < maxPages && Date.now() < deadline) await net.sleep(350);
+  }
+  // 去重（多页边界/兜底解析可能重复），保持首次出现的顺序
+  const seen = new Set();
+  const items = out.filter((it) => {
+    const id = String(it && it.id || '');
+    if (!id || seen.has(id)) return false;
+    seen.add(id);
+    return true;
+  });
+  return { steamId, items, pages, total: total || items.length };
+}
+
+function htmlCommentText(v) {
+  // 评论正文允许换行：cleanText 会保留 <br> 转成 \n；限制长度避免异常长文拖垮列表
+  return cleanText(v).replace(/\r/g, '').slice(0, 4000).trim();
+}
+
+/**
+ * 详情页评论（只读，不提供发表/点赞）
+ * Steam 社区公开评论渲染接口：/comment/PublishedFile_Public/render/<creator>/<id>/?start=&count=
+ */
+async function getComments(id, creator, start = 0, count = 20) {
+  id = require('./guard').assertItemId(id);
+  const cr = assertSteamId(creator);
+  const s = Math.max(0, Math.min(10_000, Number.parseInt(String(start), 10) || 0));
+  const c = Math.max(1, Math.min(50, Number.parseInt(String(count), 10) || 20));
+  const key = JSON.stringify([id, cr, s, c]);
+  const r = await commentsMemo.run(key, async () => {
+    const url = `https://steamcommunity.com/comment/PublishedFile_Public/render/${cr}/${id}/?start=${s}&count=${c}&oldestfirst=0`;
+    const text = await net.getText(url, {
+      timeout: 12_000,
+      totalTimeout: 18_000,
+      retries: 0,
+      headers: {
+        Cookie: net.steamCookie(),
+        'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+        'X-Requested-With': 'XMLHttpRequest',
+      },
+    });
+    let data;
+    try { data = JSON.parse(text); } catch {
+      const err = new Error('评论接口返回了非 JSON 内容（可能被风控拦截）');
+      err.statusCode = 502;
+      throw err;
+    }
+    const html = String((data && data.comments_html) || '');
+    const total = Math.max(0, Number.parseInt(data && data.total_count, 10) || 0);
+    const re = /<div[^>]*class="[^"]*commentthread_comment\b[^"]*"[^>]*id="comment_(\d+)"[^>]*>/g;
+    const marks = [];
+    let m;
+    while ((m = re.exec(html))) marks.push({ id: m[1], index: m.index, end: re.lastIndex });
+    const comments = [];
+    for (let i = 0; i < marks.length && comments.length < c; i++) {
+      const cur = marks[i];
+      const block = html.slice(cur.index, i + 1 < marks.length ? marks[i + 1].index : Math.min(html.length, cur.index + 20_000));
+      const openTag = html.slice(cur.index, cur.end);
+      const author = block.match(/class="commentthread_author_link[^"]*"[^>]*>([\s\S]*?)<\/a>/i);
+      const body = block.match(/class="commentthread_comment_text"[^>]*>([\s\S]*?)<\/div>/i);
+      const tsMatch = block.match(/data-timestamp="(\d+)"/i);
+      const upMatch = block.match(/class="commentthread_upvote_count[^>]*>\s*([^<]*)</i);
+      const up = Math.max(0, Number.parseInt(String(upMatch ? upMatch[1] : '').replace(/[^\d]/g, ''), 10) || 0);
+      const textVal = htmlCommentText(body ? body[1] : '');
+      const hidden = /commentthread_comment_hidden/i.test(openTag) || /commentthread_comment_hidden/i.test(block.slice(0, 600));
+      const createdAt = tsMatch ? Math.max(0, Number.parseInt(tsMatch[1], 10) || 0) * 1000 : 0;
+      if (!textVal && !hidden) continue;
+      comments.push({
+        id: cur.id,
+        author: author ? cleanText(author[1]).slice(0, 120) : '',
+        text: hidden ? '' : textVal,
+        hidden,
+        upvotes: up,
+        createdAt,
+      });
+    }
+    const nextStart = s + comments.length;
+    const hasMore = comments.length >= c && nextStart < Math.max(total, nextStart + 1);
+    return { comments, start: s, count: c, total, nextStart, hasMore };
+  });
+  return Object.assign({ ok: true, id, creator: cr }, r.value, { cached: r.state !== 'miss' });
+}
+
+
 module.exports = {
   clearBrowseCache,
   APP_ID,
@@ -1276,6 +1554,12 @@ module.exports = {
   getFilterLabels,
   buildFilterLabels,
   getItemDetail,
+  getAuthorProfile,
+  getAuthorPage,
+  fetchMySubscriptions,
+  extractPublishedFileIds,
+  getComments,
+  assertSteamId,
   parseBrowseHtml,
   cleanText,
   buildBrowseUrl,

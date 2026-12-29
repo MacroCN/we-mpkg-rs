@@ -72,9 +72,12 @@ object Api {
         if (p == "/api/outputs/import" || p == "/api/outputs/repair" || p == "/api/outputs/extract" ||
             p == "/api/outputs/unpack" || p == "/api/outputs/replace" || p == "/api/storage/clean"
         ) return 600000
+        if (p == "/api/subscriptions/sync") return 120000
         return when {
             // 工坊列表后端最多等 25s 再回 504；客户端留 5s 余量，避免先超时看不到后端提示
             path.startsWith("/api/browse") -> 30000
+            p == "/api/author" || p == "/api/comments" -> 30000
+            p.startsWith("/api/library") || p.startsWith("/api/subscriptions") -> 120000
             p.startsWith("/api/play/") || p.startsWith("/api/item") -> 120000
             // 成品库列表/预检/删除和存储统计仍按 120s
             p == "/api/outputs" || p.startsWith("/api/outputs/") || p.startsWith("/api/storage") -> 120000
@@ -135,6 +138,7 @@ object Api {
         if (p == "/api/outputs/import" || p == "/api/outputs/repair" || p == "/api/outputs/extract" ||
             p == "/api/outputs/unpack" || p == "/api/outputs/replace" || p == "/api/storage/clean"
         ) return true
+        if (p == "/api/library/convert" || p == "/api/subscriptions/sync") return true
         return p.startsWith("/api/jobs/") && (p.endsWith("/resume") || p.endsWith("/retry"))
     }
 
@@ -143,6 +147,7 @@ object Api {
         val p = path.substringBefore('?')
         if (p == "/api/jobs" || p == "/api/cdn/test") return true
         if (p.startsWith("/api/outputs") || p.startsWith("/api/storage")) return true
+        if (p.startsWith("/api/library") || p.startsWith("/api/subscriptions")) return true
         return p.startsWith("/api/jobs/") &&
             (p.endsWith("/pause") || p.endsWith("/resume") || p.endsWith("/retry") ||
                 p.endsWith("/cancel") || p.endsWith("/forget"))
@@ -254,6 +259,8 @@ data class ShopItem(
     val subscriptions: Int,
     val fileSize: Long,
     val tags: List<String>,
+    /** 作者 Steam ID（17 位），用于作者主页与详情评论 */
+    val creator: String = "",
 )
 
 fun JSONObject.toShopItem(): ShopItem = ShopItem(
@@ -265,6 +272,7 @@ fun JSONObject.toShopItem(): ShopItem = ShopItem(
     subscriptions = intOf("subscriptions"),
     fileSize = optLong("fileSize", 0L),
     tags = arrOf("tags")?.let { a -> (0 until a.length()).map { a.optString(it) } } ?: emptyList(),
+    creator = str("creator"),
 )
 
 /** 下载任务（/api/jobs → jobs[]） */
@@ -289,8 +297,14 @@ data class Job(
     val packTotal: Int = 0,
     /** 工坊条目 id；旧任务可能为空 */
     val itemId: String = "",
-    /** 本机导入的桌面 pkg 转换任务（不来自工坊、不需要 Steam 账号） */
+    /** 本机导入的桌面 pkg / 本地视频转换任务（不来自工坊、不需要 Steam 账号） */
     val local: Boolean = false,
+    /** 只进入转换队列的任务（本机导入或下载库重转） */
+    val convertOnly: Boolean = false,
+    /** 下载库重转 */
+    val fromLibrary: Boolean = false,
+    /** 本地视频导入 */
+    val localVideo: Boolean = false,
     /** 服务端失败分类：title/hint 可直接展示，category 用于图标/重试判断 */
     val errorInfo: ErrorInfo? = null,
 )
@@ -326,6 +340,9 @@ fun JSONObject.toJob(): Job {
         packTotal = p?.intOf("packTotal") ?: 0,
         itemId = str("itemId"),
         local = optBoolean("local", false),
+        convertOnly = optBoolean("convertOnly", false),
+        fromLibrary = optBoolean("fromLibrary", false),
+        localVideo = optBoolean("localVideo", false),
         errorInfo = optJSONObject("errorInfo")?.let {
             ErrorInfo(
                 category = it.str("category"),

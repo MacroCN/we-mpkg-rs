@@ -4478,8 +4478,9 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
     assert.ok(ui.includes('importPreserveAudio = true') && ui.includes('importPreserveAudio = false'), '弹窗应提供保留/剥离音频选择');
     assert.ok(ui.includes('body.put("preset", importPreset)'), '提交导入时应带上画质档位');
     assert.ok(ui.includes('body.put("videoPreset", importVideoPreset)'), '提交导入时应带上视频画质');
-    assert.ok(ui.includes('body.put("preserveAudio", importPreserveAudio)'), '提交导入时应带上音频选项');
-    assert.ok(ui.includes('lower.endsWith(".pkg") || lower.endsWith(".zip")'), '.mpkg 直接导入，只有 .pkg/.zip 才提交转换选项');
+    assert.ok(ui.includes('body.put("preserveAudio"'), '提交导入时应带上音频选项');
+    assert.ok(ui.includes('body.put("preserveAudio", if (isVideo && !importAudioTouched) true else importPreserveAudio)'), '本地视频默认保留音频，其他导入遵循弹窗选项');
+    assert.ok(ui.includes('lower.endsWith(".pkg") || lower.endsWith(".zip") || isVideo'), '.mpkg 直接导入，只有 .pkg/.zip/本地视频才提交转换选项');
     assert.ok(ui.includes('runImportPicker()'), '确认选项后应拉起系统文件选择器');
   });
 
@@ -6110,7 +6111,7 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     }
   });
 
-  await testAsync('移除任务卡片时清理下载缓存', async () => {
+  await testAsync('移除任务卡片时保留下载库缓存（由下载库条目删除才清理）', async () => {
     const packjob = require('../src/packjob');
     const configMod = require('../src/config');
     const oldDown = configMod.config.DOWNLOAD_DIR;
@@ -6132,8 +6133,11 @@ test('saveToken replace：换账号不继承旧账号名', () => {
       const job = hub.add({ id: itemId });
       await waitUntil(() => hub.get(job.id) && hub.get(job.id).state === 'done');
       assert.strictEqual(hub.forget(job.id), true);
-      await waitUntil(() => !fs.existsSync(dir));
-      assert.strictEqual(fs.existsSync(dir), false, '移除卡片后下载缓存应删除');
+      await sleepMs(30);
+      assert.strictEqual(fs.existsSync(dir), true, '移除卡片不应删除下载库缓存');
+      const library = require('../src/library');
+      await library.removeItem(itemId);
+      assert.strictEqual(fs.existsSync(dir), false, '删除下载库条目后才清理缓存');
     } finally {
       hub.stop();
       configMod.config.DOWNLOAD_DIR = oldDown;
@@ -11138,6 +11142,225 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     assert.ok(dl.includes('part.length() != total416'), '长度与服务器不一致时必须拒绝残留 .part');
     assert.ok(/total416\s*<=\s*0[\s\S]{0,260}sha256\.isNullOrBlank\(\)/.test(dl) || dl.includes('服务端未给出完整包长度'),
       '无总长度且无 sha256 时必须拒绝，不能把任意残留当完整包');
+  });
+
+
+  console.log('\n[21] 订阅 / 下载库 / 双队列 / 作者与评论（新增功能回归）');
+
+  await testAsync('本地订阅：字段清洗、合并、导出 JSON、删除', async () => {
+    const subs = require('../src/subs');
+    const configMod = require('../src/config');
+    const oldCache = configMod.config.CACHE_DIR;
+    const oldOut = configMod.config.OUTPUT_DIR;
+    const base = tmp('subs');
+    try {
+      configMod.config.CACHE_DIR = path.join(base, 'cache');
+      configMod.config.OUTPUT_DIR = path.join(base, 'out');
+      await subs.clearAll();
+      const r1 = await subs.importItems([
+        {
+          id: '1234567890', title: '测试订阅', preview: 'javascript:alert(1)', author: '作者',
+          creator: '76561198000000001', tags: ['a', 'b', ''], source: 'account', subscriptions: 5,
+        },
+        { id: '../bad', title: 'x' },
+        { id: '2222222222', title: '第二项', preview: 'https://example.com/p.jpg' },
+      ], 'merge');
+      assert.strictEqual(r1.count, 2, '非法 id 应被丢弃');
+      const store = subs.getStore();
+      const first = store.items.find((x) => x.id === '1234567890');
+      assert.ok(first, '应保存合法订阅');
+      assert.strictEqual(first.preview, '', 'javascript: 预览地址必须被清洗');
+      assert.strictEqual(first.creator, '76561198000000001');
+      assert.strictEqual(first.tags.length, 2);
+      const addedAt = first.addedAt;
+      const r2 = await subs.importItems([{ id: '1234567890', title: '更新标题', source: 'local', addedAt: 123 }], 'merge');
+      assert.strictEqual(r2.updated, 1);
+      const after = subs.getStore().items.find((x) => x.id === '1234567890');
+      assert.strictEqual(after.title, '更新标题');
+      assert.strictEqual(after.addedAt, addedAt, '合并时应保留原有 addedAt');
+      assert.strictEqual(subs.exportPayload().format, 'wempkg-subscriptions');
+      const exp = await subs.exportToFile(configMod.config.OUTPUT_DIR);
+      assert.ok(exp.name.startsWith('subscriptions-') && exp.name.endsWith('.json'));
+      const parsed = JSON.parse(fs.readFileSync(exp.path, 'utf8'));
+      assert.strictEqual(parsed.count, 2);
+      assert.strictEqual(parsed.items.length, 2);
+      const rm = await subs.removeIds(['1234567890', 'not-an-id']);
+      assert.strictEqual(rm.removed, 1);
+      assert.strictEqual(subs.getStore().count, 1);
+    } finally {
+      await subs.clearAll();
+      configMod.config.CACHE_DIR = oldCache;
+      configMod.config.OUTPUT_DIR = oldOut;
+    }
+  });
+
+  await testAsync('下载库：扫描元数据、更新、删除释放原始资源', async () => {
+    const library = require('../src/library');
+    const configMod = require('../src/config');
+    const oldDown = configMod.config.DOWNLOAD_DIR;
+    const oldCache = configMod.config.CACHE_DIR;
+    const base = tmp('library');
+    try {
+      configMod.config.DOWNLOAD_DIR = path.join(base, 'downloads');
+      configMod.config.CACHE_DIR = path.join(base, 'cache');
+      const id = '555000111';
+      const dir = path.join(configMod.config.DOWNLOAD_DIR, `js-${id}`);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'project.json'), JSON.stringify({ title: '视频壁纸', type: 'video' }));
+      fs.writeFileSync(path.join(dir, 'video.mp4'), Buffer.alloc(2048));
+      library.markDownloaded(id, dir, { title: '视频壁纸', type: 'video', author: '作者A', preset: 'high' });
+      let list = await library.listLibrary();
+      assert.strictEqual(list.length, 1);
+      assert.strictEqual(list[0].itemId, id);
+      assert.strictEqual(list[0].type, 'video');
+      assert.strictEqual(list[0].author, '作者A');
+      assert.ok(list[0].bytes >= 2048);
+      library.updateMeta(id, { preset: 'balanced' });
+      assert.strictEqual((await library.getItem(id)).preset, 'balanced');
+      assert.throws(() => library._safeItemDir('../x'), /纯数字/);
+      await library.removeItem(id);
+      assert.strictEqual(fs.existsSync(dir), false, '删除条目应清理原始资源目录');
+      assert.strictEqual(fs.existsSync(library._markFile(id)), false, '删除条目应清理完整标记');
+      assert.strictEqual((await library.listLibrary()).length, 0);
+    } finally {
+      configMod.config.DOWNLOAD_DIR = oldDown;
+      configMod.config.CACHE_DIR = oldCache;
+    }
+  });
+
+  await testAsync('下载库重转与下载队列分离：下载被占满时转换队列仍能开跑', async () => {
+    const configMod = require('../src/config');
+    const oldDown = configMod.config.DOWNLOAD_DIR;
+    const oldCache = configMod.config.CACHE_DIR;
+    const base = tmp('dualqueue');
+    const hub = dlhub.createHub({
+      runner: (job) => {
+        if (job.fromLibrary) return Promise.resolve({ result: { outFile: '/tmp/c.mpkg', size: 1, type: 'video' } });
+        return new Promise((resolve) => setTimeout(() => resolve({ result: { outFile: '/tmp/d.mpkg', size: 1, type: 'scene' } }), 250));
+      },
+      file: path.join(tmp('dualqueue-state'), 'state.json'),
+      maxConcurrent: 1,
+      maxConvertConcurrent: 1,
+    });
+    try {
+      configMod.config.DOWNLOAD_DIR = path.join(base, 'downloads');
+      configMod.config.CACHE_DIR = path.join(base, 'cache');
+      const libId = '777000111';
+      const dir = path.join(configMod.config.DOWNLOAD_DIR, `js-${libId}`);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'project.json'), '{}');
+      const packjob = require('../src/packjob');
+      packjob.markDownloadComplete(libId, dir);
+      assert.throws(() => hub.add({ id: '777000222', fromLibrary: true }), /下载库/, '下载库缺失应拒绝重转');
+      const d1 = hub.add({ id: '300', title: '下载任务' });
+      const d2 = hub.add({ id: '301', title: '下载任务2' });
+      const c1 = hub.add({ id: libId, fromLibrary: true, preset: 'balanced' });
+      await waitUntil(() => hub.get(c1.id)?.state === 'done', 2000);
+      assert.strictEqual(hub.get(c1.id).state, 'done', '下载占满并发时转换任务仍应完成');
+      assert.strictEqual(hub.stats().maxConvertConcurrent, 1);
+      assert.ok(hub.get(d1.id).state === 'downloading' || hub.get(d1.id).state === 'queued');
+      await waitUntil(() => hub.get(d1.id)?.state === 'done' && hub.get(d2.id)?.state === 'done', 3000);
+      const hubView = hub.view ? hub.view(hub.get(c1.id)) : null;
+      if (hubView) assert.strictEqual(hubView.fromLibrary, true);
+      hub.forget(d1.id);
+      assert.strictEqual(fs.existsSync(dir), true, '普通任务 forget 不影响下载库缓存');
+    } finally {
+      hub.stop();
+      configMod.config.DOWNLOAD_DIR = oldDown;
+      configMod.config.CACHE_DIR = oldCache;
+    }
+  });
+
+  await testAsync('账号订阅导入：优先请求工坊已订阅页并解析，页面结构异常时兜底提取 ID', async () => {
+    const netMod = require('../src/net');
+    const wc = require('../src/webcookie');
+    const origGet = netMod.getText;
+    const origPost = netMod.postForm;
+    const origLogin = wc.getLoginCookie;
+    const steamId = '76561198000000001';
+    try {
+      wc.getLoginCookie = async () => ({ cookie: `steamLoginSecure=${steamId}%7C%7Ctoken`, steamId, at: Date.now() });
+      workshop.resetWebLogin();
+      const urls = [];
+      netMod.getText = async (url) => {
+        urls.push(url);
+        if (url.startsWith('https://steamcommunity.com/workshop/browse/')) {
+          return '<script type="application/json" id="valve-ssr-data">' + JSON.stringify({
+            loaders: { data: { results: [{ publishedfileid: '1234567890', title: '订阅壁纸', preview_url: 'https://example.com/a.jpg', creator: steamId }], total_count: 1 } },
+          }) + '</script>';
+        }
+        throw new Error('unexpected url ' + url);
+      };
+      const r1 = await workshop.fetchMySubscriptions();
+      assert.ok(urls[0].includes('/workshop/browse/') && urls[0].includes('appid=431960') && urls[0].includes('browsefilter=mysubscriptions'),
+        '应优先走创意工坊已订阅页：' + urls[0]);
+      assert.strictEqual(r1.items.length, 1);
+      assert.strictEqual(r1.items[0].id, '1234567890');
+      assert.strictEqual(r1.items[0].title, '订阅壁纸');
+
+      // 浏览页 0 条时回退个人资料订阅页，并支持从任意 JSON 结构里提取 publishedfileid 后再补详情
+      const urls2 = [];
+      netMod.getText = async (url) => {
+        urls2.push(url);
+        if (url.includes('/workshop/browse/')) return '<html>no items</html>';
+        if (url.includes('/myworkshopfiles/')) return '<html><script>window.__DATA__ = {"publishedfileid":"2222222222"};</script></html>';
+        throw new Error('unexpected url ' + url);
+      };
+      netMod.postForm = async () => JSON.stringify({
+        response: { publishedfiledetails: [{ result: 1, publishedfileid: '2222222222', title: '兜底壁纸', creator: steamId, preview_url: 'https://example.com/b.jpg' }] },
+      });
+      const r2 = await workshop.fetchMySubscriptions();
+      assert.strictEqual(r2.items.length, 1, '应通过兜底页面解析到订阅');
+      assert.strictEqual(r2.items[0].id, '2222222222');
+      assert.strictEqual(r2.items[0].title, '兜底壁纸');
+      assert.ok(urls2.some((u) => u.includes('/myworkshopfiles/')), '应尝试个人资料订阅页兜底');
+      assert.strictEqual(workshop.extractPublishedFileIds('<div data-publishedfileid="333333333">x</div>').join(','), '333333333');
+    } finally {
+      netMod.getText = origGet;
+      netMod.postForm = origPost;
+      wc.getLoginCookie = origLogin;
+      workshop.resetWebLogin();
+    }
+  });
+
+  await testAsync('作者主页与评论：HTML/XML 解析、ID 校验与只读评论分页字段', async () => {
+    const net = require('../src/net');
+    const origGetText = net.getText;
+    const origCookie = net.steamCookie;
+    const steamId = '76561198000000001';
+    try {
+      assert.throws(() => workshop.assertSteamId('123'), /不合法/);
+      assert.strictEqual(workshop.assertSteamId(steamId), steamId);
+      net.getText = async (url) => {
+        if (url.includes('?xml=1')) {
+          return '<profile><steamID><![CDATA[测试作者]]></steamID><avatarFull><![CDATA[https://example.com/a.jpg]]></avatarFull><onlineState>online</onlineState><summary><![CDATA[简介 <b>标签</b>]]></summary></profile>';
+        }
+        if (url.includes('/comment/PublishedFile_Public/render/')) {
+          return JSON.stringify({
+            total_count: 2,
+            comments_html: '<div class="commentthread_comment" id="comment_11" data-timestamp="1700000000"><a class="commentthread_author_link" href="#">Alice</a><div class="commentthread_comment_text">Hello &amp; hi</div><span class="commentthread_upvote_count">3</span></div>' +
+              '<div class="commentthread_comment commentthread_comment_hidden" id="comment_12"><div class="commentthread_comment_text">hidden</div></div>',
+          });
+        }
+        throw new Error('unexpected url ' + url);
+      };
+      net.steamCookie = () => 'steamLoginSecure=test';
+      const profile = await workshop.getAuthorProfile(steamId);
+      assert.strictEqual(profile.name, '测试作者');
+      assert.strictEqual(profile.avatar, 'https://example.com/a.jpg');
+      assert.ok(!profile.summary.includes('<b>'), '简介应清洗 HTML');
+      const cm = await workshop.getComments('987654321', steamId, 0, 20);
+      assert.strictEqual(cm.total, 2);
+      assert.strictEqual(cm.comments.length, 2);
+      assert.strictEqual(cm.comments[0].author, 'Alice');
+      assert.strictEqual(cm.comments[0].text, 'Hello & hi');
+      assert.strictEqual(cm.comments[0].upvotes, 3);
+      assert.strictEqual(cm.comments[1].hidden, true);
+      assert.strictEqual(cm.hasMore, false);
+    } finally {
+      net.getText = origGetText;
+      net.steamCookie = origCookie;
+    }
   });
 
   skipped += await require('./integration-tail-tests')({

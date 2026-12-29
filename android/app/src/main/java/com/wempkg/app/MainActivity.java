@@ -490,7 +490,7 @@ public class MainActivity extends ComponentActivity {
         }
     }
 
-    /** 系统文件选择器（SAF）：选 .mpkg / .pkg / 原格式 .zip 导入或替换媒体时用，选完拷到 Node 暂存目录再回传界面 */
+    /** 系统文件选择器（SAF）：选 .mpkg / .pkg / 原格式 .zip / 本地视频导入或替换媒体时用，选完拷到 Node 暂存目录再回传界面 */
     private void openFilePicker(int req) {
         try {
             Intent it = new Intent(Intent.ACTION_OPEN_DOCUMENT);
@@ -611,8 +611,11 @@ public class MainActivity extends ComponentActivity {
                 if (!name.endsWith(".pkg")) name = name.substring(0, name.length() - 4) + ".pkg";
             } else if (lower.endsWith(".zip")) {
                 if (!name.endsWith(".zip")) name = name.substring(0, name.length() - 4) + ".zip";
+            } else if (lower.endsWith(".mp4") || lower.endsWith(".webm") || lower.endsWith(".mkv") || lower.endsWith(".mov")
+                    || lower.endsWith(".m4v") || lower.endsWith(".avi") || lower.endsWith(".wmv")) {
+                // 本地视频导入：保留原扩展名，由服务端按官方视频壁纸结构打包
             } else {
-                throw new IOException(uiText("请选择 .mpkg、桌面 .pkg 或原格式 .zip 文件", "Please choose an .mpkg, desktop .pkg, or raw-format .zip file"));
+                throw new IOException(uiText("请选择 .mpkg、桌面 .pkg、原格式 .zip 或本地视频文件", "Please choose an .mpkg, desktop .pkg, raw-format .zip, or local video file"));
             }
         } else {
             String want = extLower(replaceEntry);

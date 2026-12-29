@@ -28,6 +28,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
@@ -37,7 +38,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
@@ -75,6 +78,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import org.json.JSONObject
+import kotlinx.coroutines.Dispatchers
 
 /** 本地界面偏好（主题模式），只影响这台设备 */
 object UiPrefs {
@@ -83,6 +88,7 @@ object UiPrefs {
     const val KEY_STYLE = "ui_style"
     const val KEY_LANG = "lang"
     const val KEY_CHANNEL = "update_channel"
+    const val KEY_SUB_IMPORT_ASKED = "subscription_import_asked"
 
     fun mode(context: android.content.Context): String =
         context.getSharedPreferences(NAME, android.content.Context.MODE_PRIVATE)
@@ -125,6 +131,16 @@ object UiPrefs {
     fun setChannel(context: android.content.Context, channel: String) {
         context.getSharedPreferences(NAME, android.content.Context.MODE_PRIVATE)
             .edit().putString(KEY_CHANNEL, channel).apply()
+    }
+
+    /** 首次登录后是否已经询问过「导入账号已订阅」 */
+    fun subscriptionImportAsked(context: android.content.Context): Boolean =
+        context.getSharedPreferences(NAME, android.content.Context.MODE_PRIVATE)
+            .getBoolean(KEY_SUB_IMPORT_ASKED, false)
+
+    fun setSubscriptionImportAsked(context: android.content.Context) {
+        context.getSharedPreferences(NAME, android.content.Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY_SUB_IMPORT_ASKED, true).apply()
     }
 
     fun isDark(context: android.content.Context, mode: String): Boolean = when (mode) {
@@ -182,6 +198,26 @@ object GlassBridge {
     var nearMode by mutableStateOf<String?>(null)
     /** 发送页要分享的成品文件名（位于输出目录） */
     var nearSendNames by mutableStateOf<List<String>>(emptyList())
+    /** 订阅数据变更（首次登录导入/账号同步）后通知订阅页刷新 */
+    var subsRefreshTick by mutableStateOf(0)
+    /** 下载库变更后通知下载库页刷新 */
+    var libraryRefreshTick by mutableStateOf(0)
+    /** 详情页内部子页面（如作者主页再打开作品详情）的返回拦截，返回 true 表示已消费 */
+    var localDetailBack: (() -> Boolean)? = null
+    /** 当前页的批量操作条；由各列表页通过 BindBatchBar 挂载，在顶层 overlay 画成液态玻璃 */
+    var batchBar by mutableStateOf<BatchBarState?>(null)
+    /** 批量模式下系统返回的拦截状态，绑定到对应 tab 页 */
+    var batchBack by mutableStateOf<BatchBackState?>(null)
+    /** 当前 HorizontalPager 页，供全局返回逻辑判断 */
+    var currentTab by mutableStateOf(0)
+
+    fun setBatchBar(owner: Any, page: Int, count: Int, actions: @Composable RowScope.() -> Unit) {
+        batchBar = BatchBarState(owner, page, count, actions)
+    }
+
+    fun clearBatchBar(owner: Any) {
+        if (batchBar?.owner === owner) batchBar = null
+    }
 
     @JvmStatic
     fun openNearSend(names: List<String>) {
@@ -202,7 +238,7 @@ object GlassBridge {
 
     @JvmStatic
     fun gotoSettings() {
-        requestedTab = 3
+        requestedTab = 4
     }
 
     @JvmStatic
@@ -215,11 +251,15 @@ object GlassBridge {
             playingItem = null
             return true
         }
+        val localBack = localDetailBack
+        if (localBack != null && localBack()) return true
         if (detailItem != null || detailId != null) {
             detailItem = null
             detailId = null
             return true
         }
+        val bb = batchBack
+        if (bb != null && bb.page == currentTab && bb.handler()) return true
         // 工坊长按多选时，返回先退出多选而不是退出应用
         if (BrowseStore.pickedItems.isNotEmpty()) {
             BrowseStore.pickedItems.clear()
@@ -269,6 +309,8 @@ fun GlassApp(baseUrl: String) {
     val serverUrl = remember { baseUrl.trimEnd('/').substringBefore('?') }
     var ready by remember { mutableStateOf(false) }
     var bootError by remember { mutableStateOf<String?>(null) }
+    var subImportPrompt by remember { mutableStateOf(false) }
+    var subImportBusy by remember { mutableStateOf(false) }
     // 启动探测失败后的终态：不再无限转圈，交给用户重试或导出诊断包
     var bootFailed by remember { mutableStateOf<String?>(null) }
     var bootAttempt by remember { mutableStateOf(0) }
@@ -334,6 +376,21 @@ fun GlassApp(baseUrl: String) {
     }
     LaunchedEffect(dark) { Glass.applyDark(dark) }
 
+    // 首次登录账号后只询问一次：是否把账号已订阅的工坊条目导入到本机订阅列表
+    LaunchedEffect(ready) {
+        if (!ready || UiPrefs.subscriptionImportAsked(ctx)) return@LaunchedEffect
+        while (true) {
+            val d = runCatchingCancellable { Api.get("/api/settings") }.getOrNull()
+            val logged = d != null && d.str("accountName").isNotBlank() && d.optBoolean("hasToken", false)
+            if (logged) {
+                subImportPrompt = true
+                break
+            }
+            // 用户也可能在设置页刚完成登录：持续低频轮询，已登录过就不再打扰
+            delay(4000)
+        }
+    }
+
     // 系统栏图标跟着主题走（浅色主题要深色图标，否则看不见）
     val rootView = LocalView.current
     LaunchedEffect(dark) {
@@ -358,7 +415,7 @@ fun GlassApp(baseUrl: String) {
 
     GlassTheme {
         // 四个页面放进横向 Pager：左右滑动切换（对齐 IT 之家的 ViewPager2 行为）
-        val pager = rememberPagerState(pageCount = { 4 })
+        val pager = rememberPagerState(pageCount = { 5 })
         // 底栏 / 悬浮搜索栏是否需要背景 Backdrop：两者都关闭模糊/折射（省电模板）或 Miuix 档时，
         // 整屏录屏没有任何消费方，直接画内容，省掉每帧一次全屏离屏录制。
         val contentBackdropNeeded = !Glass.solid &&
@@ -380,6 +437,7 @@ fun GlassApp(baseUrl: String) {
         val focusManager = LocalFocusManager.current
         val keyboard = LocalSoftwareKeyboardController.current
         LaunchedEffect(pager.currentPage) {
+            GlassBridge.currentTab = pager.currentPage
             focusManager.clearFocus(force = true)
             keyboard?.hide()
         }
@@ -389,7 +447,7 @@ fun GlassApp(baseUrl: String) {
                 if (target != null) {
                     GlassBridge.requestedTab = null
                     GlassBridge.navVisible = true
-                    val to = target.coerceIn(0, 3)
+                    val to = target.coerceIn(0, 4)
                     if (pager.currentPage != to) pager.animateScrollToPage(to)
                 }
             }
@@ -415,8 +473,9 @@ fun GlassApp(baseUrl: String) {
                     key(serverUrl) {
                         when (page) {
                             0 -> BrowseScreen()
-                            1 -> JobsScreen()
-                            2 -> OutputsScreen()
+                            1 -> SubscriptionsScreen()
+                            2 -> JobsScreen()
+                            3 -> OutputsScreen()
                             else -> SettingsScreen(
                                 themeMode = themeMode,
                                 onThemeMode = {
@@ -456,6 +515,23 @@ fun GlassApp(baseUrl: String) {
                     if (pager.currentPage == 0 && GlassBridge.detailItem == null && GlassBridge.playingItem == null) {
                         WorkshopRefreshBadge(Modifier.align(Alignment.TopCenter))
                     }
+                    val batchBar = GlassBridge.batchBar
+                    if (batchBar != null && batchBar.page == pager.currentPage &&
+                        GlassBridge.detailItem == null && GlassBridge.playingItem == null && GlassBridge.nearMode == null
+                    ) {
+                        Box(
+                            Modifier
+                                .fillMaxSize()
+                                .padding(
+                                    start = 16.dp,
+                                    end = 16.dp,
+                                    bottom = if (GlassBridge.navVisible) 92.dp else 14.dp,
+                                ),
+                            contentAlignment = Alignment.BottomCenter,
+                        ) {
+                            BatchActionBar(batchBar.count) { batchBar.actions(this) }
+                        }
+                    }
                     AnimatedVisibility(
                         visible = splashAlpha < 0.02f && GlassBridge.navVisible,
                         modifier = Modifier.align(Alignment.BottomCenter),
@@ -473,8 +549,9 @@ fun GlassApp(baseUrl: String) {
                             backdrop = contentBackdrop,
                             items = listOf(
                                 "◈" to t("工坊", "Workshop"),
-                                "↓" to t("任务", "Jobs"),
-                                "▤" to t("成品", "Library"),
+                                "★" to t("订阅", "Subs"),
+                                "▤" to t("任务", "Jobs"),
+                                "▦" to t("成品", "Outputs"),
                                 "◍" to t("设置", "Settings"),
                             ),
                         )
@@ -544,6 +621,57 @@ fun GlassApp(baseUrl: String) {
                     mode = mode,
                     sendNames = GlassBridge.nearSendNames,
                     onClose = { GlassBridge.closeNear() },
+                )
+            }
+            if (subImportPrompt) {
+                AlertDialog(
+                    onDismissRequest = {
+                        if (!subImportBusy) {
+                            subImportPrompt = false
+                            UiPrefs.setSubscriptionImportAsked(ctx)
+                        }
+                    },
+                    containerColor = Glass.cardHigh,
+                    title = { Text(t("导入账号已订阅？", "Import account subscriptions?"), color = Glass.Ink) },
+                    text = {
+                        Text(
+                            t("检测到已登录 Steam 账号。是否把账号里已订阅的工坊条目导入到本机「订阅」页？订阅只保存在本机，不会上传账号，也不会修改账号里的订阅。",
+                              "Signed in to Steam. Copy the Workshop items your account subscribes to into the local Subscriptions tab? They stay on this device and are never uploaded or used to change your account."),
+                            color = Glass.InkDim,
+                        )
+                    },
+                    confirmButton = {
+                        TextButton(enabled = !subImportBusy, onClick = {
+                            subImportBusy = true
+                            subImportPrompt = false
+                            UiPrefs.setSubscriptionImportAsked(ctx)
+                            // 关闭弹窗后用户仍可在订阅页手动再次导入/同步
+                            pageScope.launch {
+                                val r = runCatching { Api.postOk("/api/subscriptions/sync", JSONObject().put("mode", "merge")) }
+                                subImportBusy = false
+                                r.onSuccess {
+                                    GlassBridge.subsRefreshTick++
+                                    android.widget.Toast.makeText(
+                                        ctx,
+                                        t("已导入账号订阅：新增 ${it.optInt("added", 0)} 条", "Imported ${it.optInt("added", 0)} new subscription(s)"),
+                                        android.widget.Toast.LENGTH_SHORT,
+                                    ).show()
+                                }.onFailure { e ->
+                                    android.widget.Toast.makeText(
+                                        ctx,
+                                        e.message ?: t("导入账号订阅失败，可在订阅页重试", "Import failed — retry in Subscriptions"),
+                                        android.widget.Toast.LENGTH_SHORT,
+                                    ).show()
+                                }
+                            }
+                        }) { Text(t("导入", "Import"), color = Glass.Blue) }
+                    },
+                    dismissButton = {
+                        TextButton(enabled = !subImportBusy, onClick = {
+                            subImportPrompt = false
+                            UiPrefs.setSubscriptionImportAsked(ctx)
+                        }) { Text(t("暂不导入", "Not now"), color = Glass.InkDim) }
+                    },
                 )
             }
             // 连不上就明说，别让用户对着启动动画干等

@@ -1,9 +1,12 @@
 package com.wempkg.app.ui
 
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -19,7 +22,18 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -112,6 +126,10 @@ fun OutputsScreen() {
     var importPreset by remember { mutableStateOf("high") }
     var importVideoPreset by remember { mutableStateOf("") } // 空 = 跟随设备屏幕推荐
     var importPreserveAudio by remember { mutableStateOf(false) }
+    var importAudioTouched by remember { mutableStateOf(false) }
+    val gridState = rememberLazyGridState()
+    TopBarScrollHider(gridState)
+    LaunchedEffect(GlassBridge.scrollTopTick) { runCatching { gridState.animateScrollToItem(0) } }
 
     LaunchedEffect(tick, GlassBridge.nearMode) {
         loading = true
@@ -273,10 +291,13 @@ fun OutputsScreen() {
                 val body = JSONObject().put("path", stagedPath)
                 // .mpkg 是成品直接导入；桌面 .pkg / 原格式 .zip 才需要把转换选项交给服务端建任务
                 val lower = stagedPath.lowercase(Locale.ROOT)
-                if (lower.endsWith(".pkg") || lower.endsWith(".zip")) {
+                val videoExts = listOf(".mp4", ".webm", ".mkv", ".mov", ".m4v", ".avi", ".wmv")
+                val isVideo = videoExts.any { lower.endsWith(it) }
+                if (lower.endsWith(".pkg") || lower.endsWith(".zip") || isVideo) {
                     body.put("preset", importPreset)
                     if (importVideoPreset.isNotEmpty()) body.put("videoPreset", importVideoPreset)
-                    body.put("preserveAudio", importPreserveAudio)
+                    // 本地视频默认保留原声（未手动切换音频选项时），其它导入沿用原默认（剥离音频）
+                    body.put("preserveAudio", if (isVideo && !importAudioTouched) true else importPreserveAudio)
                 }
                 val r = Api.post("/api/outputs/import", body).requireOk()
                 if (r.optBoolean("queued", false)) {
@@ -288,7 +309,7 @@ fun OutputsScreen() {
                     }
                     Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
                     tick++
-                    GlassBridge.requestedTab = 1
+                    GlassBridge.requestedTab = 2
                     return@launch
                 }
                 val name = r.str("name")
@@ -541,32 +562,69 @@ fun OutputsScreen() {
         }
     }
 
+    val allSelected = files.isNotEmpty() && files.all { it.name in sel } && sel.size == files.size
+    val batchBarOwner = remember { Any() }
+    BindBatchBar(
+        owner = batchBarOwner,
+        page = 3,
+        visible = selectMode && sel.isNotEmpty(),
+        selectedCount = sel.size,
+    ) {
+        GlassButton(
+            if (allSelected) t("取消全选","Clear") else t("全选","All"),
+            compact = true,
+            enabled = !busy,
+        ) {
+            sel = if (allSelected) emptySet() else files.map { it.name }.toSet()
+        }
+        GlassButton(t("附近发送","Share"), primary = true, compact = true, enabled = !busy && sel.isNotEmpty()) {
+            GlassBridge.openNearSend(sel.toList())
+        }
+        GlassButton(if (busy) t("删除中…","Deleting…") else t("删除","Delete"), danger = true, compact = true, enabled = !busy) {
+            confirmDelete = true
+        }
+    }
+
+    BindBatchBack(owner = batchBarOwner, page = 3, enabled = selectMode) {
+        selectMode = false
+        sel = emptySet()
+    }
+
+    BackHandler(enabled = selectMode) {
+        selectMode = false
+        sel = emptySet()
+    }
+
     Column(Modifier.fillMaxSize()) {
+        CollapsingTopBar(GlassBridge.topBarVisible) {
         GlassHeader(
             t("成品库","Library"),
             if (loading) t("读取中…","Loading…") else t("共 ${files.size} 个 · 合计 ${sizeText(files.sumOf { it.size })}","${files.size} files · ${sizeText(files.sumOf { it.size })}"),
         ) {
-            if (files.isNotEmpty()) {
-                GlassButton(if (selectMode) t("完成","Done") else t("选择","Select")) {
-                    selectMode = !selectMode
-                    if (!selectMode) sel = emptySet()
+            if (selectMode) {
+                GlassButton(t("完成","Done"), compact = true) {
+                    selectMode = false
+                    sel = emptySet()
                 }
-                Spacer(Modifier.width(8.dp))
+                Spacer(Modifier.width(6.dp))
             }
-            GlassButton(t("刷新","Refresh"), enabled = !loading) { tick++ }
+            GlassButton(t("刷新","Refresh"), compact = true, enabled = !loading) { tick++ }
+        }
         }
 
-        // 顶部入口：附近分享配对、从系统导入 .mpkg / 桌面 .pkg / 原格式 .zip、缓存/旧成品/重复成品清理
+        // 顶部入口：附近分享配对、从系统导入 .mpkg / 桌面 .pkg / 原格式 .zip / 本地视频（清理已统一移入设置 → 清理缓存）
         Row(
             Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 2.dp),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            GlassButton(t("扫码配对","Pair devices"), primary = true) { GlassBridge.openNearPair() }
-            GlassButton(t("导入文件","Import"), enabled = !toolboxBusy && !storageBusy) {
-                if (!toolboxBusy && !storageBusy) importOptionsOpen = true
+            GlassButton(t("扫码配对","Pair devices"), primary = true, compact = true) { GlassBridge.openNearPair() }
+            GlassButton(t("导入文件","Import"), compact = true, enabled = !toolboxBusy && !storageBusy) {
+                if (!toolboxBusy && !storageBusy) {
+                    importAudioTouched = false
+                    importOptionsOpen = true
+                }
             }
-            GlassButton(t("清理","Clean up"), enabled = !toolboxBusy && !storageBusy) { openStorage() }
         }
         Text(
             t("车机等设备展示二维码，手机扫码配对后可从已配对列表直接发送","Scan the device's QR once to pair, then send from the paired list"),
@@ -582,22 +640,6 @@ fun OutputsScreen() {
         }
         Spacer(Modifier.height(4.dp))
 
-        if (selectMode) {
-            Row(
-                Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 2.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                GlassChoiceChip(
-                    if (sel.size == files.size && files.isNotEmpty()) t("取消全选","Unselect all") else t("全选","Select all"),
-                    false,
-                ) {
-                    sel = if (sel.size == files.size) emptySet() else files.map { it.name }.toSet()
-                }
-                Text(t("已选 ${sel.size} 项","${sel.size} selected"), color = Glass.InkFaint, fontSize = 11.sp)
-            }
-        }
-
         Box(Modifier.weight(1f)) {
             when {
                 error != null && files.isEmpty() && history.isEmpty() -> GlassHint(error!!, Modifier.padding(16.dp)) {
@@ -608,101 +650,100 @@ fun OutputsScreen() {
                         if (dir.isNotBlank()) t("（$dir）", " ($dir)") else "",
                     Modifier.padding(16.dp),
                 )
-                else -> LazyColumn(
-                    Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(
-                        start = 16.dp,
-                        end = 16.dp,
-                        top = 6.dp,
-                        bottom = if (GlassBridge.navVisible) 96.dp else 20.dp,
-                    ),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    if (error != null) {
-                        // 已有本地数据时不要把整页替换成错误页：顶部提示 + 重试，下面的成品和历史仍可操作
-                        item(key = "outputs-error") {
-                            GlassHint(error!!, Modifier.padding(horizontal = 0.dp)) {
-                                GlassButton(t("重试","Retry"), primary = true) { tick++ }
+                else -> BoxWithConstraints(Modifier.fillMaxSize()) {
+                    val twoCol = maxWidth >= 600.dp
+                    LazyVerticalGrid(
+                        columns = GridCells.Fixed(if (twoCol) 2 else 1),
+                        state = gridState,
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(
+                            start = 16.dp,
+                            end = 16.dp,
+                            top = 6.dp,
+                            bottom = if (selectMode) 156.dp else if (GlassBridge.navVisible) 96.dp else 20.dp,
+                        ),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        if (!selectMode) {
+                            item(key = "outputs-select-hint", span = { GridItemSpan(maxLineSpan) }) {
+                                Text(
+                                    t("长按卡片进入批量操作", "Long press a card for batch actions"),
+                                    color = Glass.InkFaint,
+                                    fontSize = 11.sp,
+                                    modifier = Modifier.padding(horizontal = 4.dp),
+                                )
                             }
                         }
-                    }
-                    if (history.isNotEmpty()) {
-                        item(key = "near-history") {
-                            NearHistoryPanel(
-                                records = history,
-                                onClear = {
-                                    scope.launch {
-                                        runCatchingCancellable { Api.postOk("/api/near/history/clear") }
-                                            .onSuccess {
-                                                history = emptyList()
-                                                historySig = ""
-                                            }
-                                            .onFailure {
-                                                Toast.makeText(
-                                                    context,
-                                                    it.message ?: t("清空传输记录失败", "Failed to clear transfer history"),
-                                                    Toast.LENGTH_SHORT,
-                                                ).show()
-                                            }
+                        if (error != null) {
+                            // 已有本地数据时不要把整页替换成错误页：顶部提示 + 重试，下面的成品和历史仍可操作
+                            item(key = "outputs-error", span = { GridItemSpan(maxLineSpan) }) {
+                                GlassHint(error!!, Modifier.padding(horizontal = 0.dp)) {
+                                    GlassButton(t("重试","Retry"), primary = true, compact = true) { tick++ }
+                                }
+                            }
+                        }
+                        if (history.isNotEmpty()) {
+                            item(key = "near-history", span = { GridItemSpan(maxLineSpan) }) {
+                                NearHistoryPanel(
+                                    records = history,
+                                    onClear = {
+                                        scope.launch {
+                                            runCatchingCancellable { Api.postOk("/api/near/history/clear") }
+                                                .onSuccess {
+                                                    history = emptyList()
+                                                    historySig = ""
+                                                }
+                                                .onFailure {
+                                                    Toast.makeText(
+                                                        context,
+                                                        it.message ?: t("清空传输记录失败", "Failed to clear transfer history"),
+                                                        Toast.LENGTH_SHORT,
+                                                    ).show()
+                                                }
+                                        }
+                                    },
+                                )
+                            }
+                        }
+                        items(files, key = { it.name }) { f ->
+                            OutputCard(
+                                file = f,
+                                selecting = selectMode,
+                                selected = f.name in sel,
+                                onSelectToggle = {
+                                    sel = if (f.name in sel) sel - f.name else sel + f.name
+                                },
+                                onLongPress = {
+                                    if (!selectMode) {
+                                        selectMode = true
+                                        sel = setOf(f.name)
                                     }
+                                },
+                                onImport = {
+                                    val path = if (dir.isBlank()) f.name else dir.trimEnd('/') + "/" + f.name
+                                    val msg = Native.get()?.openMpkg(path) ?: t("当前环境不支持导入","Not supported here")
+                                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                },
+                                onOpen = {
+                                    val path = if (dir.isBlank()) f.name else dir.trimEnd('/') + "/" + f.name
+                                    val msg = Native.get()?.openFile(path) ?: t("当前环境不支持打开","Not supported here")
+                                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                },
+                                onShare = { GlassBridge.openNearSend(listOf(f.name)) },
+                                onToolbox = { openToolbox(f) },
+                                onOpenDetail = { openDetail(f) },
+                                onDelete = {
+                                    sel = setOf(f.name)
+                                    confirmDelete = true
                                 },
                             )
                         }
-                    }
-                    items(files, key = { it.name }) { f ->
-                        OutputCard(
-                            file = f,
-                            selecting = selectMode,
-                            selected = f.name in sel,
-                            onSelectToggle = {
-                                sel = if (f.name in sel) sel - f.name else sel + f.name
-                            },
-                            onImport = {
-                                val path = if (dir.isBlank()) f.name else dir.trimEnd('/') + "/" + f.name
-                                val msg = Native.get()?.openMpkg(path) ?: t("当前环境不支持导入","Not supported here")
-                                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
-                            },
-                            onOpen = {
-                                val path = if (dir.isBlank()) f.name else dir.trimEnd('/') + "/" + f.name
-                                val msg = Native.get()?.openFile(path) ?: t("当前环境不支持打开","Not supported here")
-                                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
-                            },
-                            onShare = { GlassBridge.openNearSend(listOf(f.name)) },
-                            onToolbox = { openToolbox(f) },
-                            onOpenDetail = { openDetail(f) },
-                            onDelete = {
-                                sel = setOf(f.name)
-                                confirmDelete = true
-                            },
-                        )
                     }
                 }
             }
         }
 
-        if (selectMode && sel.isNotEmpty()) {
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .padding(
-                        start = 16.dp,
-                        end = 16.dp,
-                        top = 6.dp,
-                        bottom = if (GlassBridge.navVisible) 88.dp else 6.dp,
-                    ),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(t("已选 ${sel.size} 项","${sel.size} selected"), color = Glass.InkDim, fontSize = 12.sp, modifier = Modifier.weight(1f))
-                GlassButton(t("清空","Clear"), enabled = !busy) { sel = emptySet() }
-                GlassButton(t("附近发送","Share"), primary = true, enabled = !busy && sel.isNotEmpty()) {
-                    GlassBridge.openNearSend(sel.toList())
-                }
-                GlassButton(if (busy) t("删除中…","Deleting…") else t("删除","Delete"), danger = true, enabled = !busy) {
-                    confirmDelete = true
-                }
-            }
-        }
     }
 
     if (confirmDelete) {
@@ -769,8 +810,8 @@ fun OutputsScreen() {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
                         t(
-                            "选择 .mpkg 会直接导入成品库；选择桌面 .pkg 或原格式 .zip 时按以下选项转换为 MPKG。",
-                            ".mpkg files are imported directly; desktop .pkg / raw .zip files are converted with the options below.",
+                            "选择 .mpkg 会直接导入成品库；选择桌面 .pkg、原格式 .zip 或本地视频（mp4/webm 等）时按以下选项转换为 MPKG（本地视频按官方视频壁纸结构打包）。",
+                            ".mpkg files are imported directly; desktop .pkg, raw .zip or local videos (mp4/webm etc.) are converted with the options below (videos use the official video wallpaper structure).",
                         ),
                         color = Glass.InkDim, fontSize = 12.sp, lineHeight = 18.sp,
                     )
@@ -802,8 +843,14 @@ fun OutputsScreen() {
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        GlassChoiceChip(t("剥离音频", "Strip audio"), !importPreserveAudio, dense = true) { importPreserveAudio = false }
-                        GlassChoiceChip(t("保留音频", "Keep audio"), importPreserveAudio, dense = true) { importPreserveAudio = true }
+                        GlassChoiceChip(t("剥离音频", "Strip audio"), importAudioTouched && !importPreserveAudio, dense = true) {
+                            importPreserveAudio = false
+                            importAudioTouched = true
+                        }
+                        GlassChoiceChip(t("保留音频", "Keep audio"), importAudioTouched && importPreserveAudio, dense = true) {
+                            importPreserveAudio = true
+                            importAudioTouched = true
+                        }
                     }
                     Text(
                         t(
@@ -822,51 +869,6 @@ fun OutputsScreen() {
             },
             dismissButton = {
                 TextButton(onClick = { importOptionsOpen = false }) { Text(t("取消", "Cancel"), color = Glass.InkDim) }
-            },
-        )
-    }
-
-    // 清理缓存/旧成品/重复成品前二次确认，避免误删
-    confirmCleanTarget?.let { target ->
-        val title = when (target) {
-            "cache" -> t("清理缓存？", "Clear cache?")
-            "old" -> t("清理旧成品？", "Delete old outputs?")
-            else -> t("删除重复成品？", "Remove duplicate outputs?")
-        }
-        val sd = storageData
-        val text = when (target) {
-            "cache" -> t(
-                "将清空打包临时文件、本机导入残留文件、旧预览/播放缓存与旧日志；正在写入的包、运行中或待重试的本机导入任务和最近日志会保留。",
-                "Packing temp files, orphaned local-import files, old preview/play cache and old logs will be removed; active files, queued/retryable local-import tasks and recent logs are kept.",
-            )
-            "old" -> {
-                val days = sd?.optInt("olderThanDays", 30) ?: 30
-                val n = sd?.arrOf("oldFiles")?.length() ?: 0
-                val b = sd?.optLong("oldBytes", 0L) ?: 0L
-                t("将删除 $days 天前的 $n 个成品（共 ${humanSize(b)}），正在附近分享或传输的文件会跳过。", "Delete $n outputs older than $days days (${humanSize(b)}); files being shared are skipped.")
-            }
-            else -> {
-                val n = sd?.arrOf("duplicateGroups")?.length() ?: 0
-                val b = sd?.optLong("duplicateWastedBytes", 0L) ?: 0L
-                t("将删除 $n 组中较旧的重复成品，每组只保留最新一份（可释放 ${humanSize(b)}）。", "Delete older copies in $n duplicate group(s), keeping the newest of each (frees ${humanSize(b)}).")
-            }
-        }
-        AlertDialog(
-            onDismissRequest = { if (!storageBusy) confirmCleanTarget = null },
-            containerColor = Glass.cardHigh,
-            title = { Text(title, color = Glass.Ink) },
-            text = { Text(text, color = Glass.InkDim) },
-            confirmButton = {
-                TextButton(
-                    enabled = !storageBusy,
-                    onClick = {
-                        confirmCleanTarget = null
-                        cleanStorage(target)
-                    },
-                ) { Text(if (storageBusy) t("清理中…", "Cleaning…") else t("清理", "Clean"), color = Glass.Danger) }
-            },
-            dismissButton = {
-                TextButton(onClick = { confirmCleanTarget = null }, enabled = !storageBusy) { Text(t("取消", "Cancel"), color = Glass.InkDim) }
             },
         )
     }
@@ -906,17 +908,6 @@ fun OutputsScreen() {
                         onReplaceEntry = { entry -> pickReplacement(entry) },
                         onUnpack = { unpackCurrent() },
                         onClose = { modal = null; toolboxMsg = null },
-                    )
-                    "storage" -> StorageSheet(
-                        data = storageData,
-                        loading = storageLoading,
-                        error = storageErr,
-                        busy = storageBusy,
-                        message = storageMsg,
-                        messageErr = storageMsgErr,
-                        onRefresh = { loadStorage() },
-                        onClean = { target -> confirmCleanTarget = target },
-                        onClose = { modal = null; storageMsg = null },
                     )
                 }
             }
@@ -1014,13 +1005,14 @@ private fun OutputTypeBadge(type: String) {
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
 @Composable
 private fun OutputCard(
     file: OutputFile,
     selecting: Boolean,
     selected: Boolean,
     onSelectToggle: () -> Unit,
+    onLongPress: () -> Unit,
     onImport: () -> Unit,
     onOpen: () -> Unit,
     onShare: () -> Unit,
@@ -1034,7 +1026,10 @@ private fun OutputCard(
         Modifier
             .fillMaxWidth()
             .miuixCard(20.dp)
-            .clickable(enabled = selecting, onClick = onSelectToggle)
+            .combinedClickable(
+                onClick = { if (selecting) onSelectToggle() },
+                onLongClick = { if (selecting) onSelectToggle() else onLongPress() },
+            )
             .padding(14.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -1057,7 +1052,10 @@ private fun OutputCard(
                     Modifier
                         .weight(1f)
                         .clip(RoundedCornerShape(8.dp))
-                        .clickable(enabled = !selecting, onClick = onOpenDetail)
+                        .combinedClickable(
+                            onClick = { if (selecting) onSelectToggle() else onOpenDetail() },
+                            onLongClick = { if (selecting) onSelectToggle() else onLongPress() },
+                        )
                         .padding(vertical = 1.dp),
                     verticalAlignment = Alignment.Top,
                 ) {
@@ -1089,7 +1087,9 @@ private fun OutputCard(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
-                if (file.fromNear) GlassChip(t("来自附近设备","From nearby"))
+                if (file.fromNear) {
+                    Text(t("来自附近设备","From nearby"), color = Glass.InkFaint, fontSize = 10.sp, maxLines = 1)
+                }
                 if (file.itemId.isNotBlank()) {
                     Text(
                         "ID ${file.itemId}",
@@ -1108,18 +1108,20 @@ private fun OutputCard(
             }
             if (!selecting) {
                 Spacer(Modifier.height(10.dp))
-                FlowRow(
+                // 参考任务卡片：操作按钮同一行，删除按钮靠右对齐，不单独占一行拉高卡片
+                Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
                     if (file.kind != "zip") {
-                        GlassButton(t("导入","Import"), primary = true, onClick = onImport)
+                        GlassButton(t("导入","Import"), primary = true, compact = true, onClick = onImport)
                     }
-                    GlassButton(t("工具","Tools"), onClick = onToolbox)
-                    GlassButton(t("打开","Open"), onClick = onOpen)
-                    GlassButton(t("分享","Share"), onClick = onShare)
-                    GlassButton(t("删除","Delete"), danger = true, onClick = onDelete)
+                    GlassButton(t("工具","Tools"), compact = true, onClick = onToolbox)
+                    GlassButton(t("打开","Open"), compact = true, onClick = onOpen)
+                    GlassButton(t("分享","Share"), compact = true, onClick = onShare)
+                    Spacer(Modifier.weight(1f))
+                    GlassButton(t("删除","Delete"), danger = true, compact = true, onClick = onDelete)
                 }
             }
         }

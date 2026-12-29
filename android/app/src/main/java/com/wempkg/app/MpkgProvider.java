@@ -63,7 +63,7 @@ public class MpkgProvider extends ContentProvider {
      * 与 isAllowedFile 分开，避免 zip 被误当成 mpkg 塞给壁纸引擎。
      */
     public static boolean isAllowedExportFile(android.content.Context ctx, File f) {
-        return isAllowedInRoots(ctx, f, new String[]{".zip", ".mpkg", ".txt"});
+        return isAllowedInRoots(ctx, f, new String[]{".zip", ".mpkg", ".txt", ".json"});
     }
 
     public static String mimeOf(String name) {
@@ -71,6 +71,7 @@ public class MpkgProvider extends ContentProvider {
         if (n.endsWith(".zip")) return "application/zip";
         if (n.endsWith(".mpkg")) return MIME;
         if (n.endsWith(".txt")) return "text/plain";
+        if (n.endsWith(".json")) return "application/json";
         return "application/octet-stream";
     }
 
@@ -125,7 +126,7 @@ public class MpkgProvider extends ContentProvider {
         if (!inside) throw new FileNotFoundException("不在允许的目录内: " + f);
         // 即便目录在允许范围内，也只开放导出产物的扩展名白名单；目录里别的文件不归 provider 暴露
         String name = f.getName().toLowerCase(java.util.Locale.ROOT);
-        if (!name.endsWith(".mpkg") && !name.endsWith(".zip") && !name.endsWith(".txt")) {
+        if (!name.endsWith(".mpkg") && !name.endsWith(".zip") && !name.endsWith(".txt") && !name.endsWith(".json")) {
             throw new FileNotFoundException("不支持的文件类型: " + f.getName());
         }
         if (!f.isFile()) throw new FileNotFoundException(uri.toString());

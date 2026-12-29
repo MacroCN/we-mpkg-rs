@@ -1,5 +1,6 @@
 package com.wempkg.app.ui
 
+import android.content.pm.PackageManager
 import android.graphics.drawable.Animatable
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
@@ -90,6 +91,7 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
@@ -97,6 +99,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil3.asDrawable
@@ -317,6 +320,7 @@ private suspend fun saveBrowseCache(
                 put("title", it.title)
                 put("preview", it.preview)
                 put("author", it.author)
+                put("creator", it.creator)
                 put("description", it.description)
                 put("subscriptions", it.subscriptions)
                 put("fileSize", it.fileSize)
@@ -940,7 +944,7 @@ fun BrowseScreen() {
                                             t("先登录 Steam 再下载","Sign in to Steam first"),
                                             Toast.LENGTH_SHORT,
                                         ).show()
-                                        GlassBridge.requestedTab = 3
+                                        GlassBridge.requestedTab = 4
                                     } else {
                                         scope.launch {
                                             val err = queueJob(item, isWebItem(item), "high")
@@ -1075,7 +1079,7 @@ private fun BrowseHeader(needLogin: Boolean) {
                 color = Glass.Blue,
                 fontSize = 11.sp,
                 fontWeight = FontWeight.SemiBold,
-                modifier = Modifier.clickable { GlassBridge.requestedTab = 3 },
+                modifier = Modifier.clickable { GlassBridge.requestedTab = 4 },
             )
         }
         Spacer(Modifier.height(4.dp))
@@ -1156,6 +1160,21 @@ internal fun WorkshopFloatBar() {
     }
     val context = LocalContext.current
     val density = LocalDensity.current
+    // 手机横屏/矮屏展开筛选时才收起排序与翻页行，把纵向空间让给筛选列表；
+    // 平板（sw600dp+）与车机屏幕更宽裕，保留排序/翻页行。筛选面板高度按当前可用高度动态计算，避免被底栏盖住。
+    val config = LocalConfiguration.current
+    val screenHeight = config.screenHeightDp.dp
+    val automotive = remember(context) {
+        context.packageManager.hasSystemFeature(PackageManager.FEATURE_AUTOMOTIVE)
+    }
+    val largeScreenDevice = automotive || config.smallestScreenWidthDp >= 600
+    val compactScreen = config.screenHeightDp < 500 && !largeScreenDevice
+    val compactFilters = compactScreen && store.showFilters
+    val filterMaxHeight = if (compactScreen) {
+        (screenHeight - 230.dp).coerceIn(96.dp, 260.dp)
+    } else {
+        (screenHeight - 300.dp).coerceIn(140.dp, 360.dp)
+    }
     val fx = Glass.config.floatBar
     val scope = rememberCoroutineScope()
     val focus = LocalFocusManager.current
@@ -1362,59 +1381,61 @@ internal fun WorkshopFloatBar() {
                     },
                 )
             }
-            Spacer(Modifier.height(8.dp))
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                sorts().forEach { (k, label) ->
-                    GlassChoiceChip(label, store.sort == k, dense = true, solid = true) { store.sort = k; store.page = 1; onChange() }
-                }
-                if (store.sort == "trend") {
-                    daysList().forEach { (v, label) ->
-                        GlassChoiceChip(label, store.days == v, dense = true, solid = true) { store.days = v; store.page = 1; onChange() }
+            if (!compactFilters) {
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    sorts().forEach { (k, label) ->
+                        GlassChoiceChip(label, store.sort == k, dense = true, solid = true) { store.sort = k; store.page = 1; onChange() }
+                    }
+                    if (store.sort == "trend") {
+                        daysList().forEach { (v, label) ->
+                            GlassChoiceChip(label, store.days == v, dense = true, solid = true) { store.days = v; store.page = 1; onChange() }
+                        }
                     }
                 }
-            }
-            Spacer(Modifier.height(8.dp))
-            // 翻页条也挂在这一层：跟搜索/筛选一起收起、一起恢复
-            Row(
-                Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.Center,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                PageBtn("‹", enabled = store.page > 1, size = 30) {
-                    store.page = (store.page - store.depth).coerceAtLeast(1)
-                    onChange()
-                    GlassBridge.scrollTopTick++
-                }
-                Text(
-                    t("第 ${store.page} 页", "p${store.page}"),
-                    color = Glass.InkDim,
-                    fontSize = 9.sp,
-                    maxLines = 1,
-                    modifier = Modifier.padding(horizontal = 6.dp),
-                )
-                listOf(1 to 30, 3 to 90, 5 to 150).forEach { (v, n) ->
-                    MiniChip(t("$n 条", "$n"), store.depth == v) {
-                        store.depth = v
-                        store.page = 1
+                Spacer(Modifier.height(8.dp))
+                // 翻页条也挂在这一层：跟搜索/筛选一起收起、一起恢复
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    PageBtn("‹", enabled = store.page > 1, size = 30) {
+                        store.page = (store.page - store.depth).coerceAtLeast(1)
                         onChange()
                         GlassBridge.scrollTopTick++
                     }
-                    Spacer(Modifier.width(4.dp))
-                }
-                PageBtn(
-                    "›",
-                    enabled = (BrowseStore.items?.size ?: 0) >= 30 * store.depth,
-                    size = 30,
-                ) {
-                    store.page += store.depth
-                    onChange()
-                    GlassBridge.scrollTopTick++
+                    Text(
+                        t("第 ${store.page} 页", "p${store.page}"),
+                        color = Glass.InkDim,
+                        fontSize = 9.sp,
+                        maxLines = 1,
+                        modifier = Modifier.padding(horizontal = 6.dp),
+                    )
+                    listOf(1 to 30, 3 to 90, 5 to 150).forEach { (v, n) ->
+                        MiniChip(t("$n 条", "$n"), store.depth == v) {
+                            store.depth = v
+                            store.page = 1
+                            onChange()
+                            GlassBridge.scrollTopTick++
+                        }
+                        Spacer(Modifier.width(4.dp))
+                    }
+                    PageBtn(
+                        "›",
+                        enabled = (BrowseStore.items?.size ?: 0) >= 30 * store.depth,
+                        size = 30,
+                    ) {
+                        store.page += store.depth
+                        onChange()
+                        GlassBridge.scrollTopTick++
+                    }
                 }
             }
             AnimatedVisibility(
@@ -1443,6 +1464,7 @@ internal fun WorkshopFloatBar() {
                         onChange()
                     },
                     onClear = { picked.clear(); BrowseStore.pickedTouch++; store.page = 1; onChange() },
+                    maxHeight = filterMaxHeight,
                 )
             }
         }
@@ -1802,6 +1824,7 @@ private fun FilterPanel(
     onToggleOpen: (String) -> Unit,
     onToggle: (String, String) -> Unit,
     onClear: () -> Unit,
+    maxHeight: Dp,
 ) {
     // 面板是同一片玻璃的下半截：一条极细的分隔线分层，不再叠第二层玻璃（叠了会两层模糊、更花）
     Column(Modifier.fillMaxWidth().padding(top = 8.dp)) {
@@ -1814,9 +1837,9 @@ private fun FilterPanel(
         Column(
             Modifier
                 .fillMaxWidth()
-                .heightIn(max = 360.dp)
+                .heightIn(max = maxHeight)
                 .verticalScroll(rememberScrollState())
-                .padding(top = 10.dp, bottom = 2.dp),
+                .padding(top = 10.dp, bottom = 12.dp),
         ) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             Text(if (groups.isEmpty()) t("筛选条件加载中…","Loading filters…") else t("筛选","Filters"), color = Glass.InkDim, fontSize = 11.sp)
@@ -2095,6 +2118,52 @@ fun ShopDetail(card: ShopItem, onClose: () -> Unit) {
     var job by remember(card.id) { mutableStateOf<DJob?>(null) }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    // 作者主页（二级页，复用详情卡片区域）与只读评论翻页
+    var authorId by remember(card.id) { mutableStateOf<String?>(null) }
+    var comments by remember(card.id) { mutableStateOf<List<JSONObject>>(emptyList()) }
+    var commentTotal by remember(card.id) { mutableStateOf(0) }
+    var commentStart by remember(card.id) { mutableStateOf(0) }
+    var commentNext by remember(card.id) { mutableStateOf(0) }
+    var commentHasMore by remember(card.id) { mutableStateOf(false) }
+    var commentHistory by remember(card.id) { mutableStateOf<List<Int>>(emptyList()) }
+    var commentLoading by remember(card.id) { mutableStateOf(false) }
+    var commentErr by remember(card.id) { mutableStateOf<String?>(null) }
+    var commentTick by remember(card.id) { mutableStateOf(0) }
+    // 本地订阅状态：只写入本机「订阅」页，不上传 Steam 账号
+    var subbed by remember(card.id) { mutableStateOf(false) }
+    var subBusy by remember(card.id) { mutableStateOf(false) }
+    // 详情说明与评论区默认折叠，点击后再展开
+    var descExpanded by remember(card.id) { mutableStateOf(false) }
+    var commentsOpen by remember(card.id) { mutableStateOf(false) }
+
+    fun loadComments(start: Int, back: Boolean, creator: String) {
+        if (creator.isBlank() || commentLoading) return
+        commentLoading = true
+        commentErr = null
+        scope.launch {
+            try {
+                val r = Api.get("/api/comments?id=${card.id}&creator=$creator&start=$start&count=20")
+                val err = r.str("error")
+                if (err.isNotEmpty()) {
+                    commentErr = err
+                } else {
+                    if (back) commentHistory = commentHistory.dropLast(1)
+                    else if (start > 0) commentHistory = (commentHistory + commentStart).distinct()
+                    comments = parseJsonObjects(r.arrOf("comments"))
+                    commentTotal = r.intOf("total")
+                    commentStart = r.intOf("start")
+                    commentNext = r.intOf("nextStart")
+                    commentHasMore = r.optBoolean("hasMore", false)
+                }
+            } catch (c: kotlinx.coroutines.CancellationException) {
+                throw c
+            } catch (e: Exception) {
+                commentErr = e.message ?: t("读取评论失败", "Failed to load comments")
+            } finally {
+                commentLoading = false
+            }
+        }
+    }
 
     LaunchedEffect(card.id) {
         // 先用手里已有的摘要落一条浏览记录；后台补全详情后再更新一次预览/标题
@@ -2110,6 +2179,7 @@ fun ShopDetail(card: ShopItem, onClose: () -> Unit) {
                     title = if (fetched.title == "壁纸 ${card.id}" && card.title.isNotBlank()) card.title else fetched.title,
                     preview = fetched.preview.ifBlank { card.preview },
                     author = fetched.author.ifBlank { card.author },
+                    creator = fetched.creator.ifBlank { card.creator },
                 )
                 detailCache[card.id] = merged
                 item = merged
@@ -2128,6 +2198,65 @@ fun ShopDetail(card: ShopItem, onClose: () -> Unit) {
         val best = mine.maxByOrNull { rank[it.str("state")] ?: 0 } ?: return@LaunchedEffect
         job = best.toDJob()
         jobId = best.str("id").ifEmpty { null }
+    }
+
+    LaunchedEffect(card.id) {
+        val r = runCatchingCancellable { Api.get("/api/subscriptions") }.getOrNull()
+        val arr = r?.arrOf("items")
+        subbed = arr != null && (0 until arr.length()).any { arr.optJSONObject(it)?.str("id") == card.id }
+    }
+
+    fun toggleLocalSub() {
+        if (subBusy) return
+        subBusy = true
+        scope.launch {
+            try {
+                if (subbed) {
+                    Api.postOk("/api/subscriptions/remove", JSONObject().put("ids", org.json.JSONArray().put(item.id)))
+                    subbed = false
+                    Toast.makeText(context, t("已取消本地订阅", "Removed from local subscriptions"), Toast.LENGTH_SHORT).show()
+                } else {
+                    val one = JSONObject()
+                        .put("id", item.id)
+                        .put("title", item.title)
+                        .put("preview", item.preview)
+                        .put("author", item.author)
+                        .put("creator", item.creator)
+                        .put("description", item.description)
+                        .put("subscriptions", item.subscriptions)
+                        .put("fileSize", item.fileSize)
+                        .put("tags", org.json.JSONArray(item.tags))
+                        .put("source", "local")
+                    Api.postOk("/api/subscriptions/import", JSONObject().put("items", org.json.JSONArray().put(one)).put("mode", "merge"))
+                    subbed = true
+                    Toast.makeText(context, t("已加入本地订阅（不上传账号）", "Saved to local subscriptions (not uploaded)"), Toast.LENGTH_SHORT).show()
+                }
+                GlassBridge.subsRefreshTick++
+            } catch (c: CancellationException) {
+                throw c
+            } catch (e: Exception) {
+                Toast.makeText(context, e.message ?: t("订阅操作失败", "Subscription failed"), Toast.LENGTH_SHORT).show()
+            } finally {
+                subBusy = false
+            }
+        }
+    }
+
+    LaunchedEffect(card.id, item.creator) {
+        comments = emptyList()
+        commentHistory = emptyList()
+        commentStart = 0
+        commentNext = 0
+        commentTotal = 0
+        commentHasMore = false
+        commentErr = null
+        commentLoading = false
+        commentsOpen = false
+    }
+    LaunchedEffect(card.id, item.creator, commentTick, commentsOpen) {
+        if (commentsOpen && item.creator.isNotBlank() && comments.isEmpty() && !commentLoading) {
+            loadComments(0, back = false, creator = item.creator)
+        }
     }
 
     // 轮询当前任务：打包阶段 1s 一次，结束后自动停
@@ -2165,21 +2294,40 @@ fun ShopDetail(card: ShopItem, onClose: () -> Unit) {
                 // 一是浅色主题下压在封面上那种半透明白字几乎看不见，二是样式和下面
                 // 的画质档位/打包按钮统一成同一套胶囊按钮
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    GlassButton(t("关闭","Close")) { onClose() }
+                    GlassButton(t("关闭","Close"), compact = true) { onClose() }
                     // 网页类型没有可抽的 mp4，只有视频/场景类才有得播
                     if (!isWeb) {
-                        GlassButton(t("预览壁纸","Preview wallpaper"), primary = true) { GlassBridge.playingItem = item }
+                        GlassButton(t("预览壁纸","Preview wallpaper"), primary = true, compact = true) { GlassBridge.playingItem = item }
                     }
+                    GlassButton(
+                        if (subbed) t("已订阅（本地）", "Subscribed (local)") else t("本地订阅", "Subscribe locally"),
+                        compact = true,
+                        enabled = !subBusy,
+                    ) { toggleLocalSub() }
                 }
                 Spacer(Modifier.height(14.dp))
                 Text(item.title, color = Glass.Ink, fontSize = 20.sp, fontWeight = FontWeight.Bold)
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    t("订阅 ${item.subscriptions} · ${sizeText(item.fileSize)}","Subs ${item.subscriptions} · ${sizeText(item.fileSize)}") +
-                        if (item.author.isNotBlank()) " · ${item.author}" else "",
+                    t("订阅 ${item.subscriptions} · ${sizeText(item.fileSize)}","Subs ${item.subscriptions} · ${sizeText(item.fileSize)}"),
                     color = Glass.InkFaint,
                     fontSize = 12.sp,
                 )
+                if (item.author.isNotBlank()) {
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        t("作者：${item.author}", "By ${item.author}") + if (item.creator.isNotBlank()) " ›" else "",
+                        color = if (item.creator.isNotBlank()) Glass.Blue else Glass.InkFaint,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable(enabled = item.creator.isNotBlank()) {
+                                if (item.creator.isNotBlank()) authorId = item.creator
+                            }
+                            .padding(vertical = 2.dp),
+                    )
+                }
                 if (item.tags.isNotEmpty()) {
                     Spacer(Modifier.height(10.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -2188,7 +2336,30 @@ fun ShopDetail(card: ShopItem, onClose: () -> Unit) {
                 }
                 if (item.description.isNotBlank()) {
                     Spacer(Modifier.height(14.dp))
-                    Text(item.description, color = Glass.InkDim, fontSize = 12.sp, lineHeight = 19.sp)
+                    val descLong = item.description.length > 160 || item.description.count { it == '\n' } >= 4
+                    val collapsed = descLong && !descExpanded
+                    Text(
+                        item.description,
+                        color = Glass.InkDim,
+                        fontSize = 12.sp,
+                        lineHeight = 19.sp,
+                        maxLines = if (collapsed) 5 else Int.MAX_VALUE,
+                        overflow = if (collapsed) TextOverflow.Ellipsis else TextOverflow.Clip,
+                    )
+                    if (descLong) {
+                        Text(
+                            if (descExpanded) t("收起说明", "Show less")
+                            else t("展开全部说明（共 ${item.description.length} 字）", "Show full description (${item.description.length} chars)"),
+                            color = Glass.Blue,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier
+                                .padding(top = 4.dp)
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable { descExpanded = !descExpanded }
+                                .padding(vertical = 4.dp, horizontal = 2.dp),
+                        )
+                    }
                 }
 
                 Spacer(Modifier.height(18.dp))
@@ -2224,7 +2395,7 @@ fun ShopDetail(card: ShopItem, onClose: () -> Unit) {
                     if (BrowseStore.needLogin) {
                         Toast.makeText(context, t("先登录 Steam 再下载","Sign in to Steam first"), Toast.LENGTH_SHORT).show()
                         onClose()
-                        GlassBridge.requestedTab = 3
+                        GlassBridge.requestedTab = 4
                     } else {
                         busy = true
                         scope.launch {
@@ -2293,6 +2464,119 @@ fun ShopDetail(card: ShopItem, onClose: () -> Unit) {
                     )
                 }
 
+                Spacer(Modifier.height(18.dp))
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable { commentsOpen = !commentsOpen }
+                        .padding(vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        t("评论（只读）", "Comments (read-only)"),
+                        color = Glass.Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (commentsOpen && commentTotal > 0) {
+                        Text(t("共 $commentTotal 条", "$commentTotal comments"), color = Glass.InkFaint, fontSize = 11.sp)
+                        Spacer(Modifier.width(8.dp))
+                    }
+                    Text(
+                        if (commentsOpen) t("收起", "Collapse") else t("展开", "Expand"),
+                        color = Glass.Blue, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold,
+                    )
+                }
+                if (commentsOpen) {
+                Spacer(Modifier.height(6.dp))
+                if (item.creator.isBlank()) {
+                    Text(
+                        t("缺少作者 ID，暂时无法读取评论", "Missing author ID; comments unavailable"),
+                        color = Glass.InkFaint, fontSize = 11.sp,
+                    )
+                } else {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            if (commentTotal > 0) t("共 $commentTotal 条", "$commentTotal comments") else t("评论列表", "Comments"),
+                            color = Glass.InkFaint, fontSize = 11.sp, modifier = Modifier.weight(1f),
+                        )
+                        if (commentLoading) {
+                            Text(t("读取中…", "Loading…"), color = Glass.Blue, fontSize = 11.sp)
+                        } else if (commentErr != null) {
+                            GlassButton(t("重试", "Retry"), compact = true) {
+                                loadComments(commentStart, back = false, creator = item.creator)
+                            }
+                        }
+                    }
+                    commentErr?.let {
+                        Spacer(Modifier.height(4.dp))
+                        Text("✘ $it", color = Glass.Danger, fontSize = 11.sp)
+                    }
+                    if (!commentLoading && commentErr == null && comments.isEmpty()) {
+                        Spacer(Modifier.height(4.dp))
+                        Text(t("还没有评论", "No comments yet"), color = Glass.InkFaint, fontSize = 11.sp)
+                    }
+                    comments.forEach { c ->
+                        Column(
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(top = 8.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(Glass.card)
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    c.str("author").ifEmpty { t("匿名", "Anonymous") },
+                                    color = Glass.Ink,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                val ts = c.optLong("createdAt", 0L)
+                                Text(
+                                    if (ts > 0) java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).format(java.util.Date(ts)) else "",
+                                    color = Glass.InkFaint, fontSize = 10.sp,
+                                )
+                            }
+                            Spacer(Modifier.height(3.dp))
+                            if (c.optBoolean("hidden", false)) {
+                                Text(t("该评论已隐藏", "This comment was hidden"), color = Glass.InkFaint, fontSize = 11.sp)
+                            } else {
+                                Text(c.str("text"), color = Glass.InkDim, fontSize = 11.5.sp, lineHeight = 17.sp)
+                            }
+                            val up = c.intOf("upvotes")
+                            if (up > 0) {
+                                Spacer(Modifier.height(3.dp))
+                                Text(t("赞 $up", "$up upvotes"), color = Glass.InkFaint, fontSize = 10.sp)
+                            }
+                        }
+                    }
+                    if (comments.isNotEmpty()) {
+                        Spacer(Modifier.height(8.dp))
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            GlassButton(t("上一页", "Prev"), compact = true, enabled = !commentLoading && commentHistory.isNotEmpty()) {
+                                val prev = commentHistory.lastOrNull() ?: 0
+                                loadComments(prev, back = true, creator = item.creator)
+                            }
+                            Text(
+                                t("已显示 ${commentStart + comments.size} / $commentTotal", "Showing ${commentStart + comments.size} / $commentTotal"),
+                                color = Glass.InkFaint, fontSize = 10.5.sp, modifier = Modifier.weight(1f),
+                            )
+                            GlassButton(t("下一页", "Next"), compact = true, enabled = !commentLoading && commentHasMore) {
+                                loadComments(commentNext, back = false, creator = item.creator)
+                            }
+                        }
+                    }
+                }
+                }
+
                 Spacer(Modifier.height(14.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     GlassButton(t("Steam 页面","Steam page")) {
@@ -2308,11 +2592,17 @@ fun ShopDetail(card: ShopItem, onClose: () -> Unit) {
                     if (job != null) {
                         GlassButton(t("下载中心","Downloads")) {
                             onClose()
-                            GlassBridge.requestedTab = 1
+                            GlassBridge.requestedTab = 2
                         }
                     }
                 }
             }
+        }
+        authorId?.let { id ->
+            AuthorScreen(
+                steamId = id,
+                onClose = { authorId = null },
+            )
         }
     }
 }
