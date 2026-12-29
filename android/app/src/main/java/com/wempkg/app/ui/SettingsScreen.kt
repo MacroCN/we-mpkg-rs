@@ -1915,6 +1915,7 @@ private fun cleanupGroupLabel(key: String, fallback: String): String = when (key
     else -> fallback.ifBlank { t("其他缓存", "Other cache") }
 }
 
+@Composable
 private fun SheetTitle(text: String) {
     Text(text, color = Glass.Ink, fontSize = 18.sp, fontWeight = FontWeight.Bold)
     Spacer(Modifier.height(12.dp))

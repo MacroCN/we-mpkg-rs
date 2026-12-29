@@ -292,6 +292,7 @@ fun JobsScreen() {
                         }
                     }
                 }
+            }
         }
     }
 }

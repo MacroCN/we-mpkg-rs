@@ -2107,6 +2107,9 @@ fun ShopDetail(card: ShopItem, onClose: () -> Unit) {
     var commentLoading by remember(card.id) { mutableStateOf(false) }
     var commentErr by remember(card.id) { mutableStateOf<String?>(null) }
     var commentTick by remember(card.id) { mutableStateOf(0) }
+    // 本地订阅状态：只写入本机「订阅」页，不上传 Steam 账号
+    var subbed by remember(card.id) { mutableStateOf(false) }
+    var subBusy by remember(card.id) { mutableStateOf(false) }
 
     fun loadComments(start: Int, back: Boolean, creator: String) {
         if (creator.isBlank() || commentLoading) return
@@ -2172,6 +2175,48 @@ fun ShopDetail(card: ShopItem, onClose: () -> Unit) {
         jobId = best.str("id").ifEmpty { null }
     }
 
+    LaunchedEffect(card.id) {
+        val r = runCatchingCancellable { Api.get("/api/subscriptions") }.getOrNull()
+        val arr = r?.arrOf("items")
+        subbed = arr != null && (0 until arr.length()).any { arr.optJSONObject(it)?.str("id") == card.id }
+    }
+
+    fun toggleLocalSub() {
+        if (subBusy) return
+        subBusy = true
+        scope.launch {
+            try {
+                if (subbed) {
+                    Api.postOk("/api/subscriptions/remove", JSONObject().put("ids", org.json.JSONArray().put(item.id)))
+                    subbed = false
+                    Toast.makeText(context, t("已取消本地订阅", "Removed from local subscriptions"), Toast.LENGTH_SHORT).show()
+                } else {
+                    val one = JSONObject()
+                        .put("id", item.id)
+                        .put("title", item.title)
+                        .put("preview", item.preview)
+                        .put("author", item.author)
+                        .put("creator", item.creator)
+                        .put("description", item.description)
+                        .put("subscriptions", item.subscriptions)
+                        .put("fileSize", item.fileSize)
+                        .put("tags", org.json.JSONArray(item.tags))
+                        .put("source", "local")
+                    Api.postOk("/api/subscriptions/import", JSONObject().put("items", org.json.JSONArray().put(one)).put("mode", "merge"))
+                    subbed = true
+                    Toast.makeText(context, t("已加入本地订阅（不上传账号）", "Saved to local subscriptions (not uploaded)"), Toast.LENGTH_SHORT).show()
+                }
+                GlassBridge.subsRefreshTick++
+            } catch (c: CancellationException) {
+                throw c
+            } catch (e: Exception) {
+                Toast.makeText(context, e.message ?: t("订阅操作失败", "Subscription failed"), Toast.LENGTH_SHORT).show()
+            } finally {
+                subBusy = false
+            }
+        }
+    }
+
     LaunchedEffect(card.id, item.creator) {
         comments = emptyList()
         commentHistory = emptyList()
@@ -2221,11 +2266,16 @@ fun ShopDetail(card: ShopItem, onClose: () -> Unit) {
                 // 一是浅色主题下压在封面上那种半透明白字几乎看不见，二是样式和下面
                 // 的画质档位/打包按钮统一成同一套胶囊按钮
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    GlassButton(t("关闭","Close")) { onClose() }
+                    GlassButton(t("关闭","Close"), compact = true) { onClose() }
                     // 网页类型没有可抽的 mp4，只有视频/场景类才有得播
                     if (!isWeb) {
-                        GlassButton(t("预览壁纸","Preview wallpaper"), primary = true) { GlassBridge.playingItem = item }
+                        GlassButton(t("预览壁纸","Preview wallpaper"), primary = true, compact = true) { GlassBridge.playingItem = item }
                     }
+                    GlassButton(
+                        if (subbed) t("已订阅（本地）", "Subscribed (local)") else t("本地订阅", "Subscribe locally"),
+                        compact = true,
+                        enabled = !subBusy,
+                    ) { toggleLocalSub() }
                 }
                 Spacer(Modifier.height(14.dp))
                 Text(item.title, color = Glass.Ink, fontSize = 20.sp, fontWeight = FontWeight.Bold)

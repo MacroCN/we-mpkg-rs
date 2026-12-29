@@ -709,6 +709,7 @@ fun OutputsScreen() {
                         }
                     }
                 }
+            }
         }
 
         if (selectMode && sel.isNotEmpty()) {
