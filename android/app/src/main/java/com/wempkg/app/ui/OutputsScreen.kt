@@ -1000,8 +1000,7 @@ private fun OutputTypeBadge(type: String) {
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
-@OptIn(ExperimentalFoundationApi::class)
+@OptIn(ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
 @Composable
 private fun OutputCard(
     file: OutputFile,
