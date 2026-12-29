@@ -35,6 +35,7 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
@@ -994,23 +995,19 @@ private fun NearHistoryPanel(
     records: List<JSONObject>,
     onClear: () -> Unit,
 ) {
-    Column(Modifier.fillMaxWidth().miuixCard(20.dp).padding(14.dp)) {
+    Column(Modifier.fillMaxWidth().miuixCard(20.dp).padding(12.dp)) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Text(
                 t("附近传输记录", "Nearby transfers"),
-                color = Glass.Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f),
+                color = Glass.Ink, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f),
             )
-            Text(
-                t("清空", "Clear"),
-                color = Glass.Blue, fontSize = 11.sp, fontWeight = FontWeight.SemiBold,
-                modifier = Modifier
-                    .clip(RoundedCornerShape(8.dp))
-                    .clickable(onClick = onClear)
-                    .padding(horizontal = 8.dp, vertical = 4.dp),
-            )
+            GlassButton(t("清空", "Clear"), compact = true, onClick = onClear)
         }
-        Spacer(Modifier.height(6.dp))
-        for (r in records.take(5)) {
+        Spacer(Modifier.height(4.dp))
+        records.take(5).forEachIndexed { idx, r ->
+            if (idx > 0) {
+                Box(Modifier.fillMaxWidth().padding(vertical = 4.dp).height(1.dp).background(Glass.line))
+            }
             val recv = r.str("direction") == "receive"
             val peer = r.str("peerName").ifBlank { t("附近设备", "Nearby device") }
             val state = r.str("state")
@@ -1028,29 +1025,51 @@ private fun NearHistoryPanel(
                 failed > 0 -> t("部分失败", "Partially failed")
                 else -> t("已完成", "Done")
             }
-            Column(Modifier.fillMaxWidth().padding(vertical = 5.dp)) {
-                Text(
-                    (if (recv) t("↓ 收到自 ", "↓ From ") else t("↑ 发送给 ", "↑ To ")) + peer,
-                    color = Glass.Ink, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1,
-                )
-                if (summary.isNotBlank()) {
-                    Spacer(Modifier.height(2.dp))
-                    Text(summary, color = Glass.InkDim, fontSize = 10.5.sp, maxLines = 2)
+            val stateColor = when {
+                state == "cancelled" -> Glass.InkDim
+                state == "failed" || failed > 0 -> Glass.Danger
+                else -> Glass.Ok
+            }
+            Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalAlignment = Alignment.Top) {
+                Box(
+                    Modifier.size(28.dp).clip(CircleShape)
+                        .background((if (recv) Glass.Ok else Glass.Blue).copy(alpha = 0.14f)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        if (recv) "↓" else "↑",
+                        color = if (recv) Glass.Ok else Glass.Blue,
+                        fontSize = 14.sp, fontWeight = FontWeight.Bold,
+                    )
                 }
-                Spacer(Modifier.height(2.dp))
-                Text(
-                    nearTimeText(r.optLong("finishedAt", 0L)) + " · " +
-                        nearSizeText(r.optLong("doneBytes", 0L)) + " / " + nearSizeText(r.optLong("totalBytes", 0L)) +
-                        " · " + stateText,
-                    color = if (failed > 0) Glass.Danger else Glass.InkFaint,
-                    fontSize = 10.sp,
-                )
+                Spacer(Modifier.width(10.dp))
+                Column(Modifier.weight(1f)) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            (if (recv) t("来自 ", "From ") else t("发送至 ", "To ")) + peer,
+                            color = Glass.Ink, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f),
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(stateText, color = stateColor, fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                    if (summary.isNotBlank()) {
+                        Spacer(Modifier.height(2.dp))
+                        Text(summary, color = Glass.InkDim, fontSize = 11.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    }
+                    Spacer(Modifier.height(3.dp))
+                    Text(
+                        nearTimeText(r.optLong("finishedAt", 0L)) + " · " +
+                            nearSizeText(r.optLong("doneBytes", 0L)) + " / " + nearSizeText(r.optLong("totalBytes", 0L)),
+                        color = Glass.InkFaint, fontSize = 10.5.sp,
+                    )
+                }
             }
         }
         if (records.size > 5) {
             Text(
                 t("仅显示最近 5 条", "Showing latest 5"),
-                color = Glass.InkFaint, fontSize = 9.5.sp, modifier = Modifier.padding(top = 2.dp),
+                color = Glass.InkFaint, fontSize = 10.5.sp, modifier = Modifier.padding(top = 4.dp),
             )
         }
     }
