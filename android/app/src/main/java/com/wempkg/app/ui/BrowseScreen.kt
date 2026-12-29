@@ -2135,6 +2135,10 @@ fun ShopDetail(card: ShopItem, onClose: () -> Unit) {
     // 详情说明与评论区默认折叠，点击后再展开
     var descExpanded by remember(card.id) { mutableStateOf(false) }
     var commentsOpen by remember(card.id) { mutableStateOf(false) }
+    // 下载前兼容性参考：优先用服务端按工坊标签/体积生成的预判，详情未返回时按本地标签临时兜底
+    val compatPreview = remember(item.id, item.preDownload, item.tags, item.fileSize) {
+        item.preDownload ?: fallbackCompatPreview(item)
+    }
 
     fun loadComments(start: Int, back: Boolean, creator: String) {
         if (creator.isBlank() || commentLoading) return
@@ -2334,6 +2338,8 @@ fun ShopDetail(card: ShopItem, onClose: () -> Unit) {
                         item.tags.take(4).forEach { tg -> GlassChip(if (Lang.en) tg else tagZh(tg)) }
                     }
                 }
+                Spacer(Modifier.height(12.dp))
+                DownloadCompatCard(compatPreview)
                 if (item.description.isNotBlank()) {
                     Spacer(Modifier.height(14.dp))
                     val descLong = item.description.length > 160 || item.description.count { it == '\n' } >= 4
@@ -2864,6 +2870,110 @@ private fun phaseLabel(phase: String): String = when (phase) {
     "write" -> t("写入 mpkg","Writing")
     "done" -> t("完成","Done")
     else -> ""
+}
+
+/** 详情接口尚未返回 preDownload 时的临时兜底：与后端 summarizeItem 保持相同判断口径 */
+private fun fallbackCompatPreview(item: ShopItem): CompatPreview {
+    val tags = item.tags.map { it.lowercase() }
+    val type = when {
+        tags.any { it == "application" || it == "app" || it.contains("应用") || it.contains("程序") } -> "application"
+        tags.any { it == "web" || it.contains("网页") } -> "web"
+        tags.any { it == "video" || it.contains("视频") } -> "video"
+        tags.any { it == "scene" || it.contains("场景") } -> "scene"
+        tags.any { it == "preset" || it.contains("预设") } -> "preset"
+        else -> "unknown"
+    }
+    val warnings = mutableListOf<String>()
+    val notes = mutableListOf<String>()
+    val level = when (type) {
+        "application" -> {
+            warnings += t("应用类壁纸依赖桌面端运行环境，手机端无法直接运行，通常只会黑屏", "Application wallpapers need a desktop runtime and usually show a black screen on Android")
+            "bad"
+        }
+        "web" -> {
+            warnings += t("网页类壁纸在手机端只能导出原始资源，不能直接打包成可播放的 MPKG", "Web wallpapers can only be exported as raw assets on Android")
+            "warn"
+        }
+        "preset" -> {
+            warnings += t("预设类通常没有独立的壁纸内容，不能单独使用", "Presets usually have no standalone wallpaper content")
+            "warn"
+        }
+        "video" -> {
+            notes += t("视频类兼容性通常较好，转换时会按所选视频画质档位处理", "Video wallpapers are usually compatible and follow the selected video quality")
+            "ok"
+        }
+        "scene" -> {
+            notes += t("场景类能否流畅运行取决于纹理分辨率与显存，下载后可在工具箱查看完整预检", "Scene performance depends on textures and memory; full pre-check is available in the toolbox after download")
+            "ok"
+        }
+        else -> {
+            notes += t("未能从标签判断壁纸类型，下载后可在工具箱做完整预检", "Type could not be determined from tags; full pre-check is available after download")
+            "unknown"
+        }
+    }
+    val summary = when (level) {
+        "bad" -> t("可能不兼容：下载后大概率无法正常显示", "Likely incompatible: may not display properly after download")
+        "warn" -> t("需注意：下载前先了解以下限制", "Caveats: check the limits below before downloading")
+        "unknown" -> t("暂无法判断类型，下载后可做完整预检", "Type unknown: full pre-check is available after download")
+        else -> t("通常可以正常转换", "Usually converts normally")
+    }
+    return CompatPreview(
+        level = level,
+        type = type,
+        sizeBytes = item.fileSize,
+        summary = summary,
+        warnings = warnings,
+        notes = notes,
+    )
+}
+
+/** 下载前兼容性参考卡片：纯文本信息行，不用可点击样式的胶囊标签 */
+@Composable
+private fun DownloadCompatCard(p: CompatPreview) {
+    val tint = when (p.level) {
+        "bad" -> Glass.Danger
+        "warn" -> Glass.Warn
+        "unknown" -> Glass.InkDim
+        else -> Glass.Ok
+    }
+    val levelText = when (p.level) {
+        "bad" -> t("可能不兼容", "Likely incompatible")
+        "warn" -> t("需注意", "Caveats")
+        "unknown" -> t("暂无法判断", "Unknown")
+        else -> t("通常兼容", "Usually compatible")
+    }
+    val typeText = when (p.type) {
+        "video" -> t("视频", "Video")
+        "scene" -> t("场景", "Scene")
+        "web" -> t("网页", "Web")
+        "application" -> t("应用", "App")
+        "preset" -> t("预设", "Preset")
+        else -> t("类型未知", "Unknown")
+    }
+    val meta = listOf(typeText, if (p.sizeBytes > 0) sizeText(p.sizeBytes) else "").filter { it.isNotBlank() }.joinToString(" · ")
+    Box(Modifier.fillMaxWidth().miuixCard(16.dp).padding(horizontal = 12.dp, vertical = 10.dp)) {
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    t("下载前兼容性参考", "Pre-download compatibility"),
+                    color = Glass.InkFaint, fontSize = 10.5.sp,
+                    modifier = Modifier.weight(1f),
+                )
+                Text(levelText, color = tint, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+            }
+            Text(meta, color = Glass.Ink, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+            p.warnings.forEach { w ->
+                Text("• $w", color = tint, fontSize = 11.5.sp, lineHeight = 17.sp)
+            }
+            p.notes.forEach { n ->
+                Text("· $n", color = Glass.InkDim, fontSize = 11.5.sp, lineHeight = 17.sp)
+            }
+            Text(
+                t("基于工坊标签与体积预判，下载后可在工具箱查看完整预检", "Estimated from workshop tags and file size; full pre-check is in the toolbox after download"),
+                color = Glass.InkFaint, fontSize = 10.sp, lineHeight = 14.sp,
+            )
+        }
+    }
 }
 
 private fun sizeText(bytes: Long): String = when {

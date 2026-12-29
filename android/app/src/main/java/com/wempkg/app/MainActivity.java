@@ -13,6 +13,7 @@ import android.provider.Settings;
 import android.view.View;
 import android.widget.TextView;
 
+import java.io.BufferedOutputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
@@ -20,6 +21,8 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.UUID;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
@@ -38,6 +41,8 @@ public class MainActivity extends ComponentActivity {
     private static final int REQ_PICK_TREE = 7001;
     private static final int REQ_PICK_MPKG = 7002;
     private static final int REQ_PICK_REPLACE = 7003;
+    private static final int REQ_PICK_IMPORT_FOLDER = 7004;
+    private static final int MAX_FOLDER_ZIP_ENTRIES = 50000;
     private static final String STATE_PENDING_REPLACE = "pending_replace_entry";
     private static final long MAX_STAGED_BYTES = 3L * 1024 * 1024 * 1024;
     private String pendingReplaceEntry = null;
@@ -189,6 +194,15 @@ public class MainActivity extends ComponentActivity {
                     @Override public void run() {
                         pendingReplaceEntry = null;
                         openFilePicker(REQ_PICK_MPKG);
+                    }
+                });
+            }
+
+            @Override public void pickImportFolder() {
+                runOnUiThread(new Runnable() {
+                    @Override public void run() {
+                        pendingReplaceEntry = null;
+                        openImportFolderPicker();
                     }
                 });
             }
@@ -505,6 +519,18 @@ public class MainActivity extends ComponentActivity {
         }
     }
 
+    /** 系统目录选择器（SAF）：选已解包的场景/视频文件夹，后台压成暂存 zip 后复用导入流程 */
+    private void openImportFolderPicker() {
+        try {
+            Intent it = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+            it.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            startActivityForResult(it, REQ_PICK_IMPORT_FOLDER);
+        } catch (Exception e) {
+            notifyPick(REQ_PICK_IMPORT_FOLDER, null, null,
+                    uiText("打不开系统文件夹选择器：", "Cannot open system folder picker: ") + e.getMessage());
+        }
+    }
+
     private void notifyPick(int req, final String entry, final String path, final String error) {
         final String e = error == null ? null : error;
         runOnUiThread(new Runnable() {
@@ -660,6 +686,144 @@ public class MainActivity extends ComponentActivity {
         }
     }
 
+    private String queryTreeDisplayName(Uri tree, String docId) {
+        Uri docUri = null;
+        try { docUri = DocumentsContract.buildDocumentUriUsingTree(tree, docId); } catch (Exception ignored) { }
+        if (docUri != null) {
+            String n = queryDisplayName(docUri);
+            if (n != null && !n.trim().isEmpty()) return n.trim();
+        }
+        String last = docId == null ? "" : docId;
+        int slash = Math.max(last.lastIndexOf('/'), last.lastIndexOf(':'));
+        if (slash >= 0) last = last.substring(slash + 1);
+        return last == null ? "" : last;
+    }
+
+    private static String safeZipSegment(String raw) {
+        String n = raw == null ? "" : raw.trim();
+        if (n.isEmpty() || ".".equals(n) || "..".equals(n)) return "";
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < n.length(); ) {
+            int cp = n.codePointAt(i);
+            i += Character.charCount(cp);
+            if (cp < 32 || cp == 127 || cp == '/' || cp == '\\') sb.append('_');
+            else sb.appendCodePoint(cp);
+        }
+        return sb.toString();
+    }
+
+    private static final class FolderZipStats {
+        long bytes = 0;
+        long usable = 0;
+        int files = 0;
+        int entries = 0;
+    }
+
+    private void addFolderToZip(Uri tree, String parentDocId, String prefix, int depth,
+                                ZipOutputStream zos, FolderZipStats st) throws IOException {
+        if (depth > 64) throw new IOException(uiText("文件夹层级过深", "Folder nesting is too deep"));
+        if (st.usable > 0 && st.bytes + 64L * 1024 * 1024 > st.usable) {
+            throw new IOException(uiText("存储空间不足", "Not enough free space"));
+        }
+        Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(tree, parentDocId);
+        Cursor c = null;
+        try {
+            c = getContentResolver().query(childrenUri, new String[]{
+                    DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                    DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                    DocumentsContract.Document.COLUMN_MIME_TYPE
+            }, null, null, null);
+            if (c == null) throw new IOException(uiText("无法读取所选文件夹", "Cannot read the selected folder"));
+            while (c.moveToNext()) {
+                String docId = c.getString(0);
+                String displayName = c.isNull(1) ? "" : c.getString(1);
+                String mime = c.isNull(2) ? "" : c.getString(2);
+                if (docId == null || docId.isEmpty()) continue;
+                if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) {
+                    if ("__MACOSX".equalsIgnoreCase(displayName)) continue;
+                    String seg = safeZipSegment(displayName);
+                    if (seg.isEmpty()) seg = "folder";
+                    addFolderToZip(tree, docId, prefix + seg + "/", depth + 1, zos, st);
+                    continue;
+                }
+                if (".DS_Store".equalsIgnoreCase(displayName) || "Thumbs.db".equalsIgnoreCase(displayName)) continue;
+                String seg = safeZipSegment(displayName);
+                if (seg.isEmpty()) continue;
+                if (++st.entries > MAX_FOLDER_ZIP_ENTRIES) {
+                    throw new IOException(uiText("文件夹内文件数量超过 50000 上限", "The folder has more than 50000 files"));
+                }
+                Uri fileUri = DocumentsContract.buildDocumentUriUsingTree(tree, docId);
+                InputStream in = null;
+                try {
+                    in = getContentResolver().openInputStream(fileUri);
+                    if (in == null) throw new IOException(uiText("读取文件夹内文件失败", "Cannot read a file in the selected folder"));
+                    zos.putNextEntry(new ZipEntry(prefix + seg));
+                    byte[] buf = new byte[256 * 1024];
+                    int n;
+                    while ((n = in.read(buf)) > 0) {
+                        st.bytes += n;
+                        if (st.bytes > MAX_STAGED_BYTES) {
+                            throw new IOException(uiText("文件夹内容超过 3 GB 上限", "Folder contents exceed the 3 GB limit"));
+                        }
+                        if (st.usable > 0 && st.bytes + 64L * 1024 * 1024 > st.usable) {
+                            throw new IOException(uiText("存储空间不足", "Not enough free space"));
+                        }
+                        zos.write(buf, 0, n);
+                    }
+                    zos.closeEntry();
+                    st.files++;
+                } finally {
+                    if (in != null) try { in.close(); } catch (Exception ignored) { }
+                }
+            }
+        } finally {
+            if (c != null) try { c.close(); } catch (Exception ignored) { }
+        }
+    }
+
+    /**
+     * 把 SAF 选中的文件夹流式压成标准 zip 到 .cache/import/<uuid>/<文件夹名>.zip。
+     * 服务端只接受暂存目录里的文件，后续复用原格式 zip 的预检、解包与转换选项。
+     */
+    private File stagePickedFolder(final Uri tree) throws IOException {
+        String docId = DocumentsContract.getTreeDocumentId(tree);
+        if (docId == null || docId.isEmpty()) throw new IOException(uiText("无法读取所选文件夹", "Cannot read the selected folder"));
+        String rawName = safeFileName(queryTreeDisplayName(tree, docId));
+        if (rawName.toLowerCase(java.util.Locale.US).endsWith(".zip")) {
+            rawName = rawName.substring(0, rawName.length() - 4);
+        }
+        if (rawName.isEmpty()) rawName = "folder";
+        String zipName = rawName + ".zip";
+
+        File importRoot = new File(NodeRunner.projectDir(this), ".cache/import");
+        if (!importRoot.exists() && !importRoot.mkdirs()) throw new IOException(uiText("无法创建暂存目录", "Cannot create staging folder"));
+        File jobDir = new File(importRoot, UUID.randomUUID().toString().replace("-", ""));
+        if (!jobDir.mkdirs()) throw new IOException(uiText("无法创建暂存目录", "Cannot create staging folder"));
+        File dest = new File(jobDir, zipName);
+        FolderZipStats st = new FolderZipStats();
+        st.usable = jobDir.getUsableSpace();
+        if (st.usable > 0 && st.usable < 64L * 1024 * 1024) {
+            deleteRecursive(jobDir);
+            throw new IOException(uiText("存储空间不足（至少留 64 MB）", "Not enough free space (keep at least 64 MB)"));
+        }
+        ZipOutputStream zos = null;
+        boolean ok = false;
+        try {
+            OutputStream rawOut = new FileOutputStream(dest);
+            zos = new ZipOutputStream(new BufferedOutputStream(rawOut, 256 * 1024), StandardCharsets.UTF_8);
+            addFolderToZip(tree, docId, "", 0, zos, st);
+            if (st.files == 0) throw new IOException(uiText("所选文件夹里没有可导入的文件", "The selected folder has no files to import"));
+            zos.finish();
+            zos.close();
+            zos = null;
+            ok = true;
+            return dest;
+        } finally {
+            if (zos != null) try { zos.close(); } catch (Exception ignored) { }
+            if (!ok) deleteRecursive(jobDir);
+        }
+    }
+
     private static void deleteRecursive(File f) {
         if (f == null || !f.exists()) return;
         File[] kids = f.listFiles();
@@ -695,6 +859,25 @@ public class MainActivity extends ComponentActivity {
                     }
                 }
             }, "wempkg-pick-copy").start();
+            return;
+        }
+        if (req == REQ_PICK_IMPORT_FOLDER) {
+            if (result != RESULT_OK || data == null || data.getData() == null) {
+                notifyPick(req, null, null, null);
+                return;
+            }
+            final Uri tree = data.getData();
+            new Thread(new Runnable() {
+                @Override public void run() {
+                    try {
+                        File staged = stagePickedFolder(tree);
+                        notifyPick(REQ_PICK_IMPORT_FOLDER, null, staged.getAbsolutePath(), null);
+                    } catch (Exception e) {
+                        notifyPick(REQ_PICK_IMPORT_FOLDER, null, null,
+                                e.getMessage() == null ? uiText("打包文件夹失败", "Failed to pack the folder") : e.getMessage());
+                    }
+                }
+            }, "wempkg-pick-folder").start();
             return;
         }
         if (req != REQ_PICK_TREE) return;

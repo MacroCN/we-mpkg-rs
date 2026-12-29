@@ -261,6 +261,17 @@ data class ShopItem(
     val tags: List<String>,
     /** 作者 Steam ID（17 位），用于作者主页与详情评论 */
     val creator: String = "",
+    /** 下载前兼容性摘要（/api/item 附带，只基于工坊元数据预判） */
+    val preDownload: CompatPreview? = null,
+)
+
+data class CompatPreview(
+    val level: String = "unknown",
+    val type: String = "unknown",
+    val sizeBytes: Long = 0L,
+    val summary: String = "",
+    val warnings: List<String> = emptyList(),
+    val notes: List<String> = emptyList(),
 )
 
 fun JSONObject.toShopItem(): ShopItem = ShopItem(
@@ -273,6 +284,20 @@ fun JSONObject.toShopItem(): ShopItem = ShopItem(
     fileSize = optLong("fileSize", 0L),
     tags = arrOf("tags")?.let { a -> (0 until a.length()).map { a.optString(it) } } ?: emptyList(),
     creator = str("creator"),
+    preDownload = objOf("preDownload")?.let { c ->
+        fun strList(key: String): List<String> {
+            val a = c.arrOf(key) ?: return emptyList()
+            return (0 until a.length()).mapNotNull { i -> a.optString(i).takeIf { it.isNotBlank() } }
+        }
+        CompatPreview(
+            level = c.str("level", "unknown").ifEmpty { "unknown" },
+            type = c.str("type", "unknown").ifEmpty { "unknown" },
+            sizeBytes = c.optLong("sizeBytes", 0L),
+            summary = c.str("summary"),
+            warnings = strList("warnings"),
+            notes = strList("notes"),
+        )
+    },
 )
 
 /** 下载任务（/api/jobs → jobs[]） */

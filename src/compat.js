@@ -257,4 +257,74 @@ function inspect(projectDir, opts = {}) {
   };
 }
 
-module.exports = { inspect, desktopPayloadOf, mobileVisualNotes };
+
+/**
+ * 下载前兼容性摘要：还没下载/解包时，只能根据工坊条目元数据（标签、体积）做初步预判。
+ * 结果用于详情页在点「下载」前给出直观提示；下载完成后工具箱里的 inspect 才是完整预检。
+ * @param {{tags?:string[], fileSize?:number, title?:string, description?:string}} item
+ */
+function summarizeItem(item) {
+  const src = item && typeof item === 'object' ? item : {};
+  const rawTags = Array.isArray(src.tags) ? src.tags : [];
+  const tags = rawTags
+    .map((t) => (typeof t === 'string' ? t : (t && typeof t.tag === 'string' ? t.tag : '')))
+    .map((t) => t.trim().toLowerCase())
+    .filter(Boolean);
+  const has = (en, zh) => tags.some((t) => t === en || t.includes(en) || (zh && t.includes(zh)));
+  let type = 'unknown';
+  if (has('application', '应用') || has('app', '程序')) type = 'application';
+  else if (has('web', '网页')) type = 'web';
+  else if (has('video', '视频')) type = 'video';
+  else if (has('scene', '场景')) type = 'scene';
+  else if (has('preset', '预设')) type = 'preset';
+
+  const bytes = Number(src.fileSize);
+  const sizeBytes = Number.isFinite(bytes) && bytes > 0 ? Math.round(bytes) : 0;
+  const warnings = [];
+  const notes = [];
+  let level = 'ok';
+
+  if (type === 'application') {
+    level = 'bad';
+    warnings.push('应用类壁纸依赖桌面端运行环境，手机端无法直接运行，通常只会黑屏');
+  } else if (type === 'web') {
+    level = 'warn';
+    warnings.push('网页类壁纸在手机端只能导出原始资源，不能直接打包成可播放的 MPKG');
+  } else if (type === 'preset') {
+    level = 'warn';
+    warnings.push('预设类通常没有独立的壁纸内容，不能单独使用');
+  } else if (type === 'video') {
+    notes.push('视频类兼容性通常较好，转换时会按所选视频画质档位处理');
+  } else if (type === 'scene') {
+    notes.push('场景类能否流畅运行取决于纹理分辨率与显存，下载后可在工具箱查看完整预检');
+  } else {
+    level = 'unknown';
+    notes.push('未能从标签判断壁纸类型，下载后可在工具箱做完整预检');
+  }
+
+  if (sizeBytes >= 2 * 1024 * 1024 * 1024) {
+    if (level === 'ok' || level === 'unknown') level = 'warn';
+    warnings.push(`原始体积 ${fmtMB(sizeBytes)} 较大，建议连接 Wi‑Fi 下载并预留足够存储空间`);
+  } else if (sizeBytes >= 500 * 1024 * 1024) {
+    notes.push(`原始体积 ${fmtMB(sizeBytes)} 较大，建议连接 Wi‑Fi 下载`);
+  }
+  if (type === 'scene' && sizeBytes >= 500 * 1024 * 1024) {
+    notes.push('大体积场景通常含高分辨率纹理，低内存手机建议选择「均衡」或「流畅」档位');
+  }
+
+  const summary = level === 'bad'
+    ? '可能不兼容：下载后大概率无法正常显示'
+    : (level === 'warn' ? '需注意：下载前先了解以下限制' : (level === 'unknown' ? '暂无法判断类型，下载后可做完整预检' : '通常可以正常转换'));
+
+  return {
+    level,
+    type,
+    sizeBytes,
+    source: 'workshop-metadata',
+    summary,
+    warnings,
+    notes,
+  };
+}
+
+module.exports = { inspect, summarizeItem, desktopPayloadOf, mobileVisualNotes };

@@ -91,6 +91,8 @@ private data class OutputFile(
     /** 关联的工坊条目 id，来源于任务结果或文件名里的 _<id>，用于打开详情 */
     val itemId: String = "",
     val fromNear: Boolean = false,
+    /** 来源：workshop（工坊）/ near（附近设备）/ local（本机导入或转换） */
+    val source: String = "",
 )
 
 /** 成品库：列出输出目录下的 .mpkg / 离线网页 .zip，可导入/打开/附近分享，支持多选批量删除 */
@@ -103,6 +105,11 @@ fun OutputsScreen() {
     // 成品库排序：默认按修改时间降序（最新在前）
     var sortKey by remember { mutableStateOf("date") }
     var sortAsc by remember { mutableStateOf(false) }
+    // 搜索与筛选：名称/工坊 ID 搜索，类型/来源筛选；筛选面板默认收起，避免撑高顶栏
+    var query by remember { mutableStateOf("") }
+    var typeFilter by remember { mutableStateOf("all") }
+    var sourceFilter by remember { mutableStateOf("all") }
+    var filterOpen by remember { mutableStateOf(false) }
     var dir by remember { mutableStateOf("") }
     var error by remember { mutableStateOf<String?>(null) }
     var loading by remember { mutableStateOf(true) }
@@ -155,6 +162,13 @@ fun OutputsScreen() {
                     type = o.str("type", "unknown").ifEmpty { "unknown" },
                     itemId = o.str("itemId"),
                     fromNear = o.optBoolean("fromNear", false),
+                    source = o.str("source", "").ifEmpty {
+                        when {
+                            o.optBoolean("fromNear", false) -> "near"
+                            o.str("itemId").isNotBlank() -> "workshop"
+                            else -> "local"
+                        }
+                    },
                 )
             }
             sel = sel.filter { n -> files.any { it.name == n } }.toSet()
@@ -326,7 +340,7 @@ fun OutputsScreen() {
         }
     }
 
-    fun runImportPicker() {
+    fun runImportPicker(folder: Boolean = false) {
         val host = Native.get()
         if (host == null) {
             Toast.makeText(context, t("当前环境不支持系统文件选择", "System file picker is not available here"), Toast.LENGTH_SHORT).show()
@@ -335,7 +349,12 @@ fun OutputsScreen() {
         if (toolboxBusy || storageBusy) return
         toolboxBusy = true
         toolboxMsg = null
-        host.pickMpkgFile()
+        if (folder) {
+            Toast.makeText(context, t("正在打包所选文件夹…", "Packing the selected folder…"), Toast.LENGTH_SHORT).show()
+            host.pickImportFolder()
+        } else {
+            host.pickMpkgFile()
+        }
     }
 
     fun runReplaceStaged(entry: String, stagedPath: String) {
@@ -545,11 +564,24 @@ fun OutputsScreen() {
         }
     }
 
-    val sortedFiles = remember(files, sortKey, sortAsc) {
-        val base = when (sortKey) {
-            "name" -> files.sortedBy { it.name.lowercase(Locale.ROOT) }
-            "size" -> files.sortedBy { it.size }
-            else -> files.sortedBy { it.mtime }
+    val q = query.trim().lowercase(Locale.ROOT)
+    val filtering = q.isNotEmpty() || typeFilter != "all" || sourceFilter != "all"
+    val sourceFilterCount = (if (typeFilter != "all") 1 else 0) + (if (sourceFilter != "all") 1 else 0)
+    val sortedFiles = remember(files, sortKey, sortAsc, q, typeFilter, sourceFilter) {
+        val base = files.filter { f ->
+            val matchQ = q.isEmpty() || f.name.lowercase(Locale.ROOT).contains(q) || f.itemId.lowercase(Locale.ROOT).contains(q)
+            val matchType = typeFilter == "all" || when (typeFilter) {
+                "other" -> f.type !in setOf("video", "scene", "web", "raw")
+                else -> f.type == typeFilter
+            }
+            val matchSource = sourceFilter == "all" || outputSource(f) == sourceFilter
+            matchQ && matchType && matchSource
+        }.let { list ->
+            when (sortKey) {
+                "name" -> list.sortedBy { it.name.lowercase(Locale.ROOT) }
+                "size" -> list.sortedBy { it.size }
+                else -> list.sortedBy { it.mtime }
+            }
         }
         if (sortAsc) base else base.reversed()
     }
@@ -561,7 +593,14 @@ fun OutputsScreen() {
             sortAsc = key == "name"
         }
     }
-    val allSelected = files.isNotEmpty() && files.all { it.name in sel } && sel.size == files.size
+    fun resetFilters() {
+        query = ""
+        typeFilter = "all"
+        sourceFilter = "all"
+        filterOpen = false
+        sel = emptySet()
+    }
+    val allSelected = sortedFiles.isNotEmpty() && sortedFiles.all { it.name in sel } && sel.size == sortedFiles.size
     val batchBarOwner = remember { Any() }
     BindBatchBar(
         owner = batchBarOwner,
@@ -574,7 +613,7 @@ fun OutputsScreen() {
             compact = true,
             enabled = !busy,
         ) {
-            sel = if (allSelected) emptySet() else files.map { it.name }.toSet()
+            sel = if (allSelected) emptySet() else sortedFiles.map { it.name }.toSet()
         }
         GlassButton(t("附近发送","Share"), primary = true, compact = true, enabled = !busy && sel.isNotEmpty()) {
             GlassBridge.openNearSend(sel.toList())
@@ -622,31 +661,110 @@ fun OutputsScreen() {
         }
         }
 
-        // 排序只占一行；导入/配对已收进标题栏，长按批量与配对说明不再常驻顶部
-        if (files.size > 1) {
-            FlowRow(
+        // 只保留一行搜索 + 筛选入口；排序、类型、来源都收进可展开面板，避免顶部越堆越高
+        if (!selectMode && (files.size > 1 || filtering)) {
+            Row(
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 2.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                GlassInput(
+                    value = query,
+                    onValueChange = { query = it; sel = emptySet() },
+                    placeholder = t("搜索名称或工坊 ID", "Search name or ID"),
+                    modifier = Modifier.weight(1f),
+                    minHeight = 42.dp,
+                )
                 GlassChoiceChip(
-                    if (sortKey == "date") {
-                        if (sortAsc) t("日期 ↑", "Date ↑") else t("日期 ↓", "Date ↓")
-                    } else t("日期", "Date"),
-                    selected = sortKey == "date", dense = true,
-                ) { toggleSort("date") }
-                GlassChoiceChip(
-                    if (sortKey == "name") {
-                        if (sortAsc) t("名称 A→Z", "Name A→Z") else t("名称 Z→A", "Name Z→A")
-                    } else t("名称", "Name"),
-                    selected = sortKey == "name", dense = true,
-                ) { toggleSort("name") }
-                GlassChoiceChip(
-                    if (sortKey == "size") {
-                        if (sortAsc) t("大小 ↑", "Size ↑") else t("大小 ↓", "Size ↓")
-                    } else t("大小", "Size"),
-                    selected = sortKey == "size", dense = true,
-                ) { toggleSort("size") }
+                    if (sourceFilterCount > 0) t("筛选 $sourceFilterCount", "Filter $sourceFilterCount") else t("筛选", "Filter"),
+                    selected = filterOpen || sourceFilterCount > 0,
+                    dense = true,
+                ) {
+                    filterOpen = !filterOpen
+                }
+            }
+            if (filterOpen) {
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 18.dp, vertical = 4.dp)
+                        .miuixCard(18.dp)
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(t("类型", "Type"), color = Glass.InkFaint, fontSize = 10.5.sp)
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        listOf(
+                            "all" to t("全部", "All"),
+                            "video" to t("视频", "Video"),
+                            "scene" to t("场景", "Scene"),
+                            "web" to t("网页", "Web"),
+                            "raw" to t("原格式", "Raw"),
+                            "other" to t("其他", "Other"),
+                        ).forEach { (k, label) ->
+                            GlassChoiceChip(label, typeFilter == k, dense = true) {
+                                typeFilter = k
+                                sel = emptySet()
+                            }
+                        }
+                    }
+                    Text(t("来源", "Source"), color = Glass.InkFaint, fontSize = 10.5.sp)
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        listOf(
+                            "all" to t("全部", "All"),
+                            "workshop" to t("工坊", "Workshop"),
+                            "near" to t("附近设备", "Nearby"),
+                            "local" to t("本机", "Local"),
+                        ).forEach { (k, label) ->
+                            GlassChoiceChip(label, sourceFilter == k, dense = true) {
+                                sourceFilter = k
+                                sel = emptySet()
+                            }
+                        }
+                    }
+                    Text(t("排序", "Sort"), color = Glass.InkFaint, fontSize = 10.5.sp)
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        GlassChoiceChip(
+                            if (sortKey == "date") {
+                                if (sortAsc) t("日期 ↑", "Date ↑") else t("日期 ↓", "Date ↓")
+                            } else t("日期", "Date"),
+                            selected = sortKey == "date", dense = true,
+                        ) { toggleSort("date") }
+                        GlassChoiceChip(
+                            if (sortKey == "name") {
+                                if (sortAsc) t("名称 A→Z", "Name A→Z") else t("名称 Z→A", "Name Z→A")
+                            } else t("名称", "Name"),
+                            selected = sortKey == "name", dense = true,
+                        ) { toggleSort("name") }
+                        GlassChoiceChip(
+                            if (sortKey == "size") {
+                                if (sortAsc) t("大小 ↑", "Size ↑") else t("大小 ↓", "Size ↓")
+                            } else t("大小", "Size"),
+                            selected = sortKey == "size", dense = true,
+                        ) { toggleSort("size") }
+                    }
+                    if (filtering) {
+                        TextButton(onClick = { resetFilters() }, contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp)) {
+                            Text(t("重置筛选", "Reset filters"), color = Glass.Blue, fontSize = 12.sp)
+                        }
+                    }
+                }
+            }
+            if (filtering) {
+                Text(
+                    t("匹配 ${sortedFiles.size} / ${files.size} 个", "${sortedFiles.size} of ${files.size} match"),
+                    color = Glass.InkFaint, fontSize = 10.5.sp,
+                    modifier = Modifier.padding(horizontal = 20.dp),
+                )
             }
         }
         if (toolboxBusy && modal == null) {
@@ -668,6 +786,12 @@ fun OutputsScreen() {
                         if (dir.isNotBlank()) t("（$dir）", " ($dir)") else "",
                     Modifier.padding(16.dp),
                 )
+                files.isNotEmpty() && sortedFiles.isEmpty() && !loading -> GlassHint(
+                    t("没有匹配当前搜索或筛选条件的成品", "No files match the current search or filters"),
+                    Modifier.padding(16.dp),
+                ) {
+                    GlassButton(t("清除筛选", "Clear filters"), primary = true) { resetFilters() }
+                }
                 else -> BoxWithConstraints(Modifier.fillMaxSize()) {
                     val twoCol = maxWidth >= 600.dp
                     LazyVerticalGrid(
@@ -795,8 +919,8 @@ fun OutputsScreen() {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
                         t(
-                            "选择 .mpkg 会直接导入成品库；选择桌面 .pkg、原格式 .zip 或本地视频（mp4/webm 等）时按以下选项转换为 MPKG（本地视频按官方视频壁纸结构打包）。",
-                            ".mpkg files are imported directly; desktop .pkg, raw .zip or local videos (mp4/webm etc.) are converted with the options below (videos use the official video wallpaper structure).",
+                            "选择 .mpkg 会直接导入成品库；选择桌面 .pkg、原格式 .zip 或本地视频（mp4/webm 等）时按以下选项转换为 MPKG。也可以选择已解包的场景/视频文件夹，自动压缩为原格式 zip 后按相同选项导入。",
+                            ".mpkg files are imported directly; desktop .pkg, raw .zip or local videos (mp4/webm etc.) are converted with the options below. You can also pick an unpacked scene/video folder — it is zipped and imported with the same options.",
                         ),
                         color = Glass.InkDim, fontSize = 12.sp, lineHeight = 18.sp,
                     )
@@ -847,10 +971,16 @@ fun OutputsScreen() {
                 }
             },
             confirmButton = {
-                TextButton(onClick = {
-                    importOptionsOpen = false
-                    runImportPicker()
-                }) { Text(t("选择文件", "Choose file"), color = Glass.Blue) }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(onClick = {
+                        importOptionsOpen = false
+                        runImportPicker(folder = true)
+                    }) { Text(t("选择文件夹", "Choose folder"), color = Glass.Blue) }
+                    TextButton(onClick = {
+                        importOptionsOpen = false
+                        runImportPicker()
+                    }) { Text(t("选择文件", "Choose file"), color = Glass.Blue) }
+                }
             },
             dismissButton = {
                 TextButton(onClick = { importOptionsOpen = false }) { Text(t("取消", "Cancel"), color = Glass.InkDim) }
@@ -898,6 +1028,16 @@ fun OutputsScreen() {
                 }
             }
         }
+    }
+}
+
+/** 成品来源：优先用服务端返回的 source，旧服务/缓存缺失时按附近标记与关联 ID 兜底 */
+private fun outputSource(f: OutputFile): String {
+    if (f.source == "workshop" || f.source == "near" || f.source == "local") return f.source
+    return when {
+        f.fromNear -> "near"
+        f.itemId.isNotBlank() -> "workshop"
+        else -> "local"
     }
 }
 
