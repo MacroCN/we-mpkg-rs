@@ -7663,6 +7663,111 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     assert.ok((missing.issues || []).some((x) => x.code === 'NOT_FOUND'));
   });
 
+  await testAsync('工具箱增强：场景主图导出 TEX+图片、解包同步解码、ZIP 元数据与媒体导出', async () => {
+    const rt = require('../src/rusttex');
+    const mt = require('../src/mpkgtool');
+    const zip = require('../src/zip');
+    assert.ok(rt.available(), '工具箱增强测试需要 rust-tex 引擎');
+    const base = tmp('toolbox-plus');
+    const src = path.join(base, 'src');
+    fs.mkdirSync(path.join(src, 'materials'), { recursive: true });
+    const bgPng = tinyPng(8, 8, [0x12, 0x34, 0x56, 0xff]);
+    const iconPng = tinyPng(4, 4, [0xaa, 0xbb, 0xcc, 0xff]);
+    const pngTex = (png, w, h, imageFormat) => buildTex({
+      format: texlib.TEX_FORMAT.RGBA8888, texW: w, texH: h, imageFormat,
+      images: [{ mips: [{ w, h, bytes: png }] }],
+    });
+    fs.writeFileSync(path.join(src, 'project.json'), JSON.stringify({ type: 'scene', file: 'scene.json', title: '主图测试' }));
+    fs.writeFileSync(path.join(src, 'scene.json'), JSON.stringify({
+      camera: { fov: 50 },
+      objects: [
+        { id: 1, visible: true, size: [1920, 1080], material: 'materials/main.json' },
+        { id: 2, visible: true, size: [64, 64], material: 'materials/icon.json' },
+      ],
+    }));
+    fs.writeFileSync(path.join(src, 'materials', 'main.json'), JSON.stringify({ passes: [{ textures: ['materials/background.tex'] }] }));
+    fs.writeFileSync(path.join(src, 'materials', 'icon.json'), JSON.stringify({ passes: [{ textures: ['materials/icon.tex'] }] }));
+    fs.writeFileSync(path.join(src, 'materials', 'background.tex'), pngTex(bgPng, 8, 8, texlib.FREE_IMAGE.PNG));
+    fs.writeFileSync(path.join(src, 'materials', 'icon.tex'), pngTex(iconPng, 4, 4, texlib.FREE_IMAGE.PNG));
+    fs.writeFileSync(path.join(src, 'preview.png'), iconPng);
+    const out = path.join(base, 'out');
+    fs.mkdirSync(out, { recursive: true });
+    const pkg = path.join(out, 'scene-main.mpkg');
+    rt.pkgPack(src, pkg, { magic: pkgformat.MAGIC_MOBILE });
+
+    const ins = await mt.inspectMpkg(pkg);
+    assert.ok(ins.entriesPreview.length >= 7, 'entriesPreview 应返回完整条目元数据');
+    assert.strictEqual(ins.entriesTruncated, false);
+    assert.ok(ins.entriesPreview.every((e) => typeof e.size === 'number' && e.size > 0), '每个条目都应带真实字节数');
+    assert.ok(ins.entriesPreview.some((e) => e.path === 'materials/background.tex' && e.decode === true), '纹理条目应标记可解码');
+
+    const main = await mt.extractMain(pkg, 'main', out);
+    assert.strictEqual(main.entry, 'materials/background.tex');
+    assert.strictEqual(main.decoded, true, main.decodeError || '主图应解码成功');
+    assert.ok(fs.existsSync(path.join(out, main.file)), '应导出原始 TEX');
+    assert.ok(fs.existsSync(path.join(out, main.imageFile)), '应导出解码图片');
+    assert.strictEqual(Buffer.compare(fs.readFileSync(path.join(out, main.imageFile)), bgPng), 0, '直通 PNG 纹理应保留原始图片字节');
+
+    const unpacked = await mt.unpackMpkg(pkg, out);
+    assert.strictEqual(unpacked.entries, 7);
+    assert.strictEqual(unpacked.decoded.dir, '_decoded_media');
+    assert.strictEqual(unpacked.decoded.count, 2);
+    assert.strictEqual(unpacked.decoded.failed, 0);
+    assert.ok(fs.existsSync(path.join(out, unpacked.dir, unpacked.decoded.dir, 'materials', 'background.png')), '解包应把纹理解码到独立子目录');
+    assert.ok(fs.existsSync(path.join(out, unpacked.dir, unpacked.decoded.dir, 'materials', 'icon.png')));
+
+    // 纯 RGBA8 纹理（不依赖直通 PNG 路径）也能编码为 PNG
+    const rgbaTex = buildTex({
+      format: texlib.TEX_FORMAT.RGBA8888, texW: 2, texH: 2,
+      images: [{ mips: [{ w: 2, h: 2, bytes: Buffer.alloc(2 * 2 * 4, 0x7f) }] }],
+    });
+    const rgbaImg = texlib.texToImage(rgbaTex);
+    assert.strictEqual(rgbaImg.ext, '.png');
+    assert.strictEqual(rgbaImg.bytes.readUInt32BE(0), 0x89504e47);
+    assert.strictEqual(rgbaImg.bytes.readUInt32BE(16), 2, 'PNG IHDR 宽度应为 2');
+    assert.strictEqual(rgbaImg.bytes.readUInt32BE(20), 2, 'PNG IHDR 高度应为 2');
+
+    // ZIP：按中央目录返回真实大小；导出媒体保留目录结构并排除非媒体/元数据条目
+    const webSrc = path.join(base, 'web');
+    fs.mkdirSync(path.join(webSrc, 'assets', 'img'), { recursive: true });
+    fs.writeFileSync(path.join(webSrc, 'index.html'), '<html></html>');
+    fs.writeFileSync(path.join(webSrc, 'assets', 'img', 'a.png'), bgPng);
+    fs.writeFileSync(path.join(webSrc, 'assets', 'clip.mp4'), Buffer.alloc(2048, 1));
+    fs.writeFileSync(path.join(webSrc, 'readme.txt'), 'hello');
+    const zbuf = zip.zipDirToBuffer(webSrc).buffer;
+    const zipFile = path.join(out, 'web.zip');
+    fs.writeFileSync(zipFile, zbuf);
+    const zins = await mt.inspectOutput(zipFile);
+    assert.strictEqual(zins.kind, 'zip');
+    assert.strictEqual(zins.entryCount, 4);
+    assert.ok(zins.entriesPreview.every((e) => !e.path.includes('..')));
+    assert.strictEqual(zins.entriesPreview.find((e) => e.path === 'assets/img/a.png').size, bgPng.length, 'ZIP 条目应返回解压后真实大小');
+    assert.ok(zins.entriesPreview.find((e) => e.path === 'assets/clip.mp4').media === 'video');
+    const mediaOut = await mt.extractZipMedia(zipFile, out);
+    assert.strictEqual(mediaOut.entries, 2);
+    assert.ok(fs.existsSync(path.join(out, mediaOut.dir, 'assets', 'img', 'a.png')));
+    assert.ok(fs.existsSync(path.join(out, mediaOut.dir, 'assets', 'clip.mp4')));
+    assert.ok(!fs.existsSync(path.join(out, mediaOut.dir, 'readme.txt')), '非媒体文件不应导出');
+
+    // ZIP 单条目提取：保留相对目录，只导出目标文件，拒绝不存在/越界路径
+    const one = await mt.extractZipEntry(zipFile, 'assets/img/a.png', out);
+    assert.strictEqual(one.entry, 'assets/img/a.png');
+    assert.strictEqual(one.entries, 1);
+    assert.ok(fs.existsSync(path.join(out, one.dir, 'assets', 'img', 'a.png')));
+    assert.ok(fs.readFileSync(path.join(out, one.dir, 'assets', 'img', 'a.png')).equals(bgPng));
+    assert.ok(!fs.existsSync(path.join(out, one.dir, 'assets', 'clip.mp4')), '单条目提取不应导出其他文件');
+    assert.ok(!fs.existsSync(path.join(out, one.dir, 'readme.txt')));
+    await assert.rejects(
+      () => mt.extractZipEntry(zipFile, 'missing.png', out),
+      (e) => e && e.statusCode === 404,
+    );
+    await assert.rejects(
+      () => mt.extractZipEntry(zipFile, '../outside.txt', out),
+      (e) => e && (e.statusCode === 400 || e.statusCode === 404),
+      'ZIP 单条目提取必须拒绝越界路径',
+    );
+  });
+
   await testAsync('MPKG 工具箱：导入保留文件名并拒绝伪造/损坏的 .mpkg', async () => {
     const rt = require('../src/rusttex');
     const mt = require('../src/mpkgtool');

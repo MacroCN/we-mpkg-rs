@@ -23,9 +23,12 @@ const COPY_CHUNK = 1024 * 1024;
 const PROJECT_MAX_BYTES = 4 * 1024 * 1024;
 const PREVIEW_MAX_BYTES = 2 * 1024 * 1024;
 const TEX_INSPECT_MAX_BYTES = 12 * 1024 * 1024;
-const MAX_ENTRIES_PREVIEW = 300;
+const MAX_ENTRIES_PREVIEW = 5000;
 const MAX_UNPACK_BYTES = 3 * 1024 * 1024 * 1024;
 const MAX_IMPORT_BYTES = 3 * 1024 * 1024 * 1024;
+const TEX_EXPORT_MAX_BYTES = 128 * 1024 * 1024;
+const TEX_EXPORT_MAX_RGBA_BYTES = 64 * 1024 * 1024;
+const ZIP_MEDIA_MAX_BYTES = 4 * 1024 * 1024 * 1024;
 
 const VIDEO_EXT = new Set(['.mp4', '.webm', '.mkv', '.mov', '.m4v', '.avi', '.wmv']);
 const IMAGE_EXT = new Set(['.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp']);
@@ -337,6 +340,25 @@ function readEntryBuffer(filePath, entry, maxBytes) {
   finally { try { fs.closeSync(fd); } catch { /* ignore */ } }
 }
 
+/** 给界面文件树/媒体区用的轻量条目元数据（不暴露包内偏移） */
+function entryMeta(e) {
+  const isTex = e.kind === 'texture';
+  return {
+    path: e.path,
+    size: e.length || 0,
+    kind: e.kind,
+    media: mediaKindOf(e.path),
+    replaceable: isReplaceablePath(e.path),
+    decode: isTex,
+  };
+}
+
+function isMacMetadata(relPath) {
+  const low = String(relPath || '').replace(/\\/g, '/').toLowerCase();
+  const base = low.split('/').pop() || '';
+  return /(^|\/)__macosx(\/|$)/.test(low) || base === '.ds_store';
+}
+
 /**
  * 预检并读取成品元数据（.mpkg 完整预检；.zip 只做基础列目录）。
  * 不抛异常（底层读盘失败也会转成 issues），方便成品库直接展示。
@@ -556,13 +578,8 @@ async function inspectMpkg(filePath) {
     }
   }
 
-  base.entriesPreview = base.entries.slice(0, MAX_ENTRIES_PREVIEW).map((e) => ({
-    path: e.path,
-    size: e.length,
-    kind: e.kind,
-    media: mediaKindOf(e.path),
-    replaceable: isReplaceablePath(e.path),
-  }));
+  base.entriesPreview = base.entries.slice(0, MAX_ENTRIES_PREVIEW).map(entryMeta);
+  base.entriesTruncated = base.entries.length > MAX_ENTRIES_PREVIEW;
   const errors = base.issues.filter((i) => i.level === 'error');
   const warns = base.issues.filter((i) => i.level !== 'error');
   base.ok = errors.length === 0;
@@ -593,10 +610,17 @@ async function inspectOutput(filePath) {
       try {
         const oi = require('./outputinfo');
         out.type = await oi.detectZipType(filePath, path.basename(filePath));
-        const names = await oi.listZipNames(filePath);
-        out.entryCount = names.length;
-        out.entriesPreview = names.slice(0, MAX_ENTRIES_PREVIEW).map((p) => ({ path: p, size: 0, kind: classifyEntry(p), media: mediaKindOf(p), replaceable: false }));
-        if (!names.length) out.issues.push({ level: 'warn', code: 'ZIP_EMPTY', message: '无法读取 ZIP 目录，文件可能损坏' });
+        const zipimport = require('./zipimport');
+        const dir = await zipimport.readZipDirectory(filePath);
+        const files = dir.entries.filter((e) => !e.isDir && !isMacMetadata(e.path));
+        out.entryCount = files.length;
+        out.entriesPreview = files.slice(0, MAX_ENTRIES_PREVIEW).map((e) => {
+          const m = entryMeta({ path: e.path, length: e.uncompressedSize, kind: classifyEntry(e.path) });
+          m.replaceable = false;
+          return m;
+        });
+        out.entriesTruncated = files.length > MAX_ENTRIES_PREVIEW;
+        if (!files.length) out.issues.push({ level: 'warn', code: 'ZIP_EMPTY', message: '压缩包里没有文件' });
       } catch (e) {
         out.issues.push({ level: 'warn', code: 'ZIP_INVALID', message: `压缩包目录读取失败：${String((e && e.message) || e).slice(0, 150)}` });
       }
@@ -640,11 +664,11 @@ function uniqueName(dir, stem, ext) {
   throw httpError(409, '输出目录中同名文件过多');
 }
 
-function uniqueDir(dir, stem) {
+function uniqueDir(dir, stem, suffix = '_解包') {
   const clean = String(stem || 'output').replace(/[\u0000-\u001f\u007f<>:"/\\|?*]/g, '_').replace(/^\.+/, '').trim() || 'output';
   const base = truncateUtf8(clean, Math.max(1, 255 - 16)) || 'output';
   for (let i = 0; i < 1000; i++) {
-    const name = i === 0 ? `${base}_解包` : `${base}_解包 (${i + 1})`;
+    const name = i === 0 ? `${base}${suffix}` : `${base}${suffix} (${i + 1})`;
     const full = path.join(dir, name);
     try {
       // 直接原子创建目录：并发/预占同名时由 EEXIST 决定重试，不再先 exists 再 mkdir 产生竞争
@@ -878,6 +902,304 @@ async function extractEntry(filePath, entrySelector, outDir, opts = {}) {
   return { file: name, entry: entry.path, size: entry.length, kind: entry.kind };
 }
 
+
+function quickTexHeader(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 46) return null;
+  const idx = buf.indexOf('TEXI0001');
+  if (idx < 0) return null;
+  const off = idx + 9; // 8 字节 magic + NUL
+  if (off + 28 > buf.length) return null;
+  const format = buf.readInt32LE(off);
+  const flags = buf.readInt32LE(off + 4);
+  const textureWidth = buf.readInt32LE(off + 8);
+  const textureHeight = buf.readInt32LE(off + 12);
+  const imageWidth = buf.readInt32LE(off + 16);
+  const imageHeight = buf.readInt32LE(off + 20);
+  const width = imageWidth > 0 ? imageWidth : textureWidth;
+  const height = imageHeight > 0 ? imageHeight : textureHeight;
+  if (!(width > 0 && height > 0 && width <= 65536 && height <= 65536)) return null;
+  return { format, flags, width, height };
+}
+
+function collectTextureRefs(value, refs, limit = 2000, depth = 0) {
+  if (!value || refs.size >= limit || depth > 32) return;
+  if (typeof value === 'string') {
+    const norm = normalizePath(value.trim());
+    if (/\.tex$/i.test(norm)) refs.add(norm);
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const v of value) collectTextureRefs(v, refs, limit, depth + 1);
+    return;
+  }
+  if (typeof value === 'object') {
+    for (const v of Object.values(value)) collectTextureRefs(v, refs, limit, depth + 1);
+  }
+}
+
+function collectMaterialAndTextureRefs(value, out, limit = 2000, depth = 0) {
+  if (!value || out.size >= limit || depth > 32) return;
+  if (typeof value === 'string') {
+    const norm = normalizePath(value.trim());
+    if (/\.(json|tex)$/i.test(norm) && /^(materials|textures)\//i.test(norm)) out.add(norm);
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const v of value) collectMaterialAndTextureRefs(v, out, limit, depth + 1);
+    return;
+  }
+  if (typeof value === 'object') {
+    for (const v of Object.values(value)) collectMaterialAndTextureRefs(v, out, limit, depth + 1);
+  }
+}
+
+function sceneObjectArea(obj) {
+  if (!obj || typeof obj !== 'object') return 0;
+  if (obj.visible === false || obj.visible === 'false' || obj.visible === 0) return 0;
+  let area = 1;
+  if (Array.isArray(obj.size) && obj.size.length >= 2) {
+    const w = Math.abs(Number(obj.size[0]) || 0);
+    const h = Math.abs(Number(obj.size[1]) || 0);
+    if (w > 0 && h > 0) area = w * h;
+  }
+  if (Array.isArray(obj.scale) && obj.scale.length >= 2) {
+    const sx = Math.abs(Number(obj.scale[0]) || 0);
+    const sy = Math.abs(Number(obj.scale[1]) || 0);
+    if (sx > 0 && sy > 0) area *= sx * sy;
+  }
+  return area;
+}
+
+function collectSceneObjects(list, materialArea, limit = 4000, depth = 0) {
+  if (!Array.isArray(list) || depth > 32) return;
+  for (const obj of list.slice(0, limit)) {
+    if (!obj || typeof obj !== 'object') continue;
+    if (typeof obj.material === 'string' && obj.material.trim()) {
+      const m = normalizePath(obj.material.trim());
+      const area = sceneObjectArea(obj);
+      materialArea.set(m, Math.max(materialArea.get(m) || 0, area));
+    }
+    if (Array.isArray(obj.subobjects)) collectSceneObjects(obj.subobjects, materialArea, limit, depth + 1);
+    if (Array.isArray(obj.objects)) collectSceneObjects(obj.objects, materialArea, limit, depth + 1);
+  }
+}
+
+function textureNameMultiplier(relPath) {
+  const base = String(relPath || '').split('/').pop().toLowerCase().replace(/\.[a-z0-9]+$/, '');
+  const tokens = base.split(/[^a-z0-9\u4e00-\u9fff]+/).filter(Boolean);
+  let mul = 1;
+  const bg = tokens.some((x) => ['background', 'bg', 'backdrop', 'sky', 'cover', 'wallpaper', 'main', 'hero', 'poster', 'scene', '背景', '主图', '场景'].includes(x));
+  const small = tokens.some((x) => ['icon', 'logo', 'mask', 'normal', 'rough', 'roughness', 'metal', 'spec', 'noise', 'particle', 'glow', 'shadow', 'height', '图标', '遮罩', '法线'].includes(x));
+  if (bg) mul *= 1.6;
+  if (small) mul *= 0.25;
+  return mul;
+}
+
+/**
+ * 场景主图选取：优先 scene.json 里大面积/可见图层引用的材质纹理，其次分辨率与面积最大的静态纹理。
+ * 返回条目对象；没有静态纹理时返回 null。不把 preview 缩略图算进来。
+ */
+async function pickSceneMainTexture(filePath, entries, byPath) {
+  const texEntries = entries.filter((e) => e.kind === 'texture' && e.length > 0);
+  if (!texEntries.length) return null;
+  const sceneEntry = byPath.get('scene.json');
+  let scene = null;
+  if (sceneEntry && sceneEntry.length <= PROJECT_MAX_BYTES) {
+    const buf = readEntryBuffer(filePath, sceneEntry, PROJECT_MAX_BYTES);
+    if (buf) { try { scene = JSON.parse(buf.toString('utf8').replace(/^\uFEFF/, '')); } catch { /* ignore */ } }
+  }
+  const materialArea = new Map();
+  const refPaths = new Set();
+  if (scene) {
+    try {
+      collectSceneObjects(scene.objects, materialArea);
+      collectMaterialAndTextureRefs(scene, refPaths);
+    } catch { /* 恶意/畸形深嵌套 scene.json 退化为按纹理大小挑选 */ }
+  }
+  const texWeight = new Map();
+  const addRef = (p, w) => {
+    if (!byPath.has(p)) return;
+    if (byPath.get(p).kind !== 'texture') return;
+    const cur = texWeight.get(p) || { ref: false, area: 0 };
+    cur.ref = true;
+    cur.area = Math.max(cur.area, w || 0);
+    texWeight.set(p, cur);
+  };
+  for (const p of refPaths) {
+    if (/\.tex$/i.test(p)) addRef(p, 1);
+  }
+  // 读取 scene 引用的材质 JSON，以及 materials/ 下所有材质 JSON（限量，避免大包预检卡顿）
+  const matEntries = [];
+  const seenMat = new Set();
+  for (const p of refPaths) {
+    if (!/\.json$/i.test(p)) continue;
+    const e = byPath.get(p);
+    if (e && !seenMat.has(p) && e.length <= PROJECT_MAX_BYTES && matEntries.length < 200) {
+      seenMat.add(p); matEntries.push(e);
+    }
+  }
+  for (const e of texEntries.concat(entries.filter((x) => x.kind === 'scene' && /^materials\/.*\.json$/i.test(x.path)))) {
+    if (e.kind !== 'scene' || !/^materials\/.*\.json$/i.test(e.path)) continue;
+    if (seenMat.has(e.path) || e.length > PROJECT_MAX_BYTES || matEntries.length >= 200) continue;
+    seenMat.add(e.path); matEntries.push(e);
+  }
+  for (const me of matEntries) {
+    const buf = readEntryBuffer(filePath, me, PROJECT_MAX_BYTES);
+    if (!buf) continue;
+    let obj;
+    try { obj = JSON.parse(buf.toString('utf8').replace(/^\uFEFF/, '')); } catch { continue; }
+    const refs = new Set();
+    try { collectTextureRefs(obj, refs); } catch { continue; }
+    for (const p of refs) addRef(p, materialArea.get(me.path) || 0);
+  }
+
+  const fd = fs.openSync(filePath, 'r');
+  let best = null;
+  try {
+    for (const e of texEntries) {
+      const headBuf = readExact(fd, e.absStart, Math.min(e.length, 64));
+      const h = quickTexHeader(headBuf);
+      if (!h) continue;
+      const isVideo = (h.flags & 32) !== 0;
+      const animated = (h.flags & 4) !== 0;
+      const pixels = h.width * h.height;
+      const ref = texWeight.get(e.path);
+      let score = Math.max(1, (ref && ref.area) || 0) * pixels;
+      score *= textureNameMultiplier(e.path);
+      if (ref) score *= ref.ref ? 1.25 : 0.75;
+      if (isVideo) score *= 0.05;
+      if (animated) score *= 0.6;
+      // 分辨率/像素面积是次要但稳定的兜底因素
+      score += pixels * 0.01 + Math.min(e.length, 50 * 1024 * 1024) * 0.0001;
+      if (!best || score > best.score) best = { entry: e, score, width: h.width, height: h.height };
+    }
+  } finally { try { fs.closeSync(fd); } catch { /* ignore */ } }
+  return best;
+}
+
+/** 场景类型：导出主图纹理原始 .tex，同时解码一份图片/视频文件；放 toolbox/<成品>_主图/ 下保留相对目录 */
+async function extractSceneMain(filePath, outDir) {
+  const st = fs.statSync(filePath);
+  let pkg;
+  try { pkg = rusttex.pkgList(filePath); } catch (e) { throw httpError(400, `容器目录无法解析：${String(e.message || e).slice(0, 160)}`); }
+  const chk = checkStructure(pkg, st.size);
+  const byPath = new Map(chk.entries.map((e) => [e.path, e]));
+  let project = null;
+  const pe = byPath.get('project.json');
+  if (pe && pe.length <= PROJECT_MAX_BYTES) {
+    const buf = readEntryBuffer(filePath, pe, PROJECT_MAX_BYTES);
+    if (buf) { try { project = JSON.parse(buf.toString('utf8').replace(/^\uFEFF/, '')); } catch { /* ignore */ } }
+  }
+  const isScene = (project && String(project.type || '').toLowerCase() === 'scene') || byPath.has('scene.json');
+  if (!isScene) throw httpError(400, '仅场景类型成品支持提取场景主图');
+  const picked = await pickSceneMainTexture(filePath, chk.entries, byPath);
+  if (!picked) throw httpError(404, '场景里没有可提取的纹理主图');
+  const target = picked.entry;
+  const baseStem = path.basename(filePath, path.extname(filePath));
+  const { name, full } = uniqueDir(outDir, baseStem, '_主图');
+  const parts = String(target.path).split('/');
+  const relOriginal = parts.some((x) => Buffer.byteLength(x, 'utf8') > 255) ? truncateFileName(path.basename(target.path), 200) : target.path;
+  const dest = pkgformat.safeJoin(full, relOriginal);
+  await fsp.mkdir(path.dirname(dest), { recursive: true });
+  const srcFh = await fsp.open(filePath, 'r');
+  try {
+    const dstFh = await fsp.open(dest, 'wx', 0o644);
+    try { await copyRange(srcFh, target.absStart, dstFh, 0, target.length); }
+    finally { try { await dstFh.close(); } catch { /* ignore */ } }
+  } finally { try { await srcFh.close(); } catch { /* ignore */ } }
+
+  let decoded = false;
+  let imageFile = '';
+  let decodeError = '';
+  let decodedExt = '';
+  if (target.length > TEX_EXPORT_MAX_BYTES) {
+    decodeError = `纹理文件 ${humanBytes(target.length)} 超过解码上限 ${humanBytes(TEX_EXPORT_MAX_BYTES)}`;
+  } else {
+    const buf = readEntryBuffer(filePath, target, TEX_EXPORT_MAX_BYTES);
+    if (!buf) decodeError = '纹理读取失败';
+    else {
+      try {
+        const texlib = require('./tex');
+        const img = texlib.texToImage(buf, { maxRgbaBytes: TEX_EXPORT_MAX_RGBA_BYTES, maxDimension: 8192 });
+        decodedExt = img.ext;
+        const relDecoded = relOriginal.replace(/\.tex$/i, img.ext);
+        const imgDest = pkgformat.safeJoin(full, relDecoded);
+        await fsp.mkdir(path.dirname(imgDest), { recursive: true });
+        await fsp.writeFile(imgDest, img.bytes, { flag: 'wx' });
+        imageFile = `${name}/${relDecoded}`;
+        decoded = true;
+      } catch (e) {
+        decodeError = String((e && e.message) || e).slice(0, 200);
+      }
+    }
+  }
+  return {
+    which: 'main',
+    entry: target.path,
+    file: `${name}/${relOriginal}`,
+    imageFile,
+    decoded,
+    decodedExt,
+    decodeError,
+    dir: name,
+    width: picked.width,
+    height: picked.height,
+  };
+}
+
+/** ZIP 媒体/图片一键导出：只导出图片/视频/音频，保留相对目录结构，复用 zip-slip/CRC 校验 */
+async function extractZipMedia(filePath, outDir) {
+  const zipimport = require('./zipimport');
+  let dir;
+  try { dir = await zipimport.readZipDirectory(filePath); } catch (e) { throw httpError(400, `ZIP 目录读取失败：${String((e && e.message) || e).slice(0, 160)}`); }
+  const all = dir.entries.filter((e) => !e.isDir && !isMacMetadata(e.path));
+  const isMedia = (e) => {
+    const ext = path.extname(e.path).toLowerCase();
+    return IMAGE_EXT.has(ext) || VIDEO_EXT.has(ext) || AUDIO_EXT.has(ext);
+  };
+  const selected = all.filter(isMedia);
+  if (!selected.length) throw httpError(404, '压缩包里没有可导出的媒体/图片文件');
+  const total = selected.reduce((n, e) => n + e.uncompressedSize, 0);
+  if (total > ZIP_MEDIA_MAX_BYTES) throw httpError(400, 'ZIP 媒体文件解压后总体积超过 4GB 上限');
+  const free = freeBytes(outDir);
+  if (free !== null && free < total + 64 * 1024 * 1024) {
+    throw httpError(507, `存储空间不足：导出媒体需要约 ${humanBytes(total)}`);
+  }
+  const baseStem = path.basename(filePath, path.extname(filePath));
+  const { name, full } = uniqueDir(outDir, baseStem, '_媒体');
+  try {
+    await zipimport.extractZip(filePath, full, { filter: isMedia });
+  } catch (e) {
+    try { await fsp.rm(full, { recursive: true, force: true }); } catch { /* ignore */ }
+    throw httpError(400, `导出媒体失败：${String((e && e.message) || e).slice(0, 180)}`);
+  }
+  return { kind: 'zip-media', dir: name, entries: selected.length, totalBytes: total, skipped: [] };
+}
+
+/** 从 ZIP 中提取单个文件到工具箱目录（保留相对路径，走 ZIP 安全校验与 CRC 校验） */
+async function extractZipEntry(filePath, entrySelector, outDir) {
+  const zipimport = require('./zipimport');
+  let dir;
+  try { dir = await zipimport.readZipDirectory(filePath); } catch (e) { throw httpError(400, `ZIP 目录读取失败：${String((e && e.message) || e).slice(0, 160)}`); }
+  const wanted = normalizePath(String(entrySelector || '').trim());
+  const target = dir.entries.find((e) => !e.isDir && e.path === wanted) || null;
+  if (!target) throw httpError(404, '压缩包里没有这个文件');
+  const free = freeBytes(outDir);
+  if (free !== null && free < target.uncompressedSize + 32 * 1024 * 1024) {
+    throw httpError(507, `存储空间不足：提取该文件需要约 ${humanBytes(target.uncompressedSize)}`);
+  }
+  const baseStem = path.basename(filePath, path.extname(filePath));
+  const baseName = path.basename(target.path, path.extname(target.path)).slice(0, 40) || 'file';
+  const { name, full } = uniqueDir(outDir, `${baseStem}_${baseName}`, '_提取');
+  try {
+    await zipimport.extractZip(filePath, full, { filter: (e) => !e.isDir && e.path === target.path });
+  } catch (e) {
+    try { await fsp.rm(full, { recursive: true, force: true }); } catch { /* ignore */ }
+    throw httpError(400, `提取 ZIP 条目失败：${String((e && e.message) || e).slice(0, 180)}`);
+  }
+  return { kind: 'zip-entry', entry: target.path, dir: name, file: `${name}/${target.path}`, size: target.uncompressedSize, entries: 1, skipped: [] };
+}
+
 /** 提取主图/主视频（成品库工具箱的一键按钮）。 */
 async function extractMain(filePath, which, outDir) {
   const st = fs.statSync(filePath);
@@ -888,7 +1210,9 @@ async function extractMain(filePath, which, outDir) {
   let target = null;
   let stem = '';
   const baseStem = path.basename(filePath, path.extname(filePath));
-  if (which === 'preview') {
+  if (which === 'main') {
+    return extractSceneMain(filePath, outDir);
+  } else if (which === 'preview') {
     target = chk.entries.find((e) => e.kind === 'preview') || null;
     stem = `${baseStem}_preview`;
     if (!target) throw httpError(404, '容器里没有预览图');
@@ -910,7 +1234,7 @@ async function extractMain(filePath, which, outDir) {
     const ext = path.extname(target.path) || '.mp4';
     stem = `${baseStem}_video`;
   } else {
-    throw httpError(400, '只支持提取 preview 或 video');
+    throw httpError(400, '只支持提取 preview、video 或 main');
   }
   return extractEntry(filePath, target.path, outDir, { stem });
 }
@@ -926,14 +1250,17 @@ async function unpackMpkg(filePath, outDir) {
   if (total > MAX_UNPACK_BYTES || (st.size > 0 && total > st.size * 2 + 16 * 1024 * 1024)) {
     throw httpError(400, '容器条目数据总量异常（可能存在重叠放大），拒绝解包');
   }
+  const texEntries = chk.entries.filter((e) => e.kind === 'texture' && e.length > 0);
+  const decodedEstimate = texEntries.reduce((n, e) => n + Math.min(e.length * 2, TEX_EXPORT_MAX_RGBA_BYTES), 0);
   const free = freeBytes(outDir);
-  if (free !== null && free < total + 64 * 1024 * 1024) {
-    throw httpError(507, `存储空间不足：全部解包需要约 ${humanBytes(total)}`);
+  if (free !== null && free < total + decodedEstimate + 64 * 1024 * 1024) {
+    throw httpError(507, `存储空间不足：全部解包并解码纹理预计需要约 ${humanBytes(total + decodedEstimate)}`);
   }
   const { name, full } = uniqueDir(outDir, path.basename(filePath, path.extname(filePath)));
   const srcFh = await fsp.open(filePath, 'r');
   let written = 0;
   const skipped = [];
+  const copiedTextures = [];
   const conflictCodes = new Set(['EEXIST', 'ENOTDIR', 'EISDIR', 'ENAMETOOLONG', 'ELOOP']);
   try {
     for (const e of chk.entries) {
@@ -957,6 +1284,7 @@ async function unpackMpkg(filePath, outDir) {
         if (e.length > 0) await copyRange(srcFh, e.absStart, dstFh, 0, e.length);
         await dstFh.close(); dstFh = null;
         written++;
+        if (e.kind === 'texture' && e.length > 0) copiedTextures.push(e);
       } catch (err) {
         if (dstFh) { try { await dstFh.close(); } catch { /* ignore */ } }
         if (created) { try { await fsp.unlink(resolved); } catch { /* ignore */ } }
@@ -975,7 +1303,47 @@ async function unpackMpkg(filePath, outDir) {
   }
   try { await srcFh.close(); } catch { /* ignore */ }
   for (const x of chk.invalidEntries) skipped.push({ path: x.path || `#${x.index + 1}`, reason: x.reason });
-  return { dir: name, entries: written, skipped, inspect: null };
+
+  // 同步把纹理解码成图片/视频，放到独立子目录，避免和包内原有目录/文件重名
+  const decoded = { dir: '', count: 0, failed: 0, skipped: 0, failures: [] };
+  if (copiedTextures.length) {
+    const topNames = new Set(chk.entries.map((e) => String(e.path).split('/')[0]));
+    let sub = '_decoded_media';
+    let idx = 2;
+    while (topNames.has(sub)) sub = `_decoded_media_${idx++}`;
+    decoded.dir = sub;
+    await fsp.mkdir(path.join(full, sub), { recursive: true });
+    const texlib = require('./tex');
+    for (const e of copiedTextures) {
+      if (e.length > TEX_EXPORT_MAX_BYTES) {
+        decoded.skipped++;
+        if (decoded.failures.length < 20) decoded.failures.push({ path: e.path, reason: `超过解码上限 ${humanBytes(TEX_EXPORT_MAX_BYTES)}` });
+        continue;
+      }
+      let buf;
+      try { buf = readEntryBuffer(filePath, e, TEX_EXPORT_MAX_BYTES); } catch { buf = null; }
+      if (!buf) {
+        decoded.failed++;
+        if (decoded.failures.length < 20) decoded.failures.push({ path: e.path, reason: '读取纹理失败' });
+        continue;
+      }
+      try {
+        const img = texlib.texToImage(buf, { maxRgbaBytes: TEX_EXPORT_MAX_RGBA_BYTES, maxDimension: 8192 });
+        const rel = e.path.replace(/\.tex$/i, img.ext);
+        const dest = pkgformat.safeJoin(full, `${sub}/${rel}`);
+        const resolved = path.resolve(dest);
+        const rootResolved = path.resolve(full);
+        if (!resolved.startsWith(rootResolved + path.sep)) throw new Error('输出路径越界');
+        await fsp.mkdir(path.dirname(resolved), { recursive: true });
+        await fsp.writeFile(resolved, img.bytes, { flag: 'wx' });
+        decoded.count++;
+      } catch (err) {
+        decoded.failed++;
+        if (decoded.failures.length < 20) decoded.failures.push({ path: e.path, reason: String((err && err.message) || err).slice(0, 140) });
+      }
+    }
+  }
+  return { dir: name, entries: written, skipped, decoded, inspect: null };
 }
 
 /** 校验替换文件：与目标条目同扩展名；MP4 还要求自检通过。 */
@@ -1108,6 +1476,9 @@ module.exports = {
   repairMpkg,
   extractEntry,
   extractMain,
+  extractSceneMain,
+  extractZipMedia,
+  extractZipEntry,
   unpackMpkg,
   replaceMedia,
   validateReplacement,

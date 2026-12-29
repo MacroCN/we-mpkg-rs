@@ -35,6 +35,7 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
@@ -66,6 +67,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.json.JSONObject
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 /** 下载任务：订阅 /api/events 的 SSE 快照，展开可看日志、成品可直接导入壁纸引擎 */
 @Composable
@@ -77,6 +81,8 @@ fun JobsScreen() {
     var nearSend by remember { mutableStateOf<JSONObject?>(null) }
     var nearRecv by remember { mutableStateOf<JSONObject?>(null) }
     var dismissedRecvId by remember { mutableStateOf("") }
+    var nearHistory by remember { mutableStateOf<List<JSONObject>>(emptyList()) }
+    var nearHistorySig by remember { mutableStateOf("") }
     var libraryOpen by remember { mutableStateOf(false) }
     var selecting by remember { mutableStateOf(false) }
     var selected by remember { mutableStateOf<Set<String>>(emptySet()) }
@@ -116,6 +122,21 @@ fun JobsScreen() {
                 }
             } catch (_: Exception) { }
             delay(700)
+        }
+    }
+
+    // 附近传输记录已从成品库合并到任务页，低频轮询即可
+    LaunchedEffect(Unit) {
+        while (isActive) {
+            try {
+                val list = parseJsonObjects(Api.get("/api/near/history").arrOf("records"))
+                val sig = list.joinToString("|") { it.str("id") + ":" + it.str("state") + ":" + it.optLong("finishedAt", 0L) }
+                if (sig != nearHistorySig) {
+                    nearHistorySig = sig
+                    nearHistory = list
+                }
+            } catch (_: Exception) { }
+            delay(1500)
         }
     }
 
@@ -232,15 +253,22 @@ fun JobsScreen() {
     Column(Modifier.fillMaxSize()) {
         val running = jobs.count { it.state == "downloading" || it.state == "packing" }
         val queued = jobs.count { it.state == "queued" }
-        val done = jobs.count { it.state == "done" }
+        val finished = jobs.count { it.state == "done" || it.state == "failed" || it.state == "cancelled" }
         val nearCount = (if (nearSend != null) 1 else 0) + (if (nearRecv != null) 1 else 0)
+        val summary = when {
+            !connected -> t("连接下载中心…","Connecting to download center…")
+            jobs.isEmpty() -> if (nearCount > 0) t("附近传输 $nearCount", "nearby $nearCount") else t("暂无任务", "No jobs")
+            else -> buildList {
+                add(t("下载 ${jobs.count { !it.convertOnly }} · 转换 ${jobs.count { it.convertOnly }}", "Down ${jobs.count { !it.convertOnly }} · Conv ${jobs.count { it.convertOnly }}"))
+                if (running > 0) add(t("进行中 $running", "$running running"))
+                if (queued > 0) add(t("排队 $queued", "$queued queued"))
+                if (nearCount > 0) add(t("附近 $nearCount", "nearby $nearCount"))
+            }.joinToString(" · ")
+        }
         CollapsingTopBar(GlassBridge.topBarVisible) {
         GlassHeader(
             t("任务","Jobs"),
-            if (!connected) t("连接下载中心…","Connecting to download center…")
-            else t("下载 ${jobs.count { !it.convertOnly }} · 转换 ${jobs.count { it.convertOnly }} · 进行中 $running · 排队 $queued",
-                "Download ${jobs.count { !it.convertOnly }} · Convert ${jobs.count { it.convertOnly }} · $running running · $queued queued") +
-                if (nearCount > 0) t(" · 附近传输 $nearCount", " · nearby $nearCount") else "",
+            summary,
         ) {
             if (selecting) {
                 GlassButton(t("完成", "Done"), compact = true, enabled = !batchBusy) {
@@ -272,15 +300,17 @@ fun JobsScreen() {
                     }
                     Spacer(Modifier.width(6.dp))
                 }
-                GlassButton(t("清空","Clear"), compact = true) {
-                    scope.launch {
-                        var firstErr: Throwable? = null
-                        for (j in jobs.filter { it.state == "done" || it.state == "failed" || it.state == "cancelled" }) {
-                            runCatchingCancellable { Api.postOk("/api/jobs/${j.id}/forget") }
-                                .onFailure { if (firstErr == null) firstErr = it }
+                if (finished > 0) {
+                    GlassButton(t("清空","Clear"), compact = true) {
+                        scope.launch {
+                            var firstErr: Throwable? = null
+                            for (j in jobs.filter { it.state == "done" || it.state == "failed" || it.state == "cancelled" }) {
+                                runCatchingCancellable { Api.postOk("/api/jobs/${j.id}/forget") }
+                                    .onFailure { if (firstErr == null) firstErr = it }
+                            }
+                            if (firstErr != null) toastFailure(firstErr)
+                            GlassBridge.libraryRefreshTick++
                         }
-                        if (firstErr != null) toastFailure(firstErr)
-                        GlassBridge.libraryRefreshTick++
                     }
                 }
             }
@@ -288,9 +318,10 @@ fun JobsScreen() {
         }
         Box(Modifier.weight(1f)) {
             val hasNear = nearSend != null || nearRecv != null
+            val hasNearHistory = nearHistory.isNotEmpty()
             when {
-                error != null && jobs.isEmpty() && !hasNear -> GlassHint(error!!, Modifier.padding(16.dp))
-                jobs.isEmpty() && !hasNear -> GlassHint(t("还没有任务。去工坊挑一张壁纸吧。","No jobs yet — pick something in Workshop."), Modifier.padding(16.dp))
+                error != null && jobs.isEmpty() && !hasNear && !hasNearHistory -> GlassHint(error!!, Modifier.padding(16.dp))
+                jobs.isEmpty() && !hasNear && !hasNearHistory -> GlassHint(t("还没有任务。去工坊挑一张壁纸吧。","No jobs yet — pick something in Workshop."), Modifier.padding(16.dp))
                 else -> BoxWithConstraints(Modifier.fillMaxSize()) {
                     val twoCol = maxWidth >= 600.dp
                     val downloadJobs = jobs.filter { !it.convertOnly }
@@ -308,16 +339,6 @@ fun JobsScreen() {
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        if (!selecting) {
-                            item(key = "jobs-select-hint", span = { GridItemSpan(maxLineSpan) }) {
-                                Text(
-                                    t("长按卡片进入批量操作", "Long press a card for batch actions"),
-                                    color = Glass.InkFaint,
-                                    fontSize = 11.sp,
-                                    modifier = Modifier.padding(horizontal = 4.dp),
-                                )
-                            }
-                        }
                         nearSend?.let { session ->
                             item(key = "near-send", span = { GridItemSpan(maxLineSpan) }) {
                                 NearSendCard(
@@ -361,6 +382,20 @@ fun JobsScreen() {
                                         KeepAliveService.syncNode(context.applicationContext)
                                     },
                                 )
+                            }
+                        }
+                        if (nearHistory.isNotEmpty()) {
+                            item(key = "near-history", span = { GridItemSpan(maxLineSpan) }) {
+                                NearHistoryPanel(nearHistory) {
+                                    scope.launch {
+                                        runCatchingCancellable { Api.postOk("/api/near/history/clear") }
+                                            .onSuccess {
+                                                nearHistory = emptyList()
+                                                nearHistorySig = ""
+                                            }
+                                            .onFailure { toastFailure(it) }
+                                    }
+                                }
                             }
                         }
                         if (jobs.isNotEmpty()) {
@@ -953,6 +988,101 @@ private fun NearRecvCard(
         }
     }
 }
+
+@Composable
+private fun NearHistoryPanel(
+    records: List<JSONObject>,
+    onClear: () -> Unit,
+) {
+    Column(Modifier.fillMaxWidth().miuixCard(20.dp).padding(12.dp)) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                t("附近传输记录", "Nearby transfers"),
+                color = Glass.Ink, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f),
+            )
+            GlassButton(t("清空", "Clear"), compact = true, onClick = onClear)
+        }
+        Spacer(Modifier.height(4.dp))
+        records.take(5).forEachIndexed { idx, r ->
+            if (idx > 0) {
+                Box(Modifier.fillMaxWidth().padding(vertical = 4.dp).height(1.dp).background(Glass.line))
+            }
+            val recv = r.str("direction") == "receive"
+            val peer = r.str("peerName").ifBlank { t("附近设备", "Nearby device") }
+            val state = r.str("state")
+            val files = parseJsonObjects(r.arrOf("files"))
+            val failed = files.count { it.str("status") == "failed" }
+            val names = files.map { it.str("name") }.filter { it.isNotBlank() }
+            val summary = when {
+                names.isEmpty() -> ""
+                names.size <= 2 -> names.joinToString(t("、", ", "))
+                else -> names.take(2).joinToString(t("、", ", ")) + t(" 等 ${names.size} 个", " +${names.size - 2} more")
+            }
+            val stateText = when {
+                state == "cancelled" -> t("已取消", "Cancelled")
+                state == "failed" || (failed > 0 && failed == files.size) -> t("失败", "Failed")
+                failed > 0 -> t("部分失败", "Partially failed")
+                else -> t("已完成", "Done")
+            }
+            val stateColor = when {
+                state == "cancelled" -> Glass.InkDim
+                state == "failed" || failed > 0 -> Glass.Danger
+                else -> Glass.Ok
+            }
+            Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalAlignment = Alignment.Top) {
+                Box(
+                    Modifier.size(28.dp).clip(CircleShape)
+                        .background((if (recv) Glass.Ok else Glass.Blue).copy(alpha = 0.14f)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        if (recv) "↓" else "↑",
+                        color = if (recv) Glass.Ok else Glass.Blue,
+                        fontSize = 14.sp, fontWeight = FontWeight.Bold,
+                    )
+                }
+                Spacer(Modifier.width(10.dp))
+                Column(Modifier.weight(1f)) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            (if (recv) t("来自 ", "From ") else t("发送至 ", "To ")) + peer,
+                            color = Glass.Ink, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f),
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(stateText, color = stateColor, fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                    if (summary.isNotBlank()) {
+                        Spacer(Modifier.height(2.dp))
+                        Text(summary, color = Glass.InkDim, fontSize = 11.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    }
+                    Spacer(Modifier.height(3.dp))
+                    Text(
+                        nearTimeText(r.optLong("finishedAt", 0L)) + " · " +
+                            nearSizeText(r.optLong("doneBytes", 0L)) + " / " + nearSizeText(r.optLong("totalBytes", 0L)),
+                        color = Glass.InkFaint, fontSize = 10.5.sp,
+                    )
+                }
+            }
+        }
+        if (records.size > 5) {
+            Text(
+                t("仅显示最近 5 条", "Showing latest 5"),
+                color = Glass.InkFaint, fontSize = 10.5.sp, modifier = Modifier.padding(top = 4.dp),
+            )
+        }
+    }
+}
+
+private fun nearSizeText(bytes: Long): String = when {
+    bytes <= 0 -> t("未知大小", "Unknown size")
+    bytes < 1024 * 1024 -> String.format(Locale.US, "%.0f KB", bytes / 1024.0)
+    bytes < 1024L * 1024 * 1024 -> String.format(Locale.US, "%.1f MB", bytes / 1024.0 / 1024.0)
+    else -> String.format(Locale.US, "%.2f GB", bytes / 1024.0 / 1024.0 / 1024.0)
+}
+
+private fun nearTimeText(ms: Long): String =
+    if (ms <= 0) "—" else SimpleDateFormat("MM-dd HH:mm", Locale.US).format(Date(ms))
 
 @Composable
 fun ProgressBar(percent: Int) {
