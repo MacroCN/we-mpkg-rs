@@ -387,7 +387,7 @@ fun SettingsScreen(
 
     Column(Modifier.fillMaxSize()) {
         CollapsingTopBar(GlassBridge.topBarVisible) {
-            GlassHeader(t("设置","Settings"), t("偏好设置","Preferences")) {}
+            GlassHeader(t("设置","Settings")) {}
         }
         if (d == null) {
             GlassHint(loadError ?: t("读取中…","Loading…"), Modifier.padding(16.dp)) {

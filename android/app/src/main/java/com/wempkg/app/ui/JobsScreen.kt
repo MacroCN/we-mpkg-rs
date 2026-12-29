@@ -253,15 +253,22 @@ fun JobsScreen() {
     Column(Modifier.fillMaxSize()) {
         val running = jobs.count { it.state == "downloading" || it.state == "packing" }
         val queued = jobs.count { it.state == "queued" }
-        val done = jobs.count { it.state == "done" }
+        val finished = jobs.count { it.state == "done" || it.state == "failed" || it.state == "cancelled" }
         val nearCount = (if (nearSend != null) 1 else 0) + (if (nearRecv != null) 1 else 0)
+        val summary = when {
+            !connected -> t("连接下载中心…","Connecting to download center…")
+            jobs.isEmpty() -> if (nearCount > 0) t("附近传输 $nearCount", "nearby $nearCount") else t("暂无任务", "No jobs")
+            else -> buildList {
+                add(t("下载 ${jobs.count { !it.convertOnly }} · 转换 ${jobs.count { it.convertOnly }}", "Down ${jobs.count { !it.convertOnly }} · Conv ${jobs.count { it.convertOnly }}"))
+                if (running > 0) add(t("进行中 $running", "$running running"))
+                if (queued > 0) add(t("排队 $queued", "$queued queued"))
+                if (nearCount > 0) add(t("附近 $nearCount", "nearby $nearCount"))
+            }.joinToString(" · ")
+        }
         CollapsingTopBar(GlassBridge.topBarVisible) {
         GlassHeader(
             t("任务","Jobs"),
-            if (!connected) t("连接下载中心…","Connecting to download center…")
-            else t("下载 ${jobs.count { !it.convertOnly }} · 转换 ${jobs.count { it.convertOnly }} · 进行中 $running · 排队 $queued",
-                "Download ${jobs.count { !it.convertOnly }} · Convert ${jobs.count { it.convertOnly }} · $running running · $queued queued") +
-                if (nearCount > 0) t(" · 附近传输 $nearCount", " · nearby $nearCount") else "",
+            summary,
         ) {
             if (selecting) {
                 GlassButton(t("完成", "Done"), compact = true, enabled = !batchBusy) {
@@ -293,15 +300,17 @@ fun JobsScreen() {
                     }
                     Spacer(Modifier.width(6.dp))
                 }
-                GlassButton(t("清空","Clear"), compact = true) {
-                    scope.launch {
-                        var firstErr: Throwable? = null
-                        for (j in jobs.filter { it.state == "done" || it.state == "failed" || it.state == "cancelled" }) {
-                            runCatchingCancellable { Api.postOk("/api/jobs/${j.id}/forget") }
-                                .onFailure { if (firstErr == null) firstErr = it }
+                if (finished > 0) {
+                    GlassButton(t("清空","Clear"), compact = true) {
+                        scope.launch {
+                            var firstErr: Throwable? = null
+                            for (j in jobs.filter { it.state == "done" || it.state == "failed" || it.state == "cancelled" }) {
+                                runCatchingCancellable { Api.postOk("/api/jobs/${j.id}/forget") }
+                                    .onFailure { if (firstErr == null) firstErr = it }
+                            }
+                            if (firstErr != null) toastFailure(firstErr)
+                            GlassBridge.libraryRefreshTick++
                         }
-                        if (firstErr != null) toastFailure(firstErr)
-                        GlassBridge.libraryRefreshTick++
                     }
                 }
             }
@@ -330,16 +339,6 @@ fun JobsScreen() {
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        if (!selecting) {
-                            item(key = "jobs-select-hint", span = { GridItemSpan(maxLineSpan) }) {
-                                Text(
-                                    t("长按卡片进入批量操作", "Long press a card for batch actions"),
-                                    color = Glass.InkFaint,
-                                    fontSize = 11.sp,
-                                    modifier = Modifier.padding(horizontal = 4.dp),
-                                )
-                            }
-                        }
                         nearSend?.let { session ->
                             item(key = "near-send", span = { GridItemSpan(maxLineSpan) }) {
                                 NearSendCard(

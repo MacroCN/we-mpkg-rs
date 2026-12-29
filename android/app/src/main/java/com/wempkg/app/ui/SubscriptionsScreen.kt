@@ -25,7 +25,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
-import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
@@ -254,7 +253,7 @@ fun SubscriptionsScreen() {
         CollapsingTopBar(GlassBridge.topBarVisible) {
             GlassHeader(
                 t("订阅", "Subscriptions"),
-                t("共 ${items.size} 项 · 仅保存在本机", "${items.size} saved locally"),
+                t("${items.size} 项 · 仅本机", "${items.size} · local only"),
             ) {
                 if (selecting) {
                     GlassButton(t("完成", "Done"), compact = true, enabled = !batchBusy) {
@@ -262,9 +261,9 @@ fun SubscriptionsScreen() {
                         selected = emptySet()
                     }
                 } else {
-                    GlassButton(t("导入账号", "Import"), compact = true, enabled = !syncBusy) { syncAccount() }
+                    GlassButton(t("导入", "Import"), compact = true, enabled = !syncBusy) { syncAccount() }
                     Spacer(Modifier.width(6.dp))
-                    GlassButton(t("导出 JSON", "Export JSON"), compact = true, enabled = !exportBusy && items.isNotEmpty()) { exportJson() }
+                    GlassButton(t("导出", "Export"), compact = true, enabled = !exportBusy && items.isNotEmpty()) { exportJson() }
                 }
             }
         }
@@ -275,7 +274,7 @@ fun SubscriptionsScreen() {
                     GlassButton(t("重试", "Retry"), primary = true, compact = true) { loading = true; scope.launch { load() } }
                 }
                 items.isEmpty() -> GlassHint(
-                    t("还没有本地订阅。登录账号后可点右上角「导入账号」读取账号里已订阅的工坊条目；订阅只保存在本机，不会上传。",
+                    t("还没有本地订阅。登录账号后可点右上角「导入」读取账号里已订阅的工坊条目；订阅只保存在本机，不会上传。",
                       "No local subscriptions yet. Sign in and tap Import to copy your account's Workshop subscriptions here; they stay on this device."),
                     Modifier.padding(16.dp),
                 ) {
@@ -294,16 +293,6 @@ fun SubscriptionsScreen() {
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        if (!selecting) {
-                            item(key = "subs-select-hint", span = { GridItemSpan(maxLineSpan) }) {
-                                Text(
-                                    t("长按卡片进入批量操作", "Long press a card for batch actions"),
-                                    color = Glass.InkFaint,
-                                    fontSize = 11.sp,
-                                    modifier = Modifier.padding(horizontal = 4.dp),
-                                )
-                            }
-                        }
                         items(items, key = { it.id }) { item ->
                             SubscriptionCard(
                                 item = item,

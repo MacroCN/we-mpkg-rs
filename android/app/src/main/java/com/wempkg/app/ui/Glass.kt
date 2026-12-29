@@ -583,11 +583,11 @@ fun GlassChoiceChip(
 
 /** 页面大标题：Miuix 的「大标题 + 小副标」 */
 @Composable
-fun GlassHeader(title: String, subtitle: String, trailing: @Composable RowScope.() -> Unit = {}) {
+fun GlassHeader(title: String, subtitle: String = "", trailing: @Composable RowScope.() -> Unit = {}) {
     Row(
         Modifier
             .fillMaxWidth()
-            .padding(start = 22.dp, end = 20.dp, top = 18.dp, bottom = 10.dp),
+            .padding(start = 20.dp, end = 18.dp, top = 12.dp, bottom = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
     ) {
@@ -595,13 +595,16 @@ fun GlassHeader(title: String, subtitle: String, trailing: @Composable RowScope.
             Text(
                 title,
                 color = Glass.Ink,
-                fontSize = 28.sp,
+                fontSize = 26.sp,
                 fontWeight = FontWeight.Bold,
                 letterSpacing = (-0.5).sp,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            Text(subtitle, color = Glass.InkFaint, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            if (subtitle.isNotBlank()) {
+                Spacer(Modifier.height(1.dp))
+                Text(subtitle, color = Glass.InkFaint, fontSize = 11.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
         }
         Row(verticalAlignment = Alignment.CenterVertically, content = trailing)
     }

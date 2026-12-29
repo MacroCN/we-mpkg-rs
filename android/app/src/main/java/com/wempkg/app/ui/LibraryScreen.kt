@@ -216,9 +216,9 @@ fun LibraryScreen(
                 Column(Modifier.weight(1f)) {
                     Text(t("下载库", "Downloads"), color = Glass.Ink, fontSize = 20.sp, fontWeight = FontWeight.Bold)
                     Text(
-                        t("共 ${items.size} 项 · ${formatBytes(items.sumOf { it.bytes })} · 保留原始资源供重转",
-                          "${items.size} items · ${formatBytes(items.sumOf { it.bytes })} · kept for reconvert"),
-                        color = Glass.InkFaint, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        t("${items.size} 项 · ${formatBytes(items.sumOf { it.bytes })}",
+                          "${items.size} items · ${formatBytes(items.sumOf { it.bytes })}"),
+                        color = Glass.InkFaint, fontSize = 11.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
                     )
                 }
                 if (items.isNotEmpty()) {
@@ -243,8 +243,8 @@ fun LibraryScreen(
             CollapsingTopBar(GlassBridge.topBarVisible) {
                 GlassHeader(
                     t("下载库", "Downloads"),
-                    t("共 ${items.size} 项 · ${formatBytes(items.sumOf { it.bytes })} · 保留原始资源供重转",
-                      "${items.size} items · ${formatBytes(items.sumOf { it.bytes })} · kept for reconvert"),
+                    t("${items.size} 项 · ${formatBytes(items.sumOf { it.bytes })}",
+                      "${items.size} items · ${formatBytes(items.sumOf { it.bytes })}"),
                 ) {
                     if (items.isNotEmpty()) {
                         GlassButton(

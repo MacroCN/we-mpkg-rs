@@ -595,49 +595,37 @@ fun OutputsScreen() {
         CollapsingTopBar(GlassBridge.topBarVisible) {
         GlassHeader(
             t("成品库","Library"),
-            if (loading) t("读取中…","Loading…") else t("共 ${files.size} 个 · 合计 ${sizeText(files.sumOf { it.size })}","${files.size} files · ${sizeText(files.sumOf { it.size })}"),
+            if (loading) t("读取中…","Loading…")
+            else if (files.isEmpty()) t("0 个", "0 files")
+            else t("${files.size} 个 · ${sizeText(files.sumOf { it.size })}", "${files.size} files · ${sizeText(files.sumOf { it.size })}"),
         ) {
             if (selectMode) {
                 GlassButton(t("完成","Done"), compact = true) {
                     selectMode = false
                     sel = emptySet()
                 }
+            } else {
+                GlassButton(t("导入","Import"), compact = true, enabled = !toolboxBusy && !storageBusy) {
+                    if (!toolboxBusy && !storageBusy) {
+                        importAudioTouched = false
+                        importOptionsOpen = true
+                    }
+                }
                 Spacer(Modifier.width(6.dp))
+                GlassButton(t("配对","Pair"), primary = true, compact = true) { GlassBridge.openNearPair() }
             }
+            Spacer(Modifier.width(6.dp))
             GlassButton(t("刷新","Refresh"), compact = true, enabled = !loading) { tick++ }
         }
         }
 
-        // 顶部入口：附近分享配对、从系统导入 .mpkg / 桌面 .pkg / 原格式 .zip / 本地视频（清理已统一移入设置 → 清理缓存）
-        Row(
-            Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 2.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            GlassButton(t("扫码配对","Pair devices"), primary = true, compact = true) { GlassBridge.openNearPair() }
-            GlassButton(t("导入文件","Import"), compact = true, enabled = !toolboxBusy && !storageBusy) {
-                if (!toolboxBusy && !storageBusy) {
-                    importAudioTouched = false
-                    importOptionsOpen = true
-                }
-            }
-        }
-        Text(
-            t("车机等设备展示二维码，手机扫码配对后可从已配对列表直接发送","Scan the device's QR once to pair, then send from the paired list"),
-            color = Glass.InkFaint, fontSize = 10.5.sp, lineHeight = 15.sp,
-            modifier = Modifier.padding(horizontal = 18.dp, vertical = 2.dp),
-        )
+        // 排序只占一行；导入/配对已收进标题栏，长按批量与配对说明不再常驻顶部
         if (files.size > 1) {
             FlowRow(
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 2.dp),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                Text(
-                    t("排序", "Sort"),
-                    color = Glass.InkFaint, fontSize = 11.sp,
-                    modifier = Modifier.padding(top = 8.dp, end = 2.dp),
-                )
                 GlassChoiceChip(
                     if (sortKey == "date") {
                         if (sortAsc) t("日期 ↑", "Date ↑") else t("日期 ↓", "Date ↓")
@@ -692,16 +680,6 @@ fun OutputsScreen() {
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        if (!selectMode) {
-                            item(key = "outputs-select-hint", span = { GridItemSpan(maxLineSpan) }) {
-                                Text(
-                                    t("长按卡片进入批量操作", "Long press a card for batch actions"),
-                                    color = Glass.InkFaint,
-                                    fontSize = 11.sp,
-                                    modifier = Modifier.padding(horizontal = 4.dp),
-                                )
-                            }
-                        }
                         if (error != null) {
                             // 已有本地数据时不要把整页替换成错误页：顶部提示 + 重试，下面的成品和历史仍可操作
                             item(key = "outputs-error", span = { GridItemSpan(maxLineSpan) }) {
