@@ -24,6 +24,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -48,7 +49,6 @@ import org.json.JSONObject
 fun AuthorScreen(
     steamId: String,
     onClose: () -> Unit,
-    onOpenItem: (ShopItem) -> Unit,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -60,6 +60,8 @@ fun AuthorScreen(
     var loading by remember(steamId) { mutableStateOf(true) }
     var error by remember(steamId) { mutableStateOf<String?>(null) }
     var reload by remember(steamId) { mutableStateOf(0) }
+    // 作者作品详情在当前作者页内部弹出：关闭后仍停留在作者主页，保留已加载分页与滚动位置
+    var selectedWork by remember(steamId) { mutableStateOf<ShopItem?>(null) }
     val listState = rememberLazyListState()
 
     LaunchedEffect(steamId, page, reload) {
@@ -175,7 +177,9 @@ fun AuthorScreen(
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(14.dp))
                                 .background(Glass.card)
-                                .clickable { onOpenItem(work) }
+                                .clickable {
+                                    selectedWork = if (work.creator.isBlank()) work.copy(creator = steamId) else work
+                                }
                                 .padding(8.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
@@ -223,6 +227,17 @@ fun AuthorScreen(
                         }
                     }
                 }
+            }
+        }
+        selectedWork?.let { work ->
+            DisposableEffect(work.id) {
+                GlassBridge.localDetailBack = { selectedWork = null; true }
+                onDispose {
+                    if (GlassBridge.localDetailBack != null) GlassBridge.localDetailBack = null
+                }
+            }
+            Box(Modifier.fillMaxSize().background(Glass.Bg0)) {
+                ShopDetail(work) { selectedWork = null }
             }
         }
     }

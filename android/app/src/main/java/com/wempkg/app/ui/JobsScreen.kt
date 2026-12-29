@@ -455,13 +455,10 @@ private fun JobCard(
             Text("${job.percent}%", color = Glass.Ink, fontSize = 16.sp, fontWeight = FontWeight.Bold)
         }
         Spacer(Modifier.height(8.dp))
-        // 进度条/信息行本身就是日志入口：点击这里展开或收起日志；
-        // 不再放「日志」文字，把整行宽度都留给进度条。
+        // 进度条/信息行只展示进度，日志改由操作区的“日志”胶囊按钮控制
         Column(
             Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(12.dp))
-                .clickable(onClick = onToggle)
                 .padding(vertical = 5.dp),
         ) {
             val info = buildList {
@@ -500,10 +497,12 @@ private fun JobCard(
             "done" -> {
                 Spacer(Modifier.height(6.dp))
                 if (job.outPath.isNotBlank()) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         if (job.outPath.endsWith(".mpkg")) {
                             GlassButton(t("导入","Import"), primary = true, compact = true) { onOpen("mpkg", job.outPath) }
                         }
+                        // 日志胶囊放在导入与打开之间
+                        GlassButton(t("日志","Log"), compact = true, primary = expanded) { onToggle() }
                         GlassButton(t("打开","Open"), compact = true) { onOpen("file", job.outPath) }
                         val outName = job.outPath.substringAfterLast('/').substringAfterLast('\\')
                         if (outName.isNotBlank()) {
@@ -514,8 +513,9 @@ private fun JobCard(
                     }
                 } else {
                     Spacer(Modifier.height(6.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         Text(t("成品文件已被移走或尚未落盘","Output is missing or not on disk yet"), color = Glass.InkFaint, fontSize = 10.sp, modifier = Modifier.weight(1f))
+                        GlassButton(t("日志","Log"), compact = true, primary = expanded) { onToggle() }
                         GlassButton(t("移除","Remove"), danger = true, compact = true) { onAction("forget") }
                     }
                 }
@@ -523,24 +523,24 @@ private fun JobCard(
             "failed", "cancelled" -> {
                 Spacer(Modifier.height(6.dp))
                 val canRetry = job.errorInfo?.let { it.category == "cancelled" || it.retryable } ?: true
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     if (canRetry) {
                         GlassButton(t("重试","Retry"), primary = true, compact = true) { onAction("retry") }
-                        Spacer(Modifier.weight(1f))
-                    } else {
-                        Spacer(Modifier.weight(1f))
                     }
+                    GlassButton(t("日志","Log"), compact = true, primary = expanded) { onToggle() }
+                    Spacer(Modifier.weight(1f))
                     GlassButton(t("移除","Remove"), danger = true, compact = true) { onAction("forget") }
                 }
             }
             else -> {
                 Spacer(Modifier.height(6.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     if (!job.local) {
                         if (job.paused) GlassButton(t("继续","Resume"), primary = true, compact = true) { onAction("resume") }
                         else GlassButton(t("暂停","Pause"), compact = true) { onAction("pause") }
                     }
                     GlassButton(t("取消","Cancel"), compact = true) { onAction("cancel") }
+                    GlassButton(t("日志","Log"), compact = true, primary = expanded) { onToggle() }
                     Spacer(Modifier.weight(1f))
                     GlassButton(t("移除","Remove"), danger = true, compact = true) { onAction("forget") }
                 }

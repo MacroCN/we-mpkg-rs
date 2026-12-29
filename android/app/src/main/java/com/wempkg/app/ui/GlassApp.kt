@@ -201,6 +201,8 @@ object GlassBridge {
     var subsRefreshTick by mutableStateOf(0)
     /** 下载库变更后通知下载库页刷新 */
     var libraryRefreshTick by mutableStateOf(0)
+    /** 详情页内部子页面（如作者主页再打开作品详情）的返回拦截，返回 true 表示已消费 */
+    var localDetailBack: (() -> Boolean)? = null
 
     @JvmStatic
     fun openNearSend(names: List<String>) {
@@ -234,6 +236,8 @@ object GlassBridge {
             playingItem = null
             return true
         }
+        val localBack = localDetailBack
+        if (localBack != null && localBack()) return true
         if (detailItem != null || detailId != null) {
             detailItem = null
             detailId = null

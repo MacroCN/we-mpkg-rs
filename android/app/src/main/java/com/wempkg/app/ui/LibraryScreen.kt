@@ -10,6 +10,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -22,9 +23,10 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
@@ -78,10 +80,10 @@ fun LibraryScreen(embedded: Boolean = false, onClose: (() -> Unit)? = null) {
     var deleteTarget by remember { mutableStateOf<List<LibraryItem>?>(null) }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val listState = rememberLazyListState()
+    val gridState = rememberLazyGridState()
     if (!embedded) {
-        TopBarScrollHider(listState)
-        LaunchedEffect(GlassBridge.scrollTopTick) { runCatching { listState.animateScrollToItem(0) } }
+        TopBarScrollHider(gridState)
+        LaunchedEffect(GlassBridge.scrollTopTick) { runCatching { gridState.animateScrollToItem(0) } }
     }
 
     suspend fun load() {
@@ -264,30 +266,35 @@ fun LibraryScreen(embedded: Boolean = false, onClose: (() -> Unit)? = null) {
                       "Nothing downloaded yet. Completed Workshop downloads keep their raw assets here so you can reconvert them in batch without downloading again."),
                     Modifier.padding(16.dp),
                 )
-                else -> LazyColumn(
-                    Modifier.fillMaxSize(),
-                    state = listState,
-                    contentPadding = PaddingValues(
-                        start = 16.dp, end = 16.dp, top = 4.dp,
-                        bottom = if (embedded) {
-                            if (selected.isNotEmpty()) 86.dp else 14.dp
-                        } else if (selected.isNotEmpty()) 150.dp else if (GlassBridge.navVisible) 96.dp else 16.dp,
-                    ),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    items(items, key = { it.itemId }) { it ->
-                        val isSel = it.itemId in selected
-                        LibraryCard(
-                            item = it,
-                            selected = isSel,
-                            busy = busy,
-                            onToggleSelect = {
-                                selected = if (isSel) selected - it.itemId else selected + it.itemId
-                            },
-                            onOpen = { openDetail(it) },
-                            onConvert = { convertTarget = listOf(it) },
-                            onDelete = { deleteTarget = listOf(it) },
-                        )
+                else -> BoxWithConstraints(Modifier.fillMaxSize()) {
+                    val twoCol = maxWidth >= 600.dp
+                    LazyVerticalGrid(
+                        columns = GridCells.Fixed(if (twoCol) 2 else 1),
+                        modifier = Modifier.fillMaxSize(),
+                        state = gridState,
+                        contentPadding = PaddingValues(
+                            start = 16.dp, end = 16.dp, top = 4.dp,
+                            bottom = if (embedded) {
+                                if (selected.isNotEmpty()) 86.dp else 14.dp
+                            } else if (selected.isNotEmpty()) 150.dp else if (GlassBridge.navVisible) 96.dp else 16.dp,
+                        ),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        items(items, key = { it.itemId }) { it ->
+                            val isSel = it.itemId in selected
+                            LibraryCard(
+                                item = it,
+                                selected = isSel,
+                                busy = busy,
+                                onToggleSelect = {
+                                    selected = if (isSel) selected - it.itemId else selected + it.itemId
+                                },
+                                onOpen = { openDetail(it) },
+                                onConvert = { convertTarget = listOf(it) },
+                                onDelete = { deleteTarget = listOf(it) },
+                            )
+                        }
                     }
                 }
             }

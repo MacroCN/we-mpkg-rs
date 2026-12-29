@@ -10,18 +10,22 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -59,10 +63,10 @@ fun SubscriptionsScreen() {
     var removing by remember { mutableStateOf<String?>(null) }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val listState = rememberLazyListState()
-    TopBarScrollHider(listState)
+    val gridState = rememberLazyGridState()
+    TopBarScrollHider(gridState)
     LaunchedEffect(GlassBridge.scrollTopTick) {
-        runCatching { listState.animateScrollToItem(0) }
+        runCatching { gridState.animateScrollToItem(0) }
     }
 
     suspend fun load() {
@@ -200,20 +204,28 @@ fun SubscriptionsScreen() {
                 ) {
                     GlassButton(t("导入账号订阅", "Import account subscriptions"), primary = true, compact = true, enabled = !syncBusy) { syncAccount() }
                 }
-                else -> LazyColumn(
-                    Modifier.fillMaxSize(),
-                    state = listState,
-                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = if (GlassBridge.navVisible) 96.dp else 16.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    items(items, key = { it.id }) { item ->
-                        SubscriptionCard(
-                            item = item,
-                            removing = removing == item.id,
-                            onOpen = { openShopDetail(item, cache = false) },
-                            onDownload = { downloadOne(item) },
-                            onRemove = { removeOne(item) },
-                        )
+                else -> BoxWithConstraints(Modifier.fillMaxSize()) {
+                    val twoCol = maxWidth >= 600.dp
+                    LazyVerticalGrid(
+                        columns = GridCells.Fixed(if (twoCol) 2 else 1),
+                        modifier = Modifier.fillMaxSize(),
+                        state = gridState,
+                        contentPadding = PaddingValues(
+                            start = 16.dp, end = 16.dp, top = 4.dp,
+                            bottom = if (GlassBridge.navVisible) 96.dp else 16.dp,
+                        ),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        items(items, key = { it.id }) { item ->
+                            SubscriptionCard(
+                                item = item,
+                                removing = removing == item.id,
+                                onOpen = { openShopDetail(item, cache = false) },
+                                onDownload = { downloadOne(item) },
+                                onRemove = { removeOne(item) },
+                            )
+                        }
                     }
                 }
             }
@@ -229,24 +241,36 @@ private fun SubscriptionCard(
     onDownload: () -> Unit,
     onRemove: () -> Unit,
 ) {
-    Column(Modifier.fillMaxWidth().miuixCard(20.dp).padding(10.dp)) {
-        Row(Modifier.fillMaxWidth().clickable(onClick = onOpen), verticalAlignment = Alignment.CenterVertically) {
-            Box(
-                Modifier
-                    .width(124.dp)
-                    .height(78.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(Glass.chipSolid),
-            ) {
-                AsyncImage(
-                    model = item.preview,
-                    contentDescription = null,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxSize(),
-                )
-            }
-            Spacer(Modifier.width(10.dp))
-            Column(Modifier.weight(1f)) {
+    // 缩略图高度跟随卡片内容高度拉满；下载/取消订阅都放在右侧
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .height(IntrinsicSize.Min)
+            .miuixCard(20.dp)
+            .padding(10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            Modifier
+                .width(156.dp)
+                .fillMaxHeight()
+                .clip(RoundedCornerShape(12.dp))
+                .background(Glass.chipSolid)
+                .clickable(onClick = onOpen),
+        ) {
+            AsyncImage(
+                model = item.preview,
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+        Spacer(Modifier.width(10.dp))
+        Column(
+            Modifier.weight(1f).fillMaxHeight(),
+            verticalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Column(Modifier.fillMaxWidth().clickable(onClick = onOpen)) {
                 Text(
                     item.title,
                     color = Glass.Ink,
@@ -258,7 +282,6 @@ private fun SubscriptionCard(
                 Spacer(Modifier.height(4.dp))
                 Text(
                     buildString {
-                        if (item.author.isNotBlank()) append(item.author).append(" · ")
                         append(formatBytes(item.fileSize))
                         if (item.subscriptions > 0) append(" · ").append(t("订阅 ${item.subscriptions}", "subs ${item.subscriptions}"))
                     },
@@ -268,13 +291,16 @@ private fun SubscriptionCard(
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-        }
-        Spacer(Modifier.height(8.dp))
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            GlassButton(t("下载", "Download"), primary = true, compact = true) { onDownload() }
-            Spacer(Modifier.weight(1f))
-            GlassButton(t("移除", "Remove"), danger = true, compact = true, enabled = !removing) { onRemove() }
+            Spacer(Modifier.height(8.dp))
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.End,
+            ) {
+                GlassButton(t("下载", "Download"), primary = true, compact = true) { onDownload() }
+                Spacer(Modifier.width(6.dp))
+                GlassButton(t("取消订阅", "Unsubscribe"), danger = true, compact = true, enabled = !removing) { onRemove() }
+            }
         }
     }
 }
-

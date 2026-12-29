@@ -14,6 +14,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -77,7 +79,7 @@ private data class CdnNodeRow(
 )
 
 /** 设置：5 张分组卡；纯选项用行内下拉，只有复杂表单才进 Material3 底部面板 */
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun SettingsScreen(
     themeMode: String = "auto",
@@ -395,27 +397,32 @@ fun SettingsScreen(
             }
             return@Column
         }
-        Column(
-            Modifier
-                .fillMaxSize()
-                .verticalScroll(pageScroll)
-                // 底栏是 overlay，会盖住最后一张卡：留够它的高度，别让最后一行被吞掉
-                .padding(
-                    start = 16.dp,
-                    end = 16.dp,
-                    top = 4.dp,
-                    bottom = if (GlassBridge.navVisible) 96.dp else 16.dp,
-                ),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            SettingsCard(t("账号与连接","Account & connection")) {
+        BoxWithConstraints(Modifier.fillMaxSize()) {
+            val twoCol = maxWidth >= 600.dp
+            val cardWidth = if (twoCol) (maxWidth - 32.dp - 12.dp) / 2 else maxWidth - 32.dp
+            FlowRow(
+                Modifier
+                    .fillMaxSize()
+                    .verticalScroll(pageScroll)
+                    // 底栏是 overlay，会盖住最后一张卡：留够它的高度，别让最后一行被吞掉
+                    .padding(
+                        start = 16.dp,
+                        end = 16.dp,
+                        top = 4.dp,
+                        bottom = if (GlassBridge.navVisible) 180.dp else 28.dp,
+                    ),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                maxItemsInEachRow = if (twoCol) 2 else 1,
+            ) {
+            SettingsCard(t("账号与连接","Account & connection"), Modifier.width(cardWidth)) {
                 SettingRow(
                     t("Steam 账号","Steam account"),
                     if (loggedIn) accountName else t("未登录","Signed out"),
                 ) { activeSheet = "account" }
             }
 
-            SettingsCard(t("存储与网络","Storage & network")) {
+            SettingsCard(t("存储与网络","Storage & network"), Modifier.width(cardWidth)) {
                 SettingRow(
                     t("输出目录","Output folder"),
                     d.str("outputDir").ifEmpty { t("未设置","Not set") },
@@ -437,7 +444,7 @@ fun SettingsScreen(
                 SettingRow(t("下载节点","Download nodes"), cdnSummary) { activeSheet = "cdn" }
             }
 
-            SettingsCard(t("外观","Appearance")) {
+            SettingsCard(t("外观","Appearance"), Modifier.width(cardWidth)) {
                 SettingSelectRow(
                     label = t("主题","Theme"),
                     value = themeSummary,
@@ -504,14 +511,14 @@ fun SettingsScreen(
                 }
             }
 
-            SettingsCard(t("隐私","Privacy")) {
+            SettingsCard(t("隐私","Privacy"), Modifier.width(cardWidth)) {
                 SettingRow(
                     t("保存搜索与浏览历史","Save search & view history"),
                     if (saveHistory) t("开启","On") else t("关闭","Off"),
                 ) { activeSheet = "history" }
             }
 
-            SettingsCard(t("更新","Updates")) {
+            SettingsCard(t("更新","Updates"), Modifier.width(cardWidth)) {
                 SettingRow(
                     t("当前版本","Current version"),
                     com.wempkg.app.BuildConfig.VERSION_NAME,
@@ -694,7 +701,7 @@ fun SettingsScreen(
                 }
             }
 
-            SettingsCard(t("诊断与维护","Diagnostics & maintenance")) {
+            SettingsCard(t("诊断与维护","Diagnostics & maintenance"), Modifier.width(cardWidth)) {
                 // 总开关放一级：不用点进去就知道「现在到底在不在记」，细节全收进二级。
                 // 「深度诊断」下沉到二级的日志面板，避免一级并列两个像日志开关的东西。
                 SettingToggleRow(
@@ -738,7 +745,7 @@ fun SettingsScreen(
                 ) { confirmExit = true }
             }
 
-            Spacer(Modifier.height(if (GlassBridge.navVisible) 84.dp else 12.dp))
+            }
         }
     }
 
@@ -1711,8 +1718,8 @@ fun SettingsScreen(
 }
 
 @Composable
-private fun SettingsCard(title: String, content: @Composable () -> Unit) {
-    GlassPanel(Modifier.fillMaxWidth(), padding = PaddingValues(horizontal = 16.dp, vertical = 12.dp)) {
+private fun SettingsCard(title: String, modifier: Modifier = Modifier.fillMaxWidth(), content: @Composable () -> Unit) {
+    GlassPanel(modifier, padding = PaddingValues(horizontal = 16.dp, vertical = 12.dp)) {
         Text(title, color = Glass.Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
         Spacer(Modifier.height(4.dp))
         content()

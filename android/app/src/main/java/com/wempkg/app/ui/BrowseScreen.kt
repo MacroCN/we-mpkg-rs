@@ -2580,11 +2580,6 @@ fun ShopDetail(card: ShopItem, onClose: () -> Unit) {
             AuthorScreen(
                 steamId = id,
                 onClose = { authorId = null },
-                onOpenItem = { work ->
-                    authorId = null
-                    if (work.creator.isBlank()) openShopDetail(work.copy(creator = id), cache = false)
-                    else openShopDetail(work, cache = false)
-                },
             )
         }
     }
