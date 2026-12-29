@@ -411,8 +411,8 @@ async function stopActiveAccountWork(reason) {
  * @param {import('http').IncomingMessage} req
  * @param {object} fallback 空 body 时返回的默认值
  */
-async function readJsonBody(req, fallback = {}) {
-  const raw = await readBody(req);
+async function readJsonBody(req, fallback = {}, opts = {}) {
+  const raw = await readBody(req, opts);
   if (!raw || !String(raw).trim()) return fallback;
   let parsed;
   try {
@@ -1174,7 +1174,10 @@ const server = http.createServer(async (req, res) => {
     }
     if (pn === '/api/subscriptions/import' && req.method === 'POST') {
       let body = {};
-      try { body = await readJsonBody(req); } catch (e) { return json(res, 400, { error: e.message }); }
+      try {
+        // 最多 5000 条 × 1200 字简介，自身导出的 JSON 可能超过普通 2MB 上限；上限仍控制在 8MB 内
+        body = await readJsonBody(req, {}, { max: 8 * 1024 * 1024, hard: 16 * 1024 * 1024 });
+      } catch (e) { return json(res, e && e.statusCode === 413 ? 413 : 400, { error: e.message }); }
       if (!Array.isArray(body.items) || body.items.length > 5000) {
         return json(res, 400, { error: '订阅数据格式不正确（items 必须是不超过 5000 条的数组）' });
       }
@@ -1763,10 +1766,15 @@ const server = http.createServer(async (req, res) => {
       try { id = guard.assertItemId(body.itemId != null ? body.itemId : body.id); } catch (e) { return json(res, 400, { error: e.message }); }
       try {
         const h = await hub();
-        const r = await dlhub.hubJson(h.port, 'GET', '/api/hub/jobs');
-        const active = ((r.body && r.body.jobs) || []).find((j) => String(j.itemId || '') === id
-          && (j.state === 'queued' || j.state === 'downloading' || j.state === 'packing'));
-        if (active) return json(res, 409, { error: '该条目正在下载或转换中，请等待任务结束后再删除' });
+        const r = await dlhub.hubJson(h.port, 'POST', '/api/hub/library-remove', { itemId: id }, 10000);
+        if (r.status === 200) {
+          console.log(`  已删除下载库条目 ${id}`);
+          return json(res, 200, r.body);
+        }
+        if (r.status === 400 || r.status === 409) {
+          return json(res, r.status, { error: (r.body && r.body.error) || '该条目正在下载或转换中，请等待任务结束后再删除' });
+        }
+        return json(res, r.status >= 400 ? r.status : 500, { error: (r.body && r.body.error) || '下载中心拒绝删除该条目' });
       } catch { /* 下载中心不可用时仍按库文件本身处理 */ }
       try {
         const library = require('./library');

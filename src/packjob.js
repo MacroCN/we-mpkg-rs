@@ -200,15 +200,8 @@ function reusableDownloadDir(itemId) {
 function markDownloadComplete(itemId, dir, meta = {}) {
   try {
     const lib = require('./library');
-    let info = {};
-    try {
-      const proj = JSON.parse(fs.readFileSync(path.join(dir, 'project.json'), 'utf8').replace(/^\uFEFF/, ''));
-      if (proj && typeof proj === 'object') {
-        if (typeof proj.type === 'string') info.type = proj.type.toLowerCase();
-        if (typeof proj.title === 'string') info.title = proj.title;
-      }
-    } catch { /* project.json 缺失/损坏时只记基础字段 */ }
-    lib.markDownloaded(itemId, dir, Object.assign(info, meta || {}));
+    const info = lib.readProjectInfo(dir);
+    lib.markDownloaded(itemId, dir, Object.assign({}, info, meta || {}));
   } catch { /* 标记写不进去只影响下次复用，不影响本次任务 */ }
 }
 

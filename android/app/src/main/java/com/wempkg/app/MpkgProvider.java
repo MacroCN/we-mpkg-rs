@@ -15,6 +15,7 @@ import java.io.FileNotFoundException;
 import java.nio.charset.Charset;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.regex.Pattern;
 
 /**
  * 把本应用产出的 .mpkg 以 content:// 形式临时授权给壁纸引擎读取。
@@ -32,6 +33,7 @@ public class MpkgProvider extends ContentProvider {
     public static final String AUTHORITY = "com.wempkg.rs.app.mpkg";
     private static final String MIME = "application/vnd.mpkg";
     private static final Charset UTF8 = Charset.forName("UTF-8");
+    private static final Pattern SUBSCRIPTION_JSON = Pattern.compile("^subscriptions-\\d{8}-\\d{6}\\.json$");
 
     public static Uri uriFor(File f) {
         String token = Base64.encodeToString(f.getAbsolutePath().getBytes(UTF8),
@@ -59,11 +61,25 @@ public class MpkgProvider extends ContentProvider {
     }
 
     /**
-     * 分享/导出用：允许输出目录里的离线网页包（.zip）与说明文件。
+     * 分享/导出用：允许输出目录里的离线网页包（.zip）、.mpkg 与说明文件。
+     * JSON 只放行订阅导出文件（subscriptions-YYYYMMDD-HHmmss.json），不放行目录里任意 .json。
      * 与 isAllowedFile 分开，避免 zip 被误当成 mpkg 塞给壁纸引擎。
      */
     public static boolean isAllowedExportFile(android.content.Context ctx, File f) {
-        return isAllowedInRoots(ctx, f, new String[]{".zip", ".mpkg", ".txt", ".json"});
+        try {
+            File canonical = f.getCanonicalFile();
+            if (!canonical.isFile()) return false;
+            String name = canonical.getName().toLowerCase(java.util.Locale.ROOT);
+            if (!isAllowedExportName(name)) return false;
+            return isUnderAllowedRoots(ctx, canonical);
+        } catch (java.io.IOException ignored) {
+            return false;
+        }
+    }
+
+    private static boolean isAllowedExportName(String lowerName) {
+        if (lowerName.endsWith(".zip") || lowerName.endsWith(".mpkg") || lowerName.endsWith(".txt")) return true;
+        return SUBSCRIPTION_JSON.matcher(lowerName).matches();
     }
 
     public static String mimeOf(String name) {
@@ -85,12 +101,19 @@ public class MpkgProvider extends ContentProvider {
                 if (name.endsWith(ext)) { extOk = true; break; }
             }
             if (!extOk) return false;
-            for (File root : allowedRoots(ctx)) {
+            return isUnderAllowedRoots(ctx, canonical);
+        } catch (java.io.IOException ignored) { }
+        return false;
+    }
+
+    private static boolean isUnderAllowedRoots(android.content.Context ctx, File canonical) {
+        for (File root : allowedRoots(ctx)) {
+            try {
                 String rootPath = root.getCanonicalPath();
                 if (canonical.getPath().equals(rootPath)
                         || canonical.getPath().startsWith(rootPath + File.separator)) return true;
-            }
-        } catch (java.io.IOException ignored) { }
+            } catch (java.io.IOException ignored) { }
+        }
         return false;
     }
 
@@ -126,7 +149,7 @@ public class MpkgProvider extends ContentProvider {
         if (!inside) throw new FileNotFoundException("不在允许的目录内: " + f);
         // 即便目录在允许范围内，也只开放导出产物的扩展名白名单；目录里别的文件不归 provider 暴露
         String name = f.getName().toLowerCase(java.util.Locale.ROOT);
-        if (!name.endsWith(".mpkg") && !name.endsWith(".zip") && !name.endsWith(".txt") && !name.endsWith(".json")) {
+        if (!isAllowedExportName(name)) {
             throw new FileNotFoundException("不支持的文件类型: " + f.getName());
         }
         if (!f.isFile()) throw new FileNotFoundException(uri.toString());

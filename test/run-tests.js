@@ -11222,6 +11222,18 @@ test('saveToken replace：换账号不继承旧账号名', () => {
       assert.strictEqual(fs.existsSync(dir), false, '删除条目应清理原始资源目录');
       assert.strictEqual(fs.existsSync(library._markFile(id)), false, '删除条目应清理完整标记');
       assert.strictEqual((await library.listLibrary()).length, 0);
+      // 超大 project.json 不能整块读入：读取/标记/列表都应安全跳过
+      const bigId = '555000222';
+      const bigDir = path.join(configMod.config.DOWNLOAD_DIR, `js-${bigId}`);
+      fs.mkdirSync(bigDir, { recursive: true });
+      fs.writeFileSync(path.join(bigDir, 'project.json'), '{"type":"video","title":"' + 'x'.repeat(5 * 1024 * 1024) + '"}');
+      fs.writeFileSync(path.join(bigDir, 'video.mp4'), Buffer.alloc(1024));
+      require('../src/packjob').markDownloadComplete(bigId, bigDir);
+      assert.ok(!library.readProjectInfo(bigDir).title, '超大 project.json 应被跳过');
+      const bigList = await library.listLibrary();
+      assert.strictEqual(bigList.length, 1);
+      assert.ok(bigList[0].title.startsWith('壁纸 '), '无法解析元数据时回落安全标题');
+      await library.removeItem(bigId);
     } finally {
       configMod.config.DOWNLOAD_DIR = oldDown;
       configMod.config.CACHE_DIR = oldCache;
@@ -11264,6 +11276,12 @@ test('saveToken replace：换账号不继承旧账号名', () => {
       if (hubView) assert.strictEqual(hubView.fromLibrary, true);
       hub.forget(d1.id);
       assert.strictEqual(fs.existsSync(dir), true, '普通任务 forget 不影响下载库缓存');
+      // 删除下载库条目与同条目重转互斥：删除占位期间不能启动新任务
+      const delPromise = hub.removeLibraryItem(libId);
+      assert.throws(() => hub.add({ id: libId, fromLibrary: true, preset: 'high' }), /正在删除|已有任务/, '删除期间应拒绝同条目重转');
+      const gone = await delPromise;
+      assert.strictEqual(gone.ok, true);
+      assert.strictEqual(fs.existsSync(dir), false, '删除后缓存目录应清理');
     } finally {
       hub.stop();
       configMod.config.DOWNLOAD_DIR = oldDown;

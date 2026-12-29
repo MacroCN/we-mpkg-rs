@@ -222,6 +222,8 @@ function createHub(opts = {}) {
   const file = opts.file || stateFile();
   const logger = opts.logger || (() => {});
   const jobs = new Map();
+  // 正在删除下载库条目的 itemId：检查与删除必须原子，避免删除目录和并发重转/任务启动撞车
+  const deletingItems = new Set();
   let seq = 0;
   let running = 0;
   let runningConvert = 0;
@@ -914,6 +916,12 @@ function createHub(opts = {}) {
     if (!local && !input.id) throw new Error('缺少 id');
     // 这个值会拼成 downloads/js-<id>，必须纯数字（防 "../evil" 写到下载目录之外）；本机导入任务不需要工坊 ID
     const itemId = local ? '' : guard.assertItemId(input.id);
+    if (!local && deletingItems.has(itemId)) {
+      const err = new Error('该条目正在删除，请稍后再试');
+      err.code = 'ITEM_BUSY';
+      err.statusCode = 409;
+      throw err;
+    }
     if (fromLibrary && !require('./packjob').reusableDownloadDir(itemId)) {
       const err = new Error('下载库中没有该条目的完整原始资源，请重新下载');
       err.code = 'LIBRARY_MISSING';
@@ -979,6 +987,33 @@ function createHub(opts = {}) {
     return [...jobs.values()].filter((j) => !j.hidden).sort((a, b) => b.createdAt - a.createdAt);
   }
 
+  /** 下载库条目删除：同步占位后再异步删目录，期间拒绝同条目任务启动，失败/完成后释放占位 */
+  function removeLibraryItem(itemId) {
+    const id = guard.assertItemId(itemId);
+    const busy = [...jobs.values()].find((j) => j.itemId === id && isItemBusy(j));
+    if (busy) {
+      const err = new Error(`该条目正在下载或转换中（${busy.hidden ? '正在停止' : busy.state}），请等待任务结束后再删除`);
+      err.code = 'ITEM_BUSY';
+      err.statusCode = 409;
+      throw err;
+    }
+    if (deletingItems.has(id)) {
+      const err = new Error('该条目正在删除，请稍后再试');
+      err.code = 'ITEM_BUSY';
+      err.statusCode = 409;
+      throw err;
+    }
+    deletingItems.add(id);
+    return (async () => {
+      try {
+        const library = require('./library');
+        return await library.removeItem(id);
+      } finally {
+        deletingItems.delete(id);
+      }
+    })();
+  }
+
   function cancel(id) {
     const job = get(id);
     if (!job) return false;
@@ -1006,6 +1041,12 @@ function createHub(opts = {}) {
       // hidden 但还没停稳：runner 仍可能持有同一个下载目录，不能重排
       const err = new Error(`该任务正在停止（${job.id}），请等它结束后再重试`);
       err.code = 'ITEM_BUSY';
+      throw err;
+    }
+    if (!isLocalJob(job) && deletingItems.has(String(job.itemId || ''))) {
+      const err = new Error('下载库条目正在删除，不能重试该任务');
+      err.code = 'ITEM_BUSY';
+      err.statusCode = 409;
       throw err;
     }
     const busy = (!isLocalJob(job) && job.itemId)
@@ -1212,6 +1253,7 @@ function createHub(opts = {}) {
   return {
     maxConcurrent,
     add, get, list, cancel, retry, forget, pause, resume, abortForAccountChange, view, stop, persistNow,
+    removeLibraryItem,
     subscribe, unsubscribe, snapshot,
     maxConvertConcurrent,
     stats: () => ({
@@ -1317,6 +1359,31 @@ function createServer({ hub, port = DEFAULT_PORT, host = '127.0.0.1', onShutdown
         // 清掉本进程缓存的下载/播放共享连接，避免新账号任务复用旧账号连接
         try { require('./packjob').resetSharedClient(); } catch { /* ignore */ }
         return json(res, 200, { ok: true, count, playClosed });
+      }
+      if (pn === '/api/hub/library-remove') {
+        if (req.method !== 'POST') {
+          res.setHeader('Allow', 'POST');
+          return json(res, 405, { error: '删除下载库条目只允许 POST' });
+        }
+        let body = {};
+        try { body = JSON.parse((await readBody(req)) || '{}'); } catch (e) {
+          return json(res, e.statusCode || 400, { error: e.statusCode === 413 ? '请求体过大' : `请求体不是合法 JSON：${e.message}` });
+        }
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+          return json(res, 400, { error: '请求体必须是 JSON 对象' });
+        }
+        const input = /** @type {any} */ (body);
+        let id;
+        try { id = guard.assertItemId(input.itemId != null ? input.itemId : input.id); } catch (e) {
+          return json(res, 400, { error: e.message });
+        }
+        try {
+          const gone = await hub.removeLibraryItem(id);
+          return json(res, 200, gone);
+        } catch (e) {
+          const code = e && (e.statusCode || (e.code === 'ITEM_BUSY' ? 409 : 0));
+          return json(res, code || 500, { error: e && e.message ? e.message : '删除下载库条目失败' });
+        }
       }
       if (pn === '/api/hub/jobs' && req.method === 'GET') {
         const st = hub.stats();

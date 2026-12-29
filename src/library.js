@@ -13,6 +13,11 @@ const { config } = require('./config');
 const guard = require('./guard');
 
 const MAX_LIBRARY_ITEMS = 5000;
+// 与 mpkgtool / outputinfo 的 project.json 解析上限保持一致：下载库面对不可信工坊内容，不能整块读入超大文件
+const PROJECT_MAX_BYTES = 4 * 1024 * 1024;
+const MARK_MAX_BYTES = 256 * 1024;
+const DIR_SCAN_MAX_ENTRIES = 20000;
+const DIR_SCAN_MAX_DEPTH = 16;
 
 function markDir() {
   return path.join(config.CACHE_DIR, 'downloads-complete');
@@ -31,14 +36,31 @@ function safeItemDir(itemId) {
   return dir;
 }
 
-async function dirBytes(dir) {
+/** 有界读取 JSON：先 fstat 校验文件类型与大小，避免超大/特殊文件把主线程整块读进内存 */
+function readJsonFileBounded(file, maxBytes) {
+  let fd = null;
+  try {
+    fd = fs.openSync(file, 'r');
+    const st = fs.fstatSync(fd);
+    if (!st.isFile() || st.size <= 0 || st.size > maxBytes) return null;
+    return JSON.parse(fs.readFileSync(fd, 'utf8').replace(/^\uFEFF/, ''));
+  } catch { return null; } finally {
+    if (fd !== null) { try { fs.closeSync(fd); } catch { /* ignore */ } }
+  }
+}
+
+/** 目录体积统计也做深度/条目上限，避免异常目录树拖死列表接口；超限时返回已统计部分 */
+async function dirBytes(dir, depth = 0, state = { count: 0 }) {
+  if (depth > DIR_SCAN_MAX_DEPTH) return 0;
   let total = 0;
   let ents = [];
   try { ents = await fsp.readdir(dir, { withFileTypes: true }); } catch { return 0; }
   for (const ent of ents) {
+    if (state.count >= DIR_SCAN_MAX_ENTRIES) break;
+    state.count++;
     const abs = path.join(dir, ent.name);
     try {
-      if (ent.isDirectory()) total += await dirBytes(abs);
+      if (ent.isDirectory()) total += await dirBytes(abs, depth + 1, state);
       else if (ent.isFile()) total += (await fsp.stat(abs)).size;
     } catch { /* 边遍历边删：跳过 */ }
   }
@@ -47,7 +69,7 @@ async function dirBytes(dir) {
 
 function readProjectInfo(dir) {
   try {
-    const raw = JSON.parse(fs.readFileSync(path.join(dir, 'project.json'), 'utf8').replace(/^\uFEFF/, ''));
+    const raw = readJsonFileBounded(path.join(dir, 'project.json'), PROJECT_MAX_BYTES);
     if (!raw || typeof raw !== 'object') return {};
     const type = typeof raw.type === 'string' ? raw.type.toLowerCase().slice(0, 32) : '';
     const title = typeof raw.title === 'string' ? raw.title.replace(/[\u0000-\u001f\u007f]+/g, ' ').trim().slice(0, 200) : '';
@@ -83,7 +105,13 @@ async function listLibrary() {
     const dir = safeItemDir(id);
     if (!dir) continue;
     let markRaw;
-    try { markRaw = JSON.parse(await fsp.readFile(path.join(markDir(), name), 'utf8')); } catch { continue; }
+    try {
+      const mp = path.join(markDir(), name);
+      const st = await fsp.stat(mp);
+      if (!st.isFile() || st.size <= 0 || st.size > MARK_MAX_BYTES) continue;
+      markRaw = JSON.parse(await fsp.readFile(mp, 'utf8'));
+    } catch { continue; }
+    if (!markRaw || typeof markRaw !== 'object' || Array.isArray(markRaw)) continue;
     const meta = normalizeMark(markRaw, id);
     if (!meta) continue;
     if (!fs.existsSync(path.join(dir, 'project.json'))) continue;
@@ -119,7 +147,7 @@ function markDownloaded(itemId, dir, meta = {}) {
     const mdir = markDir();
     fs.mkdirSync(mdir, { recursive: true });
     let prev = null;
-    try { prev = JSON.parse(fs.readFileSync(path.join(mdir, `${safeId}.json`), 'utf8')); } catch { /* 新建 */ }
+    prev = readJsonFileBounded(path.join(mdir, `${safeId}.json`), MARK_MAX_BYTES);
     const now = Date.now();
     const next = Object.assign({}, prev && typeof prev === 'object' ? prev : {}, {
       itemId: safeId,
@@ -157,9 +185,11 @@ async function removeItem(itemId, onLog = () => {}) {
 module.exports = {
   listLibrary,
   getItem,
+  readProjectInfo,
   markDownloaded,
   updateMeta,
   removeItem,
   _markFile: markFile,
   _safeItemDir: safeItemDir,
+  _PROJECT_MAX_BYTES: PROJECT_MAX_BYTES,
 };
