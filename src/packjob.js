@@ -581,9 +581,30 @@ async function runLocalPkgJob(job, hooks = {}) {
       if (fs.existsSync(path.join(itemDir, 'scene.json'))) synthetic = { type: 'scene', file: 'scene.json', title };
       // 裸 scene.pkg 会被打包管线解包成 scene.json；工程描述直接指向解包后的文件，避免「引用的文件不存在」告警
       else if (fs.existsSync(path.join(itemDir, 'scene.pkg'))) synthetic = { type: 'scene', file: 'scene.json', title };
+      if (!synthetic) {
+        // 已解包的视频文件夹可能只有视频文件：挑主视频生成最小 video 工程描述
+        const zimp = require('./zipimport');
+        const relFiles = [];
+        const scan = (dir, prefix) => {
+          let ents = [];
+          try { ents = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+          for (const ent of ents) {
+            if (ent.name === '__MACOSX' || ent.name === '.DS_Store') continue;
+            const rel = prefix ? `${prefix}/${ent.name}` : ent.name;
+            if (ent.isDirectory()) { scan(path.join(dir, ent.name), rel); continue; }
+            if (!ent.isFile()) continue;
+            let size = 0;
+            try { size = fs.statSync(path.join(dir, ent.name)).size; } catch { /* ignore */ }
+            relFiles.push({ rel, size });
+          }
+        };
+        scan(itemDir, '');
+        const primary = zimp.pickPrimaryVideo(relFiles);
+        if (primary) synthetic = { type: 'video', file: primary.rel, title };
+      }
       if (synthetic) {
         fs.writeFileSync(projFile, JSON.stringify(synthetic, null, 2));
-        onLog('未找到 project.json，按场景资源生成最小工程描述');
+        onLog(synthetic.type === 'video' ? '未找到 project.json，按视频文件生成最小工程描述' : '未找到 project.json，按场景资源生成最小工程描述');
       }
     }
   } catch { /* 生成失败不影响后续打包，由打包阶段按原样处理 */ }

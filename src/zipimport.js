@@ -335,6 +335,38 @@ function readProjectFromBuffer(buf) {
   return JSON.parse(text);
 }
 
+const VIDEO_FILE_RE = /\.(mp4|webm|mkv|mov|m4v|avi|wmv)$/i;
+
+/**
+ * 从一组相对路径里挑主视频（用于没有 project.json 的视频工程文件夹）：
+ * 优先顶层、跳过预览片段、同层取体积最大的，其次才是扩展名偏好。
+ * @param {{rel:string,size?:number}[]} files
+ * @returns {{rel:string,size:number}|null}
+ */
+function pickPrimaryVideo(files) {
+  const all = (Array.isArray(files) ? files : [])
+    .filter((f) => f && typeof f.rel === 'string' && VIDEO_FILE_RE.test(f.rel))
+    .map((f) => ({
+      rel: String(f.rel).replace(/\\/g, '/'),
+      size: Number(f.size) > 0 ? Number(f.size) : 0,
+    }));
+  if (!all.length) return null;
+  const nonPreview = all.filter((f) => !/(^|\/)preview\.[^/]+$/i.test(f.rel));
+  const pool = nonPreview.length ? nonPreview : all;
+  const pref = (rel) => (/\.(mp4|m4v)$/i.test(rel) ? 0 : 1);
+  pool.sort((a, b) => {
+    const da = a.rel.split('/').length;
+    const db = b.rel.split('/').length;
+    if (da !== db) return da - db;
+    if (b.size !== a.size) return b.size - a.size;
+    const pa = pref(a.rel);
+    const pb = pref(b.rel);
+    if (pa !== pb) return pa - pb;
+    return a.rel.localeCompare(b.rel);
+  });
+  return pool[0];
+}
+
 function looksLikeWebRoot(rels) {
   const root = new Set(rels.filter((r) => !r.includes('/')).map((r) => r.toLowerCase()));
   return (root.has('manifest.webmanifest') && (root.has('sw.js') || root.has('we-touch.js') || root.has('we-pwa.js')))
@@ -387,7 +419,12 @@ async function inspectRawZip(file) {
     return { ok: true, type: 'scene', fileCount: files.length, synthetic: true };
   }
   if (looksLikeWebRoot(rels)) return { ok: true, type: 'web', fileCount: files.length };
-  return { ok: false, error: '原格式 zip 缺少 project.json 或 scene.json，无法识别类型' };
+  // 视频解包目录也可能没有 project.json：按主视频合成 video 工程
+  const primaryVideo = pickPrimaryVideo(files.map((f) => ({ rel: f.rel, size: f.entry.uncompressedSize })));
+  if (primaryVideo) {
+    return { ok: true, type: 'video', fileCount: files.length, synthetic: true, primaryVideo: primaryVideo.rel };
+  }
+  return { ok: false, error: '原格式 zip 缺少 project.json、scene.json 或视频文件，无法识别类型' };
 }
 
 module.exports = {
@@ -395,5 +432,6 @@ module.exports = {
   readEntryBuffer,
   extractZip,
   inspectRawZip,
+  pickPrimaryVideo,
   _normalizeEntryName: normalizeEntryName,
 };

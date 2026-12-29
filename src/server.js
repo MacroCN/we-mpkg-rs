@@ -1122,7 +1122,9 @@ const server = http.createServer(async (req, res) => {
       let id;
       try { id = guard.assertItemId(u.searchParams.get('id')); } catch (e) { return json(res, 400, { error: e.message }); }
       const item = await workshop.getItemDetail(id, { strict: u.searchParams.get('strict') === '1' });
-      return json(res, 200, item);
+      // 下载前兼容性摘要：只依据工坊标签与体积做预判，详情页展示；下载后工具箱有完整预检
+      const preDownload = require('./compat').summarizeItem(item);
+      return json(res, 200, Object.assign({}, item, { preDownload }));
     }
     // 作者主页与作品列表（只读）：steamId 必须 17 位数字
     if (pn === '/api/author' && req.method === 'GET') {
@@ -1561,6 +1563,7 @@ const server = http.createServer(async (req, res) => {
         try {
           info = await oi.describeOutput(path.join(config.OUTPUT_DIR, f.name), f.name, f, jobMap);
         } catch { /* 类型识别失败不影响成品列出 */ }
+        const fromNear = !!(meta[f.name] && meta[f.name].fromNear);
         return {
           name: f.name,
           size: f.size,
@@ -1568,7 +1571,8 @@ const server = http.createServer(async (req, res) => {
           kind: f.name.toLowerCase().endsWith('.zip') ? 'zip' : 'mpkg',
           type: info.type,
           itemId: info.itemId,
-          fromNear: !!(meta[f.name] && meta[f.name].fromNear),
+          fromNear,
+          source: fromNear ? 'near' : (info.itemId ? 'workshop' : 'local'),
           receivedAt: (meta[f.name] && meta[f.name].receivedAt) || 0,
         };
       }));
