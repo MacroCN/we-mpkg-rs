@@ -153,7 +153,7 @@ fun SubscriptionsScreen() {
     fun downloadOne(item: ShopItem) {
         if (BrowseStore.needLogin) {
             Toast.makeText(context, t("先登录 Steam 再下载", "Sign in to Steam first"), Toast.LENGTH_SHORT).show()
-            GlassBridge.requestedTab = 5
+            GlassBridge.requestedTab = 4
             return
         }
         scope.launch {
@@ -177,11 +177,7 @@ fun SubscriptionsScreen() {
     }
 
     Column(Modifier.fillMaxSize()) {
-        AnimatedVisibility(
-            visible = GlassBridge.topBarVisible,
-            enter = fadeIn() + slideInVertically { -it },
-            exit = fadeOut() + slideOutVertically { -it },
-        ) {
+        CollapsingTopBar(GlassBridge.topBarVisible) {
             GlassHeader(
                 t("订阅", "Subscriptions"),
                 t("共 ${items.size} 项 · 仅保存在本机", "${items.size} saved locally"),

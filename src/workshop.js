@@ -1356,6 +1356,49 @@ async function getAuthorPage(steamId, page = 1) {
  * 读取当前登录账号的工坊订阅（只读 HTML 翻页），用于「首次登录后询问是否导入」。
  * 返回原始条目数组；调用方（subs.js）负责去重并保存到本机。
  */
+/** 判断返回页是否其实是登录/跳转页（登录态失效时 Steam 会回 200 的登录页，不能当成 0 条订阅） */
+function looksLikeLoginPage(html) {
+  const h = String(html || '');
+  return /id=["']loginForm["']/i.test(h) || /<title>\s*(?:Sign In|登录)/i.test(h);
+}
+
+/** 从任意版式的订阅页里抠出 publishedfileid（新老页面结构兜底，随后统一补详情） */
+function extractPublishedFileIds(html) {
+  const h = String(html || '');
+  const seen = new Set();
+  const out = [];
+  const patterns = [
+    /data-publishedfileid=["'](\d{1,20})["']/gi,
+    /publishedfileid\\?["']?\s*[:=]\s*\\?["']?(\d{1,20})/gi,
+    /sharedfile_(\d{1,20})/gi,
+    /[?&]id=(\d{1,20})(?:["'&\s<]|$)/gi,
+  ];
+  for (const re of patterns) {
+    let m;
+    while ((m = re.exec(h))) {
+      const id = m[1];
+      if (!require('./guard').isValidItemId(id) || seen.has(id)) continue;
+      seen.add(id);
+      out.push(id);
+      if (out.length >= 200) return out;
+    }
+  }
+  return out;
+}
+
+/** 解析订阅列表一页：先走通用工坊解析，失败时从 HTML/JSON 提取 ID 再用详情接口补齐 */
+async function parseSubscriptionPage(html) {
+  const parsed = await parseWorkshopPage(html);
+  if (parsed.items.length) return parsed;
+  const ids = extractPublishedFileIds(html);
+  if (!ids.length) return { items: [], total: parsed.total || 0, backend: 'empty' };
+  let details = [];
+  try { details = await getFileDetails(ids); } catch { /* 详情失败仍用 ID 占位 */ }
+  const map = new Map(details.map((d) => [String(d.publishedfileid), d]));
+  const items = ids.map((id) => normalizeDetail(Object.assign({ publishedfileid: id }, map.get(id) || {})));
+  return { items, total: Math.max(parsed.total || 0, items.length), backend: 'html-ids' };
+}
+
 async function fetchMySubscriptions(opts = {}) {
   await ensureWebLogin();
   const cookie = net.steamCookie();
@@ -1371,11 +1414,31 @@ async function fetchMySubscriptions(opts = {}) {
   const out = [];
   let pages = 0;
   let total = 0;
+  // 首选创意工坊「已订阅」浏览页（与现有浏览解析链路同一套页面结构）；历史个人资料页与 /my/ 作为兜底。
+  const pageUrls = (p) => [
+    `https://steamcommunity.com/workshop/browse/?appid=${APP_ID}&browsefilter=mysubscriptions&section=readytouseitems&numperpage=30&p=${p}`,
+    `https://steamcommunity.com/profiles/${steamId}/myworkshopfiles/?appid=${APP_ID}&browsefilter=mysubscriptions&sortmethod=lastupdated&numperpage=30&p=${p}`,
+    `https://steamcommunity.com/my/myworkshopfiles/?appid=${APP_ID}&browsefilter=mysubscriptions&sortmethod=lastupdated&numperpage=30&p=${p}`,
+  ];
   for (let p = 1; p <= maxPages; p++) {
     if (Date.now() > deadline) break;
-    const url = `https://steamcommunity.com/profiles/${steamId}/myworkshopfiles/?appid=${APP_ID}&browsefilter=mysubscriptions&numperpage=30&p=${p}`;
-    const html = await fetchWorkshopPageHtml(url, { account: true });
-    const parsed = await parseWorkshopPage(html);
+    let parsed = null;
+    let sawLogin = false;
+    for (const url of pageUrls(p)) {
+      const html = await fetchWorkshopPageHtml(url, { account: true });
+      if (looksLikeLoginPage(html)) { sawLogin = true; continue; }
+      parsed = await parseSubscriptionPage(html);
+      if (parsed.items.length) break;
+    }
+    if (!parsed || !parsed.items.length) {
+      if (p === 1 && sawLogin) {
+        const err = new Error('Steam 社区登录态已失效，请重新登录后再导入订阅');
+        err.statusCode = 401;
+        err.code = 'WEB_LOGIN_EXPIRED';
+        throw err;
+      }
+      break;
+    }
     pages = p;
     if (parsed.total) total = Math.max(total, parsed.total);
     out.push(...parsed.items);
@@ -1383,7 +1446,15 @@ async function fetchMySubscriptions(opts = {}) {
     if (total && out.length >= total) break;
     if (p < maxPages && Date.now() < deadline) await net.sleep(350);
   }
-  return { steamId, items: out, pages, total: total || out.length };
+  // 去重（多页边界/兜底解析可能重复），保持首次出现的顺序
+  const seen = new Set();
+  const items = out.filter((it) => {
+    const id = String(it && it.id || '');
+    if (!id || seen.has(id)) return false;
+    seen.add(id);
+    return true;
+  });
+  return { steamId, items, pages, total: total || items.length };
 }
 
 function htmlCommentText(v) {
@@ -1486,6 +1557,7 @@ module.exports = {
   getAuthorProfile,
   getAuthorPage,
   fetchMySubscriptions,
+  extractPublishedFileIds,
   getComments,
   assertSteamId,
   parseBrowseHtml,

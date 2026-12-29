@@ -478,15 +478,17 @@ fun GlassHeader(title: String, subtitle: String, trailing: @Composable RowScope.
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
     ) {
-        Column {
+        Column(Modifier.weight(1f).padding(end = 8.dp)) {
             Text(
                 title,
                 color = Glass.Ink,
                 fontSize = 28.sp,
                 fontWeight = FontWeight.Bold,
                 letterSpacing = (-0.5).sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
-            Text(subtitle, color = Glass.InkFaint, fontSize = 12.sp)
+            Text(subtitle, color = Glass.InkFaint, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
         }
         Row(verticalAlignment = Alignment.CenterVertically, content = trailing)
     }
@@ -527,20 +529,13 @@ fun NavGlyph(kind: Int, tint: Color, modifier: Modifier = Modifier) {
                 drawPath(path, tint, style = Stroke(width = sw, join = StrokeJoin.Round))
             }
             2 -> {
-                // 下载库：向下箭头 + 底座
-                drawLine(tint, Offset(c.x, c.y - s * 0.30f), Offset(c.x, c.y + s * 0.10f), sw, StrokeCap.Round)
-                drawLine(tint, Offset(c.x - s * 0.16f, c.y - s * 0.05f), Offset(c.x, c.y + s * 0.12f), sw, StrokeCap.Round)
-                drawLine(tint, Offset(c.x + s * 0.16f, c.y - s * 0.05f), Offset(c.x, c.y + s * 0.12f), sw, StrokeCap.Round)
-                drawLine(tint, Offset(c.x - s * 0.26f, c.y + s * 0.30f), Offset(c.x + s * 0.26f, c.y + s * 0.30f), sw, StrokeCap.Round)
-            }
-            3 -> {
-                // 任务：列表横线
+                // 任务：列表横线（下载库入口移到任务页顶栏弹窗）
                 for (i in -1..1) {
                     val y = c.y + i * s * 0.21f
                     drawLine(tint, Offset(c.x - s * 0.24f, y), Offset(c.x + s * 0.24f, y), sw, StrokeCap.Round)
                 }
             }
-            4 -> {
+            3 -> {
                 // 成品：四宫格
                 val g = s * 0.11f
                 val off = s * 0.13f

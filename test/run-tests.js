@@ -11271,6 +11271,58 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     }
   });
 
+  await testAsync('账号订阅导入：优先请求工坊已订阅页并解析，页面结构异常时兜底提取 ID', async () => {
+    const netMod = require('../src/net');
+    const wc = require('../src/webcookie');
+    const origGet = netMod.getText;
+    const origPost = netMod.postForm;
+    const origLogin = wc.getLoginCookie;
+    const steamId = '76561198000000001';
+    try {
+      wc.getLoginCookie = async () => ({ cookie: `steamLoginSecure=${steamId}%7C%7Ctoken`, steamId, at: Date.now() });
+      workshop.resetWebLogin();
+      const urls = [];
+      netMod.getText = async (url) => {
+        urls.push(url);
+        if (url.startsWith('https://steamcommunity.com/workshop/browse/')) {
+          return '<script type="application/json" id="valve-ssr-data">' + JSON.stringify({
+            loaders: { data: { results: [{ publishedfileid: '1234567890', title: '订阅壁纸', preview_url: 'https://example.com/a.jpg', creator: steamId }], total_count: 1 } },
+          }) + '</script>';
+        }
+        throw new Error('unexpected url ' + url);
+      };
+      const r1 = await workshop.fetchMySubscriptions();
+      assert.ok(urls[0].includes('/workshop/browse/') && urls[0].includes('appid=431960') && urls[0].includes('browsefilter=mysubscriptions'),
+        '应优先走创意工坊已订阅页：' + urls[0]);
+      assert.strictEqual(r1.items.length, 1);
+      assert.strictEqual(r1.items[0].id, '1234567890');
+      assert.strictEqual(r1.items[0].title, '订阅壁纸');
+
+      // 浏览页 0 条时回退个人资料订阅页，并支持从任意 JSON 结构里提取 publishedfileid 后再补详情
+      const urls2 = [];
+      netMod.getText = async (url) => {
+        urls2.push(url);
+        if (url.includes('/workshop/browse/')) return '<html>no items</html>';
+        if (url.includes('/myworkshopfiles/')) return '<html><script>window.__DATA__ = {"publishedfileid":"2222222222"};</script></html>';
+        throw new Error('unexpected url ' + url);
+      };
+      netMod.postForm = async () => JSON.stringify({
+        response: { publishedfiledetails: [{ result: 1, publishedfileid: '2222222222', title: '兜底壁纸', creator: steamId, preview_url: 'https://example.com/b.jpg' }] },
+      });
+      const r2 = await workshop.fetchMySubscriptions();
+      assert.strictEqual(r2.items.length, 1, '应通过兜底页面解析到订阅');
+      assert.strictEqual(r2.items[0].id, '2222222222');
+      assert.strictEqual(r2.items[0].title, '兜底壁纸');
+      assert.ok(urls2.some((u) => u.includes('/myworkshopfiles/')), '应尝试个人资料订阅页兜底');
+      assert.strictEqual(workshop.extractPublishedFileIds('<div data-publishedfileid="333333333">x</div>').join(','), '333333333');
+    } finally {
+      netMod.getText = origGet;
+      netMod.postForm = origPost;
+      wc.getLoginCookie = origLogin;
+      workshop.resetWebLogin();
+    }
+  });
+
   await testAsync('作者主页与评论：HTML/XML 解析、ID 校验与只读评论分页字段', async () => {
     const net = require('../src/net');
     const origGetText = net.getText;

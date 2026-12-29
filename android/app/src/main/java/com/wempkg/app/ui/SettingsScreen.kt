@@ -384,11 +384,7 @@ fun SettingsScreen(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
     Column(Modifier.fillMaxSize()) {
-        AnimatedVisibility(
-            visible = GlassBridge.topBarVisible,
-            enter = fadeIn() + slideInVertically { -it },
-            exit = fadeOut() + slideOutVertically { -it },
-        ) {
+        CollapsingTopBar(GlassBridge.topBarVisible) {
             GlassHeader(t("设置","Settings"), t("偏好设置","Preferences")) {}
         }
         if (d == null) {

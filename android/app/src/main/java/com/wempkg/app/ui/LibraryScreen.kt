@@ -68,7 +68,7 @@ data class LibraryItem(
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun LibraryScreen() {
+fun LibraryScreen(embedded: Boolean = false, onClose: (() -> Unit)? = null) {
     var items by remember { mutableStateOf<List<LibraryItem>>(emptyList()) }
     var selected by remember { mutableStateOf<Set<String>>(emptySet()) }
     var loading by remember { mutableStateOf(true) }
@@ -79,8 +79,10 @@ fun LibraryScreen() {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
-    TopBarScrollHider(listState)
-    LaunchedEffect(GlassBridge.scrollTopTick) { runCatching { listState.animateScrollToItem(0) } }
+    if (!embedded) {
+        TopBarScrollHider(listState)
+        LaunchedEffect(GlassBridge.scrollTopTick) { runCatching { listState.animateScrollToItem(0) } }
+    }
 
     suspend fun load() {
         try {
@@ -154,7 +156,7 @@ fun LibraryScreen() {
                 selected = emptySet()
                 convertTarget = null
                 load()
-                if (okCount > 0) GlassBridge.requestedTab = 3
+                if (okCount > 0) GlassBridge.requestedTab = 2
             } catch (c: CancellationException) {
                 throw c
             } catch (e: Exception) {
@@ -197,16 +199,19 @@ fun LibraryScreen() {
     }
 
     Column(Modifier.fillMaxSize()) {
-        AnimatedVisibility(
-            visible = GlassBridge.topBarVisible,
-            enter = fadeIn() + slideInVertically { -it },
-            exit = fadeOut() + slideOutVertically { -it },
-        ) {
-            GlassHeader(
-                t("下载库", "Downloads"),
-                t("共 ${items.size} 项 · ${formatBytes(items.sumOf { it.bytes })} · 保留原始资源供重转",
-                  "${items.size} items · ${formatBytes(items.sumOf { it.bytes })} · kept for reconvert"),
+        if (embedded) {
+            Row(
+                Modifier.fillMaxWidth().padding(start = 18.dp, end = 14.dp, top = 14.dp, bottom = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
+                Column(Modifier.weight(1f)) {
+                    Text(t("下载库", "Downloads"), color = Glass.Ink, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                    Text(
+                        t("共 ${items.size} 项 · ${formatBytes(items.sumOf { it.bytes })} · 保留原始资源供重转",
+                          "${items.size} items · ${formatBytes(items.sumOf { it.bytes })} · kept for reconvert"),
+                        color = Glass.InkFaint, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    )
+                }
                 if (items.isNotEmpty()) {
                     GlassButton(
                         if (selected.size == items.size) t("取消全选", "Clear") else t("全选", "All"),
@@ -219,6 +224,32 @@ fun LibraryScreen() {
                 GlassButton(t("刷新", "Refresh"), compact = true, enabled = !busy && !loading) {
                     loading = true
                     scope.launch { load() }
+                }
+                if (onClose != null) {
+                    Spacer(Modifier.width(6.dp))
+                    GlassButton(t("关闭", "Close"), compact = true) { onClose() }
+                }
+            }
+        } else {
+            CollapsingTopBar(GlassBridge.topBarVisible) {
+                GlassHeader(
+                    t("下载库", "Downloads"),
+                    t("共 ${items.size} 项 · ${formatBytes(items.sumOf { it.bytes })} · 保留原始资源供重转",
+                      "${items.size} items · ${formatBytes(items.sumOf { it.bytes })} · kept for reconvert"),
+                ) {
+                    if (items.isNotEmpty()) {
+                        GlassButton(
+                            if (selected.size == items.size) t("取消全选", "Clear") else t("全选", "All"),
+                            compact = true,
+                        ) {
+                            selected = if (selected.size == items.size) emptySet() else items.map { it.itemId }.toSet()
+                        }
+                        Spacer(Modifier.width(6.dp))
+                    }
+                    GlassButton(t("刷新", "Refresh"), compact = true, enabled = !busy && !loading) {
+                        loading = true
+                        scope.launch { load() }
+                    }
                 }
             }
         }
@@ -238,7 +269,9 @@ fun LibraryScreen() {
                     state = listState,
                     contentPadding = PaddingValues(
                         start = 16.dp, end = 16.dp, top = 4.dp,
-                        bottom = if (selected.isNotEmpty()) 150.dp else if (GlassBridge.navVisible) 96.dp else 16.dp,
+                        bottom = if (embedded) {
+                            if (selected.isNotEmpty()) 86.dp else 14.dp
+                        } else if (selected.isNotEmpty()) 150.dp else if (GlassBridge.navVisible) 96.dp else 16.dp,
                     ),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
@@ -266,7 +299,7 @@ fun LibraryScreen() {
         Box(
             Modifier
                 .fillMaxSize()
-                .padding(start = 16.dp, end = 16.dp, bottom = if (GlassBridge.navVisible) 92.dp else 16.dp),
+                .padding(start = 16.dp, end = 16.dp, bottom = if (!embedded && GlassBridge.navVisible) 92.dp else 14.dp),
             contentAlignment = Alignment.BottomCenter,
         ) {
             Row(

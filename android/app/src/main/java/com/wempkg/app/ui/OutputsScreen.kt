@@ -306,7 +306,7 @@ fun OutputsScreen() {
                     }
                     Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
                     tick++
-                    GlassBridge.requestedTab = 3
+                    GlassBridge.requestedTab = 2
                     return@launch
                 }
                 val name = r.str("name")
@@ -560,11 +560,7 @@ fun OutputsScreen() {
     }
 
     Column(Modifier.fillMaxSize()) {
-        AnimatedVisibility(
-            visible = GlassBridge.topBarVisible,
-            enter = fadeIn() + slideInVertically { -it },
-            exit = fadeOut() + slideOutVertically { -it },
-        ) {
+        CollapsingTopBar(GlassBridge.topBarVisible) {
         GlassHeader(
             t("成品库","Library"),
             if (loading) t("读取中…","Loading…") else t("共 ${files.size} 个 · 合计 ${sizeText(files.sumOf { it.size })}","${files.size} files · ${sizeText(files.sumOf { it.size })}"),
@@ -1071,7 +1067,9 @@ private fun OutputCard(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
-                if (file.fromNear) GlassChip(t("来自附近设备","From nearby"))
+                if (file.fromNear) {
+                    Text(t("来自附近设备","From nearby"), color = Glass.InkFaint, fontSize = 10.sp, maxLines = 1)
+                }
                 if (file.itemId.isNotBlank()) {
                     Text(
                         "ID ${file.itemId}",
@@ -1090,10 +1088,11 @@ private fun OutputCard(
             }
             if (!selecting) {
                 Spacer(Modifier.height(10.dp))
-                FlowRow(
+                // 参考任务卡片：操作按钮同一行，删除按钮靠右对齐，不单独占一行拉高卡片
+                Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
                     if (file.kind != "zip") {
                         GlassButton(t("导入","Import"), primary = true, compact = true, onClick = onImport)
@@ -1101,9 +1100,7 @@ private fun OutputCard(
                     GlassButton(t("工具","Tools"), compact = true, onClick = onToolbox)
                     GlassButton(t("打开","Open"), compact = true, onClick = onOpen)
                     GlassButton(t("分享","Share"), compact = true, onClick = onShare)
-                }
-                Spacer(Modifier.height(6.dp))
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    Spacer(Modifier.weight(1f))
                     GlassButton(t("删除","Delete"), danger = true, compact = true, onClick = onDelete)
                 }
             }

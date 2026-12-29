@@ -221,7 +221,7 @@ object GlassBridge {
 
     @JvmStatic
     fun gotoSettings() {
-        requestedTab = 5
+        requestedTab = 4
     }
 
     @JvmStatic
@@ -394,7 +394,7 @@ fun GlassApp(baseUrl: String) {
 
     GlassTheme {
         // 四个页面放进横向 Pager：左右滑动切换（对齐 IT 之家的 ViewPager2 行为）
-        val pager = rememberPagerState(pageCount = { 6 })
+        val pager = rememberPagerState(pageCount = { 5 })
         // 底栏 / 悬浮搜索栏是否需要背景 Backdrop：两者都关闭模糊/折射（省电模板）或 Miuix 档时，
         // 整屏录屏没有任何消费方，直接画内容，省掉每帧一次全屏离屏录制。
         val contentBackdropNeeded = !Glass.solid &&
@@ -425,7 +425,7 @@ fun GlassApp(baseUrl: String) {
                 if (target != null) {
                     GlassBridge.requestedTab = null
                     GlassBridge.navVisible = true
-                    val to = target.coerceIn(0, 5)
+                    val to = target.coerceIn(0, 4)
                     if (pager.currentPage != to) pager.animateScrollToPage(to)
                 }
             }
@@ -452,9 +452,8 @@ fun GlassApp(baseUrl: String) {
                         when (page) {
                             0 -> BrowseScreen()
                             1 -> SubscriptionsScreen()
-                            2 -> LibraryScreen()
-                            3 -> JobsScreen()
-                            4 -> OutputsScreen()
+                            2 -> JobsScreen()
+                            3 -> OutputsScreen()
                             else -> SettingsScreen(
                                 themeMode = themeMode,
                                 onThemeMode = {
@@ -512,7 +511,6 @@ fun GlassApp(baseUrl: String) {
                             items = listOf(
                                 "◈" to t("工坊", "Workshop"),
                                 "★" to t("订阅", "Subs"),
-                                "↓" to t("下载库", "Saved"),
                                 "▤" to t("任务", "Jobs"),
                                 "▦" to t("成品", "Outputs"),
                                 "◍" to t("设置", "Settings"),

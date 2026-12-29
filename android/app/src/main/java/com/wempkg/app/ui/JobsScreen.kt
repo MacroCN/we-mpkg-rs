@@ -9,8 +9,10 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
@@ -53,6 +55,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import com.wempkg.app.KeepAliveService
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -69,6 +73,7 @@ fun JobsScreen() {
     var nearSend by remember { mutableStateOf<JSONObject?>(null) }
     var nearRecv by remember { mutableStateOf<JSONObject?>(null) }
     var dismissedRecvId by remember { mutableStateOf("") }
+    var libraryOpen by remember { mutableStateOf(false) }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val gridState = rememberLazyGridState()
@@ -140,11 +145,7 @@ fun JobsScreen() {
         val queued = jobs.count { it.state == "queued" }
         val done = jobs.count { it.state == "done" }
         val nearCount = (if (nearSend != null) 1 else 0) + (if (nearRecv != null) 1 else 0)
-        AnimatedVisibility(
-            visible = GlassBridge.topBarVisible,
-            enter = fadeIn() + slideInVertically { -it },
-            exit = fadeOut() + slideOutVertically { -it },
-        ) {
+        CollapsingTopBar(GlassBridge.topBarVisible) {
         GlassHeader(
             t("任务","Jobs"),
             if (!connected) t("连接下载中心…","Connecting to download center…")
@@ -152,8 +153,10 @@ fun JobsScreen() {
                 "Download ${jobs.count { !it.convertOnly }} · Convert ${jobs.count { it.convertOnly }} · $running running · $queued queued") +
                 if (nearCount > 0) t(" · 附近传输 $nearCount", " · nearby $nearCount") else "",
         ) {
+            GlassButton(t("下载库","Downloads"), compact = true) { libraryOpen = true }
+            Spacer(Modifier.width(6.dp))
             if (running + queued > 0) {
-                GlassButton(t("全部暂停","Pause all")) {
+                GlassButton(t("全部暂停","Pause all"), compact = true) {
                     scope.launch {
                         val targets = jobs.filter { it.state == "downloading" }
                         if (targets.isEmpty()) {
@@ -172,9 +175,9 @@ fun JobsScreen() {
                         }
                     }
                 }
-                Spacer(Modifier.width(8.dp))
+                Spacer(Modifier.width(6.dp))
             }
-            GlassButton(t("清空","Clear")) {
+            GlassButton(t("清空","Clear"), compact = true) {
                 scope.launch {
                     var firstErr: Throwable? = null
                     for (j in jobs.filter { it.state == "done" || it.state == "failed" || it.state == "cancelled" }) {
@@ -291,6 +294,29 @@ fun JobsScreen() {
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+
+    if (libraryOpen) {
+        Dialog(
+            onDismissRequest = { libraryOpen = false },
+            properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
+        ) {
+            Box(
+                Modifier.fillMaxSize().padding(horizontal = 14.dp, vertical = 28.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .fillMaxHeight(0.88f)
+                        .widthIn(max = 680.dp)
+                        .clip(RoundedCornerShape(24.dp))
+                        .background(Glass.cardHigh),
+                ) {
+                    LibraryScreen(embedded = true, onClose = { libraryOpen = false })
                 }
             }
         }

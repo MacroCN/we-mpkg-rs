@@ -941,7 +941,7 @@ fun BrowseScreen() {
                                             t("先登录 Steam 再下载","Sign in to Steam first"),
                                             Toast.LENGTH_SHORT,
                                         ).show()
-                                        GlassBridge.requestedTab = 5
+                                        GlassBridge.requestedTab = 4
                                     } else {
                                         scope.launch {
                                             val err = queueJob(item, isWebItem(item), "high")
@@ -1076,7 +1076,7 @@ private fun BrowseHeader(needLogin: Boolean) {
                 color = Glass.Blue,
                 fontSize = 11.sp,
                 fontWeight = FontWeight.SemiBold,
-                modifier = Modifier.clickable { GlassBridge.requestedTab = 5 },
+                modifier = Modifier.clickable { GlassBridge.requestedTab = 4 },
             )
         }
         Spacer(Modifier.height(4.dp))
@@ -2110,6 +2110,9 @@ fun ShopDetail(card: ShopItem, onClose: () -> Unit) {
     // 本地订阅状态：只写入本机「订阅」页，不上传 Steam 账号
     var subbed by remember(card.id) { mutableStateOf(false) }
     var subBusy by remember(card.id) { mutableStateOf(false) }
+    // 详情说明与评论区默认折叠，点击后再展开
+    var descExpanded by remember(card.id) { mutableStateOf(false) }
+    var commentsOpen by remember(card.id) { mutableStateOf(false) }
 
     fun loadComments(start: Int, back: Boolean, creator: String) {
         if (creator.isBlank() || commentLoading) return
@@ -2225,10 +2228,13 @@ fun ShopDetail(card: ShopItem, onClose: () -> Unit) {
         commentTotal = 0
         commentHasMore = false
         commentErr = null
-        commentTick++
+        commentLoading = false
+        commentsOpen = false
     }
-    LaunchedEffect(card.id, item.creator, commentTick) {
-        if (item.creator.isNotBlank()) loadComments(0, back = false, creator = item.creator)
+    LaunchedEffect(card.id, item.creator, commentTick, commentsOpen) {
+        if (commentsOpen && item.creator.isNotBlank() && comments.isEmpty() && !commentLoading) {
+            loadComments(0, back = false, creator = item.creator)
+        }
     }
 
     // 轮询当前任务：打包阶段 1s 一次，结束后自动停
@@ -2308,7 +2314,30 @@ fun ShopDetail(card: ShopItem, onClose: () -> Unit) {
                 }
                 if (item.description.isNotBlank()) {
                     Spacer(Modifier.height(14.dp))
-                    Text(item.description, color = Glass.InkDim, fontSize = 12.sp, lineHeight = 19.sp)
+                    val descLong = item.description.length > 160 || item.description.count { it == '\n' } >= 4
+                    val collapsed = descLong && !descExpanded
+                    Text(
+                        item.description,
+                        color = Glass.InkDim,
+                        fontSize = 12.sp,
+                        lineHeight = 19.sp,
+                        maxLines = if (collapsed) 5 else Int.MAX_VALUE,
+                        overflow = if (collapsed) TextOverflow.Ellipsis else TextOverflow.Clip,
+                    )
+                    if (descLong) {
+                        Text(
+                            if (descExpanded) t("收起说明", "Show less")
+                            else t("展开全部说明（共 ${item.description.length} 字）", "Show full description (${item.description.length} chars)"),
+                            color = Glass.Blue,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier
+                                .padding(top = 4.dp)
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable { descExpanded = !descExpanded }
+                                .padding(vertical = 4.dp, horizontal = 2.dp),
+                        )
+                    }
                 }
 
                 Spacer(Modifier.height(18.dp))
@@ -2344,7 +2373,7 @@ fun ShopDetail(card: ShopItem, onClose: () -> Unit) {
                     if (BrowseStore.needLogin) {
                         Toast.makeText(context, t("先登录 Steam 再下载","Sign in to Steam first"), Toast.LENGTH_SHORT).show()
                         onClose()
-                        GlassBridge.requestedTab = 5
+                        GlassBridge.requestedTab = 4
                     } else {
                         busy = true
                         scope.launch {
@@ -2414,7 +2443,29 @@ fun ShopDetail(card: ShopItem, onClose: () -> Unit) {
                 }
 
                 Spacer(Modifier.height(18.dp))
-                Text(t("评论（只读）", "Comments (read-only)"), color = Glass.Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable { commentsOpen = !commentsOpen }
+                        .padding(vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        t("评论（只读）", "Comments (read-only)"),
+                        color = Glass.Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (commentsOpen && commentTotal > 0) {
+                        Text(t("共 $commentTotal 条", "$commentTotal comments"), color = Glass.InkFaint, fontSize = 11.sp)
+                        Spacer(Modifier.width(8.dp))
+                    }
+                    Text(
+                        if (commentsOpen) t("收起", "Collapse") else t("展开", "Expand"),
+                        color = Glass.Blue, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold,
+                    )
+                }
+                if (commentsOpen) {
                 Spacer(Modifier.height(6.dp))
                 if (item.creator.isBlank()) {
                     Text(
@@ -2502,6 +2553,7 @@ fun ShopDetail(card: ShopItem, onClose: () -> Unit) {
                         }
                     }
                 }
+                }
 
                 Spacer(Modifier.height(14.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -2518,7 +2570,7 @@ fun ShopDetail(card: ShopItem, onClose: () -> Unit) {
                     if (job != null) {
                         GlassButton(t("下载中心","Downloads")) {
                             onClose()
-                            GlassBridge.requestedTab = 3
+                            GlassBridge.requestedTab = 2
                         }
                     }
                 }

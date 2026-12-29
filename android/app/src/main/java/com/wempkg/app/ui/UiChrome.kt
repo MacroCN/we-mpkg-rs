@@ -1,97 +1,101 @@
 package com.wempkg.app.ui
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.ui.Alignment
 import kotlinx.coroutines.flow.distinctUntilChanged
 
 /**
- * 所有 Tab 共用：列表上滑（内容向上滚）隐藏顶栏，下滑或回到顶部恢复。
- * 只改 GlassBridge.topBarVisible，不隐藏底栏（工坊仍保留原有底栏联动）。
+ * 所有 Tab 顶栏共用的折叠容器。
+ * 旧实现只对内容做 slide/fade，AnimatedVisibility 仍保留整块高度，退出动画结束时高度才瞬间塌掉，
+ * 表现为顶栏先滑走、内容停一下再跳上去。这里改成高度收缩 + 淡出，内容区跟着平滑上移。
  */
+@Composable
+fun CollapsingTopBar(visible: Boolean, content: @Composable () -> Unit) {
+    AnimatedVisibility(
+        visible = visible,
+        enter = fadeIn(tween(160)) + expandVertically(tween(200), expandFrom = Alignment.Top),
+        exit = fadeOut(tween(120)) + shrinkVertically(tween(180), shrinkTowards = Alignment.Top),
+    ) {
+        content()
+    }
+}
+
+/**
+ * 统一的滚动方向判定：上滑收起顶栏，下滑或回到顶部展开。
+ * - 用 Long 累计位置，避免长列表 index * 100000 溢出
+ * - 反向滚动先清零累计，避免来回小幅抖动把两个方向攒在一起
+ * - 只改 GlassBridge.topBarVisible，不隐藏底栏（工坊仍保留原有底栏联动）
+ */
+private suspend fun collectTopBarScroll(
+    stateFlow: kotlinx.coroutines.flow.Flow<Pair<Long, Long>>,
+    topThreshold: Long,
+) {
+    var prev = -1L
+    var acc = 0L
+    stateFlow.distinctUntilChanged().collect { (cur, topOffset) ->
+        if (prev < 0L) { prev = cur; return@collect }
+        val d = cur - prev
+        prev = cur
+        // topOffset 是当前页内偏移；已滚到最顶附近时无论方向都展开
+        if (cur <= topThreshold) {
+            acc = 0L
+            if (!GlassBridge.topBarVisible) GlassBridge.topBarVisible = true
+            return@collect
+        }
+        if (d > 0L) {
+            if (acc < 0L) acc = 0L
+            acc += d
+            if (acc > 90L) {
+                if (GlassBridge.topBarVisible) GlassBridge.topBarVisible = false
+                acc = 0L
+            }
+        } else if (d < 0L) {
+            if (acc > 0L) acc = 0L
+            acc += d
+            if (acc < -36L) {
+                if (!GlassBridge.topBarVisible) GlassBridge.topBarVisible = true
+                acc = 0L
+            }
+        }
+    }
+}
+
 @Composable
 fun TopBarScrollHider(state: LazyListState) {
     LaunchedEffect(state) {
-        var prev = state.firstVisibleItemIndex * 100_000 + state.firstVisibleItemScrollOffset
-        var upAcc = 0f
-        snapshotFlow { state.firstVisibleItemIndex to state.firstVisibleItemScrollOffset }
-            .distinctUntilChanged()
-            .collect { (idx, off) ->
-                val cur = idx * 100_000 + off
-                val d = cur - prev
-                prev = cur
-                if (idx == 0 && off < 24) {
-                    upAcc = 0f
-                    if (!GlassBridge.topBarVisible) GlassBridge.topBarVisible = true
-                } else if (d > 0) {
-                    upAcc += d
-                    if (upAcc > 150f && GlassBridge.topBarVisible) {
-                        GlassBridge.topBarVisible = false
-                        upAcc = 0f
-                    }
-                } else if (d < -30) {
-                    upAcc = 0f
-                    if (!GlassBridge.topBarVisible) GlassBridge.topBarVisible = true
-                }
-            }
+        snapshotFlow {
+            val pos = state.firstVisibleItemIndex.toLong() * 100_000L + state.firstVisibleItemScrollOffset
+            pos to state.firstVisibleItemScrollOffset.toLong()
+        }.let { flow -> collectTopBarScroll(flow, topThreshold = 12L) }
     }
 }
 
 @Composable
 fun TopBarScrollHider(state: LazyGridState) {
     LaunchedEffect(state) {
-        var prev = state.firstVisibleItemIndex * 100_000 + state.firstVisibleItemScrollOffset
-        var upAcc = 0f
-        snapshotFlow { state.firstVisibleItemIndex to state.firstVisibleItemScrollOffset }
-            .distinctUntilChanged()
-            .collect { (idx, off) ->
-                val cur = idx * 100_000 + off
-                val d = cur - prev
-                prev = cur
-                if (idx == 0 && off < 24) {
-                    upAcc = 0f
-                    if (!GlassBridge.topBarVisible) GlassBridge.topBarVisible = true
-                } else if (d > 0) {
-                    upAcc += d
-                    if (upAcc > 150f && GlassBridge.topBarVisible) {
-                        GlassBridge.topBarVisible = false
-                        upAcc = 0f
-                    }
-                } else if (d < -30) {
-                    upAcc = 0f
-                    if (!GlassBridge.topBarVisible) GlassBridge.topBarVisible = true
-                }
-            }
+        snapshotFlow {
+            val pos = state.firstVisibleItemIndex.toLong() * 100_000L + state.firstVisibleItemScrollOffset
+            pos to state.firstVisibleItemScrollOffset.toLong()
+        }.let { flow -> collectTopBarScroll(flow, topThreshold = 12L) }
     }
 }
 
 @Composable
 fun TopBarScrollHider(state: ScrollState) {
     LaunchedEffect(state) {
-        var prev = state.value
-        var upAcc = 0f
-        snapshotFlow { state.value }
-            .distinctUntilChanged()
-            .collect { cur ->
-                val d = cur - prev
-                prev = cur
-                if (cur < 24) {
-                    upAcc = 0f
-                    if (!GlassBridge.topBarVisible) GlassBridge.topBarVisible = true
-                } else if (d > 0) {
-                    upAcc += d
-                    if (upAcc > 150f && GlassBridge.topBarVisible) {
-                        GlassBridge.topBarVisible = false
-                        upAcc = 0f
-                    }
-                } else if (d < -30) {
-                    upAcc = 0f
-                    if (!GlassBridge.topBarVisible) GlassBridge.topBarVisible = true
-                }
-            }
+        snapshotFlow { state.value.toLong() to state.value.toLong() }
+            .let { flow -> collectTopBarScroll(flow, topThreshold = 12L) }
     }
 }
 
