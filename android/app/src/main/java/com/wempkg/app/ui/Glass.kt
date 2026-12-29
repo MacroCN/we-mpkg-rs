@@ -432,7 +432,8 @@ fun BindBatchBar(
     }
     SideEffect {
         if (visible) {
-            GlassBridge.setBatchBar(owner, page, selectedCount) { latest.value().invoke(this) }
+            val actionsFn = latest.value
+            GlassBridge.setBatchBar(owner, page, selectedCount) { actionsFn() }
         } else {
             GlassBridge.clearBatchBar(owner)
         }
