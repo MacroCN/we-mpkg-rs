@@ -3,7 +3,9 @@ package com.wempkg.app.ui
 import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -684,6 +686,12 @@ fun OutputsScreen() {
                                 onSelectToggle = {
                                     sel = if (f.name in sel) sel - f.name else sel + f.name
                                 },
+                                onLongPress = {
+                                    if (!selectMode) {
+                                        selectMode = true
+                                        sel = setOf(f.name)
+                                    }
+                                },
                                 onImport = {
                                     val path = if (dir.isBlank()) f.name else dir.trimEnd('/') + "/" + f.name
                                     val msg = Native.get()?.openMpkg(path) ?: t("当前环境不支持导入","Not supported here")
@@ -993,12 +1001,14 @@ private fun OutputTypeBadge(type: String) {
 }
 
 @OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun OutputCard(
     file: OutputFile,
     selecting: Boolean,
     selected: Boolean,
     onSelectToggle: () -> Unit,
+    onLongPress: () -> Unit,
     onImport: () -> Unit,
     onOpen: () -> Unit,
     onShare: () -> Unit,
@@ -1012,7 +1022,10 @@ private fun OutputCard(
         Modifier
             .fillMaxWidth()
             .miuixCard(20.dp)
-            .clickable(enabled = selecting, onClick = onSelectToggle)
+            .combinedClickable(
+                onClick = { if (selecting) onSelectToggle() },
+                onLongClick = { if (selecting) onSelectToggle() else onLongPress() },
+            )
             .padding(14.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -1035,7 +1048,10 @@ private fun OutputCard(
                     Modifier
                         .weight(1f)
                         .clip(RoundedCornerShape(8.dp))
-                        .clickable(enabled = !selecting, onClick = onOpenDetail)
+                        .combinedClickable(
+                            onClick = { if (selecting) onSelectToggle() else onOpenDetail() },
+                            onLongClick = { if (selecting) onSelectToggle() else onLongPress() },
+                        )
                         .padding(vertical = 1.dp),
                     verticalAlignment = Alignment.Top,
                 ) {

@@ -90,6 +90,7 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
@@ -97,6 +98,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil3.asDrawable
@@ -1157,6 +1159,8 @@ internal fun WorkshopFloatBar() {
     }
     val context = LocalContext.current
     val density = LocalDensity.current
+    // 横屏或矮屏时按可用高度收紧筛选面板，避免最底部被底栏盖住
+    val filterMaxHeight = (LocalConfiguration.current.screenHeightDp.dp - 300.dp).coerceIn(56.dp, 360.dp)
     val fx = Glass.config.floatBar
     val scope = rememberCoroutineScope()
     val focus = LocalFocusManager.current
@@ -1444,6 +1448,7 @@ internal fun WorkshopFloatBar() {
                         onChange()
                     },
                     onClear = { picked.clear(); BrowseStore.pickedTouch++; store.page = 1; onChange() },
+                    maxHeight = filterMaxHeight,
                 )
             }
         }
@@ -1803,6 +1808,7 @@ private fun FilterPanel(
     onToggleOpen: (String) -> Unit,
     onToggle: (String, String) -> Unit,
     onClear: () -> Unit,
+    maxHeight: Dp,
 ) {
     // 面板是同一片玻璃的下半截：一条极细的分隔线分层，不再叠第二层玻璃（叠了会两层模糊、更花）
     Column(Modifier.fillMaxWidth().padding(top = 8.dp)) {
@@ -1815,9 +1821,9 @@ private fun FilterPanel(
         Column(
             Modifier
                 .fillMaxWidth()
-                .heightIn(max = 360.dp)
+                .heightIn(max = maxHeight)
                 .verticalScroll(rememberScrollState())
-                .padding(top = 10.dp, bottom = 2.dp),
+                .padding(top = 10.dp, bottom = 12.dp),
         ) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             Text(if (groups.isEmpty()) t("筛选条件加载中…","Loading filters…") else t("筛选","Filters"), color = Glass.InkDim, fontSize = 11.sp)

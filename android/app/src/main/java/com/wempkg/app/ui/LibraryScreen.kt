@@ -70,7 +70,12 @@ data class LibraryItem(
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun LibraryScreen(embedded: Boolean = false, onClose: (() -> Unit)? = null) {
+fun LibraryScreen(
+    embedded: Boolean = false,
+    onClose: (() -> Unit)? = null,
+    // 嵌入弹窗时，打开详情前先收起弹窗，避免详情浮层被 Dialog 窗口盖住
+    onBeforeOpenDetail: (() -> Unit)? = null,
+) {
     var items by remember { mutableStateOf<List<LibraryItem>>(emptyList()) }
     var selected by remember { mutableStateOf<Set<String>>(emptySet()) }
     var loading by remember { mutableStateOf(true) }
@@ -122,6 +127,8 @@ fun LibraryScreen(embedded: Boolean = false, onClose: (() -> Unit)? = null) {
         scope.launch {
             val res = runCatchingCancellable { Api.get("/api/item?id=${it.itemId}") }.getOrNull()
             val full = res?.takeIf { r -> r.str("error").isEmpty() && r.str("id").isNotBlank() }?.toShopItem()
+            // 先拿到详情再收起弹窗并打开详情浮层，避免弹窗关闭导致当前协程被取消
+            onBeforeOpenDetail?.invoke()
             if (full != null) {
                 openShopDetail(full, cache = full.preview.isNotBlank() || full.description.isNotBlank())
             } else {

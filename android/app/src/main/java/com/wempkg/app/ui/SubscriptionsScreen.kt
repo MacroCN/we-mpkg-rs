@@ -6,13 +6,13 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -273,6 +273,14 @@ fun SubscriptionsScreen() {
                                 onToggleSelect = {
                                     selected = if (item.id in selected) selected - item.id else selected + item.id
                                 },
+                                onLongPress = {
+                                    if (!selecting) {
+                                        selecting = true
+                                        selected = setOf(item.id)
+                                    } else {
+                                        selected = if (item.id in selected) selected - item.id else selected + item.id
+                                    }
+                                },
                                 onOpen = { openShopDetail(item, cache = false) },
                                 onDownload = { downloadOne(item) },
                                 onRemove = { removeOne(item) },
@@ -321,6 +329,7 @@ fun SubscriptionsScreen() {
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun SubscriptionCard(
     item: ShopItem,
@@ -328,16 +337,21 @@ private fun SubscriptionCard(
     selecting: Boolean,
     selected: Boolean,
     onToggleSelect: () -> Unit,
+    onLongPress: () -> Unit,
     onOpen: () -> Unit,
     onDownload: () -> Unit,
     onRemove: () -> Unit,
 ) {
-    // 缩略图高度跟随卡片内容高度拉满；下载/取消订阅都放在右侧
+    // 卡片固定高度保证列表整齐；缩略图跟随卡片高度；长按卡片进入批量选择
     Row(
         Modifier
             .fillMaxWidth()
-            .height(IntrinsicSize.Min)
+            .height(112.dp)
             .miuixCard(20.dp)
+            .combinedClickable(
+                onClick = { if (selecting) onToggleSelect() else onOpen() },
+                onLongClick = { if (selecting) onToggleSelect() else onLongPress() },
+            )
             .padding(10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -346,8 +360,7 @@ private fun SubscriptionCard(
                 .width(156.dp)
                 .fillMaxHeight()
                 .clip(RoundedCornerShape(12.dp))
-                .background(Glass.chipSolid)
-                .clickable { if (selecting) onToggleSelect() else onOpen() },
+                .background(Glass.chipSolid),
         ) {
             AsyncImage(
                 model = item.preview,
@@ -374,7 +387,7 @@ private fun SubscriptionCard(
             Modifier.weight(1f).fillMaxHeight(),
             verticalArrangement = Arrangement.SpaceBetween,
         ) {
-            Column(Modifier.fillMaxWidth().clickable { if (selecting) onToggleSelect() else onOpen() }) {
+            Column(Modifier.fillMaxWidth()) {
                 Text(
                     item.title,
                     color = Glass.Ink,
@@ -396,14 +409,12 @@ private fun SubscriptionCard(
                 )
             }
             if (!selecting) {
-                Spacer(Modifier.height(8.dp))
                 Row(
                     Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.End,
                 ) {
                     GlassButton(t("下载", "Download"), primary = true, compact = true) { onDownload() }
-                    Spacer(Modifier.width(6.dp))
+                    Spacer(Modifier.weight(1f))
                     GlassButton(t("取消订阅", "Unsubscribe"), danger = true, compact = true, enabled = !removing) { onRemove() }
                 }
             }

@@ -1,8 +1,10 @@
 package com.wempkg.app.ui
 
 import android.widget.Toast
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -16,6 +18,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
@@ -74,6 +77,9 @@ fun JobsScreen() {
     var nearRecv by remember { mutableStateOf<JSONObject?>(null) }
     var dismissedRecvId by remember { mutableStateOf("") }
     var libraryOpen by remember { mutableStateOf(false) }
+    var selecting by remember { mutableStateOf(false) }
+    var selected by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var batchBusy by remember { mutableStateOf(false) }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val gridState = rememberLazyGridState()
@@ -140,6 +146,18 @@ fun JobsScreen() {
         }
     }
 
+    fun toggleJob(id: String) {
+        selected = if (id in selected) selected - id else selected + id
+    }
+    fun enterSelect(id: String) {
+        if (!selecting) {
+            selecting = true
+            selected = setOf(id)
+        } else {
+            toggleJob(id)
+        }
+    }
+    Box(Modifier.fillMaxSize()) {
     Column(Modifier.fillMaxSize()) {
         val running = jobs.count { it.state == "downloading" || it.state == "packing" }
         val queued = jobs.count { it.state == "queued" }
@@ -153,39 +171,46 @@ fun JobsScreen() {
                 "Download ${jobs.count { !it.convertOnly }} · Convert ${jobs.count { it.convertOnly }} · $running running · $queued queued") +
                 if (nearCount > 0) t(" · 附近传输 $nearCount", " · nearby $nearCount") else "",
         ) {
-            GlassButton(t("下载库","Downloads"), compact = true) { libraryOpen = true }
-            Spacer(Modifier.width(6.dp))
-            if (running + queued > 0) {
-                GlassButton(t("全部暂停","Pause all"), compact = true) {
-                    scope.launch {
-                        val targets = jobs.filter { it.state == "downloading" }
-                        if (targets.isEmpty()) {
-                            Toast.makeText(
-                                context,
-                                t("排队中或转换中的任务暂不支持暂停", "Queued or converting jobs can't be paused"),
-                                Toast.LENGTH_SHORT,
-                            ).show()
-                        } else {
-                            var firstErr: Throwable? = null
-                            for (j in targets) {
-                                runCatchingCancellable { Api.postOk("/api/jobs/${j.id}/pause") }
-                                    .onFailure { if (firstErr == null) firstErr = it }
+            if (selecting) {
+                GlassButton(t("完成", "Done"), compact = true, enabled = !batchBusy) {
+                    selected = emptySet()
+                    selecting = false
+                }
+            } else {
+                GlassButton(t("下载库","Downloads"), compact = true) { libraryOpen = true }
+                Spacer(Modifier.width(6.dp))
+                if (running + queued > 0) {
+                    GlassButton(t("全部暂停","Pause all"), compact = true) {
+                        scope.launch {
+                            val targets = jobs.filter { it.state == "downloading" }
+                            if (targets.isEmpty()) {
+                                Toast.makeText(
+                                    context,
+                                    t("排队中或转换中的任务暂不支持暂停", "Queued or converting jobs can't be paused"),
+                                    Toast.LENGTH_SHORT,
+                                ).show()
+                            } else {
+                                var firstErr: Throwable? = null
+                                for (j in targets) {
+                                    runCatchingCancellable { Api.postOk("/api/jobs/${j.id}/pause") }
+                                        .onFailure { if (firstErr == null) firstErr = it }
+                                }
+                                if (firstErr != null) toastFailure(firstErr)
                             }
-                            if (firstErr != null) toastFailure(firstErr)
                         }
                     }
+                    Spacer(Modifier.width(6.dp))
                 }
-                Spacer(Modifier.width(6.dp))
-            }
-            GlassButton(t("清空","Clear"), compact = true) {
-                scope.launch {
-                    var firstErr: Throwable? = null
-                    for (j in jobs.filter { it.state == "done" || it.state == "failed" || it.state == "cancelled" }) {
-                        runCatchingCancellable { Api.postOk("/api/jobs/${j.id}/forget") }
-                            .onFailure { if (firstErr == null) firstErr = it }
+                GlassButton(t("清空","Clear"), compact = true) {
+                    scope.launch {
+                        var firstErr: Throwable? = null
+                        for (j in jobs.filter { it.state == "done" || it.state == "failed" || it.state == "cancelled" }) {
+                            runCatchingCancellable { Api.postOk("/api/jobs/${j.id}/forget") }
+                                .onFailure { if (firstErr == null) firstErr = it }
+                        }
+                        if (firstErr != null) toastFailure(firstErr)
+                        GlassBridge.libraryRefreshTick++
                     }
-                    if (firstErr != null) toastFailure(firstErr)
-                    GlassBridge.libraryRefreshTick++
                 }
             }
         }
@@ -266,9 +291,17 @@ fun JobsScreen() {
                                 )
                             }
                             items(downloadJobs, key = { it.id }) { job ->
-                                JobEntry(job, job.id in expanded) {
-                                    expanded = if (job.id in expanded) expanded - job.id else expanded + job.id
-                                }
+                                JobEntry(
+                                    job = job,
+                                    expanded = job.id in expanded,
+                                    selecting = selecting,
+                                    selected = job.id in selected,
+                                    onToggle = {
+                                        expanded = if (job.id in expanded) expanded - job.id else expanded + job.id
+                                    },
+                                    onToggleSelect = { toggleJob(job.id) },
+                                    onLongPress = { enterSelect(job.id) },
+                                )
                             }
                             if (downloadJobs.isEmpty() && hasNear) {
                                 item(key = "queue-download-empty", span = { GridItemSpan(maxLineSpan) }) {
@@ -283,9 +316,17 @@ fun JobsScreen() {
                                 )
                             }
                             items(convertJobs, key = { it.id }) { job ->
-                                JobEntry(job, job.id in expanded) {
-                                    expanded = if (job.id in expanded) expanded - job.id else expanded + job.id
-                                }
+                                JobEntry(
+                                    job = job,
+                                    expanded = job.id in expanded,
+                                    selecting = selecting,
+                                    selected = job.id in selected,
+                                    onToggle = {
+                                        expanded = if (job.id in expanded) expanded - job.id else expanded + job.id
+                                    },
+                                    onToggleSelect = { toggleJob(job.id) },
+                                    onLongPress = { enterSelect(job.id) },
+                                )
                             }
                             if (convertJobs.isEmpty()) {
                                 item(key = "queue-convert-empty", span = { GridItemSpan(maxLineSpan) }) {
@@ -297,6 +338,78 @@ fun JobsScreen() {
                 }
             }
         }
+    }
+    if (selecting && jobs.isNotEmpty()) {
+        val selectedJobs = jobs.filter { it.id in selected }
+        Box(
+            Modifier
+                .fillMaxSize()
+                .padding(start = 16.dp, end = 16.dp, bottom = if (GlassBridge.navVisible) 92.dp else 14.dp),
+            contentAlignment = Alignment.BottomCenter,
+        ) {
+            Row(
+                Modifier.fillMaxWidth().miuixCard(20.dp).padding(10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    t("已选 ${selectedJobs.size} 项", "${selectedJobs.size} selected"),
+                    color = Glass.InkDim, fontSize = 12.sp, fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.weight(1f), maxLines = 1,
+                )
+                GlassButton(
+                    if (selectedJobs.size == jobs.size) t("取消全选", "Clear") else t("全选", "All"),
+                    compact = true,
+                    enabled = !batchBusy,
+                ) {
+                    selected = if (selectedJobs.size == jobs.size) emptySet() else jobs.map { it.id }.toSet()
+                }
+                GlassButton(
+                    t("取消", "Cancel"),
+                    compact = true,
+                    enabled = !batchBusy && selectedJobs.any { it.state != "done" && it.state != "failed" && it.state != "cancelled" },
+                ) {
+                    val targets = selectedJobs.filter { it.state != "done" && it.state != "failed" && it.state != "cancelled" }
+                    if (targets.isNotEmpty()) {
+                        batchBusy = true
+                        scope.launch {
+                            var firstErr: Throwable? = null
+                            for (j in targets) {
+                                runCatchingCancellable { Api.postOk("/api/jobs/${j.id}/cancel") }
+                                    .onFailure { if (firstErr == null) firstErr = it }
+                            }
+                            batchBusy = false
+                            if (firstErr != null) toastFailure(firstErr)
+                            selected = emptySet()
+                            selecting = false
+                        }
+                    }
+                }
+                GlassButton(
+                    t("移除", "Remove"),
+                    danger = true,
+                    compact = true,
+                    enabled = !batchBusy && selectedJobs.isNotEmpty(),
+                ) {
+                    if (selectedJobs.isNotEmpty()) {
+                        batchBusy = true
+                        scope.launch {
+                            var firstErr: Throwable? = null
+                            for (j in selectedJobs) {
+                                runCatchingCancellable { Api.postOk("/api/jobs/${j.id}/forget") }
+                                    .onFailure { if (firstErr == null) firstErr = it }
+                            }
+                            GlassBridge.libraryRefreshTick++
+                            batchBusy = false
+                            if (firstErr != null) toastFailure(firstErr)
+                            selected = emptySet()
+                            selecting = false
+                        }
+                    }
+                }
+            }
+        }
+    }
     }
 
     if (libraryOpen) {
@@ -316,7 +429,11 @@ fun JobsScreen() {
                         .clip(RoundedCornerShape(24.dp))
                         .background(Glass.cardHigh),
                 ) {
-                    LibraryScreen(embedded = true, onClose = { libraryOpen = false })
+                    LibraryScreen(
+                        embedded = true,
+                        onClose = { libraryOpen = false },
+                        onBeforeOpenDetail = { libraryOpen = false },
+                    )
                 }
             }
         }
@@ -332,7 +449,15 @@ private fun QueueHeader(title: String, subtitle: String) {
 }
 
 @Composable
-private fun JobEntry(job: Job, expanded: Boolean, onToggle: () -> Unit) {
+private fun JobEntry(
+    job: Job,
+    expanded: Boolean,
+    selecting: Boolean,
+    selected: Boolean,
+    onToggle: () -> Unit,
+    onToggleSelect: () -> Unit,
+    onLongPress: () -> Unit,
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     fun toastFailure(e: Throwable?) {
@@ -341,8 +466,12 @@ private fun JobEntry(job: Job, expanded: Boolean, onToggle: () -> Unit) {
     JobCard(
         job = job,
         expanded = expanded,
+        selecting = selecting,
+        selected = selected,
         onShare = { name -> GlassBridge.openNearSend(listOf(name)) },
         onToggle = onToggle,
+        onToggleSelect = onToggleSelect,
+        onLongPress = onLongPress,
         onOpenDetail = {
             if (job.itemId.isBlank()) {
                 val msg = if (job.local) {
@@ -387,25 +516,54 @@ private fun JobEntry(job: Job, expanded: Boolean, onToggle: () -> Unit) {
     )
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun JobCard(
     job: Job,
     expanded: Boolean,
+    selecting: Boolean,
+    selected: Boolean,
     onShare: (String) -> Unit,
     onToggle: () -> Unit,
+    onToggleSelect: () -> Unit,
+    onLongPress: () -> Unit,
     onOpenDetail: () -> Unit,
     onAction: (String) -> Unit,
     onOpen: (String, String) -> Unit,
 ) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
-    Column(Modifier.fillMaxWidth().miuixCard(20.dp).padding(12.dp)) {
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .miuixCard(20.dp)
+            .combinedClickable(
+                onClick = { if (selecting) onToggleSelect() },
+                onLongClick = { if (selecting) onToggleSelect() else onLongPress() },
+            )
+            .padding(12.dp),
+    ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
+            if (selecting) {
+                Box(
+                    Modifier
+                        .size(22.dp)
+                        .clip(RoundedCornerShape(7.dp))
+                        .background(if (selected) Glass.Blue else Glass.chipSolid),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (selected) Text("✓", color = Glass.OnAccent, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                }
+                Spacer(Modifier.width(8.dp))
+            }
             Column(
                 Modifier
                     .weight(1f)
                     .clip(RoundedCornerShape(10.dp))
-                    .clickable(onClick = onOpenDetail),
+                    .combinedClickable(
+                        onClick = { if (selecting) onToggleSelect() else onOpenDetail() },
+                        onLongClick = { if (selecting) onToggleSelect() else onLongPress() },
+                    ),
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
@@ -442,7 +600,7 @@ private fun JobCard(
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier
                                 .clip(RoundedCornerShape(6.dp))
-                                .clickable {
+                                .clickable(enabled = !selecting) {
                                     clipboard.setText(AnnotatedString(job.itemId))
                                     Toast.makeText(context, t("已复制 ID","ID copied"), Toast.LENGTH_SHORT).show()
                                 }
@@ -493,6 +651,7 @@ private fun JobCard(
             }
         }
 
+        if (!selecting) {
         when (job.state) {
             "done" -> {
                 Spacer(Modifier.height(6.dp))
@@ -546,8 +705,9 @@ private fun JobCard(
                 }
             }
         }
+        }
 
-        if (expanded) {
+        if (expanded && !selecting) {
             Spacer(Modifier.height(10.dp))
             val logScroll = rememberScrollState()
             Row(

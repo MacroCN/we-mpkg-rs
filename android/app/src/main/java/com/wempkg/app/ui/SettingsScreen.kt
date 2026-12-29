@@ -14,8 +14,6 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -48,6 +46,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
@@ -55,6 +54,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.DpOffset
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
@@ -79,7 +79,7 @@ private data class CdnNodeRow(
 )
 
 /** 设置：5 张分组卡；纯选项用行内下拉，只有复杂表单才进 Material3 底部面板 */
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsScreen(
     themeMode: String = "auto",
@@ -399,9 +399,10 @@ fun SettingsScreen(
         }
         BoxWithConstraints(Modifier.fillMaxSize()) {
             val twoCol = maxWidth >= 600.dp
-            val cardWidth = if (twoCol) (maxWidth - 32.dp - 12.dp) / 2 else maxWidth - 32.dp
-            FlowRow(
-                Modifier
+            // 双栏用两列独立堆叠（瀑布流），避免按行对齐时短卡片下方留下大片空白
+            SettingsCardGrid(
+                twoCol = twoCol,
+                modifier = Modifier
                     .fillMaxSize()
                     .verticalScroll(pageScroll)
                     // 底栏是 overlay，会盖住最后一张卡：留够它的高度，别让最后一行被吞掉
@@ -411,18 +412,15 @@ fun SettingsScreen(
                         top = 4.dp,
                         bottom = if (GlassBridge.navVisible) 180.dp else 28.dp,
                     ),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-                maxItemsInEachRow = if (twoCol) 2 else 1,
             ) {
-            SettingsCard(t("账号与连接","Account & connection"), Modifier.width(cardWidth)) {
+            SettingsCard(t("账号与连接","Account & connection")) {
                 SettingRow(
                     t("Steam 账号","Steam account"),
                     if (loggedIn) accountName else t("未登录","Signed out"),
                 ) { activeSheet = "account" }
             }
 
-            SettingsCard(t("存储与网络","Storage & network"), Modifier.width(cardWidth)) {
+            SettingsCard(t("存储与网络","Storage & network")) {
                 SettingRow(
                     t("输出目录","Output folder"),
                     d.str("outputDir").ifEmpty { t("未设置","Not set") },
@@ -444,7 +442,7 @@ fun SettingsScreen(
                 SettingRow(t("下载节点","Download nodes"), cdnSummary) { activeSheet = "cdn" }
             }
 
-            SettingsCard(t("外观","Appearance"), Modifier.width(cardWidth)) {
+            SettingsCard(t("外观","Appearance")) {
                 SettingSelectRow(
                     label = t("主题","Theme"),
                     value = themeSummary,
@@ -511,14 +509,14 @@ fun SettingsScreen(
                 }
             }
 
-            SettingsCard(t("隐私","Privacy"), Modifier.width(cardWidth)) {
+            SettingsCard(t("隐私","Privacy")) {
                 SettingRow(
                     t("保存搜索与浏览历史","Save search & view history"),
                     if (saveHistory) t("开启","On") else t("关闭","Off"),
                 ) { activeSheet = "history" }
             }
 
-            SettingsCard(t("更新","Updates"), Modifier.width(cardWidth)) {
+            SettingsCard(t("更新","Updates")) {
                 SettingRow(
                     t("当前版本","Current version"),
                     com.wempkg.app.BuildConfig.VERSION_NAME,
@@ -701,7 +699,7 @@ fun SettingsScreen(
                 }
             }
 
-            SettingsCard(t("诊断与维护","Diagnostics & maintenance"), Modifier.width(cardWidth)) {
+            SettingsCard(t("诊断与维护","Diagnostics & maintenance")) {
                 // 总开关放一级：不用点进去就知道「现在到底在不在记」，细节全收进二级。
                 // 「深度诊断」下沉到二级的日志面板，避免一级并列两个像日志开关的东西。
                 SettingToggleRow(
@@ -1714,6 +1712,51 @@ fun SettingsScreen(
                 TextButton(onClick = { confirmDiagExport = false }) { Text(t("取消","Cancel"), color = Glass.InkDim) }
             },
         )
+    }
+}
+
+/** 双栏时按左右两列各自累计高度，把下一张卡片放到较矮的一列，消除按行对齐产生的空白 */
+@Composable
+private fun SettingsCardGrid(
+    twoCol: Boolean,
+    modifier: Modifier = Modifier,
+    content: @Composable () -> Unit,
+) {
+    Layout(content = content, modifier = modifier) { measurables, constraints ->
+        val gap = 12.dp.roundToPx()
+        val fullW = constraints.maxWidth
+        val cardW = if (twoCol) ((fullW - gap).coerceAtLeast(0)) / 2 else fullW
+        val childConstraints = Constraints(minWidth = cardW, maxWidth = cardW)
+        val placeables = measurables.map { it.measure(childConstraints) }
+        if (!twoCol) {
+            var y = 0
+            val positions = placeables.map { p ->
+                val top = y
+                y += p.height + gap
+                top
+            }
+            layout(fullW, (y - gap).coerceAtLeast(0)) {
+                placeables.forEachIndexed { i, p -> p.placeRelative(0, positions[i]) }
+            }
+        } else {
+            var yLeft = 0
+            var yRight = 0
+            val positions = ArrayList<Pair<Int, Int>>(placeables.size)
+            for (p in placeables) {
+                if (yLeft <= yRight) {
+                    positions.add(0 to yLeft)
+                    yLeft += p.height + gap
+                } else {
+                    positions.add(cardW + gap to yRight)
+                    yRight += p.height + gap
+                }
+            }
+            layout(fullW, (maxOf(yLeft, yRight) - gap).coerceAtLeast(0)) {
+                placeables.forEachIndexed { i, p ->
+                    p.placeRelative(positions[i].first, positions[i].second)
+                }
+            }
+        }
     }
 }
 
