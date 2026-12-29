@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -61,6 +62,9 @@ fun SubscriptionsScreen() {
     var syncBusy by remember { mutableStateOf(false) }
     var exportBusy by remember { mutableStateOf(false) }
     var removing by remember { mutableStateOf<String?>(null) }
+    var selecting by remember { mutableStateOf(false) }
+    var selected by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var batchBusy by remember { mutableStateOf(false) }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val gridState = rememberLazyGridState()
@@ -76,6 +80,8 @@ fun SubscriptionsScreen() {
             items = if (arr == null) emptyList() else (0 until arr.length()).mapNotNull { i ->
                 arr.optJSONObject(i)?.takeIf { it.str("id").isNotBlank() }?.toShopItem()
             }
+            val alive = items.map { it.id }.toSet()
+            selected = selected.filter { it in alive }.toSet()
             error = null
         } catch (c: CancellationException) {
             throw c
@@ -154,6 +160,35 @@ fun SubscriptionsScreen() {
         }
     }
 
+    fun removeSelected() {
+        if (selected.isEmpty() || batchBusy || removing != null) return
+        val ids = selected.toList()
+        batchBusy = true
+        scope.launch {
+            try {
+                val arr = org.json.JSONArray()
+                ids.forEach { arr.put(it) }
+                val r = Api.postOk("/api/subscriptions/remove", JSONObject().put("ids", arr))
+                val removed = r.optInt("removed", ids.size)
+                val gone = ids.toSet()
+                items = items.filter { it.id !in gone }
+                selected = emptySet()
+                selecting = false
+                Toast.makeText(
+                    context,
+                    t("已取消订阅 $removed 项", "Unsubscribed $removed item(s)"),
+                    Toast.LENGTH_SHORT,
+                ).show()
+            } catch (c: CancellationException) {
+                throw c
+            } catch (e: Exception) {
+                Toast.makeText(context, e.message ?: t("批量取消失败", "Batch unsubscribe failed"), Toast.LENGTH_SHORT).show()
+            } finally {
+                batchBusy = false
+            }
+        }
+    }
+
     fun downloadOne(item: ShopItem) {
         if (BrowseStore.needLogin) {
             Toast.makeText(context, t("先登录 Steam 再下载", "Sign in to Steam first"), Toast.LENGTH_SHORT).show()
@@ -180,15 +215,27 @@ fun SubscriptionsScreen() {
         }
     }
 
+    Box(Modifier.fillMaxSize()) {
     Column(Modifier.fillMaxSize()) {
         CollapsingTopBar(GlassBridge.topBarVisible) {
             GlassHeader(
                 t("订阅", "Subscriptions"),
                 t("共 ${items.size} 项 · 仅保存在本机", "${items.size} saved locally"),
             ) {
-                GlassButton(t("导入账号", "Import"), compact = true, enabled = !syncBusy) { syncAccount() }
-                Spacer(Modifier.width(6.dp))
-                GlassButton(t("导出 JSON", "Export JSON"), compact = true, enabled = !exportBusy && items.isNotEmpty()) { exportJson() }
+                if (!selecting) {
+                    GlassButton(t("导入账号", "Import"), compact = true, enabled = !syncBusy) { syncAccount() }
+                    Spacer(Modifier.width(6.dp))
+                    GlassButton(t("导出 JSON", "Export JSON"), compact = true, enabled = !exportBusy && items.isNotEmpty()) { exportJson() }
+                    Spacer(Modifier.width(6.dp))
+                }
+                GlassButton(
+                    if (selecting) t("完成", "Done") else t("批量", "Batch"),
+                    compact = true,
+                    enabled = !batchBusy,
+                ) {
+                    selecting = !selecting
+                    if (!selecting) selected = emptySet()
+                }
             }
         }
         Box(Modifier.weight(1f)) {
@@ -212,7 +259,7 @@ fun SubscriptionsScreen() {
                         state = gridState,
                         contentPadding = PaddingValues(
                             start = 16.dp, end = 16.dp, top = 4.dp,
-                            bottom = if (GlassBridge.navVisible) 96.dp else 16.dp,
+                            bottom = if (selecting) 156.dp else if (GlassBridge.navVisible) 96.dp else 16.dp,
                         ),
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -221,6 +268,11 @@ fun SubscriptionsScreen() {
                             SubscriptionCard(
                                 item = item,
                                 removing = removing == item.id,
+                                selecting = selecting,
+                                selected = item.id in selected,
+                                onToggleSelect = {
+                                    selected = if (item.id in selected) selected - item.id else selected + item.id
+                                },
                                 onOpen = { openShopDetail(item, cache = false) },
                                 onDownload = { downloadOne(item) },
                                 onRemove = { removeOne(item) },
@@ -231,12 +283,51 @@ fun SubscriptionsScreen() {
             }
         }
     }
+    // 批量选择操作条：悬浮在内容底部（导航栏上方）
+    if (selecting && items.isNotEmpty()) {
+        Box(
+            Modifier
+                .fillMaxSize()
+                .padding(start = 16.dp, end = 16.dp, bottom = if (GlassBridge.navVisible) 92.dp else 14.dp),
+            contentAlignment = Alignment.BottomCenter,
+        ) {
+            Row(
+                Modifier.fillMaxWidth().miuixCard(20.dp).padding(10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    t("已选 ${selected.size} 项", "${selected.size} selected"),
+                    color = Glass.InkDim, fontSize = 12.sp, fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.weight(1f),
+                    maxLines = 1,
+                )
+                GlassButton(
+                    if (selected.size == items.size) t("取消全选", "Clear") else t("全选", "All"),
+                    compact = true,
+                    enabled = !batchBusy,
+                ) {
+                    selected = if (selected.size == items.size) emptySet() else items.map { it.id }.toSet()
+                }
+                GlassButton(
+                    t("取消订阅", "Unsubscribe"),
+                    danger = true,
+                    compact = true,
+                    enabled = selected.isNotEmpty() && !batchBusy,
+                ) { removeSelected() }
+            }
+        }
+    }
+    }
 }
 
 @Composable
 private fun SubscriptionCard(
     item: ShopItem,
     removing: Boolean,
+    selecting: Boolean,
+    selected: Boolean,
+    onToggleSelect: () -> Unit,
     onOpen: () -> Unit,
     onDownload: () -> Unit,
     onRemove: () -> Unit,
@@ -256,7 +347,7 @@ private fun SubscriptionCard(
                 .fillMaxHeight()
                 .clip(RoundedCornerShape(12.dp))
                 .background(Glass.chipSolid)
-                .clickable(onClick = onOpen),
+                .clickable { if (selecting) onToggleSelect() else onOpen() },
         ) {
             AsyncImage(
                 model = item.preview,
@@ -264,13 +355,26 @@ private fun SubscriptionCard(
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize(),
             )
+            if (selecting) {
+                Box(
+                    Modifier
+                        .align(Alignment.TopStart)
+                        .padding(6.dp)
+                        .size(22.dp)
+                        .clip(RoundedCornerShape(7.dp))
+                        .background(if (selected) Glass.Blue else Glass.chipSolid),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (selected) Text("✓", color = Glass.OnAccent, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                }
+            }
         }
         Spacer(Modifier.width(10.dp))
         Column(
             Modifier.weight(1f).fillMaxHeight(),
             verticalArrangement = Arrangement.SpaceBetween,
         ) {
-            Column(Modifier.fillMaxWidth().clickable(onClick = onOpen)) {
+            Column(Modifier.fillMaxWidth().clickable { if (selecting) onToggleSelect() else onOpen() }) {
                 Text(
                     item.title,
                     color = Glass.Ink,
@@ -291,15 +395,17 @@ private fun SubscriptionCard(
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            Spacer(Modifier.height(8.dp))
-            Row(
-                Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.End,
-            ) {
-                GlassButton(t("下载", "Download"), primary = true, compact = true) { onDownload() }
-                Spacer(Modifier.width(6.dp))
-                GlassButton(t("取消订阅", "Unsubscribe"), danger = true, compact = true, enabled = !removing) { onRemove() }
+            if (!selecting) {
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.End,
+                ) {
+                    GlassButton(t("下载", "Download"), primary = true, compact = true) { onDownload() }
+                    Spacer(Modifier.width(6.dp))
+                    GlassButton(t("取消订阅", "Unsubscribe"), danger = true, compact = true, enabled = !removing) { onRemove() }
+                }
             }
         }
     }
