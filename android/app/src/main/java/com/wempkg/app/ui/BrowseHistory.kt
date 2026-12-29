@@ -16,6 +16,7 @@ data class ViewedHistoryItem(
     val preview: String,
     val author: String,
     val at: Long,
+    val creator: String = "",
 ) {
     fun toShopItem(): ShopItem = ShopItem(
         id = id,
@@ -26,6 +27,7 @@ data class ViewedHistoryItem(
         subscriptions = 0,
         fileSize = 0L,
         tags = emptyList(),
+        creator = creator,
     )
 }
 
@@ -87,6 +89,7 @@ object BrowseHistory {
                     preview = o.str("preview"),
                     author = o.str("author"),
                     at = o.optLong("at", 0L),
+                    creator = o.str("creator"),
                 )
             }.distinctBy { it.id }.take(MAX_VIEWED)
         }.getOrDefault(emptyList())
@@ -114,6 +117,7 @@ object BrowseHistory {
                 preview = item.preview,
                 author = item.author,
                 at = System.currentTimeMillis(),
+                creator = item.creator,
             ),
         )
         saveViewed(context, list.take(MAX_VIEWED))
@@ -146,6 +150,7 @@ object BrowseHistory {
                         .put("title", v.title)
                         .put("preview", v.preview)
                         .put("author", v.author)
+                        .put("creator", v.creator)
                         .put("at", v.at),
                 )
             }

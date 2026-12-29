@@ -2,6 +2,11 @@ package com.wempkg.app.ui
 
 import com.wempkg.app.KeepAliveService
 import com.wempkg.app.Logx
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -207,6 +212,29 @@ fun SettingsScreen(
     var cacheBytes by remember { mutableStateOf(0L) }
     var cacheCount by remember { mutableStateOf(0) }
     var cacheBusy by remember { mutableStateOf(false) }
+    // 存储清理（缓存/旧成品/重复成品）与播放缓存统一到「清理缓存」入口
+    var storageData by remember { mutableStateOf<JSONObject?>(null) }
+    var storageLoading by remember { mutableStateOf(false) }
+    var storageErr by remember { mutableStateOf<String?>(null) }
+    var storageBusy by remember { mutableStateOf(false) }
+    var storageMsg by remember { mutableStateOf<String?>(null) }
+    var storageMsgErr by remember { mutableStateOf(false) }
+    var confirmCleanTarget by remember { mutableStateOf<String?>(null) }
+    val pageScroll = rememberScrollState()
+    TopBarScrollHider(pageScroll)
+    LaunchedEffect(GlassBridge.scrollTopTick) { runCatching { pageScroll.animateScrollTo(0) } }
+
+    suspend fun loadStorageData() {
+        storageLoading = true
+        storageErr = null
+        try {
+            val r = runCatching { Api.get("/api/storage") }.getOrNull() ?: return
+            val err = r.str("error")
+            if (err.isNotEmpty()) storageErr = err else storageData = r
+        } finally {
+            storageLoading = false
+        }
+    }
 
     suspend fun loadCache() {
         cacheLoad = true
@@ -308,7 +336,10 @@ fun SettingsScreen(
     }
 
     LaunchedEffect(settings?.str("outputDir")) {
-        if (settings != null) loadCache()
+        if (settings != null) {
+            loadCache()
+            loadStorageData()
+        }
     }
 
     val d = settings
@@ -333,6 +364,12 @@ fun SettingsScreen(
     } else {
         String.format("%.1f MB · %d 个视频", cacheBytes / 1048576.0, cacheCount)
     }
+    val cleanupSummary = if (cacheLoad || storageLoading) {
+        t("读取中…","Loading…")
+    } else {
+        val other = storageData?.optLong("cacheBytes", 0L) ?: 0L
+        t("播放缓存 ${formatBytes(cacheBytes)} · 其他缓存 ${formatBytes(other)}", "Play ${formatBytes(cacheBytes)} · Other ${formatBytes(other)}")
+    }
     val cdnOk = cdnServers.count { it.anyOk }
     val cdnSummary = if (cdnServers.isEmpty()) t("未测速","Not tested") else t("$cdnOk 个可用","$cdnOk available")
     val themeSummary = when (themeMode) {
@@ -347,7 +384,13 @@ fun SettingsScreen(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
     Column(Modifier.fillMaxSize()) {
-        GlassHeader(t("设置","Settings"), t("偏好设置","Preferences")) {}
+        AnimatedVisibility(
+            visible = GlassBridge.topBarVisible,
+            enter = fadeIn() + slideInVertically { -it },
+            exit = fadeOut() + slideOutVertically { -it },
+        ) {
+            GlassHeader(t("设置","Settings"), t("偏好设置","Preferences")) {}
+        }
         if (d == null) {
             GlassHint(loadError ?: t("读取中…","Loading…"), Modifier.padding(16.dp)) {
                 GlassButton(t("重试","Retry"), primary = true) {
@@ -359,7 +402,7 @@ fun SettingsScreen(
         Column(
             Modifier
                 .fillMaxSize()
-                .verticalScroll(rememberScrollState())
+                .verticalScroll(pageScroll)
                 // 底栏是 overlay，会盖住最后一张卡：留够它的高度，别让最后一行被吞掉
                 .padding(
                     start = 16.dp,
@@ -382,7 +425,13 @@ fun SettingsScreen(
                     d.str("outputDir").ifEmpty { t("未设置","Not set") },
                 ) { activeSheet = "output" }
                 SettingsRowDivider()
-                SettingRow(t("播放缓存","Play cache"), cacheSummary) { activeSheet = "cache" }
+                SettingRow(t("清理缓存","Clear cache"), cleanupSummary) {
+                    activeSheet = "cleanup"
+                    scope.launch {
+                        loadCache()
+                        loadStorageData()
+                    }
+                }
                 SettingsRowDivider()
                 SettingRow(
                     t("网络代理","Proxy"),
@@ -697,6 +746,71 @@ fun SettingsScreen(
         }
     }
 
+    confirmCleanTarget?.let { target ->
+        val label = when (target) {
+            "cache" -> t("清理其他缓存", "Clear other cache")
+            "old" -> t("清理旧成品", "Delete old outputs")
+            else -> t("删除重复成品", "Delete duplicate outputs")
+        }
+        AlertDialog(
+            onDismissRequest = { if (!storageBusy) confirmCleanTarget = null },
+            containerColor = Glass.cardHigh,
+            title = { Text(t("$label？", "$label?"), color = Glass.Ink) },
+            text = {
+                Text(
+                    when (target) {
+                        "cache" -> t("将清理打包临时文件、续转计划、清单等缓存，不影响下载库与成品。","Clears packing temp files, resume plans, manifests and similar caches. Library and outputs are kept.")
+                        "old" -> t("将删除超过设定天数的旧成品文件，无法恢复。","Deletes old output files older than the configured days.")
+                        else -> t("每组重复成品仅保留最新文件，其余将被永久删除。","Keeps the newest file in each duplicate group and deletes the rest.")
+                    },
+                    color = Glass.InkDim,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = !storageBusy,
+                    onClick = {
+                        confirmCleanTarget = null
+                        if (storageBusy) return@TextButton
+                        storageBusy = true
+                        storageMsg = null
+                        storageMsgErr = false
+                        scope.launch {
+                            try {
+                                val body = JSONObject().put("targets", org.json.JSONArray().put(target))
+                                storageData?.let { if (target == "old") body.put("olderThanDays", it.optInt("olderThanDays", 30)) }
+                                val r = Api.post("/api/storage/clean", body).requireOk()
+                                val freed = r.optLong("bytesFreed", 0L)
+                                val head = when (target) {
+                                    "cache" -> t("已清理缓存", "Cache cleared")
+                                    "old" -> t("已删除 ${r.objOf("old")?.arrOf("deleted")?.length() ?: 0} 个旧成品", "Deleted ${r.objOf("old")?.arrOf("deleted")?.length() ?: 0} old file(s)")
+                                    else -> {
+                                        val n = r.objOf("duplicates")?.arrOf("deleted")?.length() ?: 0
+                                        t("已删除 $n 个重复成品", "Removed $n duplicate output(s)")
+                                    }
+                                }
+                                storageMsg = head + if (freed > 0) t("，释放 ${formatBytes(freed)}", " · freed ${formatBytes(freed)}") else ""
+                                storageMsgErr = false
+                                GlassBridge.libraryRefreshTick++
+                            } catch (c: kotlinx.coroutines.CancellationException) {
+                                throw c
+                            } catch (e: Exception) {
+                                storageMsg = "✘ " + (e.message ?: t("清理失败", "Cleanup failed"))
+                                storageMsgErr = true
+                            } finally {
+                                storageBusy = false
+                            }
+                            loadStorageData()
+                        }
+                    },
+                ) { Text(if (storageBusy) t("清理中…", "Cleaning…") else t("确认", "Confirm"), color = Glass.Danger) }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmCleanTarget = null }) { Text(t("取消", "Cancel"), color = Glass.InkDim) }
+            },
+        )
+    }
+
     activeSheet?.let { sheet ->
         ModalBottomSheet(
             onDismissRequest = { activeSheet = null },
@@ -961,40 +1075,134 @@ fun SettingsScreen(
                         SheetFooter { activeSheet = null }
                     }
 
-                    "cache" -> {
-                        SheetTitle(t("播放缓存","Play cache"))
-                        InfoRow(t("已占用","Used"), cacheSummary)
+                    "cleanup" -> {
+                        SheetTitle(t("清理缓存","Clear cache"))
                         Text(
-                            t("预览壁纸时加载的视频会完整缓存在输出目录的 play 下，方便下次秒开；清掉不影响已打包的 mpkg。","Videos loaded while previewing wallpapers are cached under play/ in the output folder for instant replay. Clearing does not touch packed mpkg files."),
+                            t("分项清理播放缓存、打包/导入等缓存、旧成品与重复成品；播放缓存清掉不影响已打包的 mpkg。","Clear play cache, packing/import caches, old outputs and duplicate outputs separately. Clearing play cache does not touch packed mpkg files."),
                             color = Glass.InkFaint,
                             fontSize = 11.sp,
-                            modifier = Modifier.padding(top = 4.dp),
+                            modifier = Modifier.padding(bottom = 8.dp),
                         )
-                        Spacer(Modifier.height(12.dp))
-                        GlassButton(t("刷新","Refresh"), modifier = Modifier.fillMaxWidth(), enabled = !cacheBusy) {
+                        // 1) 播放缓存
+                        Text(t("播放缓存","Play cache"), color = Glass.Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        InfoRow(t("已占用","Used"), cacheSummary)
+                        Spacer(Modifier.height(6.dp))
+                        GlassButton(
+                            t("清理播放缓存","Clear play cache"),
+                            modifier = Modifier.fillMaxWidth(),
+                            primary = true,
+                            enabled = !cacheBusy && !storageBusy && cacheCount > 0,
+                        ) {
                             cacheBusy = true
-                            scope.launch {
-                                try { loadCache() } finally { cacheBusy = false }
-                            }
-                        }
-                        Spacer(Modifier.height(8.dp))
-                        GlassButton(t("清理全部","Clear all"), modifier = Modifier.fillMaxWidth(), enabled = !cacheBusy && cacheCount > 0) {
-                            cacheBusy = true
+                            cacheMsg = null
                             scope.launch {
                                 try {
                                     runCatching { Api.postOk("/api/play/cache", JSONObject().put("all", true)) }
                                         .onSuccess { cacheMsg = t("✔ 播放缓存已清空","✔ Play cache cleared") }
                                         .onFailure { cacheMsg = "✘ " + it.message }
                                     loadCache()
+                                    loadStorageData()
                                 } finally {
                                     cacheBusy = false
                                 }
                             }
                         }
                         cacheMsg?.let {
-                            Spacer(Modifier.height(8.dp))
+                            Spacer(Modifier.height(6.dp))
                             Text(it, color = if (it.startsWith("✘")) Glass.Danger else Glass.InkDim, fontSize = 11.sp)
                         }
+
+                        Spacer(Modifier.height(14.dp))
+                        // 2) 其它缓存（打包临时文件、续转计划、清单等）
+                        Text(t("其他缓存","Other cache"), color = Glass.Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        val sd = storageData
+                        if (storageLoading && sd == null) {
+                            Text(t("正在统计缓存与成品…","Counting cache and outputs…"), color = Glass.InkDim, fontSize = 12.sp)
+                        }
+                        storageErr?.let {
+                            Text("✘ $it", color = Glass.Danger, fontSize = 12.sp)
+                        }
+                        if (sd != null) {
+                            val cacheBytesAll = sd.optLong("cacheBytes", 0L)
+                            val cacheItems = parseJsonObjects(sd.arrOf("cacheItems"))
+                            InfoRow(t("合计","Total"), formatBytes(cacheBytesAll))
+                            cacheItems.forEach { item ->
+                                val n = item.optInt("count", 0)
+                                InfoRow(
+                                    cleanupGroupLabel(item.str("key"), item.str("label")),
+                                    formatBytes(item.optLong("bytes", 0L)) + if (n > 1) t(" · $n 项", " · $n") else "",
+                                )
+                            }
+                            if (cacheItems.isEmpty()) {
+                                Text(t("没有可清理的缓存","No cache to clear"), color = Glass.InkFaint, fontSize = 11.sp, modifier = Modifier.padding(vertical = 4.dp))
+                            }
+                            Spacer(Modifier.height(6.dp))
+                            GlassButton(
+                                t("清理其他缓存","Clear other cache") + if (cacheBytesAll > 0) t("（${formatBytes(cacheBytesAll)}）"," (${formatBytes(cacheBytesAll)})") else "",
+                                modifier = Modifier.fillMaxWidth(),
+                                enabled = !cacheBusy && !storageBusy && cacheBytesAll > 0,
+                            ) { confirmCleanTarget = "cache" }
+
+                            Spacer(Modifier.height(14.dp))
+                            // 3) 旧成品
+                            val oldDays = sd.optInt("olderThanDays", 30)
+                            val oldFiles = sd.arrOf("oldFiles")
+                            val oldCount = oldFiles?.length() ?: 0
+                            val oldBytes = sd.optLong("oldBytes", 0L)
+                            Text(t("旧成品","Old outputs"), color = Glass.Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                            InfoRow(t("${oldDays} 天前","Older than $oldDays days"), t("$oldCount 个 · ${formatBytes(oldBytes)}", "$oldCount files · ${formatBytes(oldBytes)}"))
+                            Spacer(Modifier.height(6.dp))
+                            GlassButton(
+                                t("清理旧成品","Delete old outputs"),
+                                modifier = Modifier.fillMaxWidth(),
+                                enabled = !cacheBusy && !storageBusy && oldCount > 0,
+                            ) { confirmCleanTarget = "old" }
+
+                            Spacer(Modifier.height(14.dp))
+                            // 4) 重复成品
+                            val dupGroups = sd.arrOf("duplicateGroups")
+                            val dupCount = dupGroups?.length() ?: 0
+                            val dupWasted = sd.optLong("duplicateWastedBytes", 0L)
+                            Text(t("重复成品","Duplicate outputs"), color = Glass.Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                            InfoRow(t("重复组","Duplicate groups"), t("$dupCount 组 · 可释放 ${formatBytes(dupWasted)}", "$dupCount groups · ${formatBytes(dupWasted)} reclaimable"))
+                            if (sd.optBoolean("duplicateScanIncomplete", false)) {
+                                Text(t("部分大文件或过多分组未参与哈希比对，结果可能不完整","Some large files or groups were skipped while hashing; results may be incomplete"), color = Glass.InkFaint, fontSize = 10.5.sp)
+                            }
+                            parseJsonObjects(dupGroups).take(5).forEach { g ->
+                                Column(Modifier.fillMaxWidth().padding(top = 6.dp)) {
+                                    Text(t("保留 ", "Keep ") + g.str("keep"), color = Glass.InkDim, fontSize = 10.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    parseJsonObjects(g.arrOf("duplicates")).forEach { dup ->
+                                        Text(t("删除 ", "Delete ") + dup.str("name"), color = Glass.InkFaint, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    }
+                                }
+                            }
+                            if (dupCount > 5) {
+                                Text(t("仅显示前 5 组","Showing first 5 groups"), color = Glass.InkFaint, fontSize = 10.sp, modifier = Modifier.padding(top = 2.dp))
+                            }
+                            Spacer(Modifier.height(6.dp))
+                            GlassButton(
+                                t("删除重复成品（每组保留最新）","Delete duplicates (keep newest)"),
+                                modifier = Modifier.fillMaxWidth(),
+                                enabled = !cacheBusy && !storageBusy && dupCount > 0,
+                            ) { confirmCleanTarget = "duplicates" }
+                        }
+
+                        if (cacheBusy || storageBusy) {
+                            Spacer(Modifier.height(10.dp))
+                            Text(t("正在清理，请稍候…", "Cleaning, please wait…"), color = Glass.Blue, fontSize = 11.5.sp)
+                        }
+                        storageMsg?.let {
+                            Spacer(Modifier.height(10.dp))
+                            Text(it, color = if (storageMsgErr) Glass.Danger else Glass.Ok, fontSize = 11.5.sp)
+                        }
+                        Spacer(Modifier.height(14.dp))
+                        GlassButton(t("刷新", "Refresh"), modifier = Modifier.fillMaxWidth(), enabled = !cacheBusy && !storageBusy && !storageLoading) {
+                            scope.launch {
+                                loadCache()
+                                loadStorageData()
+                            }
+                        }
+                        Spacer(Modifier.height(8.dp))
                         SheetFooter { activeSheet = null }
                     }
 
@@ -1693,6 +1901,20 @@ private fun SettingsRowDivider() {
 }
 
 @Composable
+private fun cleanupGroupLabel(key: String, fallback: String): String = when (key) {
+    "temp" -> t("打包临时文件", "Packing temp")
+    "local" -> t("本机导入任务缓存", "Local import tasks")
+    "plans" -> t("续转计划", "Resume plans")
+    "shader" -> t("着色器缓存", "Shader cache")
+    "preview" -> t("播放/预览缓存", "Play/preview cache")
+    "manifests" -> t("清单缓存", "Manifest cache")
+    "residue" -> t("成品目录临时残留", "Output temp residue")
+    "toolbox" -> t("工具箱提取/解包", "Toolbox extract/unpack")
+    "logs" -> t("日志", "Logs")
+    "other" -> t("其他缓存", "Other cache")
+    else -> fallback.ifBlank { t("其他缓存", "Other cache") }
+}
+
 private fun SheetTitle(text: String) {
     Text(text, color = Glass.Ink, fontSize = 18.sp, fontWeight = FontWeight.Bold)
     Spacer(Modifier.height(12.dp))

@@ -601,7 +601,7 @@ private fun SendToPairedPane(names: List<String>) {
                 ).show()
                 // 关闭弹窗并跳到任务页；发送会话在后台继续，关闭弹窗不会停止
                 GlassBridge.closeNear()
-                GlassBridge.requestedTab = 1
+                GlassBridge.requestedTab = 3
             } catch (c: CancellationException) {
                 throw c
             } catch (e: Exception) {

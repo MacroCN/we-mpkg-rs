@@ -360,6 +360,8 @@ fun GlassButton(
     /** 需要一眼看到的操作（例如清空日志）：直接把底色铺成实心危险色 */
     solidFill: Boolean = false,
     enabled: Boolean = true,
+    /** 紧凑尺寸：列表行内操作（删除/移除/重转等）使用，高度与字号更小 */
+    compact: Boolean = false,
     onClick: () -> Unit,
 ) {
     val shape = RoundedCornerShape(50)
@@ -385,8 +387,8 @@ fun GlassButton(
                 shape,
             )
             .clickable(enabled = enabled, onClick = onClick)
-            .height(36.dp)
-            .padding(horizontal = 16.dp),
+            .height(if (compact) 30.dp else 36.dp)
+            .padding(horizontal = if (compact) 11.dp else 16.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(
@@ -397,7 +399,7 @@ fun GlassButton(
                 danger -> Glass.Danger
                 else -> Glass.Ink
             },
-            fontSize = 13.sp,
+            fontSize = if (compact) 11.5.sp else 13.sp,
             fontWeight = FontWeight.SemiBold,
             maxLines = 1,
             softWrap = false,
@@ -510,15 +512,46 @@ fun NavGlyph(kind: Int, tint: Color, modifier: Modifier = Modifier) {
                 drawPath(path, tint, style = Stroke(width = sw, join = StrokeJoin.Round))
             }
             1 -> {
-                drawLine(tint, Offset(c.x, c.y - s * 0.30f), Offset(c.x, c.y + s * 0.12f), sw, StrokeCap.Round)
-                drawLine(tint, Offset(c.x - s * 0.17f, c.y - s * 0.02f), Offset(c.x, c.y + s * 0.15f), sw, StrokeCap.Round)
-                drawLine(tint, Offset(c.x + s * 0.17f, c.y - s * 0.02f), Offset(c.x, c.y + s * 0.15f), sw, StrokeCap.Round)
-                drawLine(tint, Offset(c.x - s * 0.24f, c.y + s * 0.30f), Offset(c.x + s * 0.24f, c.y + s * 0.30f), sw, StrokeCap.Round)
+                // 订阅：五角星
+                val outer = s * 0.34f
+                val inner = outer * 0.45f
+                val path = Path()
+                for (i in 0 until 10) {
+                    val a = (-Math.PI / 2 + i * Math.PI / 5).toFloat()
+                    val r = if (i % 2 == 0) outer else inner
+                    val x = c.x + r * cos(a)
+                    val y = c.y + r * sin(a)
+                    if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
+                }
+                path.close()
+                drawPath(path, tint, style = Stroke(width = sw, join = StrokeJoin.Round))
             }
             2 -> {
+                // 下载库：向下箭头 + 底座
+                drawLine(tint, Offset(c.x, c.y - s * 0.30f), Offset(c.x, c.y + s * 0.10f), sw, StrokeCap.Round)
+                drawLine(tint, Offset(c.x - s * 0.16f, c.y - s * 0.05f), Offset(c.x, c.y + s * 0.12f), sw, StrokeCap.Round)
+                drawLine(tint, Offset(c.x + s * 0.16f, c.y - s * 0.05f), Offset(c.x, c.y + s * 0.12f), sw, StrokeCap.Round)
+                drawLine(tint, Offset(c.x - s * 0.26f, c.y + s * 0.30f), Offset(c.x + s * 0.26f, c.y + s * 0.30f), sw, StrokeCap.Round)
+            }
+            3 -> {
+                // 任务：列表横线
                 for (i in -1..1) {
                     val y = c.y + i * s * 0.21f
                     drawLine(tint, Offset(c.x - s * 0.24f, y), Offset(c.x + s * 0.24f, y), sw, StrokeCap.Round)
+                }
+            }
+            4 -> {
+                // 成品：四宫格
+                val g = s * 0.11f
+                val off = s * 0.13f
+                for (dx in listOf(-off, off)) for (dy in listOf(-off, off)) {
+                    drawRoundRect(
+                        tint,
+                        topLeft = Offset(c.x + dx - g, c.y + dy - g),
+                        size = androidx.compose.ui.geometry.Size(g * 2, g * 2),
+                        cornerRadius = androidx.compose.ui.geometry.CornerRadius(g * 0.5f, g * 0.5f),
+                        style = Stroke(width = sw),
+                    )
                 }
             }
             else -> {
@@ -786,7 +819,9 @@ fun GlassNavBar(
                         Spacer(Modifier.height(3.dp))
                         Text(
                             label,
-                            fontSize = 10.5.sp,
+                            fontSize = if (items.size > 4) 9.5.sp else 10.5.sp,
+                            maxLines = 1,
+                            softWrap = false,
                             color = if (active) Glass.NavTextActive else Glass.NavTextInactive,
                             fontWeight = if (active) FontWeight.Bold else FontWeight.SemiBold,
                         )

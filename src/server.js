@@ -1123,6 +1123,98 @@ const server = http.createServer(async (req, res) => {
       const item = await workshop.getItemDetail(id, { strict: u.searchParams.get('strict') === '1' });
       return json(res, 200, item);
     }
+    // 作者主页与作品列表（只读）：steamId 必须 17 位数字
+    if (pn === '/api/author' && req.method === 'GET') {
+      let steamId;
+      try { steamId = workshop.assertSteamId(u.searchParams.get('id')); } catch (e) { return json(res, 400, { error: e.message }); }
+      try {
+        const data = await workshop.getAuthorPage(steamId, intParam(u, 'page', 1));
+        return json(res, 200, Object.assign({ ok: true }, data));
+      } catch (e) {
+        const status = e && e.statusCode ? e.statusCode : 502;
+        return json(res, status, { error: e && e.message ? e.message : '读取作者主页失败' });
+      }
+    }
+    // 详情页评论（只读翻页）：不提供发表/点赞/删除等写操作
+    if (pn === '/api/comments' && req.method === 'GET') {
+      let id, creator;
+      try { id = guard.assertItemId(u.searchParams.get('id')); } catch (e) { return json(res, 400, { error: e.message }); }
+      try { creator = workshop.assertSteamId(u.searchParams.get('creator')); } catch (e) { return json(res, 400, { error: '缺少作者 ID，暂时无法读取评论' }); }
+      const start = Math.max(0, Math.min(10_000, intParam(u, 'start', 0)));
+      const count = Math.max(1, Math.min(50, intParam(u, 'count', 20)));
+      try {
+        const data = await workshop.getComments(id, creator, start, count);
+        return json(res, 200, data);
+      } catch (e) {
+        const status = e && e.statusCode ? e.statusCode : 502;
+        return json(res, status, { error: e && e.message ? e.message : '读取评论失败' });
+      }
+    }
+    // 我的订阅（仅保存在本机，不上传账号）
+    if (pn === '/api/subscriptions' && req.method === 'GET') {
+      try {
+        const subs = require('./subs');
+        return json(res, 200, Object.assign({ ok: true }, subs.getStore()));
+      } catch (e) {
+        return json(res, 500, { error: `读取本地订阅失败：${e.message}` });
+      }
+    }
+    if (pn === '/api/subscriptions/sync' && req.method === 'POST') {
+      let body = {};
+      try { body = await readJsonBody(req); } catch (e) { return json(res, 400, { error: e.message }); }
+      const mode = body.mode === 'replace' ? 'replace' : 'merge';
+      try {
+        const subs = require('./subs');
+        const r = await withDeadline(subs.syncFromAccount(mode), 100_000, '导入账号订阅超时（可稍后重试）');
+        return json(res, 200, r);
+      } catch (e) {
+        const status = e && e.statusCode ? e.statusCode : 502;
+        return json(res, status, { error: e && e.message ? e.message : '导入账号订阅失败' });
+      }
+    }
+    if (pn === '/api/subscriptions/import' && req.method === 'POST') {
+      let body = {};
+      try { body = await readJsonBody(req); } catch (e) { return json(res, 400, { error: e.message }); }
+      if (!Array.isArray(body.items) || body.items.length > 5000) {
+        return json(res, 400, { error: '订阅数据格式不正确（items 必须是不超过 5000 条的数组）' });
+      }
+      try {
+        const subs = require('./subs');
+        const r = await subs.importItems(body.items, body.mode === 'replace' ? 'replace' : 'merge');
+        return json(res, 200, r);
+      } catch (e) {
+        return json(res, 500, { error: `导入本地订阅失败：${e.message}` });
+      }
+    }
+    if (pn === '/api/subscriptions/remove' && req.method === 'POST') {
+      let body = {};
+      try { body = await readJsonBody(req); } catch (e) { return json(res, 400, { error: e.message }); }
+      const ids = Array.isArray(body.ids) ? body.ids.slice(0, 5000) : (body.id ? [body.id] : []);
+      if (!ids.length) return json(res, 400, { error: '缺少要移除的订阅 id' });
+      try {
+        const subs = require('./subs');
+        return json(res, 200, await subs.removeIds(ids));
+      } catch (e) {
+        return json(res, 500, { error: `移除订阅失败：${e.message}` });
+      }
+    }
+    if (pn === '/api/subscriptions/clear' && req.method === 'POST') {
+      try {
+        const subs = require('./subs');
+        return json(res, 200, await subs.clearAll());
+      } catch (e) {
+        return json(res, 500, { error: `清空订阅失败：${e.message}` });
+      }
+    }
+    if (pn === '/api/subscriptions/export' && req.method === 'POST') {
+      ensureDirs();
+      try {
+        const subs = require('./subs');
+        return json(res, 200, await subs.exportToFile(config.OUTPUT_DIR));
+      } catch (e) {
+        return json(res, 500, { error: `导出订阅失败：${e.message}` });
+      }
+    }
     // 视频壁纸预览：真正的取流在下载中心（共享那条 Steam 连接），这里只做转发。
     if (pn === '/api/play/close' && req.method === 'POST') {
       let body = {};
@@ -1602,12 +1694,173 @@ const server = http.createServer(async (req, res) => {
       }
       return json(res, 200, { ok: true, ...r });
     }
+    // ---- 下载库：浏览已下载的原始资源 / 删除 / 批量重新转换 ----
+    if (pn === '/api/library' && req.method === 'GET') {
+      try {
+        const library = require('./library');
+        const items = await library.listLibrary();
+        return json(res, 200, { ok: true, items, count: items.length });
+      } catch (e) {
+        return json(res, 500, { error: `读取下载库失败：${e.message}` });
+      }
+    }
+    if (pn === '/api/library/convert' && req.method === 'POST') {
+      let body = {};
+      try { body = await readJsonBody(req); } catch (e) { return json(res, 400, { error: e.message }); }
+      const list = Array.isArray(body.items) ? body.items : [];
+      if (!list.length || list.length > 50) return json(res, 400, { error: '批量重转需要选择 1–50 个下载库条目' });
+      const parsedOpts = parsePackingOptions(body);
+      if (parsedOpts.error) return json(res, 400, { error: parsedOpts.error });
+      if (body.raw !== undefined && typeof body.raw === 'boolean' && body.raw) {
+        return json(res, 400, { error: '下载库重转不支持原始资源导出，请选择画质档位' });
+      }
+      let library, h;
+      try {
+        library = require('./library');
+        h = await hub();
+      } catch (e) { return json(res, 500, { error: `下载中心不可用：${e.message}` }); }
+      const libItems = await library.listLibrary();
+      const byId = new Map(libItems.map((x) => [x.itemId, x]));
+      const seen = new Set();
+      const jobs = [];
+      const failed = [];
+      for (const entry of list) {
+        const rawId = entry && typeof entry === 'object' ? (entry.itemId != null ? entry.itemId : entry.id) : entry;
+        let id;
+        try { id = guard.assertItemId(rawId); } catch { failed.push({ itemId: String(rawId || ''), error: '条目 id 不合法' }); continue; }
+        if (seen.has(id)) continue;
+        seen.add(id);
+        const lib = byId.get(id);
+        if (!lib) { failed.push({ itemId: id, error: '下载库中没有该条目的完整原始资源' }); continue; }
+        try {
+          const r = await dlhub.hubJson(h.port, 'POST', '/api/hub/jobs', {
+            id,
+            title: lib.title,
+            fromLibrary: true,
+            raw: false,
+            preset: parsedOpts.preset,
+            videoPreset: parsedOpts.videoPreset,
+            preserveAudio: parsedOpts.preserveAudio === true,
+            videoMagic: parsedOpts.videoMagic,
+            engine: 'library',
+          });
+          if (r.status === 200 && r.body && r.body.jobId) jobs.push({ itemId: id, jobId: r.body.jobId, title: lib.title });
+          else failed.push({ itemId: id, error: (r.body && r.body.error) || '下载中心拒绝了这条任务' });
+        } catch (e) {
+          failed.push({ itemId: id, error: e && e.message ? e.message : '提交失败' });
+        }
+      }
+      if (!jobs.length) {
+        const status = failed.some((x) => /已有任务/.test(x.error)) ? 409 : 400;
+        return json(res, status, { ok: false, jobs: [], failed, error: failed[0] ? failed[0].error : '没有可转换的条目' });
+      }
+      return json(res, 200, { ok: true, jobs, failed, queued: jobs.length });
+    }
+    if (pn === '/api/library/remove' && req.method === 'POST') {
+      let body = {};
+      try { body = await readJsonBody(req); } catch (e) { return json(res, 400, { error: e.message }); }
+      let id;
+      try { id = guard.assertItemId(body.itemId != null ? body.itemId : body.id); } catch (e) { return json(res, 400, { error: e.message }); }
+      try {
+        const h = await hub();
+        const r = await dlhub.hubJson(h.port, 'GET', '/api/hub/jobs');
+        const active = ((r.body && r.body.jobs) || []).find((j) => String(j.itemId || '') === id
+          && (j.state === 'queued' || j.state === 'downloading' || j.state === 'packing'));
+        if (active) return json(res, 409, { error: '该条目正在下载或转换中，请等待任务结束后再删除' });
+      } catch { /* 下载中心不可用时仍按库文件本身处理 */ }
+      try {
+        const library = require('./library');
+        const gone = await library.removeItem(id, (m) => console.log(`  ${m}`));
+        return json(res, 200, gone);
+      } catch (e) {
+        return json(res, e && e.statusCode ? e.statusCode : 500, { error: `删除下载库条目失败：${e.message}` });
+      }
+    }
     if (pn === '/api/outputs/import' && req.method === 'POST') {
       ensureDirs();
       const body = await readJsonBody(req);
-      const staged = resolveStagedInput(body.path, ['.mpkg', '.pkg', '.zip']);
-      if (!staged) return json(res, 400, { error: '导入文件无效（只支持 .mpkg、桌面 .pkg 或原格式 .zip）' });
+      const IMPORT_VIDEO_EXTS = ['.mp4', '.webm', '.mkv', '.mov', '.m4v', '.avi', '.wmv'];
+      const staged = resolveStagedInput(body.path, ['.mpkg', '.pkg', '.zip', ...IMPORT_VIDEO_EXTS]);
+      if (!staged) return json(res, 400, { error: '导入文件无效（只支持 .mpkg、桌面 .pkg、原格式 .zip 或本地视频）' });
       const stagedExt = path.extname(staged).toLowerCase();
+      // 本地视频：按官方 video 壁纸结构（project.json type=video + file）打包，复用暂存与本机转换任务流程
+      if (IMPORT_VIDEO_EXTS.includes(stagedExt)) {
+        const parsedOpts = parsePackingOptions(body);
+        if (parsedOpts.error) {
+          await removeStagedFile(staged);
+          return json(res, 400, { error: parsedOpts.error });
+        }
+        try {
+          const st = await fs.promises.stat(staged);
+          if (!st.isFile() || st.size <= 0) { await removeStagedFile(staged); return json(res, 400, { error: '本地视频文件为空' }); }
+          if (st.size > 3 * 1024 * 1024 * 1024) { await removeStagedFile(staged); return json(res, 400, { error: '本地视频超过 3 GB 上限，无法打包' }); }
+        } catch (e) {
+          await removeStagedFile(staged);
+          return json(res, 400, { error: `读取本地视频失败：${e.message}` });
+        }
+        let moved = null;
+        let out = null;
+        try {
+          const rawTitle = String(body.filename || path.basename(staged) || 'local_video');
+          const title = path.basename(rawTitle).replace(new RegExp(`${stagedExt.replace('.', '\\.')}$`, 'i'), '').replace(/[\u0000-\u001f\u007f]+/g, ' ').trim().slice(0, 200) || 'local_video';
+          const localDir = path.join(config.CACHE_DIR, 'local-import');
+          await fs.promises.mkdir(localDir, { recursive: true });
+          const token = require('crypto').randomBytes(8).toString('hex');
+          moved = path.join(localDir, `${Date.now()}_${token}${stagedExt}`);
+          try {
+            await fs.promises.rename(staged, moved);
+          } catch (e) {
+            if (e && e.code === 'EXDEV') {
+              await fs.promises.copyFile(staged, moved);
+              await fs.promises.unlink(staged);
+            } else throw e;
+          }
+          await removeStagedFile(staged);
+          const h = await hub();
+          let r;
+          try {
+            r = await dlhub.hubJson(h.port, 'POST', '/api/hub/jobs', {
+              localVideo: moved,
+              title,
+              preset: parsedOpts.preset,
+              videoPreset: parsedOpts.videoPreset,
+              preserveAudio: parsedOpts.preserveAudio === true,
+              videoMagic: parsedOpts.videoMagic,
+              engine: ENGINE_NAME,
+            });
+          } catch (e) {
+            const err = new Error('下载中心响应异常，任务可能已创建，请稍后在任务页确认；未出现时可重新导入');
+            err.statusCode = 502;
+            err.cause = e;
+            moved = null;
+            throw err;
+          }
+          if (r.status !== 200 || !r.body || !r.body.jobId) {
+            try { await fs.promises.unlink(moved); } catch { /* ignore */ }
+            moved = null;
+            const status = r.status === 400 || r.status === 409 ? r.status : 502;
+            out = { status, body: { error: (r.body && r.body.error) || '下载中心拒绝了这条任务' } };
+          } else {
+            moved = null;
+            out = {
+              status: 200,
+              body: {
+                ok: true, queued: true, local: true, video: true, jobId: r.body.jobId,
+                task: { id: r.body.jobId, title },
+                message: `已加入本地视频转换：${title}`,
+              },
+            };
+          }
+        } catch (e) {
+          if (moved) { try { await fs.promises.unlink(moved); } catch { /* ignore */ } moved = null; }
+          const status = e && e.statusCode ? e.statusCode : 500;
+          out = { status, body: { error: e && e.message ? e.message : String(e) } };
+        } finally {
+          await removeStagedFile(staged);
+          if (moved) { try { await fs.promises.unlink(moved); } catch { /* ignore */ } }
+        }
+        return json(res, out.status, out.body);
+      }
       if (stagedExt === '.mpkg') {
         const mpkgtool = require('./mpkgtool');
         let r;

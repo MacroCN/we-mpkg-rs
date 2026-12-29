@@ -15,7 +15,18 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -60,6 +71,9 @@ fun JobsScreen() {
     var dismissedRecvId by remember { mutableStateOf("") }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val gridState = rememberLazyGridState()
+    TopBarScrollHider(gridState)
+    LaunchedEffect(GlassBridge.scrollTopTick) { runCatching { gridState.animateScrollToItem(0) } }
     fun toastFailure(e: Throwable?) {
         Toast.makeText(context, e?.message ?: t("操作失败", "Action failed"), Toast.LENGTH_SHORT).show()
     }
@@ -126,10 +140,16 @@ fun JobsScreen() {
         val queued = jobs.count { it.state == "queued" }
         val done = jobs.count { it.state == "done" }
         val nearCount = (if (nearSend != null) 1 else 0) + (if (nearRecv != null) 1 else 0)
+        AnimatedVisibility(
+            visible = GlassBridge.topBarVisible,
+            enter = fadeIn() + slideInVertically { -it },
+            exit = fadeOut() + slideOutVertically { -it },
+        ) {
         GlassHeader(
             t("任务","Jobs"),
             if (!connected) t("连接下载中心…","Connecting to download center…")
-            else t("进行中 $running · 排队 $queued · 已完成 $done","$running running · $queued queued · $done done") +
+            else t("下载 ${jobs.count { !it.convertOnly }} · 转换 ${jobs.count { it.convertOnly }} · 进行中 $running · 排队 $queued",
+                "Download ${jobs.count { !it.convertOnly }} · Convert ${jobs.count { it.convertOnly }} · $running running · $queued queued") +
                 if (nearCount > 0) t(" · 附近传输 $nearCount", " · nearby $nearCount") else "",
         ) {
             if (running + queued > 0) {
@@ -162,134 +182,182 @@ fun JobsScreen() {
                             .onFailure { if (firstErr == null) firstErr = it }
                     }
                     if (firstErr != null) toastFailure(firstErr)
+                    GlassBridge.libraryRefreshTick++
                 }
             }
+        }
         }
         Box(Modifier.weight(1f)) {
             val hasNear = nearSend != null || nearRecv != null
             when {
                 error != null && jobs.isEmpty() && !hasNear -> GlassHint(error!!, Modifier.padding(16.dp))
                 jobs.isEmpty() && !hasNear -> GlassHint(t("还没有任务。去工坊挑一张壁纸吧。","No jobs yet — pick something in Workshop."), Modifier.padding(16.dp))
-                else -> LazyColumn(
-                    Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(
-                        start = 16.dp,
-                        end = 16.dp,
-                        top = 4.dp,
-                        bottom = if (GlassBridge.navVisible) 96.dp else 16.dp,
-                    ),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    nearSend?.let { session ->
-                        item(key = "near-send") {
-                            NearSendCard(
-                                session = session,
-                                busy = false,
-                                onStop = {
-                                    scope.launch {
-                                        runCatchingCancellable { Api.postOk("/api/near/stop") }
-                                            .onSuccess {
-                                                nearSend = null
-                                                KeepAliveService.syncNode(context.applicationContext)
-                                            }
-                                            .onFailure { toastFailure(it) }
-                                    }
-                                },
-                            )
-                        }
-                    }
-                    nearRecv?.let { task ->
-                        item(key = "near-recv") {
-                            NearRecvCard(
-                                task = task,
-                                onAction = { action ->
-                                    scope.launch {
-                                        runCatchingCancellable { Api.postOk("/api/near/receive/$action") }
-                                            .onSuccess { r ->
-                                                val next = r.objOf("task")
-                                                val keep = next != null && (
-                                                    r.optBoolean("active", false) ||
-                                                        (next.optBoolean("hasFailed", false) && next.str("state") != "cancelled")
-                                                    )
-                                                nearRecv = if (keep) next else null
-                                                KeepAliveService.syncNode(context.applicationContext)
-                                            }
-                                            .onFailure { toastFailure(it) }
-                                    }
-                                },
-                                onDismiss = {
-                                    dismissedRecvId = task.str("id")
-                                    nearRecv = null
-                                    KeepAliveService.syncNode(context.applicationContext)
-                                },
-                            )
-                        }
-                    }
-                    items(jobs, key = { it.id }) { job ->
-                        JobCard(
-                            job = job,
-                            expanded = job.id in expanded,
-                            onShare = { name -> GlassBridge.openNearSend(listOf(name)) },
-                            onToggle = {
-                                expanded = if (job.id in expanded) expanded - job.id else expanded + job.id
-                            },
-                            onOpenDetail = {
-                                if (job.itemId.isBlank()) {
-                                    val msg = if (job.local) {
-                                        t("本机导入任务没有关联的工坊详情","Local import jobs have no Workshop details")
-                                    } else {
-                                        t("该任务没有工坊 ID","This job has no Workshop ID")
-                                    }
-                                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
-                                } else {
-                                    scope.launch {
-                                        val res = runCatchingCancellable {
-                                            Api.get("/api/item?id=${job.itemId}")
-                                        }.getOrNull()
-                                        val err = res?.str("error").orEmpty()
-                                        val full = res?.takeIf { err.isEmpty() && it.str("id").isNotBlank() }?.toShopItem()
-                                        if (full != null) {
-                                            openShopDetail(
-                                                full,
-                                                cache = full.preview.isNotBlank() || full.description.isNotBlank(),
-                                            )
-                                        } else {
-                                            // 详情页自己还会再拉一次；这里先用手里的标题秒开，别让点击看起来没反应
-                                            val fallback = ShopItem(
-                                                id = job.itemId,
-                                                title = job.title,
-                                                preview = "",
-                                                author = "",
-                                                description = "",
-                                                subscriptions = 0,
-                                                fileSize = 0L,
-                                                tags = emptyList(),
-                                            )
-                                            openShopDetail(fallback, cache = false)
+                else -> BoxWithConstraints(Modifier.fillMaxSize()) {
+                    val twoCol = maxWidth >= 600.dp
+                    val downloadJobs = jobs.filter { !it.convertOnly }
+                    val convertJobs = jobs.filter { it.convertOnly }
+                    LazyVerticalGrid(
+                        columns = GridCells.Fixed(if (twoCol) 2 else 1),
+                        state = gridState,
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(
+                            start = 16.dp,
+                            end = 16.dp,
+                            top = 4.dp,
+                            bottom = if (GlassBridge.navVisible) 96.dp else 16.dp,
+                        ),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        nearSend?.let { session ->
+                            item(key = "near-send", span = { GridItemSpan(maxLineSpan) }) {
+                                NearSendCard(
+                                    session = session,
+                                    busy = false,
+                                    onStop = {
+                                        scope.launch {
+                                            runCatchingCancellable { Api.postOk("/api/near/stop") }
+                                                .onSuccess {
+                                                    nearSend = null
+                                                    KeepAliveService.syncNode(context.applicationContext)
+                                                }
+                                                .onFailure { toastFailure(it) }
                                         }
-                                    }
+                                    },
+                                )
+                            }
+                        }
+                        nearRecv?.let { task ->
+                            item(key = "near-recv", span = { GridItemSpan(maxLineSpan) }) {
+                                NearRecvCard(
+                                    task = task,
+                                    onAction = { action ->
+                                        scope.launch {
+                                            runCatchingCancellable { Api.postOk("/api/near/receive/$action") }
+                                                .onSuccess { r ->
+                                                    val next = r.objOf("task")
+                                                    val keep = next != null && (
+                                                        r.optBoolean("active", false) ||
+                                                            (next.optBoolean("hasFailed", false) && next.str("state") != "cancelled")
+                                                        )
+                                                    nearRecv = if (keep) next else null
+                                                    KeepAliveService.syncNode(context.applicationContext)
+                                                }
+                                                .onFailure { toastFailure(it) }
+                                        }
+                                    },
+                                    onDismiss = {
+                                        dismissedRecvId = task.str("id")
+                                        nearRecv = null
+                                        KeepAliveService.syncNode(context.applicationContext)
+                                    },
+                                )
+                            }
+                        }
+                        if (jobs.isNotEmpty()) {
+                            item(key = "queue-download", span = { GridItemSpan(maxLineSpan) }) {
+                                QueueHeader(
+                                    t("下载队列", "Download queue"),
+                                    if (downloadJobs.isEmpty()) t("暂无下载任务", "No download jobs")
+                                    else t("${downloadJobs.size} 条 · 下载完成后原始资源会保留到下载库", "${downloadJobs.size} · raw files are kept in Downloads"),
+                                )
+                            }
+                            items(downloadJobs, key = { it.id }) { job ->
+                                JobEntry(job, job.id in expanded) {
+                                    expanded = if (job.id in expanded) expanded - job.id else expanded + job.id
                                 }
-                            },
-                            onAction = { action ->
-                                scope.launch {
-                                    runCatchingCancellable { Api.postOk("/api/jobs/${job.id}/$action") }
-                                        .onFailure { toastFailure(it) }
+                            }
+                            if (downloadJobs.isEmpty() && hasNear) {
+                                item(key = "queue-download-empty", span = { GridItemSpan(maxLineSpan) }) {
+                                    Text(t("暂无下载任务", "No download jobs"), color = Glass.InkFaint, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 4.dp))
                                 }
-                            },
-                            onOpen = { mode, path ->
-                                val msg = if (mode == "mpkg") {
-                                    Native.get()?.openMpkg(path) ?: t("当前环境不支持导入","Not supported here")
-                                } else {
-                                    Native.get()?.openFile(path) ?: t("当前环境不支持打开文件","Not supported here")
+                            }
+                            item(key = "queue-convert", span = { GridItemSpan(maxLineSpan) }) {
+                                QueueHeader(
+                                    t("转换队列", "Conversion queue"),
+                                    if (convertJobs.isEmpty()) t("暂无转换任务", "No conversion jobs")
+                                    else t("${convertJobs.size} 条 · 本机导入与下载库重转，独立并发队列", "${convertJobs.size} · local imports and library reconverts, separate queue"),
+                                )
+                            }
+                            items(convertJobs, key = { it.id }) { job ->
+                                JobEntry(job, job.id in expanded) {
+                                    expanded = if (job.id in expanded) expanded - job.id else expanded + job.id
                                 }
-                                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
-                            },
+                            }
+                            if (convertJobs.isEmpty()) {
+                                item(key = "queue-convert-empty", span = { GridItemSpan(maxLineSpan) }) {
+                                    Text(t("暂无转换任务", "No conversion jobs"), color = Glass.InkFaint, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 4.dp))
+                                }
+                            }
+                        }
+                    }
+                }
+        }
+    }
+}
+
+@Composable
+private fun QueueHeader(title: String, subtitle: String) {
+    Column(Modifier.fillMaxWidth().padding(top = 2.dp, bottom = 2.dp)) {
+        Text(title, color = Glass.Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+        Text(subtitle, color = Glass.InkFaint, fontSize = 10.5.sp, maxLines = 2)
+    }
+}
+
+@Composable
+private fun JobEntry(job: Job, expanded: Boolean, onToggle: () -> Unit) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    fun toastFailure(e: Throwable?) {
+        Toast.makeText(context, e?.message ?: t("操作失败", "Action failed"), Toast.LENGTH_SHORT).show()
+    }
+    JobCard(
+        job = job,
+        expanded = expanded,
+        onShare = { name -> GlassBridge.openNearSend(listOf(name)) },
+        onToggle = onToggle,
+        onOpenDetail = {
+            if (job.itemId.isBlank()) {
+                val msg = if (job.local) {
+                    t("本机导入任务没有关联的工坊详情", "Local import jobs have no Workshop details")
+                } else {
+                    t("该任务没有工坊 ID", "This job has no Workshop ID")
+                }
+                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+            } else {
+                scope.launch {
+                    val res = runCatchingCancellable { Api.get("/api/item?id=${job.itemId}") }.getOrNull()
+                    val err = res?.str("error").orEmpty()
+                    val full = res?.takeIf { err.isEmpty() && it.str("id").isNotBlank() }?.toShopItem()
+                    if (full != null) {
+                        openShopDetail(full, cache = full.preview.isNotBlank() || full.description.isNotBlank())
+                    } else {
+                        openShopDetail(
+                            ShopItem(job.itemId, job.title, "", "", "", 0, 0L, emptyList()),
+                            cache = false,
                         )
                     }
                 }
             }
-        }
-    }
+        },
+        onAction = { action ->
+            scope.launch {
+                runCatchingCancellable { Api.postOk("/api/jobs/${job.id}/$action") }
+                    .onSuccess {
+                        if (action == "forget") GlassBridge.libraryRefreshTick++
+                    }
+                    .onFailure { toastFailure(it) }
+            }
+        },
+        onOpen = { mode, path ->
+            val msg = if (mode == "mpkg") {
+                Native.get()?.openMpkg(path) ?: t("当前环境不支持导入", "Not supported here")
+            } else {
+                Native.get()?.openFile(path) ?: t("当前环境不支持打开文件", "Not supported here")
+            }
+            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+        },
+    )
 }
 
 @Composable
@@ -407,21 +475,21 @@ private fun JobCard(
                 if (job.outPath.isNotBlank()) {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                         if (job.outPath.endsWith(".mpkg")) {
-                            GlassButton(t("导入","Import"), primary = true) { onOpen("mpkg", job.outPath) }
+                            GlassButton(t("导入","Import"), primary = true, compact = true) { onOpen("mpkg", job.outPath) }
                         }
-                        GlassButton(t("打开","Open")) { onOpen("file", job.outPath) }
+                        GlassButton(t("打开","Open"), compact = true) { onOpen("file", job.outPath) }
                         val outName = job.outPath.substringAfterLast('/').substringAfterLast('\\')
                         if (outName.isNotBlank()) {
-                            GlassButton(t("分享","Share")) { onShare(outName) }
+                            GlassButton(t("分享","Share"), compact = true) { onShare(outName) }
                         }
                         Spacer(Modifier.weight(1f))
-                        GlassButton(t("移除","Remove"), danger = true) { onAction("forget") }
+                        GlassButton(t("移除","Remove"), danger = true, compact = true) { onAction("forget") }
                     }
                 } else {
                     Spacer(Modifier.height(6.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                         Text(t("成品文件已被移走或尚未落盘","Output is missing or not on disk yet"), color = Glass.InkFaint, fontSize = 10.sp, modifier = Modifier.weight(1f))
-                        GlassButton(t("移除","Remove"), danger = true) { onAction("forget") }
+                        GlassButton(t("移除","Remove"), danger = true, compact = true) { onAction("forget") }
                     }
                 }
             }
@@ -430,24 +498,24 @@ private fun JobCard(
                 val canRetry = job.errorInfo?.let { it.category == "cancelled" || it.retryable } ?: true
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                     if (canRetry) {
-                        GlassButton(t("重试","Retry"), primary = true) { onAction("retry") }
+                        GlassButton(t("重试","Retry"), primary = true, compact = true) { onAction("retry") }
                         Spacer(Modifier.weight(1f))
                     } else {
                         Spacer(Modifier.weight(1f))
                     }
-                    GlassButton(t("移除","Remove"), danger = true) { onAction("forget") }
+                    GlassButton(t("移除","Remove"), danger = true, compact = true) { onAction("forget") }
                 }
             }
             else -> {
                 Spacer(Modifier.height(6.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                     if (!job.local) {
-                        if (job.paused) GlassButton(t("继续","Resume"), primary = true) { onAction("resume") }
-                        else GlassButton(t("暂停","Pause")) { onAction("pause") }
+                        if (job.paused) GlassButton(t("继续","Resume"), primary = true, compact = true) { onAction("resume") }
+                        else GlassButton(t("暂停","Pause"), compact = true) { onAction("pause") }
                     }
-                    GlassButton(t("取消","Cancel")) { onAction("cancel") }
+                    GlassButton(t("取消","Cancel"), compact = true) { onAction("cancel") }
                     Spacer(Modifier.weight(1f))
-                    GlassButton(t("移除","Remove"), danger = true) { onAction("forget") }
+                    GlassButton(t("移除","Remove"), danger = true, compact = true) { onAction("forget") }
                 }
             }
         }

@@ -61,6 +61,8 @@ try { PKG_VERSION = require('../package.json').version || PKG_VERSION; } catch {
 
 const DEFAULT_PORT = parseInt(String(process.env.WE_MPKG_DLHUB_PORT || '').trim() || '3091', 10);
 const MAX_CONCURRENT = 3;
+const MAX_CONVERT_CONCURRENT = 1;
+const LOCAL_VIDEO_EXT = new Set(['.mp4', '.webm', '.mkv', '.mov', '.m4v', '.avi', '.wmv']);
 
 /**
  * 本机下载中心的共享口令，由主服务在 start 时同步过来。
@@ -190,6 +192,16 @@ function isItemBusy(j) {
   return !!(j && (j.hidden || j.workerActive || j.state === 'queued' || j.state === 'downloading' || j.state === 'packing'));
 }
 
+/** 本机导入任务（桌面 pkg / 原格式 zip / 本地视频）：不依赖 Steam 账号 */
+function isLocalJob(j) {
+  return !!(j && (j.localPkg || j.localVideo));
+}
+
+/** 只走转换队列的任务：本机导入与下载库重转都不重新下载 */
+function isConvertOnly(j) {
+  return !!(j && (j.localPkg || j.localVideo || j.fromLibrary));
+}
+
 const ACCOUNT_ABORT_DEFAULT = '账号已退出或切换，下载已停止；重新登录后点「重试」继续';
 
 function visibleSignature(snap) {
@@ -205,12 +217,14 @@ function visibleSignature(snap) {
 
 function createHub(opts = {}) {
   const maxConcurrent = Math.max(1, Math.min(MAX_CONCURRENT, Number(opts.maxConcurrent) || MAX_CONCURRENT));
+  const maxConvertConcurrent = Math.max(1, Math.min(2, Number(opts.maxConvertConcurrent) || MAX_CONVERT_CONCURRENT));
   const runner = opts.runner || require('./packjob').runJob;
   const file = opts.file || stateFile();
   const logger = opts.logger || (() => {});
   const jobs = new Map();
   let seq = 0;
   let running = 0;
+  let runningConvert = 0;
   let persistTimer = null;
   let stopped = false;
   let lastGcAt = 0;
@@ -231,6 +245,8 @@ function createHub(opts = {}) {
     return {
       id: j.id, itemId: j.itemId, title: j.title,
       localPkg: j.localPkg || null,
+      localVideo: j.localVideo || null,
+      fromLibrary: !!j.fromLibrary,
       raw: !!j.raw, preset: j.preset, videoPreset: j.videoPreset, preserveAudio: !!j.preserveAudio,
       mode: j.mode || null,
       videoMagic: j.videoMagic, engine: j.engine || null, reference: j.reference || null,
@@ -259,6 +275,7 @@ function createHub(opts = {}) {
       version: 2,
       savedAt: new Date().toISOString(),
       maxConcurrent,
+      maxConvertConcurrent,
       jobs: [...jobs.values()].filter((j) => !j.hidden).map(serializeJob),
     };
   }
@@ -280,7 +297,7 @@ function createHub(opts = {}) {
   let sseTimer = null;
 
   function snapshot() {
-    return { maxConcurrent, running, jobs: list().map((j) => view(j, { logs: true })) };
+    return { maxConcurrent, maxConvertConcurrent, running, runningConvert, jobs: list().map((j) => view(j, { logs: true })) };
   }
 
   let lastSig = '';
@@ -347,15 +364,21 @@ function createHub(opts = {}) {
     for (const raw of st.jobs) {
       if (!raw || !raw.id) continue;
       let localPkg = null;
+      let localVideo = null;
       if (raw.localPkg) {
         try { localPkg = normalizeLocalPkg(raw.localPkg, { mustExist: false }); } catch { localPkg = null; }
       }
-      if (!raw.itemId && !localPkg) continue;
+      if (!localPkg && raw.localVideo) {
+        try { localVideo = normalizeLocalVideo(raw.localVideo, { mustExist: false }); } catch { localVideo = null; }
+      }
+      if (!raw.itemId && !localPkg && !localVideo) continue;
       const itemId = raw.itemId ? String(raw.itemId) : '';
+      const localSrc = localPkg || localVideo;
       const job = {
-        id: raw.id, itemId, localPkg,
-        title: raw.title || (localPkg ? path.basename(localPkg, path.extname(localPkg)) : `wallpaper_${itemId}`),
-        raw: localPkg ? false : !!raw.raw, preset: raw.preset || 'high', videoPreset: raw.videoPreset || defaultVideoPreset(),
+        id: raw.id, itemId, localPkg, localVideo,
+        fromLibrary: !localSrc && raw.fromLibrary === true,
+        title: raw.title || (localSrc ? path.basename(localSrc, path.extname(localSrc)) : `wallpaper_${itemId}`),
+        raw: localSrc ? false : !!raw.raw, preset: raw.preset || 'high', videoPreset: raw.videoPreset || defaultVideoPreset(),
         preserveAudio: !!raw.preserveAudio,
         mode: raw.mode || null,
         videoMagic: raw.videoMagic || '0020', engine: raw.engine || null, reference: raw.reference || null,
@@ -367,7 +390,7 @@ function createHub(opts = {}) {
         workerActive: false, accountAbort: false, accountAbortReason: '',
       };
       if (raw.state === 'downloading' || raw.state === 'packing') {
-        job.log.push(localPkg ? '上次进程中断，已重新排队（将重新解包并转换）' : '上次进程中断，已重新排队（下载支持按块续传）');
+        job.log.push(localSrc ? '上次进程中断，已重新排队（将重新解包并转换）' : (job.fromLibrary ? '上次进程中断，已重新排队（将从下载库重新转换）' : '上次进程中断，已重新排队（下载支持按块续传）'));
         job.progress = Object.assign(defaultProgress(), { phase: 'queued', detail: '上次中断，重新排队' });
       }
       if (job.state === 'done' || job.state === 'failed' || job.state === 'cancelled') {
@@ -386,7 +409,7 @@ function createHub(opts = {}) {
     finished.sort((a, b) => (b.finishedAt || 0) - (a.finishedAt || 0));
     for (const j of finished.slice(KEEP_HISTORY)) {
       jobs.delete(j.id);
-      if (j.localPkg) purgeJobCache(j);
+      if (isLocalJob(j)) purgeJobCache(j);
     }
   }
 
@@ -593,11 +616,12 @@ function createHub(opts = {}) {
   }
 
   async function run(job) {
-    running++;
+    const convertOnly = isConvertOnly(job);
+    if (convertOnly) runningConvert++; else running++;
     job.workerActive = true;
     job.accountAbort = false;
     job.accountAbortReason = '';
-    job.state = job.localPkg ? 'packing' : 'downloading';
+    job.state = convertOnly ? 'packing' : 'downloading';
     job.startedAt = job.startedAt || Date.now();
     job.error = null;
     const cpu0 = process.cpuUsage();
@@ -617,7 +641,7 @@ function createHub(opts = {}) {
         isPaused: () => !!job.paused,
         // 本机任务在清理源包前先把 done/result 落盘：清理阶段进程被杀也不会重启成缺源包的排队任务
         onResultReady: async (ready) => {
-          if (!job.localPkg || !ready) return;
+          if (!isLocalJob(job) || !ready) return;
           job.result = ready;
           job.state = 'done';
           job.finishedAt = Date.now();
@@ -632,7 +656,7 @@ function createHub(opts = {}) {
       job.result = result;
       // 本机任务产出成品后会清理源包/解包目录（耗时阶段）；期间到达的取消请求按已完成处理，
       // 否则状态会变成 cancelled 但源包已删，用户重试只会得到「源包已不存在」。
-      const localOutputReady = !!(job.localPkg && result && result.outFile);
+      const localOutputReady = !!(isLocalJob(job) && result && result.outFile);
       if (job.accountAbort) {
         // 账号退出/切换时已经提前把界面状态标成可重试的失败；即使 runner 在断开瞬间恰好跑完，
         // 也不能把旧账号下出来的成品标成新账号的成功结果
@@ -645,7 +669,7 @@ function createHub(opts = {}) {
         if (job.cancelRequested && localOutputReady) {
           pushLog(job, '取消请求在成品产出后到达，按已完成处理');
         }
-        if (!job.localPkg && result && result.outFile) {
+        if (!isLocalJob(job) && result && result.outFile) {
           try { require('./outputinfo').forgetLocalOutput(result.outFile); } catch { /* ignore */ }
         }
         job.state = 'done';
@@ -671,7 +695,7 @@ function createHub(opts = {}) {
       // 小任务（< 64 MB）等不到周期窗口，任务收尾时把最后一段解码统计补打出来：
       // native 解密/sha1 分路、TLS 收包基准、线程取块引擎计数都靠这一屏留痕
       try { require('./chunkfetch').flushDecodeStats('任务结束'); } catch { /* 诊断失败不影响任务收尾 */ }
-      running--;
+      if (convertOnly) runningConvert--; else running--;
       // 任务级开销：一个条目的总 CPU 到底花在哪一段，诊断包里能直接对比改前改后。
       // 正式版只留「用时」（排障要知道一个条目多久跑完），CPU 明细属于采样日志，仅在诊断模式打。
       try {
@@ -755,15 +779,26 @@ function createHub(opts = {}) {
 
   function tick() {
     if (stopped) return;
-    while (running < maxConcurrent) {
-      const next = [...jobs.values()]
-        .filter((j) => j.state === 'queued' && !j.cancelRequested)
-        .sort((a, b) => a.createdAt - b.createdAt)[0];
+    // 下载队列与转换队列分开调度：下载最多 maxConcurrent 条，转换队列单独限额（默认 1 条），
+    // 下载中的条目不会占住转换槽位，转换中的条目也不会占住下载槽位。
+    while (running < maxConcurrent || runningConvert < maxConvertConcurrent) {
+      let next = null;
+      if (runningConvert < maxConvertConcurrent) {
+        next = [...jobs.values()]
+          .filter((j) => j.state === 'queued' && !j.cancelRequested && isConvertOnly(j))
+          .sort((a, b) => a.createdAt - b.createdAt)[0] || null;
+      }
+      if (!next && running < maxConcurrent) {
+        next = [...jobs.values()]
+          .filter((j) => j.state === 'queued' && !j.cancelRequested && !isConvertOnly(j))
+          .sort((a, b) => a.createdAt - b.createdAt)[0] || null;
+      }
       if (!next) return;
-      next.progress = Object.assign(defaultProgress(), next.localPkg
-        ? { phase: 'prepare', percent: 0, detail: '准备解包转换' }
+      const convert = isConvertOnly(next);
+      next.progress = Object.assign(defaultProgress(), convert
+        ? { phase: 'prepare', percent: 0, detail: next.fromLibrary ? '准备从下载库转换' : '准备解包转换' }
         : { phase: 'download', percent: 0, detail: '准备下载' });
-      run(next); // 不 await：并发由 running 计数控制
+      run(next); // 不 await：并发由各自 running 计数控制
     }
   }
 
@@ -829,32 +864,85 @@ function createHub(opts = {}) {
     return abs;
   }
 
+  /**
+   * 本机导入的本地视频：只接受 <CACHE_DIR>/local-import 根目录下的视频文件（防止读取任意路径）。
+   */
+  function normalizeLocalVideo(raw, opts = {}) {
+    if (raw === undefined || raw === null || raw === '') return null;
+    if (typeof raw !== 'string') {
+      const err = new Error('localVideo 必须是字符串路径');
+      err.statusCode = 400;
+      throw err;
+    }
+    const baseDir = path.resolve(config.CACHE_DIR, 'local-import');
+    let realDir = baseDir;
+    try { realDir = fs.realpathSync(baseDir); } catch { /* 目录尚未创建时按字面校验 */ }
+    let abs = path.resolve(raw);
+    if (opts.mustExist !== false) {
+      try { abs = fs.realpathSync(abs); } catch {
+        const err = new Error('本机视频文件不存在或已被清理，请重新导入');
+        err.statusCode = 400;
+        throw err;
+      }
+    }
+    const rel = path.relative(realDir, abs);
+    if (!rel || rel.startsWith('..') || path.isAbsolute(rel) || rel.includes(path.sep) || !LOCAL_VIDEO_EXT.has(path.extname(abs).toLowerCase())) {
+      const err = new Error('本地视频只允许来自本机导入目录');
+      err.statusCode = 400;
+      throw err;
+    }
+    if (opts.mustExist !== false) {
+      let st = null;
+      try { st = fs.statSync(abs); } catch { /* 不存在按无效处理 */ }
+      if (!st || !st.isFile() || st.size <= 0) {
+        const err = new Error('本机视频文件无效或为空');
+        err.statusCode = 400;
+        throw err;
+      }
+    }
+    return abs;
+  }
+
   function add(req = {}) {
     if (!req || typeof req !== 'object' || Array.isArray(req)) throw new Error('任务参数必须是对象');
     const input = /** @type {any} */ (req);
     const localPkg = normalizeLocalPkg(input.localPkg);
-    const local = !!localPkg;
+    const localVideo = localPkg ? null : normalizeLocalVideo(input.localVideo);
+    if (localPkg && input.localVideo) throw new Error('同一条任务不能同时指定 pkg 和视频');
+    const local = !!(localPkg || localVideo);
+    const fromLibrary = !local && input.fromLibrary === true;
     if (!local && !input.id) throw new Error('缺少 id');
     // 这个值会拼成 downloads/js-<id>，必须纯数字（防 "../evil" 写到下载目录之外）；本机导入任务不需要工坊 ID
     const itemId = local ? '' : guard.assertItemId(input.id);
+    if (fromLibrary && !require('./packjob').reusableDownloadDir(itemId)) {
+      const err = new Error('下载库中没有该条目的完整原始资源，请重新下载');
+      err.code = 'LIBRARY_MISSING';
+      err.statusCode = 400;
+      throw err;
+    }
+    const localSrc = localPkg || localVideo;
     const job = {
       id: `d${++seq}`,
       itemId,
       localPkg,
-      title: normalizeTitle(input.title, local ? path.basename(localPkg, path.extname(localPkg)) : itemId),
+      localVideo,
+      fromLibrary,
+      title: normalizeTitle(input.title, local ? path.basename(localSrc, path.extname(localSrc)) : itemId),
       raw: local ? false : !!input.raw,
       mode: input.mode === 'web' ? 'web' : null,
       preset: typeof input.preset === 'string' && input.preset ? input.preset : 'high',
       videoPreset: typeof input.videoPreset === 'string' && input.videoPreset ? input.videoPreset : defaultVideoPreset(),
       preserveAudio: !!input.preserveAudio,
       videoMagic: typeof input.videoMagic === 'string' ? input.videoMagic : '0020',
-      engine: local ? 'local' : (input.engine || null),
+      engine: local ? 'local' : (fromLibrary ? 'library' : (input.engine || null)),
       reference: local ? null : normalizeReference(input.reference),
       state: 'queued',
       progress: defaultProgress(),
       error: null,
       result: null,
-      log: [local ? `已加入本机转换队列（并发上限 ${maxConcurrent}）` : `已加入下载中心（并发上限 ${maxConcurrent}）`],
+      log: [local ? `已加入本机转换队列（并发上限 ${maxConvertConcurrent}）`
+        : fromLibrary ? `已加入转换队列（下载库重转，并发上限 ${maxConvertConcurrent}）`
+        : `已加入下载中心（并发上限 ${maxConcurrent}）`],
       createdAt: Date.now(),
       startedAt: null,
       finishedAt: null,
@@ -920,12 +1008,17 @@ function createHub(opts = {}) {
       err.code = 'ITEM_BUSY';
       throw err;
     }
-    const busy = (!job.localPkg && job.itemId)
+    const busy = (!isLocalJob(job) && job.itemId)
       ? [...jobs.values()].find((j) => j !== job && j.itemId === job.itemId && isItemBusy(j))
       : null;
     if (busy) {
       const err = new Error(`该条目已有任务在跑（${busy.id}，${busy.hidden ? '正在停止' : busy.state}），请等它结束再重试`);
       err.code = 'ITEM_BUSY';
+      throw err;
+    }
+    if (job.fromLibrary && !require('./packjob').reusableDownloadDir(job.itemId)) {
+      const err = new Error('下载库中已没有该条目的原始资源，请重新下载');
+      err.code = 'LIBRARY_MISSING';
       throw err;
     }
     job.state = 'queued';
@@ -955,7 +1048,7 @@ function createHub(opts = {}) {
     let count = 0;
     const now = Date.now();
     for (const job of jobs.values()) {
-      if (job.localPkg) continue; // 本机导入不依赖 Steam 账号，退出/换号不应打断
+      if (isLocalJob(job) || job.fromLibrary) continue; // 本机导入/下载库重转不依赖 Steam 账号，退出/换号不应打断
       if (job.state === 'queued') {
         job.state = 'failed';
         job.error = msg;
@@ -1018,18 +1111,14 @@ function createHub(opts = {}) {
    */
   function purgeJobCache(job) {
     if (!job) return;
-    if (job.localPkg) {
+    if (isLocalJob(job)) {
       try {
         require('./packjob').clearLocalJobFiles(job).catch((e) => logger(`清理本机导入缓存失败: ${e.message}`));
       } catch (e) { /* 清理失败不影响移除记录 */ }
       return;
     }
-    if (!job.itemId) return;
-    const active = [...jobs.values()].some((j) => j !== job && j.itemId === job.itemId && isItemBusy(j));
-    if (active) return;
-    try {
-      require('./packjob').clearDownloadCache(job.itemId).catch((e) => logger(`清理下载缓存失败: ${e.message}`));
-    } catch (e) { /* 清理失败不影响移除记录 */ }
+    // 工坊条目的原始资源归「下载库」所有：移除任务记录不再删除下载缓存，
+    // 这样之后还能在下载库里批量重转；删除下载库条目才真正清理缓存（见 /api/library/remove）。
   }
 
   /**
@@ -1072,7 +1161,10 @@ function createHub(opts = {}) {
   function view(j, { logs = false } = {}) {
     const base = {
       id: j.id, itemId: j.itemId, title: j.title, state: j.state,
-      local: !!j.localPkg,
+      local: isLocalJob(j),
+      localVideo: !!j.localVideo,
+      fromLibrary: !!j.fromLibrary,
+      convertOnly: isConvertOnly(j),
       raw: j.raw, preset: j.preset, videoPreset: j.videoPreset, preserveAudio: j.preserveAudio, videoMagic: j.videoMagic,
       progress: j.progress, error: j.error,
       errorInfo: j.error ? classifyError(j.error) : null, createdAt: j.createdAt,
@@ -1121,9 +1213,12 @@ function createHub(opts = {}) {
     maxConcurrent,
     add, get, list, cancel, retry, forget, pause, resume, abortForAccountChange, view, stop, persistNow,
     subscribe, unsubscribe, snapshot,
+    maxConvertConcurrent,
     stats: () => ({
-      total: jobs.size, running,
+      total: jobs.size, running, runningDownload: running, runningConvert,
+      maxConvertConcurrent,
       queued: [...jobs.values()].filter((j) => j.state === 'queued').length,
+      queuedConvert: [...jobs.values()].filter((j) => j.state === 'queued' && isConvertOnly(j)).length,
       // 真正在推进的工作：暂停中的任务不算，避免 Android 保活服务被暂停任务一直吊着耗电
       active: [...jobs.values()].filter((j) => !j.paused
         && (j.state === 'queued' || j.state === 'downloading' || j.state === 'packing')).length,
@@ -1224,8 +1319,10 @@ function createServer({ hub, port = DEFAULT_PORT, host = '127.0.0.1', onShutdown
         return json(res, 200, { ok: true, count, playClosed });
       }
       if (pn === '/api/hub/jobs' && req.method === 'GET') {
+        const st = hub.stats();
         return json(res, 200, {
-          maxConcurrent: hub.maxConcurrent, running: hub.stats().running,
+          maxConcurrent: hub.maxConcurrent, running: st.running,
+          maxConvertConcurrent: hub.maxConvertConcurrent, runningConvert: st.runningConvert,
           jobs: hub.list().map((j) => hub.view(j, { logs: true })),
         });
       }
