@@ -640,22 +640,6 @@ fun OutputsScreen() {
         }
         Spacer(Modifier.height(4.dp))
 
-        if (selectMode) {
-            Row(
-                Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 2.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                GlassChoiceChip(
-                    if (sel.size == files.size && files.isNotEmpty()) t("取消全选","Unselect all") else t("全选","Select all"),
-                    false,
-                ) {
-                    sel = if (sel.size == files.size) emptySet() else files.map { it.name }.toSet()
-                }
-                Text(t("已选 ${sel.size} 项","${sel.size} selected"), color = Glass.InkFaint, fontSize = 11.sp)
-            }
-        }
-
         Box(Modifier.weight(1f)) {
             when {
                 error != null && files.isEmpty() && history.isEmpty() -> GlassHint(error!!, Modifier.padding(16.dp)) {

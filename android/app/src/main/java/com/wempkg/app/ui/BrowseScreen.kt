@@ -1,5 +1,6 @@
 package com.wempkg.app.ui
 
+import android.content.pm.PackageManager
 import android.graphics.drawable.Animatable
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
@@ -1159,14 +1160,20 @@ internal fun WorkshopFloatBar() {
     }
     val context = LocalContext.current
     val density = LocalDensity.current
-    // 横屏/矮屏展开筛选时收起排序与翻页行，把纵向空间让给筛选列表；高度仍按可用空间收紧，避免被底栏盖住
-    val screenHeight = LocalConfiguration.current.screenHeightDp.dp
-    val shortScreen = LocalConfiguration.current.screenHeightDp < 500
-    val compactFilters = shortScreen && store.showFilters
-    val filterMaxHeight = if (shortScreen) {
+    // 手机横屏/矮屏展开筛选时才收起排序与翻页行，把纵向空间让给筛选列表；
+    // 平板（sw600dp+）与车机屏幕更宽裕，保留排序/翻页行。筛选面板高度按当前可用高度动态计算，避免被底栏盖住。
+    val config = LocalConfiguration.current
+    val screenHeight = config.screenHeightDp.dp
+    val automotive = remember(context) {
+        context.packageManager.hasSystemFeature(PackageManager.FEATURE_AUTOMOTIVE)
+    }
+    val largeScreenDevice = automotive || config.smallestScreenWidthDp >= 600
+    val compactScreen = config.screenHeightDp < 500 && !largeScreenDevice
+    val compactFilters = compactScreen && store.showFilters
+    val filterMaxHeight = if (compactScreen) {
         (screenHeight - 230.dp).coerceIn(96.dp, 260.dp)
     } else {
-        360.dp
+        (screenHeight - 300.dp).coerceIn(140.dp, 360.dp)
     }
     val fx = Glass.config.floatBar
     val scope = rememberCoroutineScope()
