@@ -147,7 +147,6 @@ fun SettingsScreen(
     var confirmExit by remember { mutableStateOf(false) }
     // 液态玻璃配置：只读写本地 SP，不走网络下发
     var glassFloatOpen by remember { mutableStateOf(false) }
-    var dataSaverOpen by remember { mutableStateOf(false) }
     var glassOpen by remember { mutableStateOf(false) }
     var glassText by remember { mutableStateOf("") }
     var glassMsg by remember { mutableStateOf<String?>(null) }
@@ -448,7 +447,7 @@ fun SettingsScreen(
                 SettingRow(
                     t("省流模式","Data saver"),
                     dataSaverSummary(GlassBridge.dataSaverConfig),
-                ) { dataSaverOpen = true }
+                ) { activeSheet = "datasaver" }
             }
 
             SettingsCard(t("外观","Appearance")) {
@@ -842,6 +841,55 @@ fun SettingsScreen(
                     .padding(start = 20.dp, end = 20.dp, top = 4.dp, bottom = 28.dp),
             ) {
                 when (sheet) {
+                    "datasaver" -> {
+                        SheetTitle(t("省流模式","Data saver"))
+                        Text(
+                            t("按需选择省流项目，可单独开启或关闭；只影响自动请求，不影响主动打开详情、下载或手动刷新。",
+                              "Pick each saving option independently; only automatic requests are affected, not manual detail opening, downloads or refreshes."),
+                            color = Glass.InkFaint,
+                            fontSize = 11.sp,
+                            lineHeight = 16.sp,
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        val ds = GlassBridge.dataSaverConfig
+                        SettingToggleRow(
+                            label = t("列表预览仅用缓存","List previews from cache only"),
+                            summary = t("不自动下载未缓存的缩略图，未命中时显示占位提示","Do not download uncached thumbnails; show a placeholder instead"),
+                            checked = ds.cachedOnlyPreviews,
+                            onCheckedChange = {
+                                applyDataSaverConfig(context, GlassBridge.dataSaverConfig.copy(cachedOnlyPreviews = it))
+                            },
+                        )
+                        SettingsRowDivider()
+                        SettingToggleRow(
+                            label = t("停止翻页预取","Disable next-page prefetch"),
+                            summary = t("工坊列表不再提前加载下一页，改为滑到底后手动触发","Stop prefetching the next page; load manually at the bottom"),
+                            checked = ds.disablePrefetch,
+                            onCheckedChange = {
+                                applyDataSaverConfig(context, GlassBridge.dataSaverConfig.copy(disablePrefetch = it))
+                            },
+                        )
+                        SettingsRowDivider()
+                        SettingToggleRow(
+                            label = t("详情主图仅用缓存","Detail image from cache only"),
+                            summary = t("打开壁纸详情时只显示已缓存封面，不自动下载大图","Show cached detail covers only; do not download large previews automatically"),
+                            checked = ds.cachedOnlyDetail,
+                            onCheckedChange = {
+                                applyDataSaverConfig(context, GlassBridge.dataSaverConfig.copy(cachedOnlyDetail = it))
+                            },
+                        )
+                        SettingsRowDivider()
+                        SettingToggleRow(
+                            label = t("启动不自动刷新工坊","Skip startup workshop refresh"),
+                            summary = t("已有本地缓存时跳过启动自动刷新列表与筛选分组；下拉刷新或改筛选仍会联网","When cached data exists, skip startup list/filter refresh; pull-to-refresh or filter changes still fetch"),
+                            checked = ds.skipBrowseRefresh,
+                            onCheckedChange = {
+                                applyDataSaverConfig(context, GlassBridge.dataSaverConfig.copy(skipBrowseRefresh = it))
+                            },
+                        )
+                        SheetFooter { activeSheet = null }
+                    }
+
                     "account" -> {
                         SheetTitle(t("Steam 账号","Steam account"))
                         if (loggedIn) {
@@ -1629,10 +1677,6 @@ fun SettingsScreen(
                 glassOpen = true
             },
         )
-    }
-
-    if (dataSaverOpen) {
-        DataSaverFloat { dataSaverOpen = false }
     }
 
     if (glassOpen) {
