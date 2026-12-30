@@ -5173,13 +5173,29 @@ await testAsync('安卓首启优化：node_modules 瘦身 + assets 单 zip + bui
   mk('foo/test/a.js', 'x');
   mk('foo/docs/guide.md', 'x');
   mk('foo/index.d.ts', 'x');
+  mk('foo/index.ts', 'x');
+  mk('foo/msg.proto', 'syntax = "proto3";');
   mk('foo/index.js.map', '{}');
   mk('foo/.eslintrc.js', 'x');
   mk('foo/LICENSE.md', 'license');
   mk('foo/NOTICE.txt', 'notice');
   mk('foo/COPYING', 'copying');
   mk('protobufjs/index.js', 'module.exports=2;');
+  mk('protobufjs/scripts/postinstall.js', 'x');
+  mk('protobufjs/dist/protobuf.js', 'x');
   mk('protobufjs/cli/bin/pbjs', 'x');
+  mk('lzma-wasm/dist/cjs/index.cjs', 'x');
+  mk('lzma-wasm/dist/esm/index.js', 'x');
+  mk('lzma-wasm/dist/iife/index.js', 'x');
+  mk('psl/dist/psl.cjs', 'x');
+  mk('psl/dist/psl.mjs', 'x');
+  mk('psl/dist/psl.umd.cjs', 'x');
+  mk('psl/data/rules.js', 'x');
+  mk('pngjs/browser.js', 'x');
+  mk('pngjs/lib/png.js', 'x');
+  mk('steam-user/protobufs/generated/_load.js', 'x');
+  mk('steam-user/protobufs/generated/_types.js', 'x');
+  mk('.package-lock.json', '{}');
   mk('protobufjs/cli/node_modules/lodash/lodash.js', 'x');
   mk('protobufjs/cli/node_modules/lodash/fp/map.js', 'x');
   mk('lodash/lodash.js', 'x');
@@ -5195,9 +5211,23 @@ await testAsync('安卓首启优化：node_modules 瘦身 + assets 单 zip + bui
   assert.ok(fs.existsSync(path.join(nm, 'foo', 'COPYING')), 'COPYING 要保留');
   assert.ok(!fs.existsSync(path.join(nm, 'foo', 'test')), 'test/ 要删');
   assert.ok(!fs.existsSync(path.join(nm, 'foo', 'index.d.ts')), '*.d.ts 要删');
+  assert.ok(!fs.existsSync(path.join(nm, 'foo', 'index.ts')), '*.ts 要删');
+  assert.ok(!fs.existsSync(path.join(nm, 'foo', 'msg.proto')), '*.proto 要删');
   assert.ok(!fs.existsSync(path.join(nm, 'foo', 'index.js.map')), '*.map 要删');
   assert.ok(!fs.existsSync(path.join(nm, 'protobufjs', 'cli')), 'protobufjs 的 cli 整套要删');
+  assert.ok(!fs.existsSync(path.join(nm, 'protobufjs', 'dist')), 'protobufjs 浏览器 dist 要删');
+  assert.ok(!fs.existsSync(path.join(nm, 'protobufjs', 'scripts')), 'protobufjs 生成脚本要删');
   assert.ok(fs.existsSync(path.join(nm, 'protobufjs', 'index.js')), 'protobufjs 本体要留');
+  assert.ok(fs.existsSync(path.join(nm, 'lzma-wasm', 'dist', 'cjs', 'index.cjs')), 'lzma-wasm cjs 入口要留');
+  assert.ok(!fs.existsSync(path.join(nm, 'lzma-wasm', 'dist', 'esm')), 'lzma-wasm esm 副本要删');
+  assert.ok(fs.existsSync(path.join(nm, 'psl', 'dist', 'psl.cjs')), 'psl cjs 入口要留');
+  assert.ok(!fs.existsSync(path.join(nm, 'psl', 'dist', 'psl.mjs')), 'psl esm 副本要删');
+  assert.ok(!fs.existsSync(path.join(nm, 'psl', 'data')), 'psl 外置 data 要删');
+  assert.ok(!fs.existsSync(path.join(nm, 'pngjs', 'browser.js')), 'pngjs 浏览器构建要删');
+  assert.ok(fs.existsSync(path.join(nm, 'pngjs', 'lib', 'png.js')), 'pngjs Node 入口要留');
+  assert.ok(!fs.existsSync(path.join(nm, 'steam-user', 'protobufs', 'generated', '_types.js')), '_types.js 要删');
+  assert.ok(fs.existsSync(path.join(nm, 'steam-user', 'protobufs', 'generated', '_load.js')), 'protobuf 加载器要留');
+  assert.ok(!fs.existsSync(path.join(nm, '.package-lock.json')), '.package-lock.json 要删');
   assert.ok(!fs.existsSync(path.join(nm, 'lodash', 'fp')), 'lodash 的 fp/ 副本要删');
   assert.ok(fs.existsSync(path.join(nm, 'lodash', 'lodash.js')), 'lodash 运行时入口要留');
 
@@ -5222,6 +5252,14 @@ await testAsync('安卓首启优化：node_modules 瘦身 + assets 单 zip + bui
     // 第二次跑时目录已删，zip 不动；buildId 不变即可
     assert.strictEqual(m1.buildId, m2.buildId, '同样内容 buildId 必须稳定');
   }
+
+  // 2.5) 打包脚本必须拒绝 bin/rust-tex（Android 由 jniLibs/librusttex.so 提供引擎）
+  const projBad = path.join(root, 'assets-bad', 'nodejs-project');
+  fs.mkdirSync(path.join(projBad, 'bin'), { recursive: true });
+  fs.writeFileSync(path.join(projBad, 'package.json'), '{"name":"x"}');
+  fs.writeFileSync(path.join(projBad, 'bin', 'wempkg.js'), 'console.log(1)\n');
+  fs.writeFileSync(path.join(projBad, 'bin', 'rust-tex'), 'ELF');
+  assert.throws(() => execFileSync(process.execPath, [bundle, projBad], { stdio: 'pipe' }), 'bin/rust-tex 不能被打进 assets');
 
   // 3) 安卓侧确实用了 stamp + zip（源码断言，和仓库其它前端用例同风格）
   const java = fs.readFileSync(path.join(__dirname, '..', 'android', 'app', 'src', 'main', 'java', 'com', 'wempkg', 'app', 'NodeRunner.java'), 'utf8');
@@ -11761,6 +11799,9 @@ test('安卓 assets 里的 JS 必须与仓库源码一致（防止提交旧 zip�
   const exeEntries = Array.from(entries.keys()).filter((name) => /\.exe$/i.test(name));
   assert.deepStrictEqual(exeEntries, [],
     `assets zip 不应包含 Windows 可执行文件：${exeEntries.join(', ')}`);
+  const nativeEntries = Array.from(entries.keys()).filter((name) => /^bin\/rust-tex(?:\.exe)?$/i.test(name));
+  assert.deepStrictEqual(nativeEntries, [],
+    `assets zip 不应包含 bin/rust-tex：${nativeEntries.join(', ')}`);
   let checked = 0;
   for (const [name, data] of entries) {
     if (!dirs.some((d) => name.startsWith(d + '/'))) continue;

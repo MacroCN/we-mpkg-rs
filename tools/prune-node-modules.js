@@ -5,9 +5,10 @@
  *
  * 删什么：
  *   - 文档 / 测试 / 示例 / 覆盖率 / CI 配置（*.md、test/、docs/、.github/ …）
- *   - TypeScript 声明、source map、.tsbuildinfo（Node 不读）
+ *   - TypeScript/Proto 源码、source map、.tsbuildinfo（Node 运行时只加载编译后的 JS/JSON）
  *   - protobufjs 的 cli/（里面还挂着一整套 lodash，2000+ 个文件，运行时用不到）
  *   - lodash 的 fp/ amd/ cjs/ modules/ jsdoc/ 多份副本，只留 lodash.js
+ *   - 依赖包里的浏览器/重复构建、生成脚本、类型提示与 npm 安装清单
  *
  * 不删什么：dist/ lib/ src/ protobufs/ 这些可能被 package.json 的 main 指向的目录。
  *
@@ -28,6 +29,8 @@ const DROP_FILE = [
   /\.markdown$/i,
   /\.map$/i,
   /\.d\.ts$/i,
+  /\.ts$/i,
+  /\.proto$/i,
   /\.tsbuildinfo$/i,
   /^(changelog|history|authors|contributing)(\.|$)/i,
   /^\.(eslintrc|prettierrc|editorconfig|travis|appveyor|npmignore|gitignore|gitattributes)/i,
@@ -167,6 +170,26 @@ function main() {
     }
   } catch (e) {
     console.warn(`  开发依赖裁剪跳过: ${e.message}`);
+  }
+
+  // 明确不会被运行时加载的文件：保留各包 package.json 指向的入口、LICENSE 与运行时数据。
+  // 逐个列出而不是按名字全局删，避免以后新增依赖时误删运行时需要的文件。
+  const PACKAGE_DROP = [
+    'lzma-wasm/dist/esm', 'lzma-wasm/dist/iife',               // require 走 dist/cjs
+    'psl/dist/psl.mjs', 'psl/dist/psl.umd.cjs', 'psl/data',    // main/require 指向自包含的 psl.cjs
+    'psl/browserstack-logo.svg', 'psl/vite.config.js',
+    'pngjs/browser.js',                                        // Node 入口是 lib/png.js
+    'protobufjs/dist', 'protobufjs/scripts',                   // main -> src，dist 仅浏览器构建
+    'steam-user/scripts', 'steam-appticket/scripts',
+    'steam-user/protobufs/generated/_types.js',                // 只给生成脚本/类型提示用
+    '.package-lock.json',                                      // npm 安装清单，运行时不需要
+  ];
+  for (const rel of PACKAGE_DROP) {
+    const abs = path.join(root, ...rel.split('/'));
+    if (!fs.existsSync(abs)) continue;
+    let kind = 'file';
+    try { kind = fs.lstatSync(abs).isDirectory() ? 'dir' : 'file'; } catch { /* ignore */ }
+    ctx.drop(abs, kind);
   }
 
   // .bin 里全是给 shell 用的符号链接（tsc、prettier…），APK 里没有 shell，
