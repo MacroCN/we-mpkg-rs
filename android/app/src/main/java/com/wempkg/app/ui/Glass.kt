@@ -732,10 +732,14 @@ fun GlassNavBar(
     selected: Int,
     onSelect: (Int) -> Unit,
     items: List<Pair<String, String>>,
+    /** 整条底栏的布局修饰符（宽屏下由调用方限宽并居中） */
+    modifier: Modifier = Modifier,
     /** 页面横向滑动时的连续位置（currentPage + offsetFraction），药丸跟着手指走 */
     progress: Float = -1f,
     /** 整页内容录成的 Backdrop：底栏把它模糊/折射后裁进胶囊 */
     backdrop: Backdrop? = null,
+    /** 折叠屏竖向折痕：在底栏中间留出中缝，避免中间 Tab 正好压在折痕上 */
+    centerGap: Dp = 0.dp,
     /** 双击同一格：回到该页顶部 */
     onDoubleTap: (Int) -> Unit = {},
 ) {
@@ -808,12 +812,15 @@ fun GlassNavBar(
     var lastTapSlot by remember { mutableStateOf(-1) }
     var lastTapMs by remember { mutableStateOf(0L) }
 
+    val splitGap = centerGap.coerceAtLeast(0.dp)
+    val splitAt = if (splitGap > 0.dp && items.size >= 2) items.size / 2 else -1
+
     BoxWithConstraints(
-        Modifier
+        modifier
             .fillMaxWidth()
             .padding(horizontal = padH, vertical = padV),
     ) {
-        val seg = (maxWidth - gap * 2) / items.size
+        val seg = ((maxWidth - gap * 2 - splitGap).coerceAtLeast(0.dp)) / items.size
         val pos = if (progress >= 0f && !progress.isNaN()) progress else selected.toFloat()
         // 静止时药丸跟着翻页进度走；按住时直接以手指为中心
         // 中心优先用图标实测位置（相对胶囊左缘），没测到再退回 dp 公式
@@ -845,9 +852,12 @@ fun GlassNavBar(
             label = "pillCenter",
         )
         val pillCenter = with(density) { centerPx.toDp() }
-        // 一格的真实宽度：图标中心间距（实测），没测到用公式
+        // 一格的真实宽度：取相邻图标中心的最小间距（实测），折叠屏底栏两侧格宽不等时
+        // 也能保证胶囊不越过相邻格子；没测到再用公式兜底。
         val cellPx = if (items.size > 1 && iconCx.size >= items.size) {
-            (measuredCenter(items.size - 1) - measuredCenter(0)) / (items.size - 1)
+            (0 until items.size - 1)
+                .minOf { measuredCenter(it + 1) - measuredCenter(it) }
+                .coerceAtLeast(1f)
         } else with(density) { seg.toPx() }
         val cellDp = with(density) { cellPx.toDp() }
         // 液态玻璃材质原则：玻璃是承载控件的功能层，控件本身在玻璃之上；
@@ -897,9 +907,18 @@ fun GlassNavBar(
             ) {
                 items.forEachIndexed { index, (_, label) ->
                     val active = index == selected
+                    if (splitAt > 0 && index == splitAt) {
+                        Spacer(Modifier.width(splitGap))
+                    }
+                    // 有折痕中缝时，左右两组各占一半宽度，中缝严格落在屏幕中线；
+                    // 左 2 格 / 右 3 格时两侧单格宽度不同，但点击热区都以实测图标中心判定。
+                    val cellWeight = if (splitAt > 0) {
+                        val groupCount = if (index < splitAt) splitAt else items.size - splitAt
+                        0.5f / groupCount.coerceAtLeast(1)
+                    } else 1f
                     Column(
                         Modifier
-                            .weight(1f)
+                            .weight(cellWeight)
                             .fillMaxHeight()
                             .then(
                                 if (measureCenters) {

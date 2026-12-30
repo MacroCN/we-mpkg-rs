@@ -140,6 +140,8 @@ dependencies {
     implementation 'androidx.activity:activity-compose:1.13.1'
     // WindowCompat / WindowInsetsControllerCompat：沉浸式按 Android 15+ 的标准写法
     implementation 'androidx.core:core-ktx:1.20.0'
+    // 折叠屏折痕/铰链位置（WindowInfoTracker / FoldingFeature），用于避让折痕与自适应列数
+    implementation 'androidx.window:window:1.5.1'
     // 工坊缩略图加载（Compose 版 Figure）
     implementation 'io.coil-kt.coil3:coil-compose:3.7.0'
     // 工坊预览大量是 GIF/动态 WebP：不加这个解码器 Coil 只会解出第一帧或直接黑屏

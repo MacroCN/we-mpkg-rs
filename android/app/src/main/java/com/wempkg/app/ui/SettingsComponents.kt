@@ -32,6 +32,7 @@ import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
@@ -42,22 +43,24 @@ import androidx.compose.ui.unit.sp
 internal fun SettingsCardGrid(
     twoCol: Boolean,
     modifier: Modifier = Modifier,
+    /** 列间距；折叠屏竖向折痕时由调用方放大到折痕中缝宽度 */
+    gap: Dp = 12.dp,
     content: @Composable () -> Unit,
 ) {
     Layout(content = content, modifier = modifier) { measurables, constraints ->
-        val gap = 12.dp.roundToPx()
+        val gapPx = gap.roundToPx()
         val fullW = constraints.maxWidth
-        val cardW = if (twoCol) ((fullW - gap).coerceAtLeast(0)) / 2 else fullW
+        val cardW = if (twoCol) ((fullW - gapPx).coerceAtLeast(0)) / 2 else fullW
         val childConstraints = Constraints(minWidth = cardW, maxWidth = cardW)
         val placeables = measurables.map { it.measure(childConstraints) }
         if (!twoCol) {
             var y = 0
             val positions = placeables.map { p ->
                 val top = y
-                y += p.height + gap
+                y += p.height + gapPx
                 top
             }
-            layout(fullW, (y - gap).coerceAtLeast(0)) {
+            layout(fullW, (y - gapPx).coerceAtLeast(0)) {
                 placeables.forEachIndexed { i, p -> p.placeRelative(0, positions[i]) }
             }
         } else {
@@ -67,13 +70,13 @@ internal fun SettingsCardGrid(
             for (p in placeables) {
                 if (yLeft <= yRight) {
                     positions.add(0 to yLeft)
-                    yLeft += p.height + gap
+                    yLeft += p.height + gapPx
                 } else {
-                    positions.add(cardW + gap to yRight)
-                    yRight += p.height + gap
+                    positions.add(cardW + gapPx to yRight)
+                    yRight += p.height + gapPx
                 }
             }
-            layout(fullW, (maxOf(yLeft, yRight) - gap).coerceAtLeast(0)) {
+            layout(fullW, (maxOf(yLeft, yRight) - gapPx).coerceAtLeast(0)) {
                 placeables.forEachIndexed { i, p ->
                     p.placeRelative(positions[i].first, positions[i].second)
                 }

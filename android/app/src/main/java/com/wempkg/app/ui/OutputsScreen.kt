@@ -793,9 +793,11 @@ fun OutputsScreen() {
                     GlassButton(t("清除筛选", "Clear filters"), primary = true) { resetFilters() }
                 }
                 else -> BoxWithConstraints(Modifier.fillMaxSize()) {
-                    val twoCol = maxWidth >= 600.dp
+                    val fold = LocalFoldInfo.current
+                    val columns = UiLayoutPolicy.listGridColumns(maxWidth.value, fold.hasVerticalHinge)
+                    val gridGap = UiLayoutPolicy.gridGapDp(10.0f, fold.hasVerticalHinge, fold.hingeWidthDp).dp
                     LazyVerticalGrid(
-                        columns = GridCells.Fixed(if (twoCol) 2 else 1),
+                        columns = GridCells.Fixed(columns),
                         state = gridState,
                         modifier = Modifier.fillMaxSize(),
                         contentPadding = PaddingValues(
@@ -804,7 +806,7 @@ fun OutputsScreen() {
                             top = 6.dp,
                             bottom = if (selectMode) 156.dp else if (GlassBridge.navVisible) 96.dp else 20.dp,
                         ),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(gridGap),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         if (error != null) {

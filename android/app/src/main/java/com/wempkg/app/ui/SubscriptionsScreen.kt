@@ -347,16 +347,18 @@ fun SubscriptionsScreen() {
                     GlassButton(t("导入订阅", "Import subscriptions"), primary = true, compact = true, enabled = !syncBusy && !backupBusy) { importDialogOpen = true }
                 }
                 else -> BoxWithConstraints(Modifier.fillMaxSize()) {
-                    val twoCol = maxWidth >= 600.dp
+                    val fold = LocalFoldInfo.current
+                    val columns = UiLayoutPolicy.listGridColumns(maxWidth.value, fold.hasVerticalHinge)
+                    val gridGap = UiLayoutPolicy.gridGapDp(10.0f, fold.hasVerticalHinge, fold.hingeWidthDp).dp
                     LazyVerticalGrid(
-                        columns = GridCells.Fixed(if (twoCol) 2 else 1),
+                        columns = GridCells.Fixed(columns),
                         modifier = Modifier.fillMaxSize(),
                         state = gridState,
                         contentPadding = PaddingValues(
                             start = 16.dp, end = 16.dp, top = 4.dp,
                             bottom = if (selecting) 156.dp else if (GlassBridge.navVisible) 96.dp else 16.dp,
                         ),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(gridGap),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         items(items, key = { it.id }) { item ->

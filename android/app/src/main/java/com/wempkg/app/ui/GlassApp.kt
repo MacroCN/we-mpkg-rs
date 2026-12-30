@@ -38,6 +38,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.TextButton
@@ -45,6 +46,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -462,8 +464,10 @@ fun GlassApp(baseUrl: String) {
     // 探测失败也要收起启动画面，否则用户只能强杀
     val splashOn = !((ready || bootFailed != null) && minElapsed)
     val splashAlpha by animateFloatAsState(if (splashOn) 1f else 0f, tween(420), label = "splash")
+    val foldInfo = rememberFoldInfo()
 
     GlassTheme {
+        CompositionLocalProvider(LocalFoldInfo provides foldInfo) {
         // 四个页面放进横向 Pager：左右滑动切换（对齐 IT 之家的 ViewPager2 行为）
         val pager = rememberPagerState(pageCount = { 5 })
         // 底栏 / 悬浮搜索栏是否需要背景 Backdrop：两者都关闭模糊/折射（省电模板）或 Miuix 档时，
@@ -597,9 +601,11 @@ fun GlassApp(baseUrl: String) {
                         exit = fadeOut() + slideOutVertically { it / 2 },
                     ) {
                         GlassNavBar(
+                            modifier = Modifier.widthIn(max = UiLayoutPolicy.NAV_MAX_WIDTH_DP.dp),
                             onDoubleTap = { if (it == pager.currentPage) GlassBridge.scrollTopTick++ },
                             selected = pager.currentPage,
                             progress = pager.currentPage + pager.currentPageOffsetFraction,
+                            centerGap = if (foldInfo.hasVerticalHinge) foldInfo.gutterDp.dp else 0.dp,
                             onSelect = { target ->
                                 GlassBridge.navVisible = true
                                 pageScope.launch { pager.animateScrollToPage(target) }
@@ -741,6 +747,7 @@ fun GlassApp(baseUrl: String) {
                     onRetry = { bootAttempt++ },
                 )
             }
+        }
         }
     }
 }

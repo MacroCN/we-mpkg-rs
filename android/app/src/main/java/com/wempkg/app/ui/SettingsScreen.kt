@@ -408,7 +408,13 @@ fun SettingsScreen(
             return@Column
         }
         BoxWithConstraints(Modifier.fillMaxSize()) {
-            val twoCol = maxWidth >= 600.dp
+            val fold = LocalFoldInfo.current
+            val twoCol = UiLayoutPolicy.settingsColumns(maxWidth.value) == 2
+            val cardGap = if (fold.hasVerticalHinge) {
+                UiLayoutPolicy.foldGutterDp(fold.hingeWidthDp).dp
+            } else {
+                12.dp
+            }
             // 双栏用两列独立堆叠（瀑布流），避免按行对齐时短卡片下方留下大片空白
             SettingsCardGrid(
                 twoCol = twoCol,
@@ -422,6 +428,7 @@ fun SettingsScreen(
                         top = 4.dp,
                         bottom = if (GlassBridge.navVisible) 180.dp else 28.dp,
                     ),
+                gap = cardGap,
             ) {
             SettingsCard(t("账号与连接","Account & connection")) {
                 SettingRow(
