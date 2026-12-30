@@ -3,6 +3,7 @@ package com.wempkg.app.ui
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
+import androidx.compose.runtime.Immutable
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
@@ -250,6 +251,7 @@ fun JSONObject.objOf(key: String): JSONObject? = optJSONObject(key)
 fun JSONObject.arrOf(key: String): JSONArray? = optJSONArray(key)
 
 /** 工坊条目（/api/browse、/api/item 归一化后的字段） */
+@Immutable
 data class ShopItem(
     val id: String,
     val title: String,
@@ -267,6 +269,7 @@ data class ShopItem(
     val partial: Boolean = false,
 )
 
+@Immutable
 data class CompatPreview(
     val level: String = "unknown",
     val type: String = "unknown",

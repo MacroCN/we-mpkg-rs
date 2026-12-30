@@ -539,6 +539,72 @@ const server = http.createServer(async (req, res) => {
     if (pn === '/api/version' && req.method === 'GET') {
       return json(res, 200, runtimeVersionInfo());
     }
+    // 性能摘要：给诊断包的 perf-summary.json 用，只读当前进程/队列/附近分享计数，
+    // 不主动发起网络探测、不返回任何本机路径；供定位「界面卡、Node 慢、下载慢」时对账。
+    if (pn === '/api/diagnostics/performance' && req.method === 'GET') {
+      const memory = process.memoryUsage();
+      const cpu = process.cpuUsage();
+      let jobs = null;
+      try {
+        const st = await dlhub.pingHub(HUB_PORT, 800);
+        if (st) {
+          jobs = {
+            total: Number(st.total) || 0,
+            running: Number(st.running) || 0,
+            runningDownload: Number(st.runningDownload) || 0,
+            runningConvert: Number(st.runningConvert) || 0,
+            maxConcurrent: Number(st.maxConcurrent) || 0,
+            maxConvertConcurrent: Number(st.maxConvertConcurrent) || 0,
+            queued: Number(st.queued) || 0,
+            queuedConvert: Number(st.queuedConvert) || 0,
+            active: Number(st.active) || 0,
+            done: Number(st.done) || 0,
+            failed: Number(st.failed) || 0,
+          };
+        }
+      } catch { /* 下载中心没起来或正在重启：jobs 留空，不影响其它指标 */ }
+      let threads = null;
+      try {
+        const ts = require('./threadstat');
+        const child = ts.childCpuTotalMs();
+        threads = {
+          nodeCpuMs: Math.round(ts.nodeCpuMs()),
+          childCpuMs: child == null ? null : Math.round(child),
+        };
+      } catch { /* 非 Linux/Android 或 /proc 不可读 */ }
+      let near = null;
+      try {
+        const n = nearShare().activeActivity();
+        near = {
+          active: !!(n && n.active),
+          sending: !!(n && n.sending),
+          receiving: !!(n && n.receiving),
+          locks: !!(n && n.locks),
+        };
+      } catch { /* 附近分享模块异常不影响性能摘要 */ }
+      let mainThreadMs = {};
+      let freezeStats = {};
+      try { mainThreadMs = require('./mstats').snapshot(); } catch { /* ignore */ }
+      try { freezeStats = require('./freeze').stats(); } catch { /* ignore */ }
+      return json(res, 200, {
+        ok: true,
+        at: Date.now(),
+        node: { version: process.versions.node, uptimeMs: Math.round(process.uptime() * 1000) },
+        memory: {
+          rss: Math.round(memory.rss),
+          heapUsed: Math.round(memory.heapUsed),
+          heapTotal: Math.round(memory.heapTotal),
+          external: Math.round(memory.external),
+          arrayBuffers: Math.round(memory.arrayBuffers || 0),
+        },
+        cpuMs: { user: Math.round(cpu.user / 1000), system: Math.round(cpu.system / 1000) },
+        mainThreadMs,
+        threads,
+        freeze: freezeStats,
+        jobs,
+        near,
+      });
+    }
     // Android 保活服务轮询：只读本机状态，绝不在这里启动下载中心或做网络请求。
     // 只有真正有任务在推进（排队/下载/打包、CDN 测速、检查更新）才返回 active=true。
     if (pn === '/api/activity' && req.method === 'GET') {

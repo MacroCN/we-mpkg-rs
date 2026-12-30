@@ -42,6 +42,7 @@ object ImageLoaderSetup {
                     add(OkHttpNetworkFetcherFactory())
                 }
                 .crossfade(true)
+                .eventListener(ImageCacheStats.listener)
                 .memoryCache {
                     MemoryCache.Builder()
                         .maxSizePercent(app, 0.20)

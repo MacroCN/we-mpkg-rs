@@ -8180,6 +8180,21 @@ test('saveToken replace：换账号不继承旧账号名', () => {
         assert.ok(!('path' in j.rust) && !JSON.stringify(j).includes('/home/'), '不能带本机路径等内部细节');
       });
 
+      await testAsync('HTTP：/api/diagnostics/performance 返回性能摘要且不泄露本机路径', async () => {
+        const r = await req('/api/diagnostics/performance', {}, UI_TOKEN);
+        assert.strictEqual(r.status, 200, `期望 200，实际 ${r.status}`);
+        const j = await r.json();
+        assert.strictEqual(j.ok, true);
+        assert.strictEqual(j.node.version, process.versions.node);
+        assert.ok(j.node.uptimeMs >= 0);
+        assert.ok(j.memory && typeof j.memory.heapUsed === 'number' && typeof j.memory.rss === 'number');
+        assert.ok(j.cpuMs && typeof j.cpuMs.user === 'number' && typeof j.cpuMs.system === 'number');
+        assert.ok(j.mainThreadMs && typeof j.mainThreadMs.recvCopy === 'number');
+        assert.ok(j.freeze && typeof j.freeze.totalFrozenMs === 'number');
+        assert.ok(j.threads && typeof j.threads.nodeCpuMs === 'number');
+        assert.ok(!JSON.stringify(j).includes('/home/'), '性能摘要不能带本机路径');
+      });
+
       await testAsync('HTTP：autoResumeHub 走 warmHub 拉起下载中心（安卓恢复中断任务）', async () => {
         const dlhubMod = require('../src/dlhub');
         const origPing = dlhubMod.pingHub;
