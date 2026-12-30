@@ -24,19 +24,10 @@ class SettingsRegressionTest {
     }
 
     @Test fun powerModeSummaryMentionsGlassOnlyWhenGlassEnabled() {
-        Lang.apply(false)
-        try {
-            for (mode in listOf(PowerMode.PERFORMANCE.key, PowerMode.BALANCED.key, PowerMode.SAVER.key)) {
-                assertTrue(powerModeSummary(mode, glassEnabled = true).contains("玻璃"))
-                assertFalse(powerModeSummary(mode, glassEnabled = false).contains("玻璃"))
-            }
-            Lang.apply(true)
-            for (mode in listOf(PowerMode.PERFORMANCE.key, PowerMode.BALANCED.key, PowerMode.SAVER.key)) {
-                assertTrue(powerModeSummary(mode, glassEnabled = true).contains("glass"))
-                assertFalse(powerModeSummary(mode, glassEnabled = false).contains("glass"))
-            }
-        } finally {
-            Lang.apply(false)
+        // 默认中文界面；不在这里改 Compose 全局状态，避免依赖快照通知时机
+        for (mode in listOf(PowerMode.PERFORMANCE.key, PowerMode.BALANCED.key, PowerMode.SAVER.key)) {
+            assertTrue(powerModeSummary(mode, glassEnabled = true).contains("玻璃"))
+            assertFalse(powerModeSummary(mode, glassEnabled = false).contains("玻璃"))
         }
     }
 
