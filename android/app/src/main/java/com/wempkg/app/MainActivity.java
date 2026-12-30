@@ -1046,6 +1046,8 @@ public class MainActivity extends ComponentActivity {
      * 壁纸引擎（io.wallpaperengine.weclient）注册了 application/vnd.mpkg 的 VIEW 过滤器，
      * 但它没有存储权限，所以必须用我们自己的 content:// + 临时读权限，
      * 并且显式限定包名，否则系统会弹出「用哪个应用打开」的选择框。
+     * 注意：WE 的 BrowseActivity 是 singleTop。如果它已经在后台，只带 NEW_TASK 可能复用旧实例，
+     * 导入会卡在「导入中」；所以显式拉起时用 NEW_TASK | CLEAR_TASK，让导入从新任务开始。
      */
     private String sendToWallpaperEngine(final String path) {
         if (path == null || path.trim().isEmpty()) return uiText("✘ 没有拿到 mpkg 路径", "✘ No mpkg path");
@@ -1061,8 +1063,11 @@ public class MainActivity extends ComponentActivity {
                 Uri uri = MpkgProvider.uriFor(f);
                 Intent it = new Intent(Intent.ACTION_VIEW);
                 it.setDataAndType(uri, "application/vnd.mpkg");
+                // WE 在后台时旧 BrowseActivity 可能被复用（singleTop），导入卡在「导入中」；
+                // 清掉 WE 自己的旧任务，强制用新实例接收这份 mpkg。
                 it.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
-                        | Intent.FLAG_ACTIVITY_NEW_TASK);
+                        | Intent.FLAG_ACTIVITY_NEW_TASK
+                        | Intent.FLAG_ACTIVITY_CLEAR_TASK);
                 if (installed) {
                     // 显式组件最稳：壁纸引擎的入口固定是 .BrowseActivity，
                     // 走 setPackage/隐式解析在 Android 11+ 上可能被过滤成系统选择框
@@ -1078,7 +1083,9 @@ public class MainActivity extends ComponentActivity {
                     // 再退一步：只限定包名，由系统在该包内解析
                     Intent byPkg = new Intent(Intent.ACTION_VIEW);
                     byPkg.setDataAndType(uri, "application/vnd.mpkg");
-                    byPkg.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+                    byPkg.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                            | Intent.FLAG_ACTIVITY_NEW_TASK
+                            | Intent.FLAG_ACTIVITY_CLEAR_TASK);
                     byPkg.setPackage("io.wallpaperengine.weclient");
                     try {
                         startActivity(byPkg);
