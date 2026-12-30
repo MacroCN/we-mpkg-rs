@@ -490,6 +490,10 @@ fun BrowseScreen() {
             runCatching { applyFilters(cached, true) }
             filtersReady = true
             BootTrace.mark("filters 命中本地缓存，首屏放行")
+            if (GlassBridge.dataSaverConfig.skipBrowseRefresh) {
+                BrowseStore.filtersLoading = false
+                return@LaunchedEffect
+            }
         }
         BrowseStore.filtersLoading = true
         try {
@@ -579,6 +583,13 @@ fun BrowseScreen() {
             BrowseStore.itemsFromDisk = false
             loading = false
             BootTrace.mark("工坊首屏列表仍在新鲜期内，跳过网络刷新")
+            return@LaunchedEffect
+        }
+        // 省流模式「启动不自动刷新工坊」：已有列表（内存或磁盘缓存）时保持原样，手动下拉/改筛选仍会刷新
+        if (tick == 0 && BrowseStore.items != null && GlassBridge.dataSaverConfig.skipBrowseRefresh) {
+            BrowseStore.itemsFromDisk = false
+            loading = false
+            BootTrace.mark("省流模式：跳过工坊列表启动自动刷新")
             return@LaunchedEffect
         }
         val gen = loadGen.incrementAndGet()
@@ -760,9 +771,9 @@ fun BrowseScreen() {
                 .toSet()
         }
     }
-    // 省流关闭时，滚动到接近底部提前预取下一页；省流开启时保持「拉到底再上拉」手动加载
-    LaunchedEffect(gridState, items.size, GlassBridge.dataSaver) {
-        if (GlassBridge.dataSaver || items.size < 10) return@LaunchedEffect
+    // 省流「停止翻页预取」开启时，保持「拉到底再上拉」手动加载；否则接近底部提前预取下一页
+    LaunchedEffect(gridState, items.size, GlassBridge.dataSaverConfig.disablePrefetch) {
+        if (GlassBridge.dataSaverConfig.disablePrefetch || items.size < 10) return@LaunchedEffect
         snapshotFlow {
             val info = gridState.layoutInfo
             val last = info.visibleItemsInfo.lastOrNull()?.index ?: -1
@@ -1957,7 +1968,7 @@ private fun ShopCard(
                     .aspectRatio(16f / 10f)
                     .background(Color(0xFF0B0C10)),
             )
-            if (GlassBridge.dataSaver && thumbState is AsyncImagePainter.State.Error) {
+            if (GlassBridge.dataSaverConfig.cachedOnlyPreviews && thumbState is AsyncImagePainter.State.Error) {
                 Text(
                     t("省流模式：未缓存预览不自动加载", "Data saver: uncached preview skipped"),
                     color = Color(0xB3FFFFFF),
@@ -2316,15 +2327,32 @@ fun ShopDetail(card: ShopItem, onClose: () -> Unit) {
                 .verticalScroll(rememberScrollState())
                 .padding(bottom = 28.dp),
         ) {
-            AsyncImage(
-                model = item.preview,
-                contentDescription = null,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier
+            val detailCachedOnly = GlassBridge.dataSaverConfig.cachedOnlyDetail
+            var detailImgErr by remember(item.preview, detailCachedOnly) { mutableStateOf(false) }
+            Box(
+                Modifier
                     .fillMaxWidth()
                     .aspectRatio(16f / 10f)
                     .background(Color(0xFF0B0C10)),
-            )
+                contentAlignment = Alignment.Center,
+            ) {
+                AsyncImage(
+                    model = rememberDetailImageModel(item.preview),
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    onSuccess = { detailImgErr = false },
+                    onError = { detailImgErr = true },
+                    modifier = Modifier.fillMaxSize(),
+                )
+                if (detailCachedOnly && detailImgErr) {
+                    Text(
+                        t("省流模式：详情预览仅使用缓存", "Data saver: detail image uses cache only"),
+                        color = Color(0xB3FFFFFF),
+                        fontSize = 11.sp,
+                        modifier = Modifier.padding(horizontal = 12.dp),
+                    )
+                }
+            }
             Column(Modifier.padding(horizontal = 18.dp, vertical = 14.dp)) {
                 // 顶栏：关闭 + 预览壁纸放在图片下方的文字区，
                 // 一是浅色主题下压在封面上那种半透明白字几乎看不见，二是样式和下面

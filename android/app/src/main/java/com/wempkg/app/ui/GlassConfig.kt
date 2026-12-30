@@ -591,14 +591,24 @@ object GlassConfigStore {
         }
     }
 
-    /** 把一份 JSON 写进本地 SP 并立即生效；非法 JSON 返回 false。保存后退出内置模板。 */
-    fun applyLocalJson(context: Context, raw: String): Boolean {
-        val cfg = parseJson(raw) ?: return false
+    /** 仅更新内存中的预览状态（滑杆拖动时实时生效，不频繁写盘） */
+    fun previewLocal(cfg: GlassConfig) {
+        state.value = cfg
+    }
+
+    /** 保存一份完整配置为本地自定义并立即生效 */
+    fun applyLocalConfig(context: Context, cfg: GlassConfig) {
         state.value = cfg
         prefs(context).edit()
             .putString(KEY, cfg.toJson().toString())
             .remove(PRESET_KEY)
             .apply()
+    }
+
+    /** 把一份 JSON 写进本地 SP 并立即生效；非法 JSON 返回 false。保存后退出内置模板。 */
+    fun applyLocalJson(context: Context, raw: String): Boolean {
+        val cfg = parseJson(raw) ?: return false
+        applyLocalConfig(context, cfg)
         return true
     }
 

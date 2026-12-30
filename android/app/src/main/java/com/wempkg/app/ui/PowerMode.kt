@@ -28,11 +28,7 @@ fun applyPowerMode(context: android.content.Context, mode: PowerMode) {
     GlassConfigStore.applyPreset(context, mode.glassPreset)
 }
 
-/** 省流开关：只控制自动网络行为，不影响用户主动打开/下载 */
-fun setDataSaver(context: android.content.Context, on: Boolean) {
-    UiPrefs.setDataSaver(context, on)
-    GlassBridge.dataSaver = on
-}
+// 省流细项配置与持久化见 DataSaver.kt
 
 private val staticDecoderFactory = BitmapFactoryDecoder.Factory()
 
@@ -47,7 +43,7 @@ fun rememberFeedImageModel(url: String, widthDp: Int): Any {
     val context = LocalContext.current
     val density = LocalDensity.current
     val saver = GlassBridge.powerMode == PowerMode.SAVER.key
-    val dataSaver = GlassBridge.dataSaver
+    val dataSaver = GlassBridge.dataSaverConfig.cachedOnlyPreviews
     val px = with(density) { widthDp.dp.roundToPx() }.coerceAtLeast(64)
     return remember(url, saver, dataSaver, px) {
         if (!saver && !dataSaver) {
@@ -61,6 +57,22 @@ fun rememberFeedImageModel(url: String, widthDp: Int): Any {
                 }
                 if (dataSaver) networkCachePolicy(CachePolicy.DISABLED)
             }.build()
+        }
+    }
+}
+
+/** 详情主图：省流开启「详情主图仅使用缓存」时，网络缓存禁用，只显示已缓存图片 */
+@Composable
+fun rememberDetailImageModel(url: String): Any {
+    val context = LocalContext.current
+    val cachedOnly = GlassBridge.dataSaverConfig.cachedOnlyDetail
+    return remember(url, cachedOnly) {
+        if (!cachedOnly) {
+            url
+        } else {
+            ImageRequest.Builder(context).data(url)
+                .networkCachePolicy(CachePolicy.DISABLED)
+                .build()
         }
     }
 }

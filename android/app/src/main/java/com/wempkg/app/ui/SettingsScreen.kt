@@ -146,6 +146,8 @@ fun SettingsScreen(
     var confirmDiagExport by remember { mutableStateOf(false) }
     var confirmExit by remember { mutableStateOf(false) }
     // 液态玻璃配置：只读写本地 SP，不走网络下发
+    var glassFloatOpen by remember { mutableStateOf(false) }
+    var dataSaverOpen by remember { mutableStateOf(false) }
     var glassOpen by remember { mutableStateOf(false) }
     var glassText by remember { mutableStateOf("") }
     var glassMsg by remember { mutableStateOf<String?>(null) }
@@ -443,12 +445,10 @@ fun SettingsScreen(
                 SettingsRowDivider()
                 SettingRow(t("下载节点","Download nodes"), cdnSummary) { activeSheet = "cdn" }
                 SettingsRowDivider()
-                SettingToggleRow(
-                    label = t("省流模式","Data saver"),
-                    summary = t("停止翻页预取，列表预览只使用已缓存图片，避免额外流量","Disable page prefetch; list previews use cached images only"),
-                    checked = GlassBridge.dataSaver,
-                    onCheckedChange = { setDataSaver(context, it) },
-                )
+                SettingRow(
+                    t("省流模式","Data saver"),
+                    dataSaverSummary(GlassBridge.dataSaverConfig),
+                ) { dataSaverOpen = true }
             }
 
             SettingsCard(t("外观","Appearance")) {
@@ -496,6 +496,11 @@ fun SettingsScreen(
                         PowerMode.BALANCED.key to powerModeLabel(PowerMode.BALANCED.key),
                         PowerMode.SAVER.key to powerModeLabel(PowerMode.SAVER.key),
                     ),
+                    optionDescriptions = mapOf(
+                        PowerMode.PERFORMANCE.key to powerModeSummary(PowerMode.PERFORMANCE.key),
+                        PowerMode.BALANCED.key to powerModeSummary(PowerMode.BALANCED.key),
+                        PowerMode.SAVER.key to powerModeSummary(PowerMode.SAVER.key),
+                    ),
                     onSelect = { key ->
                         applyPowerMode(context, PowerMode.fromKey(key))
                         glassCustom = GlassConfigStore.hasLocal(context)
@@ -503,14 +508,19 @@ fun SettingsScreen(
                         glassMsg = null
                     },
                 )
+                Text(
+                    powerModeSummary(GlassBridge.powerMode),
+                    color = Glass.InkFaint,
+                    fontSize = 11.sp,
+                    lineHeight = 15.sp,
+                    modifier = Modifier.padding(bottom = 8.dp),
+                )
                 SettingsRowDivider()
                 SettingRow(
                     t("玻璃配置","Glass config"),
                     if (glassCustom) t("本地自定义","Local custom") else t("使用模板","Using preset"),
                 ) {
-                    glassText = GlassConfigStore.current().toJson().toString(2)
-                    glassMsg = null
-                    glassOpen = true
+                    glassFloatOpen = true
                 }
             }
 
@@ -1603,6 +1613,28 @@ fun SettingsScreen(
         )
     }
 
+    if (glassFloatOpen) {
+        GlassConfigFloat(
+            onDismiss = {
+                glassFloatOpen = false
+                glassCustom = GlassConfigStore.hasLocal(context)
+                glassText = GlassConfigStore.current().toJson().toString(2)
+                glassMsg = null
+            },
+            onOpenJson = {
+                glassFloatOpen = false
+                glassCustom = GlassConfigStore.hasLocal(context)
+                glassText = GlassConfigStore.current().toJson().toString(2)
+                glassMsg = null
+                glassOpen = true
+            },
+        )
+    }
+
+    if (dataSaverOpen) {
+        DataSaverFloat { dataSaverOpen = false }
+    }
+
     if (glassOpen) {
         AlertDialog(
             onDismissRequest = { glassOpen = false },
@@ -1778,7 +1810,7 @@ private fun SettingsCard(title: String, modifier: Modifier = Modifier.fillMaxWid
  * 在深色玻璃底上会亮成一块白，跟整页风格对不上。
  */
 @Composable
-private fun SettingToggleRow(
+fun SettingToggleRow(
     label: String,
     summary: String,
     checked: Boolean,
@@ -1793,9 +1825,9 @@ private fun SettingToggleRow(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(Modifier.weight(1f)) {
-            Text(label, color = Glass.Ink, fontSize = 14.5.sp, fontWeight = FontWeight.Medium)
-            Spacer(Modifier.height(3.dp))
-            Text(summary, color = Glass.InkFaint, fontSize = 11.sp)
+            Text(label, color = Glass.Ink, fontSize = 13.sp)
+            Spacer(Modifier.height(2.dp))
+            Text(summary, color = Glass.InkFaint, fontSize = 12.sp, lineHeight = 17.sp)
         }
         Spacer(Modifier.width(12.dp))
         SwitchPill(checked) { onCheckedChange(it) }
@@ -1804,7 +1836,7 @@ private fun SettingToggleRow(
 
 /** 胶囊开关本体：轨道 46x28，滑块 22，开着时滑块靠右并铺强调色 */
 @Composable
-private fun SwitchPill(checked: Boolean, onCheckedChange: (Boolean) -> Unit) {
+fun SwitchPill(checked: Boolean, onCheckedChange: (Boolean) -> Unit) {
     val trackW = 46.dp
     val trackH = 28.dp
     val pad = 3.dp
@@ -1872,12 +1904,31 @@ private fun powerModeLabel(key: String): String = when (key) {
     else -> t("性能","Performance")
 }
 
+private fun powerModeSummary(key: String): String = when (key) {
+    PowerMode.BALANCED.key -> t(
+        "玻璃降低模糊与折射；纹理批量 16 张；列表图按原尺寸解码",
+        "Lighter glass; 16 textures per batch; full-size list previews",
+    )
+    PowerMode.SAVER.key -> t(
+        "玻璃关闭模糊/折射；纹理 8 张/批；列表图下采样、静态帧并收紧解码预算",
+        "Blur/refraction off; 8 textures per batch; downsampled static previews with tighter decode budget",
+    )
+    else -> t(
+        "玻璃完整效果；纹理批量 32 张；列表图按原尺寸解码",
+        "Full glass effect; 32 textures per batch; full-size list previews",
+    )
+}
+
+private fun dataSaverSummary(cfg: DataSaverConfig): String =
+    if (cfg.anyEnabled) t("已开启 ${cfg.enabledCount} 项", "${cfg.enabledCount} on") else t("未开启", "Off")
+
 @Composable
 private fun SettingSelectRow(
     label: String,
     value: String,
     selected: String,
     options: List<Pair<String, String>>,
+    optionDescriptions: Map<String, String> = emptyMap(),
     onSelect: (String) -> Unit,
 ) {
     var expanded by remember { mutableStateOf(false) }
@@ -1929,8 +1980,16 @@ private fun SettingSelectRow(
             shadowElevation = 12.dp,
         ) {
             options.forEach { (key, text) ->
+                val desc = optionDescriptions[key]
                 DropdownMenuItem(
-                    text = { Text(text, color = Glass.Ink, fontSize = 13.sp) },
+                    text = {
+                        Column {
+                            Text(text, color = Glass.Ink, fontSize = 13.sp)
+                            if (!desc.isNullOrBlank()) {
+                                Text(desc, color = Glass.InkFaint, fontSize = 10.5.sp, lineHeight = 14.sp)
+                            }
+                        }
+                    },
                     trailingIcon = {
                         if (key == selected) Text("✓", color = Glass.Blue, fontSize = 13.sp)
                     },

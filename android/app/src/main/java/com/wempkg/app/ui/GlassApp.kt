@@ -190,7 +190,7 @@ object GlassHost {
         // 玻璃配置在首帧前同步读本地 SP，避免先闪一帧默认配色
         GlassConfigStore.loadLocal(activity)
         GlassBridge.appStartElapsed = android.os.SystemClock.elapsedRealtime()
-        GlassBridge.dataSaver = UiPrefs.dataSaver(activity)
+        GlassBridge.dataSaverConfig = DataSaverStore.load(activity)
         // 首次升级到统一性能档位：沿用旧的玻璃预设，避免模式与玻璃效果错位
         val initialMode = if (UiPrefs.hasPowerMode(activity)) {
             PowerMode.fromKey(UiPrefs.powerMode(activity))
@@ -250,8 +250,10 @@ object GlassBridge {
     var currentTab by mutableStateOf(0)
     /** 统一性能档位：performance / balanced / saver */
     var powerMode by mutableStateOf(PowerMode.PERFORMANCE.key)
-    /** 省流模式开关（独立于性能档位） */
-    var dataSaver by mutableStateOf(false)
+    /** 省流细项配置（独立于性能档位，各项可单独开关） */
+    var dataSaverConfig by mutableStateOf(DataSaverConfig())
+    /** 兼容汇总：任意省流项开启即视为处于省流状态 */
+    val dataSaver: Boolean get() = dataSaverConfig.anyEnabled
     /** App 启动时刻（elapsedRealtime），附近配对前 10 秒保持快速轮询 */
     var appStartElapsed = 0L
     /** 登录状态变化后递增，驱动订阅导入提示检查（替代原先常驻 4 秒轮询） */
