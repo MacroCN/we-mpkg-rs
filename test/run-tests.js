@@ -3614,10 +3614,21 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
     assert.strictEqual(video.sizeBytes, 120 * 1024 * 1024);
     assert.ok(video.notes.some((n) => /视频类/.test(n)));
 
-    const app = compat.summarizeItem({ tags: ['应用', 'Scene'], fileSize: 100 });
-    assert.strictEqual(app.type, 'application', '应用标签优先于场景标签');
+    const app = compat.summarizeItem({ tags: ['Application'], fileSize: 100 });
+    assert.strictEqual(app.type, 'application');
     assert.strictEqual(app.level, 'bad');
     assert.ok(app.warnings.length > 0);
+
+    const sceneWithUtility = compat.summarizeItem({ tags: ['Scene', '实用程序'], fileSize: 100 });
+    assert.strictEqual(sceneWithUtility.type, 'scene', '内容标签包含“程序”字样不能把场景壁纸误判成应用类');
+    assert.strictEqual(sceneWithUtility.level, 'ok');
+    assert.ok(!sceneWithUtility.warnings.length);
+
+    const mixed = compat.summarizeItem({ tags: ['应用', 'Scene'], fileSize: 100 });
+    assert.strictEqual(mixed.type, 'unknown', '标签同时包含场景与应用时不能直接判成应用类');
+    assert.strictEqual(mixed.level, 'unknown');
+    assert.ok(!mixed.warnings.length, '类型冲突时不能给出“可能不兼容”警告');
+    assert.ok(mixed.notes.some((n) => /多种类型/.test(n)));
 
     const web = compat.summarizeItem({ tags: ['网页'], fileSize: 100 });
     assert.strictEqual(web.type, 'web');
@@ -3645,6 +3656,8 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
     assert.ok(ui.includes('基于工坊标签与体积预判'), '卡片要说明是下载前预判，完整预检在工具箱');
     const api = fs.readFileSync(path.join(__dirname, '..', 'android/app/src/main/java/com/wempkg/app/ui/Api.kt'), 'utf8');
     assert.ok(api.includes('preDownload') && api.includes('CompatPreview'), 'ShopItem 要解析 /api/item 的 preDownload');
+    assert.ok(ui.includes('val ambiguous = hits.size > 1') && ui.includes('标签同时包含多种类型'), '安卓端兜底预判要与服务端保持相同的精确匹配与冲突处理');
+    assert.ok(!ui.includes('tags.any { it == "application" || it == "app" || it.contains("应用")'), '安卓端不能再用包含匹配判断应用类');
   });
   test('音频剥离：project.json 的 supportsaudioprocessing 与文本扫描取并集', () => {
     const pack = require('../src/pack');

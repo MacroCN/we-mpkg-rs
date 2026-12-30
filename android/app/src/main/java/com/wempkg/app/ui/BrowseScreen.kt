@@ -2874,15 +2874,16 @@ private fun phaseLabel(phase: String): String = when (phase) {
 
 /** 详情接口尚未返回 preDownload 时的临时兜底：与后端 summarizeItem 保持相同判断口径 */
 private fun fallbackCompatPreview(item: ShopItem): CompatPreview {
-    val tags = item.tags.map { it.lowercase() }
-    val type = when {
-        tags.any { it == "application" || it == "app" || it.contains("应用") || it.contains("程序") } -> "application"
-        tags.any { it == "web" || it.contains("网页") } -> "web"
-        tags.any { it == "video" || it.contains("视频") } -> "video"
-        tags.any { it == "scene" || it.contains("场景") } -> "scene"
-        tags.any { it == "preset" || it.contains("预设") } -> "preset"
-        else -> "unknown"
-    }
+    // 只对类型标签做精确匹配，避免内容标签里的“程序/app”等字样被误判成应用类；类型冲突时交给下载后预检
+    val tags = item.tags.map { it.trim().lowercase() }.toSet()
+    val hits = mutableListOf<String>()
+    if (listOf("application", "app", "应用", "应用程序", "程序").any { it in tags }) hits += "application"
+    if (listOf("web", "网页").any { it in tags }) hits += "web"
+    if (listOf("video", "视频").any { it in tags }) hits += "video"
+    if (listOf("scene", "场景").any { it in tags }) hits += "scene"
+    if (listOf("preset", "预设").any { it in tags }) hits += "preset"
+    val ambiguous = hits.size > 1
+    val type = if (ambiguous) "unknown" else hits.firstOrNull() ?: "unknown"
     val warnings = mutableListOf<String>()
     val notes = mutableListOf<String>()
     val level = when (type) {
@@ -2907,7 +2908,13 @@ private fun fallbackCompatPreview(item: ShopItem): CompatPreview {
             "ok"
         }
         else -> {
-            notes += t("未能从标签判断壁纸类型，下载后可在工具箱做完整预检", "Type could not be determined from tags; full pre-check is available after download")
+            notes += if (ambiguous) {
+                t("标签同时包含多种类型（如场景与应用），下载后可在工具箱确认实际类型",
+                  "Tags list multiple types (such as scene and application); confirm the actual type in the toolbox after download")
+            } else {
+                t("未能从标签判断壁纸类型，下载后可在工具箱做完整预检",
+                  "Type could not be determined from tags; full pre-check is available after download")
+            }
             "unknown"
         }
     }

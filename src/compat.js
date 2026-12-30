@@ -270,13 +270,16 @@ function summarizeItem(item) {
     .map((t) => (typeof t === 'string' ? t : (t && typeof t.tag === 'string' ? t.tag : '')))
     .map((t) => t.trim().toLowerCase())
     .filter(Boolean);
-  const has = (en, zh) => tags.some((t) => t === en || t.includes(en) || (zh && t.includes(zh)));
-  let type = 'unknown';
-  if (has('application', '应用') || has('app', '程序')) type = 'application';
-  else if (has('web', '网页')) type = 'web';
-  else if (has('video', '视频')) type = 'video';
-  else if (has('scene', '场景')) type = 'scene';
-  else if (has('preset', '预设')) type = 'preset';
+  // 只对「类型」标签做精确匹配，避免内容标签里出现“程序/app”等字样被误判成应用类壁纸。
+  const tagSet = new Set(tags);
+  const typeHits = [];
+  if (['application', 'app', '应用', '应用程序', '程序'].some((x) => tagSet.has(x))) typeHits.push('application');
+  if (['web', '网页'].some((x) => tagSet.has(x))) typeHits.push('web');
+  if (['video', '视频'].some((x) => tagSet.has(x))) typeHits.push('video');
+  if (['scene', '场景'].some((x) => tagSet.has(x))) typeHits.push('scene');
+  if (['preset', '预设'].some((x) => tagSet.has(x))) typeHits.push('preset');
+  const ambiguous = typeHits.length > 1;
+  const type = ambiguous ? 'unknown' : (typeHits[0] || 'unknown');
 
   const bytes = Number(src.fileSize);
   const sizeBytes = Number.isFinite(bytes) && bytes > 0 ? Math.round(bytes) : 0;
@@ -299,7 +302,9 @@ function summarizeItem(item) {
     notes.push('场景类能否流畅运行取决于纹理分辨率与显存，下载后可在工具箱查看完整预检');
   } else {
     level = 'unknown';
-    notes.push('未能从标签判断壁纸类型，下载后可在工具箱做完整预检');
+    notes.push(ambiguous
+      ? '标签同时包含多种类型（如场景与应用），下载后可在工具箱确认实际类型'
+      : '未能从标签判断壁纸类型，下载后可在工具箱做完整预检');
   }
 
   if (sizeBytes >= 2 * 1024 * 1024 * 1024) {
