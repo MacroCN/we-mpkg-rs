@@ -1,0 +1,27 @@
+we-mpkg-rs 3.8.1
+
+本正式版汇总 3.8.0 之后的性能可观测性、工坊动图播放策略与资源包体积优化。内嵌 Node.js 运行时保持 24.24.0 不变，覆盖安装即可保留已有配对记录、登录凭据、订阅、下载库与成品文件。
+
+## 性能与诊断
+
+- 诊断包新增性能摘要：导出诊断包时生成 perf-summary.json，汇总启动时间线、最近性能采样桶的帧数与掉帧率、最大帧耗时、堆占用、系统可用内存，以及图片内存 / 磁盘 / 网络命中计数。
+- 新增本机受保护接口 GET /api/diagnostics/performance，返回 Node 内存、CPU、主线程分项统计、冻结统计、下载 / 转换队列计数和附近分享活动状态，供诊断包一并打包。
+- 图片加载接入轻量 EventListener 计数，仅做本地原子累加用于诊断摘要，不上报服务器；性能日志改为只读取文件尾部固定字节，避免长期开启诊断模式后导出占用过多内存。
+
+## 工坊与界面性能
+
+- 工坊缩略图 GIF / 动态 WebP 按需播放：仅在工坊页可见、未滚动、App 处于前台、非省电档且无详情 / 附近分享 / 播放 / 历史浮层时播放，减少玻璃模式下不可见动画持续触发整屏背景重录。
+- ShopItem 与 CompatPreview 标记为 @Immutable，减少列表项无意义重组。
+- 设置页与浏览页拆分公共组件和交互联动逻辑，抽出 SettingsLinkage、BrowseAnimationPolicy 等纯逻辑模块，并新增 5 个 Android JVM 回归测试覆盖性能档位文案与玻璃配置联动、省流配置序列化、动图暂停条件。
+
+## 资源包与体积
+
+- 精简 Android assets 的 nodejs-project.zip：裁掉 node_modules 中运行时不加载的 TypeScript / Proto 源码、生成脚本、类型提示、浏览器和重复构建；zip 由约 4.28 MB 降至 2.90 MB，缩减约 32.4%，APK 体积和首次解包占用同步下降。
+- 禁止把 Rust CLI 可执行文件打入 Android assets：同步脚本只复制 bin/wempkg.js 与 bin/steamjs.js，Android 纹理引擎统一由 jniLibs/librusttex.so 提供；打包脚本新增校验防止回归。
+- 保持手动三档性能模式，不引入自动动态调档。
+
+## 验证与升级提示
+
+- 发布前全量自动化测试 487 通过 / 0 失败 / 1 跳过，TypeScript 类型检查、GitHub Actions CI 与 Android 编译工作流均通过。
+- 正式版 Release 提供 arm64-v8a 与 armeabi-v7a APK、签名更新清单、SBOM 与构建信息附件；覆盖安装即可保留已有配置与数据。
+- 应用内自动更新依赖发布端签名清单，请保持客户端时间正常；若清单校验失败，可到发布页手动下载 APK 安装。
