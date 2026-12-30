@@ -7,6 +7,8 @@ import com.wempkg.app.ui.ImageCacheStats
 import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
+import java.io.RandomAccessFile
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -42,14 +44,38 @@ object PerfSummary {
 
     private fun startupSummary(): JSONObject {
         val out = JSONObject()
-        val raw = runCatching { BootTrace.dump() }.getOrDefault("")
-        val lines = raw.lines().map { it.trim() }.filter { it.isNotEmpty() }
+        val enabled = runCatching { BootTrace.isEnabled() }.getOrDefault(false)
+        val lines = if (enabled) {
+            runCatching { BootTrace.dump() }.getOrDefault("")
+                .lines().map { it.trim() }.filter { it.isNotEmpty() }
+        } else {
+            emptyList()
+        }
         val arr = JSONArray()
         lines.forEach { arr.put(it) }
+        out.put("enabled", enabled)
         out.put("timeline", arr)
-        if (lines.isEmpty()) out.put("note", "启动计时未开启")
+        if (!enabled) out.put("note", "启动计时未开启")
         return out
     }
+
+    /** 只读文件尾部固定字节，避免诊断模式长期开启后把整份 perf 日志读进内存 */
+    private fun readTailLines(file: File, maxBytes: Int = 64 * 1024): List<String> = runCatching {
+        val len = file.length()
+        if (len <= 0L) return@runCatching emptyList<String>()
+        val start = maxOf(0L, len - maxBytes)
+        val buf = ByteArray((len - start).toInt())
+        RandomAccessFile(file, "r").use { raf ->
+            raf.seek(start)
+            raf.readFully(buf)
+        }
+        var text = String(buf, Charsets.UTF_8)
+        if (start > 0) {
+            val nl = text.indexOf('\n')
+            text = if (nl >= 0) text.substring(nl + 1) else ""
+        }
+        text.lines().map { it.trim() }.filter { it.isNotEmpty() }.takeLast(30)
+    }.getOrDefault(emptyList())
 
     private fun framesSummary(): JSONObject {
         val out = JSONObject()
@@ -64,12 +90,10 @@ object PerfSummary {
         }
         val buckets = JSONArray()
         val parsed = ArrayList<JSONObject>()
-        runCatching {
-            file.readLines().takeLast(30).forEach { line ->
-                runCatching { JSONObject(line) }.getOrNull()?.let {
-                    parsed.add(it)
-                    buckets.put(it)
-                }
+        readTailLines(file).forEach { line ->
+            runCatching { JSONObject(line) }.getOrNull()?.let {
+                parsed.add(it)
+                buckets.put(it)
             }
         }
         // 最近窗口汇总：掉帧率、最大帧耗时、最新堆占用与系统可用内存
@@ -101,6 +125,8 @@ object PerfSummary {
     private fun imageCacheSummary(): JSONObject {
         val s = ImageCacheStats.snapshot()
         return JSONObject()
+            .put("scope", "process")
+            .put("note", "计数为进程启动以来累计；diskHits 为 Coil DataSource.DISK，包含磁盘缓存与本地磁盘/资源来源")
             .put("requests", s.requests)
             .put("memoryHits", s.memoryHits)
             .put("diskHits", s.diskHits)

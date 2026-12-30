@@ -10,8 +10,10 @@ import java.util.concurrent.atomic.AtomicInteger
 /**
  * 轻量图片加载计数：只服务诊断包里的 perf-summary.json，不上报、不参与业务判断。
  *
- * 通过 Coil 的 EventListener 统计请求数、内存/磁盘/网络命中与失败取消数。
+ * 通过 Coil 的 EventListener 统计请求数、内存/网络命中与失败取消数。
  * 热路径只有几个原子自增，常驻开销可以忽略；采样窗口之外也能看到累计值。
+ * 注意 DataSource.DISK 同时覆盖磁盘缓存和本地磁盘/资源来源，无法从 EventListener 区分，
+ * 因此 diskHits 是近似磁盘命中口径，导出摘要时会附带说明。
  */
 object ImageCacheStats {
     private val requests = AtomicInteger()

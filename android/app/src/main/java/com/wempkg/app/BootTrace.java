@@ -91,6 +91,11 @@ public final class BootTrace {
         return SystemClock.elapsedRealtime() - t0;
     }
 
+    /** 启动计时是否开启；诊断摘要用它区分「没有打点」与「计时未开启」 */
+    public static boolean isEnabled() {
+        return enabled;
+    }
+
     /** 崩溃/ANR/诊断包取启动时间线用；关闭计时时返回空串 */
     public static String dump() {
         if (!enabled) return "(启动计时未开启)";

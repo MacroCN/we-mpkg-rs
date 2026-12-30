@@ -138,7 +138,7 @@ internal fun ShopCard(
             // 大小 / 订阅数一行，右侧一个小圆形下载键：省掉原来"选择 / 下载"那一整行
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    browseCardSizeText(item.fileSize) + if (item.subscriptions > 0) " · ${item.subscriptions}" else "",
+                    formatSizeText(item.fileSize) + if (item.subscriptions > 0) " · ${item.subscriptions}" else "",
                     color = Glass.InkFaint,
                     fontSize = 10.sp,
                     maxLines = 1,
@@ -235,11 +235,4 @@ internal fun typeLabel(item: ShopItem): String {
         t.any { it == "application" || it.contains("应用") } -> t("应用", "App")
         else -> t("壁纸", "Wallpaper")
     }
-}
-
-private fun browseCardSizeText(bytes: Long): String = when {
-    bytes <= 0 -> t("未知大小","Unknown size")
-    bytes < 1024 * 1024 -> String.format("%.0f KB", bytes / 1024.0)
-    bytes < 1024L * 1024 * 1024 -> String.format("%.1f MB", bytes / 1024.0 / 1024.0)
-    else -> String.format("%.2f GB", bytes / 1024.0 / 1024.0 / 1024.0)
 }

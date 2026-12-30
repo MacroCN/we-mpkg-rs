@@ -2205,7 +2205,7 @@ fun ShopDetail(card: ShopItem, onClose: () -> Unit) {
                 Text(item.title, color = Glass.Ink, fontSize = 20.sp, fontWeight = FontWeight.Bold)
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    t("订阅 ${item.subscriptions} · ${sizeText(item.fileSize)}","Subs ${item.subscriptions} · ${sizeText(item.fileSize)}"),
+                    t("订阅 ${item.subscriptions} · ${formatSizeText(item.fileSize)}","Subs ${item.subscriptions} · ${formatSizeText(item.fileSize)}"),
                     color = Glass.InkFaint,
                     fontSize = 12.sp,
                 )
@@ -2649,8 +2649,8 @@ private fun DetailJobBlock(
         if (job.total > 0) {
             Spacer(Modifier.height(3.dp))
             Text(
-                sizeText(job.bytes) + " / " + sizeText(job.total) +
-                    (if (running && job.speed > 0) " · " + sizeText(job.speed) + "/s" else "") +
+                formatSizeText(job.bytes) + " / " + formatSizeText(job.total) +
+                    (if (running && job.speed > 0) " · " + formatSizeText(job.speed) + "/s" else "") +
                     (if (running && job.eta > 0) t(" · 剩 ${job.eta}s"," · ${job.eta}s left") else ""),
                 color = Glass.InkFaint,
                 fontSize = 10.sp,
@@ -2849,7 +2849,7 @@ private fun DownloadCompatCard(p: CompatPreview) {
         "preset" -> t("预设", "Preset")
         else -> t("类型未知", "Unknown")
     }
-    val meta = listOf(typeText, if (p.sizeBytes > 0) sizeText(p.sizeBytes) else "").filter { it.isNotBlank() }.joinToString(" · ")
+    val meta = listOf(typeText, if (p.sizeBytes > 0) formatSizeText(p.sizeBytes) else "").filter { it.isNotBlank() }.joinToString(" · ")
     Box(Modifier.fillMaxWidth().miuixCard(16.dp).padding(horizontal = 12.dp, vertical = 10.dp)) {
         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -2875,12 +2875,6 @@ private fun DownloadCompatCard(p: CompatPreview) {
     }
 }
 
-private fun sizeText(bytes: Long): String = when {
-    bytes <= 0 -> t("未知大小","Unknown size")
-    bytes < 1024 * 1024 -> String.format("%.0f KB", bytes / 1024.0)
-    bytes < 1024L * 1024 * 1024 -> String.format("%.1f MB", bytes / 1024.0 / 1024.0)
-    else -> String.format("%.2f GB", bytes / 1024.0 / 1024.0 / 1024.0)
-}
 
 /** 顶层封装，避开 ColumnScope.AnimatedVisibility 的接收者歧义 */
 @Composable
