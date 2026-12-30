@@ -236,7 +236,10 @@ jobs:
           ASSETS=android/app/src/main/assets/nodejs-project
           rm -rf "$ASSETS"
           mkdir -p "$ASSETS"
-          cp -R bin src package.json "$ASSETS"/
+          mkdir -p "$ASSETS/bin"
+          # 只复制 JS 入口；bin/rust-tex 是构建产物/桌面 CLI，Android 由 jniLibs/librusttex.so 提供
+          cp bin/wempkg.js bin/steamjs.js "$ASSETS/bin/"
+          cp -R src package.json "$ASSETS"/
           cp -R node_modules "$ASSETS"/node_modules
           find "$ASSETS" -name '*.gz' -delete
           node tools/prune-node-modules.js "$ASSETS/node_modules"

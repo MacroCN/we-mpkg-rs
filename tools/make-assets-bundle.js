@@ -69,6 +69,18 @@ function assertNoLegacyDuplicates(files) {
   }
 }
 
+/**
+ * 安卓端 Rust 纹理引擎由 jniLibs/librusttex.so（N-API addon）提供。
+ * bin/rust-tex 是开发机/桌面 CLI，放在解压后的应用数据目录不可执行（targetSdk 36 禁止 exec），
+ * 而且是宿主架构 ELF 时更不可能在手机上运行，禁止混进 assets。
+ */
+function assertNoBundledRustTex(files) {
+  const bad = files.filter((f) => /^bin\/rust-tex(?:\.exe)?$/i.test(f.name)).map((f) => f.name);
+  if (bad.length) {
+    throw new Error(`Android assets 不应包含 ${bad.join(', ')}：Rust 引擎由 jniLibs/librusttex.so 提供，请让同步步骤只复制 bin/wempkg.js 与 bin/steamjs.js`);
+  }
+}
+
 function dosTime(d) {
   const time = ((d.getHours() & 31) << 11) | ((d.getMinutes() & 63) << 5) | ((d.getSeconds() / 2) & 31);
   const date = (((d.getFullYear() - 1980) & 127) << 9) | (((d.getMonth() + 1) & 15) << 5) | (d.getDate() & 31);
@@ -170,6 +182,7 @@ function main() {
 
   const files = collect(srcDir);
   assertNoLegacyDuplicates(files);
+  assertNoBundledRustTex(files);
   const bytes = files.reduce((n, f) => n + fs.statSync(f.abs).size, 0);
   const buildId = writeZip(zipPath, files);
   const zipSize = fs.statSync(zipPath).size;
