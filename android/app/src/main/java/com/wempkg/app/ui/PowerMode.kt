@@ -21,11 +21,15 @@ enum class PowerMode(val key: String, val glassPreset: GlassPreset) {
     }
 }
 
-/** 档位切换：写入本地偏好并同步玻璃预设；服务端同步由 GlassApp 统一发送 */
-fun applyPowerMode(context: android.content.Context, mode: PowerMode) {
+/**
+ * 档位切换：写入本地偏好；玻璃风格下同步玻璃预设。
+ * Miuix 风格没有玻璃效果且隐藏了玻璃配置，切换档位时不应在后台改写用户的玻璃配置。
+ * 服务端同步由 GlassApp 统一发送。
+ */
+fun applyPowerMode(context: android.content.Context, mode: PowerMode, applyGlassPreset: Boolean = !Glass.solid) {
     UiPrefs.setPowerMode(context, mode.key)
     GlassBridge.powerMode = mode.key
-    GlassConfigStore.applyPreset(context, mode.glassPreset)
+    if (applyGlassPreset) GlassConfigStore.applyPreset(context, mode.glassPreset)
 }
 
 // 省流细项配置与持久化见 DataSaver.kt

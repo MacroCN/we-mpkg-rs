@@ -151,6 +151,13 @@ fun SettingsScreen(
     var glassText by remember { mutableStateOf("") }
     var glassMsg by remember { mutableStateOf<String?>(null) }
     var glassCustom by remember { mutableStateOf(GlassConfigStore.hasLocal(context)) }
+    val isMiuix = uiStyle == "miuix"
+    LaunchedEffect(isMiuix) {
+        if (isMiuix) {
+            glassFloatOpen = false
+            glassOpen = false
+        }
+    }
     LaunchedEffect(Unit) {
         logSize = Native.get()?.logStats() ?: "—"
         // 本机运行时版本：Node / Rust 引擎 / assets buildId；拿不到就保持占位符，不影响其它设置
@@ -496,30 +503,32 @@ fun SettingsScreen(
                         PowerMode.SAVER.key to powerModeLabel(PowerMode.SAVER.key),
                     ),
                     optionDescriptions = mapOf(
-                        PowerMode.PERFORMANCE.key to powerModeSummary(PowerMode.PERFORMANCE.key),
-                        PowerMode.BALANCED.key to powerModeSummary(PowerMode.BALANCED.key),
-                        PowerMode.SAVER.key to powerModeSummary(PowerMode.SAVER.key),
+                        PowerMode.PERFORMANCE.key to powerModeSummary(PowerMode.PERFORMANCE.key, glassEnabled = !isMiuix),
+                        PowerMode.BALANCED.key to powerModeSummary(PowerMode.BALANCED.key, glassEnabled = !isMiuix),
+                        PowerMode.SAVER.key to powerModeSummary(PowerMode.SAVER.key, glassEnabled = !isMiuix),
                     ),
                     onSelect = { key ->
-                        applyPowerMode(context, PowerMode.fromKey(key))
+                        applyPowerMode(context, PowerMode.fromKey(key), applyGlassPreset = !isMiuix)
                         glassCustom = GlassConfigStore.hasLocal(context)
                         glassText = GlassConfigStore.current().toJson().toString(2)
                         glassMsg = null
                     },
                 )
                 Text(
-                    powerModeSummary(GlassBridge.powerMode),
+                    powerModeSummary(GlassBridge.powerMode, glassEnabled = !isMiuix),
                     color = Glass.InkFaint,
                     fontSize = 11.sp,
                     lineHeight = 15.sp,
                     modifier = Modifier.padding(bottom = 8.dp),
                 )
-                SettingsRowDivider()
-                SettingRow(
-                    t("玻璃配置","Glass config"),
-                    if (glassCustom) t("本地自定义","Local custom") else t("使用模板","Using preset"),
-                ) {
-                    glassFloatOpen = true
+                if (!isMiuix) {
+                    SettingsRowDivider()
+                    SettingRow(
+                        t("玻璃配置","Glass config"),
+                        if (glassCustom) t("本地自定义","Local custom") else t("使用模板","Using preset"),
+                    ) {
+                        glassFloatOpen = true
+                    }
                 }
             }
 
@@ -1661,7 +1670,7 @@ fun SettingsScreen(
         )
     }
 
-    if (glassFloatOpen) {
+    if (!isMiuix && glassFloatOpen) {
         GlassConfigFloat(
             onDismiss = {
                 glassFloatOpen = false
@@ -1679,7 +1688,7 @@ fun SettingsScreen(
         )
     }
 
-    if (glassOpen) {
+    if (!isMiuix && glassOpen) {
         AlertDialog(
             onDismissRequest = { glassOpen = false },
             containerColor = Glass.cardHigh,
@@ -1948,18 +1957,27 @@ private fun powerModeLabel(key: String): String = when (key) {
     else -> t("性能","Performance")
 }
 
-private fun powerModeSummary(key: String): String = when (key) {
-    PowerMode.BALANCED.key -> t(
+private fun powerModeSummary(key: String, glassEnabled: Boolean = true): String = when (key) {
+    PowerMode.BALANCED.key -> if (glassEnabled) t(
         "玻璃降低模糊与折射；纹理批量 16 张；列表图按原尺寸解码",
         "Lighter glass; 16 textures per batch; full-size list previews",
+    ) else t(
+        "纹理批量 16 张；列表图按原尺寸解码",
+        "16 textures per batch; full-size list previews",
     )
-    PowerMode.SAVER.key -> t(
+    PowerMode.SAVER.key -> if (glassEnabled) t(
         "玻璃关闭模糊/折射；纹理 8 张/批；列表图下采样、静态帧并收紧解码预算",
         "Blur/refraction off; 8 textures per batch; downsampled static previews with tighter decode budget",
+    ) else t(
+        "纹理 8 张/批；列表图下采样、静态帧并收紧解码预算",
+        "8 textures per batch; downsampled static previews with tighter decode budget",
     )
-    else -> t(
+    else -> if (glassEnabled) t(
         "玻璃完整效果；纹理批量 32 张；列表图按原尺寸解码",
         "Full glass effect; 32 textures per batch; full-size list previews",
+    ) else t(
+        "纹理批量 32 张；列表图按原尺寸解码",
+        "32 textures per batch; full-size list previews",
     )
 }
 
