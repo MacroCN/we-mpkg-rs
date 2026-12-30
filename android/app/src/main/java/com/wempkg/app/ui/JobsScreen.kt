@@ -54,6 +54,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -88,12 +89,56 @@ fun JobsScreen() {
     var selected by remember { mutableStateOf<Set<String>>(emptySet()) }
     var batchBusy by remember { mutableStateOf(false) }
     val context = LocalContext.current
+    val density = LocalDensity.current
     val scope = rememberCoroutineScope()
     val gridState = rememberLazyGridState()
     TopBarScrollHider(gridState)
     LaunchedEffect(GlassBridge.scrollTopTick) { runCatching { gridState.animateScrollToItem(0) } }
     fun toastFailure(e: Throwable?) {
         Toast.makeText(context, e?.message ?: t("操作失败", "Action failed"), Toast.LENGTH_SHORT).show()
+    }
+
+    // 展开日志后把卡片底部滚到悬浮底栏上方，避免日志被底栏遮挡；索引与 LazyVerticalGrid 的条目顺序保持一致
+    fun jobItemIndex(id: String): Int? {
+        var idx = 0
+        val hasNear = nearSend != null || nearRecv != null
+        if (nearSend != null) idx++
+        if (nearRecv != null) idx++
+        if (nearHistory.isNotEmpty()) idx++
+        if (jobs.isEmpty()) return null
+        val downloadJobs = jobs.filter { !it.convertOnly }
+        val convertJobs = jobs.filter { it.convertOnly }
+        idx++ // 下载队列标题
+        val di = downloadJobs.indexOfFirst { it.id == id }
+        if (di >= 0) return idx + di
+        idx += downloadJobs.size
+        if (downloadJobs.isEmpty() && hasNear) idx++
+        idx++ // 转换队列标题
+        val ci = convertJobs.indexOfFirst { it.id == id }
+        return if (ci >= 0) idx + ci else null
+    }
+
+    fun toggleExpanded(id: String) {
+        val opening = id !in expanded
+        expanded = if (opening) expanded + id else expanded - id
+        if (!opening) return
+        val idx = jobItemIndex(id) ?: return
+        scope.launch {
+            // 等一帧让展开后的日志完成布局，再按实际高度把卡片底部滚到底栏上方
+            delay(120)
+            val clearance = with(density) { 96.dp.toPx() }
+            val viewportBottom = gridState.layoutInfo.viewportSize.height - clearance
+            val info = gridState.layoutInfo.visibleItemsInfo.firstOrNull { it.key == id }
+            if (info == null) {
+                gridState.animateScrollToItem(idx)
+                return@launch
+            }
+            val overflow = (info.offset + info.size) - viewportBottom
+            if (overflow > 0) {
+                val delta = overflow.coerceAtMost(info.offset.coerceAtLeast(0)).toFloat()
+                if (delta > 1f) gridState.animateScrollBy(delta)
+            }
+        }
     }
 
     // 附近传输（发送端/接收端）统一在任务页展示；关闭附近弹窗不影响这里轮询
@@ -412,9 +457,7 @@ fun JobsScreen() {
                                     expanded = job.id in expanded,
                                     selecting = selecting,
                                     selected = job.id in selected,
-                                    onToggle = {
-                                        expanded = if (job.id in expanded) expanded - job.id else expanded + job.id
-                                    },
+                                    onToggle = { toggleExpanded(job.id) },
                                     onToggleSelect = { toggleJob(job.id) },
                                     onLongPress = { enterSelect(job.id) },
                                 )
@@ -437,9 +480,7 @@ fun JobsScreen() {
                                     expanded = job.id in expanded,
                                     selecting = selecting,
                                     selected = job.id in selected,
-                                    onToggle = {
-                                        expanded = if (job.id in expanded) expanded - job.id else expanded + job.id
-                                    },
+                                    onToggle = { toggleExpanded(job.id) },
                                     onToggleSelect = { toggleJob(job.id) },
                                     onLongPress = { enterSelect(job.id) },
                                 )

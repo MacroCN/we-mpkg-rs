@@ -6019,6 +6019,16 @@ test('saveToken replace：换账号不继承旧账号名', () => {
   });
 
 
+  test('任务页日志展开：自动滚动让卡片底部避开悬浮底栏，索引与队列条目顺序一致', () => {
+    const jobs = fs.readFileSync(path.join(__dirname, '..', 'android/app/src/main/java/com/wempkg/app/ui/JobsScreen.kt'), 'utf8');
+    assert.ok(jobs.includes('fun toggleExpanded(id: String)'), '展开日志应走统一的 toggleExpanded');
+    assert.ok(jobs.includes('onToggle = { toggleExpanded(job.id) }'), '下载队列与转换队列的日志按钮都要触发自动滚动');
+    assert.ok(jobs.includes('fun jobItemIndex(id: String): Int?'), '要按列表条目顺序计算任务卡片索引');
+    assert.ok(jobs.includes('viewportSize.height - clearance') && jobs.includes('animateScrollBy(delta)'), '展开后按卡片实际高度滚动到底栏上方');
+    assert.ok(jobs.includes('96.dp.toPx()'), '预留高度要与 LazyVerticalGrid 底部 contentPadding 的 96dp 一致');
+    assert.ok(jobs.includes('if (downloadJobs.isEmpty() && hasNear) idx++'), '计算索引要覆盖下载队列为空但有附近传输卡片的占位项');
+  });
+
   test('成品库搜索筛选：支持名称/工坊 ID 搜索、类型与来源筛选，可见列表与批量选择保持一致', () => {
     const root = path.join(__dirname, '..');
     const ui = fs.readFileSync(path.join(root, 'android/app/src/main/java/com/wempkg/app/ui/OutputsScreen.kt'), 'utf8');
