@@ -89,6 +89,8 @@ object UiPrefs {
     const val KEY_LANG = "lang"
     const val KEY_CHANNEL = "update_channel"
     const val KEY_SUB_IMPORT_ASKED = "subscription_import_asked"
+    const val KEY_POWER_MODE = "power_mode"
+    const val KEY_DATA_SAVER = "data_saver"
 
     fun mode(context: android.content.Context): String =
         context.getSharedPreferences(NAME, android.content.Context.MODE_PRIVATE)
@@ -143,6 +145,29 @@ object UiPrefs {
             .edit().putBoolean(KEY_SUB_IMPORT_ASKED, true).apply()
     }
 
+    /** 性能档位：performance（默认）/ balanced / saver */
+    fun hasPowerMode(context: android.content.Context): Boolean =
+        context.getSharedPreferences(NAME, android.content.Context.MODE_PRIVATE).contains(KEY_POWER_MODE)
+
+    fun powerMode(context: android.content.Context): String =
+        context.getSharedPreferences(NAME, android.content.Context.MODE_PRIVATE)
+            .getString(KEY_POWER_MODE, "performance") ?: "performance"
+
+    fun setPowerMode(context: android.content.Context, mode: String) {
+        context.getSharedPreferences(NAME, android.content.Context.MODE_PRIVATE)
+            .edit().putString(KEY_POWER_MODE, mode).apply()
+    }
+
+    /** 省流模式：默认关闭，独立于性能档位 */
+    fun dataSaver(context: android.content.Context): Boolean =
+        context.getSharedPreferences(NAME, android.content.Context.MODE_PRIVATE)
+            .getBoolean(KEY_DATA_SAVER, false)
+
+    fun setDataSaver(context: android.content.Context, on: Boolean) {
+        context.getSharedPreferences(NAME, android.content.Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY_DATA_SAVER, on).apply()
+    }
+
     fun isDark(context: android.content.Context, mode: String): Boolean = when (mode) {
         "light" -> false
         "dark" -> true
@@ -164,6 +189,19 @@ object GlassHost {
         Glass.applyStyle(if (UiPrefs.style(activity) == "miuix") UiStyle.Miuix else UiStyle.Glass)
         // 玻璃配置在首帧前同步读本地 SP，避免先闪一帧默认配色
         GlassConfigStore.loadLocal(activity)
+        GlassBridge.appStartElapsed = android.os.SystemClock.elapsedRealtime()
+        GlassBridge.dataSaverConfig = DataSaverStore.load(activity)
+        // 首次升级到统一性能档位：沿用旧的玻璃预设，避免模式与玻璃效果错位
+        val initialMode = if (UiPrefs.hasPowerMode(activity)) {
+            PowerMode.fromKey(UiPrefs.powerMode(activity))
+        } else {
+            when (GlassConfigStore.currentPreset(activity)) {
+                GlassPreset.BALANCED -> PowerMode.BALANCED
+                GlassPreset.SAVER -> PowerMode.SAVER
+                else -> PowerMode.PERFORMANCE
+            }.also { UiPrefs.setPowerMode(activity, it.key) }
+        }
+        GlassBridge.powerMode = initialMode.key
         view.setContent { GlassApp(baseUrl) }
         // 宿主是 activity_main.xml 里的 FrameLayout（R.id.root）：必须撑满，
         // 不能用 LinearLayout 的 weight 写法（height=0 + weight 在 FrameLayout 里会量成 0 高，界面全黑）
@@ -210,6 +248,16 @@ object GlassBridge {
     var batchBack by mutableStateOf<BatchBackState?>(null)
     /** 当前 HorizontalPager 页，供全局返回逻辑判断 */
     var currentTab by mutableStateOf(0)
+    /** 统一性能档位：performance / balanced / saver */
+    var powerMode by mutableStateOf(PowerMode.PERFORMANCE.key)
+    /** 省流细项配置（独立于性能档位，各项可单独开关） */
+    var dataSaverConfig by mutableStateOf(DataSaverConfig())
+    /** 兼容汇总：任意省流项开启即视为处于省流状态 */
+    val dataSaver: Boolean get() = dataSaverConfig.anyEnabled
+    /** App 启动时刻（elapsedRealtime），附近配对前 10 秒保持快速轮询 */
+    var appStartElapsed = 0L
+    /** 登录状态变化后递增，驱动订阅导入提示检查（替代原先常驻 4 秒轮询） */
+    var loginEpoch by mutableStateOf(0)
 
     fun setBatchBar(owner: Any, page: Int, count: Int, actions: @Composable RowScope.() -> Unit) {
         batchBar = BatchBarState(owner, page, count, actions)
@@ -376,18 +424,20 @@ fun GlassApp(baseUrl: String) {
     }
     LaunchedEffect(dark) { Glass.applyDark(dark) }
 
-    // 首次登录账号后只询问一次：是否把账号已订阅的工坊条目导入到本机订阅列表
-    LaunchedEffect(ready) {
+    // 首次登录账号后只询问一次：是否把账号已订阅的工坊条目导入到本机订阅列表。
+    // 启动就绪时查一次；设置页登录成功会递增 loginEpoch 再触发检查，不再常驻轮询。
+    LaunchedEffect(ready, GlassBridge.loginEpoch) {
         if (!ready || UiPrefs.subscriptionImportAsked(ctx)) return@LaunchedEffect
-        while (true) {
-            val d = runCatchingCancellable { Api.get("/api/settings") }.getOrNull()
-            val logged = d != null && d.str("accountName").isNotBlank() && d.optBoolean("hasToken", false)
-            if (logged) {
-                subImportPrompt = true
-                break
-            }
-            // 用户也可能在设置页刚完成登录：持续低频轮询，已登录过就不再打扰
-            delay(4000)
+        val d = runCatchingCancellable { Api.get("/api/settings") }.getOrNull() ?: return@LaunchedEffect
+        val logged = d.str("accountName").isNotBlank() && d.optBoolean("hasToken", false)
+        if (logged) subImportPrompt = true
+    }
+
+    // 性能档位同步到本机 Node 服务（启动后与每次切换时发送，服务端持久化）
+    LaunchedEffect(ready, GlassBridge.powerMode) {
+        if (!ready) return@LaunchedEffect
+        runCatchingCancellable {
+            Api.post("/api/settings", JSONObject().put("powerMode", GlassBridge.powerMode))
         }
     }
 
@@ -490,6 +540,14 @@ fun GlassApp(baseUrl: String) {
                                 uiStyle = uiStyle,
                                 onUiStyle = {
                                     UiPrefs.setStyle(ctx, it)
+                                    // 切回玻璃时若没有本地自定义，让玻璃预设跟随当前性能档位；
+                                    // Miuix 下改档位不会改写隐藏的玻璃配置，避免恢复后档位与效果不一致
+                                    if (it != "miuix" && !GlassConfigStore.hasLocal(ctx)) {
+                                        GlassConfigStore.applyPreset(
+                                            ctx,
+                                            PowerMode.fromKey(GlassBridge.powerMode).glassPreset,
+                                        )
+                                    }
                                     uiStyle = it
                                 },
                             )

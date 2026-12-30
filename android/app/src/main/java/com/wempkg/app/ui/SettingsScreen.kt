@@ -146,11 +146,18 @@ fun SettingsScreen(
     var confirmDiagExport by remember { mutableStateOf(false) }
     var confirmExit by remember { mutableStateOf(false) }
     // 液态玻璃配置：只读写本地 SP，不走网络下发
+    var glassFloatOpen by remember { mutableStateOf(false) }
     var glassOpen by remember { mutableStateOf(false) }
     var glassText by remember { mutableStateOf("") }
     var glassMsg by remember { mutableStateOf<String?>(null) }
     var glassCustom by remember { mutableStateOf(GlassConfigStore.hasLocal(context)) }
-    var glassPreset by remember { mutableStateOf(GlassConfigStore.currentPreset(context)) }
+    val isMiuix = uiStyle == "miuix"
+    LaunchedEffect(isMiuix) {
+        if (isMiuix) {
+            glassFloatOpen = false
+            glassOpen = false
+        }
+    }
     LaunchedEffect(Unit) {
         logSize = Native.get()?.logStats() ?: "—"
         // 本机运行时版本：Node / Rust 引擎 / assets buildId；拿不到就保持占位符，不影响其它设置
@@ -282,6 +289,8 @@ fun SettingsScreen(
         settings = Api.get("/api/settings")
         // 已登录时把账号回填到输入框（网页版也是这么做的），退出后重新登录不用再手打
         if (account.isBlank()) account = settings?.str("accountName").orEmpty()
+        // 通知全局检查首次登录订阅导入提示（替代原先 4 秒常驻轮询）
+        if (settings?.optBoolean("hasToken", false) == true) GlassBridge.loginEpoch++
         login = Api.get("/api/login/status")
         loadError = null
         runCatching { loadCdnNodes() }
@@ -315,6 +324,7 @@ fun SettingsScreen(
             login = r
             if (r.str("state") == "done") {
                 runCatching { settings = Api.get("/api/settings") }
+                if (settings?.optBoolean("hasToken", false) == true) GlassBridge.loginEpoch++
                 hint = t("✔ 已登录：","✔ Signed in: ") + r.str("accountName").ifEmpty { t("未知账号","Unknown account") }
                 break
             }
@@ -440,6 +450,11 @@ fun SettingsScreen(
                 ) { activeSheet = "proxy" }
                 SettingsRowDivider()
                 SettingRow(t("下载节点","Download nodes"), cdnSummary) { activeSheet = "cdn" }
+                SettingsRowDivider()
+                SettingRow(
+                    t("省流模式","Data saver"),
+                    dataSaverSummary(GlassBridge.dataSaverConfig),
+                ) { activeSheet = "datasaver" }
             }
 
             SettingsCard(t("外观","Appearance")) {
@@ -477,35 +492,43 @@ fun SettingsScreen(
                     onSelect = { onLang(it == "en") },
                 )
                 SettingsRowDivider()
-                // 玻璃效果档位只对玻璃主题生效：Miuix 主题不采样背景、不做透镜，选项隐藏避免误以为可调
-                if (uiStyle != "miuix") {
-                    SettingSelectRow(
-                        label = t("玻璃效果","Glass effect"),
-                        value = glassPreset?.let { presetLabel(it) } ?: t("自定义","Custom"),
-                        selected = glassPreset?.key ?: "",
-                        options = listOf(
-                            GlassPreset.FULL.key to presetLabel(GlassPreset.FULL),
-                            GlassPreset.BALANCED.key to presetLabel(GlassPreset.BALANCED),
-                            GlassPreset.SAVER.key to presetLabel(GlassPreset.SAVER),
-                        ),
-                        onSelect = { key ->
-                            val preset = GlassPreset.fromKey(key)
-                            GlassConfigStore.applyPreset(context, preset)
-                            glassPreset = preset
-                            glassCustom = false
-                            glassText = GlassConfigStore.current().toJson().toString(2)
-                            glassMsg = null
-                        },
-                    )
+                // 统一性能档位：联动玻璃效果、纹理批次、列表图片与省电行为，Miuix 主题下同样可用
+                SettingSelectRow(
+                    label = t("性能模式","Power mode"),
+                    value = powerModeLabel(GlassBridge.powerMode),
+                    selected = GlassBridge.powerMode,
+                    options = listOf(
+                        PowerMode.PERFORMANCE.key to powerModeLabel(PowerMode.PERFORMANCE.key),
+                        PowerMode.BALANCED.key to powerModeLabel(PowerMode.BALANCED.key),
+                        PowerMode.SAVER.key to powerModeLabel(PowerMode.SAVER.key),
+                    ),
+                    optionDescriptions = mapOf(
+                        PowerMode.PERFORMANCE.key to powerModeSummary(PowerMode.PERFORMANCE.key, glassEnabled = !isMiuix),
+                        PowerMode.BALANCED.key to powerModeSummary(PowerMode.BALANCED.key, glassEnabled = !isMiuix),
+                        PowerMode.SAVER.key to powerModeSummary(PowerMode.SAVER.key, glassEnabled = !isMiuix),
+                    ),
+                    onSelect = { key ->
+                        applyPowerMode(context, PowerMode.fromKey(key), applyGlassPreset = !isMiuix)
+                        glassCustom = GlassConfigStore.hasLocal(context)
+                        glassText = GlassConfigStore.current().toJson().toString(2)
+                        glassMsg = null
+                    },
+                )
+                Text(
+                    powerModeSummary(GlassBridge.powerMode, glassEnabled = !isMiuix),
+                    color = Glass.InkFaint,
+                    fontSize = 11.sp,
+                    lineHeight = 15.sp,
+                    modifier = Modifier.padding(bottom = 8.dp),
+                )
+                if (!isMiuix) {
                     SettingsRowDivider()
-                }
-                SettingRow(
-                    t("玻璃配置","Glass config"),
-                    if (glassCustom) t("本地自定义","Local custom") else t("使用模板","Using preset"),
-                ) {
-                    glassText = GlassConfigStore.current().toJson().toString(2)
-                    glassMsg = null
-                    glassOpen = true
+                    SettingRow(
+                        t("玻璃配置","Glass config"),
+                        if (glassCustom) t("本地自定义","Local custom") else t("使用模板","Using preset"),
+                    ) {
+                        glassFloatOpen = true
+                    }
                 }
             }
 
@@ -827,6 +850,55 @@ fun SettingsScreen(
                     .padding(start = 20.dp, end = 20.dp, top = 4.dp, bottom = 28.dp),
             ) {
                 when (sheet) {
+                    "datasaver" -> {
+                        SheetTitle(t("省流模式","Data saver"))
+                        Text(
+                            t("按需选择省流项目，可单独开启或关闭；不影响手动下载，也不影响下拉刷新或改筛选时主动联网。",
+                              "Pick each saving option independently; manual downloads, pull-to-refresh and filter changes still use the network."),
+                            color = Glass.InkFaint,
+                            fontSize = 11.sp,
+                            lineHeight = 16.sp,
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        val ds = GlassBridge.dataSaverConfig
+                        SettingToggleRow(
+                            label = t("列表预览仅用缓存","List previews from cache only"),
+                            summary = t("不自动下载未缓存的缩略图，未命中时显示占位提示","Do not download uncached thumbnails; show a placeholder instead"),
+                            checked = ds.cachedOnlyPreviews,
+                            onCheckedChange = {
+                                applyDataSaverConfig(context, GlassBridge.dataSaverConfig.copy(cachedOnlyPreviews = it))
+                            },
+                        )
+                        SettingsRowDivider()
+                        SettingToggleRow(
+                            label = t("停止翻页预取","Disable next-page prefetch"),
+                            summary = t("工坊列表不再提前加载下一页，改为滑到底后手动触发","Stop prefetching the next page; load manually at the bottom"),
+                            checked = ds.disablePrefetch,
+                            onCheckedChange = {
+                                applyDataSaverConfig(context, GlassBridge.dataSaverConfig.copy(disablePrefetch = it))
+                            },
+                        )
+                        SettingsRowDivider()
+                        SettingToggleRow(
+                            label = t("详情主图仅用缓存","Detail image from cache only"),
+                            summary = t("打开壁纸详情时只显示已缓存封面，不自动下载大图","Show cached detail covers only; do not download large previews automatically"),
+                            checked = ds.cachedOnlyDetail,
+                            onCheckedChange = {
+                                applyDataSaverConfig(context, GlassBridge.dataSaverConfig.copy(cachedOnlyDetail = it))
+                            },
+                        )
+                        SettingsRowDivider()
+                        SettingToggleRow(
+                            label = t("启动不自动刷新工坊","Skip startup workshop refresh"),
+                            summary = t("已有本地缓存时跳过启动自动刷新列表与筛选分组；下拉刷新或改筛选仍会联网","When cached data exists, skip startup list/filter refresh; pull-to-refresh or filter changes still fetch"),
+                            checked = ds.skipBrowseRefresh,
+                            onCheckedChange = {
+                                applyDataSaverConfig(context, GlassBridge.dataSaverConfig.copy(skipBrowseRefresh = it))
+                            },
+                        )
+                        SheetFooter { activeSheet = null }
+                    }
+
                     "account" -> {
                         SheetTitle(t("Steam 账号","Steam account"))
                         if (loggedIn) {
@@ -1598,7 +1670,25 @@ fun SettingsScreen(
         )
     }
 
-    if (glassOpen) {
+    if (!isMiuix && glassFloatOpen) {
+        GlassConfigFloat(
+            onDismiss = {
+                glassFloatOpen = false
+                glassCustom = GlassConfigStore.hasLocal(context)
+                glassText = GlassConfigStore.current().toJson().toString(2)
+                glassMsg = null
+            },
+            onOpenJson = {
+                glassFloatOpen = false
+                glassCustom = GlassConfigStore.hasLocal(context)
+                glassText = GlassConfigStore.current().toJson().toString(2)
+                glassMsg = null
+                glassOpen = true
+            },
+        )
+    }
+
+    if (!isMiuix && glassOpen) {
         AlertDialog(
             onDismissRequest = { glassOpen = false },
             containerColor = Glass.cardHigh,
@@ -1631,7 +1721,6 @@ fun SettingsScreen(
                 TextButton(onClick = {
                     if (GlassConfigStore.applyLocalJson(context, glassText)) {
                         glassCustom = true
-                        glassPreset = null
                         glassMsg = null
                         glassOpen = false
                         Toast.makeText(context, t("玻璃配置已保存","Glass config saved"), Toast.LENGTH_SHORT).show()
@@ -1645,7 +1734,6 @@ fun SettingsScreen(
                     TextButton(onClick = {
                         GlassConfigStore.resetLocal(context)
                         glassCustom = false
-                        glassPreset = GlassConfigStore.currentPreset(context)
                         glassText = GlassConfigStore.current().toJson().toString(2)
                         glassMsg = t("已恢复默认，可继续编辑或关闭","Reset to defaults")
                     }) { Text(t("恢复默认","Reset"), color = Glass.InkDim) }
@@ -1775,7 +1863,7 @@ private fun SettingsCard(title: String, modifier: Modifier = Modifier.fillMaxWid
  * 在深色玻璃底上会亮成一块白，跟整页风格对不上。
  */
 @Composable
-private fun SettingToggleRow(
+fun SettingToggleRow(
     label: String,
     summary: String,
     checked: Boolean,
@@ -1790,9 +1878,9 @@ private fun SettingToggleRow(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(Modifier.weight(1f)) {
-            Text(label, color = Glass.Ink, fontSize = 14.5.sp, fontWeight = FontWeight.Medium)
-            Spacer(Modifier.height(3.dp))
-            Text(summary, color = Glass.InkFaint, fontSize = 11.sp)
+            Text(label, color = Glass.Ink, fontSize = 13.sp)
+            Spacer(Modifier.height(2.dp))
+            Text(summary, color = Glass.InkFaint, fontSize = 12.sp, lineHeight = 17.sp)
         }
         Spacer(Modifier.width(12.dp))
         SwitchPill(checked) { onCheckedChange(it) }
@@ -1801,7 +1889,7 @@ private fun SettingToggleRow(
 
 /** 胶囊开关本体：轨道 46x28，滑块 22，开着时滑块靠右并铺强调色 */
 @Composable
-private fun SwitchPill(checked: Boolean, onCheckedChange: (Boolean) -> Unit) {
+fun SwitchPill(checked: Boolean, onCheckedChange: (Boolean) -> Unit) {
     val trackW = 46.dp
     val trackH = 28.dp
     val pad = 3.dp
@@ -1863,11 +1951,38 @@ private fun SettingRow(
     }
 }
 
-private fun presetLabel(preset: GlassPreset): String = when (preset) {
-    GlassPreset.FULL -> t("完整","Full")
-    GlassPreset.BALANCED -> t("均衡","Balanced")
-    GlassPreset.SAVER -> t("省电","Saver")
+private fun powerModeLabel(key: String): String = when (key) {
+    PowerMode.BALANCED.key -> t("平衡","Balanced")
+    PowerMode.SAVER.key -> t("省电","Saver")
+    else -> t("性能","Performance")
 }
+
+private fun powerModeSummary(key: String, glassEnabled: Boolean = true): String = when (key) {
+    PowerMode.BALANCED.key -> if (glassEnabled) t(
+        "玻璃降低模糊与折射；纹理批量 16 张；列表图按原尺寸解码",
+        "Lighter glass; 16 textures per batch; full-size list previews",
+    ) else t(
+        "纹理批量 16 张；列表图按原尺寸解码",
+        "16 textures per batch; full-size list previews",
+    )
+    PowerMode.SAVER.key -> if (glassEnabled) t(
+        "玻璃关闭模糊/折射；纹理 8 张/批；列表图下采样、静态帧并收紧解码预算",
+        "Blur/refraction off; 8 textures per batch; downsampled static previews with tighter decode budget",
+    ) else t(
+        "纹理 8 张/批；列表图下采样、静态帧并收紧解码预算",
+        "8 textures per batch; downsampled static previews with tighter decode budget",
+    )
+    else -> if (glassEnabled) t(
+        "玻璃完整效果；纹理批量 32 张；列表图按原尺寸解码",
+        "Full glass effect; 32 textures per batch; full-size list previews",
+    ) else t(
+        "纹理批量 32 张；列表图按原尺寸解码",
+        "32 textures per batch; full-size list previews",
+    )
+}
+
+private fun dataSaverSummary(cfg: DataSaverConfig): String =
+    if (cfg.anyEnabled) t("已开启 ${cfg.enabledCount} 项", "${cfg.enabledCount} on") else t("未开启", "Off")
 
 @Composable
 private fun SettingSelectRow(
@@ -1875,6 +1990,7 @@ private fun SettingSelectRow(
     value: String,
     selected: String,
     options: List<Pair<String, String>>,
+    optionDescriptions: Map<String, String> = emptyMap(),
     onSelect: (String) -> Unit,
 ) {
     var expanded by remember { mutableStateOf(false) }
@@ -1926,8 +2042,16 @@ private fun SettingSelectRow(
             shadowElevation = 12.dp,
         ) {
             options.forEach { (key, text) ->
+                val desc = optionDescriptions[key]
                 DropdownMenuItem(
-                    text = { Text(text, color = Glass.Ink, fontSize = 13.sp) },
+                    text = {
+                        Column {
+                            Text(text, color = Glass.Ink, fontSize = 13.sp)
+                            if (!desc.isNullOrBlank()) {
+                                Text(desc, color = Glass.InkFaint, fontSize = 10.5.sp, lineHeight = 14.sp)
+                            }
+                        }
+                    },
                     trailingIcon = {
                         if (key == selected) Text("✓", color = Glass.Blue, fontSize = 13.sp)
                     },

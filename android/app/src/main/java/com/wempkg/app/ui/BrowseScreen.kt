@@ -490,6 +490,10 @@ fun BrowseScreen() {
             runCatching { applyFilters(cached, true) }
             filtersReady = true
             BootTrace.mark("filters 命中本地缓存，首屏放行")
+            if (GlassBridge.dataSaverConfig.skipBrowseRefresh) {
+                BrowseStore.filtersLoading = false
+                return@LaunchedEffect
+            }
         }
         BrowseStore.filtersLoading = true
         try {
@@ -579,6 +583,13 @@ fun BrowseScreen() {
             BrowseStore.itemsFromDisk = false
             loading = false
             BootTrace.mark("工坊首屏列表仍在新鲜期内，跳过网络刷新")
+            return@LaunchedEffect
+        }
+        // 省流模式「启动不自动刷新工坊」：已有列表（内存或磁盘缓存）时保持原样，手动下拉/改筛选仍会刷新
+        if (tick == 0 && BrowseStore.items != null && GlassBridge.dataSaverConfig.skipBrowseRefresh) {
+            BrowseStore.itemsFromDisk = false
+            loading = false
+            BootTrace.mark("省流模式：跳过工坊列表启动自动刷新")
             return@LaunchedEffect
         }
         val gen = loadGen.incrementAndGet()
@@ -758,6 +769,19 @@ fun BrowseScreen() {
             gridState.layoutInfo.visibleItemsInfo.asSequence()
                 .mapNotNull { it.key as? String }
                 .toSet()
+        }
+    }
+    // 省流「停止翻页预取」开启时，保持「拉到底再上拉」手动加载；否则接近底部提前预取下一页
+    LaunchedEffect(gridState, items.size, GlassBridge.dataSaverConfig.disablePrefetch) {
+        if (GlassBridge.dataSaverConfig.disablePrefetch || items.size < 10) return@LaunchedEffect
+        snapshotFlow {
+            val info = gridState.layoutInfo
+            val last = info.visibleItemsInfo.lastOrNull()?.index ?: -1
+            info.totalItemsCount > 0 && last >= info.totalItemsCount - 5
+        }.collect { near ->
+            if (near && !loadingMore && !loading && !endReached && !limitReached) {
+                loadMorePage()
+            }
         }
     }
     // 底栏双击本页：回到顶部
@@ -1592,7 +1616,7 @@ private fun SearchHistoryPanel(
                             ) {
                                 if (v.preview.isNotBlank()) {
                                     AsyncImage(
-                                        model = v.preview,
+                                        model = rememberFeedImageModel(v.preview, 84),
                                         contentDescription = v.title,
                                         contentScale = ContentScale.Crop,
                                         modifier = Modifier.fillMaxSize(),
@@ -1908,6 +1932,8 @@ private fun ShopCard(
     onQuick: () -> Unit,
     onClick: () -> Unit,
 ) {
+    val feedModel = rememberFeedImageModel(item.preview, 260)
+    val allowAnim = animate && GlassBridge.powerMode != PowerMode.SAVER.key
     Column(
         Modifier
             .fillMaxWidth()
@@ -1923,15 +1949,15 @@ private fun ShopCard(
             var thumbState by remember(item.preview) {
                 mutableStateOf<AsyncImagePainter.State>(AsyncImagePainter.State.Empty)
             }
-            LaunchedEffect(animate, thumbState) {
+            LaunchedEffect(allowAnim, thumbState) {
                 val image = (thumbState as? AsyncImagePainter.State.Success)?.result?.image
                     ?: return@LaunchedEffect
                 val animatable = image.asDrawable(context.resources) as? Animatable
                     ?: return@LaunchedEffect
-                if (animate) animatable.start() else animatable.stop()
+                if (allowAnim) animatable.start() else animatable.stop()
             }
             AsyncImage(
-                model = item.preview,
+                model = feedModel,
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
                 onLoading = { thumbState = it },
@@ -1942,6 +1968,14 @@ private fun ShopCard(
                     .aspectRatio(16f / 10f)
                     .background(Color(0xFF0B0C10)),
             )
+            if (GlassBridge.dataSaverConfig.cachedOnlyPreviews && thumbState is AsyncImagePainter.State.Error) {
+                Text(
+                    t("省流模式：未缓存预览不自动加载", "Data saver: uncached preview skipped"),
+                    color = Color(0xB3FFFFFF),
+                    fontSize = 11.sp,
+                    modifier = Modifier.align(Alignment.Center).padding(horizontal = 8.dp),
+                )
+            }
             // 多选态：左上角显示勾选框，类型徽标让位（两个都放左上会叠在一起）
             if (selectMode) {
                 Box(
@@ -2135,6 +2169,10 @@ fun ShopDetail(card: ShopItem, onClose: () -> Unit) {
     // 详情说明与评论区默认折叠，点击后再展开
     var descExpanded by remember(card.id) { mutableStateOf(false) }
     var commentsOpen by remember(card.id) { mutableStateOf(false) }
+    // 下载前兼容性参考：优先用服务端按工坊标签/体积生成的预判，详情未返回时按本地标签临时兜底
+    val compatPreview = remember(item.id, item.preDownload, item.tags, item.fileSize) {
+        item.preDownload ?: fallbackCompatPreview(item)
+    }
 
     fun loadComments(start: Int, back: Boolean, creator: String) {
         if (creator.isBlank() || commentLoading) return
@@ -2169,21 +2207,30 @@ fun ShopDetail(card: ShopItem, onClose: () -> Unit) {
         // 先用手里已有的摘要落一条浏览记录；后台补全详情后再更新一次预览/标题
         BrowseHistory.addViewed(context, card)
         if (detailCache[card.id] == null) {
-            val fetched = runCatchingCancellable { Api.get("/api/item?id=${card.id}") }
-                .getOrNull()
-                ?.takeIf { it.str("error").isEmpty() && it.str("id").isNotBlank() }
-                ?.toShopItem()
-            if (fetched != null) {
-                // /api/item 在断网时会回一个「壁纸 <id>」占位；别用它盖掉列表/任务里已有的标题和预览
-                val merged = fetched.copy(
-                    title = if (fetched.title == "壁纸 ${card.id}" && card.title.isNotBlank()) card.title else fetched.title,
-                    preview = fetched.preview.ifBlank { card.preview },
-                    author = fetched.author.ifBlank { card.author },
-                    creator = fetched.creator.ifBlank { card.creator },
-                )
-                detailCache[card.id] = merged
-                item = merged
-                BrowseHistory.addViewed(context, merged)
+            var attempt = 0
+            while (detailCache[card.id] == null && attempt < 2) {
+                val fetched = runCatchingCancellable { Api.get("/api/item?id=${card.id}") }
+                    .getOrNull()
+                    ?.takeIf { it.str("error").isEmpty() && it.str("id").isNotBlank() }
+                    ?.toShopItem()
+                if (fetched != null) {
+                    // /api/item 在断网时会回一个「壁纸 <id>」占位；别用它盖掉列表/任务里已有的标题和预览
+                    val merged = fetched.copy(
+                        title = if (fetched.title == "壁纸 ${card.id}" && card.title.isNotBlank()) card.title else fetched.title,
+                        preview = fetched.preview.ifBlank { card.preview },
+                        author = fetched.author.ifBlank { card.author },
+                        creator = fetched.creator.ifBlank { card.creator },
+                    )
+                    item = merged
+                    // partial（详情页 HTML 还在后台取）不写本地缓存，避免这次会话一直缺描述/作者
+                    if (!fetched.partial) {
+                        detailCache[card.id] = merged
+                        BrowseHistory.addViewed(context, merged)
+                    }
+                }
+                attempt++
+                if (detailCache[card.id] == null && fetched == null && attempt < 2) delay(600)
+                else if (detailCache[card.id] == null && attempt < 2) delay(1800)
             }
         }
         // 关掉详情只是停轮询，任务还在跑：重开时按 itemId 把进度接回来（网页版 restoreItemJob）
@@ -2280,15 +2327,32 @@ fun ShopDetail(card: ShopItem, onClose: () -> Unit) {
                 .verticalScroll(rememberScrollState())
                 .padding(bottom = 28.dp),
         ) {
-            AsyncImage(
-                model = item.preview,
-                contentDescription = null,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier
+            val detailCachedOnly = GlassBridge.dataSaverConfig.cachedOnlyDetail
+            var detailImgErr by remember(item.preview, detailCachedOnly) { mutableStateOf(false) }
+            Box(
+                Modifier
                     .fillMaxWidth()
                     .aspectRatio(16f / 10f)
                     .background(Color(0xFF0B0C10)),
-            )
+                contentAlignment = Alignment.Center,
+            ) {
+                AsyncImage(
+                    model = rememberDetailImageModel(item.preview),
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    onSuccess = { detailImgErr = false },
+                    onError = { detailImgErr = true },
+                    modifier = Modifier.fillMaxSize(),
+                )
+                if (detailCachedOnly && detailImgErr) {
+                    Text(
+                        t("省流模式：详情预览仅使用缓存", "Data saver: detail image uses cache only"),
+                        color = Color(0xB3FFFFFF),
+                        fontSize = 11.sp,
+                        modifier = Modifier.padding(horizontal = 12.dp),
+                    )
+                }
+            }
             Column(Modifier.padding(horizontal = 18.dp, vertical = 14.dp)) {
                 // 顶栏：关闭 + 预览壁纸放在图片下方的文字区，
                 // 一是浅色主题下压在封面上那种半透明白字几乎看不见，二是样式和下面
@@ -2334,6 +2398,8 @@ fun ShopDetail(card: ShopItem, onClose: () -> Unit) {
                         item.tags.take(4).forEach { tg -> GlassChip(if (Lang.en) tg else tagZh(tg)) }
                     }
                 }
+                Spacer(Modifier.height(12.dp))
+                DownloadCompatCard(compatPreview)
                 if (item.description.isNotBlank()) {
                     Spacer(Modifier.height(14.dp))
                     val descLong = item.description.length > 160 || item.description.count { it == '\n' } >= 4
@@ -2864,6 +2930,117 @@ private fun phaseLabel(phase: String): String = when (phase) {
     "write" -> t("写入 mpkg","Writing")
     "done" -> t("完成","Done")
     else -> ""
+}
+
+/** 详情接口尚未返回 preDownload 时的临时兜底：与后端 summarizeItem 保持相同判断口径 */
+private fun fallbackCompatPreview(item: ShopItem): CompatPreview {
+    // 只对类型标签做精确匹配，避免内容标签里的“程序/app”等字样被误判成应用类；类型冲突时交给下载后预检
+    val tags = item.tags.map { it.trim().lowercase() }.toSet()
+    val hits = mutableListOf<String>()
+    if (listOf("application", "app", "应用", "应用程序", "程序").any { it in tags }) hits += "application"
+    if (listOf("web", "网页").any { it in tags }) hits += "web"
+    if (listOf("video", "视频").any { it in tags }) hits += "video"
+    if (listOf("scene", "场景").any { it in tags }) hits += "scene"
+    if (listOf("preset", "预设").any { it in tags }) hits += "preset"
+    val ambiguous = hits.size > 1
+    val type = if (ambiguous) "unknown" else hits.firstOrNull() ?: "unknown"
+    val warnings = mutableListOf<String>()
+    val notes = mutableListOf<String>()
+    val level = when (type) {
+        "application" -> {
+            warnings += t("应用类壁纸依赖桌面端运行环境，手机端无法直接运行，通常只会黑屏", "Application wallpapers need a desktop runtime and usually show a black screen on Android")
+            "bad"
+        }
+        "web" -> {
+            warnings += t("网页类壁纸在手机端只能导出原始资源，不能直接打包成可播放的 MPKG", "Web wallpapers can only be exported as raw assets on Android")
+            "warn"
+        }
+        "preset" -> {
+            warnings += t("预设类通常没有独立的壁纸内容，不能单独使用", "Presets usually have no standalone wallpaper content")
+            "warn"
+        }
+        "video" -> {
+            notes += t("视频类兼容性通常较好，转换时会按所选视频画质档位处理", "Video wallpapers are usually compatible and follow the selected video quality")
+            "ok"
+        }
+        "scene" -> {
+            notes += t("场景类能否流畅运行取决于纹理分辨率与显存，下载后可在工具箱查看完整预检", "Scene performance depends on textures and memory; full pre-check is available in the toolbox after download")
+            "ok"
+        }
+        else -> {
+            notes += if (ambiguous) {
+                t("标签同时包含多种类型（如场景与应用），下载后可在工具箱确认实际类型",
+                  "Tags list multiple types (such as scene and application); confirm the actual type in the toolbox after download")
+            } else {
+                t("未能从标签判断壁纸类型，下载后可在工具箱做完整预检",
+                  "Type could not be determined from tags; full pre-check is available after download")
+            }
+            "unknown"
+        }
+    }
+    val summary = when (level) {
+        "bad" -> t("可能不兼容：下载后大概率无法正常显示", "Likely incompatible: may not display properly after download")
+        "warn" -> t("需注意：下载前先了解以下限制", "Caveats: check the limits below before downloading")
+        "unknown" -> t("暂无法判断类型，下载后可做完整预检", "Type unknown: full pre-check is available after download")
+        else -> t("通常可以正常转换", "Usually converts normally")
+    }
+    return CompatPreview(
+        level = level,
+        type = type,
+        sizeBytes = item.fileSize,
+        summary = summary,
+        warnings = warnings,
+        notes = notes,
+    )
+}
+
+/** 下载前兼容性参考卡片：纯文本信息行，不用可点击样式的胶囊标签 */
+@Composable
+private fun DownloadCompatCard(p: CompatPreview) {
+    val tint = when (p.level) {
+        "bad" -> Glass.Danger
+        "warn" -> Glass.Warn
+        "unknown" -> Glass.InkDim
+        else -> Glass.Ok
+    }
+    val levelText = when (p.level) {
+        "bad" -> t("可能不兼容", "Likely incompatible")
+        "warn" -> t("需注意", "Caveats")
+        "unknown" -> t("暂无法判断", "Unknown")
+        else -> t("通常兼容", "Usually compatible")
+    }
+    val typeText = when (p.type) {
+        "video" -> t("视频", "Video")
+        "scene" -> t("场景", "Scene")
+        "web" -> t("网页", "Web")
+        "application" -> t("应用", "App")
+        "preset" -> t("预设", "Preset")
+        else -> t("类型未知", "Unknown")
+    }
+    val meta = listOf(typeText, if (p.sizeBytes > 0) sizeText(p.sizeBytes) else "").filter { it.isNotBlank() }.joinToString(" · ")
+    Box(Modifier.fillMaxWidth().miuixCard(16.dp).padding(horizontal = 12.dp, vertical = 10.dp)) {
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    t("下载前兼容性参考", "Pre-download compatibility"),
+                    color = Glass.InkFaint, fontSize = 10.5.sp,
+                    modifier = Modifier.weight(1f),
+                )
+                Text(levelText, color = tint, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+            }
+            Text(meta, color = Glass.Ink, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+            p.warnings.forEach { w ->
+                Text("• $w", color = tint, fontSize = 11.5.sp, lineHeight = 17.sp)
+            }
+            p.notes.forEach { n ->
+                Text("· $n", color = Glass.InkDim, fontSize = 11.5.sp, lineHeight = 17.sp)
+            }
+            Text(
+                t("基于工坊标签与体积预判，下载后可在工具箱查看完整预检", "Estimated from workshop tags and file size; full pre-check is in the toolbox after download"),
+                color = Glass.InkFaint, fontSize = 10.sp, lineHeight = 14.sp,
+            )
+        }
+    }
 }
 
 private fun sizeText(bytes: Long): String = when {

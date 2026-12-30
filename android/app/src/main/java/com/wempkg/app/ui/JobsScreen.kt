@@ -1,9 +1,11 @@
 package com.wempkg.app.ui
 
+import android.os.SystemClock
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
@@ -54,6 +56,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -88,6 +91,7 @@ fun JobsScreen() {
     var selected by remember { mutableStateOf<Set<String>>(emptySet()) }
     var batchBusy by remember { mutableStateOf(false) }
     val context = LocalContext.current
+    val density = LocalDensity.current
     val scope = rememberCoroutineScope()
     val gridState = rememberLazyGridState()
     TopBarScrollHider(gridState)
@@ -96,11 +100,59 @@ fun JobsScreen() {
         Toast.makeText(context, e?.message ?: t("操作失败", "Action failed"), Toast.LENGTH_SHORT).show()
     }
 
-    // 附近传输（发送端/接收端）统一在任务页展示；关闭附近弹窗不影响这里轮询
+    // 展开日志后把卡片底部滚到悬浮底栏上方，避免日志被底栏遮挡；索引与 LazyVerticalGrid 的条目顺序保持一致
+    fun jobItemIndex(id: String): Int? {
+        var idx = 0
+        val hasNear = nearSend != null || nearRecv != null
+        if (nearSend != null) idx++
+        if (nearRecv != null) idx++
+        if (nearHistory.isNotEmpty()) idx++
+        if (jobs.isEmpty()) return null
+        val downloadJobs = jobs.filter { !it.convertOnly }
+        val convertJobs = jobs.filter { it.convertOnly }
+        idx++ // 下载队列标题
+        val di = downloadJobs.indexOfFirst { it.id == id }
+        if (di >= 0) return idx + di
+        idx += downloadJobs.size
+        if (downloadJobs.isEmpty() && hasNear) idx++
+        idx++ // 转换队列标题
+        val ci = convertJobs.indexOfFirst { it.id == id }
+        return if (ci >= 0) idx + ci else null
+    }
+
+    fun toggleExpanded(id: String) {
+        val opening = id !in expanded
+        expanded = if (opening) expanded + id else expanded - id
+        if (!opening) return
+        val idx = jobItemIndex(id) ?: return
+        scope.launch {
+            // 等一帧让展开后的日志完成布局，再按实际高度把卡片底部滚到底栏上方
+            delay(120)
+            val clearance = with(density) { 96.dp.toPx() }
+            val viewportBottom = gridState.layoutInfo.viewportSize.height - clearance
+            val info = gridState.layoutInfo.visibleItemsInfo.firstOrNull { it.key == id }
+            if (info == null) {
+                gridState.animateScrollToItem(idx)
+                return@launch
+            }
+            val itemTop = info.offset.y
+            val overflow = (itemTop + info.size.height).toFloat() - viewportBottom
+            if (overflow > 0f) {
+                val delta = overflow.coerceAtMost(itemTop.coerceAtLeast(0).toFloat())
+                if (delta > 1f) gridState.animateScrollBy(delta)
+            }
+        }
+    }
+
+    // 附近传输（发送端/接收端）统一在任务页展示；关闭附近弹窗不影响这里轮询。
+    // 启动后前 10 秒、打开附近弹窗或正在传输时保持 700ms 快速轮询，其余时间拉长到 5 秒省电。
     LaunchedEffect(Unit) {
         val appCtx = context.applicationContext
         var wasActive = false
         while (isActive) {
+            val bootAt = GlassBridge.appStartElapsed
+            val fast = bootAt == 0L || SystemClock.elapsedRealtime() - bootAt < 10_000L ||
+                GlassBridge.nearMode != null || nearSend != null || nearRecv != null
             try {
                 val r = Api.get("/api/near/active")
                 val ss = r.objOf("sending")
@@ -121,13 +173,16 @@ fun JobsScreen() {
                     KeepAliveService.syncNode(appCtx)
                 }
             } catch (_: Exception) { }
-            delay(700)
+            delay(if (fast) 700L else 5_000L)
         }
     }
 
-    // 附近传输记录已从成品库合并到任务页，低频轮询即可
+    // 附近传输记录已从成品库合并到任务页：快速阶段 1.5 秒，空闲后拉长到 10 秒
     LaunchedEffect(Unit) {
         while (isActive) {
+            val bootAt = GlassBridge.appStartElapsed
+            val fast = bootAt == 0L || SystemClock.elapsedRealtime() - bootAt < 10_000L ||
+                GlassBridge.nearMode != null || nearSend != null || nearRecv != null
             try {
                 val list = parseJsonObjects(Api.get("/api/near/history").arrOf("records"))
                 val sig = list.joinToString("|") { it.str("id") + ":" + it.str("state") + ":" + it.optLong("finishedAt", 0L) }
@@ -136,7 +191,7 @@ fun JobsScreen() {
                     nearHistory = list
                 }
             } catch (_: Exception) { }
-            delay(1500)
+            delay(if (fast) 1500L else 10_000L)
         }
     }
 
@@ -412,9 +467,7 @@ fun JobsScreen() {
                                     expanded = job.id in expanded,
                                     selecting = selecting,
                                     selected = job.id in selected,
-                                    onToggle = {
-                                        expanded = if (job.id in expanded) expanded - job.id else expanded + job.id
-                                    },
+                                    onToggle = { toggleExpanded(job.id) },
                                     onToggleSelect = { toggleJob(job.id) },
                                     onLongPress = { enterSelect(job.id) },
                                 )
@@ -437,9 +490,7 @@ fun JobsScreen() {
                                     expanded = job.id in expanded,
                                     selecting = selecting,
                                     selected = job.id in selected,
-                                    onToggle = {
-                                        expanded = if (job.id in expanded) expanded - job.id else expanded + job.id
-                                    },
+                                    onToggle = { toggleExpanded(job.id) },
                                     onToggleSelect = { toggleJob(job.id) },
                                     onLongPress = { enterSelect(job.id) },
                                 )

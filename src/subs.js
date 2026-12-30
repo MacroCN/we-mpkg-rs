@@ -14,6 +14,7 @@ const guard = require('./guard');
 const MAX_ITEMS = 5000;
 const MAX_DESC = 1200;
 const MAX_TAGS = 24;
+const MAX_BACKUP_BYTES = 16 * 1024 * 1024;
 
 let chain = Promise.resolve();
 let syncInflight = null;
@@ -176,6 +177,36 @@ function syncFromAccount(mode = 'merge') {
   return syncInflight;
 }
 
+/**
+ * 从本应用导出的 JSON 备份文件导入订阅。
+ * 兼容标准备份对象（format=wempkg-subscriptions + items）与裸 items 数组；失败抛 statusCode=400。
+ */
+async function importFromBackupFile(file, mode = 'merge') {
+  const bad = (msg) => { const e = new Error(msg); e.statusCode = 400; return e; };
+  let st;
+  try { st = await fsp.stat(file); } catch { throw bad('订阅备份文件已不存在，请重新选择'); }
+  if (!st.isFile() || st.size <= 0) throw bad('订阅备份文件为空或无法读取');
+  if (st.size > MAX_BACKUP_BYTES) throw bad('订阅备份文件超过 16 MB 上限');
+  let data;
+  try {
+    data = JSON.parse((await fsp.readFile(file, 'utf8')).replace(/^\uFEFF/, ''));
+  } catch {
+    throw bad('订阅备份文件不是有效的 JSON');
+  }
+  const legacyArray = Array.isArray(data);
+  if (!legacyArray) {
+    if (!data || typeof data !== 'object') throw bad('订阅备份文件格式不正确');
+    if (data.format && data.format !== 'wempkg-subscriptions') {
+      throw bad('不是本应用的订阅备份文件（format 不匹配）');
+    }
+  }
+  const items = legacyArray ? data : data.items;
+  if (!Array.isArray(items)) throw bad('订阅备份文件格式不正确（缺少 items 数组）');
+  if (items.length > MAX_ITEMS) throw bad(`订阅备份条目超过 ${MAX_ITEMS} 条上限`);
+  const r = await importItems(items, mode === 'replace' ? 'replace' : 'merge');
+  return Object.assign(r, { backupItems: items.length });
+}
+
 function exportPayload() {
   const st = readStoreSync();
   return {
@@ -203,6 +234,7 @@ async function exportToFile(outDir) {
 module.exports = {
   getStore,
   importItems,
+  importFromBackupFile,
   removeIds,
   clearAll,
   syncFromAccount,

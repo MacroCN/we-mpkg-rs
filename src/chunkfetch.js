@@ -886,6 +886,14 @@ const PACE_SELF_CHECK_MIN_WALL_SEC = 3;
  */
 let decodeBudgetMs = 300;
 let paceOn = false; // 只有真正接管下载时才开始限速，测试与打包路径不受影响
+/** 省电模式下把有效解码预算压到不超过 300 ms/s（不覆盖用户显式配置的数值） */
+function effectiveBudget() {
+  if (decodeBudgetMs <= 0) return decodeBudgetMs;
+  try {
+    if (require('./config').config.POWER_MODE === 'saver') return Math.min(decodeBudgetMs, 300);
+  } catch { /* ignore */ }
+  return decodeBudgetMs;
+}
 /**
  * 预算账本（令牌桶，按 CPU 记账）。
  *
@@ -967,9 +975,10 @@ function resetPaceWindow(nowMs) {
 
 /** 当前还欠多少毫秒 CPU 的账（只用于日志与测试） */
 function pendingDebtMs() {
-  if (decodeBudgetMs <= 0) return 0;
+  const budget = effectiveBudget();
+  if (budget <= 0) return 0;
   const now = clock.nowMs();
-  const raw = bucket.tokens + ((now - bucket.at) * decodeBudgetMs) / 1000;
+  const raw = bucket.tokens + ((now - bucket.at) * budget) / 1000;
   return raw < 0 ? -raw : 0;
 }
 
@@ -984,15 +993,16 @@ function pendingDebtMs() {
  * @returns {number} 需要让出的毫秒数（0 = 立刻放行）
  */
 function bookCpu(costMs, nowMs) {
-  if (!paceOn || decodeBudgetMs <= 0) return 0;
+  const budget = effectiveBudget();
+  if (!paceOn || budget <= 0) return 0;
   const cost = Math.max(0, Number(costMs) || 0);
   paceStats.charged += cost;
   const now = Number.isFinite(nowMs) ? Number(nowMs) : clock.nowMs();
-  const cap = decodeBudgetMs;
+  const cap = budget;
   // 时间戳缺失或倒退（测试用虚拟时刻；线上是单调时钟，不会倒退）就重设，别把账算成负的
   if (!bucket.at || now < bucket.at) bucket.at = now;
   // 先把「上次结算到现在」攒的令牌补上（封顶 1 秒预算，避免空闲很久后一口气烧爆）
-  bucket.tokens = Math.min(cap, bucket.tokens + ((now - bucket.at) * decodeBudgetMs) / 1000);
+  bucket.tokens = Math.min(cap, bucket.tokens + ((now - bucket.at) * budget) / 1000);
   bucket.at = now;
   bucket.tokens -= cost;
   paceStats.used = bucket.tokens < 0 ? -bucket.tokens : 0;
@@ -1000,7 +1010,7 @@ function bookCpu(costMs, nowMs) {
     paceStats.allowanceAt = now;
     return 0;
   }
-  const wait = (-bucket.tokens * 1000) / decodeBudgetMs;
+  const wait = (-bucket.tokens * 1000) / budget;
   paceStats.allowanceAt = now + wait;
   return Math.min(1000, Math.ceil(wait));
 }
@@ -1011,7 +1021,7 @@ function bookCpu(costMs, nowMs) {
  * 单次最多睡 1 s：更长的欠账留给下一块继续还，避免一块数据被卡住太久。
  */
 async function paceDecode(costMs) {
-  if (!paceOn || decodeBudgetMs <= 0) return;
+  if (!paceOn || effectiveBudget() <= 0) return;
   let sleep = bookCpu(costMs, clock.nowMs());
   let guard = 0;
   while (sleep > 0 && guard++ < 5) {

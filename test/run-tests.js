@@ -2067,7 +2067,7 @@ await testAsync('工坊详情：基础数据与详情页并行取，慢的一路
     return payload;
   };
   netMod.postForm = () => slow(JSON.stringify({
-    response: { publishedfiledetails: [{ result: 1, publishedfileid: '700', title: '并行标题', short_description: 'API 描述' }] },
+    response: { publishedfiledetails: [{ result: 1, publishedfileid: '700', title: '并行标题', description: 'API 描述' }] },
   }));
   netMod.getText = () => slow('<div class="workshopItemTitle">并行标题</div>');
   webcookie.getLoginCookie = async () => null;
@@ -2077,7 +2077,7 @@ await testAsync('工坊详情：基础数据与详情页并行取，慢的一路
     const d = await workshop.getItemDetail('700');
     const ms = Date.now() - t0;
     assert.strictEqual(d.title, '并行标题');
-    assert.strictEqual(d.description, 'API 描述', '基础数据字段不能被并行改动吃掉');
+    assert.strictEqual(d.description, 'API 描述', 'Steam 详情基础接口的 description 字段要作为 HTML 未返回时的说明兜底');
     assert.strictEqual(maxInflight, 2, '两个请求应该同时在飞');
     // 串行最差是两次 150ms（≥300ms），并行应在 150ms 量级；给足余量避免慢机器误报
     assert.ok(ms < 260, `详情应并行取，实测 ${ms}ms（串行会 ≥300ms）`);
@@ -3605,6 +3605,59 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
     assert.strictEqual(compat.desktopPayloadOf({ file: 'scene.pkg' }), '');
     assert.strictEqual(compat.desktopPayloadOf({ file: 'app_wallpaper.EXE' }), 'app_wallpaper.EXE');
     fs.rmSync(dir, { recursive: true, force: true });
+  });
+  test('下载前兼容性摘要：按工坊标签与体积预判类型/风险，不要求已解包目录', () => {
+    const compat = require('../src/compat');
+    const video = compat.summarizeItem({ tags: ['Video', '1080p'], fileSize: 120 * 1024 * 1024 });
+    assert.strictEqual(video.type, 'video');
+    assert.strictEqual(video.level, 'ok');
+    assert.strictEqual(video.sizeBytes, 120 * 1024 * 1024);
+    assert.ok(video.notes.some((n) => /视频类/.test(n)));
+
+    const app = compat.summarizeItem({ tags: ['Application'], fileSize: 100 });
+    assert.strictEqual(app.type, 'application');
+    assert.strictEqual(app.level, 'bad');
+    assert.ok(app.warnings.length > 0);
+
+    const sceneWithUtility = compat.summarizeItem({ tags: ['Scene', '实用程序'], fileSize: 100 });
+    assert.strictEqual(sceneWithUtility.type, 'scene', '内容标签包含“程序”字样不能把场景壁纸误判成应用类');
+    assert.strictEqual(sceneWithUtility.level, 'ok');
+    assert.ok(!sceneWithUtility.warnings.length);
+
+    const mixed = compat.summarizeItem({ tags: ['应用', 'Scene'], fileSize: 100 });
+    assert.strictEqual(mixed.type, 'unknown', '标签同时包含场景与应用时不能直接判成应用类');
+    assert.strictEqual(mixed.level, 'unknown');
+    assert.ok(!mixed.warnings.length, '类型冲突时不能给出“可能不兼容”警告');
+    assert.ok(mixed.notes.some((n) => /多种类型/.test(n)));
+
+    const web = compat.summarizeItem({ tags: ['网页'], fileSize: 100 });
+    assert.strictEqual(web.type, 'web');
+    assert.strictEqual(web.level, 'warn');
+    const preset = compat.summarizeItem({ tags: ['Preset'], fileSize: 100 });
+    assert.strictEqual(preset.type, 'preset');
+    assert.strictEqual(preset.level, 'warn');
+
+    const bigScene = compat.summarizeItem({ tags: ['Scene'], fileSize: 3 * 1024 * 1024 * 1024 });
+    assert.strictEqual(bigScene.type, 'scene');
+    assert.strictEqual(bigScene.level, 'warn', '原始体积超过 2GB 应提示注意');
+    assert.ok(bigScene.warnings.some((w) => /较大/.test(w)));
+    assert.ok(bigScene.notes.some((n) => /场景类/.test(n)));
+
+    const unknown = compat.summarizeItem({ tags: [], fileSize: 0 });
+    assert.strictEqual(unknown.type, 'unknown');
+    assert.strictEqual(unknown.level, 'unknown');
+    assert.ok(unknown.notes.some((n) => /完整预检/.test(n)));
+    assert.deepStrictEqual(compat.summarizeItem(null).type, 'unknown');
+
+    const srv = fs.readFileSync(path.join(__dirname, '..', 'src/server.js'), 'utf8');
+    assert.ok(srv.includes('preDownload') && srv.includes('summarizeItem(item)'), '/api/item 要附带 preDownload 摘要');
+    const ui = fs.readFileSync(path.join(__dirname, '..', 'android/app/src/main/java/com/wempkg/app/ui/BrowseScreen.kt'), 'utf8');
+    assert.ok(ui.includes('DownloadCompatCard') && ui.includes('下载前兼容性参考'), '详情页要展示下载前兼容性参考卡片');
+    assert.ok(ui.includes('基于工坊标签与体积预判'), '卡片要说明是下载前预判，完整预检在工具箱');
+    const api = fs.readFileSync(path.join(__dirname, '..', 'android/app/src/main/java/com/wempkg/app/ui/Api.kt'), 'utf8');
+    assert.ok(api.includes('preDownload') && api.includes('CompatPreview'), 'ShopItem 要解析 /api/item 的 preDownload');
+    assert.ok(ui.includes('val ambiguous = hits.size > 1') && ui.includes('标签同时包含多种类型'), '安卓端兜底预判要与服务端保持相同的精确匹配与冲突处理');
+    assert.ok(!ui.includes('tags.any { it == "application" || it == "app" || it.contains("应用")'), '安卓端不能再用包含匹配判断应用类');
   });
   test('音频剥离：project.json 的 supportsaudioprocessing 与文本扫描取并集', () => {
     const pack = require('../src/pack');
@@ -5277,6 +5330,22 @@ await testAsync('原格式 zip：预检识别 video/scene/web/套壳目录，流
     assert.strictEqual(winspect.ok, true);
     assert.strictEqual(winspect.type, 'scene');
 
+    // 已解包的视频文件夹没有 project.json：按主视频合成 video 工程，并跳过 preview 预览片段
+    const vfolder = path.join(base, 'video-folder');
+    fs.mkdirSync(path.join(vfolder, 'clips'), { recursive: true });
+    fs.writeFileSync(path.join(vfolder, 'preview.mp4'), Buffer.alloc(1024, 1));
+    fs.writeFileSync(path.join(vfolder, 'clips', 'main.mp4'), Buffer.alloc(50000, 2));
+    fs.writeFileSync(path.join(vfolder, 'readme.txt'), 'x');
+    const vfolderZip = path.join(base, 'video-folder.zip');
+    await zipMod.zipDirToFile(vfolder, vfolderZip);
+    const vfinspect = await ziptool.inspectRawZip(vfolderZip);
+    assert.strictEqual(vfinspect.ok, true);
+    assert.strictEqual(vfinspect.type, 'video');
+    assert.strictEqual(vfinspect.synthetic, true, '没有 project.json 的视频文件夹应标记 synthetic');
+    assert.strictEqual(vfinspect.primaryVideo, 'clips/main.mp4', '应跳过 preview 预览并选主视频');
+    assert.strictEqual(ziptool.pickPrimaryVideo([{ rel: 'a/preview.mp4', size: 999999 }, { rel: 'main.webm', size: 10 }]).rel, 'main.webm');
+    assert.strictEqual(ziptool.pickPrimaryVideo([{ rel: 'readme.txt', size: 1 }]), null);
+
     // 缺少工程描述的普通 zip 不能当原格式转换
     const junk = path.join(base, 'junk'); fs.mkdirSync(junk);
     fs.writeFileSync(path.join(junk, 'readme.txt'), 'hello');
@@ -5960,6 +6029,54 @@ test('saveToken replace：换账号不继承旧账号名', () => {
       cfg.config.OUTPUT_DIR = oldOut;
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+
+  test('任务页日志展开：自动滚动让卡片底部避开悬浮底栏，索引与队列条目顺序一致', () => {
+    const jobs = fs.readFileSync(path.join(__dirname, '..', 'android/app/src/main/java/com/wempkg/app/ui/JobsScreen.kt'), 'utf8');
+    assert.ok(jobs.includes('fun toggleExpanded(id: String)'), '展开日志应走统一的 toggleExpanded');
+    assert.ok(jobs.includes('onToggle = { toggleExpanded(job.id) }'), '下载队列与转换队列的日志按钮都要触发自动滚动');
+    assert.ok(jobs.includes('fun jobItemIndex(id: String): Int?'), '要按列表条目顺序计算任务卡片索引');
+    assert.ok(jobs.includes('viewportSize.height - clearance') && jobs.includes('animateScrollBy(delta)'), '展开后按卡片实际高度滚动到底栏上方');
+    assert.ok(jobs.includes('96.dp.toPx()'), '预留高度要与 LazyVerticalGrid 底部 contentPadding 的 96dp 一致');
+    assert.ok(jobs.includes('if (downloadJobs.isEmpty() && hasNear) idx++'), '计算索引要覆盖下载队列为空但有附近传输卡片的占位项');
+  });
+
+  test('成品库搜索筛选：支持名称/工坊 ID 搜索、类型与来源筛选，可见列表与批量选择保持一致', () => {
+    const root = path.join(__dirname, '..');
+    const ui = fs.readFileSync(path.join(root, 'android/app/src/main/java/com/wempkg/app/ui/OutputsScreen.kt'), 'utf8');
+    assert.ok(ui.includes('搜索名称或工坊 ID'), '界面要有名称/ID 搜索入口');
+    assert.ok(ui.includes('var query by remember') && ui.includes('var typeFilter by remember') && ui.includes('var sourceFilter by remember'), '要维护搜索词、类型筛选、来源筛选状态');
+    for (const k of ['video', 'scene', 'web', 'raw', 'other']) assert.ok(ui.includes(`"${k}"`), `类型筛选应包含 ${k}`);
+    for (const k of ['workshop', 'near', 'local']) assert.ok(ui.includes(`"${k}"`), `来源筛选应包含 ${k}`);
+    assert.ok(ui.includes('outputSource(f) == sourceFilter'), '来源筛选要按来源字段匹配');
+    assert.ok(ui.includes('f.itemId.lowercase(Locale.ROOT).contains(q)'), '搜索要同时匹配工坊 ID');
+    assert.ok(ui.includes('sortedFiles.map { it.name }.toSet()') && ui.includes('sortedFiles.all { it.name in sel }'), '全选与批量操作必须只针对当前可见列表');
+    assert.ok(ui.includes('清除筛选') && ui.includes('重置筛选') && ui.includes('resetFilters()'), '空结果与筛选面板要提供清除/重置入口');
+    assert.ok(ui.includes('匹配 ${sortedFiles.size} / ${files.size} 个'), '筛选时显示匹配数量');
+    assert.ok(ui.includes('filterOpen = !filterOpen'), '筛选面板默认收起，避免撑高顶部');
+    const srv = fs.readFileSync(path.join(root, 'src/server.js'), 'utf8');
+    assert.ok(srv.includes('source: fromNear ? \'near\' : (info.itemId ? \'workshop\' : \'local\')'), '/api/outputs 要明确返回来源字段');
+  });
+
+  test('文件夹导入：系统目录选择器流式压成暂存 zip，复用原格式 zip 导入转换', () => {
+    const root = path.join(__dirname, '..');
+    const java = fs.readFileSync(path.join(root, 'android/app/src/main/java/com/wempkg/app/MainActivity.java'), 'utf8');
+    assert.ok(java.includes('REQ_PICK_IMPORT_FOLDER'), '文件夹导入要用独立 request code，避免和输出目录选择混淆');
+    assert.ok(java.includes('ACTION_OPEN_DOCUMENT_TREE') && java.includes('openImportFolderPicker()'), '要拉起系统目录选择器');
+    assert.ok(java.includes('stagePickedFolder') && java.includes('addFolderToZip') && java.includes('ZipOutputStream'), '要递归读取 SAF 目录并压成标准 zip');
+    assert.ok(java.includes('__MACOSX') && java.includes('.DS_Store'), '压缩时要跳过 macOS 元数据');
+    assert.ok(java.includes('MAX_STAGED_BYTES') && java.includes('MAX_FOLDER_ZIP_ENTRIES'), '文件夹压缩要有体积与条目数上限');
+    assert.ok(java.includes('notifyPick(REQ_PICK_IMPORT_FOLDER'), '完成后复用 onMpkgImportResult 回调');
+    const nativeKt = fs.readFileSync(path.join(root, 'android/app/src/main/java/com/wempkg/app/ui/Native.kt'), 'utf8');
+    assert.ok(nativeKt.includes('fun pickImportFolder()'), 'NativeHost 要暴露 pickImportFolder');
+    const ui = fs.readFileSync(path.join(root, 'android/app/src/main/java/com/wempkg/app/ui/OutputsScreen.kt'), 'utf8');
+    assert.ok(ui.includes('选择文件夹') && ui.includes('runImportPicker(folder = true)') && ui.includes('host.pickImportFolder()'), '导入弹窗要同时提供选择文件与选择文件夹');
+    // 后端：无 project.json 的场景/视频文件夹（zip）都能识别并走本机转换
+    const zipimport = fs.readFileSync(path.join(root, 'src/zipimport.js'), 'utf8');
+    assert.ok(zipimport.includes('pickPrimaryVideo') && zipimport.includes('primaryVideo'), '预检要识别只有视频文件的文件夹');
+    const packjob = fs.readFileSync(path.join(root, 'src/packjob.js'), 'utf8');
+    assert.ok(packjob.includes("synthetic = { type: 'video', file: primary.rel, title }"), '打包任务要为无 project.json 的视频文件夹补最小工程描述');
   });
 
   test('Range 解析：多段取第一段、EOF 后一位夹到最后一个字节', () => {
@@ -8163,6 +8280,32 @@ test('saveToken replace：换账号不继承旧账号名', () => {
         } finally {
           fs.rmSync(otherDir, { recursive: true, force: true });
         }
+      });
+
+      await testAsync('HTTP：性能模式非法值被拒，合法值持久化并回读', async () => {
+        const before = await (await req('/api/settings', {}, UI_TOKEN)).json();
+        const bad = await req('/api/settings', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ powerMode: 'turbo' }),
+        }, UI_TOKEN);
+        assert.strictEqual(bad.status, 400, `未知性能模式应 400，实际 ${bad.status}`);
+        const afterBad = await (await req('/api/settings', {}, UI_TOKEN)).json();
+        assert.strictEqual(afterBad.powerMode, before.powerMode || 'performance', '非法值不能改动已保存模式');
+        const ok = await req('/api/settings', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ powerMode: 'saver' }),
+        }, UI_TOKEN);
+        assert.strictEqual(ok.status, 200);
+        assert.strictEqual((await ok.json()).powerMode, 'saver');
+        const got = await (await req('/api/settings', {}, UI_TOKEN)).json();
+        assert.strictEqual(got.powerMode, 'saver', 'GET 应回读已保存的性能模式');
+        await req('/api/settings', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ powerMode: before.powerMode || 'performance' }),
+        }, UI_TOKEN);
       });
 
       await testAsync('HTTP：跨站写请求 403（同机恶意网页不能关任务、改设置）', async () => {
@@ -11289,14 +11432,49 @@ test('saveToken replace：换账号不继承旧账号名', () => {
       const parsed = JSON.parse(fs.readFileSync(exp.path, 'utf8'));
       assert.strictEqual(parsed.count, 2);
       assert.strictEqual(parsed.items.length, 2);
+      // JSON 备份导入：清空后可从本应用导出的备份恢复；兼容裸数组，拒绝非法 JSON/格式/超限
+      await subs.clearAll();
+      const restored = await subs.importFromBackupFile(exp.path, 'merge');
+      assert.strictEqual(restored.ok, true);
+      assert.strictEqual(restored.backupItems, 2);
+      assert.strictEqual(restored.added, 2);
+      assert.strictEqual(subs.getStore().count, 2);
+      const rawBackup = path.join(configMod.config.OUTPUT_DIR, 'raw-subscriptions.json');
+      fs.writeFileSync(rawBackup, JSON.stringify([{ id: '3333333333', title: '裸数组订阅' }]));
+      const rawRestored = await subs.importFromBackupFile(rawBackup, 'merge');
+      assert.strictEqual(rawRestored.added, 1);
+      const badJson = path.join(configMod.config.OUTPUT_DIR, 'bad.json');
+      fs.writeFileSync(badJson, '{broken');
+      await assert.rejects(() => subs.importFromBackupFile(badJson), /不是有效的 JSON/);
+      const wrongFormat = path.join(configMod.config.OUTPUT_DIR, 'wrong.json');
+      fs.writeFileSync(wrongFormat, JSON.stringify({ format: 'other-backup', items: [] }));
+      await assert.rejects(() => subs.importFromBackupFile(wrongFormat), /不是本应用的订阅备份/);
+      await assert.rejects(() => subs.importFromBackupFile(path.join(base, 'missing.json')), /已不存在/);
       const rm = await subs.removeIds(['1234567890', 'not-an-id']);
       assert.strictEqual(rm.removed, 1);
-      assert.strictEqual(subs.getStore().count, 1);
+      assert.strictEqual(subs.getStore().count, 2);
     } finally {
       await subs.clearAll();
       configMod.config.CACHE_DIR = oldCache;
       configMod.config.OUTPUT_DIR = oldOut;
     }
+  });
+
+  test('订阅导入：可选择从 Steam 账号或 JSON 备份文件导入，安卓壳暂存 json 并校验后缀', () => {
+    const root = path.join(__dirname, '..');
+    const ui = fs.readFileSync(path.join(root, 'android/app/src/main/java/com/wempkg/app/ui/SubscriptionsScreen.kt'), 'utf8');
+    assert.ok(ui.includes('importDialogOpen'), '点击导入应先弹出导入来源选择弹窗');
+    assert.ok(ui.includes('从 Steam 账号导入') && ui.includes('从 JSON 备份文件导入'), '弹窗要提供 Steam 账号与 JSON 备份两种来源');
+    assert.ok(ui.includes('pickSubsBackupFile()'), 'JSON 备份选项要拉起系统文件选择器');
+    assert.ok(ui.includes('/api/subscriptions/import-file'), '选择备份文件后提交服务端导入');
+    assert.ok(ui.includes('Native.onSubsBackupPick ='), '要接收安卓壳回传的暂存 JSON 路径');
+    const nativeKt = fs.readFileSync(path.join(root, 'android/app/src/main/java/com/wempkg/app/ui/Native.kt'), 'utf8');
+    assert.ok(nativeKt.includes('fun pickSubsBackupFile()') && nativeKt.includes('notifySubsBackupPick'), 'NativeHost/回调要支持订阅备份选择');
+    const java = fs.readFileSync(path.join(root, 'android/app/src/main/java/com/wempkg/app/MainActivity.java'), 'utf8');
+    assert.ok(java.includes('REQ_PICK_SUBS_BACKUP') && java.includes('stagePickedSubsBackup'), '安卓壳要单独处理订阅备份暂存');
+    assert.ok(java.includes('选择 .json 订阅备份文件') || java.includes('请选择 .json 订阅备份文件'), '要校验选择的是 .json 备份文件');
+    const srv = fs.readFileSync(path.join(root, 'src/server.js'), 'utf8');
+    assert.ok(srv.includes("'/api/subscriptions/import-file'") && srv.includes("resolveStagedInput(body.path, ['.json'])"), '服务端要校验暂存 json 后导入');
   });
 
   await testAsync('下载库：扫描元数据、更新、删除释放原始资源', async () => {

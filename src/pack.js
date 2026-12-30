@@ -710,6 +710,7 @@ function convertTextures(projectDir, opts, { onLog, onProgress, textureTotal, on
     videoPreset: opts.videoPreset,
     preserveAudio: opts.preserveAudio === true,
     lowMemory: opts.lowMemory === true,
+    textureBatchMax: opts.textureBatchMax,
     checkpoint: opts.checkpoint,
     onResource,
     isCancelled: opts.isCancelled,
@@ -971,12 +972,18 @@ function preflightStorage(mobileDir, outDir, workDir, onLog) {
 /** 低内存保护：收紧单张纹理解码预算并让批量转换降到 8 张/批 */
 function applyLowMemoryGuard(opts, onLog) {
   const mem = memguard.lowMemoryInfo();
-  if (!mem.low) return opts;
-  const cap = 96 * 1024 * 1024;
-  const requested = Number(opts.maxRgbaBytes) > 0 ? Number(opts.maxRgbaBytes) : cap;
-  const maxRgbaBytes = Math.min(requested, cap);
-  onLog(`  低内存保护: ${mem.reason}，单张纹理解码上限 ${(maxRgbaBytes / 1048576).toFixed(0)} MB，批量降到 8 张/批`);
-  return { ...opts, maxRgbaBytes, lowMemory: true };
+  if (mem.low) {
+    const cap = 96 * 1024 * 1024;
+    const requested = Number(opts.maxRgbaBytes) > 0 ? Number(opts.maxRgbaBytes) : cap;
+    const maxRgbaBytes = Math.min(requested, cap);
+    onLog(`  低内存保护: ${mem.reason}，单张纹理解码上限 ${(maxRgbaBytes / 1048576).toFixed(0)} MB，批量降到 8 张/批`);
+    return { ...opts, maxRgbaBytes, lowMemory: true, textureBatchMax: 8 };
+  }
+  let mode = 'performance';
+  try { mode = require('./config').config.POWER_MODE || 'performance'; } catch { /* ignore */ }
+  const batch = mode === 'saver' ? 8 : mode === 'balanced' ? 16 : 32;
+  if (mode !== 'performance') onLog(`  性能模式: ${mode === 'saver' ? '省电' : '平衡'}档，纹理批量降到 ${batch} 张/批`);
+  return { ...opts, textureBatchMax: batch };
 }
 
 /** 写盘后的成品预检：失败删除产物，避免把坏包交给壁纸引擎 */
@@ -1113,6 +1120,7 @@ async function packFromItemDir(itemDir, opts = {}) {
     preset,
     maxRgbaBytes: guardedOpts.maxRgbaBytes,
     lowMemory: guardedOpts.lowMemory,
+    textureBatchMax: guardedOpts.textureBatchMax,
     preserveAudio: !!opts.preserveAudio,
     videoMaxWidth: opts.videoMaxWidth,
     videoPreset: opts.videoPreset,
@@ -1294,6 +1302,7 @@ async function packFromExtractedPkg(inputPath, ext, workDir, opts) {
   const guardedOpts = applyLowMemoryGuard(opts, onLog);
   const adapted = adaptForMobile(projectDir, {
     onLog, preset, maxRgbaBytes: guardedOpts.maxRgbaBytes, lowMemory: guardedOpts.lowMemory,
+    textureBatchMax: guardedOpts.textureBatchMax,
     preserveAudio: !!opts.preserveAudio, videoMaxWidth: opts.videoMaxWidth, videoPreset: opts.videoPreset,
     checkpoint, preservePropertyLayers: opts.preservePropertyLayers,
     isCancelled: opts.isCancelled,

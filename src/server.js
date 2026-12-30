@@ -635,6 +635,7 @@ const server = http.createServer(async (req, res) => {
             patch.decodeThreads = Math.floor(n);
           }
           if (body.githubMirrors !== undefined) patch.githubMirrors = configMod.normalizeGithubMirrors(body.githubMirrors);
+          if (body.powerMode !== undefined) patch.powerMode = configMod.parsePowerMode(body.powerMode);
         } catch (e) {
           return json(res, 400, { ok: false, error: e.message });
         }
@@ -665,6 +666,7 @@ const server = http.createServer(async (req, res) => {
             // 下一次检查必须重新解析附件候选，不能沿用旧加速地址的缓存
             try { require('./update').clearCache(); } catch { /* ignore */ }
           }
+          if ('powerMode' in patch) out.powerMode = configMod.setPowerMode(patch.powerMode);
           return json(res, 200, Object.assign({ ok: true }, out));
         } catch (e) {
           return json(res, 400, { ok: false, error: e.message });
@@ -687,6 +689,7 @@ const server = http.createServer(async (req, res) => {
         effectiveGithubMirrors: configMod.effectiveGithubMirrors(),
         accountName: token ? token.accountName || null : null,
         hasToken: !!token,
+        powerMode: config.POWER_MODE || 'performance',
         // 解码限速：0 = 不限速；不写就是默认值（见 chunkfetch 的 decodeBudgetMs）
         decodeThreads: (() => {
           try { return require('./decodepool').snapshot().workers; } catch { return null; }
@@ -1122,7 +1125,9 @@ const server = http.createServer(async (req, res) => {
       let id;
       try { id = guard.assertItemId(u.searchParams.get('id')); } catch (e) { return json(res, 400, { error: e.message }); }
       const item = await workshop.getItemDetail(id, { strict: u.searchParams.get('strict') === '1' });
-      return json(res, 200, item);
+      // 下载前兼容性摘要：只依据工坊标签与体积做预判，详情页展示；下载后工具箱有完整预检
+      const preDownload = require('./compat').summarizeItem(item);
+      return json(res, 200, Object.assign({}, item, { preDownload }));
     }
     // 作者主页与作品列表（只读）：steamId 必须 17 位数字
     if (pn === '/api/author' && req.method === 'GET') {
@@ -1171,6 +1176,21 @@ const server = http.createServer(async (req, res) => {
       } catch (e) {
         const status = e && e.statusCode ? e.statusCode : 502;
         return json(res, status, { error: e && e.message ? e.message : '导入账号订阅失败' });
+      }
+    }
+    if (pn === '/api/subscriptions/import-file' && req.method === 'POST') {
+      let body = {};
+      try { body = await readJsonBody(req); } catch (e) { return json(res, 400, { error: e.message }); }
+      const staged = resolveStagedInput(body.path, ['.json']);
+      if (!staged) return json(res, 400, { error: '订阅备份文件无效（请重新选择 .json 备份文件）' });
+      try {
+        const subs = require('./subs');
+        const r = await subs.importFromBackupFile(staged, body.mode === 'replace' ? 'replace' : 'merge');
+        return json(res, 200, r);
+      } catch (e) {
+        return json(res, e && e.statusCode ? e.statusCode : 500, { error: e && e.message ? e.message : '导入订阅备份失败' });
+      } finally {
+        await removeStagedFile(staged);
       }
     }
     if (pn === '/api/subscriptions/import' && req.method === 'POST') {
@@ -1561,6 +1581,7 @@ const server = http.createServer(async (req, res) => {
         try {
           info = await oi.describeOutput(path.join(config.OUTPUT_DIR, f.name), f.name, f, jobMap);
         } catch { /* 类型识别失败不影响成品列出 */ }
+        const fromNear = !!(meta[f.name] && meta[f.name].fromNear);
         return {
           name: f.name,
           size: f.size,
@@ -1568,7 +1589,8 @@ const server = http.createServer(async (req, res) => {
           kind: f.name.toLowerCase().endsWith('.zip') ? 'zip' : 'mpkg',
           type: info.type,
           itemId: info.itemId,
-          fromNear: !!(meta[f.name] && meta[f.name].fromNear),
+          fromNear,
+          source: fromNear ? 'near' : (info.itemId ? 'workshop' : 'local'),
           receivedAt: (meta[f.name] && meta[f.name].receivedAt) || 0,
         };
       }));

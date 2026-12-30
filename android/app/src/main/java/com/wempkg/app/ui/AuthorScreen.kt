@@ -184,7 +184,7 @@ fun AuthorScreen(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             AsyncImage(
-                                model = work.preview,
+                                model = rememberFeedImageModel(work.preview, 84),
                                 contentDescription = null,
                                 contentScale = ContentScale.Crop,
                                 modifier = Modifier.size(width = 84.dp, height = 52.dp).clip(RoundedCornerShape(9.dp)).background(Glass.cardHigh),

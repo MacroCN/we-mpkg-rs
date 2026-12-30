@@ -318,6 +318,25 @@ function effectiveGithubMirrors() {
   return saved.length ? saved.slice() : DEFAULT_GITHUB_MIRRORS.slice();
 }
 
+/** 性能模式：performance / balanced / saver；未知值一律拒绝（设置接口校验用） */
+const POWER_MODES = ['performance', 'balanced', 'saver'];
+function parsePowerMode(raw) {
+  const s = String(raw == null ? '' : raw).trim().toLowerCase();
+  if (!POWER_MODES.includes(s)) throw new Error('性能模式只能是 performance / balanced / saver');
+  return s;
+}
+
+/** 当前生效的性能模式（默认 performance，保持旧行为） */
+config.POWER_MODE = 'performance';
+
+/** 保存性能模式并立即生效 */
+function setPowerMode(raw) {
+  const mode = parsePowerMode(raw);
+  writeSettings({ powerMode: mode });
+  config.POWER_MODE = mode;
+  return mode;
+}
+
 /** 保存 GitHub 加速地址；空值恢复内置模板 */
 function setGithubMirrors(raw) {
   const list = normalizeGithubMirrors(raw);
@@ -343,6 +362,9 @@ function applySavedSettings(saved) {
   }
   if (saved && saved.proxy) {
     try { config.PROXY = normalizeProxy(saved.proxy); } catch { /* 代理失效 → 用默认 */ }
+  }
+  if (saved && saved.powerMode) {
+    try { config.POWER_MODE = parsePowerMode(saved.powerMode); } catch { /* 旧/坏配置 → 用默认 */ }
   }
   if (saved && Array.isArray(saved.githubMirrors) && saved.githubMirrors.length) {
     try { config.GITHUB_MIRRORS = normalizeGithubMirrors(saved.githubMirrors); } catch { /* 旧/坏配置 → 用默认 */ }
@@ -412,5 +434,6 @@ function tempDir(prefix = 'run') {
 
 module.exports = { config, ensureDirs, tempDir, env, os, setOutputDir, setProxy, normalizeProxy, DEFAULT_OUTPUT_DIR, systemProxyFromNet, systemNetInfo, effectiveProxy, uiToken, assertOutputDirAllowed, canonicalOutputPath,
   DEFAULT_GITHUB_MIRRORS, normalizeGithubMirrors, effectiveGithubMirrors, setGithubMirrors,
+  POWER_MODES, parsePowerMode, setPowerMode,
   readSettings, writeSettings, applySavedSettings,
 };
