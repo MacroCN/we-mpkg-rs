@@ -11393,14 +11393,49 @@ test('saveToken replace：换账号不继承旧账号名', () => {
       const parsed = JSON.parse(fs.readFileSync(exp.path, 'utf8'));
       assert.strictEqual(parsed.count, 2);
       assert.strictEqual(parsed.items.length, 2);
+      // JSON 备份导入：清空后可从本应用导出的备份恢复；兼容裸数组，拒绝非法 JSON/格式/超限
+      await subs.clearAll();
+      const restored = await subs.importFromBackupFile(exp.path, 'merge');
+      assert.strictEqual(restored.ok, true);
+      assert.strictEqual(restored.backupItems, 2);
+      assert.strictEqual(restored.added, 2);
+      assert.strictEqual(subs.getStore().count, 2);
+      const rawBackup = path.join(configMod.config.OUTPUT_DIR, 'raw-subscriptions.json');
+      fs.writeFileSync(rawBackup, JSON.stringify([{ id: '3333333333', title: '裸数组订阅' }]));
+      const rawRestored = await subs.importFromBackupFile(rawBackup, 'merge');
+      assert.strictEqual(rawRestored.added, 1);
+      const badJson = path.join(configMod.config.OUTPUT_DIR, 'bad.json');
+      fs.writeFileSync(badJson, '{broken');
+      await assert.rejects(() => subs.importFromBackupFile(badJson), /不是有效的 JSON/);
+      const wrongFormat = path.join(configMod.config.OUTPUT_DIR, 'wrong.json');
+      fs.writeFileSync(wrongFormat, JSON.stringify({ format: 'other-backup', items: [] }));
+      await assert.rejects(() => subs.importFromBackupFile(wrongFormat), /不是本应用的订阅备份/);
+      await assert.rejects(() => subs.importFromBackupFile(path.join(base, 'missing.json')), /已不存在/);
       const rm = await subs.removeIds(['1234567890', 'not-an-id']);
       assert.strictEqual(rm.removed, 1);
-      assert.strictEqual(subs.getStore().count, 1);
+      assert.strictEqual(subs.getStore().count, 2);
     } finally {
       await subs.clearAll();
       configMod.config.CACHE_DIR = oldCache;
       configMod.config.OUTPUT_DIR = oldOut;
     }
+  });
+
+  test('订阅导入：可选择从 Steam 账号或 JSON 备份文件导入，安卓壳暂存 json 并校验后缀', () => {
+    const root = path.join(__dirname, '..');
+    const ui = fs.readFileSync(path.join(root, 'android/app/src/main/java/com/wempkg/app/ui/SubscriptionsScreen.kt'), 'utf8');
+    assert.ok(ui.includes('importDialogOpen'), '点击导入应先弹出导入来源选择弹窗');
+    assert.ok(ui.includes('从 Steam 账号导入') && ui.includes('从 JSON 备份文件导入'), '弹窗要提供 Steam 账号与 JSON 备份两种来源');
+    assert.ok(ui.includes('pickSubsBackupFile()'), 'JSON 备份选项要拉起系统文件选择器');
+    assert.ok(ui.includes('/api/subscriptions/import-file'), '选择备份文件后提交服务端导入');
+    assert.ok(ui.includes('Native.onSubsBackupPick ='), '要接收安卓壳回传的暂存 JSON 路径');
+    const nativeKt = fs.readFileSync(path.join(root, 'android/app/src/main/java/com/wempkg/app/ui/Native.kt'), 'utf8');
+    assert.ok(nativeKt.includes('fun pickSubsBackupFile()') && nativeKt.includes('notifySubsBackupPick'), 'NativeHost/回调要支持订阅备份选择');
+    const java = fs.readFileSync(path.join(root, 'android/app/src/main/java/com/wempkg/app/MainActivity.java'), 'utf8');
+    assert.ok(java.includes('REQ_PICK_SUBS_BACKUP') && java.includes('stagePickedSubsBackup'), '安卓壳要单独处理订阅备份暂存');
+    assert.ok(java.includes('选择 .json 订阅备份文件') || java.includes('请选择 .json 订阅备份文件'), '要校验选择的是 .json 备份文件');
+    const srv = fs.readFileSync(path.join(root, 'src/server.js'), 'utf8');
+    assert.ok(srv.includes("'/api/subscriptions/import-file'") && srv.includes("resolveStagedInput(body.path, ['.json'])"), '服务端要校验暂存 json 后导入');
   });
 
   await testAsync('下载库：扫描元数据、更新、删除释放原始资源', async () => {

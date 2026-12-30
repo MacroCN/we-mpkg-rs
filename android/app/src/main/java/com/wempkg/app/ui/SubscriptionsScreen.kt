@@ -9,6 +9,7 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -29,8 +30,11 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -61,7 +65,11 @@ fun SubscriptionsScreen() {
     var loading by remember { mutableStateOf(true) }
     var error by remember { mutableStateOf<String?>(null) }
     var syncBusy by remember { mutableStateOf(false) }
+    var backupBusy by remember { mutableStateOf(false) }
     var exportBusy by remember { mutableStateOf(false) }
+    var importDialogOpen by remember { mutableStateOf(false) }
+    var accountName by remember { mutableStateOf("") }
+    var hasAccountToken by remember { mutableStateOf<Boolean?>(null) }
     var removing by remember { mutableStateOf<String?>(null) }
     var selecting by remember { mutableStateOf(false) }
     var selected by remember { mutableStateOf<Set<String>>(emptySet()) }
@@ -95,6 +103,64 @@ fun SubscriptionsScreen() {
 
     LaunchedEffect(Unit) { load() }
     LaunchedEffect(GlassBridge.subsRefreshTick) { if (GlassBridge.subsRefreshTick > 0) load() }
+    LaunchedEffect(importDialogOpen) {
+        if (!importDialogOpen) return@LaunchedEffect
+        val r = runCatchingCancellable { Api.get("/api/login/status") }.getOrNull()
+        if (r != null) {
+            hasAccountToken = r.optBoolean("hasToken", false)
+            accountName = r.str("accountName")
+        }
+    }
+
+    DisposableEffect(Unit) {
+        Native.onSubsBackupPick = { path, err ->
+            if (err != null) {
+                backupBusy = false
+                Toast.makeText(context, err, Toast.LENGTH_LONG).show()
+            } else if (path == null) {
+                backupBusy = false
+            } else {
+                scope.launch {
+                    try {
+                        val r = Api.postOk(
+                            "/api/subscriptions/import-file",
+                            JSONObject().put("path", path).put("mode", "merge"),
+                        )
+                        val fetched = r.optInt("backupItems", 0)
+                        val added = r.optInt("added", 0)
+                        val updated = r.optInt("updated", 0)
+                        Toast.makeText(
+                            context,
+                            t("已从备份导入：读取 $fetched 条，新增 $added 条，更新 $updated 条",
+                              "Imported backup: read $fetched, added $added, updated $updated"),
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                        load()
+                    } catch (c: CancellationException) {
+                        throw c
+                    } catch (e: Exception) {
+                        Toast.makeText(context, e.message ?: t("导入备份失败", "Backup import failed"), Toast.LENGTH_LONG).show()
+                    } finally {
+                        backupBusy = false
+                    }
+                }
+            }
+        }
+        onDispose {
+            Native.onSubsBackupPick = null
+        }
+    }
+
+    fun pickBackupFile() {
+        if (backupBusy || syncBusy) return
+        val host = Native.get()
+        if (host == null) {
+            Toast.makeText(context, t("当前环境不支持系统文件选择", "System file picker is not available here"), Toast.LENGTH_SHORT).show()
+            return
+        }
+        backupBusy = true
+        host.pickSubsBackupFile()
+    }
 
     fun syncAccount() {
         if (syncBusy) return
@@ -261,7 +327,7 @@ fun SubscriptionsScreen() {
                         selected = emptySet()
                     }
                 } else {
-                    GlassButton(t("导入", "Import"), compact = true, enabled = !syncBusy) { syncAccount() }
+                    GlassButton(t("导入", "Import"), compact = true, enabled = !syncBusy && !backupBusy) { importDialogOpen = true }
                     Spacer(Modifier.width(6.dp))
                     GlassButton(t("导出", "Export"), compact = true, enabled = !exportBusy && items.isNotEmpty()) { exportJson() }
                 }
@@ -274,11 +340,11 @@ fun SubscriptionsScreen() {
                     GlassButton(t("重试", "Retry"), primary = true, compact = true) { loading = true; scope.launch { load() } }
                 }
                 items.isEmpty() -> GlassHint(
-                    t("还没有本地订阅。登录账号后可点右上角「导入」读取账号里已订阅的工坊条目；订阅只保存在本机，不会上传。",
-                      "No local subscriptions yet. Sign in and tap Import to copy your account's Workshop subscriptions here; they stay on this device."),
+                    t("还没有本地订阅。点右上角「导入」可从 Steam 账号或 JSON 备份文件导入订阅；订阅只保存在本机，不会上传。",
+                      "No local subscriptions yet. Tap Import to load subscriptions from your Steam account or a JSON backup; they stay on this device."),
                     Modifier.padding(16.dp),
                 ) {
-                    GlassButton(t("导入账号订阅", "Import account subscriptions"), primary = true, compact = true, enabled = !syncBusy) { syncAccount() }
+                    GlassButton(t("导入订阅", "Import subscriptions"), primary = true, compact = true, enabled = !syncBusy && !backupBusy) { importDialogOpen = true }
                 }
                 else -> BoxWithConstraints(Modifier.fillMaxSize()) {
                     val twoCol = maxWidth >= 600.dp
@@ -320,6 +386,79 @@ fun SubscriptionsScreen() {
             }
         }
     }
+    }
+
+    if (importDialogOpen) {
+        AlertDialog(
+            onDismissRequest = { if (!syncBusy && !backupBusy) importDialogOpen = false },
+            containerColor = Glass.cardHigh,
+            title = { Text(t("导入订阅", "Import subscriptions"), color = Glass.Ink) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        t("选择导入来源，导入的订阅会按工坊 ID 去重合并到本机。",
+                          "Choose a source. Imported subscriptions are merged by Workshop ID."),
+                        color = Glass.InkDim, fontSize = 12.sp, lineHeight = 18.sp,
+                    )
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .miuixCard(16.dp)
+                            .clickable(enabled = !syncBusy && !backupBusy) {
+                                importDialogOpen = false
+                                if (hasAccountToken == false) {
+                                    Toast.makeText(
+                                        context,
+                                        t("先登录 Steam 再导入订阅", "Sign in to Steam before importing subscriptions"),
+                                        Toast.LENGTH_SHORT,
+                                    ).show()
+                                    GlassBridge.requestedTab = 4
+                                } else {
+                                    syncAccount()
+                                }
+                            }
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(3.dp),
+                    ) {
+                        Text(t("从 Steam 账号导入", "From Steam account"), color = Glass.Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            if (hasAccountToken == false) {
+                                t("尚未登录 Steam，点击后前往设置页登录", "Not signed in; opens Settings to sign in")
+                            } else if (accountName.isNotBlank()) {
+                                t("读取账号 $accountName 已订阅的工坊条目", "Read Workshop subscriptions from $accountName")
+                            } else {
+                                t("读取当前登录账号已订阅的工坊条目", "Read Workshop subscriptions from the signed-in account")
+                            },
+                            color = Glass.InkFaint, fontSize = 11.sp, lineHeight = 16.sp,
+                        )
+                    }
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .miuixCard(16.dp)
+                            .clickable(enabled = !syncBusy && !backupBusy) {
+                                importDialogOpen = false
+                                pickBackupFile()
+                            }
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(3.dp),
+                    ) {
+                        Text(t("从 JSON 备份文件导入", "From JSON backup file"), color = Glass.Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            t("选择本应用导出的 subscriptions-*.json 备份文件", "Choose a subscriptions-*.json backup exported by this app"),
+                            color = Glass.InkFaint, fontSize = 11.sp, lineHeight = 16.sp,
+                        )
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(
+                    enabled = !syncBusy && !backupBusy,
+                    onClick = { importDialogOpen = false },
+                ) { Text(t("取消", "Cancel"), color = Glass.InkDim) }
+            },
+        )
     }
 }
 

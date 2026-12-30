@@ -42,7 +42,9 @@ public class MainActivity extends ComponentActivity {
     private static final int REQ_PICK_MPKG = 7002;
     private static final int REQ_PICK_REPLACE = 7003;
     private static final int REQ_PICK_IMPORT_FOLDER = 7004;
+    private static final int REQ_PICK_SUBS_BACKUP = 7005;
     private static final int MAX_FOLDER_ZIP_ENTRIES = 50000;
+    private static final long MAX_SUBS_BACKUP_BYTES = 16L * 1024 * 1024;
     private static final String STATE_PENDING_REPLACE = "pending_replace_entry";
     private static final long MAX_STAGED_BYTES = 3L * 1024 * 1024 * 1024;
     private String pendingReplaceEntry = null;
@@ -203,6 +205,15 @@ public class MainActivity extends ComponentActivity {
                     @Override public void run() {
                         pendingReplaceEntry = null;
                         openImportFolderPicker();
+                    }
+                });
+            }
+
+            @Override public void pickSubsBackupFile() {
+                runOnUiThread(new Runnable() {
+                    @Override public void run() {
+                        pendingReplaceEntry = null;
+                        openSubsBackupPicker();
                     }
                 });
             }
@@ -531,6 +542,28 @@ public class MainActivity extends ComponentActivity {
         }
     }
 
+    /** 系统文件选择器（SAF）：选订阅 JSON 备份，拷到暂存目录后由订阅页提交服务端导入 */
+    private void openSubsBackupPicker() {
+        try {
+            Intent it = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            it.addCategory(Intent.CATEGORY_OPENABLE);
+            it.setType("*/*");
+            it.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            startActivityForResult(it, REQ_PICK_SUBS_BACKUP);
+        } catch (Exception e) {
+            notifySubsBackupPick(null, uiText("打不开系统文件选择器：", "Cannot open system file picker: ") + e.getMessage());
+        }
+    }
+
+    private void notifySubsBackupPick(final String path, final String error) {
+        final String e = error == null ? null : error;
+        runOnUiThread(new Runnable() {
+            @Override public void run() {
+                com.wempkg.app.ui.Native.notifySubsBackupPick(path, e);
+            }
+        });
+    }
+
     private void notifyPick(int req, final String entry, final String path, final String error) {
         final String e = error == null ? null : error;
         runOnUiThread(new Runnable() {
@@ -824,6 +857,46 @@ public class MainActivity extends ComponentActivity {
         }
     }
 
+    /** 把选中的订阅 JSON 备份拷到 .cache/import/<uuid>/<原文件名>，限制 16 MB 并校验 .json 后缀 */
+    private File stagePickedSubsBackup(final Uri uri, final String displayName) throws IOException {
+        String name = safeFileName(displayName);
+        if (name.isEmpty()) name = "subscriptions-backup.json";
+        if (!name.toLowerCase(java.util.Locale.US).endsWith(".json")) {
+            throw new IOException(uiText("请选择 .json 订阅备份文件", "Please choose a .json subscription backup file"));
+        }
+        File importRoot = new File(NodeRunner.projectDir(this), ".cache/import");
+        if (!importRoot.exists() && !importRoot.mkdirs()) throw new IOException(uiText("无法创建暂存目录", "Cannot create staging folder"));
+        File jobDir = new File(importRoot, UUID.randomUUID().toString().replace("-", ""));
+        if (!jobDir.mkdirs()) throw new IOException(uiText("无法创建暂存目录", "Cannot create staging folder"));
+        File dest = new File(jobDir, name);
+        InputStream in = null;
+        OutputStream out = null;
+        boolean ok = false;
+        try {
+            in = getContentResolver().openInputStream(uri);
+            if (in == null) throw new IOException(uiText("读取所选备份文件失败", "Cannot read the selected backup file"));
+            long usable = jobDir.getUsableSpace();
+            if (usable > 0 && usable < 64L * 1024 * 1024) throw new IOException(uiText("存储空间不足（至少留 64 MB）", "Not enough free space (keep at least 64 MB)"));
+            out = new FileOutputStream(dest);
+            byte[] buf = new byte[64 * 1024];
+            long total = 0;
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                total += n;
+                if (total > MAX_SUBS_BACKUP_BYTES) throw new IOException(uiText("订阅备份文件超过 16 MB 上限", "Subscription backup exceeds the 16 MB limit"));
+                out.write(buf, 0, n);
+            }
+            out.flush();
+            try { ((FileOutputStream) out).getFD().sync(); } catch (Exception ignored) { }
+            ok = true;
+            return dest;
+        } finally {
+            if (in != null) try { in.close(); } catch (Exception ignored) { }
+            if (out != null) try { out.close(); } catch (Exception ignored) { }
+            if (!ok) deleteRecursive(jobDir);
+        }
+    }
+
     private static void deleteRecursive(File f) {
         if (f == null || !f.exists()) return;
         File[] kids = f.listFiles();
@@ -859,6 +932,25 @@ public class MainActivity extends ComponentActivity {
                     }
                 }
             }, "wempkg-pick-copy").start();
+            return;
+        }
+        if (req == REQ_PICK_SUBS_BACKUP) {
+            if (result != RESULT_OK || data == null || data.getData() == null) {
+                notifySubsBackupPick(null, null);
+                return;
+            }
+            final Uri uri = data.getData();
+            final String display = queryDisplayName(uri);
+            new Thread(new Runnable() {
+                @Override public void run() {
+                    try {
+                        File staged = stagePickedSubsBackup(uri, display);
+                        notifySubsBackupPick(staged.getAbsolutePath(), null);
+                    } catch (Exception e) {
+                        notifySubsBackupPick(null, e.getMessage() == null ? uiText("读取订阅备份失败", "Failed to read subscription backup") : e.getMessage());
+                    }
+                }
+            }, "wempkg-pick-subs").start();
             return;
         }
         if (req == REQ_PICK_IMPORT_FOLDER) {

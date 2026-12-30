@@ -1175,6 +1175,21 @@ const server = http.createServer(async (req, res) => {
         return json(res, status, { error: e && e.message ? e.message : '导入账号订阅失败' });
       }
     }
+    if (pn === '/api/subscriptions/import-file' && req.method === 'POST') {
+      let body = {};
+      try { body = await readJsonBody(req); } catch (e) { return json(res, 400, { error: e.message }); }
+      const staged = resolveStagedInput(body.path, ['.json']);
+      if (!staged) return json(res, 400, { error: '订阅备份文件无效（请重新选择 .json 备份文件）' });
+      try {
+        const subs = require('./subs');
+        const r = await subs.importFromBackupFile(staged, body.mode === 'replace' ? 'replace' : 'merge');
+        return json(res, 200, r);
+      } catch (e) {
+        return json(res, e && e.statusCode ? e.statusCode : 500, { error: e && e.message ? e.message : '导入订阅备份失败' });
+      } finally {
+        await removeStagedFile(staged);
+      }
+    }
     if (pn === '/api/subscriptions/import' && req.method === 'POST') {
       let body = {};
       try {
