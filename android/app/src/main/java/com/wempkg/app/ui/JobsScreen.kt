@@ -1,5 +1,6 @@
 package com.wempkg.app.ui
 
+import android.os.SystemClock
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -143,11 +144,15 @@ fun JobsScreen() {
         }
     }
 
-    // 附近传输（发送端/接收端）统一在任务页展示；关闭附近弹窗不影响这里轮询
+    // 附近传输（发送端/接收端）统一在任务页展示；关闭附近弹窗不影响这里轮询。
+    // 启动后前 10 秒、打开附近弹窗或正在传输时保持 700ms 快速轮询，其余时间拉长到 5 秒省电。
     LaunchedEffect(Unit) {
         val appCtx = context.applicationContext
         var wasActive = false
         while (isActive) {
+            val bootAt = GlassBridge.appStartElapsed
+            val fast = bootAt == 0L || SystemClock.elapsedRealtime() - bootAt < 10_000L ||
+                GlassBridge.nearMode != null || nearSend != null || nearRecv != null
             try {
                 val r = Api.get("/api/near/active")
                 val ss = r.objOf("sending")
@@ -168,13 +173,16 @@ fun JobsScreen() {
                     KeepAliveService.syncNode(appCtx)
                 }
             } catch (_: Exception) { }
-            delay(700)
+            delay(if (fast) 700L else 5_000L)
         }
     }
 
-    // 附近传输记录已从成品库合并到任务页，低频轮询即可
+    // 附近传输记录已从成品库合并到任务页：快速阶段 1.5 秒，空闲后拉长到 10 秒
     LaunchedEffect(Unit) {
         while (isActive) {
+            val bootAt = GlassBridge.appStartElapsed
+            val fast = bootAt == 0L || SystemClock.elapsedRealtime() - bootAt < 10_000L ||
+                GlassBridge.nearMode != null || nearSend != null || nearRecv != null
             try {
                 val list = parseJsonObjects(Api.get("/api/near/history").arrOf("records"))
                 val sig = list.joinToString("|") { it.str("id") + ":" + it.str("state") + ":" + it.optLong("finishedAt", 0L) }
@@ -183,7 +191,7 @@ fun JobsScreen() {
                     nearHistory = list
                 }
             } catch (_: Exception) { }
-            delay(1500)
+            delay(if (fast) 1500L else 10_000L)
         }
     }
 

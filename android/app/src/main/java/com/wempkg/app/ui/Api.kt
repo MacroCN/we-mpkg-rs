@@ -263,6 +263,8 @@ data class ShopItem(
     val creator: String = "",
     /** 下载前兼容性摘要（/api/item 附带，只基于工坊元数据预判） */
     val preDownload: CompatPreview? = null,
+    /** 详情页 HTML 尚未返回（服务端先给基础数据），客户端不该长期缓存 */
+    val partial: Boolean = false,
 )
 
 data class CompatPreview(
@@ -284,6 +286,7 @@ fun JSONObject.toShopItem(): ShopItem = ShopItem(
     fileSize = optLong("fileSize", 0L),
     tags = arrOf("tags")?.let { a -> (0 until a.length()).map { a.optString(it) } } ?: emptyList(),
     creator = str("creator"),
+    partial = optBoolean("partial", false),
     preDownload = objOf("preDownload")?.let { c ->
         fun strList(key: String): List<String> {
             val a = c.arrOf(key) ?: return emptyList()

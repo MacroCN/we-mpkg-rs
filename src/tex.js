@@ -966,8 +966,9 @@ function convertTexDir(dir, opts = {}) {
       for (const t of tmpPaths) { try { fs.unlinkSync(t); } catch { /* ignore */ } }
     };
     // 分批 + 逐张兜底：一个进程崩了/超时不该让整包纹理全灭。
-    // 每批最多 32 张；低内存设备降到 8 张，避免单进程一次解太多大图把后台进程撑爆。
-    const BATCH_MAX = opts.lowMemory ? 8 : 32;
+    // 性能 32 / 平衡 16 / 省电 8；低内存设备强制 8 张，避免一次解太多大图把后台进程撑爆。
+    const wantBatch = Number(opts.textureBatchMax);
+    const BATCH_MAX = opts.lowMemory ? 8 : (Number.isFinite(wantBatch) && wantBatch > 0 ? Math.max(1, Math.min(32, Math.floor(wantBatch))) : 32);
     let results = [];
     try {
       for (let start = 0; start < pending.length; start += BATCH_MAX) {

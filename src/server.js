@@ -635,6 +635,7 @@ const server = http.createServer(async (req, res) => {
             patch.decodeThreads = Math.floor(n);
           }
           if (body.githubMirrors !== undefined) patch.githubMirrors = configMod.normalizeGithubMirrors(body.githubMirrors);
+          if (body.powerMode !== undefined) patch.powerMode = configMod.parsePowerMode(body.powerMode);
         } catch (e) {
           return json(res, 400, { ok: false, error: e.message });
         }
@@ -665,6 +666,7 @@ const server = http.createServer(async (req, res) => {
             // 下一次检查必须重新解析附件候选，不能沿用旧加速地址的缓存
             try { require('./update').clearCache(); } catch { /* ignore */ }
           }
+          if ('powerMode' in patch) out.powerMode = configMod.setPowerMode(patch.powerMode);
           return json(res, 200, Object.assign({ ok: true }, out));
         } catch (e) {
           return json(res, 400, { ok: false, error: e.message });
@@ -687,6 +689,7 @@ const server = http.createServer(async (req, res) => {
         effectiveGithubMirrors: configMod.effectiveGithubMirrors(),
         accountName: token ? token.accountName || null : null,
         hasToken: !!token,
+        powerMode: config.POWER_MODE || 'performance',
         // 解码限速：0 = 不限速；不写就是默认值（见 chunkfetch 的 decodeBudgetMs）
         decodeThreads: (() => {
           try { return require('./decodepool').snapshot().workers; } catch { return null; }

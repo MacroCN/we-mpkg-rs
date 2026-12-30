@@ -8282,6 +8282,32 @@ test('saveToken replace：换账号不继承旧账号名', () => {
         }
       });
 
+      await testAsync('HTTP：性能模式非法值被拒，合法值持久化并回读', async () => {
+        const before = await (await req('/api/settings', {}, UI_TOKEN)).json();
+        const bad = await req('/api/settings', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ powerMode: 'turbo' }),
+        }, UI_TOKEN);
+        assert.strictEqual(bad.status, 400, `未知性能模式应 400，实际 ${bad.status}`);
+        const afterBad = await (await req('/api/settings', {}, UI_TOKEN)).json();
+        assert.strictEqual(afterBad.powerMode, before.powerMode || 'performance', '非法值不能改动已保存模式');
+        const ok = await req('/api/settings', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ powerMode: 'saver' }),
+        }, UI_TOKEN);
+        assert.strictEqual(ok.status, 200);
+        assert.strictEqual((await ok.json()).powerMode, 'saver');
+        const got = await (await req('/api/settings', {}, UI_TOKEN)).json();
+        assert.strictEqual(got.powerMode, 'saver', 'GET 应回读已保存的性能模式');
+        await req('/api/settings', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ powerMode: before.powerMode || 'performance' }),
+        }, UI_TOKEN);
+      });
+
       await testAsync('HTTP：跨站写请求 403（同机恶意网页不能关任务、改设置）', async () => {
         const r = await req('/api/settings', {
           method: 'POST',

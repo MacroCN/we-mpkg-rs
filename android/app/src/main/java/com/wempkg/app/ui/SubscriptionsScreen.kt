@@ -496,7 +496,7 @@ private fun SubscriptionCard(
                 .background(Glass.chipSolid),
         ) {
             AsyncImage(
-                model = item.preview,
+                model = rememberFeedImageModel(item.preview, 156),
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize(),

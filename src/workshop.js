@@ -434,7 +434,9 @@ async function getItemDetail(id, opts = {}) {
   // 不然接下来 4 分钟里每次打开都少描述/作者；后台那份拿到后会自己写进 memo。
   const partial = !!out.partial;
   if ((thin || partial) && r.state === 'miss') detailMemo.delete(key);
-  delete out.partial;
+  // partial 要传给客户端：客户端据此不把「缺描述/作者」的详情放进本地缓存，下次打开会重新拉全
+  if (partial) out.partial = true;
+  else delete out.partial;
   if (r.state !== 'miss') out.cached = r.state;
   return out;
 }
@@ -868,7 +870,7 @@ const DETAIL_429_COOLDOWN_MS = 60 * 1000;
  * 而描述/作者只是页面上的一小块：超过这个时间就先用基础数据把页面放出去，
  * HTML 到了再回填缓存（真机上「点进详情卡 5 秒」主要就是这一段）。
  */
-const DETAIL_HTML_SOFT_WAIT_MS = 1500;
+const DETAIL_HTML_SOFT_WAIT_MS = 800;
 const detailMemo = new Memo({ ttlMs: DETAIL_TTL_MS, staleMs: 0, max: 32 });
 let htmlCooldownUntil = 0;
 /** 连续 429 的退避倍数：1 = 60 s，最多 8 = 480 s */

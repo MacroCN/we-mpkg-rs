@@ -760,6 +760,19 @@ fun BrowseScreen() {
                 .toSet()
         }
     }
+    // 省流关闭时，滚动到接近底部提前预取下一页；省流开启时保持「拉到底再上拉」手动加载
+    LaunchedEffect(gridState, items.size, GlassBridge.dataSaver) {
+        if (GlassBridge.dataSaver || items.size < 10) return@LaunchedEffect
+        snapshotFlow {
+            val info = gridState.layoutInfo
+            val last = info.visibleItemsInfo.lastOrNull()?.index ?: -1
+            info.totalItemsCount > 0 && last >= info.totalItemsCount - 5
+        }.collect { near ->
+            if (near && !loadingMore && !loading && !endReached && !limitReached) {
+                loadMorePage()
+            }
+        }
+    }
     // 底栏双击本页：回到顶部
     // 这里 key 是自增计数：动画过程中 key 不会再变，Rolling 动画不会被重组打断
     LaunchedEffect(GlassBridge.scrollTopTick) {
@@ -1592,7 +1605,7 @@ private fun SearchHistoryPanel(
                             ) {
                                 if (v.preview.isNotBlank()) {
                                     AsyncImage(
-                                        model = v.preview,
+                                        model = rememberFeedImageModel(v.preview, 84),
                                         contentDescription = v.title,
                                         contentScale = ContentScale.Crop,
                                         modifier = Modifier.fillMaxSize(),
@@ -1908,6 +1921,8 @@ private fun ShopCard(
     onQuick: () -> Unit,
     onClick: () -> Unit,
 ) {
+    val feedModel = rememberFeedImageModel(item.preview, 260)
+    val allowAnim = animate && GlassBridge.powerMode != PowerMode.SAVER.key
     Column(
         Modifier
             .fillMaxWidth()
@@ -1923,15 +1938,15 @@ private fun ShopCard(
             var thumbState by remember(item.preview) {
                 mutableStateOf<AsyncImagePainter.State>(AsyncImagePainter.State.Empty)
             }
-            LaunchedEffect(animate, thumbState) {
+            LaunchedEffect(allowAnim, thumbState) {
                 val image = (thumbState as? AsyncImagePainter.State.Success)?.result?.image
                     ?: return@LaunchedEffect
                 val animatable = image.asDrawable(context.resources) as? Animatable
                     ?: return@LaunchedEffect
-                if (animate) animatable.start() else animatable.stop()
+                if (allowAnim) animatable.start() else animatable.stop()
             }
             AsyncImage(
-                model = item.preview,
+                model = feedModel,
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
                 onLoading = { thumbState = it },
@@ -1942,6 +1957,14 @@ private fun ShopCard(
                     .aspectRatio(16f / 10f)
                     .background(Color(0xFF0B0C10)),
             )
+            if (GlassBridge.dataSaver && thumbState is AsyncImagePainter.State.Error) {
+                Text(
+                    t("省流模式：未缓存预览不自动加载", "Data saver: uncached preview skipped"),
+                    color = Color(0xB3FFFFFF),
+                    fontSize = 11.sp,
+                    modifier = Modifier.align(Alignment.Center).padding(horizontal = 8.dp),
+                )
+            }
             // 多选态：左上角显示勾选框，类型徽标让位（两个都放左上会叠在一起）
             if (selectMode) {
                 Box(
@@ -2173,21 +2196,30 @@ fun ShopDetail(card: ShopItem, onClose: () -> Unit) {
         // 先用手里已有的摘要落一条浏览记录；后台补全详情后再更新一次预览/标题
         BrowseHistory.addViewed(context, card)
         if (detailCache[card.id] == null) {
-            val fetched = runCatchingCancellable { Api.get("/api/item?id=${card.id}") }
-                .getOrNull()
-                ?.takeIf { it.str("error").isEmpty() && it.str("id").isNotBlank() }
-                ?.toShopItem()
-            if (fetched != null) {
-                // /api/item 在断网时会回一个「壁纸 <id>」占位；别用它盖掉列表/任务里已有的标题和预览
-                val merged = fetched.copy(
-                    title = if (fetched.title == "壁纸 ${card.id}" && card.title.isNotBlank()) card.title else fetched.title,
-                    preview = fetched.preview.ifBlank { card.preview },
-                    author = fetched.author.ifBlank { card.author },
-                    creator = fetched.creator.ifBlank { card.creator },
-                )
-                detailCache[card.id] = merged
-                item = merged
-                BrowseHistory.addViewed(context, merged)
+            var attempt = 0
+            while (detailCache[card.id] == null && attempt < 2) {
+                val fetched = runCatchingCancellable { Api.get("/api/item?id=${card.id}") }
+                    .getOrNull()
+                    ?.takeIf { it.str("error").isEmpty() && it.str("id").isNotBlank() }
+                    ?.toShopItem()
+                if (fetched != null) {
+                    // /api/item 在断网时会回一个「壁纸 <id>」占位；别用它盖掉列表/任务里已有的标题和预览
+                    val merged = fetched.copy(
+                        title = if (fetched.title == "壁纸 ${card.id}" && card.title.isNotBlank()) card.title else fetched.title,
+                        preview = fetched.preview.ifBlank { card.preview },
+                        author = fetched.author.ifBlank { card.author },
+                        creator = fetched.creator.ifBlank { card.creator },
+                    )
+                    item = merged
+                    // partial（详情页 HTML 还在后台取）不写本地缓存，避免这次会话一直缺描述/作者
+                    if (!fetched.partial) {
+                        detailCache[card.id] = merged
+                        BrowseHistory.addViewed(context, merged)
+                    }
+                }
+                attempt++
+                if (detailCache[card.id] == null && fetched == null && attempt < 2) delay(600)
+                else if (detailCache[card.id] == null && attempt < 2) delay(1800)
             }
         }
         // 关掉详情只是停轮询，任务还在跑：重开时按 itemId 把进度接回来（网页版 restoreItemJob）
