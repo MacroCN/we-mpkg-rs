@@ -4,6 +4,7 @@ import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
@@ -133,9 +134,10 @@ fun JobsScreen() {
                 gridState.animateScrollToItem(idx)
                 return@launch
             }
-            val overflow = (info.offset + info.size) - viewportBottom
-            if (overflow > 0) {
-                val delta = overflow.coerceAtMost(info.offset.coerceAtLeast(0)).toFloat()
+            val itemTop = info.offset.y
+            val overflow = (itemTop + info.size.height).toFloat() - viewportBottom
+            if (overflow > 0f) {
+                val delta = overflow.coerceAtMost(itemTop.coerceAtLeast(0).toFloat())
                 if (delta > 1f) gridState.animateScrollBy(delta)
             }
         }
