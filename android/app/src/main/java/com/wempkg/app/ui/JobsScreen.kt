@@ -378,11 +378,13 @@ fun JobsScreen() {
                 error != null && jobs.isEmpty() && !hasNear && !hasNearHistory -> GlassHint(error!!, Modifier.padding(16.dp))
                 jobs.isEmpty() && !hasNear && !hasNearHistory -> GlassHint(t("还没有任务。去工坊挑一张壁纸吧。","No jobs yet — pick something in Workshop."), Modifier.padding(16.dp))
                 else -> BoxWithConstraints(Modifier.fillMaxSize()) {
-                    val twoCol = maxWidth >= 600.dp
+                    val fold = LocalFoldInfo.current
+                    val columns = UiLayoutPolicy.listGridColumns(maxWidth.value, fold.hasVerticalHinge)
+                    val gridGap = UiLayoutPolicy.gridGapDp(12.0f, fold.hasVerticalHinge, fold.hingeWidthDp).dp
                     val downloadJobs = jobs.filter { !it.convertOnly }
                     val convertJobs = jobs.filter { it.convertOnly }
                     LazyVerticalGrid(
-                        columns = GridCells.Fixed(if (twoCol) 2 else 1),
+                        columns = GridCells.Fixed(columns),
                         state = gridState,
                         modifier = Modifier.fillMaxSize(),
                         contentPadding = PaddingValues(
@@ -391,7 +393,7 @@ fun JobsScreen() {
                             top = 4.dp,
                             bottom = if (selecting) 156.dp else if (GlassBridge.navVisible) 96.dp else 16.dp,
                         ),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(gridGap),
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
                         nearSend?.let { session ->

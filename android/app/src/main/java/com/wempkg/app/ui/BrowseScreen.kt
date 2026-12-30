@@ -380,6 +380,8 @@ private fun browseCacheMissReason(context: android.content.Context, key: String)
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun BrowseScreen() {
+    val fold = LocalFoldInfo.current
+    val gridGap = UiLayoutPolicy.gridGapDp(10f, fold.hasVerticalHinge, fold.hingeWidthDp).dp
     var items by remember { mutableStateOf(BrowseStore.items ?: emptyList()) }
     var loading by remember { mutableStateOf(BrowseStore.items == null) }
     var error by remember { mutableStateOf<String?>(null) }
@@ -973,7 +975,7 @@ fun BrowseScreen() {
                             top = FloatBarSpace,
                             bottom = if (GlassBridge.navVisible) 98.dp else 26.dp,
                         ),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(gridGap),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         item(span = { GridItemSpan(maxLineSpan) }) {
@@ -1223,8 +1225,9 @@ internal fun WorkshopFloatBar() {
     val automotive = remember(context) {
         context.packageManager.hasSystemFeature(PackageManager.FEATURE_AUTOMOTIVE)
     }
-    val largeScreenDevice = automotive || config.smallestScreenWidthDp >= 600
-    val compactScreen = config.screenHeightDp < 500 && !largeScreenDevice
+    // 用实际窗口高度判断紧凑屏，而不是 smallestScreenWidthDp：
+    // 折叠屏内屏横屏约 900×557~669dp，宽度达标但高度很矮，不能按“大屏”跳过紧凑布局。
+    val compactScreen = !automotive && UiLayoutPolicy.isCompactHeight(config.screenHeightDp.toFloat())
     val compactFilters = compactScreen && store.showFilters
     val filterMaxHeight = if (compactScreen) {
         (screenHeight - 230.dp).coerceIn(96.dp, 260.dp)
@@ -1324,6 +1327,7 @@ internal fun WorkshopFloatBar() {
     // 这里底下是标题和文件名，透上去字就叠成一团，所以 alpha 压高、blur 保持底栏那档
     LiquidGlass(
         modifier = Modifier
+            .widthIn(max = UiLayoutPolicy.FLOAT_BAR_MAX_WIDTH_DP.dp)
             .fillMaxWidth()
             .padding(horizontal = 12.dp, vertical = 6.dp),
         radius = FloatBarRadius,
