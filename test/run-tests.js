@@ -2067,7 +2067,7 @@ await testAsync('工坊详情：基础数据与详情页并行取，慢的一路
     return payload;
   };
   netMod.postForm = () => slow(JSON.stringify({
-    response: { publishedfiledetails: [{ result: 1, publishedfileid: '700', title: '并行标题', short_description: 'API 描述' }] },
+    response: { publishedfiledetails: [{ result: 1, publishedfileid: '700', title: '并行标题', description: 'API 描述' }] },
   }));
   netMod.getText = () => slow('<div class="workshopItemTitle">并行标题</div>');
   webcookie.getLoginCookie = async () => null;
@@ -2077,7 +2077,7 @@ await testAsync('工坊详情：基础数据与详情页并行取，慢的一路
     const d = await workshop.getItemDetail('700');
     const ms = Date.now() - t0;
     assert.strictEqual(d.title, '并行标题');
-    assert.strictEqual(d.description, 'API 描述', '基础数据字段不能被并行改动吃掉');
+    assert.strictEqual(d.description, 'API 描述', 'Steam 详情基础接口的 description 字段要作为 HTML 未返回时的说明兜底');
     assert.strictEqual(maxInflight, 2, '两个请求应该同时在飞');
     // 串行最差是两次 150ms（≥300ms），并行应在 150ms 量级；给足余量避免慢机器误报
     assert.ok(ms < 260, `详情应并行取，实测 ${ms}ms（串行会 ≥300ms）`);
