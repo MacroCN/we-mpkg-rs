@@ -853,8 +853,8 @@ fun SettingsScreen(
                     "datasaver" -> {
                         SheetTitle(t("省流模式","Data saver"))
                         Text(
-                            t("按需选择省流项目，可单独开启或关闭；只影响自动请求，不影响主动打开详情、下载或手动刷新。",
-                              "Pick each saving option independently; only automatic requests are affected, not manual detail opening, downloads or refreshes."),
+                            t("按需选择省流项目，可单独开启或关闭；不影响手动下载，也不影响下拉刷新或改筛选时主动联网。",
+                              "Pick each saving option independently; manual downloads, pull-to-refresh and filter changes still use the network."),
                             color = Glass.InkFaint,
                             fontSize = 11.sp,
                             lineHeight = 16.sp,
