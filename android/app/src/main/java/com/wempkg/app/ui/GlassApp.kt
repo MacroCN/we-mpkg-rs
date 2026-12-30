@@ -542,7 +542,7 @@ fun GlassApp(baseUrl: String) {
                                     UiPrefs.setStyle(ctx, it)
                                     // 切回玻璃时若没有本地自定义，让玻璃预设跟随当前性能档位；
                                     // Miuix 下改档位不会改写隐藏的玻璃配置，避免恢复后档位与效果不一致
-                                    if (it != "miuix" && !GlassConfigStore.hasLocal(ctx)) {
+                                    if (SettingsLinkage.syncGlassPresetOnStyleChange(it, GlassConfigStore.hasLocal(ctx))) {
                                         GlassConfigStore.applyPreset(
                                             ctx,
                                             PowerMode.fromKey(GlassBridge.powerMode).glassPreset,

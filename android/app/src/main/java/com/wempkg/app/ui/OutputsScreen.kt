@@ -639,7 +639,7 @@ fun OutputsScreen() {
             t("成品库","Library"),
             if (loading) t("读取中…","Loading…")
             else if (files.isEmpty()) t("0 个", "0 files")
-            else t("${files.size} 个 · ${sizeText(files.sumOf { it.size })}", "${files.size} files · ${sizeText(files.sumOf { it.size })}"),
+            else t("${files.size} 个 · ${formatSizeText(files.sumOf { it.size })}", "${files.size} files · ${formatSizeText(files.sumOf { it.size })}"),
         ) {
             if (selectMode) {
                 GlassButton(t("完成","Done"), compact = true) {
@@ -1139,7 +1139,7 @@ private fun OutputCard(
             Spacer(Modifier.height(4.dp))
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(
-                    sizeText(file.size) + " · " + timeText(file.mtime),
+                    formatSizeText(file.size) + " · " + timeText(file.mtime),
                     color = Glass.InkFaint,
                     fontSize = 11.sp,
                     maxLines = 1,
@@ -1489,7 +1489,7 @@ private fun ToolboxSheet(
         ToolboxCard {
             val facts = buildList {
                 add(outputTypeLabel(ins.str("type").ifEmpty { file.type }) to Glass.Blue)
-                add(sizeText(ins.optLong("size", file.size)) to Glass.InkDim)
+                add(formatSizeText(ins.optLong("size", file.size)) to Glass.InkDim)
                 if (!isZip) {
                     if (width > 0 && height > 0) add("${width}×${height}" to Glass.InkDim)
                     if (duration > 0.0 || video != null) add(durationLabel(duration) to Glass.InkDim)
@@ -1497,7 +1497,7 @@ private fun ToolboxSheet(
                     if (magic.isNotBlank() && !magicCompatible) add(t("仅桌面端格式", "Desktop only") to Glass.Warn)
                     else if (magicCompatible) add(t("手机端兼容", "Mobile ready") to Glass.InkDim)
                     add(t("$entryCount 个条目", "$entryCount entries") to Glass.InkDim)
-                    if (dataBytes > 0) add(t("数据 ${sizeText(dataBytes)}", "${sizeText(dataBytes)} data") to Glass.InkDim)
+                    if (dataBytes > 0) add(t("数据 ${formatSizeText(dataBytes)}", "${formatSizeText(dataBytes)} data") to Glass.InkDim)
                 } else {
                     add(t("$entryCount 个文件", "$entryCount files") to Glass.InkDim)
                     add(t("只读目录", "Read-only") to Glass.InkDim)
@@ -1668,7 +1668,7 @@ private fun ToolboxSheet(
                             Column(Modifier.weight(1f)) {
                                 Text(e.path, color = Glass.Ink, fontSize = 12.5.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 Spacer(Modifier.height(2.dp))
-                                Text("${sizeText(e.size)} · ${toolboxKindLabel(e.kind)}", color = Glass.InkFaint, fontSize = 10.5.sp)
+                                Text("${formatSizeText(e.size)} · ${toolboxKindLabel(e.kind)}", color = Glass.InkFaint, fontSize = 10.5.sp)
                             }
                             Spacer(Modifier.width(8.dp))
                             GlassButton(t("提取", "Extract"), enabled = !busy) {
@@ -1846,7 +1846,7 @@ private fun ToolboxTreeDialog(
                                         )
                                         Spacer(Modifier.height(1.dp))
                                         Text(
-                                            "${sizeText(e.size)} · ${toolboxKindLabel(e.kind)}",
+                                            "${formatSizeText(e.size)} · ${toolboxKindLabel(e.kind)}",
                                             color = Glass.InkFaint, fontSize = 10.5.sp,
                                         )
                                     }
@@ -1898,22 +1898,22 @@ private fun StorageSheet(
         val dupWasted = d.optLong("duplicateWastedBytes", 0L)
         val dupIncomplete = d.optBoolean("duplicateScanIncomplete", false)
 
-        ToolboxInfoRow(t("成品库", "Outputs"), t("$outCount 个 · ${sizeText(outBytes)}", "$outCount files · ${sizeText(outBytes)}"))
-        ToolboxInfoRow(t("剩余空间", "Free space"), if (free >= 0) sizeText(free) else "—")
+        ToolboxInfoRow(t("成品库", "Outputs"), t("$outCount 个 · ${formatSizeText(outBytes)}", "$outCount files · ${formatSizeText(outBytes)}"))
+        ToolboxInfoRow(t("剩余空间", "Free space"), if (free >= 0) formatSizeText(free) else "—")
         Spacer(Modifier.height(10.dp))
 
         Text(t("缓存", "Cache"), color = Glass.Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-        ToolboxInfoRow(t("合计", "Total"), sizeText(cacheBytes))
+        ToolboxInfoRow(t("合计", "Total"), formatSizeText(cacheBytes))
         cacheItems.forEach { item ->
             val n = item.optInt("count", 0)
-            ToolboxInfoRow(cacheGroupLabel(item.str("key"), item.str("label")), sizeText(item.optLong("bytes", 0L)) + if (n > 1) t(" · $n 项", " · $n") else "")
+            ToolboxInfoRow(cacheGroupLabel(item.str("key"), item.str("label")), formatSizeText(item.optLong("bytes", 0L)) + if (n > 1) t(" · $n 项", " · $n") else "")
         }
         if (cacheItems.isEmpty()) {
             Text(t("没有可清理的缓存", "No cache to clear"), color = Glass.InkFaint, fontSize = 11.sp, modifier = Modifier.padding(vertical = 4.dp))
         }
         Spacer(Modifier.height(6.dp))
         GlassButton(
-            t("清理缓存", "Clear cache") + if (cacheBytes > 0) t("（${sizeText(cacheBytes)}）", " (${sizeText(cacheBytes)})") else "",
+            t("清理缓存", "Clear cache") + if (cacheBytes > 0) t("（${formatSizeText(cacheBytes)}）", " (${formatSizeText(cacheBytes)})") else "",
             modifier = Modifier.fillMaxWidth(),
             primary = true,
             enabled = !busy && cacheBytes > 0,
@@ -1921,7 +1921,7 @@ private fun StorageSheet(
 
         Spacer(Modifier.height(14.dp))
         Text(t("旧成品", "Old outputs"), color = Glass.Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-        ToolboxInfoRow(t("${oldDays} 天前", "Older than $oldDays days"), t("$oldCount 个 · ${sizeText(oldBytes)}", "$oldCount files · ${sizeText(oldBytes)}"))
+        ToolboxInfoRow(t("${oldDays} 天前", "Older than $oldDays days"), t("$oldCount 个 · ${formatSizeText(oldBytes)}", "$oldCount files · ${formatSizeText(oldBytes)}"))
         Spacer(Modifier.height(6.dp))
         GlassButton(
             t("清理旧成品", "Delete old outputs"),
@@ -1931,7 +1931,7 @@ private fun StorageSheet(
 
         Spacer(Modifier.height(14.dp))
         Text(t("重复成品", "Duplicate outputs"), color = Glass.Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-        ToolboxInfoRow(t("重复组", "Duplicate groups"), t("$dupCount 组 · 可释放 ${sizeText(dupWasted)}", "$dupCount groups · ${sizeText(dupWasted)} reclaimable"))
+        ToolboxInfoRow(t("重复组", "Duplicate groups"), t("$dupCount 组 · 可释放 ${formatSizeText(dupWasted)}", "$dupCount groups · ${formatSizeText(dupWasted)} reclaimable"))
         if (dupIncomplete) {
             Text(t("部分大文件或过多分组未参与哈希比对，结果可能不完整", "Some large files or groups were skipped while hashing; results may be incomplete"), color = Glass.InkFaint, fontSize = 10.5.sp)
         }
@@ -1971,12 +1971,6 @@ private fun StorageSheet(
     GlassButton(t("完成", "Done"), modifier = Modifier.fillMaxWidth(), enabled = !busy, onClick = onClose)
 }
 
-private fun sizeText(bytes: Long): String = when {
-    bytes <= 0 -> t("未知大小","Unknown size")
-    bytes < 1024 * 1024 -> String.format(Locale.US, "%.0f KB", bytes / 1024.0)
-    bytes < 1024L * 1024 * 1024 -> String.format(Locale.US, "%.1f MB", bytes / 1024.0 / 1024.0)
-    else -> String.format(Locale.US, "%.2f GB", bytes / 1024.0 / 1024.0 / 1024.0)
-}
 
 private fun timeText(ms: Long): String =
     if (ms <= 0) "—" else SimpleDateFormat("MM-dd HH:mm", Locale.US).format(Date(ms))

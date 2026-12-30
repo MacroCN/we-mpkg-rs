@@ -3,9 +3,11 @@ package com.wempkg.app.ui
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
+import androidx.compose.runtime.Immutable
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.Locale
 
 /**
  * 直连本机 Node 服务的 JSON API（127.0.0.1:3092）。
@@ -240,9 +242,17 @@ fun JSONObject.str(key: String, def: String = ""): String {
 /** 字节数转人话（任务页/成品页共用） */
 internal fun humanSize(bytes: Long): String = when {
     bytes <= 0 -> "—"
-    bytes < 1024 * 1024 -> String.format("%.0f KB", bytes / 1024.0)
-    bytes < 1024L * 1024 * 1024 -> String.format("%.1f MB", bytes / 1024.0 / 1024.0)
-    else -> String.format("%.2f GB", bytes / 1024.0 / 1024.0 / 1024.0)
+    bytes < 1024 * 1024 -> String.format(Locale.US, "%.0f KB", bytes / 1024.0)
+    bytes < 1024L * 1024 * 1024 -> String.format(Locale.US, "%.1f MB", bytes / 1024.0 / 1024.0)
+    else -> String.format(Locale.US, "%.2f GB", bytes / 1024.0 / 1024.0 / 1024.0)
+}
+
+/** 带未知大小文案的字节格式化；工坊、成品库和工具箱共用，避免多处实现漂移 */
+internal fun formatSizeText(bytes: Long): String = when {
+    bytes <= 0 -> t("未知大小", "Unknown size")
+    bytes < 1024 * 1024 -> String.format(Locale.US, "%.0f KB", bytes / 1024.0)
+    bytes < 1024L * 1024 * 1024 -> String.format(Locale.US, "%.1f MB", bytes / 1024.0 / 1024.0)
+    else -> String.format(Locale.US, "%.2f GB", bytes / 1024.0 / 1024.0 / 1024.0)
 }
 fun JSONObject.dbl(key: String, def: Double = 0.0): Double = optDouble(key, def)
 fun JSONObject.intOf(key: String, def: Int = 0): Int = optInt(key, def)
@@ -250,6 +260,7 @@ fun JSONObject.objOf(key: String): JSONObject? = optJSONObject(key)
 fun JSONObject.arrOf(key: String): JSONArray? = optJSONArray(key)
 
 /** 工坊条目（/api/browse、/api/item 归一化后的字段） */
+@Immutable
 data class ShopItem(
     val id: String,
     val title: String,
@@ -267,6 +278,7 @@ data class ShopItem(
     val partial: Boolean = false,
 )
 
+@Immutable
 data class CompatPreview(
     val level: String = "unknown",
     val type: String = "unknown",

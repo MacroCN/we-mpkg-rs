@@ -55,6 +55,8 @@ object DiagExport {
 
             written += put(zos, "runtime.json", redact(runtimeJson()))
 
+            written += put(zos, "perf-summary.json", redact(PerfSummary.build()))
+
             val settings = File(NodeRunner.projectDir(ctx), ".cache/settings.json")
             if (settings.exists() && settings.length() < MAX_FILE_BYTES) {
                 written += put(zos, "settings.json", redact(settings.readText()))
@@ -143,6 +145,7 @@ object DiagExport {
         内容说明
         - device.json    机型、系统版本、ABI、版本号
         - runtime.json   Node / Rust 引擎 / assets buildId（/api/version 原样导出）
+        - perf-summary.json 启动时间线、帧率/掉帧汇总、图片缓存命中、Node/队列/附近分享计数
         - settings.json  应用设置（代理账号密码等已脱敏）
         - logs/          App 日志：app.log 常规日志、crash-* 崩溃现场、anr-* 主线程卡死现场、
                          perf-* 性能采样（仅诊断模式）、boot-* 启动时间线
@@ -154,7 +157,7 @@ object DiagExport {
         排查顺序建议
         1. 崩溃/卡死：先看 logs/crash-*.txt、logs/anr-*.txt，里面带设备信息 + 最近 200 行日志
         2. 启动慢：logs/boot-*.log，每行有「距上一跳 / 距进程启动」毫秒数
-        3. 卡顿：logs/perf-*.log，一分钟一行，看 fps 与 jank 趋势
+        3. 卡顿：先看 perf-summary.json 的 frames/imageCache/node 汇总，再看 logs/perf-*.log 趋势
         4. 网络/下载失败：node/node.log 里搜「超时」「HTTP」「proxy」
     """.trimIndent()
 
