@@ -20,7 +20,7 @@ class SettingsRegressionTest {
         assertFalse(SettingsLinkage.syncGlassPresetOnStyleChange(SettingsLinkage.STYLE_MIUIX, false))
         assertTrue(SettingsLinkage.syncGlassPresetOnStyleChange(SettingsLinkage.STYLE_GLASS, false))
         assertFalse(SettingsLinkage.syncGlassPresetOnStyleChange(SettingsLinkage.STYLE_GLASS, true))
-        assertTrue(SettingsLinkage.syncGlassPresetOnStyleChange("", false), "非 miuix 按玻璃风格处理，与样式映射保持一致")
+        assertTrue("非 miuix 按玻璃风格处理，与样式映射保持一致", SettingsLinkage.syncGlassPresetOnStyleChange("", false))
     }
 
     @Test fun powerModeSummaryMentionsGlassOnlyWhenGlassEnabled() {

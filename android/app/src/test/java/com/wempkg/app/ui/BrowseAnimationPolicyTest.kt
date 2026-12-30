@@ -16,10 +16,10 @@ class BrowseAnimationPolicyTest {
 
     @Test fun animatesOnlyWhenWorkshopIsVisibleAndIdle() {
         assertTrue(allowed())
-        assertFalse(allowed(scrolling = true), "滚动中暂停缩略图动图")
-        assertFalse(allowed(tab = 1), "切到其它 tab 后暂停")
-        assertFalse(allowed(resumed = false), "App 进后台后暂停")
-        assertFalse(allowed(saver = true), "省电档应暂停动图")
-        assertFalse(allowed(overlay = true), "详情/附近/播放等全屏浮层打开时暂停")
+        assertFalse("滚动中暂停缩略图动图", allowed(scrolling = true))
+        assertFalse("切到其它 tab 后暂停", allowed(tab = 1))
+        assertFalse("App 进后台后暂停", allowed(resumed = false))
+        assertFalse("省电档应暂停动图", allowed(saver = true))
+        assertFalse("详情/附近/播放等全屏浮层打开时暂停", allowed(overlay = true))
     }
 }
