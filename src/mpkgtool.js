@@ -664,9 +664,13 @@ function uniqueName(dir, stem, ext) {
   throw httpError(409, '输出目录中同名文件过多');
 }
 
-function uniqueDir(dir, stem, suffix = '_解包') {
+function dirStem(stem) {
   const clean = String(stem || 'output').replace(/[\u0000-\u001f\u007f<>:"/\\|?*]/g, '_').replace(/^\.+/, '').trim() || 'output';
-  const base = truncateUtf8(clean, Math.max(1, 255 - 16)) || 'output';
+  return truncateUtf8(clean, Math.max(1, 255 - 16)) || 'output';
+}
+
+function uniqueDir(dir, stem, suffix = '_解包') {
+  const base = dirStem(stem);
   for (let i = 0; i < 1000; i++) {
     const name = i === 0 ? `${base}${suffix}` : `${base}${suffix} (${i + 1})`;
     const full = path.join(dir, name);
@@ -680,6 +684,31 @@ function uniqueDir(dir, stem, suffix = '_解包') {
     }
   }
   throw httpError(409, '同名目录过多');
+}
+
+/** 同一个项目的重复解码复用同一目录；目录名被文件/符号链接占用时才退回递增后缀。 */
+function reuseOrCreateDir(dir, stem, suffix) {
+  const name = `${dirStem(stem)}${suffix}`;
+  const full = path.join(dir, name);
+  try {
+    const st = fs.lstatSync(full);
+    if (st.isDirectory()) return { name, full, created: false };
+    return { ...uniqueDir(dir, stem, suffix), created: true };
+  } catch (e) {
+    if (!e || e.code !== 'ENOENT') throw e;
+  }
+  try {
+    fs.mkdirSync(full, { recursive: false });
+    return { name, full, created: true };
+  } catch (e) {
+    if (e && e.code === 'EEXIST') {
+      try {
+        if (fs.lstatSync(full).isDirectory()) return { name, full, created: false };
+      } catch { /* 按冲突回退 */ }
+      return { ...uniqueDir(dir, stem, suffix), created: true };
+    }
+    throw e;
+  }
 }
 
 function tmpFileNear(dir, tag) {
@@ -1267,7 +1296,7 @@ async function decodeTextures(filePath, entrySelector, outDir) {
     throw httpError(507, `存储空间不足：解码纹理预计需要约 ${humanBytes(estimate)}`);
   }
   const baseStem = path.basename(filePath, path.extname(filePath));
-  const { name, full } = uniqueDir(outDir, baseStem, '_解码');
+  const { name, full, created } = reuseOrCreateDir(outDir, baseStem, '_解码');
   const texlib = require('./tex');
   const files = [];
   const failures = [];
@@ -1296,7 +1325,14 @@ async function decodeTextures(filePath, entrySelector, outDir) {
         const rootResolved = path.resolve(full);
         if (!resolved.startsWith(rootResolved + path.sep)) throw new Error('输出路径越界');
         await fsp.mkdir(path.dirname(resolved), { recursive: true });
-        await fsp.writeFile(resolved, img.bytes, { flag: 'wx' });
+        const tmp = tmpFileNear(path.dirname(resolved), 'decode');
+        try {
+          await fsp.writeFile(tmp, img.bytes, { flag: 'wx' });
+          await fsp.rename(tmp, resolved);
+        } catch (err) {
+          try { await fsp.unlink(tmp); } catch { /* ignore */ }
+          throw err;
+        }
         files.push({ entry: relOriginal, path: relDecoded, ext: img.ext, bytes: img.bytes.length });
       } catch (err) {
         failed++;
@@ -1308,7 +1344,10 @@ async function decodeTextures(filePath, entrySelector, outDir) {
       throw httpError(422, `解码失败：${reason}`);
     }
   } catch (e) {
-    try { await fsp.rm(full, { recursive: true, force: true }); } catch { /* ignore */ }
+    // 复用已有目录时不能因为本次单条解码失败就把同一项目此前解出的文件一起删掉
+    if (created) {
+      try { await fsp.rm(full, { recursive: true, force: true }); } catch { /* ignore */ }
+    }
     throw e;
   }
   return {

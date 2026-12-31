@@ -7895,8 +7895,20 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     assert.strictEqual(decOne.count, 1);
     assert.strictEqual(decOne.files[0].entry, 'materials/background.tex');
     assert.strictEqual(decOne.files[0].path, 'materials/background.png');
+    assert.strictEqual(decOne.dir, decAll.dir, '同一项目重复解码应复用同一个文件夹');
+    assert.ok(!fs.existsSync(path.join(out, `${decAll.dir} (2)`)), '重复解码不应再新建带递增后缀的文件夹');
     assert.ok(fs.existsSync(path.join(out, decOne.dir, 'materials', 'background.png')));
-    assert.ok(!fs.existsSync(path.join(out, decOne.dir, 'materials', 'icon.png')), '单条解码不应输出其他纹理');
+    assert.ok(fs.existsSync(path.join(out, decOne.dir, 'materials', 'icon.png')), '复用目录时应保留此前解出的其他文件');
+    // 新目录首次单条解码只输出目标纹理；再解码同一条应覆盖成功而不是撞名失败
+    const outSingle = path.join(base, 'decode-single');
+    fs.mkdirSync(outSingle, { recursive: true });
+    const decSingle = await mt.decodeTextures(pkg, 'materials/background.tex', outSingle);
+    assert.strictEqual(decSingle.count, 1);
+    assert.ok(fs.existsSync(path.join(outSingle, decSingle.dir, 'materials', 'background.png')));
+    assert.ok(!fs.existsSync(path.join(outSingle, decSingle.dir, 'materials', 'icon.png')), '单条解码不应输出其他纹理');
+    const decAgain = await mt.decodeTextures(pkg, 'materials/background.tex', outSingle);
+    assert.strictEqual(decAgain.dir, decSingle.dir, '再次解码应复用首次创建的解码目录');
+    assert.strictEqual(decAgain.failed, 0, '覆盖同一解码文件不应失败');
     await assert.rejects(
       () => mt.decodeTextures(pkg, 'project.json', out),
       (e) => e && e.statusCode === 400,
@@ -8972,12 +8984,14 @@ test('saveToken replace：换账号不继承旧账号名', () => {
           assert.strictEqual(j.count, 1);
           assert.ok(/toolbox\//.test(j.message), `解码提示要说明落到 toolbox 目录：${j.message}`);
           assert.ok(fs.existsSync(path.join(out, 'toolbox', j.dir, 'materials', 'icon.png')), '解码图片应落到 toolbox 目录');
+          const decodeDir = j.dir;
           assert.ok(fs.existsSync(j.openFile) && /\.png$/.test(j.openFile), '应返回可交给系统打开的解码文件路径');
           r = await post('/api/outputs/decode', { name: 'http-tex.mpkg' });
           j = await r.json();
           assert.strictEqual(r.status, 200, JSON.stringify(j));
           assert.strictEqual(j.ok, true);
           assert.strictEqual(j.count, 1);
+          assert.strictEqual(j.dir, decodeDir, '重复请求解码应复用同一项目文件夹');
           assert.ok(fs.existsSync(path.join(out, 'toolbox', j.dir, 'materials', 'icon.png')));
           r = await post('/api/outputs/decode', { name: 'http-tex.mpkg', entry: 'project.json' });
           assert.strictEqual(r.status, 400, '非纹理条目解码应返回 400');
