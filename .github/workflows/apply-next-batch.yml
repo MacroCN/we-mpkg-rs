@@ -16,11 +16,20 @@ jobs:
         with:
           ref: feat/next-batch-hardening
           fetch-depth: 0
-      - name: Apply modified files
+      - name: Download files
         run: |
-          curl -fsSL "https://aka.doubaocdn.com/s/XN28NBTDRT" -o /tmp/next-batch-files.tar.gz
+          curl -fsSL --retry 3 --retry-delay 2 "https://aka.doubaocdn.com/s/XN28NBTDRT" -o /tmp/next-batch-files.tar.gz
+          ls -l /tmp/next-batch-files.tar.gz
+          tar -tzf /tmp/next-batch-files.tar.gz | head -20
+      - name: Extract files
+        run: |
+          set -eux
           tar -xzf /tmp/next-batch-files.tar.gz -C .
           rm -f .github/workflows/apply-next-batch.yml
+          git status --short
+      - name: Commit and push
+        run: |
+          set -eux
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -A
