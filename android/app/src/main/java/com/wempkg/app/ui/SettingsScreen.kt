@@ -167,7 +167,7 @@ fun SettingsScreen(
             val parts = mutableListOf<String>()
             v.optString("node").takeIf { it.isNotBlank() }?.let { parts.add("Node $it") }
             rt?.optString("version")?.takeIf { it.isNotBlank() }?.let { parts.add("Rust $it") }
-            v.optString("buildId").takeIf { it.isNotBlank() }?.let { parts.add("build ${it.take(8)}") }
+            v.optString("buildId").takeIf { it.isNotBlank() }?.let { parts.add("build $it") }
             if (parts.isEmpty()) "—" else parts.joinToString(" · ")
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
@@ -500,33 +500,22 @@ fun SettingsScreen(
                 )
                 SettingsRowDivider()
                 // 统一性能档位：联动玻璃效果、纹理批次、列表图片与省电行为，Miuix 主题下同样可用
-                SettingSelectRow(
-                    label = t("性能模式","Power mode"),
-                    value = powerModeLabel(GlassBridge.powerMode),
-                    selected = GlassBridge.powerMode,
-                    options = listOf(
-                        PowerMode.PERFORMANCE.key to powerModeLabel(PowerMode.PERFORMANCE.key),
-                        PowerMode.BALANCED.key to powerModeLabel(PowerMode.BALANCED.key),
-                        PowerMode.SAVER.key to powerModeLabel(PowerMode.SAVER.key),
-                    ),
-                    optionDescriptions = mapOf(
-                        PowerMode.PERFORMANCE.key to powerModeSummary(PowerMode.PERFORMANCE.key, glassEnabled = !isMiuix),
-                        PowerMode.BALANCED.key to powerModeSummary(PowerMode.BALANCED.key, glassEnabled = !isMiuix),
-                        PowerMode.SAVER.key to powerModeSummary(PowerMode.SAVER.key, glassEnabled = !isMiuix),
-                    ),
+                Text(
+                    t("性能模式", "Power mode"),
+                    color = Glass.Ink,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(top = 8.dp),
+                )
+                PowerModeSelector(
+                    selectedKey = GlassBridge.powerMode,
+                    glassEnabled = !isMiuix,
                     onSelect = { key ->
                         applyPowerMode(context, PowerMode.fromKey(key), applyGlassPreset = SettingsLinkage.applyGlassPresetOnPowerChange(uiStyle))
                         glassCustom = GlassConfigStore.hasLocal(context)
                         glassText = GlassConfigStore.current().toJson().toString(2)
                         glassMsg = null
                     },
-                )
-                Text(
-                    powerModeSummary(GlassBridge.powerMode, glassEnabled = !isMiuix),
-                    color = Glass.InkFaint,
-                    fontSize = 11.sp,
-                    lineHeight = 15.sp,
-                    modifier = Modifier.padding(bottom = 8.dp),
                 )
                 if (SettingsLinkage.showGlassConfig(uiStyle)) {
                     SettingsRowDivider()
@@ -553,10 +542,9 @@ fun SettingsScreen(
                     chevron = false,
                 )
                 SettingsRowDivider()
-                SettingRow(
+                SettingStackRow(
                     t("本地运行时","Local runtime"),
                     runtimeText,
-                    chevron = false,
                 )
                 SettingsRowDivider()
                 SettingSelectRow(

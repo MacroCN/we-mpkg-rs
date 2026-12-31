@@ -7882,6 +7882,32 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     assert.strictEqual(rgbaImg.bytes.readUInt32BE(16), 2, 'PNG IHDR 宽度应为 2');
     assert.strictEqual(rgbaImg.bytes.readUInt32BE(20), 2, 'PNG IHDR 高度应为 2');
 
+    // 解码工具：全部解码保留相对目录，单条解码只输出目标文件，非纹理条目拒绝
+    const decAll = await mt.decodeTextures(pkg, '', out);
+    assert.strictEqual(decAll.kind, 'decode');
+    assert.strictEqual(decAll.count, 2, `全部解码应输出 2 个纹理：${JSON.stringify(decAll)}`);
+    assert.strictEqual(decAll.failed, 0);
+    assert.strictEqual(decAll.skipped, 0);
+    assert.ok(fs.existsSync(path.join(out, decAll.dir, 'materials', 'background.png')), '解码目录应保留相对路径');
+    assert.ok(fs.existsSync(path.join(out, decAll.dir, 'materials', 'icon.png')));
+    assert.strictEqual(Buffer.compare(fs.readFileSync(path.join(out, decAll.dir, 'materials', 'background.png')), bgPng), 0);
+    const decOne = await mt.decodeTextures(pkg, 'materials/background.tex', out);
+    assert.strictEqual(decOne.count, 1);
+    assert.strictEqual(decOne.files[0].entry, 'materials/background.tex');
+    assert.strictEqual(decOne.files[0].path, 'materials/background.png');
+    assert.ok(fs.existsSync(path.join(out, decOne.dir, 'materials', 'background.png')));
+    assert.ok(!fs.existsSync(path.join(out, decOne.dir, 'materials', 'icon.png')), '单条解码不应输出其他纹理');
+    await assert.rejects(
+      () => mt.decodeTextures(pkg, 'project.json', out),
+      (e) => e && e.statusCode === 400,
+      '非纹理条目必须拒绝解码',
+    );
+    await assert.rejects(
+      () => mt.decodeTextures(pkg, 'materials/missing.tex', out),
+      (e) => e && e.statusCode === 404,
+      '不存在的条目必须报 404',
+    );
+
     // ZIP：按中央目录返回真实大小；导出媒体保留目录结构并排除非媒体/元数据条目
     const webSrc = path.join(base, 'web');
     fs.mkdirSync(path.join(webSrc, 'assets', 'img'), { recursive: true });
@@ -8889,6 +8915,17 @@ test('saveToken replace：换账号不继承旧账号名', () => {
         fs.writeFileSync(path.join(src, 'scene.json'), '{"objects":[]}');
         fs.writeFileSync(path.join(src, 'preview.png'), PNG);
         rt.pkgPack(src, path.join(out, 'http-sample.mpkg'), { magic: pkgformat.MAGIC_PC });
+        const texSrc = path.join(base, 'texsrc');
+        fs.mkdirSync(path.join(texSrc, 'materials'), { recursive: true });
+        fs.writeFileSync(path.join(texSrc, 'project.json'), JSON.stringify({ type: 'scene', file: 'scene.json', title: 'HTTP 解码工具' }));
+        fs.writeFileSync(path.join(texSrc, 'scene.json'), '{"objects":[]}');
+        fs.writeFileSync(path.join(texSrc, 'preview.png'), PNG);
+        const tinyTexPng = tinyPng(2, 2, [1, 2, 3, 0xff]);
+        fs.writeFileSync(path.join(texSrc, 'materials', 'icon.tex'), buildTex({
+          format: texlib.TEX_FORMAT.RGBA8888, texW: 2, texH: 2, imageFormat: texlib.FREE_IMAGE.PNG,
+          images: [{ mips: [{ w: 2, h: 2, bytes: tinyTexPng }] }],
+        }));
+        rt.pkgPack(texSrc, path.join(out, 'http-tex.mpkg'), { magic: pkgformat.MAGIC_MOBILE });
         const saved = { O: cfgMod.config.OUTPUT_DIR, C: cfgMod.config.CACHE_DIR, L: cfgMod.config.LOG_DIR };
         cfgMod.config.OUTPUT_DIR = out; cfgMod.config.CACHE_DIR = cache; cfgMod.config.LOG_DIR = logs;
         const post = (p, body) => req(p, {
@@ -8926,6 +8963,24 @@ test('saveToken replace：换账号不继承旧账号名', () => {
           j = await r.json();
           assert.strictEqual(j.ok, true);
           assert.ok(fs.existsSync(path.join(out, 'toolbox', j.dir, 'scene.json')), '解包目录应落到成品目录 toolbox/ 下');
+
+          // 解码工具：单条/全部纹理 → 系统可读图片，返回可交给系统打开的绝对路径
+          r = await post('/api/outputs/decode', { name: 'http-tex.mpkg', entry: 'materials/icon.tex' });
+          j = await r.json();
+          assert.strictEqual(r.status, 200, JSON.stringify(j));
+          assert.strictEqual(j.ok, true);
+          assert.strictEqual(j.count, 1);
+          assert.ok(/toolbox\//.test(j.message), `解码提示要说明落到 toolbox 目录：${j.message}`);
+          assert.ok(fs.existsSync(path.join(out, 'toolbox', j.dir, 'materials', 'icon.png')), '解码图片应落到 toolbox 目录');
+          assert.ok(fs.existsSync(j.openFile) && /\.png$/.test(j.openFile), '应返回可交给系统打开的解码文件路径');
+          r = await post('/api/outputs/decode', { name: 'http-tex.mpkg' });
+          j = await r.json();
+          assert.strictEqual(r.status, 200, JSON.stringify(j));
+          assert.strictEqual(j.ok, true);
+          assert.strictEqual(j.count, 1);
+          assert.ok(fs.existsSync(path.join(out, 'toolbox', j.dir, 'materials', 'icon.png')));
+          r = await post('/api/outputs/decode', { name: 'http-tex.mpkg', entry: 'project.json' });
+          assert.strictEqual(r.status, 400, '非纹理条目解码应返回 400');
 
           // 替换媒体：只接受暂存目录里的文件，完成后删除暂存副本
           const stageDir = path.join(cache, 'import', 'req-1');
@@ -12508,6 +12563,36 @@ test('日志脱敏：账号与 SteamID 只留可辨认前缀', () => {
 });
 
 
+
+test('下拉刷新、性能模式卡片、运行时长文案与工具箱解码工具', () => {
+  const read = (p) => fs.readFileSync(path.join(__dirname, '..', p), 'utf8');
+  const browse = read('android/app/src/main/java/com/wempkg/app/ui/BrowseScreen.kt');
+  const subs = read('android/app/src/main/java/com/wempkg/app/ui/SubscriptionsScreen.kt');
+  const jobs = read('android/app/src/main/java/com/wempkg/app/ui/JobsScreen.kt');
+  const outputs = read('android/app/src/main/java/com/wempkg/app/ui/OutputsScreen.kt');
+  const glassApp = read('android/app/src/main/java/com/wempkg/app/ui/GlassApp.kt');
+  const pull = read('android/app/src/main/java/com/wempkg/app/ui/PullRefresh.kt');
+  assert.ok(pull.includes('fun AppPullToRefreshBox') && pull.includes('fun AppRefreshBadge'), '要有各列表页共用的下拉刷新容器与指示器');
+  assert.ok(browse.includes('AppPullToRefreshBox(') && browse.includes('page = 0'), '工坊仍走统一下拉刷新容器');
+  assert.ok(subs.includes('AppPullToRefreshBox(') && subs.includes('page = 1'), '订阅页要支持下拉刷新');
+  assert.ok(jobs.includes('AppPullToRefreshBox(') && jobs.includes('page = 2'), '任务页要支持下拉刷新');
+  assert.ok(outputs.includes('AppPullToRefreshBox(') && outputs.includes('page = 3'), '成品库要支持下拉刷新');
+  assert.ok(!outputs.includes('t("刷新","Refresh")'), '成品库要取消刷新按钮');
+  assert.ok(glassApp.includes('pager.currentPage in 0..3') && glassApp.includes('AppRefreshBadge('), '四个主列表页共用最外层刷新指示器');
+
+  const components = read('android/app/src/main/java/com/wempkg/app/ui/SettingsComponents.kt');
+  const settings = read('android/app/src/main/java/com/wempkg/app/ui/SettingsScreen.kt');
+  assert.ok(components.includes('fun PowerModeSelector(') && settings.includes('PowerModeSelector('), '性能模式三档改为卡片选择器');
+  assert.ok(components.includes('fun SettingStackRow('), '长文本设置值要支持完整换行展示');
+  assert.ok(settings.includes('SettingStackRow(') && !settings.includes('build ${it.take(8)}'), '本地运行时信息不能再被截断或只显示部分 buildId');
+
+  assert.ok(outputs.includes('ToolboxDecodeDialog(') && outputs.includes('/api/outputs/decode'), '工具箱要提供解码工具入口与请求');
+  const mpkg = read('src/mpkgtool.js');
+  const server = read('src/server.js');
+  assert.ok(mpkg.includes('async function decodeTextures(') && server.includes("pn === '/api/outputs/decode'"), '后端要有包内纹理解码接口');
+  const provider = read('android/app/src/main/java/com/wempkg/app/MpkgProvider.java');
+  assert.ok(provider.includes('image/png') && provider.includes('video/mp4'), '系统打开白名单要覆盖解码出的图片/视频');
+});
 
 async function testAsync(name, fn) {
   try {

@@ -1239,6 +1239,90 @@ async function extractMain(filePath, which, outDir) {
   return extractEntry(filePath, target.path, outDir, { stem });
 }
 
+/**
+ * 解码工具箱：把包内 .tex 纹理转成系统可读取的图片/视频。
+ * entrySelector 为空时解码全部纹理；指定时只解码该条目。输出保留相对目录结构。
+ */
+async function decodeTextures(filePath, entrySelector, outDir) {
+  const st = fs.statSync(filePath);
+  let pkg;
+  try { pkg = rusttex.pkgList(filePath); } catch (e) { throw httpError(400, `容器目录无法解析：${String(e.message || e).slice(0, 160)}`); }
+  const chk = checkStructure(pkg, st.size);
+  const wanted = String(entrySelector || '').trim();
+  let targets;
+  if (wanted) {
+    const entry = findEntry(chk.entries, wanted);
+    if (!entry) throw httpError(404, '容器里没有要解码的条目');
+    if (entry.kind !== 'texture' || !/\.tex$/i.test(entry.path)) {
+      throw httpError(400, '只支持解码包内的 .tex 纹理文件');
+    }
+    targets = [entry];
+  } else {
+    targets = chk.entries.filter((e) => e.kind === 'texture' && e.length > 0);
+    if (!targets.length) throw httpError(404, '容器里没有可解码的纹理文件');
+  }
+  const estimate = targets.reduce((n, e) => n + Math.min(e.length * 2, TEX_EXPORT_MAX_RGBA_BYTES), 0);
+  const free = freeBytes(outDir);
+  if (free !== null && free < estimate + 64 * 1024 * 1024) {
+    throw httpError(507, `存储空间不足：解码纹理预计需要约 ${humanBytes(estimate)}`);
+  }
+  const baseStem = path.basename(filePath, path.extname(filePath));
+  const { name, full } = uniqueDir(outDir, baseStem, '_解码');
+  const texlib = require('./tex');
+  const files = [];
+  const failures = [];
+  let failed = 0;
+  let skipped = 0;
+  try {
+    for (const e of targets) {
+      const relOriginal = normalizePath(e.path);
+      if (e.length > TEX_EXPORT_MAX_BYTES) {
+        skipped++;
+        if (failures.length < 20) failures.push({ path: relOriginal, reason: `超过解码上限 ${humanBytes(TEX_EXPORT_MAX_BYTES)}` });
+        continue;
+      }
+      let buf;
+      try { buf = readEntryBuffer(filePath, e, TEX_EXPORT_MAX_BYTES); } catch { buf = null; }
+      if (!buf) {
+        failed++;
+        if (failures.length < 20) failures.push({ path: relOriginal, reason: '读取纹理失败' });
+        continue;
+      }
+      try {
+        const img = texlib.texToImage(buf, { maxRgbaBytes: TEX_EXPORT_MAX_RGBA_BYTES, maxDimension: 8192 });
+        const relDecoded = relOriginal.replace(/\.tex$/i, img.ext);
+        const dest = pkgformat.safeJoin(full, relDecoded);
+        const resolved = path.resolve(dest);
+        const rootResolved = path.resolve(full);
+        if (!resolved.startsWith(rootResolved + path.sep)) throw new Error('输出路径越界');
+        await fsp.mkdir(path.dirname(resolved), { recursive: true });
+        await fsp.writeFile(resolved, img.bytes, { flag: 'wx' });
+        files.push({ entry: relOriginal, path: relDecoded, ext: img.ext, bytes: img.bytes.length });
+      } catch (err) {
+        failed++;
+        if (failures.length < 20) failures.push({ path: relOriginal, reason: String((err && err.message) || err).slice(0, 140) });
+      }
+    }
+    if (!files.length) {
+      const reason = failures[0]?.reason || '没有可解码的纹理';
+      throw httpError(422, `解码失败：${reason}`);
+    }
+  } catch (e) {
+    try { await fsp.rm(full, { recursive: true, force: true }); } catch { /* ignore */ }
+    throw e;
+  }
+  return {
+    kind: 'decode',
+    dir: name,
+    entry: wanted,
+    count: files.length,
+    failed,
+    skipped,
+    files,
+    failures,
+  };
+}
+
 /** 把整个容器解包到一个新目录（不覆盖已有目录；跳过损坏条目）。 */
 async function unpackMpkg(filePath, outDir) {
   const st = fs.statSync(filePath);
@@ -1477,6 +1561,7 @@ module.exports = {
   extractEntry,
   extractMain,
   extractSceneMain,
+  decodeTextures,
   extractZipMedia,
   extractZipEntry,
   unpackMpkg,

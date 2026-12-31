@@ -1,6 +1,7 @@
 package com.wempkg.app.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -184,6 +185,103 @@ internal fun SettingRow(
                 fontSize = 18.sp,
                 modifier = Modifier.padding(start = 8.dp),
             )
+        }
+    }
+}
+
+/** 需要完整展示内容的值行：标题在上、内容在下，允许自然换行，不再单行省略 */
+@Composable
+internal fun SettingStackRow(label: String, summary: String) {
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .padding(vertical = 10.dp),
+    ) {
+        Text(label, color = Glass.Ink, fontSize = 13.sp)
+        Spacer(Modifier.height(3.dp))
+        Text(summary, color = Glass.InkFaint, fontSize = 12.sp, lineHeight = 18.sp)
+    }
+}
+
+/** 性能模式三档选择：纵向卡片列出，标题和说明各有独立行距，避免挤在窄下拉菜单里 */
+@Composable
+internal fun PowerModeSelector(
+    selectedKey: String,
+    glassEnabled: Boolean,
+    onSelect: (String) -> Unit,
+) {
+    val options = listOf(
+        PowerMode.PERFORMANCE.key to t("性能", "Performance"),
+        PowerMode.BALANCED.key to t("平衡", "Balanced"),
+        PowerMode.SAVER.key to t("省电", "Saver"),
+    )
+    Column(
+        Modifier.fillMaxWidth().padding(top = 6.dp, bottom = 2.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        options.forEach { (key, label) ->
+            val selected = key == selectedKey
+            val brief = when (key) {
+                PowerMode.BALANCED.key -> if (glassEnabled) t(
+                    "轻量玻璃效果 · 纹理 16 张/批 · 原尺寸预览",
+                    "Lighter glass · 16 textures/batch · full-size previews",
+                ) else t("纹理 16 张/批 · 原尺寸预览", "16 textures/batch · full-size previews")
+                PowerMode.SAVER.key -> if (glassEnabled) t(
+                    "关闭玻璃模糊 · 纹理 8 张/批 · 下采样静态预览",
+                    "No glass blur · 8 textures/batch · downsampled static previews",
+                ) else t("纹理 8 张/批 · 下采样静态预览", "8 textures/batch · downsampled static previews")
+                else -> if (glassEnabled) t(
+                    "完整玻璃效果 · 纹理 32 张/批 · 原尺寸预览",
+                    "Full glass · 32 textures/batch · full-size previews",
+                ) else t("纹理 32 张/批 · 原尺寸预览", "32 textures/batch · full-size previews")
+            }
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(
+                        if (selected) Glass.Blue.copy(alpha = if (Glass.dark) 0.18f else 0.10f)
+                        else Glass.chipSolid.copy(alpha = if (Glass.dark) 0.45f else 0.55f),
+                    )
+                    .border(
+                        1.dp,
+                        if (selected) Glass.Blue.copy(alpha = 0.55f) else Glass.line,
+                        RoundedCornerShape(14.dp),
+                    )
+                    .clickable { onSelect(key) }
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.Top,
+            ) {
+                Box(
+                    Modifier
+                        .padding(top = 1.dp)
+                        .size(18.dp)
+                        .clip(RoundedCornerShape(50))
+                        .background(if (selected) Glass.Blue else Color.Transparent)
+                        .border(1.5.dp, if (selected) Glass.Blue else Glass.InkFaint.copy(alpha = 0.55f), RoundedCornerShape(50)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (selected) {
+                        Box(Modifier.size(7.dp).clip(RoundedCornerShape(50)).background(Color.White))
+                    }
+                }
+                Spacer(Modifier.width(10.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        label,
+                        color = if (selected) Glass.Blue else Glass.Ink,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        brief,
+                        color = if (selected) Glass.InkDim else Glass.InkFaint,
+                        fontSize = 11.5.sp,
+                        lineHeight = 16.sp,
+                    )
+                }
+            }
         }
     }
 }

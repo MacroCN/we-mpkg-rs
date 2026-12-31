@@ -79,7 +79,9 @@ public class MpkgProvider extends ContentProvider {
 
     private static boolean isAllowedExportName(String lowerName) {
         if (lowerName.endsWith(".zip") || lowerName.endsWith(".mpkg") || lowerName.endsWith(".txt")) return true;
-        return SUBSCRIPTION_JSON.matcher(lowerName).matches();
+        if (SUBSCRIPTION_JSON.matcher(lowerName).matches()) return true;
+        // 工具箱解码出的图片/视频/音频：只通过一次性 URI 授权给系统查看器，provider 本身不导出
+        return lowerName.matches(".*\\.(png|jpg|jpeg|gif|webp|bmp|mp4|m4v|webm|mkv|mov|mp3|wav|ogg|flac|aac|m4a|opus)$");
     }
 
     public static String mimeOf(String name) {
@@ -88,6 +90,22 @@ public class MpkgProvider extends ContentProvider {
         if (n.endsWith(".mpkg")) return MIME;
         if (n.endsWith(".txt")) return "text/plain";
         if (n.endsWith(".json")) return "application/json";
+        if (n.endsWith(".png")) return "image/png";
+        if (n.endsWith(".jpg") || n.endsWith(".jpeg")) return "image/jpeg";
+        if (n.endsWith(".gif")) return "image/gif";
+        if (n.endsWith(".webp")) return "image/webp";
+        if (n.endsWith(".bmp")) return "image/bmp";
+        if (n.endsWith(".mp4") || n.endsWith(".m4v")) return "video/mp4";
+        if (n.endsWith(".webm")) return "video/webm";
+        if (n.endsWith(".mkv")) return "video/x-matroska";
+        if (n.endsWith(".mov")) return "video/quicktime";
+        if (n.endsWith(".mp3")) return "audio/mpeg";
+        if (n.endsWith(".wav")) return "audio/wav";
+        if (n.endsWith(".ogg")) return "audio/ogg";
+        if (n.endsWith(".flac")) return "audio/flac";
+        if (n.endsWith(".aac")) return "audio/aac";
+        if (n.endsWith(".m4a")) return "audio/mp4";
+        if (n.endsWith(".opus")) return "audio/opus";
         return "application/octet-stream";
     }
 

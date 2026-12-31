@@ -1803,6 +1803,23 @@ const server = http.createServer(async (req, res) => {
       }
       return json(res, 200, { ok: true, ...r, message: msg });
     }
+    if (pn === '/api/outputs/decode' && req.method === 'POST') {
+      ensureDirs();
+      const body = await readJsonBody(req);
+      const f = outputFileByName(body.name, { mpkgOnly: true });
+      if (!f) return json(res, 404, { error: 'MPKG 不存在或文件名不合法' });
+      const entry = typeof body.entry === 'string' ? body.entry.trim() : '';
+      const mpkgtool = require('./mpkgtool');
+      const r = await runToolboxTask(() => mpkgtool.decodeTextures(f.full, entry, toolboxOutputDir()));
+      let msg = entry
+        ? `已解码 ${entry} → ${r.files[0].path.split('/').pop()}，输出到 toolbox/${r.dir}/`
+        : `已解码 ${r.count} 个纹理文件到 toolbox/${r.dir}/`;
+      const bad = r.failed + r.skipped;
+      if (bad > 0) msg += `（另有 ${bad} 个失败或跳过）`;
+      msg += '，可直接用系统应用打开';
+      const openFile = r.files && r.files[0] ? path.join(toolboxOutputDir(), r.dir, r.files[0].path) : '';
+      return json(res, 200, { ok: true, ...r, openFile, message: msg });
+    }
     if (pn === '/api/outputs/replace' && req.method === 'POST') {
       ensureDirs();
       const body = await readJsonBody(req);
