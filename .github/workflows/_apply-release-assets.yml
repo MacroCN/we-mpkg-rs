@@ -1,0 +1,25 @@
+name: Apply release assets
+on:
+  push:
+    branches:
+      - release/v3.8.3
+permissions:
+  contents: write
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: release/v3.8.3
+      - name: Download and commit release files
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/release-383-files.tar.gz 'https://aka.doubaocdn.com/s/aU6hmPO53U'
+          tar -xzf /tmp/release-383-files.tar.gz -C .
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add package.json package-lock.json release-notes/RELEASE-NOTES-3.8.3.txt android/app/src/main/assets/nodejs-project.zip android/app/src/main/assets/nodejs-build.json
+          if git diff --cached --quiet; then echo 'no changes'; exit 0; fi
+          git commit -m 'chore: 发布 3.8.3 版本号、发版说明与资产'
+          git push origin HEAD:release/v3.8.3
