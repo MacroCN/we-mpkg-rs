@@ -15,17 +15,22 @@ jobs:
           ref: feat/next-batch-hardening
       - name: Download failed job log
         run: |
-          set -eux
-          curl -fsSL -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" -H "Accept: application/vnd.github+json" "https://api.github.com/repos/${{ github.repository }}/actions/jobs/163813318555/logs" -o /tmp/joblogs.zip
-          file /tmp/joblogs.zip
-          mkdir -p /tmp/joblogs
-          cd /tmp/joblogs
-          unzip -o ../joblogs.zip >/dev/null
-          cat * > /tmp/job.log
-          tail -n 250 /tmp/job.log > "$GITHUB_WORKSPACE/ci-selfcheck-tail.txt"
+          set +e
+          code=$(curl -sS -L -D /tmp/hdr.txt -o /tmp/joblogs.zip -w '%{http_code}' -H "Authorization: Bearer ${{ github.token }}" -H "Accept: application/vnd.github+json" "https://api.github.com/repos/${{ github.repository }}/actions/jobs/163813318555/logs")
+          {
+            echo "HTTP=$code"
+            head -20 /tmp/hdr.txt
+            file /tmp/joblogs.zip
+            ls -l /tmp/joblogs.zip
+            if unzip -l /tmp/joblogs.zip >/tmp/ziplist.txt 2>&1; then
+              mkdir -p /tmp/joblogs && cd /tmp/joblogs && unzip -o ../joblogs.zip >/dev/null && cat * | tail -n 250
+            else
+              head -c 500 /tmp/joblogs.zip
+            fi
+          } > "$GITHUB_WORKSPACE/ci-selfcheck-tail.txt"
           cd "$GITHUB_WORKSPACE"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add ci-selfcheck-tail.txt
-          git commit -m "chore: 临时 CI 日志"
-          git push origin HEAD:feat/next-batch-hardening
+          git commit -m "chore: 临时 CI 日志" || true
+          git push origin HEAD:feat/next-batch-hardening || true
