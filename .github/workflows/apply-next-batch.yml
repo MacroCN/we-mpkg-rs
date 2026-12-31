@@ -18,14 +18,13 @@ jobs:
           fetch-depth: 0
       - name: Download files
         run: |
-          curl -fsSL --retry 3 --retry-delay 2 "https://aka.doubaocdn.com/s/XN28NBTDRT" -o /tmp/next-batch-files.tar.gz
-          ls -l /tmp/next-batch-files.tar.gz
-          tar -tzf /tmp/next-batch-files.tar.gz | head -20
+          curl -fsSL --retry 3 --retry-delay 2 "https://aka.doubaocdn.com/s/Xp1wDXQZHV" -o /tmp/next-batch-code.tar.gz
+          ls -l /tmp/next-batch-code.tar.gz
+          tar -tzf /tmp/next-batch-code.tar.gz | head -20
       - name: Extract files
         run: |
           set -eux
-          tar -xzf /tmp/next-batch-files.tar.gz -C .
-          rm -f .github/workflows/apply-next-batch.yml
+          tar -xzf /tmp/next-batch-code.tar.gz -C .
           git status --short
       - name: Commit and push
         run: |
@@ -33,5 +32,6 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -A
+          if git diff --cached --quiet; then echo 'no changes'; exit 0; fi
           git commit -m "feat: 附近分享防护、诊断清理与宽屏折叠屏适配"
           git push origin HEAD:feat/next-batch-hardening
