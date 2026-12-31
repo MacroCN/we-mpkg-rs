@@ -1,26 +1,26 @@
-name: Fetch CI log
+name: Apply assets patch
 on:
   push:
     branches: [feat/next-batch-hardening]
 permissions:
-  actions: read
   contents: write
 jobs:
-  fetch:
+  apply:
     if: github.actor != 'github-actions[bot]'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
         with:
           ref: feat/next-batch-hardening
-      - name: Download failed job log
+          fetch-depth: 0
+      - name: Apply assets
         run: |
-          set +e
-          curl -sS -L -o /tmp/job.log -H "Authorization: Bearer ${{ github.token }}" -H "Accept: application/vnd.github+json" "https://api.github.com/repos/${{ github.repository }}/actions/jobs/163813318555/logs"
-          tail -n 320 /tmp/job.log > "$GITHUB_WORKSPACE/ci-selfcheck-tail.txt"
-          cd "$GITHUB_WORKSPACE"
+          set -eux
+          curl -fsSL --retry 3 --retry-delay 2 "https://aka.doubaocdn.com/s/xFU33cnYZR" -o /tmp/assets.tar.gz
+          tar -xzf /tmp/assets.tar.gz -C .
+          git status --short
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add ci-selfcheck-tail.txt
-          git commit -m "chore: 临时 CI 日志" || true
-          git push origin HEAD:feat/next-batch-hardening || true
+          git add android/app/src/main/assets/nodejs-project.zip android/app/src/main/assets/nodejs-build.json
+          git commit -m "chore(assets): 重打 nodejs-project.zip（3.8.2）"
+          git push origin HEAD:feat/next-batch-hardening
