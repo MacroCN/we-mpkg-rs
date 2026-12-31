@@ -16,18 +16,8 @@ jobs:
       - name: Download failed job log
         run: |
           set +e
-          code=$(curl -sS -L -D /tmp/hdr.txt -o /tmp/joblogs.zip -w '%{http_code}' -H "Authorization: Bearer ${{ github.token }}" -H "Accept: application/vnd.github+json" "https://api.github.com/repos/${{ github.repository }}/actions/jobs/163813318555/logs")
-          {
-            echo "HTTP=$code"
-            head -20 /tmp/hdr.txt
-            file /tmp/joblogs.zip
-            ls -l /tmp/joblogs.zip
-            if unzip -l /tmp/joblogs.zip >/tmp/ziplist.txt 2>&1; then
-              mkdir -p /tmp/joblogs && cd /tmp/joblogs && unzip -o ../joblogs.zip >/dev/null && cat * | tail -n 250
-            else
-              head -c 500 /tmp/joblogs.zip
-            fi
-          } > "$GITHUB_WORKSPACE/ci-selfcheck-tail.txt"
+          curl -sS -L -o /tmp/job.log -H "Authorization: Bearer ${{ github.token }}" -H "Accept: application/vnd.github+json" "https://api.github.com/repos/${{ github.repository }}/actions/jobs/163813318555/logs"
+          tail -n 320 /tmp/job.log > "$GITHUB_WORKSPACE/ci-selfcheck-tail.txt"
           cd "$GITHUB_WORKSPACE"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
