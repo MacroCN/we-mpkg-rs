@@ -29,10 +29,21 @@ const MAX_IMPORT_BYTES = 3 * 1024 * 1024 * 1024;
 const TEX_EXPORT_MAX_BYTES = 128 * 1024 * 1024;
 const TEX_EXPORT_MAX_RGBA_BYTES = 64 * 1024 * 1024;
 const ZIP_MEDIA_MAX_BYTES = 4 * 1024 * 1024 * 1024;
+const TEXT_PREVIEW_MAX_LINES = 100;
+const TEXT_PREVIEW_MAX_BYTES = 256 * 1024;
 
 const VIDEO_EXT = new Set(['.mp4', '.webm', '.mkv', '.mov', '.m4v', '.avi', '.wmv']);
 const IMAGE_EXT = new Set(['.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp']);
 const AUDIO_EXT = new Set(['.mp3', '.wav', '.ogg', '.flac', '.aac', '.m4a', '.opus']);
+const TEXT_PREVIEW_EXT = new Set([
+  '.txt', '.log', '.json', '.scene', '.xml', '.yml', '.yaml', '.md', '.markdown',
+  '.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.css', '.scss', '.less', '.html', '.htm', '.svg',
+  '.frag', '.vert', '.vsfrag', '.vs', '.fs', '.glsl', '.hlsl',
+  '.py', '.kt', '.kts', '.java', '.c', '.cc', '.cpp', '.cxx', '.h', '.hpp', '.rs', '.go',
+  '.sh', '.bat', '.ps1', '.gradle', '.properties', '.ini', '.cfg', '.conf', '.toml',
+  '.csv', '.tsv', '.srt', '.vtt',
+]);
+const TEXT_PREVIEW_NAMES = new Set(['license', 'readme', 'makefile', 'dockerfile']);
 const REPLACE_EXT = new Set([...VIDEO_EXT, ...IMAGE_EXT, ...AUDIO_EXT, '.tex']);
 
 function httpError(statusCode, message) {
@@ -75,6 +86,19 @@ function classifyEntry(p) {
   if (['.html', '.htm', '.js', '.css'].includes(ext)) return 'web';
   if (['.pkg', '.mpkg'].includes(ext)) return 'package';
   return 'other';
+}
+
+/** 文件结构里该条目点击后的查看方式：text 内嵌预览；image/video/audio/texture 交给系统查看器 */
+function previewKindFor(p) {
+  const lower = normalizePath(p).toLowerCase();
+  const kind = classifyEntry(lower);
+  if (kind === 'texture') return 'texture';
+  if (kind === 'image' || kind === 'preview') return 'image';
+  if (kind === 'video') return 'video';
+  if (kind === 'audio') return 'audio';
+  const base = lower.split('/').pop() || '';
+  if (TEXT_PREVIEW_NAMES.has(base) || TEXT_PREVIEW_EXT.has(path.extname(base))) return 'text';
+  return '';
 }
 
 function mediaKindOf(p) {
@@ -350,6 +374,7 @@ function entryMeta(e) {
     media: mediaKindOf(e.path),
     replaceable: isReplaceablePath(e.path),
     decode: isTex,
+    view: previewKindFor(e.path),
   };
 }
 
@@ -1362,6 +1387,153 @@ async function decodeTextures(filePath, entrySelector, outDir) {
   };
 }
 
+function readEntryPrefix(filePath, entry, maxBytes) {
+  const want = Math.min(entry.length, maxBytes);
+  if (want <= 0) return Buffer.alloc(0);
+  const fd = fs.openSync(filePath, 'r');
+  try { return readExact(fd, entry.absStart, want); }
+  finally { try { fs.closeSync(fd); } catch { /* ignore */ } }
+}
+
+function makeTextPreview(buf, totalBytes, truncatedBytes) {
+  if (buf.includes(0)) throw httpError(415, '文件包含二进制内容，暂不支持文本预览');
+  const raw = buf.toString('utf8').replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
+  const all = raw.split('\n');
+  const lines = all.slice(0, TEXT_PREVIEW_MAX_LINES);
+  const text = lines.join('\n');
+  return {
+    kind: 'text',
+    text,
+    lineCount: text.length ? lines.length : 0,
+    truncated: !!truncatedBytes || all.length > TEXT_PREVIEW_MAX_LINES,
+    totalBytes,
+  };
+}
+
+async function writeDecodedPreview(full, relPath, bytes) {
+  const dest = pkgformat.safeJoin(full, relPath);
+  const resolved = path.resolve(dest);
+  const rootResolved = path.resolve(full);
+  if (!resolved.startsWith(rootResolved + path.sep)) throw httpError(400, '输出路径越界');
+  await fsp.mkdir(path.dirname(resolved), { recursive: true });
+  const tmp = tmpFileNear(path.dirname(resolved), 'preview');
+  try {
+    await fsp.writeFile(tmp, bytes, { flag: 'wx' });
+    await fsp.rename(tmp, resolved);
+  } catch (e) {
+    try { await fsp.unlink(tmp); } catch { /* ignore */ }
+    throw e;
+  }
+  return resolved;
+}
+
+async function copyEntryForPreview(filePath, entry, full) {
+  const dest = pkgformat.safeJoin(full, entry.path);
+  const resolved = path.resolve(dest);
+  const rootResolved = path.resolve(full);
+  if (!resolved.startsWith(rootResolved + path.sep)) throw httpError(400, '条目路径越界');
+  await fsp.mkdir(path.dirname(resolved), { recursive: true });
+  const tmp = tmpFileNear(path.dirname(resolved), 'preview');
+  let srcFh = null;
+  let dstFh = null;
+  try {
+    srcFh = await fsp.open(filePath, 'r');
+    dstFh = await fsp.open(tmp, 'wx', 0o644);
+    await copyRange(srcFh, entry.absStart, dstFh, 0, entry.length);
+    await dstFh.close(); dstFh = null;
+    await srcFh.close(); srcFh = null;
+    await fsp.rename(tmp, resolved);
+  } catch (e) {
+    if (dstFh) { try { await dstFh.close(); } catch { /* ignore */ } }
+    if (srcFh) { try { await srcFh.close(); } catch { /* ignore */ } }
+    try { await fsp.unlink(tmp); } catch { /* ignore */ }
+    throw e;
+  }
+  return resolved;
+}
+
+async function previewZipEntry(filePath, wanted, outDir) {
+  const zipimport = require('./zipimport');
+  let dir;
+  try { dir = await zipimport.readZipDirectory(filePath); } catch (e) { throw httpError(400, `ZIP 目录读取失败：${String((e && e.message) || e).slice(0, 160)}`); }
+  const target = dir.entries.find((e) => !e.isDir && e.path === wanted) || null;
+  if (!target) throw httpError(404, '压缩包里没有这个文件');
+  const view = previewKindFor(target.path);
+  if (!view) throw httpError(415, '暂不支持在线预览此类型文件，可先提取后再查看');
+  if (view === 'text') {
+    if (target.uncompressedSize > TEXT_PREVIEW_MAX_BYTES) throw httpError(413, `文本文件过大（${humanBytes(target.uncompressedSize)}），暂不支持预览`);
+    let buf;
+    try { buf = await zipimport.readEntryBuffer(filePath, dir.archiveOffset, target, TEXT_PREVIEW_MAX_BYTES); }
+    catch (e) { throw httpError(400, `读取 ZIP 条目失败：${String((e && e.message) || e).slice(0, 160)}`); }
+    return { ...makeTextPreview(buf, target.uncompressedSize, false), entry: target.path };
+  }
+  const free = freeBytes(outDir);
+  const need = view === 'texture' ? Math.min(target.uncompressedSize * 2, TEX_EXPORT_MAX_RGBA_BYTES) : target.uncompressedSize;
+  if (free !== null && free < need + 32 * 1024 * 1024) {
+    throw httpError(507, `存储空间不足：打开该文件需要约 ${humanBytes(need)}`);
+  }
+  const baseStem = path.basename(filePath, path.extname(filePath));
+  const { full } = reuseOrCreateDir(outDir, baseStem, '_查看');
+  if (view === 'texture') {
+    if (target.uncompressedSize > TEX_EXPORT_MAX_BYTES) throw httpError(413, '纹理文件过大，无法解码');
+    let buf;
+    try { buf = await zipimport.readEntryBuffer(filePath, dir.archiveOffset, target, TEX_EXPORT_MAX_BYTES); }
+    catch (e) { throw httpError(400, `读取纹理失败：${String((e && e.message) || e).slice(0, 160)}`); }
+    let img;
+    try { img = require('./tex').texToImage(buf, { maxRgbaBytes: TEX_EXPORT_MAX_RGBA_BYTES, maxDimension: 8192 }); }
+    catch (e) { throw httpError(422, `纹理解码失败：${String((e && e.message) || e).slice(0, 140)}`); }
+    const resolved = await writeDecodedPreview(full, target.path.replace(/\.tex$/i, img.ext), img.bytes);
+    const isVideo = img.ext === '.mp4' || img.ext === '.webm';
+    return { kind: isVideo ? 'video' : 'image', entry: target.path, openFile: resolved, fileName: path.basename(resolved), decoded: true };
+  }
+  try {
+    await zipimport.extractZip(filePath, full, { filter: (e) => !e.isDir && e.path === target.path });
+  } catch (e) {
+    throw httpError(400, `提取 ZIP 条目失败：${String((e && e.message) || e).slice(0, 160)}`);
+  }
+  const resolved = path.resolve(pkgformat.safeJoin(full, target.path));
+  const rootResolved = path.resolve(full);
+  if (!resolved.startsWith(rootResolved + path.sep)) throw httpError(400, '条目路径越界');
+  return { kind: view, entry: target.path, openFile: resolved, fileName: path.basename(resolved) };
+}
+
+/**
+ * 文件结构点击查看：文本/代码返回前 100 行；图片/视频/音频提取到可复用查看目录后交系统打开；
+ * .tex 纹理解码成图片/视频后交系统打开。
+ */
+async function previewEntry(filePath, entrySelector, outDir) {
+  const wanted = normalizePath(String(entrySelector || '').trim());
+  if (!wanted) throw httpError(400, '缺少要打开的文件路径');
+  if (path.extname(filePath).toLowerCase() !== '.mpkg') return previewZipEntry(filePath, wanted, outDir);
+  const st = fs.statSync(filePath);
+  let pkg;
+  try { pkg = rusttex.pkgList(filePath); } catch (e) { throw httpError(400, `容器目录无法解析：${String((e && e.message) || e).slice(0, 160)}`); }
+  const chk = checkStructure(pkg, st.size);
+  const entry = chk.entries.find((e) => e.path === wanted) || null;
+  if (!entry) throw httpError(404, '容器里没有这个文件');
+  const view = previewKindFor(entry.path);
+  if (!view) throw httpError(415, '暂不支持在线预览此类型文件，可先提取后再查看');
+  if (view === 'text') {
+    const buf = readEntryPrefix(filePath, entry, TEXT_PREVIEW_MAX_BYTES);
+    return { ...makeTextPreview(buf, entry.length, entry.length > buf.length), entry: entry.path };
+  }
+  if (view === 'texture') {
+    const dec = await decodeTextures(filePath, entry.path, outDir);
+    const first = dec.files[0];
+    const resolved = path.resolve(outDir, dec.dir, first.path);
+    const isVideo = first.ext === '.mp4' || first.ext === '.webm';
+    return { kind: isVideo ? 'video' : 'image', entry: entry.path, openFile: resolved, fileName: path.basename(resolved), decoded: true };
+  }
+  const free = freeBytes(outDir);
+  if (free !== null && free < entry.length + 32 * 1024 * 1024) {
+    throw httpError(507, `存储空间不足：打开该文件需要约 ${humanBytes(entry.length)}`);
+  }
+  const baseStem = path.basename(filePath, path.extname(filePath));
+  const { full } = reuseOrCreateDir(outDir, baseStem, '_查看');
+  const resolved = await copyEntryForPreview(filePath, entry, full);
+  return { kind: view, entry: entry.path, openFile: resolved, fileName: path.basename(resolved) };
+}
+
 /** 把整个容器解包到一个新目录（不覆盖已有目录；跳过损坏条目）。 */
 async function unpackMpkg(filePath, outDir) {
   const st = fs.statSync(filePath);
@@ -1601,6 +1773,7 @@ module.exports = {
   extractMain,
   extractSceneMain,
   decodeTextures,
+  previewEntry,
   extractZipMedia,
   extractZipEntry,
   unpackMpkg,

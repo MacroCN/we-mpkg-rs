@@ -7920,6 +7920,35 @@ test('saveToken replace：换账号不继承旧账号名', () => {
       '不存在的条目必须报 404',
     );
 
+    // 文件结构查看：文本预览、图片/纹理/视频交给系统打开；非文本大文件只截取前 100 行
+    const pvText = await mt.previewEntry(pkg, 'project.json', out);
+    assert.strictEqual(pvText.kind, 'text');
+    assert.ok(pvText.text.includes('主图测试'), `文本预览应包含文件内容：${pvText.text}`);
+    assert.ok(pvText.lineCount <= 100 && pvText.truncated === false);
+    const pvImg = await mt.previewEntry(pkg, 'preview.png', out);
+    assert.strictEqual(pvImg.kind, 'image');
+    assert.ok(fs.existsSync(pvImg.openFile), '图片查看应落到可复用查看目录');
+    const pvTex = await mt.previewEntry(pkg, 'materials/background.tex', out);
+    assert.strictEqual(pvTex.kind, 'image');
+    assert.ok(fs.existsSync(pvTex.openFile) && pvTex.decoded === true, '纹理查看应解码成图片文件');
+    assert.strictEqual(Buffer.compare(fs.readFileSync(pvTex.openFile), bgPng), 0);
+    await assert.rejects(
+      () => mt.previewEntry(pkg, 'materials/missing.tex', out),
+      (e) => e && e.statusCode === 404,
+      '查看不存在的条目必须报 404',
+    );
+    const longSrc = path.join(base, 'long-text-src');
+    fs.mkdirSync(longSrc);
+    fs.writeFileSync(path.join(longSrc, 'project.json'), JSON.stringify({ type: 'scene', file: 'scene.json' }));
+    fs.writeFileSync(path.join(longSrc, 'code.js'), Array.from({ length: 135 }, (_, i) => `const line${i + 1} = ${i + 1};`).join('\n'));
+    const longPkg = path.join(out, 'long-text.mpkg');
+    rt.pkgPack(longSrc, longPkg, { magic: pkgformat.MAGIC_MOBILE });
+    const pvLong = await mt.previewEntry(longPkg, 'code.js', out);
+    assert.strictEqual(pvLong.kind, 'text');
+    assert.strictEqual(pvLong.lineCount, 100, '代码预览只返回前 100 行');
+    assert.strictEqual(pvLong.truncated, true, '超过 100 行要标记截断');
+    assert.ok(pvLong.text.includes('const line100 = 100;') && !pvLong.text.includes('const line101 = 101;'));
+
     // ZIP：按中央目录返回真实大小；导出媒体保留目录结构并排除非媒体/元数据条目
     const webSrc = path.join(base, 'web');
     fs.mkdirSync(path.join(webSrc, 'assets', 'img'), { recursive: true });
@@ -7936,6 +7965,16 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     assert.ok(zins.entriesPreview.every((e) => !e.path.includes('..')));
     assert.strictEqual(zins.entriesPreview.find((e) => e.path === 'assets/img/a.png').size, bgPng.length, 'ZIP 条目应返回解压后真实大小');
     assert.ok(zins.entriesPreview.find((e) => e.path === 'assets/clip.mp4').media === 'video');
+    const zpvText = await mt.previewEntry(zipFile, 'readme.txt', out);
+    assert.strictEqual(zpvText.kind, 'text');
+    assert.ok(zpvText.text.includes('hello'), 'ZIP 文本文件应支持前 100 行预览');
+    const zpvImg = await mt.previewEntry(zipFile, 'assets/img/a.png', out);
+    assert.strictEqual(zpvImg.kind, 'image');
+    assert.ok(fs.existsSync(zpvImg.openFile), 'ZIP 图片应提取到查看目录供系统打开');
+    assert.strictEqual(Buffer.compare(fs.readFileSync(zpvImg.openFile), bgPng), 0);
+    const zpvVid = await mt.previewEntry(zipFile, 'assets/clip.mp4', out);
+    assert.strictEqual(zpvVid.kind, 'video');
+    assert.ok(fs.existsSync(zpvVid.openFile), 'ZIP 视频应提取到查看目录供系统播放');
     const mediaOut = await mt.extractZipMedia(zipFile, out);
     assert.strictEqual(mediaOut.entries, 2);
     assert.ok(fs.existsSync(path.join(out, mediaOut.dir, 'assets', 'img', 'a.png')));
@@ -8995,6 +9034,25 @@ test('saveToken replace：换账号不继承旧账号名', () => {
           assert.ok(fs.existsSync(path.join(out, 'toolbox', j.dir, 'materials', 'icon.png')));
           r = await post('/api/outputs/decode', { name: 'http-tex.mpkg', entry: 'project.json' });
           assert.strictEqual(r.status, 400, '非纹理条目解码应返回 400');
+
+          // 文件结构打开：文本返回前 100 行；图片/纹理解码后返回系统可打开路径
+          r = await post('/api/outputs/entry-view', { name: 'http-tex.mpkg', entry: 'project.json' });
+          j = await r.json();
+          assert.strictEqual(r.status, 200, JSON.stringify(j));
+          assert.strictEqual(j.kind, 'text');
+          assert.ok(j.text.includes('HTTP 解码工具') && j.lineCount <= 100);
+          r = await post('/api/outputs/entry-view', { name: 'http-tex.mpkg', entry: 'preview.png' });
+          j = await r.json();
+          assert.strictEqual(r.status, 200, JSON.stringify(j));
+          assert.strictEqual(j.kind, 'image');
+          assert.ok(fs.existsSync(j.openFile), '图片查看路径应存在');
+          r = await post('/api/outputs/entry-view', { name: 'http-tex.mpkg', entry: 'materials/icon.tex' });
+          j = await r.json();
+          assert.strictEqual(r.status, 200, JSON.stringify(j));
+          assert.strictEqual(j.kind, 'image');
+          assert.ok(fs.existsSync(j.openFile) && /\.png$/.test(j.openFile), '纹理查看应解码为可打开图片');
+          r = await post('/api/outputs/entry-view', { name: 'http-tex.mpkg', entry: 'materials/missing.tex' });
+          assert.strictEqual(r.status, 404, '查看不存在的条目应返回 404');
 
           // 替换媒体：只接受暂存目录里的文件，完成后删除暂存副本
           const stageDir = path.join(cache, 'import', 'req-1');
@@ -12606,6 +12664,10 @@ test('下拉刷新、性能模式卡片、运行时长文案与工具箱解码�
   assert.ok(mpkg.includes('async function decodeTextures(') && server.includes("pn === '/api/outputs/decode'"), '后端要有包内纹理解码接口');
   const provider = read('android/app/src/main/java/com/wempkg/app/MpkgProvider.java');
   assert.ok(provider.includes('image/png') && provider.includes('video/mp4'), '系统打开白名单要覆盖解码出的图片/视频');
+  assert.ok(outputs.includes('onOpenEntry') && outputs.includes('EntryPreviewDialog(') && outputs.includes('/api/outputs/entry-view'), '文件结构要支持点击打开并内嵌预览文本');
+  assert.ok(outputs.includes('e.str("view")') && outputs.includes('ToolboxTreeDialog('), '文件结构要读取可查看类型并标明打开入口');
+  assert.ok(mpkg.includes('async function previewEntry(') && server.includes("pn === '/api/outputs/entry-view'"), '后端要提供文件结构条目查看接口');
+  assert.ok(mpkg.includes('TEXT_PREVIEW_MAX_LINES = 100'), '代码/文本预览限制为前 100 行');
 });
 
 async function testAsync(name, fn) {

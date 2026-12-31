@@ -1820,6 +1820,16 @@ const server = http.createServer(async (req, res) => {
       const openFile = r.files && r.files[0] ? path.join(toolboxOutputDir(), r.dir, r.files[0].path) : '';
       return json(res, 200, { ok: true, ...r, openFile, message: msg });
     }
+    if (pn === '/api/outputs/entry-view' && req.method === 'POST') {
+      ensureDirs();
+      const body = await readJsonBody(req);
+      const f = outputFileByName(body.name, { mpkgOnly: false });
+      if (!f) return json(res, 404, { error: '成品不存在或文件名不合法' });
+      if (typeof body.entry !== 'string' || !body.entry.trim()) return json(res, 400, { error: '缺少要打开的文件路径' });
+      const mpkgtool = require('./mpkgtool');
+      const r = await runToolboxTask(() => mpkgtool.previewEntry(f.full, body.entry, toolboxOutputDir()));
+      return json(res, 200, { ok: true, ...r });
+    }
     if (pn === '/api/outputs/replace' && req.method === 'POST') {
       ensureDirs();
       const body = await readJsonBody(req);

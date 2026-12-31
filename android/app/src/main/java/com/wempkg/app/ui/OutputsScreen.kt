@@ -6,6 +6,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -40,6 +41,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -65,6 +67,7 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -131,6 +134,7 @@ fun OutputsScreen() {
     var toolboxMsg by remember { mutableStateOf<String?>(null) }
     var toolboxMsgErr by remember { mutableStateOf(false) }
     var decodedOpenPath by remember { mutableStateOf<String?>(null) }
+    var entryPreview by remember { mutableStateOf<EntryTextPreview?>(null) }
     var storageData by remember { mutableStateOf<JSONObject?>(null) }
     var storageLoading by remember { mutableStateOf(false) }
     var storageErr by remember { mutableStateOf<String?>(null) }
@@ -201,6 +205,7 @@ fun OutputsScreen() {
         toolboxMsg = null
         toolboxMsgErr = false
         decodedOpenPath = null
+        entryPreview = null
         toolboxBusy = false
         inspectLoading = true
         modal = "toolbox"
@@ -500,6 +505,49 @@ fun OutputsScreen() {
             } catch (e: Exception) {
                 toolboxMsg = "✘ " + (e.message ?: t("解码失败", "Decode failed"))
                 toolboxMsgErr = true
+            } finally {
+                toolboxBusy = false
+            }
+        }
+    }
+
+    fun openEntry(entry: String) {
+        val f = toolboxFile ?: return
+        if (toolboxBusy || entry.isBlank()) return
+        toolboxBusy = true
+        toolboxMsg = null
+        toolboxMsgErr = false
+        scope.launch {
+            try {
+                val body = JSONObject().put("name", f.name).put("entry", entry)
+                val r = Api.post("/api/outputs/entry-view", body).requireOk()
+                val kind = r.str("kind")
+                val path = r.str("openFile")
+                if (kind == "text") {
+                    entryPreview = EntryTextPreview(
+                        entry = entry,
+                        text = r.str("text"),
+                        lineCount = r.optInt("lineCount", 0),
+                        truncated = r.optBoolean("truncated", false),
+                        totalBytes = r.optLong("totalBytes", 0L),
+                    )
+                    toolboxMsg = t("已预览 $entry", "Previewing $entry")
+                    toolboxMsgErr = false
+                } else if (path.isNotBlank()) {
+                    val msg = Native.get()?.openFile(path) ?: t("当前环境不支持打开", "Not supported here")
+                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                    toolboxMsg = msg
+                    toolboxMsgErr = msg.startsWith("✘")
+                } else {
+                    throw IllegalStateException(t("服务端返回的预览数据不完整", "Incomplete preview response"))
+                }
+            } catch (c: kotlinx.coroutines.CancellationException) {
+                throw c
+            } catch (e: Exception) {
+                val msg = "✘ " + (e.message ?: t("打开失败", "Open failed"))
+                toolboxMsg = msg
+                toolboxMsgErr = true
+                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
             } finally {
                 toolboxBusy = false
             }
@@ -1045,6 +1093,8 @@ fun OutputsScreen() {
                     modal = null
                     toolboxMsg = null
                     storageMsg = null
+                    decodedOpenPath = null
+                    entryPreview = null
                 }
             },
             sheetState = sheetState,
@@ -1072,6 +1122,9 @@ fun OutputsScreen() {
                         onExtractEntry = { entry -> extractCurrent("", entry) },
                         onExtractZipEntry = { entry -> extractCurrent("zip-entry", entry) },
                         onDecode = { entry -> decodeCurrent(entry) },
+                        entryPreview = entryPreview,
+                        onOpenEntry = { entry -> openEntry(entry) },
+                        onCloseEntryPreview = { entryPreview = null },
                         canOpenDecoded = decodedOpenPath != null,
                         onOpenDecoded = {
                             decodedOpenPath?.let { path ->
@@ -1081,7 +1134,7 @@ fun OutputsScreen() {
                         },
                         onReplaceEntry = { entry -> pickReplacement(entry) },
                         onUnpack = { unpackCurrent() },
-                        onClose = { modal = null; toolboxMsg = null; decodedOpenPath = null },
+                        onClose = { modal = null; toolboxMsg = null; decodedOpenPath = null; entryPreview = null },
                     )
                 }
             }
@@ -1307,6 +1360,15 @@ private data class ToolboxEntry(
     val media: String,
     val replaceable: Boolean,
     val decode: Boolean = false,
+    val view: String = "",
+)
+
+private data class EntryTextPreview(
+    val entry: String,
+    val text: String,
+    val lineCount: Int,
+    val truncated: Boolean,
+    val totalBytes: Long = 0L,
 )
 
 private data class ToolboxTreeNode(
@@ -1451,6 +1513,9 @@ private fun ToolboxSheet(
     onExtractEntry: (String) -> Unit,
     onExtractZipEntry: (String) -> Unit,
     onDecode: (String) -> Unit,
+    entryPreview: EntryTextPreview?,
+    onOpenEntry: (String) -> Unit,
+    onCloseEntryPreview: () -> Unit,
     canOpenDecoded: Boolean,
     onOpenDecoded: () -> Unit,
     onReplaceEntry: (String) -> Unit,
@@ -1538,6 +1603,7 @@ private fun ToolboxSheet(
                 media = e.str("media"),
                 replaceable = e.optBoolean("replaceable", false),
                 decode = e.optBoolean("decode", false),
+                view = e.str("view"),
             )
         }.filter { it.path.isNotEmpty() }
         val entriesTruncated = ins.optBoolean("entriesTruncated", false)
@@ -1762,7 +1828,17 @@ private fun ToolboxSheet(
         }
 
         if (treeOpen) {
-            ToolboxTreeDialog(file.name, entries, entriesTruncated) { treeOpen = false }
+            ToolboxTreeDialog(
+                fileName = file.name,
+                entries = entries,
+                entriesTruncated = entriesTruncated,
+                busy = busy,
+                onOpenEntry = onOpenEntry,
+                onDismiss = { treeOpen = false },
+            )
+            entryPreview?.let { preview ->
+                EntryPreviewDialog(preview, onDismiss = onCloseEntryPreview)
+            }
         }
         if (decodeOpen) {
             ToolboxDecodeDialog(
@@ -1875,6 +1951,8 @@ private fun ToolboxTreeDialog(
     fileName: String,
     entries: List<ToolboxEntry>,
     entriesTruncated: Boolean,
+    busy: Boolean,
+    onOpenEntry: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val tree = remember(entries) { buildToolboxTree(entries) }
@@ -1982,16 +2060,21 @@ private fun ToolboxTreeDialog(
                         }
                         items(rows) { (node, depth) ->
                             val isDir = node.entry == null
+                            val entry = node.entry
+                            val canOpen = entry != null && entry.view.isNotEmpty()
                             val indent = (depth * 16).coerceAtMost(96).dp
+                            val rowClick = when {
+                                isDir -> Modifier.clickable {
+                                    expanded = if (expanded.contains(node.path)) expanded - node.path else expanded + node.path
+                                }
+                                canOpen -> Modifier.clickable(enabled = !busy) { onOpenEntry(entry!!.path) }
+                                else -> Modifier
+                            }
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .padding(start = indent)
-                                    .then(
-                                        if (isDir) Modifier.clickable {
-                                            expanded = if (expanded.contains(node.path)) expanded - node.path else expanded + node.path
-                                        } else Modifier
-                                    )
+                                    .then(rowClick)
                                     .padding(horizontal = 10.dp, vertical = 8.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
@@ -2006,7 +2089,7 @@ private fun ToolboxTreeDialog(
                                     Spacer(Modifier.width(6.dp))
                                     Text(t("${node.children.size} 项", "${node.children.size} items"), color = Glass.InkFaint, fontSize = 10.5.sp)
                                 } else {
-                                    val e = node.entry!!
+                                    val e = entry!!
                                     Column(Modifier.weight(1f)) {
                                         Text(
                                             node.name, color = Glass.Ink, fontSize = 12.5.sp,
@@ -2018,11 +2101,74 @@ private fun ToolboxTreeDialog(
                                             color = Glass.InkFaint, fontSize = 10.5.sp,
                                         )
                                     }
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(
+                                        if (canOpen) t("打开", "Open") else t("不可预览", "No preview"),
+                                        color = if (canOpen && !busy) Glass.Blue else Glass.InkFaint,
+                                        fontSize = if (canOpen) 11.5.sp else 10.5.sp,
+                                        fontWeight = if (canOpen) FontWeight.SemiBold else FontWeight.Normal,
+                                    )
                                 }
                             }
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+/** 文本/代码文件预览：等宽字体展示服务端截取的前 100 行，支持选中复制与双向滚动 */
+@Composable
+private fun EntryPreviewDialog(preview: EntryTextPreview, onDismiss: () -> Unit) {
+    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        BoxWithConstraints(
+            Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 16.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            val textMax = (maxHeight - 250.dp).coerceIn(160.dp, 520.dp)
+            GlassPanel(
+                modifier = Modifier.widthIn(max = 720.dp).fillMaxWidth(),
+                shape = RoundedCornerShape(26.dp),
+                padding = PaddingValues(16.dp),
+                elevated = true,
+            ) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
+                    Column(Modifier.weight(1f)) {
+                        Text(t("文件预览", "File preview"), color = Glass.Ink, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                        Spacer(Modifier.height(2.dp))
+                        Text(preview.entry, color = Glass.InkDim, fontSize = 11.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    GlassButton(t("关闭", "Close"), compact = true, onClick = onDismiss)
+                }
+                Spacer(Modifier.height(8.dp))
+                val meta = buildList {
+                    add(t("${preview.lineCount} 行", "${preview.lineCount} lines"))
+                    if (preview.truncated) add(t("仅预览前 ${preview.lineCount} 行", "First ${preview.lineCount} lines only"))
+                    if (preview.totalBytes > 0) add(formatSizeText(preview.totalBytes))
+                }.joinToString(" · ")
+                Text(meta, color = Glass.InkFaint, fontSize = 11.sp)
+                Spacer(Modifier.height(8.dp))
+                Box(
+                    Modifier.fillMaxWidth().heightIn(max = textMax).clip(RoundedCornerShape(16.dp))
+                        .background(Glass.field).border(1.dp, Glass.stroke, RoundedCornerShape(16.dp))
+                        .verticalScroll(rememberScrollState()).horizontalScroll(rememberScrollState())
+                        .padding(12.dp),
+                ) {
+                    SelectionContainer {
+                        Text(
+                            text = preview.text.ifEmpty { t("（空文件）", "(empty file)") },
+                            color = Glass.Ink,
+                            fontSize = 11.5.sp,
+                            lineHeight = 17.sp,
+                            fontFamily = FontFamily.Monospace,
+                            softWrap = false,
+                        )
+                    }
+                }
+                Spacer(Modifier.height(12.dp))
+                GlassButton(t("关闭", "Close"), modifier = Modifier.fillMaxWidth(), onClick = onDismiss)
             }
         }
     }
