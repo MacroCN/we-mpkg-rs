@@ -12250,6 +12250,12 @@ test('阶段0安全基线：明文流量仅放行本机回环，依赖门禁、S
   assert.ok(settings.includes('/api/version') && settings.includes('本地运行时'), '设置页要展示本机运行时版本');
   const diag = read('android/app/src/main/java/com/wempkg/app/DiagExport.kt');
   assert.ok(diag.includes('runtime.json') && diag.includes('/api/version'), '诊断包要带 runtime.json');
+  assert.ok(diag.includes('DIAG_MAX_AGE_MS') && diag.includes('DIAG_TOTAL_BYTES') && diag.includes('fun prune('),
+    '诊断包要有按天过期与总量上限清理');
+  assert.ok(read('android/app/src/main/java/com/wempkg/app/MainActivity.java').includes('DiagExport.INSTANCE.prune'),
+    '应用启动时要顺手清理过期诊断包');
+  assert.ok(auditWf.includes('node tools/osv-android.js'), '定时巡检要包含 Android Maven 的 OSV 漏洞扫描');
+  assert.ok(read('tools/osv-android.js').includes('api.osv.dev/v1/querybatch'), 'Android 依赖要提交 OSV API 查询');
   assert.ok(!read('README.md').includes('切换网络/设备 IP 变化后需重新扫码配对'), 'README 不能再写 IP 变化必须重新配对');
   assert.ok(!read('RELEASING.md').includes('AGP 8.13 还不兼容 Gradle 9'), 'RELEASING 不能保留旧构建栈描述');
 });

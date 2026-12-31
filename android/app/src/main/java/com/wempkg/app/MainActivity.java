@@ -405,6 +405,8 @@ public class MainActivity extends ComponentActivity {
 
     private void startLocal() {
         BootTrace.mark("startLocal 开始（本地模式）");
+        // 诊断包存 cacheDir/diag：启动时顺手清掉过期/超量旧包，避免长期不导出时越积越大
+        try { DiagExport.INSTANCE.prune(getApplicationContext()); } catch (Throwable ignored) { }
         // 服务已经在跑就不要再起一次：libnode 只能 Start 一遍，重复调用会让进程直接退出
         int existing = pingLocal(1000);
         if (existing == PING_OK) {

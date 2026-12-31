@@ -94,6 +94,9 @@ module.exports = async function runNearShareTests(ctx) {
       // 待接收端（例如车机）开启配对服务并展示配对二维码
       const st0 = await ns.startStation({ deviceName: '车机测试', host: hosts[0].address, port: 0 });
       assert.strictEqual(st0.active, true);
+      const stationSrv = ns.__getStationForTest().server;
+      assert.strictEqual(stationSrv.maxConnections, 16, '配对服务必须限制最大并发连接数');
+      assert.ok(stationSrv.headersTimeout > 0 && stationSrv.requestTimeout > 0, '配对服务必须设置收头/整请求超时');
       assert.ok(st0.station.qr.startsWith('wempkg-pair://v1?'));
       assert.strictEqual(st0.station.deviceName, '车机测试');
       assert.strictEqual(ns.activeActivity().station, true);

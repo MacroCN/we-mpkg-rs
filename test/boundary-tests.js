@@ -237,6 +237,14 @@ function sha(seed) {
     }
   });
 
+  await test('附近分享：冷启动仅在已有配对设备时才自动常驻配对服务', async () => {
+    const { __hasPairedNearDevicesForTest: shouldAuto } = require('../src/server');
+    assert.strictEqual(shouldAuto({ listPaired: () => [] }), false, '从未配对时不应自动常驻');
+    assert.strictEqual(shouldAuto({ listPaired: () => [{ id: 'd1' }] }), true, '有已配对设备时应自动常驻');
+    assert.strictEqual(shouldAuto({ listPaired: () => { throw new Error('坏数据'); } }), false, '读取配对列表失败时按不常驻处理');
+    assert.strictEqual(shouldAuto(null), false);
+  });
+
   console.log(`\n边界结果: ${passed} 通过 / ${failed} 失败`);
   if (failed) {
     for (const f of failures) console.error(`\n失败: ${f.name}\n${f.error.stack}`);

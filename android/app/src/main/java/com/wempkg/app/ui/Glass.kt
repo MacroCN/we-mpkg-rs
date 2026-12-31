@@ -726,6 +726,86 @@ private fun GlassNavShell(
     ) {}
 }
 
+/**
+ * 宽屏横屏侧边导航：与底栏同一套玻璃外壳配色，纵向排列 5 个栏目。
+ * 用于平板/展开折叠屏/车机等宽而矮的窗口，避免底部悬浮栏挡住列表底部和批量操作条。
+ */
+@Composable
+fun GlassSideNav(
+    selected: Int,
+    onSelect: (Int) -> Unit,
+    items: List<Pair<String, String>>,
+    modifier: Modifier = Modifier,
+    backdrop: Backdrop? = null,
+) {
+    if (items.isEmpty()) return
+    val density = LocalDensity.current
+    val navFx = Glass.config.navBar
+    val navBlurPx = if (navFx.blurEnabled) navFx.blurRadiusPx else 0f
+    val navRefract = if (navFx.refractEnabled) with(density) { navFx.refractShiftDp.dp.toPx() } else 0f
+    LiquidGlass(
+        modifier = modifier,
+        radius = 30.dp,
+        backdrop = backdrop,
+        blurPx = navBlurPx,
+        shadowDp = navFx.shadowRadiusDp.dp,
+        shadowLayers = navFx.shadowLayers,
+        depth = navFx.shadowDepth,
+        tint = if (Glass.solid) SolidColor(Glass.NavFill) else null,
+        surface = {
+            drawRect(Glass.NavShellSurface)
+            drawRect(Glass.NavShellScrim)
+        },
+        fallbackSurface = {
+            drawRect(Glass.NavShellFallback)
+            drawRect(Glass.NavShellScrim)
+        },
+        rimLayers = navFx.rimLayers,
+        rimAlpha = navFx.rimAlpha,
+        rimWidthDp = navFx.rimWidthDp,
+        rimWidthScale = navFx.rimWidthScale,
+        depthWidthScale = navFx.depthWidthScale,
+        tintLayers = navFx.tintLayers,
+        refract = navRefract,
+        chroma = if (navFx.refractEnabled) navFx.chroma else 0f,
+        refractBand = navFx.refractBandDp.dp,
+    ) {
+        Column(
+            Modifier.fillMaxWidth().padding(horizontal = 5.dp, vertical = 8.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            items.forEachIndexed { index, (_, label) ->
+                val active = index == selected
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(20.dp))
+                        .background(if (active) Glass.NavPill else Color.Transparent)
+                        .clickable { onSelect(index) }
+                        .padding(vertical = 7.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    NavGlyph(
+                        kind = index,
+                        tint = if (active) Glass.NavIconActive else Glass.NavIconInactive,
+                        modifier = Modifier.size(21.dp),
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        label,
+                        fontSize = 8.5.sp,
+                        maxLines = 1,
+                        softWrap = false,
+                        color = if (active) Glass.NavTextActive else Glass.NavTextInactive,
+                        fontWeight = if (active) FontWeight.Bold else FontWeight.SemiBold,
+                    )
+                }
+            }
+        }
+    }
+}
+
 /** 底部导航：悬浮玻璃胶囊 + 随选中项滑动的药丸 + 按下/拖动的“水滴跟手”反馈（参考 IT 之家） */
 @Composable
 fun GlassNavBar(
