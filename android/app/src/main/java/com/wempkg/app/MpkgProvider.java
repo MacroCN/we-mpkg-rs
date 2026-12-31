@@ -81,7 +81,7 @@ public class MpkgProvider extends ContentProvider {
         if (lowerName.endsWith(".zip") || lowerName.endsWith(".mpkg") || lowerName.endsWith(".txt")) return true;
         if (SUBSCRIPTION_JSON.matcher(lowerName).matches()) return true;
         // 工具箱解码出的图片/视频/音频：只通过一次性 URI 授权给系统查看器，provider 本身不导出
-        return lowerName.matches(".*\\.(png|jpg|jpeg|gif|webp|bmp|mp4|m4v|webm|mkv|mov|mp3|wav|ogg|flac|aac|m4a|opus)$");
+        return lowerName.matches(".*\\.(png|jpg|jpeg|gif|webp|bmp|mp4|m4v|webm|mkv|mov|avi|wmv|mp3|wav|ogg|flac|aac|m4a|opus)$");
     }
 
     public static String mimeOf(String name) {
@@ -99,6 +99,8 @@ public class MpkgProvider extends ContentProvider {
         if (n.endsWith(".webm")) return "video/webm";
         if (n.endsWith(".mkv")) return "video/x-matroska";
         if (n.endsWith(".mov")) return "video/quicktime";
+        if (n.endsWith(".avi")) return "video/x-msvideo";
+        if (n.endsWith(".wmv")) return "video/x-ms-wmv";
         if (n.endsWith(".mp3")) return "audio/mpeg";
         if (n.endsWith(".wav")) return "audio/wav";
         if (n.endsWith(".ogg")) return "audio/ogg";
