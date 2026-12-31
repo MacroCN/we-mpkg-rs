@@ -474,11 +474,6 @@ fun JobsScreen() {
                                     onLongPress = { enterSelect(job.id) },
                                 )
                             }
-                            if (downloadJobs.isEmpty() && hasNear) {
-                                item(key = "queue-download-empty", span = { GridItemSpan(maxLineSpan) }) {
-                                    Text(t("暂无下载任务", "No download jobs"), color = Glass.InkFaint, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 4.dp))
-                                }
-                            }
                             item(key = "queue-convert", span = { GridItemSpan(maxLineSpan) }) {
                                 QueueHeader(
                                     t("转换队列", "Conversion queue"),
@@ -496,11 +491,6 @@ fun JobsScreen() {
                                     onToggleSelect = { toggleJob(job.id) },
                                     onLongPress = { enterSelect(job.id) },
                                 )
-                            }
-                            if (convertJobs.isEmpty()) {
-                                item(key = "queue-convert-empty", span = { GridItemSpan(maxLineSpan) }) {
-                                    Text(t("暂无转换任务", "No conversion jobs"), color = Glass.InkFaint, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 4.dp))
-                                }
                             }
                         }
                     }
