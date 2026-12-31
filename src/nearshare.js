@@ -52,6 +52,11 @@ function sleep(ms) {
 
 // ---------------- 配对协议常量与状态 ----------------
 const STATION_PORT = 47823;
+// 配对服务只服务已配对设备与配对弹窗的少量并发请求，不面向公网：
+// 同时连接、慢请求都有上限，避免局域网内恶意客户端拖垮 Node 事件循环。
+const STATION_MAX_CONNECTIONS = 16;
+const STATION_HEADERS_TIMEOUT_MS = 10000;
+const STATION_REQUEST_TIMEOUT_MS = 20000;
 
 /** 当前接收任务仍可能续传的断点文件名（含失败待重试），清理孤儿残留时必须保留。 */
 function activePartNames() {
@@ -588,16 +593,24 @@ function preferredListenHost(peerHost, fallback, interfaces) {
 
 // ---------------- 配对服务（待接收端）与发送到已配对设备 ----------------
 
-function readReqJson(req, maxBytes) {
+function readReqJson(req, maxBytes, timeoutMs = 10000) {
   return new Promise((resolve, reject) => {
     let settled = false;
     let size = 0;
     const chunks = [];
+    let timer = null;
     const done = (fn, val) => {
       if (settled) return;
       settled = true;
+      if (timer) { clearTimeout(timer); timer = null; }
       fn(val);
     };
+    // 请求体读取超时：TLS 已建连但迟迟不发完 body 的慢速/恶意客户端不能无限占着连接。
+    timer = setTimeout(() => {
+      done(reject, httpError(408, '请求读取超时'));
+      try { req.destroy(); } catch { /* ignore */ }
+    }, Math.max(100, Number(timeoutMs) || 10000));
+    if (timer.unref) timer.unref();
     req.on('data', (chunk) => {
       if (settled) return;
       const b = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
@@ -854,11 +867,19 @@ async function startStation(opts) {
     discovery: null,
     discoveryPort: 0,
   };
-  const makeServer = () => https.createServer({
-    key: identity.keyPem,
-    cert: identity.certPem,
-    minVersion: 'TLSv1.2',
-  }, (req, res) => handleStationRequest(state, req, res));
+  const makeServer = () => {
+    const srv = https.createServer({
+      key: identity.keyPem,
+      cert: identity.certPem,
+      minVersion: 'TLSv1.2',
+    }, (req, res) => handleStationRequest(state, req, res));
+    // 低成本防滥用：限制同时打开的连接数，收头发包/请求体/整请求超时，避免慢连接堆积。
+    srv.maxConnections = STATION_MAX_CONNECTIONS;
+    srv.headersTimeout = STATION_HEADERS_TIMEOUT_MS;
+    srv.requestTimeout = STATION_REQUEST_TIMEOUT_MS;
+    srv.keepAliveTimeout = 5000;
+    return srv;
+  };
   const listenOnce = (srv, p) => new Promise((resolve, reject) => {
     const onErr = (e) => { srv.removeListener('listening', onOk); reject(e); };
     const onOk = () => { srv.removeListener('error', onErr); resolve(); };

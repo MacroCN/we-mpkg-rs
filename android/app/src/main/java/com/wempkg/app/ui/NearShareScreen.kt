@@ -53,6 +53,7 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -101,14 +102,25 @@ fun NearSharePopup(mode: String, sendNames: List<String>, onClose: () -> Unit) {
                 .background(if (Glass.dark) Color(0x99000000) else Color(0x66000000))
                 .pointerInput(mode) { detectTapGestures { onClose() } },
         )
+        val foldInfo = LocalFoldInfo.current
+        val windowWidthDp = LocalConfiguration.current.screenWidthDp.toFloat()
+        val foldPane = foldInfo.hasVerticalHinge &&
+            windowWidthDp >= UiLayoutPolicy.NAV_FOLD_GUTTER_MIN_WIDTH_DP
         BoxWithConstraints(
             Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing),
-            contentAlignment = Alignment.Center,
+            contentAlignment = if (foldPane) Alignment.CenterStart else Alignment.Center,
         ) {
-            val cardW = minOf(maxWidth * 0.94f, 560.dp)
+            val cardW = UiLayoutPolicy.overlayCardWidthDp(
+                maxWidth.value,
+                560f,
+                0.94f,
+                foldInfo.hasVerticalHinge,
+                foldInfo.hingeWidthDp,
+            ).dp
             val cardH = minOf(maxHeight * 0.88f, 820.dp)
             Box(
                 Modifier
+                    .padding(start = if (foldPane) 16.dp else 0.dp)
                     .width(cardW)
                     .height(cardH)
                     .graphicsLayer {

@@ -465,11 +465,21 @@ fun GlassApp(baseUrl: String) {
     val splashOn = !((ready || bootFailed != null) && minElapsed)
     val splashAlpha by animateFloatAsState(if (splashOn) 1f else 0f, tween(420), label = "splash")
     val foldInfo = rememberFoldInfo()
+    val windowWidthDp = androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp.toFloat()
+    val windowHeightDp = androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp.toFloat()
+    val useSideNav = UiLayoutPolicy.useSideRail(windowWidthDp, windowHeightDp)
 
     GlassTheme {
         CompositionLocalProvider(LocalFoldInfo provides foldInfo) {
         // 四个页面放进横向 Pager：左右滑动切换（对齐 IT 之家的 ViewPager2 行为）
         val pager = rememberPagerState(pageCount = { 5 })
+        val navItems = listOf(
+            "◈" to t("工坊", "Workshop"),
+            "★" to t("订阅", "Subs"),
+            "▤" to t("任务", "Jobs"),
+            "▦" to t("成品", "Outputs"),
+            "◍" to t("设置", "Settings"),
+        )
         // 底栏 / 悬浮搜索栏是否需要背景 Backdrop：两者都关闭模糊/折射（省电模板）或 Miuix 档时，
         // 整屏录屏没有任何消费方，直接画内容，省掉每帧一次全屏离屏录制。
         val contentBackdropNeeded = !Glass.solid &&
@@ -517,7 +527,12 @@ fun GlassApp(baseUrl: String) {
                 GlassBackdrop()
                 // 底栏用 overlay，不参与布局：显示/隐藏不再改变内容区高度，
                 // 否则「弹出→内容变矮→滚动位置突变→误判方向→再弹」会自己抖起来
-                Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .windowInsetsPadding(WindowInsets.safeDrawing)
+                        .padding(start = if (useSideNav) UiLayoutPolicy.SIDE_RAIL_CONTENT_INSET_DP.dp else 0.dp),
+                ) {
                     HorizontalPager(
                         state = pager,
                         modifier = Modifier.fillMaxSize(),
@@ -562,7 +577,12 @@ fun GlassApp(baseUrl: String) {
             }
             if (ready) {
                 // 底栏 / 详情浮层都画在玻璃源之上，否则玻璃会把自己的影子又模糊一遍
-                Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .windowInsetsPadding(WindowInsets.safeDrawing)
+                        .padding(start = if (useSideNav) UiLayoutPolicy.SIDE_RAIL_CONTENT_INSET_DP.dp else 0.dp),
+                ) {
                     // 工坊的搜索 / 筛选：独立一层悬浮在页面之上（画在玻璃源之上，折射的是整页内容而不是自己）
                     AnimatedVisibility(
                         visible = pager.currentPage == 0 && GlassBridge.topBarVisible &&
@@ -587,40 +607,61 @@ fun GlassApp(baseUrl: String) {
                                 .padding(
                                     start = 16.dp,
                                     end = 16.dp,
-                                    bottom = if (GlassBridge.navVisible) 92.dp else 14.dp,
+                                    bottom = if (!useSideNav && GlassBridge.navVisible) 92.dp else 14.dp,
                                 ),
                             contentAlignment = Alignment.BottomCenter,
                         ) {
                             BatchActionBar(batchBar.count) { batchBar.actions(this) }
                         }
                     }
-                    AnimatedVisibility(
-                        visible = splashAlpha < 0.02f && GlassBridge.navVisible,
-                        modifier = Modifier.align(Alignment.BottomCenter),
-                        enter = fadeIn() + slideInVertically { it / 2 },
-                        exit = fadeOut() + slideOutVertically { it / 2 },
-                    ) {
-                        GlassNavBar(
-                            modifier = Modifier.widthIn(max = UiLayoutPolicy.NAV_MAX_WIDTH_DP.dp),
-                            onDoubleTap = { if (it == pager.currentPage) GlassBridge.scrollTopTick++ },
-                            selected = pager.currentPage,
-                            progress = pager.currentPage + pager.currentPageOffsetFraction,
-                            centerGap = if (foldInfo.hasVerticalHinge) foldInfo.gutterDp.dp else 0.dp,
-                            onSelect = { target ->
-                                GlassBridge.navVisible = true
-                                pageScope.launch { pager.animateScrollToPage(target) }
-                            },
-                            backdrop = contentBackdrop,
-                            items = listOf(
-                                "◈" to t("工坊", "Workshop"),
-                                "★" to t("订阅", "Subs"),
-                                "▤" to t("任务", "Jobs"),
-                                "▦" to t("成品", "Outputs"),
-                                "◍" to t("设置", "Settings"),
-                            ),
-                        )
+                    if (!useSideNav) {
+                        AnimatedVisibility(
+                            visible = splashAlpha < 0.02f && GlassBridge.navVisible,
+                            modifier = Modifier.align(Alignment.BottomCenter),
+                            enter = fadeIn() + slideInVertically { it / 2 },
+                            exit = fadeOut() + slideOutVertically { it / 2 },
+                        ) {
+                            GlassNavBar(
+                                modifier = Modifier.widthIn(max = UiLayoutPolicy.NAV_MAX_WIDTH_DP.dp),
+                                onDoubleTap = { if (it == pager.currentPage) GlassBridge.scrollTopTick++ },
+                                selected = pager.currentPage,
+                                progress = pager.currentPage + pager.currentPageOffsetFraction,
+                                centerGap = UiLayoutPolicy.navCenterGapDp(
+                                    windowWidthDp,
+                                    foldInfo.hasVerticalHinge,
+                                    foldInfo.hingeWidthDp,
+                                ).dp,
+                                onSelect = { target ->
+                                    GlassBridge.navVisible = true
+                                    pageScope.launch { pager.animateScrollToPage(target) }
+                                },
+                                backdrop = contentBackdrop,
+                                items = navItems,
+                            )
+                        }
                     }
                 }
+            }
+            // 宽屏横屏：左侧竖向导航替代底部悬浮栏，内容区自动让出左侧栏宽度
+            if (ready && useSideNav) {
+                GlassSideNav(
+                    modifier = Modifier
+                        .align(Alignment.CenterStart)
+                        .windowInsetsPadding(WindowInsets.safeDrawing)
+                        .padding(start = 8.dp)
+                        .width(UiLayoutPolicy.SIDE_RAIL_WIDTH_DP.dp),
+                    selected = pager.currentPage,
+                    onSelect = { target ->
+                        GlassBridge.navVisible = true
+                        if (target == pager.currentPage) {
+                            GlassBridge.scrollTopTick++
+                        } else {
+                            pageScope.launch { pager.animateScrollToPage(target) }
+                        }
+                    },
+                    items = navItems,
+                    backdrop = contentBackdrop,
+                )
             }
             // 详情页：浮动弹层。以前整屏铺开，平板上像是一整块空白面板；
             // 现在收成居中的卡片（手机上留边、平板封顶宽度），点遮罩或「关闭」退出。
@@ -638,15 +679,25 @@ fun GlassApp(baseUrl: String) {
                             .background(if (Glass.dark) Color(0x99000000) else Color(0x66000000))
                             .pointerInput(item.id) { detectTapGestures { GlassBridge.detailItem = null } },
                     )
+                    val foldPane = foldInfo.hasVerticalHinge &&
+                        windowWidthDp >= UiLayoutPolicy.NAV_FOLD_GUTTER_MIN_WIDTH_DP
                     BoxWithConstraints(
                         Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing),
-                        contentAlignment = Alignment.Center,
+                        contentAlignment = if (foldPane) Alignment.CenterStart else Alignment.Center,
                     ) {
-                        // 宽度：手机上左右各留 4%，平板封顶 660dp；高度不超过可视区九成
-                        val cardW = minOf(maxWidth * 0.92f, 660.dp)
+                        // 宽度：手机上左右各留 4%，平板封顶 660dp；宽屏竖向折痕时收进左侧单屏；
+                        // 高度不超过可视区九成
+                        val cardW = UiLayoutPolicy.overlayCardWidthDp(
+                            maxWidth.value,
+                            660f,
+                            0.92f,
+                            foldInfo.hasVerticalHinge,
+                            foldInfo.hingeWidthDp,
+                        ).dp
                         val cardH = minOf(maxHeight * 0.90f, 900.dp)
                         Box(
                             Modifier
+                                .padding(start = if (foldPane) 16.dp else 0.dp)
                                 .width(cardW)
                                 .height(cardH)
                                 .graphicsLayer {

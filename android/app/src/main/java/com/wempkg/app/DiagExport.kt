@@ -23,6 +23,8 @@ object DiagExport {
     private const val MAX_FILE_BYTES = 2 * 1024 * 1024
     private const val MAX_TOTAL_BYTES = 12L * 1024 * 1024
     private const val KEEP_ZIPS = 3
+    private const val DIAG_MAX_AGE_MS = 7L * 24 * 60 * 60 * 1000
+    private const val DIAG_TOTAL_BYTES = 24L * 1024 * 1024
 
     /**
      * 诊断包文件名带毫秒；本对象在进程内串行构建（@Synchronized），
@@ -32,14 +34,38 @@ object DiagExport {
 
     fun dir(ctx: Context): File = File(ctx.cacheDir, "diag").apply { mkdirs() }
 
+    /**
+     * 诊断包生命周期：超过 7 天自动过期，同时限制份数与总字节数。
+     * 只处理自己生成的 diag-*.zip，不影响 cache 目录里的其它文件；单个文件删除失败不影响其余清理。
+     */
+    @Synchronized
+    @JvmOverloads
+    fun prune(ctx: Context, keep: Int = KEEP_ZIPS) {
+        val dir = dir(ctx)
+        val maxKeep = keep.coerceAtLeast(1)
+        val now = System.currentTimeMillis()
+        var kept = 0
+        var keptBytes = 0L
+        dir.listFiles { f -> f.isFile && f.name.startsWith("diag-") && f.name.endsWith(".zip") }
+            ?.sortedByDescending { it.lastModified() }
+            ?.forEach { f ->
+                val expired = now - f.lastModified() > DIAG_MAX_AGE_MS
+                val overCount = kept >= maxKeep
+                val overBytes = keptBytes + f.length() > DIAG_TOTAL_BYTES
+                if (expired || overCount || overBytes) {
+                    runCatching { f.delete() }
+                } else {
+                    kept++
+                    keptBytes += f.length()
+                }
+            }
+    }
+
     @Synchronized
     fun build(ctx: Context): File {
         val dir = dir(ctx)
-        // 旧包只留最近几个，避免 cache 越来越大
-        dir.listFiles { f -> f.name.startsWith("diag-") && f.name.endsWith(".zip") }
-            ?.sortedByDescending { it.lastModified() }
-            ?.drop(KEEP_ZIPS - 1)
-            ?.forEach { it.delete() }
+        // 旧包只留最近几个（生成中的新包还要占 1 个名额），并按天过期/总量封顶
+        prune(ctx, KEEP_ZIPS - 1)
 
         val baseName = "diag-" + stampName()
         var out = File(dir, "$baseName.zip")

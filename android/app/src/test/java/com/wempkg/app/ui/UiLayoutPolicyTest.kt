@@ -34,6 +34,31 @@ class UiLayoutPolicyTest {
         assertEquals(26f, UiLayoutPolicy.gridGapDp(26f, true, 26f), 0.001f)
     }
 
+    @Test fun navCenterGapOnlyOnWideVerticalFold() {
+        assertEquals(0f, UiLayoutPolicy.navCenterGapDp(445f, hasVerticalFold = true, hingeWidthDp = 0f), 0.001f)
+        assertEquals(0f, UiLayoutPolicy.navCenterGapDp(599f, hasVerticalFold = true, hingeWidthDp = 0f), 0.001f)
+        assertEquals(24f, UiLayoutPolicy.navCenterGapDp(600f, hasVerticalFold = true, hingeWidthDp = 0f), 0.001f)
+        assertEquals(24f, UiLayoutPolicy.navCenterGapDp(900f, hasVerticalFold = true, hingeWidthDp = 0f), 0.001f)
+        assertEquals(32f, UiLayoutPolicy.navCenterGapDp(900f, hasVerticalFold = true, hingeWidthDp = 32f), 0.001f)
+        assertEquals(0f, UiLayoutPolicy.navCenterGapDp(900f, hasVerticalFold = false, hingeWidthDp = 32f), 0.001f)
+    }
+
+    @Test fun overlayCardShrinksIntoPaneOnlyOnWideVerticalFold() {
+        assertEquals(409.4f, UiLayoutPolicy.overlayCardWidthDp(445f, 660f, 0.92f, true, 0f), 0.001f)
+        assertEquals(660f, UiLayoutPolicy.overlayCardWidthDp(900f, 660f, 0.92f, false, 0f), 0.001f)
+        assertEquals(422f, UiLayoutPolicy.overlayCardWidthDp(900f, 660f, 0.92f, true, 0f), 0.001f)
+        assertEquals(418f, UiLayoutPolicy.overlayCardWidthDp(900f, 660f, 0.92f, true, 32f), 0.001f)
+        assertEquals(272f, UiLayoutPolicy.overlayCardWidthDp(600f, 660f, 0.94f, true, 0f), 0.001f)
+    }
+
+    @Test fun sideRailOnlyOnWideLandscapeWindows() {
+        assertFalse(UiLayoutPolicy.useSideRail(900f, 900f))
+        assertFalse(UiLayoutPolicy.useSideRail(800f, 360f))
+        assertFalse(UiLayoutPolicy.useSideRail(900f, 950f))
+        assertTrue(UiLayoutPolicy.useSideRail(900f, 557f))
+        assertTrue(UiLayoutPolicy.useSideRail(1280f, 800f))
+    }
+
     @Test fun compactHeightCoversFoldLandscapeAndShortPhones() {
         assertTrue(UiLayoutPolicy.isCompactHeight(557f))
         assertTrue(UiLayoutPolicy.isCompactHeight(637f))

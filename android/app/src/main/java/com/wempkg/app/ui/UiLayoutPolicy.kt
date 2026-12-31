@@ -14,6 +14,10 @@ internal object UiLayoutPolicy {
     const val MAX_FOLD_GUTTER_DP = 48f
 
     const val NAV_MAX_WIDTH_DP = 560f
+    const val NAV_FOLD_GUTTER_MIN_WIDTH_DP = 600f
+    const val SIDE_RAIL_MIN_WIDTH_DP = 840f
+    const val SIDE_RAIL_WIDTH_DP = 64f
+    const val SIDE_RAIL_CONTENT_INSET_DP = 76f
     const val FLOAT_BAR_MAX_WIDTH_DP = 840f
     const val SHEET_MAX_WIDTH_DP = 640f
 
@@ -32,6 +36,10 @@ internal object UiLayoutPolicy {
     fun settingsColumns(widthDp: Float): Int =
         if (widthDp >= TWO_COL_MIN_WIDTH_DP) 2 else 1
 
+    /** 宽而矮的横屏窗口（平板横屏/展开折叠屏/车机）改用左侧竖向导航，给内容区腾出完整高度。 */
+    fun useSideRail(widthDp: Float, heightDp: Float): Boolean =
+        widthDp >= SIDE_RAIL_MIN_WIDTH_DP && widthDp > heightDp
+
     /** 折痕中缝宽度：系统没给铰链宽度（连续折痕 bounds=0）时也保留最小 24dp。 */
     fun foldGutterDp(hingeWidthDp: Float): Float =
         hingeWidthDp.coerceIn(MIN_FOLD_GUTTER_DP, MAX_FOLD_GUTTER_DP)
@@ -39,4 +47,28 @@ internal object UiLayoutPolicy {
     /** 列表横向间距：竖向折痕时把间距撑到折痕中缝宽度，保证双列的缝隙正对折痕。 */
     fun gridGapDp(baseDp: Float, hasVerticalFold: Boolean, hingeWidthDp: Float): Float =
         if (hasVerticalFold) maxOf(baseDp, foldGutterDp(hingeWidthDp)) else baseDp
+
+    /**
+     * 底栏中缝宽度：只有宽屏（展开/平板）且确实有竖向折痕时才插中缝。
+     * 外屏或普通手机即使系统误报 FoldingFeature 也不能在 560dp 上限的底栏正中挖空。
+     */
+    fun navCenterGapDp(widthDp: Float, hasVerticalFold: Boolean, hingeWidthDp: Float): Float =
+        if (hasVerticalFold && widthDp >= NAV_FOLD_GUTTER_MIN_WIDTH_DP) foldGutterDp(hingeWidthDp) else 0f
+
+    /**
+     * 弹层/详情卡片宽度：普通窗口按原比例与上限；宽屏竖向折痕时收进左侧单屏内，
+     * 避免卡片正文和按钮正好被折痕从中间压住。调用方在折痕模式下将卡片靠左摆放。
+     */
+    fun overlayCardWidthDp(
+        availableWidthDp: Float,
+        capDp: Float,
+        widthRatio: Float,
+        hasVerticalFold: Boolean,
+        hingeWidthDp: Float,
+    ): Float {
+        val normal = minOf(availableWidthDp * widthRatio, capDp)
+        if (!hasVerticalFold || availableWidthDp < NAV_FOLD_GUTTER_MIN_WIDTH_DP) return normal
+        val pane = (availableWidthDp - foldGutterDp(hingeWidthDp)) / 2f - 16f
+        return minOf(normal, pane.coerceAtLeast(240f))
+    }
 }

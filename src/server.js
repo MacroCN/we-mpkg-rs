@@ -94,6 +94,17 @@ function ensureNearStationOnLan(near, retryMs) {
 
 /** 后台自动启动配对服务的停止句柄；用户显式停止配对时一并取消重试。 */
 let stopAutoStation = null;
+
+/**
+ * 是否需要在冷启动后自动常驻配对服务：只有存在已配对设备时才值得后台监听；
+ * 从未配对过的用户打开配对页时仍会按需启动（/api/near/pair/start），
+ * 不应每次冷启动都白白占着局域网端口、组播和通知。
+ */
+function hasPairedNearDevices(near) {
+  try {
+    return !!(near && typeof near.listPaired === 'function' && (near.listPaired() || []).length > 0);
+  } catch { return false; }
+}
 let outputInfoMod = null;
 function outputInfo() {
   if (!outputInfoMod) outputInfoMod = require('./outputinfo');
@@ -2420,13 +2431,19 @@ function start(port = config.PORT, opts = {}) {
       if (opts.autoResumeHub === true) {
         setImmediate(() => {
           hub().catch((e) => console.log(`  ⚠ 下载中心拉起失败（启动恢复）: ${e.message}`));
-          // 附近配对服务后台常驻：打开 App 即监听，配对弹窗关闭后仍可接收已配对设备发来的文件。
+          // 附近配对服务只在已有配对设备时后台常驻：配对弹窗关闭后仍可接收已配对设备发来的文件；
+          // 从未配对时打开配对页会按需启动，冷启动不必空转监听。
           // 启动时 Wi-Fi/热点可能还没连上，由 ensureNearStationOnLan 周期重试直到局域网可用。
-          stopAutoStation = ensureNearStationOnLan(nearShare(), 3000);
-          server.once('close', () => {
-            try { if (stopAutoStation) stopAutoStation(); } catch { /* ignore */ }
-            stopAutoStation = null;
-          });
+          const near = nearShare();
+          if (hasPairedNearDevices(near)) {
+            stopAutoStation = ensureNearStationOnLan(near, 3000);
+            server.once('close', () => {
+              try { if (stopAutoStation) stopAutoStation(); } catch { /* ignore */ }
+              stopAutoStation = null;
+            });
+          } else {
+            console.log('  · 附近配对服务按需启动（尚无已配对设备）');
+          }
         });
       }
       console.log(`  输出目录: ${config.OUTPUT_DIR}`);
@@ -2436,7 +2453,7 @@ function start(port = config.PORT, opts = {}) {
   });
 }
 
-module.exports = { start, server, redactProxy, readJsonBody, pruneStaleOutputTemps, isStaleOutputTempName, __warmHub: () => hub(), __ensureNearStationOnLanForTest: ensureNearStationOnLan };
+module.exports = { start, server, redactProxy, readJsonBody, pruneStaleOutputTemps, isStaleOutputTempName, __warmHub: () => hub(), __ensureNearStationOnLanForTest: ensureNearStationOnLan, __hasPairedNearDevicesForTest: hasPairedNearDevices };
 
 if (require.main === module) {
   start().catch((e) => { console.error('启动失败:', e.message); process.exit(1); });

@@ -1,7 +1,7 @@
 name: Dependency Audit
 
 # 依赖安全例行巡检：CI 门禁只在推送/PR 时跑，依赖库事后披露的新漏洞不会触发 push。
-# 每周一自动扫一遍 npm 生产依赖和两个 Rust 锁文件的已知漏洞；也可手动触发。
+# 每周一自动扫一遍 npm 生产依赖、两个 Rust 锁文件和 Android Maven 依赖（OSV）；也可手动触发。
 on:
   schedule:
     - cron: '17 3 * * 1'
@@ -16,7 +16,7 @@ concurrency:
 
 jobs:
   audit:
-    name: 例行依赖审计（npm + cargo）
+    name: 例行依赖审计（npm + cargo + Android Maven）
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -41,3 +41,6 @@ jobs:
         run: |
           cargo audit --file rust/tex-cli/Cargo.lock
           cargo audit --file rust/decode/Cargo.lock
+
+      - name: Android Maven OSV 扫描（含 Compose BOM 版本解析）
+        run: node tools/osv-android.js
