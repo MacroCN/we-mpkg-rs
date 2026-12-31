@@ -502,6 +502,8 @@ fun GlassApp(baseUrl: String) {
         val keyboard = LocalSoftwareKeyboardController.current
         LaunchedEffect(pager.currentPage) {
             GlassBridge.currentTab = pager.currentPage
+            GlassBridge.refreshPull = 0f
+            GlassBridge.refreshActive = false
             focusManager.clearFocus(force = true)
             keyboard?.hide()
         }
@@ -594,8 +596,11 @@ fun GlassApp(baseUrl: String) {
                         WorkshopFloatBar()
                     }
                     // 下拉刷新指示器画在悬浮栏之后：下拉时要在最前面，不能被搜索栏压住
-                    if (pager.currentPage == 0 && GlassBridge.detailItem == null && GlassBridge.playingItem == null) {
-                        WorkshopRefreshBadge(Modifier.align(Alignment.TopCenter))
+                    // 工坊 / 订阅 / 任务 / 成品库共用同一套指示器
+                    if (pager.currentPage in 0..3 && GlassBridge.detailItem == null &&
+                        GlassBridge.playingItem == null && GlassBridge.nearMode == null
+                    ) {
+                        AppRefreshBadge(Modifier.align(Alignment.TopCenter))
                     }
                     val batchBar = GlassBridge.batchBar
                     if (batchBar != null && batchBar.page == pager.currentPage &&

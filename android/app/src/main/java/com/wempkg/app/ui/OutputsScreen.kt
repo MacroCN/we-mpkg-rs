@@ -113,6 +113,7 @@ fun OutputsScreen() {
     var dir by remember { mutableStateOf("") }
     var error by remember { mutableStateOf<String?>(null) }
     var loading by remember { mutableStateOf(true) }
+    var refreshing by remember { mutableStateOf(false) }
     var tick by remember { mutableStateOf(0) }
     var selectMode by remember { mutableStateOf(false) }
     var sel by remember { mutableStateOf<Set<String>>(emptySet()) }
@@ -129,6 +130,7 @@ fun OutputsScreen() {
     var toolboxBusy by remember { mutableStateOf(false) }
     var toolboxMsg by remember { mutableStateOf<String?>(null) }
     var toolboxMsgErr by remember { mutableStateOf(false) }
+    var decodedOpenPath by remember { mutableStateOf<String?>(null) }
     var storageData by remember { mutableStateOf<JSONObject?>(null) }
     var storageLoading by remember { mutableStateOf(false) }
     var storageErr by remember { mutableStateOf<String?>(null) }
@@ -177,8 +179,17 @@ fun OutputsScreen() {
         } catch (e: Exception) {
             error = e.message ?: t("成品目录读取失败","Failed to read the output folder")
         } finally {
-            if (isActive) loading = false
+            if (isActive) {
+                loading = false
+                refreshing = false
+            }
         }
+    }
+
+    fun refresh() {
+        if (loading || refreshing) return
+        refreshing = true
+        tick++
     }
 
     fun openToolbox(f: OutputFile) {
@@ -189,6 +200,7 @@ fun OutputsScreen() {
         inspectErr = null
         toolboxMsg = null
         toolboxMsgErr = false
+        decodedOpenPath = null
         toolboxBusy = false
         inspectLoading = true
         modal = "toolbox"
@@ -467,6 +479,33 @@ fun OutputsScreen() {
         }
     }
 
+    fun decodeCurrent(entry: String = "") {
+        val f = toolboxFile ?: return
+        if (toolboxBusy) return
+        toolboxBusy = true
+        toolboxMsg = null
+        toolboxMsgErr = false
+        decodedOpenPath = null
+        scope.launch {
+            try {
+                val body = JSONObject().put("name", f.name)
+                if (entry.isNotEmpty()) body.put("entry", entry)
+                val r = Api.post("/api/outputs/decode", body).requireOk()
+                tick++
+                toolboxMsg = r.str("message").ifEmpty { t("已解码", "Decoded") }
+                toolboxMsgErr = false
+                decodedOpenPath = r.str("openFile").takeIf { it.isNotBlank() }
+            } catch (c: kotlinx.coroutines.CancellationException) {
+                throw c
+            } catch (e: Exception) {
+                toolboxMsg = "✘ " + (e.message ?: t("解码失败", "Decode failed"))
+                toolboxMsgErr = true
+            } finally {
+                toolboxBusy = false
+            }
+        }
+    }
+
     fun unpackCurrent() {
         val f = toolboxFile ?: return
         if (toolboxBusy) return
@@ -656,8 +695,6 @@ fun OutputsScreen() {
                 Spacer(Modifier.width(6.dp))
                 GlassButton(t("配对","Pair"), primary = true, compact = true) { GlassBridge.openNearPair() }
             }
-            Spacer(Modifier.width(6.dp))
-            GlassButton(t("刷新","Refresh"), compact = true, enabled = !loading) { tick++ }
         }
         }
 
@@ -776,21 +813,32 @@ fun OutputsScreen() {
         }
         Spacer(Modifier.height(4.dp))
 
-        Box(Modifier.weight(1f)) {
+        AppPullToRefreshBox(
+            page = 3,
+            isRefreshing = refreshing,
+            onRefresh = { refresh() },
+            modifier = Modifier.weight(1f),
+        ) {
             when {
-                error != null && files.isEmpty() -> GlassHint(error!!, Modifier.padding(16.dp)) {
-                    GlassButton(t("重试","Retry"), primary = true) { tick++ }
+                error != null && files.isEmpty() -> PullRefreshScrollColumn {
+                    GlassHint(error!!, Modifier.padding(16.dp)) {
+                        GlassButton(t("重试","Retry"), primary = true) { tick++ }
+                    }
                 }
-                files.isEmpty() && !loading -> GlassHint(
-                    t("还没有成品。任务跑完后 mpkg 会出现在这里","No files yet. mpkg output shows up here after a job finishes") +
-                        if (dir.isNotBlank()) t("（$dir）", " ($dir)") else "",
-                    Modifier.padding(16.dp),
-                )
-                files.isNotEmpty() && sortedFiles.isEmpty() && !loading -> GlassHint(
-                    t("没有匹配当前搜索或筛选条件的成品", "No files match the current search or filters"),
-                    Modifier.padding(16.dp),
-                ) {
-                    GlassButton(t("清除筛选", "Clear filters"), primary = true) { resetFilters() }
+                files.isEmpty() && !loading -> PullRefreshScrollColumn {
+                    GlassHint(
+                        t("还没有成品。任务跑完后 mpkg 会出现在这里","No files yet. mpkg output shows up here after a job finishes") +
+                            if (dir.isNotBlank()) t("（$dir）", " ($dir)") else "",
+                        Modifier.padding(16.dp),
+                    )
+                }
+                files.isNotEmpty() && sortedFiles.isEmpty() && !loading -> PullRefreshScrollColumn {
+                    GlassHint(
+                        t("没有匹配当前搜索或筛选条件的成品", "No files match the current search or filters"),
+                        Modifier.padding(16.dp),
+                    ) {
+                        GlassButton(t("清除筛选", "Clear filters"), primary = true) { resetFilters() }
+                    }
                 }
                 else -> BoxWithConstraints(Modifier.fillMaxSize()) {
                     val fold = LocalFoldInfo.current
@@ -1023,9 +1071,17 @@ fun OutputsScreen() {
                         onExtractMain = { which -> extractCurrent(which) },
                         onExtractEntry = { entry -> extractCurrent("", entry) },
                         onExtractZipEntry = { entry -> extractCurrent("zip-entry", entry) },
+                        onDecode = { entry -> decodeCurrent(entry) },
+                        canOpenDecoded = decodedOpenPath != null,
+                        onOpenDecoded = {
+                            decodedOpenPath?.let { path ->
+                                val msg = Native.get()?.openFile(path) ?: t("当前环境不支持打开", "Not supported here")
+                                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                            }
+                        },
                         onReplaceEntry = { entry -> pickReplacement(entry) },
                         onUnpack = { unpackCurrent() },
-                        onClose = { modal = null; toolboxMsg = null },
+                        onClose = { modal = null; toolboxMsg = null; decodedOpenPath = null },
                     )
                 }
             }
@@ -1250,6 +1306,7 @@ private data class ToolboxEntry(
     val kind: String,
     val media: String,
     val replaceable: Boolean,
+    val decode: Boolean = false,
 )
 
 private data class ToolboxTreeNode(
@@ -1393,6 +1450,9 @@ private fun ToolboxSheet(
     onExtractMain: (String) -> Unit,
     onExtractEntry: (String) -> Unit,
     onExtractZipEntry: (String) -> Unit,
+    onDecode: (String) -> Unit,
+    canOpenDecoded: Boolean,
+    onOpenDecoded: () -> Unit,
     onReplaceEntry: (String) -> Unit,
     onUnpack: () -> Unit,
     onClose: () -> Unit,
@@ -1477,15 +1537,18 @@ private fun ToolboxSheet(
                 kind = e.str("kind").ifEmpty { "other" },
                 media = e.str("media"),
                 replaceable = e.optBoolean("replaceable", false),
+                decode = e.optBoolean("decode", false),
             )
         }.filter { it.path.isNotEmpty() }
         val entriesTruncated = ins.optBoolean("entriesTruncated", false)
 
         val cutoff = 50L * 1024L
         val mediaEntries = entries.filter { it.media.isNotEmpty() }
+        val decodableEntries = if (isZip) emptyList<ToolboxEntry>() else entries.filter { it.decode }
         var showSmall by remember(ins) { mutableStateOf(false) }
         var mediaExpanded by remember(ins) { mutableStateOf(false) }
         var treeOpen by remember(ins) { mutableStateOf(false) }
+        var decodeOpen by remember(ins) { mutableStateOf(false) }
 
         // ---- 概览卡片：参数用纯文本信息行呈现，避免胶囊样式被误认为可点击 ----
         ToolboxCard {
@@ -1597,6 +1660,7 @@ private fun ToolboxSheet(
                         GlassButton(t("提取主视频", "Extract video"), enabled = !busy) { onExtractMain("video") }
                     }
                     GlassButton(t("全部解包", "Unpack all"), enabled = !busy) { onUnpack() }
+                    GlassButton(t("解码工具", "Decode tool"), enabled = !busy && decodableEntries.isNotEmpty()) { decodeOpen = true }
                 } else if (mediaEntries.isNotEmpty()) {
                     GlassButton(t("导出媒体/图片", "Export media/images"), enabled = !busy) { onExtractMain("zip-media") }
                 }
@@ -1621,6 +1685,10 @@ private fun ToolboxSheet(
                 ) {
                     Text(it, color = mc, fontSize = 11.5.sp, lineHeight = 16.sp)
                 }
+            }
+            if (canOpenDecoded) {
+                Spacer(Modifier.height(8.dp))
+                GlassButton(t("打开解码文件", "Open decoded file"), compact = true, enabled = !busy, onClick = onOpenDecoded)
             }
         }
 
@@ -1696,10 +1764,108 @@ private fun ToolboxSheet(
         if (treeOpen) {
             ToolboxTreeDialog(file.name, entries, entriesTruncated) { treeOpen = false }
         }
+        if (decodeOpen) {
+            ToolboxDecodeDialog(
+                fileName = file.name,
+                entries = decodableEntries,
+                busy = busy,
+                onDecode = { entry ->
+                    decodeOpen = false
+                    onDecode(entry)
+                },
+                onDismiss = { decodeOpen = false },
+            )
+        }
     }
 
     Spacer(Modifier.height(14.dp))
     GlassButton(t("完成", "Done"), modifier = Modifier.fillMaxWidth(), enabled = !busy, onClick = onClose)
+}
+
+/** 解码工具弹窗：把包内 .tex 纹理解码成系统可读的图片/视频，保留相对目录结构 */
+@Composable
+private fun ToolboxDecodeDialog(
+    fileName: String,
+    entries: List<ToolboxEntry>,
+    busy: Boolean,
+    onDecode: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val sorted = remember(entries) { entries.sortedByDescending { it.size } }
+    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        BoxWithConstraints(
+            Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 16.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            val listMax = (maxHeight - 260.dp).coerceIn(140.dp, 420.dp)
+            GlassPanel(
+                modifier = Modifier.widthIn(max = 640.dp).fillMaxWidth(),
+                shape = RoundedCornerShape(26.dp),
+                padding = PaddingValues(16.dp),
+                elevated = true,
+            ) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
+                    Column(Modifier.weight(1f)) {
+                        Text(t("解码工具", "Decode tool"), color = Glass.Ink, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                        Spacer(Modifier.height(2.dp))
+                        Text(fileName, color = Glass.InkDim, fontSize = 11.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    GlassButton(t("关闭", "Close"), compact = true, onClick = onDismiss)
+                }
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    t(
+                        "将包内纹理（.tex）解码为 PNG / JPG / GIF / MP4 / WebM 等系统可直接打开的格式，输出到 toolbox/ 目录。",
+                        "Decode in-package textures (.tex) to PNG / JPG / GIF / MP4 / WebM files the system can open, saved under toolbox/.",
+                    ),
+                    color = Glass.InkFaint, fontSize = 11.5.sp, lineHeight = 16.sp,
+                )
+                Spacer(Modifier.height(10.dp))
+                GlassButton(
+                    t("全部解码（${entries.size}）", "Decode all (${entries.size})"),
+                    modifier = Modifier.fillMaxWidth(),
+                    primary = true,
+                    enabled = !busy && entries.isNotEmpty(),
+                ) { onDecode("") }
+                Spacer(Modifier.height(8.dp))
+                Box(
+                    Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp))
+                        .background(Glass.field).border(1.dp, Glass.stroke, RoundedCornerShape(16.dp)),
+                ) {
+                    LazyColumn(
+                        Modifier.fillMaxWidth().heightIn(max = listMax),
+                        contentPadding = PaddingValues(vertical = 4.dp),
+                    ) {
+                        if (sorted.isEmpty()) {
+                            item {
+                                Box(Modifier.fillMaxWidth().height(84.dp), contentAlignment = Alignment.Center) {
+                                    Text(t("包内没有可解码的纹理文件", "No decodable texture files"), color = Glass.InkFaint, fontSize = 12.sp)
+                                }
+                            }
+                        }
+                        items(sorted, key = { it.path }) { e ->
+                            Row(
+                                Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(e.path, color = Glass.Ink, fontSize = 12.5.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                    Spacer(Modifier.height(1.dp))
+                                    Text(
+                                        "${formatSizeText(e.size)} · ${toolboxKindLabel(e.kind)}",
+                                        color = Glass.InkFaint, fontSize = 10.5.sp,
+                                    )
+                                }
+                                Spacer(Modifier.width(8.dp))
+                                GlassButton(t("解码", "Decode"), compact = true, enabled = !busy) { onDecode(e.path) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /** 文件结构弹窗：统一展示 MPKG / ZIP 的目录树，支持搜索、类型筛选与目录展开/收起 */

@@ -79,6 +79,7 @@ import java.util.Locale
 fun JobsScreen() {
     var jobs by remember { mutableStateOf<List<Job>>(emptyList()) }
     var connected by remember { mutableStateOf(false) }
+    var refreshing by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var expanded by remember { mutableStateOf<Set<String>>(emptySet()) }
     var nearSend by remember { mutableStateOf<JSONObject?>(null) }
@@ -220,6 +221,25 @@ fun JobsScreen() {
             }
             connected = false
             delay(1500)
+        }
+    }
+
+    fun refresh() {
+        if (refreshing) return
+        refreshing = true
+        scope.launch {
+            try {
+                val arr = Api.getOk("/api/jobs").arrOf("jobs")
+                jobs = if (arr == null) emptyList() else (0 until arr.length()).mapNotNull { arr.optJSONObject(it)?.toJob() }
+                error = null
+            } catch (c: kotlinx.coroutines.CancellationException) {
+                throw c
+            } catch (e: Exception) {
+                error = e.message ?: t("刷新任务失败", "Failed to refresh jobs")
+                if (jobs.isNotEmpty()) toastFailure(e)
+            } finally {
+                refreshing = false
+            }
         }
     }
 
@@ -371,12 +391,21 @@ fun JobsScreen() {
             }
         }
         }
-        Box(Modifier.weight(1f)) {
+        AppPullToRefreshBox(
+            page = 2,
+            isRefreshing = refreshing,
+            onRefresh = { refresh() },
+            modifier = Modifier.weight(1f),
+        ) {
             val hasNear = nearSend != null || nearRecv != null
             val hasNearHistory = nearHistory.isNotEmpty()
             when {
-                error != null && jobs.isEmpty() && !hasNear && !hasNearHistory -> GlassHint(error!!, Modifier.padding(16.dp))
-                jobs.isEmpty() && !hasNear && !hasNearHistory -> GlassHint(t("还没有任务。去工坊挑一张壁纸吧。","No jobs yet — pick something in Workshop."), Modifier.padding(16.dp))
+                error != null && jobs.isEmpty() && !hasNear && !hasNearHistory -> PullRefreshScrollColumn {
+                    GlassHint(error!!, Modifier.padding(16.dp))
+                }
+                jobs.isEmpty() && !hasNear && !hasNearHistory -> PullRefreshScrollColumn {
+                    GlassHint(t("还没有任务。去工坊挑一张壁纸吧。","No jobs yet — pick something in Workshop."), Modifier.padding(16.dp))
+                }
                 else -> BoxWithConstraints(Modifier.fillMaxSize()) {
                     val fold = LocalFoldInfo.current
                     val columns = UiLayoutPolicy.listGridColumns(maxWidth.value, fold.hasVerticalHinge)

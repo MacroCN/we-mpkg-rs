@@ -63,6 +63,7 @@ import org.json.JSONObject
 fun SubscriptionsScreen() {
     var items by remember { mutableStateOf<List<ShopItem>>(emptyList()) }
     var loading by remember { mutableStateOf(true) }
+    var refreshing by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var syncBusy by remember { mutableStateOf(false) }
     var backupBusy by remember { mutableStateOf(false) }
@@ -103,6 +104,19 @@ fun SubscriptionsScreen() {
 
     LaunchedEffect(Unit) { load() }
     LaunchedEffect(GlassBridge.subsRefreshTick) { if (GlassBridge.subsRefreshTick > 0) load() }
+
+    fun refresh() {
+        if (refreshing) return
+        refreshing = true
+        scope.launch {
+            try {
+                load()
+                error?.let { if (items.isNotEmpty()) Toast.makeText(context, it, Toast.LENGTH_LONG).show() }
+            } finally {
+                refreshing = false
+            }
+        }
+    }
     LaunchedEffect(importDialogOpen) {
         if (!importDialogOpen) return@LaunchedEffect
         val r = runCatchingCancellable { Api.get("/api/login/status") }.getOrNull()
@@ -333,18 +347,29 @@ fun SubscriptionsScreen() {
                 }
             }
         }
-        Box(Modifier.weight(1f)) {
+        AppPullToRefreshBox(
+            page = 1,
+            isRefreshing = refreshing,
+            onRefresh = { refresh() },
+            modifier = Modifier.weight(1f),
+        ) {
             when {
-                loading && items.isEmpty() -> GlassHint(t("正在读取本地订阅…", "Loading subscriptions…"), Modifier.padding(16.dp))
-                error != null && items.isEmpty() -> GlassHint(error!!, Modifier.padding(16.dp)) {
-                    GlassButton(t("重试", "Retry"), primary = true, compact = true) { loading = true; scope.launch { load() } }
+                loading && items.isEmpty() -> PullRefreshScrollColumn {
+                    GlassHint(t("正在读取本地订阅…", "Loading subscriptions…"), Modifier.padding(16.dp))
                 }
-                items.isEmpty() -> GlassHint(
-                    t("还没有本地订阅。点右上角「导入」可从 Steam 账号或 JSON 备份文件导入订阅；订阅只保存在本机，不会上传。",
-                      "No local subscriptions yet. Tap Import to load subscriptions from your Steam account or a JSON backup; they stay on this device."),
-                    Modifier.padding(16.dp),
-                ) {
-                    GlassButton(t("导入订阅", "Import subscriptions"), primary = true, compact = true, enabled = !syncBusy && !backupBusy) { importDialogOpen = true }
+                error != null && items.isEmpty() -> PullRefreshScrollColumn {
+                    GlassHint(error!!, Modifier.padding(16.dp)) {
+                        GlassButton(t("重试", "Retry"), primary = true, compact = true) { loading = true; scope.launch { load() } }
+                    }
+                }
+                items.isEmpty() -> PullRefreshScrollColumn {
+                    GlassHint(
+                        t("还没有本地订阅。点右上角「导入」可从 Steam 账号或 JSON 备份文件导入订阅；订阅只保存在本机，不会上传。",
+                          "No local subscriptions yet. Tap Import to load subscriptions from your Steam account or a JSON backup; they stay on this device."),
+                        Modifier.padding(16.dp),
+                    ) {
+                        GlassButton(t("导入订阅", "Import subscriptions"), primary = true, compact = true, enabled = !syncBusy && !backupBusy) { importDialogOpen = true }
+                    }
                 }
                 else -> BoxWithConstraints(Modifier.fillMaxSize()) {
                     val fold = LocalFoldInfo.current
