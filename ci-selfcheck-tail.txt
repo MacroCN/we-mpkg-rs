@@ -1,0 +1,32 @@
+HTTP=200
+HTTP/2 302 
+date: Thu, 31 Dec 2026 06:09:17 GMT
+content-type: text/html;charset=utf-8
+content-length: 0
+location: https://productionresultssa11.blob.core.windows.net/actions-results/5ae4ede9-16e4-82e2-82a9-ecb4156649d8/workflow-job-run-3ece3141-3faf-5f86-95fa-d967f11689c6/logs/job/job-logs.txt?rsct=text%2Fplain&se=2026-12-31T06%3A19%3A17Z&sig=%2BobqECq0%2F05Ydy%2BksvBJc05ZpkUVHRa7UAQuMaS%2FrX0%3D&ske=2026-12-31T07%3A30%3A47Z&skoid=ca7593d4-ee42-46cd-af88-8b886a2f84eb&sks=b&skt=2026-12-31T03%3A30%3A47Z&sktid=398a6654-997b-47e9-b12b-9515b896b4de&skv=2025-11-05&sp=r&spr=https&sr=b&st=2026-12-31T06%3A09%3A12Z&sv=2025-11-05
+x-github-api-version-selected: 2022-11-28
+access-control-expose-headers: ETag, Link, Location, Retry-After, X-GitHub-OTP, X-RateLimit-Limit, X-RateLimit-Remaining, X-RateLimit-Used, X-RateLimit-Resource, X-RateLimit-Reset, X-OAuth-Scopes, X-Accepted-OAuth-Scopes, X-Poll-Interval, X-GitHub-Media-Type, X-GitHub-SSO, X-GitHub-Request-Id, Deprecation, Sunset, Warning
+access-control-allow-origin: *
+strict-transport-security: max-age=31536000; includeSubdomains; preload
+x-frame-options: deny
+x-content-type-options: nosniff
+x-xss-protection: 0
+referrer-policy: origin-when-cross-origin, strict-origin-when-cross-origin
+content-security-policy: default-src 'none'
+vary: Accept-Encoding, Accept, X-Requested-With
+server: github.com
+x-ratelimit-limit: 5000
+x-ratelimit-remaining: 4998
+x-ratelimit-reset: 1798700912
+x-ratelimit-used: 2
+/tmp/joblogs.zip: Unicode text, UTF-8 (with BOM) text, with escape sequences
+-rw-r--r-- 1 runner runner 151259 Dec 31 06:09 /tmp/joblogs.zip
+﻿2026-12-31T06:00:57.8311846Z Current runner version: '2.338.2'
+2026-12-31T06:00:57.8332630Z ##[group]Runner Image Provisioner
+2026-12-31T06:00:57.8333335Z Hosted Compute Agent
+2026-12-31T06:00:57.8333909Z Version: 20261207.648
+2026-12-31T06:00:57.8334481Z Commit: 28fb6ac5947595b6550f32bd231881ac121b6eb5
+2026-12-31T06:00:57.8335095Z Build Date: 2026-12-07T12:11:09Z
+2026-12-31T06:00:57.8335723Z Worker ID: {70cc4cea-3613-4f77-b283-bcc0071bff95}
+2026-12-31T06:00:57.8336305Z Region: eastus2
+2026-1
