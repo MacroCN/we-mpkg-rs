@@ -1,0 +1,25 @@
+name: tmp-apply-wk4
+on:
+  push:
+    branches: [feat/refresh-power-runtime-decode]
+permissions:
+  contents: write
+jobs:
+  apply:
+    if: ${{ !contains(github.event.head_commit.message, 'tmp-apply-wk4') }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: feat/refresh-power-runtime-decode
+      - name: Download and extract assets
+        run: |
+          curl -fsSL -o /tmp/c.tar.gz https://aka.doubaocdn.com/s/avGY6CHdAa
+          tar -xzf /tmp/c.tar.gz -C . android/app/src/main/assets/nodejs-project.zip android/app/src/main/assets/nodejs-build.json
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add android/app/src/main/assets/nodejs-project.zip android/app/src/main/assets/nodejs-build.json
+          if git diff --cached --quiet; then echo 'no asset changes'; else
+            git commit -m 'chore: 同步重打的 Node 资产 (tmp-apply-wk4)'
+            git push origin HEAD:feat/refresh-power-runtime-decode
+          fi
