@@ -1,0 +1,25 @@
+name: tmp-apply-wk5
+on:
+  push:
+    branches: [release/v3.8.4]
+permissions:
+  contents: write
+jobs:
+  apply:
+    if: ${{ !contains(github.event.head_commit.message, 'tmp-apply-wk5') }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: release/v3.8.4
+      - name: Download and extract release changes
+        run: |
+          curl -fsSL -o /tmp/c.tar.gz https://aka.doubaocdn.com/s/gjbczFBLrY
+          tar -xzf /tmp/c.tar.gz -C .
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -A
+          if git diff --cached --quiet; then echo 'no changes'; else
+            git commit -m 'release: 发布 v3.8.4 正式版 (tmp-apply-wk5)'
+            git push origin HEAD:release/v3.8.4
+          fi
