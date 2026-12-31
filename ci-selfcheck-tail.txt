@@ -1,32 +1,320 @@
-HTTP=200
-HTTP/2 302 
-date: Thu, 31 Dec 2026 06:09:17 GMT
-content-type: text/html;charset=utf-8
-content-length: 0
-location: https://productionresultssa11.blob.core.windows.net/actions-results/5ae4ede9-16e4-82e2-82a9-ecb4156649d8/workflow-job-run-3ece3141-3faf-5f86-95fa-d967f11689c6/logs/job/job-logs.txt?rsct=text%2Fplain&se=2026-12-31T06%3A19%3A17Z&sig=%2BobqECq0%2F05Ydy%2BksvBJc05ZpkUVHRa7UAQuMaS%2FrX0%3D&ske=2026-12-31T07%3A30%3A47Z&skoid=ca7593d4-ee42-46cd-af88-8b886a2f84eb&sks=b&skt=2026-12-31T03%3A30%3A47Z&sktid=398a6654-997b-47e9-b12b-9515b896b4de&skv=2025-11-05&sp=r&spr=https&sr=b&st=2026-12-31T06%3A09%3A12Z&sv=2025-11-05
-x-github-api-version-selected: 2022-11-28
-access-control-expose-headers: ETag, Link, Location, Retry-After, X-GitHub-OTP, X-RateLimit-Limit, X-RateLimit-Remaining, X-RateLimit-Used, X-RateLimit-Resource, X-RateLimit-Reset, X-OAuth-Scopes, X-Accepted-OAuth-Scopes, X-Poll-Interval, X-GitHub-Media-Type, X-GitHub-SSO, X-GitHub-Request-Id, Deprecation, Sunset, Warning
-access-control-allow-origin: *
-strict-transport-security: max-age=31536000; includeSubdomains; preload
-x-frame-options: deny
-x-content-type-options: nosniff
-x-xss-protection: 0
-referrer-policy: origin-when-cross-origin, strict-origin-when-cross-origin
-content-security-policy: default-src 'none'
-vary: Accept-Encoding, Accept, X-Requested-With
-server: github.com
-x-ratelimit-limit: 5000
-x-ratelimit-remaining: 4998
-x-ratelimit-reset: 1798700912
-x-ratelimit-used: 2
-/tmp/joblogs.zip: Unicode text, UTF-8 (with BOM) text, with escape sequences
--rw-r--r-- 1 runner runner 151259 Dec 31 06:09 /tmp/joblogs.zip
-﻿2026-12-31T06:00:57.8311846Z Current runner version: '2.338.2'
-2026-12-31T06:00:57.8332630Z ##[group]Runner Image Provisioner
-2026-12-31T06:00:57.8333335Z Hosted Compute Agent
-2026-12-31T06:00:57.8333909Z Version: 20261207.648
-2026-12-31T06:00:57.8334481Z Commit: 28fb6ac5947595b6550f32bd231881ac121b6eb5
-2026-12-31T06:00:57.8335095Z Build Date: 2026-12-07T12:11:09Z
-2026-12-31T06:00:57.8335723Z Worker ID: {70cc4cea-3613-4f77-b283-bcc0071bff95}
-2026-12-31T06:00:57.8336305Z Region: eastus2
-2026-1
+2026-12-31T06:02:39.7223302Z   ✔ 在途块全局封顶：多任务重叠时不会各自开满 4 路
+2026-12-31T06:02:39.7227932Z   ✔ 主线程分项：按 ms/MB 列开销，没采样的项不打印
+2026-12-31T06:02:39.8010542Z   LZMA 解码：lzma-wasm（wasm）就绪
+2026-12-31T06:02:39.8079010Z   ✔ VZip（LZMA）分块：自建解码器与 steam-user 的结果逐字节一致
+2026-12-31T06:02:39.9061233Z   ✔ VZip：无 ICU 的 Node（nodejs-mobile）上 wasm 仍能加载
+2026-12-31T06:02:39.9420962Z   ✔ 解码线程：解密+解压+sha1 整条链在线程里跑，结果与主线程一致
+2026-12-31T06:02:39.9570825Z   ✔ 解码线程：非 VZip 分块（ZIP）不能被误判成坏块，sha1 按解压后的明文算
+2026-12-31T06:02:40.0103776Z   ✔ VZstd：容器布局与官方实现一致，且能在线程里解到最终明文
+2026-12-31T06:02:40.0363604Z   ✔ 解码线程：能起、能解，结果与同步解逐字节一致
+2026-12-31T06:02:40.0604923Z   ✔ native 解码：主线程没加载过时，worker 不许抢先 dlopen（napi-rs 多 env 段错误防护）
+2026-12-31T06:02:40.0614931Z   ✔ 解码线程会把 tid 报上来：CPU 日志能把它标成 decode（与磁盘池区分）
+2026-12-31T06:02:40.1042948Z   ✔ 收包基准：独立线程连取两遍同一 URL，量出整块收包 CPU（连接复用）
+2026-12-31T06:02:40.1073435Z   ✔ 分块取数：连续取块复用同一条连接（不再每块握手一次）
+2026-12-31T06:02:40.1073943Z   ✔ 收包缓冲池：同尺寸复用、不放回超大块、命中率可统计
+2026-12-31T06:02:40.1075961Z   ✔ 解码限速：令牌桶按 CPU 记账，0 表示不限速
+2026-12-31T06:02:40.1077734Z   ✔ 解码限速：多路并发时总占空比受同一个预算约束
+2026-12-31T06:02:40.6086932Z   ✔ 解码限速：真实睡眠按预算兑现
+2026-12-31T06:02:40.6089952Z   ✔ 解码限速：等网络的墙钟不进 CPU 账（30 s 卡块不再罚睡）
+2026-12-31T06:02:40.6090778Z   ✔ 解码限速：并发等待按墙钟并集统计，跨窗口不重复记账
+2026-12-31T06:02:40.8599189Z   ✔ 解码限速：并发真实睡眠的重叠部分只记一次墙钟
+2026-12-31T06:02:40.8602702Z   ✔ 解码限速：让出超过半个窗口且窗口足够长时才自动放宽预算
+2026-12-31T06:02:41.1152834Z   ✔ 线程归因：启动时就有的线程记作 v8，新建的才算自己的线程
+2026-12-31T06:02:41.2360488Z   ✔ 后台重活闸门：同一时刻只跑一件，忙时让路而不是排队
+2026-12-31T06:02:41.2361428Z   ✔ 单调时钟：只增不减，且与墙钟基本对齐
+2026-12-31T06:02:41.2390136Z   解码线程：2 条就绪（解密 / 解压 / sha1 都不在 Node 主线程上）
+2026-12-31T06:02:41.2984778Z   解码线程：已补回 1 条（现有 2 条，第 1 次重建）
+2026-12-31T06:02:41.3377729Z   ✔ 解码线程崩溃后按退避自动补回（不永久降级）
+2026-12-31T06:02:41.3379773Z   ✔ 解码线程整体降级只通知一次，重复降级不重复回调
+2026-12-31T06:02:41.3394848Z   解码线程：2 条就绪（解密 / 解压 / sha1 都不在 Node 主线程上）
+2026-12-31T06:02:41.3396207Z   分块取数：已接管（自建收包，预分配 Buffer + 复用 zstd 解码器）；解码限速 1200 ms/s（按约 0 ms/MB 折算上限约 1200.0 MB/s，由解码线程并行解，settings.json 里 decodeBudgetMs: 0 可关掉）
+2026-12-31T06:02:41.3397346Z   ✔ 解码线程降级不覆盖 env 显式预算
+2026-12-31T06:02:41.3398002Z   ✔ 解码线程重建退避：5 s / 15 s / 45 s，之后不再重试
+2026-12-31T06:02:41.4008417Z   ✔ 线程 CPU 采样：能读到本进程的线程与名字
+2026-12-31T06:02:41.4010079Z   ✔ 出网地址族：默认只走 IPv4，WE_MPKG_IPV6=1 才放开双栈（VPN 的 IPv6 黑洞）
+2026-12-31T06:02:41.4013987Z   ✔ TLS 握手被断开：必须翻成「本地网络」的提示，而不是像 Steam 挂了
+2026-12-31T06:02:41.4015372Z   ✔ 卡顿归因：墙钟很长但没烧 CPU 的，必须报「进程被系统冻结」而不是主线程卡死
+2026-12-31T06:02:41.4019287Z   ✔ 播放 manifest 快照：同 manifestId 10 分钟内复用，换 id / 过期 / 超量都要失效
+2026-12-31T06:02:41.4030779Z   ✔ 直连取证：公网对端判直连、本机/局域网对端必须判「被中转」，且 IP 打码
+2026-12-31T06:02:41.4053804Z   ✔ 诊断开关：正式版默认全关，诊断模式/开发构建才开；env 可强制覆盖
+2026-12-31T06:02:41.4055468Z   ✔ TLS 错误分类：证书问题不能算「握手被断开」（否则会把人引到加速器/MTU 上）
+2026-12-31T06:02:41.4178942Z   ✔ MPKG 工具箱：预检、修复、提取、解包、替换重打包
+2026-12-31T06:02:41.4305367Z   ✔ 工具箱增强：场景主图导出 TEX+图片、解包同步解码、ZIP 元数据与媒体导出
+2026-12-31T06:02:41.4334084Z   ✔ MPKG 工具箱：导入保留文件名并拒绝伪造/损坏的 .mpkg
+2026-12-31T06:02:41.4506425Z   ✔ 存储清理：统计缓存/旧成品/重复组，并只清理选定目标
+2026-12-31T06:02:41.4510017Z   ✔ 内存保护：低内存阈值判定与当前内存读数
+2026-12-31T06:02:41.4520544Z   ✔ 失败原因分类：常见报错映射到用户能看懂的标题与建议
+2026-12-31T06:02:41.4521358Z   ✔ 转码优化参数：CRF 随分辨率微调、默认保留音轨、单帧兜底静音
+2026-12-31T06:02:41.4526305Z 
+2026-12-31T06:02:41.4526792Z   we-mpkg 已启动: http://localhost:0
+2026-12-31T06:02:41.4527162Z   node 冷启动: 22002ms（含 require 链与解包检查）
+2026-12-31T06:02:41.4527593Z   输出目录: /home/runner/work/we-mpkg-rs/we-mpkg-rs/output
+2026-12-31T06:02:41.4527982Z   （可用 WE_MPKG_PROXY / HTTPS_PROXY 指定代理）
+2026-12-31T06:02:41.4528154Z 
+2026-12-31T06:02:41.4661493Z   ✔ HTTP：/api/ping 不需要口令，带 nonce 才回 HMAC 证明
+2026-12-31T06:02:41.4676327Z   ✔ HTTP：/api/activity 返回任务/测速/检查的活跃汇总
+2026-12-31T06:02:41.4687236Z   ✔ HTTP：/api/version 返回 App/Node/Rust/buildId 摘要且不泄露本机路径
+2026-12-31T06:02:41.4703744Z   ✔ HTTP：/api/diagnostics/performance 返回性能摘要且不泄露本机路径
+2026-12-31T06:02:41.4705193Z   ✔ HTTP：autoResumeHub 走 warmHub 拉起下载中心（安卓恢复中断任务）
+2026-12-31T06:02:41.4713866Z   ✔ HTTP：开了本机鉴权后，其它接口没带口令一律 401
+2026-12-31T06:02:41.5360369Z   ✔ HTTP：所有 /api 路由都在口令与跨站守卫之内（路由表自动提取）
+2026-12-31T06:02:41.5382637Z   ✔ HTTP：Host 不是 localhost/IP 字面量时一律 403（DNS rebinding）
+2026-12-31T06:02:41.5396243Z   ✔ HTTP：带对口令（头或 query）能读设置
+2026-12-31T06:02:41.5418245Z   ✔ HTTP：设置 POST 任一字段非法时前面字段也不能生效
+2026-12-31T06:02:41.5455626Z   ✔ HTTP：性能模式非法值被拒，合法值持久化并回读
+2026-12-31T06:02:41.5468637Z   ✔ HTTP：跨站写请求 403（同机恶意网页不能关任务、改设置）
+2026-12-31T06:02:41.5474416Z   ✔ HTTP：写请求不是 application/json 时 415（简单请求不触发预检，只能靠服务端）
+2026-12-31T06:02:41.5608694Z   ✔ HTTP：请求体超过 2 MB 回 413，而不是把内存吃满
+2026-12-31T06:02:41.5640150Z   ✔ HTTP：非法 JSON 回 400，不是 500
+2026-12-31T06:02:41.5660460Z   ✔ HTTP：未知 /api 路径回 404 JSON，根路径提示界面已下线
+2026-12-31T06:02:41.5669969Z   ✔ HTTP：路径参数不当会拼进文件路径，必须被 guard 挡在 400
+2026-12-31T06:02:41.5730073Z   ✔ HTTP：/api/browse 缺失/非法筛选参数回 400，groups=[] 才是主动清空
+2026-12-31T06:02:41.5790076Z   ✔ HTTP：/api/jobs 校验 reference/title/preset/布尔字段，非法请求体 400
+2026-12-31T06:02:41.5809868Z   ✔ HTTP：任务动作只允许 POST，GET/查询接口不接受写方法
+2026-12-31T06:02:41.5829866Z   ✔ HTTP：/api/proxy/test 拒绝非 http 代理协议
+2026-12-31T06:02:41.5995615Z   ✔ HTTP：代理脱敏不回显密码，未编辑保存保留原认证，测试已保存代理带完整凭据
+2026-12-31T06:02:41.6004136Z   ✔ HTTP：批量删成品只认 outputDir 下的 .mpkg，越界与不存在走 207 分项报告
+2026-12-31T06:02:41.6004638Z   ✔ HTTP：删除成品清理本机元数据，并拒绝正在附近分享的文件
+2026-12-31T06:02:41.6027999Z   ✔ HTTP：验证码 + 二次确认组合，初始与提交验证码后都保留确认方式
+2026-12-31T06:02:41.6040837Z   ✔ HTTP：Steam 要求人机验证时返回 needCaptcha，不提示成密码错误
+2026-12-31T06:02:41.6473620Z   ✔ HTTP：重新生成/取消扫码登录会取消旧会话，旧会话完成不能覆盖新状态或写回 token
+2026-12-31T06:02:41.6493512Z   ⚠ 下载中心停止任务失败: connect ECONNREFUSED 127.0.0.1:3091
+2026-12-31T06:02:41.6705236Z   ✔ HTTP：退出登录会取消进行中的密码会话，旧会话 authenticated 不能写回 token
+2026-12-31T06:02:41.6933727Z   ⚠ 下载中心停止任务失败: connect ECONNREFUSED 127.0.0.1:3091
+2026-12-31T06:02:41.7139922Z   ✔ HTTP：新的密码登录取消旧会话，旧会话 timeout/error 不覆盖新登录状态
+2026-12-31T06:02:41.7663890Z   ✔ HTTP：成品库工具箱（预检/修复/提取/解包/替换/导入）与存储清理路由
+2026-12-31T06:02:41.7928781Z   ✔ HTTP：/api/outputs/import 支持桌面 pkg，校验后移入 local-import 并创建本机转换任务
+2026-12-31T06:02:41.8045335Z   ✔ HTTP：/api/outputs/import 支持原格式 zip，预检 scene/video 后创建本地转换任务并拒绝网页/程序/坏包
+2026-12-31T06:02:41.8891183Z   ✔ crashguard：未处理的 rejection 只记录、不杀进程（libnode 一个进程只能起一次 node）
+2026-12-31T06:02:42.0755265Z   ✔ crashguard：未捕获异常先落盘并继续；一分钟内连抛三次判定崩溃环才退出
+2026-12-31T06:02:42.0765184Z   ✔ crashguard：__reset 后重新安装不会把同一个错误记两遍
+2026-12-31T06:02:42.0783533Z   ✔ android/*.java 里不能出现 Kotlin 专属的写法
+2026-12-31T06:02:42.0787820Z   ✔ 界面指纹：末位抖动不推 SSE，百分比/状态变了必须推
+2026-12-31T06:02:42.0840212Z   解码线程：2 条就绪（解密 / 解压 / sha1 都不在 Node 主线程上）
+2026-12-31T06:02:42.1417834Z   ✔ 解码线程直写磁盘：校验长度/sha 后自己写，明文不回主线程
+2026-12-31T06:02:42.1437491Z   ✔ 收包缓冲池：解码完密文缓冲会回池（否则每块都新分配 1 MB）
+2026-12-31T06:02:42.1656968Z   ✔ 解码缓冲池：连续多块复用同一块内存，内容逐字节一致
+2026-12-31T06:02:42.4220960Z   ✔ CPU 账单：主线程/平台线程分得清，窗口区间只算一遍
+2026-12-31T06:02:42.4242406Z   ✔ 任务汇总行：完成只报用时，失败必须带原因，冻结要写出来
+2026-12-31T06:02:42.4243053Z   ✔ 冻结记账：区间重叠求和、边界、乱序、无效区间
+2026-12-31T06:02:42.4243683Z   ✔ 冻结记账：迟到窗口的判定（抖动不算、真卡不算、冻结才算）
+2026-12-31T06:02:42.4244192Z   ✔ 冻结记账：install 幂等、frozenBetween 只算区间内、__reset 清零
+2026-12-31T06:02:42.4825700Z   ✔ 后台闸门：一次只放行一件、FIFO、出错不影响后续、卡死会被强制放行
+2026-12-31T06:02:42.4831824Z   ✔ Range 解析：表驱动覆盖两套档位的全部边界
+2026-12-31T06:02:42.5537107Z 警告: v99.0.0 本地还不存在，按「打 tag 前预检」处理（只校验版本号）
+2026-12-31T06:02:42.5537601Z 警告: package.json 是 3.8.2，本次发 v99.0.0（流水线会回写，仅提示）
+2026-12-31T06:02:42.5909749Z   ✔ 发版纪律脚本：格式错要失败，新版本号要放行
+2026-12-31T06:02:42.6297968Z   ✔ SBOM 生成器：覆盖 npm 与 Rust 依赖、版本取 package.json 且无重复组件
+2026-12-31T06:02:42.7006153Z   ✔ Memo：TTL 内命中、同 key 单飞只发一次、过期先给旧值再后台刷新
+2026-12-31T06:02:42.7007882Z   ✔ Memo：delete 能摘掉不值得缓存的结果
+2026-12-31T06:02:42.7010792Z   ✔ Memo：失败不写缓存，下一次还能重试；LRU 上限会淘汰最旧的
+2026-12-31T06:02:42.7012961Z   ✔ 浏览缓存 key：换账号后登录指纹变化，不能复用上一个号的结果
+2026-12-31T06:02:42.7099203Z   LZMA 解码：lzma-wasm（wasm）就绪
+2026-12-31T06:02:42.7151229Z   ⚠ lzma-wasm 解压失败，本块改用内置 JS 解码器（Decompression read failed: dist overflow）
+2026-12-31T06:02:42.9932484Z   ✔ fuzz：VZip / VZstd 解析器在随机变异下只许「解开或报错」，不许挂死
+2026-12-31T06:02:43.0156893Z   ✔ 线程取块：一条线程自己收包 / 解密 / 解压 / 校验 / 按偏移落盘，明文不回主线程
+2026-12-31T06:02:43.0223469Z   ✔ 线程取块：fetchAndDecode 默认就走线程收包（主线程收包一次都不该被调用）
+2026-12-31T06:02:43.0271219Z   ⚠ 线程取块失败，本块改在主线程收（connect ECONNREFUSED 127.0.0.1:1）
+2026-12-31T06:02:43.0278749Z   ✔ 线程取块：连不上节点时自动退回主线程收包，这块照样能下下来
+2026-12-31T06:02:43.0671503Z   ✔ native TLS 异步收包：TSFN 回调直接传事件对象，真实错误不能被包装丢失
+2026-12-31T06:02:43.0732015Z   ✔ 线程取块：sha 不符判坏块且一个字节都不写
+2026-12-31T06:02:43.0748584Z   ✔ 线程取块：不认识的容器不算坏块，交给主线程按原路径解
+2026-12-31T06:02:43.1026677Z   ✔ 线程取块：并发的块不走单任务队列（网络等待期间线程还能接下一块）
+2026-12-31T06:02:43.1052660Z   ✔ 日志脱敏：Node 侧打印 accountName 必须走 logsafe.account
+2026-12-31T06:02:43.5457270Z   ✔ 隐私：仓库与 assets 包内不得出现个人信息或凭据
+2026-12-31T06:02:43.5505077Z   ✔ 分块解密：与 steam-crypto 等价；坏密文只报坏块，不会打死解码线程
+2026-12-31T06:02:43.5510076Z   ✔ 分块解密：native 与 JS 回退结果一致，分路计数可对账
+2026-12-31T06:02:43.6705281Z   ✔ 原子写：异步版与串行写入器各自落到自己的文件（多 hub 不串写）
+2026-12-31T06:02:43.7783246Z   ✔ 原子写：更早发出的异步写不会盖掉更新的同步写
+2026-12-31T06:02:43.7800971Z   ✔ 原子写：同一毫秒并发写同一文件，临时文件不互相截断
+2026-12-31T06:02:43.8009964Z   ✔ manifest 缓存对播放可见：下完再点播放不必再走一次网络请求
+2026-12-31T06:02:43.8015916Z   ✔ 日志采集开关：关掉后普通日志整条丢弃，错误与崩溃照旧落盘
+2026-12-31T06:02:43.8020418Z   ✔ ping-auth：下载中心 proof 使用派生密钥，主服务 proof 不能冒充 hub
+2026-12-31T06:02:43.8021617Z   ✔ errors：InvalidPassword 映射到账号或密码错误，不提示 Steam Guard
+2026-12-31T06:02:43.8666785Z   ✔ atomic-file：原子写保留旧文件语义，独占创建不覆盖胜者
+2026-12-31T06:02:43.8696442Z   ✔ active-marker / cachegc：跨进程心跳保护长任务，过期心跳仍可回收
+2026-12-31T06:02:43.8782999Z [dlhub] 下载中心监听失败: EADDRINUSE
+2026-12-31T06:02:43.8790705Z   ✔ dlhub：ping 校验派生 proof，伪造/占端口的假 hub 被拒
+2026-12-31T06:02:43.9000983Z   ✔ packjob：共享连接建立途中被重置会丢弃旧连接并重试；条件重置不误伤新连接
+2026-12-31T06:02:43.9004711Z   ✔ videoplay：prewarm 首次重连要按传入 client 重置共享连接，不因 s.client 未赋值而空转
+2026-12-31T06:02:43.9305685Z   ✔ videoplay：关闭会话会叫醒等待中的分块任务，且不再打开句柄/写盘/改统计
+2026-12-31T06:02:43.9308056Z   ✔ VZstd：native 返回长度不符直接报错，不污染复用缓冲
+2026-12-31T06:02:43.9312327Z   ✔ CI：发版工作流手动触发必须带 tag 且不能取消正在上传的发布
+2026-12-31T06:02:43.9346951Z   ✔ 账号代次：退出/换号后旧连接的 refreshToken 不能写回凭据，clear 后旧代次 saveToken 丢弃
+2026-12-31T06:02:44.0088033Z   ✔ 社区站 cookie：退出/换号后旧刷新不写缓存不返回，旧刷新收尾前新代次不并发建连接
+2026-12-31T06:02:44.4111990Z   ✔ 社区站 cookie：等跨进程登录锁期间退出，拿到锁后也不能继续旧账号刷新
+2026-12-31T06:02:44.4115347Z   ✔ 工坊登录态：等待 cookie 期间 resetWebLogin 后旧 cookie 不能装到新会话
+2026-12-31T06:02:44.4182608Z   [job d1] failed：用时 0 s，原因：账号已切换，下载已停止
+2026-12-31T06:02:44.4229866Z   [job d2] failed：用时 0 s，原因：退出登录
+2026-12-31T06:02:44.4283481Z   ✔ dlhub：账号切换立即中止 queued/downloading 并标可重试失败，旧 runner 退出前禁止同条目并发重试
+2026-12-31T06:02:44.4366773Z   [job d1] failed：用时 0 s，原因：HTTP 测试换号
+2026-12-31T06:02:44.4421330Z   ✔ dlhub HTTP：account-abort 中止任务并关闭播放会话；play/cache 拒绝数组请求体
+2026-12-31T06:02:44.4433068Z   ✔ 本机 JSON 鉴权：客户端只走 X-Wempkg-Ui 且普通请求不把 token 拼进 URL，非 2xx 有统一错误校验
+2026-12-31T06:02:44.4444016Z   ✔ 输出目录：父级是软链指向 .cache 时，即使目标子目录尚未创建也必须拒绝，且先校验后创建
+2026-12-31T06:02:44.4452301Z   ✔ 启动设置逐项容错：非法 outputDir/proxy/githubMirrors 互不连坐
+2026-12-31T06:02:44.4458332Z   ✔ 成品库：超大 project.json 不整块读取，且 zip 尾部/中央目录短读也能正确列出
+2026-12-31T06:02:44.4489709Z   ✔ 附近分享：取消/重试收口中间态，不再卡在 downloading 死循环
+2026-12-31T06:02:44.4493795Z   ✔ 附近分享：排队请求断开后释放队列与预留槽位
+2026-12-31T06:02:44.5021901Z   ✔ videoplay：本地整文件 Range 正常结束/中途断开都释放计数与读流
+2026-12-31T06:02:44.5030225Z   ✔ 路径边界：resolveInside 拒绝目录逃逸，outputFileByName 拒绝外指软链
+2026-12-31T06:02:44.5033551Z   ✔ 安卓更新器：416 分支必须核对 Content-Range 总长度
+2026-12-31T06:02:44.5033832Z 
+2026-12-31T06:02:44.5034070Z [21] 订阅 / 下载库 / 双队列 / 作者与评论（新增功能回归）
+2026-12-31T06:02:44.5103733Z   ✔ 本地订阅：字段清洗、合并、导出 JSON、删除
+2026-12-31T06:02:44.5111095Z   ✔ 订阅导入：可选择从 Steam 账号或 JSON 备份文件导入，安卓壳暂存 json 并校验后缀
+2026-12-31T06:02:44.5206887Z   ✔ 下载库：扫描元数据、更新、删除释放原始资源
+2026-12-31T06:02:44.5226458Z   [job d3] done：用时 0 s
+2026-12-31T06:02:44.7725549Z   [job d1] done：用时 0 s
+2026-12-31T06:02:45.0222660Z   [job d2] done：用时 0 s
+2026-12-31T06:02:45.0307317Z   ✔ 下载库重转与下载队列分离：下载被占满时转换队列仍能开跑
+2026-12-31T06:02:45.0330373Z   ✔ 账号订阅导入：优先请求工坊已订阅页并解析，页面结构异常时兜底提取 ID
+2026-12-31T06:02:45.0345209Z   ✔ 作者主页与评论：HTML/XML 解析、ID 校验与只读评论分页字段
+2026-12-31T06:02:45.0374947Z 
+2026-12-31T06:02:45.0375341Z [25] 附近分享：配对二维码 / 已配对列表 / 配对后直传 / 断点与校验
+2026-12-31T06:02:45.0386477Z   ✔ 附近分享：配对二维码协议、文件名清理与私网地址校验
+2026-12-31T06:02:45.0543469Z   📡 附近配对直连 10.1.0.85:42175 失败：发送端证书指纹不匹配，已拒绝连接；尝试局域网自动发现（本机 eth0:10.1.0.85）
+2026-12-31T06:02:46.6559076Z   ⚠ 附近配对自动发现未收到对方应答（本机 eth0:10.1.0.85）
+2026-12-31T06:02:46.6850830Z   📡 收到发送请求：测试手机（来源 10.1.0.85）
+2026-12-31T06:02:46.6880727Z   📡 已自动更新已配对设备地址：车机测试 10.99.0.2 -> 10.1.0.85
+2026-12-31T06:02:46.7132718Z   📡 附近分享已停止：接收端已完成接收
+2026-12-31T06:02:46.7344505Z   📡 收到发送请求：测试手机（来源 10.1.0.85）
+2026-12-31T06:02:46.7410335Z   📡 附近分享已停止：接收端已完成接收
+2026-12-31T06:02:46.7825153Z   📡 收到发送请求：测试手机（来源 10.1.0.85）
+2026-12-31T06:02:46.7944476Z   📡 附近分享已停止：接收端已完成接收
+2026-12-31T06:02:46.8296911Z   📡 附近分享已停止：测试结束
+2026-12-31T06:02:46.8559962Z   📡 配对服务已停止：测试结束
+2026-12-31T06:02:46.8585992Z   📡 附近配对直连 10.1.0.85:42175 失败：connect ECONNREFUSED 10.1.0.85:42175；尝试局域网自动发现（本机 eth0:10.1.0.85）
+2026-12-31T06:02:48.4590254Z   ⚠ 附近配对自动发现未收到对方应答（本机 eth0:10.1.0.85）
+2026-12-31T06:02:48.4593499Z   📡 配对服务已停止：清理
+2026-12-31T06:02:48.4615501Z   ✔ 附近分享：扫码配对写入已配对列表、配对后发送、校验/入库/去重、凭据与指纹拒绝
+2026-12-31T06:02:48.4747781Z   📡 附近分享已停止：测试结束
+2026-12-31T06:02:48.4988852Z   📡 配对服务已停止：清理
+2026-12-31T06:02:48.4996025Z   ✔ 附近分享：一次扫码双向配对、反向发送、双向解除与旧版单向兼容
+2026-12-31T06:02:48.5006767Z   ✔ 附近分享：局域网自动发现协议认证、非法报文与广播地址
+2026-12-31T06:02:48.5009188Z   ✔ 附近分享：Android 组播锁权限与释放路径
+2026-12-31T06:02:49.1538788Z   ✔ 附近分享：UDP 发现应答器只回复已配对设备、限速且端口冲突可降级
+2026-12-31T06:02:49.1863555Z   📡 已配对发送直连 10.1.0.85:39349 失败：connect ECONNREFUSED 10.1.0.85:39349；尝试自动发现（本机 eth0:10.1.0.85）
+2026-12-31T06:02:49.1878663Z   📡 已配对发送自动发现地址：10.1.0.85:37191
+2026-12-31T06:02:49.1898849Z   📡 收到发送请求：发现手机（来源 10.1.0.85）
+2026-12-31T06:02:49.2166643Z   📡 附近分享已停止：接收端已完成接收
+2026-12-31T06:02:49.2399607Z   📡 收到发送请求：发现手机（来源 10.1.0.85）
+2026-12-31T06:02:49.2505124Z   📡 附近分享已停止：接收端已完成接收
+2026-12-31T06:02:49.2869075Z   📡 收到发送请求：发现手机（来源 10.1.0.85）
+2026-12-31T06:02:49.2921517Z   📡 附近配对直连 10.1.0.85:39349 失败：connect ECONNREFUSED 10.1.0.85:39349；尝试局域网自动发现（本机 eth0:10.1.0.85）
+2026-12-31T06:02:49.2941785Z   📡 附近配对自动发现新地址：10.1.0.85:37191
+2026-12-31T06:02:49.3129199Z   📡 已配对地址 10.254.254.254:47823 与当前手机网络（eth0:10.1.0.85）不在同一网段，跳过直连，尝试自动发现
+2026-12-31T06:02:49.3541546Z   📡 附近分享已停止：开始新的分享会话
+2026-12-31T06:02:49.8136916Z   ⚠ 已配对发送未找到对方：当前网络（eth0:10.1.0.85）与已配对地址 10.254.254.254 不在同一网段
+2026-12-31T06:02:49.8146662Z   📡 附近分享已停止：清理并发测试会话
+2026-12-31T06:02:49.8150270Z   📡 配对服务已停止：清理
+2026-12-31T06:02:49.8164485Z   ✔ 附近分享：IP 变化自动发现新地址、二维码兜底、幂等发送与 Host 校验
+2026-12-31T06:02:49.8168667Z   ✔ 成品文件名：按 UTF-8 字节截断，超长中文标题仍可落盘
+2026-12-31T06:02:49.8276650Z   [job d1] done：用时 0 s
+2026-12-31T06:02:49.8478935Z   [job d2] done：用时 0 s
+2026-12-31T06:02:49.8581137Z   ✔ 本机导入任务：只接受导入目录的 .pkg/.zip，不参与账号中止，重载后仍可重试
+2026-12-31T06:02:49.8740042Z   [job d1] done：用时 0 s
+2026-12-31T06:02:49.8801422Z   ✔ 本机导入任务：成品产出后到达的取消请求按完成处理
+2026-12-31T06:02:49.9338564Z   [job d1] done：用时 0 s
+2026-12-31T06:02:49.9949226Z   [job d2] done：用时 0 s
+2026-12-31T06:02:49.9975883Z   [job d3] failed：用时 0 s，原因：桌面 pkg 解包失败：rust-tex pkg-extract 失败: 非法的字符串长度 1802465890（offset=0），可能不是 PKG/MPKG 文件
+2026-12-31T06:02:50.0453180Z   [job d4] failed：用时 0 s，原因：本机导入转换失败：rust-tex pkg-extract 失败: rust-tex pkg-list 失败: 非法的字符串长度 1802465890（offset=0），可能不是 PKG/MPKG 文件
+2026-12-31T06:02:50.0501277Z   ✔ 本机导入转换：解包桌面 pkg → 走转换管线输出 mpkg，同名自动编号并清理临时文件
+2026-12-31T06:02:50.1017448Z   [job d1] done：用时 0 s
+2026-12-31T06:02:50.1035199Z   [job d2] failed：用时 0 s，原因：原格式 zip 解包失败：不是有效的 ZIP 文件（文件过小）
+2026-12-31T06:02:50.1136153Z   ✔ 原格式 zip 导入转换：scene 原始资源解包 → 补 project.json → 输出 mpkg 并清理源文件
+2026-12-31T06:02:50.1199690Z   ✔ 文件名工具：按 UTF-8 字节截断并保留扩展名，长中文成品名不超系统上限
+2026-12-31T06:02:50.1809217Z   ✔ pinned HTTPS：响应体读取有总超时，首包后停住也能结束
+2026-12-31T06:02:50.1818019Z   已清理残留临时文件: /tmp/wempkg-test-stale-output-temps-1798696970180-r1p32/.mpkgtool-repair-1-2-abcdef.tmp
+2026-12-31T06:02:50.1819161Z   已清理残留临时文件: /tmp/wempkg-test-stale-output-temps-1798696970180-r1p32/.near-aaaaaaaaaaaaaaaaaaaaaaaa.part
+2026-12-31T06:02:50.1820798Z   已清理残留临时文件: /tmp/wempkg-test-stale-output-temps-1798696970180-r1p32/.recv-abc123.tmp
+2026-12-31T06:02:50.1823550Z   已清理残留临时文件: /tmp/wempkg-test-stale-output-temps-1798696970180-r1p32/成品.mpkg.tmp-123-456789-abcd1234
+2026-12-31T06:02:50.1825372Z   ✔ 成品目录：启动清理只删过期临时文件，不碰正常成品和新临时文件
+2026-12-31T06:02:50.1832255Z   ✔ 桌面 pkg 导入：preset / videoPreset / videoMagic 非法值校验
+2026-12-31T06:02:50.2171145Z   ✔ 输出锁：串行化、可重入，排他落位不覆盖已有成品
+2026-12-31T06:02:50.4028669Z   ✔ 附近分享：并发 /v1/send 只能有一个接收任务起跑，第二个立即 409
+2026-12-31T06:02:50.5569887Z   ✔ pinned HTTPS：响应头后停住会按空闲超时断开，不能永久挂住 for-await
+2026-12-31T06:02:51.5815350Z   ✔ 分块取数：超时/断流会归还收包缓冲，gzip 半截响应不挂死
+2026-12-31T06:02:51.5920889Z   ✔ 本机导入缓存：状态文件损坏/缺失时不误删活跃任务，活跃标记也受保护
+2026-12-31T06:02:51.8008519Z   ✔ 诊断口径：小样本不折算速率/CPU，系统冻结从解码窗口墙钟扣除
+2026-12-31T06:02:51.8012801Z   ✔ 诊断口径：小任务汇总不输出 ms/MB；SSE 不计入慢请求
+2026-12-31T06:02:51.8018737Z   ✔ 网络层：直连 TLS 保留建连字段并套用地址族偏好，CDN/CM 探测同步补齐
+2026-12-31T06:02:51.8023878Z   ✔ Android 边界：树路径拒绝穿越并校验 canonical 前缀，JNI argv 以 NULL 收尾且失败释放
+2026-12-31T06:02:51.8025485Z   ✔ 发布可追溯性：Release 附带构建时 nodejs-build.json 清单
+2026-12-31T06:02:51.8362715Z   ✔ P2-01 更新检查：签名清单通过才下发 sha256，失败/缺失关闭自动下载，无更新不请求
+2026-12-31T06:02:51.8362956Z 
+2026-12-31T06:02:51.8363104Z 结果: 486 通过 / 1 失败 / 1 跳过
+2026-12-31T06:02:51.8363421Z 
+2026-12-31T06:02:51.8363879Z 失败: 安卓 assets 里的 JS 必须与仓库源码一致（防止提交旧 zip）
+2026-12-31T06:02:51.8364609Z AssertionError [ERR_ASSERTION]: assets 里的 src/nearshare.js 落后于仓库源码，请重打 zip
+2026-12-31T06:02:51.8365153Z + actual - expected
+2026-12-31T06:02:51.8365407Z ... Skipped lines
+2026-12-31T06:02:51.8365602Z 
+2026-12-31T06:02:51.8365735Z   '// @ts-check\n' +
+2026-12-31T06:02:51.8366020Z     "'use strict';\n" +
+2026-12-31T06:02:51.8366303Z     '/**\n' +
+2026-12-31T06:02:51.8366647Z     ' * 附近分享：应用内二维码扫码直传。\n' +
+2026-12-31T06:02:51.8367459Z     ' *\n' +
+2026-12-31T06:02:51.8367730Z ...
+2026-12-31T06:02:51.8368048Z     'const STATION_PORT = 47823;\n' +
+2026-12-31T06:02:51.8368654Z -   '// 配对服务只服务已配对设备与配对弹窗的少量并发请求，不面向公网：\n' +
+2026-12-31T06:02:51.8369274Z -   '// 同时连接、慢请求都有上限，避免局域网内恶意客户端拖垮 Node 事件循环。\n' +
+2026-12-31T06:02:51.8369912Z -   'const STATION_MAX_CONNECTIONS = 16;\n' +
+2026-12-31T06:02:51.8370314Z -   'const STATION_HEADERS_TIMEOUT_MS = 10000;\n' +
+2026-12-31T06:02:51.8370641Z -   'const STATION_REQUEST_TIMEOUT_MS = 20000;\n' +
+2026-12-31T06:02:51.8370888Z     '\n' +
+2026-12-31T06:02:51.8371208Z     '/** 当前接收任务仍可能续传的断点文件名（含失败待重试），清理孤儿残留时必须保留。 */\n' +
+2026-12-31T06:02:51.8371489Z     'function activePartNames() {\n' +
+2026-12-31T06:02:51.8371745Z     '  const t = receiverTask;\n' +
+2026-12-31T06:02:51.8372043Z     '  if (!t || !Array.isArray(t.files)) return [];\n' +
+2026-12-31T06:02:51.8372301Z ...
+2026-12-31T06:02:51.8372563Z     '  const totalBytes = files.reduce((n, f) => n + f.size, 0);\n' +
+2026-12-31T06:02:51.8373347Z +   "  const doneBytes = files.reduce((n, f) => n + ((f.status === 'done' || f.status === 'skipped') ? f.size : 0), 0);\n" +
+2026-12-31T06:02:51.8373784Z +   '  recordHistory({\n' +
+2026-12-31T06:02:51.8374038Z +   "    direction: 'send',\n" +
+2026-12-31T06:02:51.8374464Z +   "    peerName: (s.target && s.target.name) || '已"... 67587 more characters
+2026-12-31T06:02:51.8374811Z -   '  const'... 68434 more characters
+2026-12-31T06:02:51.8374978Z 
+2026-12-31T06:02:51.8375186Z     at /home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:11814:12
+2026-12-31T06:02:51.8375617Z     at test (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:49:5)
+2026-12-31T06:02:51.8376094Z     at Object.<anonymous> (/home/runner/work/we-mpkg-rs/we-mpkg-rs/test/run-tests.js:11788:1)
+2026-12-31T06:02:51.8376546Z     at Module._compile (node:internal/modules/cjs/loader:1941:14)
+2026-12-31T06:02:51.8376899Z     at Object..js (node:internal/modules/cjs/loader:2072:10)
+2026-12-31T06:02:51.8377243Z     at Module.load (node:internal/modules/cjs/loader:1663:32)
+2026-12-31T06:02:51.8377587Z     at Module._load (node:internal/modules/cjs/loader:1453:12)
+2026-12-31T06:02:51.8377934Z     at wrapModuleLoad (node:internal/modules/cjs/loader:261:19)
+2026-12-31T06:02:51.8378370Z     at Module.executeUserEntryPoint [as runMain] (node:internal/modules/run_main:154:5)
+2026-12-31T06:02:51.8378751Z     at node:internal/main/run_main_module:33:47
+2026-12-31T06:02:51.8832710Z ##[error]Process completed with exit code 1.
+2026-12-31T06:02:51.8955710Z Post job cleanup.
+2026-12-31T06:02:51.9741178Z [command]/usr/bin/git version
+2026-12-31T06:02:51.9774008Z git version 2.56.1
+2026-12-31T06:02:51.9804681Z Temporarily overriding HOME='/home/runner/work/_temp/43e9fde1-a8b1-411d-8481-2741a268a519' before making global git config changes
+2026-12-31T06:02:51.9805881Z Adding repository directory to the temporary git global config as a safe directory
+2026-12-31T06:02:51.9811483Z [command]/usr/bin/git config --global --add safe.directory /home/runner/work/we-mpkg-rs/we-mpkg-rs
+2026-12-31T06:02:51.9850311Z Removing SSH command configuration
+2026-12-31T06:02:51.9856668Z [command]/usr/bin/git config --local --name-only --get-regexp core\.sshCommand
+2026-12-31T06:02:51.9894697Z [command]/usr/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'core\.sshCommand' && git config --local --unset-all 'core.sshCommand' || :"
+2026-12-31T06:02:52.0316604Z Removing HTTP extra header
+2026-12-31T06:02:52.0323016Z [command]/usr/bin/git config --local --name-only --get-regexp http\.https\:\/\/github\.com\/\.extraheader
+2026-12-31T06:02:52.0360359Z [command]/usr/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'http\.https\:\/\/github\.com\/\.extraheader' && git config --local --unset-all 'http.https://github.com/.extraheader' || :"
+2026-12-31T06:02:52.0637198Z Removing includeIf entries pointing to credentials config files
+2026-12-31T06:02:52.0643112Z [command]/usr/bin/git config --local --name-only --get-regexp ^includeIf\.gitdir:
+2026-12-31T06:02:52.0667307Z includeif.gitdir:/home/runner/work/we-mpkg-rs/we-mpkg-rs/.git.path
+2026-12-31T06:02:52.0668133Z includeif.gitdir:/home/runner/work/we-mpkg-rs/we-mpkg-rs/.git/worktrees/*.path
+2026-12-31T06:02:52.0668782Z includeif.gitdir:/github/workspace/.git.path
+2026-12-31T06:02:52.0669452Z includeif.gitdir:/github/workspace/.git/worktrees/*.path
+2026-12-31T06:02:52.0674243Z [command]/usr/bin/git config --local --get-all includeif.gitdir:/home/runner/work/we-mpkg-rs/we-mpkg-rs/.git.path
+2026-12-31T06:02:52.0696132Z /home/runner/work/_temp/git-credentials-72a28570-16ba-4114-9152-e199a5c4927e.config
+2026-12-31T06:02:52.0704024Z [command]/usr/bin/git config --local --unset includeif.gitdir:/home/runner/work/we-mpkg-rs/we-mpkg-rs/.git.path \/home\/runner\/work\/_temp\/git\-credentials\-72a28570\-16ba\-4114\-9152\-e199a5c4927e\.config
+2026-12-31T06:02:52.0737078Z [command]/usr/bin/git config --local --get-all includeif.gitdir:/home/runner/work/we-mpkg-rs/we-mpkg-rs/.git/worktrees/*.path
+2026-12-31T06:02:52.0757415Z /home/runner/work/_temp/git-credentials-72a28570-16ba-4114-9152-e199a5c4927e.config
+2026-12-31T06:02:52.0764283Z [command]/usr/bin/git config --local --unset includeif.gitdir:/home/runner/work/we-mpkg-rs/we-mpkg-rs/.git/worktrees/*.path \/home\/runner\/work\/_temp\/git\-credentials\-72a28570\-16ba\-4114\-9152\-e199a5c4927e\.config
+2026-12-31T06:02:52.0792345Z [command]/usr/bin/git config --local --get-all includeif.gitdir:/github/workspace/.git.path
+2026-12-31T06:02:52.0811721Z /github/runner_temp/git-credentials-72a28570-16ba-4114-9152-e199a5c4927e.config
+2026-12-31T06:02:52.0818682Z [command]/usr/bin/git config --local --unset includeif.gitdir:/github/workspace/.git.path \/github\/runner_temp\/git\-credentials\-72a28570\-16ba\-4114\-9152\-e199a5c4927e\.config
+2026-12-31T06:02:52.0916988Z [command]/usr/bin/git config --local --get-all includeif.gitdir:/github/workspace/.git/worktrees/*.path
+2026-12-31T06:02:52.0939535Z /github/runner_temp/git-credentials-72a28570-16ba-4114-9152-e199a5c4927e.config
+2026-12-31T06:02:52.0945654Z [command]/usr/bin/git config --local --unset includeif.gitdir:/github/workspace/.git/worktrees/*.path \/github\/runner_temp\/git\-credentials\-72a28570\-16ba\-4114\-9152\-e199a5c4927e\.config
+2026-12-31T06:02:52.0976252Z [command]/usr/bin/git submodule foreach --recursive git config --local --show-origin --name-only --get-regexp remote.origin.url
+2026-12-31T06:02:52.1213441Z Removing credentials config '/home/runner/work/_temp/git-credentials-72a28570-16ba-4114-9152-e199a5c4927e.config'
+2026-12-31T06:02:52.1362731Z Cleaning up orphan processes
