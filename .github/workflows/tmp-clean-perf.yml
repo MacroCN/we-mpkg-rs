@@ -1,0 +1,22 @@
+name: tmp-clean-perf
+
+on:
+  push:
+    branches: [beta]
+    paths:
+      - '.github/workflows/tmp-clean-perf.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  clean:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Delete merged perf branch
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          git -c http.extraheader="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)" push https://github.com/MacroCN/we-mpkg-rs.git --delete perf/diag-and-media-sandbox
