@@ -245,6 +245,35 @@ function sha(seed) {
     assert.strictEqual(shouldAuto(null), false);
   });
 
+  console.log('\n[边界 3] 发布流水线安全守卫');
+
+  await test('发布与安全 workflow：Actions 固定提交、checkout 不持久化凭据、发布权限分离', () => {
+    const root = path.join(__dirname, '..');
+    const wfDir = path.join(root, '.github', 'workflows');
+    const files = fs.readdirSync(wfDir).filter((f) => f.endsWith('.yml'));
+    assert.ok(files.length > 0, '应存在 workflow 文件');
+    for (const f of files) {
+      const y = fs.readFileSync(path.join(wfDir, f), 'utf8');
+      for (const m of y.matchAll(/uses:\s*([^\s#]+)/g)) {
+        assert.match(m[1], /^[^@]+@[0-9a-f]{40}$/, `${f} 的 Actions 必须固定到 40 位 commit SHA：${m[1]}`);
+      }
+      const checkouts = [...y.matchAll(/uses:\s*actions\/checkout@[0-9a-f]{40}[^\n]*\n((?:[ \t]+.*\n)*)/g)];
+      for (const m of checkouts) {
+        assert.match(m[1], /persist-credentials:\s*false/, `${f} 的 checkout 必须设置 persist-credentials: false`);
+      }
+    }
+    const rel = fs.readFileSync(path.join(wfDir, 'release.yml'), 'utf8');
+    assert.match(rel, /^permissions:\n  contents: read$/m, 'release 顶层默认只读');
+    assert.match(rel, /  android:\n[\s\S]*?    permissions:\n      contents: read/, '构建 job 只读');
+    assert.match(rel, /  publish:\n    name: Publish Release\n    needs: android[\s\S]*?    permissions:\n      contents: write/, '发布 job 独立持有写权限');
+    assert.ok(rel.includes('actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131'),
+      '发布 job 通过固定版本的 download-artifact 消费构建产物');
+    const bodyIdx = rel.indexOf('- name: Prepare release body');
+    const androidArt = rel.indexOf('name: android', bodyIdx);
+    assert.ok(bodyIdx > 0 && androidArt > bodyIdx, '发布正文在构建阶段生成并随 android 产物上传');
+    assert.ok(rel.includes('dist/release-body.md'), '发布正文随 artifact 传递');
+  });
+
   console.log(`\n边界结果: ${passed} 通过 / ${failed} 失败`);
   if (failed) {
     for (const f of failures) console.error(`\n失败: ${f.name}\n${f.error.stack}`);
