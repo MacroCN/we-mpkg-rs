@@ -26,6 +26,7 @@
 const fs = require('fs');
 const path = require('path');
 const { spawn, spawnSync } = require('child_process');
+const mediasandbox = require('./mediasandbox');
 
 const IN_MAIN_THREAD = (() => {
   try { return require('worker_threads').isMainThread; } catch { return true; }
@@ -44,23 +45,11 @@ const OP_CRC32 = 6;
 const OP_FETCH = 7;
 
 /**
- * 传给 rust-decode 子进程的最小环境变量白名单：
+ * 传给 rust-decode 子进程的最小环境变量白名单（统一由 mediasandbox 提供）：
  * 不把主服务环境里的令牌、代理凭据、签名密钥等泄露给处理不可信媒体的子进程。
- * 保留系统加载/临时目录与 rustls 可选自定义证书路径。
  */
-const CHILD_ENV_KEYS = [
-  'PATH', 'HOME', 'USERPROFILE', 'SystemRoot', 'WINDIR', 'TEMP', 'TMP', 'TMPDIR',
-  'LD_LIBRARY_PATH', 'LANG', 'LC_ALL', 'TZ', 'WEM_NATIVE_LIB_DIR',
-  'ANDROID_ROOT', 'ANDROID_DATA', 'ANDROID_ART_ROOT', 'ANDROID_I18N_ROOT', 'ANDROID_TZDATA_ROOT',
-  'SSL_CERT_FILE', 'NODE_EXTRA_CA_CERTS',
-];
 function childEnv() {
-  const out = {};
-  for (const k of CHILD_ENV_KEYS) {
-    const v = process.env[k];
-    if (v !== undefined) out[k] = v;
-  }
-  return out;
+  return mediasandbox.childEnv();
 }
 
 /** 安卓原生库目录候选（与 rusttex.js 同一套逻辑） */
@@ -204,7 +193,14 @@ function sleepMs(ms) {
   try { Atomics.wait(sleepCell, 0, 0, ms); } catch { /* ignore */ }
 }
 
-function writeAllSync(fd, buf, off = 0, len = buf.length) {
+/**
+ * 同步 helper 单次调用的硬超时：不可信压缩块/容器让 Rust 侧卡死时，
+ * 不能让调用线程无限等管道（EAGAIN 循环会永远转），到点杀子进程并返回失败由上层回退。
+ * 最大输出 64 MB，正常解码在几秒内；60 秒留足慢机余量。
+ */
+const SYNC_CALL_TIMEOUT_MS = 60000;
+
+function writeAllSync(fd, buf, off = 0, len = buf.length, deadline = Infinity) {
   let pos = off;
   const end = off + len;
   while (pos < end) {
@@ -212,7 +208,11 @@ function writeAllSync(fd, buf, off = 0, len = buf.length) {
     try {
       n = fs.writeSync(fd, buf, pos, end - pos);
     } catch (e) {
-      if (e && e.code === 'EAGAIN') { sleepMs(1); continue; }
+      if (e && e.code === 'EAGAIN') {
+        if (Date.now() >= deadline) throw new Error('rust-decode helper 写入超时');
+        sleepMs(1);
+        continue;
+      }
       throw e;
     }
     if (!(n > 0)) throw new Error('rust-decode helper write 失败');
@@ -220,7 +220,7 @@ function writeAllSync(fd, buf, off = 0, len = buf.length) {
   }
 }
 
-function readExactSync(fd, buf, off, len) {
+function readExactSync(fd, buf, off, len, deadline = Infinity) {
   let pos = off;
   const end = off + len;
   while (pos < end) {
@@ -228,7 +228,11 @@ function readExactSync(fd, buf, off, len) {
     try {
       n = fs.readSync(fd, buf, pos, end - pos, null);
     } catch (e) {
-      if (e && e.code === 'EAGAIN') { sleepMs(1); continue; }
+      if (e && e.code === 'EAGAIN') {
+        if (Date.now() >= deadline) throw new Error('rust-decode helper 读取超时');
+        sleepMs(1);
+        continue;
+      }
       throw e;
     }
     if (!(n > 0)) throw new Error('rust-decode helper 已退出');
@@ -256,17 +260,18 @@ function callSync(op, parts) {
   head[0] = op;
   head.writeUInt32BE(id >>> 0, 1);
   head.writeUInt32BE(total >>> 0, 5);
+  const deadline = Date.now() + SYNC_CALL_TIMEOUT_MS;
   try {
-    writeAllSync(st.inFd, head);
-    for (const p of parts) if (p.length) writeAllSync(st.inFd, p);
+    writeAllSync(st.inFd, head, 0, head.length, deadline);
+    for (const p of parts) if (p.length) writeAllSync(st.inFd, p, 0, p.length, deadline);
     const rh = Buffer.allocUnsafe(9);
-    readExactSync(st.outFd, rh, 0, 9);
+    readExactSync(st.outFd, rh, 0, 9, deadline);
     const status = rh[0];
     const rid = rh.readUInt32BE(1);
     const rlen = rh.readUInt32BE(5);
     if (rlen > MAX_FRAME) throw new Error('rust-decode 响应过大');
     const data = Buffer.allocUnsafe(rlen);
-    if (rlen) readExactSync(st.outFd, data, 0, rlen);
+    if (rlen) readExactSync(st.outFd, data, 0, rlen, deadline);
     if (rid !== (id >>> 0)) throw new Error('rust-decode 响应 id 不匹配');
     if (status !== 0) {
       lastError = new Error(data.toString('utf8') || 'rust-decode 执行失败');

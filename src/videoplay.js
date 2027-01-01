@@ -1,4 +1,5 @@
 'use strict';
+const mediasandbox = require('./mediasandbox');
 /**
  * 视频壁纸「预览壁纸」：不打包、不进下载中心，直接抽 manifest 里的 mp4 边下边播。
  *
@@ -2119,8 +2120,9 @@ function runFaststartRemux(s, out) {
       const videoMod = require('./video');
       const ffmpeg = videoMod.findFfmpeg();
       if (!ffmpeg) return resolve({ ok: false, reason: 'ffmpeg-missing' });
+      const guard = typeof videoMod.inputGuardFor === 'function' ? videoMod.inputGuardFor(s.filePath) : (videoMod.INPUT_GUARD || []);
       cp = require('child_process').spawn(ffmpeg, [
-        ...(videoMod.INPUT_GUARD || []),
+        ...guard,
         '-y', '-loglevel', 'error',
         '-i', s.filePath,
         '-map', '0:v:0', '-map', '0:a?',
@@ -2130,7 +2132,7 @@ function runFaststartRemux(s, out) {
         '-use_editlist', '0',
         '-movflags', '+faststart',
         '-f', 'mp4', tmp,
-      ], { windowsHide: true, timeout: 120 * 1000 });
+      ], { windowsHide: true, timeout: 120 * 1000, env: mediasandbox.childEnv(), shell: false });
     } catch { return resolve({ ok: false, reason: 'remux-failed' }); }
     const fail = () => {
       try { fs.rmSync(tmp, { force: true }); } catch { /* ignore */ }
@@ -2394,15 +2396,16 @@ function startAudioJob(id, filePath, out, generation) {
     if (!ffmpeg) { done(); return false; }
     const tmp = `${out}.${process.pid}.${Date.now()}.tmp`;
     tag.tmp = tmp;
+    const guard = typeof videoMod.inputGuardFor === 'function' ? videoMod.inputGuardFor(filePath) : (videoMod.INPUT_GUARD || []);
     const cp = require('child_process').spawn(ffmpeg, [
-      // 与转码共用一套输入侧加固：不读 stdin、只认本地文件类协议
-      ...videoMod.INPUT_GUARD,
+      // 与转码共用一套输入侧加固：不读 stdin、只认本地文件类协议、按扩展名锁定解复用器
+      ...guard,
       '-y', '-loglevel', 'error',
       '-i', filePath,
       '-vn', '-map', '0:a:0',
       '-c:a', 'aac', '-b:a', '192k',
       '-f', 'mp4', tmp,
-    ], { windowsHide: true, timeout: 60 * 1000 });
+    ], { windowsHide: true, timeout: 60 * 1000, env: mediasandbox.childEnv(), shell: false });
     tag.cp = cp;
     const stale = () => {
       // 会话换了 generation 或已经被关闭：旧任务绝不能 rename 成新的 audio.m4a。

@@ -24,6 +24,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { execFileSync, execFile } = require('child_process');
+const mediasandbox = require('./mediasandbox');
 
 const EXE = process.platform === 'win32' ? 'rust-tex.exe' : 'rust-tex';
 const MIN_VERSION = 3;
@@ -36,22 +37,12 @@ let lastError = null;
 let attempts = [];
 
 /**
- * 传给 rust-tex 子进程的最小环境。子进程处理的是不可信媒体；即使被利用，
- * 也不应看到主服务环境里的令牌、签名密钥、代理凭据等敏感变量。
- * 仍保留可执行文件加载/临时目录所需的系统变量。
+ * 传给 rust-tex 子进程的最小环境（统一由 mediasandbox 提供白名单）。
+ * 子进程处理的是不可信媒体；即使被利用，也不应看到主服务环境里的令牌、
+ * 签名密钥、代理凭据等敏感变量。
  */
-const CHILD_ENV_KEYS = [
-  'PATH', 'HOME', 'USERPROFILE', 'SystemRoot', 'WINDIR', 'TEMP', 'TMP', 'TMPDIR',
-  'LD_LIBRARY_PATH', 'LANG', 'LC_ALL', 'TZ', 'WEM_NATIVE_LIB_DIR',
-  'ANDROID_ROOT', 'ANDROID_DATA', 'ANDROID_ART_ROOT', 'ANDROID_I18N_ROOT', 'ANDROID_TZDATA_ROOT',
-];
 function childEnv() {
-  const out = {};
-  for (const k of CHILD_ENV_KEYS) {
-    const v = process.env[k];
-    if (v !== undefined) out[k] = v;
-  }
-  return out;
+  return mediasandbox.childEnv();
 }
 
 /**
@@ -298,6 +289,14 @@ function pkgList(file) {
   return { magic: info.magic, entryCount: info.entryCount, dataStart: info.dataStart, entries: info.entries };
 }
 
+/** pkgList 的异步版：主线程请求路径（成品库类型识别等）必须用它，避免 execFileSync 卡住事件循环 */
+async function pkgListAsync(file) {
+  const bin = requireEngine();
+  const info = await runAsync(bin, ['pkg-list', file], 120000, 128 * 1024 * 1024);
+  stats.pkg++;
+  return { magic: info.magic, entryCount: info.entryCount, dataStart: info.dataStart, entries: info.entries };
+}
+
 /** 目录 -> 容器文件（流式写；返回写入的条目表） */
 function pkgPack(dir, outFile, opts = {}) {
   const bin = requireEngine();
@@ -364,6 +363,25 @@ function pkgRead(file, ref) {
   }
 }
 
+/** pkgRead 的异步版：主线程请求路径专用，子进程读取 + 异步读回，不阻塞事件循环 */
+async function pkgReadAsync(file, ref) {
+  const bin = requireEngine();
+  const outFile = scratch('pkg-read.bin');
+  if (!outFile) throw new Error('临时目录创建失败（无法启动 rust-tex 容器读取）');
+  const args = ['pkg-read', file, outFile];
+  if (typeof ref === 'number') args.push('--index', String(ref));
+  else args.push('--path', String(ref));
+  try {
+    await runAsync(bin, args, 120000);
+    stats.pkg++;
+    return await fs.promises.readFile(outFile);
+  } catch (e) {
+    throw engineError('读取容器条目', e);
+  } finally {
+    try { await fs.promises.unlink(outFile); } catch { /* ignore */ }
+  }
+}
+
 /** 整包转换：逐条 tex 走 Rust 转换，其余原样，输出新容器（magic 可换） */
 function pkgConvert(inFile, outFile, opts = {}) {
   const bin = requireEngine();
@@ -403,6 +421,7 @@ function lz4Compress(buf) {
     maxBuffer: buf.length + (buf.length >> 8) + (1 << 20), // LZ4 最坏膨胀 ~0.4%
     stdio: ['pipe', 'pipe', 'pipe'],
     env: childEnv(),
+    windowsHide: true,
   });
   if (r.error || r.status !== 0) {
     const detail = r.error ? r.error.message : (r.stderr ? String(r.stderr).trim().slice(0, 200) : `退出码 ${r.status}`);
@@ -452,6 +471,7 @@ function pngDecode(buf, width, height) {
       timeout: 120000,
       stdio: ['pipe', 'pipe', 'pipe'],
       env: childEnv(),
+      windowsHide: true,
     });
     if (r.error || r.status !== 0 || !r.stdout) {
       const detail = r.error ? r.error.message : (r.stderr ? r.stderr.toString().trim() : `退出码 ${r.status}`);
@@ -481,6 +501,7 @@ function jpegDecode(buf) {
       timeout: 120000,
       stdio: ['pipe', 'pipe', 'pipe'],
       env: childEnv(),
+      windowsHide: true,
     });
     if (r.error || r.status !== 0 || !r.stdout) {
       const detail = r.error ? r.error.message : (r.stderr ? r.stderr.toString().trim() : `退出码 ${r.status}`);
@@ -562,6 +583,7 @@ function texConvertBatch(jobs, opts = {}) {
       maxBuffer: 16 << 20,
       stdio: ['ignore', 'pipe', 'pipe'],
       env: childEnv(),
+      windowsHide: true,
     });
     if (r.error || r.status !== 0) {
       const detail = r.error ? r.error.message : (r.stderr ? String(r.stderr).trim() : `退出码 ${r.status}`);
@@ -603,6 +625,7 @@ module.exports = {
   lz4Decompress,
   texConvert,
   pkgList,
+  pkgListAsync,
   pkgPack,
   pkgExtract,
   pkgExtractAsync,
@@ -610,6 +633,7 @@ module.exports = {
   runFailureReason,
   pkgConvert,
   pkgRead,
+  pkgReadAsync,
   texConvertBatch,
   pngDecode,
   jpegDecode,

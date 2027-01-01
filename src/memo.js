@@ -13,14 +13,16 @@
  */
 class Memo {
   /**
-   * @param {{ttlMs?:number, staleMs?:number, max?:number, now?:Function}} [opts]
+   * @param {{ttlMs?:number, staleMs?:number, max?:number, now?:Function, cacheable?:Function}} [opts]
    *   staleMs 是「过期后还能拿旧值顶多久」，0 表示过期即失效（不做 stale 回退）
+   *   cacheable 可选：返回 false 的结果（如空结果/风控壳）不写缓存，下次请求会重新抓
    */
   constructor(opts = {}) {
     this.ttlMs = Math.max(0, Number(opts.ttlMs) || 0);
     this.staleMs = Math.max(0, Number(opts.staleMs) || 0);
     this.max = Math.max(1, Number(opts.max) || 20);
     this.now = opts.now || (() => Date.now());
+    this.cacheable = typeof opts.cacheable === 'function' ? opts.cacheable : null;
     this.entries = new Map();   // key -> { at, value }
     this.inflight = new Map();  // key -> Promise
     this.generation = 0;        // clear() 后递增，拦住清空前发出的在途结果回填
@@ -104,7 +106,8 @@ class Memo {
     const p = Promise.resolve()
       .then(load)
       .then((value) => {
-        if (this.generation === gen) this.set(key, value);
+        // 不合格的结果（空列表 + 告警壳）不能覆盖缓存里的旧好数据，也不能被 TTL 留住
+        if (this.generation === gen && (!this.cacheable || this.cacheable(value))) this.set(key, value);
         return value;
       })
       .finally(() => {

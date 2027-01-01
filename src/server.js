@@ -1653,10 +1653,11 @@ const server = http.createServer(async (req, res) => {
       const files = await near.listOutputFiles();
       const oi = outputInfo();
       const jobMap = oi.loadJobOutputMap();
+      const localMeta = oi.readLocalOutputs();
       const out = await Promise.all(files.map(async (f) => {
         let info = { type: 'unknown', itemId: '' };
         try {
-          info = await oi.describeOutput(path.join(config.OUTPUT_DIR, f.name), f.name, f, jobMap);
+          info = await oi.describeOutput(path.join(config.OUTPUT_DIR, f.name), f.name, f, jobMap, localMeta);
         } catch { /* 类型识别失败不影响成品列出 */ }
         const fromNear = !!(meta[f.name] && meta[f.name].fromNear);
         return {

@@ -309,6 +309,31 @@ function sha(seed) {
     assert.strictEqual(vid.MAX_TRANSCODE_BYTES, vid.PKG_DATA_LIMIT, '转码输出上限应与包数据区上限一致');
     const vidSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'video.js'), 'utf8');
     assert.match(vidSrc, /'-fs',\s*String\(MAX_TRANSCODE_BYTES\)/, 'ffmpeg 转码必须限制输出大小');
+    // 统一媒体沙箱：ffmpeg 不能继承令牌/代理凭据，且按扩展名锁定输入解复用器
+    const sandbox = require('../src/mediasandbox');
+    const oldSecret = process.env.WE_MPKG_TEST_SECRET;
+    process.env.WE_MPKG_TEST_SECRET = 'must-not-leak';
+    try {
+      const env = sandbox.childEnv();
+      assert.ok(!('WE_MPKG_TEST_SECRET' in env), '媒体子进程环境不能继承敏感变量');
+      assert.ok(env.PATH !== undefined, '子进程仍需要 PATH 等最小系统变量');
+    } finally {
+      if (oldSecret === undefined) delete process.env.WE_MPKG_TEST_SECRET;
+      else process.env.WE_MPKG_TEST_SECRET = oldSecret;
+    }
+    assert.ok(sandbox.spawnOptions().shell === false, '子进程不能经过 shell');
+    assert.ok(vidSrc.includes("env: mediasandbox.childEnv()"), 'ffmpeg 调用必须使用最小环境变量');
+    assert.ok(vid.inputGuardFor('/tmp/a.mp4').join(' ').includes('-f mov'), 'mp4 输入要强制 mov 解复用器');
+    assert.ok(vid.inputGuardFor('/tmp/a.webm').join(' ').includes('-f matroska'), 'webm/mkv 输入要强制 matroska');
+    assert.ok(vidSrc.includes('inputGuardFor(file)') && vidSrc.includes('inputGuardFor(src)'), '探测与转码都要带输入封装锁定');
+    const vpSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'videoplay.js'), 'utf8');
+    assert.ok((vpSrc.match(/env: mediasandbox\.childEnv\(\)/g) || []).length >= 2, '播放侧 ffmpeg 也要最小环境');
+    assert.ok(vpSrc.includes('inputGuardFor('), '播放侧 ffmpeg 也要锁定输入解复用器');
+    const rtSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'rusttex.js'), 'utf8');
+    const ndSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'nativedecode.js'), 'utf8');
+    assert.ok(rtSrc.includes("require('./mediasandbox')") && ndSrc.includes("require('./mediasandbox')"),
+      'rust-tex/rust-decode 应共用媒体子进程环境白名单');
+    assert.match(ndSrc, /SYNC_CALL_TIMEOUT_MS\s*=\s*\d+/, '同步解码 helper 必须有硬超时，卡死不能无限等管道');
   });
 
   console.log('\n[边界 5] rusttex 原生解码进程隔离守卫');
@@ -327,6 +352,12 @@ function sha(seed) {
     assert.ok(gradle.includes('patchRustTexCli'), 'Gradle 打包前应有替换原生库为 CLI 可执行文件的任务');
     assert.ok(/rust-tex CLI ->/.test(gradle), 'Gradle 任务应输出替换日志');
     assert.ok(/librusttex\.so/.test(gradle), 'Gradle 任务应覆盖 librusttex.so');
+    // 原生 crate 也不能再残留 N-API addon 实现/依赖，避免以后误打回进程内 dlopen
+    const texCargo = fs.readFileSync(path.join(root, 'rust', 'tex-cli', 'Cargo.toml'), 'utf8');
+    assert.ok(!/napi/i.test(texCargo), 'rust/tex-cli 不能残留 N-API 依赖');
+    assert.ok(!fs.existsSync(path.join(root, 'rust', 'tex-cli', 'build.rs')), '不应保留链接 libnode 的 build.rs');
+    const texLib = fs.readFileSync(path.join(root, 'rust', 'tex-cli', 'src', 'lib.rs'), 'utf8');
+    assert.ok(!/napi|napi_derive|JsObject|Env\b/.test(texLib), 'rust-tex 的 lib.rs 不能再实现 N-API addon（只允许空占位）');
   });
 
   console.log('\n[边界 6] rust-decode 原生解码进程隔离守卫');

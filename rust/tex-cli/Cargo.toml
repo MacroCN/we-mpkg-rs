@@ -2,31 +2,25 @@
 name = "rust-tex"
 version = "3.0.0"
 edition = "2021"
-description = "we-mpkg 纹理热点 CLI（DXT 解码 / LZ4 块编解码），与 JS 实现逐字节对齐"
+description = "we-mpkg 纹理热点 CLI（DXT 解码 / LZ4 块编解码 / 容器读写），与 JS 实现逐字节对齐"
 license = "MIT"
+
+[lib]
+# 仅保留一个空 cdylib 目标以兼容现有移动端流水线对 librusttex.so 的中间产物占位：
+# 运行时不再有 N-API addon，所有能力只由 rust-tex 独立 CLI 提供；
+# Gradle 的 patchRustTexCli 会把可执行文件覆盖进 jniLibs/librusttex.so。
+name = "rusttex"
+path = "src/lib.rs"
+crate-type = ["cdylib"]
 
 [[bin]]
 name = "rust-tex"
 path = "src/main.rs"
 
-[lib]
-# cdylib 给 Node 直接 dlopen（librusttex.so，N-API addon）；rlib 给测试/复用
-name = "rusttex"
-crate-type = ["cdylib", "rlib"]
-
 [dependencies]
-napi-derive = "3"
-
-[target.'cfg(target_os = "android")'.dependencies]
-napi = { version = "3", default-features = false, features = ["napi3", "compat-mode"] }
-
-[target.'cfg(not(target_os = "android"))'.dependencies]
-napi = { version = "3", features = ["dyn-symbols", "compat-mode"] }
 
 [profile.release]
 opt-level = 3
 lto = true
 codegen-units = 1
-# 这是加载进宿主进程的 cdylib：必须保留 unwind，配合 #[napi(catch_unwind)] 把 Rust panic
-# 转成 JS 异常；panic = "abort" 会让一块坏纹理/坏容器直接带走整个应用进程
 strip = true
