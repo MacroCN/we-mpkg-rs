@@ -22,12 +22,17 @@ jobs:
           node-version: '24'
       - name: Apply patch and rebuild assets
         run: |
-          set -eux
+          set -e
+          echo start > /tmp/stage
           curl -fsSL "https://aka.doubaocdn.com/s/gYNdoXVeeG" -o /tmp/rust-decode-cli.patch
+          echo downloaded >> /tmp/stage
           echo "865a5c0f81d5119a3e3fb3aa15863d594558f124f89ff67ece8762af506b967b  /tmp/rust-decode-cli.patch" | sha256sum -c -
+          echo verified >> /tmp/stage
           git apply --check /tmp/rust-decode-cli.patch
           git apply /tmp/rust-decode-cli.patch
+          echo applied >> /tmp/stage
           npm ci --no-audit --no-fund
+          echo npmci >> /tmp/stage
           ASSETS=android/app/src/main/assets
           rm -rf "$ASSETS/nodejs-project"
           mkdir -p "$ASSETS/nodejs-project/bin"
@@ -37,8 +42,19 @@ jobs:
           find "$ASSETS/nodejs-project" -name '*.gz' -delete
           node tools/prune-node-modules.js "$ASSETS/nodejs-project/node_modules"
           node tools/make-assets-bundle.js "$ASSETS"
+          echo assets >> /tmp/stage
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -A
           git commit -m "refactor(decode): 将 rust-decode 原生 addon 改为独立子进程 CLI，隔离原生解码风险"
-          git -c http.extraheader="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)" push origin HEAD:refs/heads/tmp/rust-decode-cli
+          echo committed >> /tmp/stage
+          git push "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:refs/heads/tmp/rust-decode-cli
+      - name: Report failure
+        if: failure()
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          echo "stage: $(cat /tmp/stage 2>/dev/null || echo none)" > fail-info.txt
+          git add -A || true
+          git commit --allow-empty -m "debug: failure at $(cat /tmp/stage 2>/dev/null || echo none)" || true
+          git push "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:refs/heads/tmp/rust-decode-cli-fail || true
