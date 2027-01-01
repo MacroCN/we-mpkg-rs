@@ -43,7 +43,7 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git rm -q tools/tmp-rusttex-isolate.b64
           rm -f tools/tmp-rusttex-isolate.py
-          git add src/rusttex.js .github/workflows/release.yml .github/workflows/android-armv7.yml android/app/build.gradle android/app/src/main/assets/nodejs-project.zip android/app/src/main/assets/nodejs-build.json test/boundary-tests.js test/run-tests.js
+          git add src/rusttex.js android/app/build.gradle android/app/src/main/assets/nodejs-project.zip android/app/src/main/assets/nodejs-build.json test/boundary-tests.js
           if git diff --cached --quiet; then echo "no changes"; exit 0; fi
           git commit -m "security: rusttex 纹理解码改为独立子进程，停用进程内原生 addon"
           git remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
