@@ -101,7 +101,7 @@ android {
     }
 
     // 原生库必须解压到 nativeLibraryDir：
-    //   - librusttex.so 是 rust-tex 可执行文件，Node 侧要用 execFileSync 启动它；
+    //   - librusttex.so 在 APK 里是 rust-tex 独立子进程可执行文件（由下方 patchRustTexCli 替换 addon），Node 侧用 execFileSync 启动它；
     //   - Android 10+ 禁止 exec 应用数据目录里的文件，nativeLibraryDir 是唯一合法位置；
     //   - useLegacyPackaging=false 时 .so 只存在 APK 里，nativeLibraryDir 没有可执行文件，
     //     下载/打包阶段会报「未找到可用的 rust-tex」。
@@ -121,6 +121,43 @@ android {
     androidResources {
         noCompress += ['gz', 'mpkg', 'pkg', 'zip']
     }
+}
+
+// 不可信媒体隔离：APK 里的 librusttex.so 必须是独立 CLI 可执行文件，而不是会在
+// Node 主进程 dlopen 的 N-API addon。发布流水线镜像构建后会把 rust-tex 可执行文件放到
+// bin/rust-tex（arm64）或 rust/tex-cli/target/<triple>/release/rust-tex（armv7），
+// 这里在合并 jniLibs 之前替换掉；若 jniLibs 已有 librusttex.so 却找不到对应 CLI 二进制，
+// 直接失败，避免误把 addon 打进包。android-compile 这类没有 jniLibs 的构建则跳过。
+def rustTexCliAbis = (project.findProperty('abis')?.toString() ?: 'arm64-v8a')
+        .split(',')*.trim().findAll { it }
+def rustTexCliRepoRoot = rootProject.projectDir.parentFile
+def rustTexCliJniRoot = file('src/main/jniLibs')
+def rustTexCliCandidates = { String abi ->
+    def triple = abi == 'armeabi-v7a' ? 'armv7-linux-androideabi' : 'aarch64-linux-android'
+    [
+        new File(rustTexCliRepoRoot, 'bin/rust-tex'),
+        new File(rustTexCliRepoRoot, "rust/tex-cli/target/${triple}/release/rust-tex"),
+    ].findAll { it.isFile() }
+}
+def patchRustTexCli = tasks.register('patchRustTexCli') {
+    doLast {
+        rustTexCliAbis.each { abi ->
+            def dst = new File(rustTexCliJniRoot, "${abi}/librusttex.so")
+            if (!dst.exists()) return
+            def candidates = rustTexCliCandidates(abi)
+            if (candidates.isEmpty()) {
+                throw new GradleException("需要 rust-tex CLI 可执行文件来生成 ${abi}/librusttex.so：" +
+                        "先构建 rust/tex-cli 或放置 bin/rust-tex")
+            }
+            def src = candidates[0]
+            java.nio.file.Files.copy(src.toPath(), dst.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+            dst.setExecutable(true, false)
+            System.out.println("rust-tex CLI -> ${dst} (${src})")
+        }
+    }
+}
+tasks.matching { it.name == 'preBuild' || (it.name.startsWith('merge') && it.name.endsWith('JniLibFolders')) }.configureEach {
+    dependsOn(patchRustTexCli)
 }
 
 kotlin {

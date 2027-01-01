@@ -311,6 +311,21 @@ function sha(seed) {
     assert.match(vidSrc, /'-fs',\s*String\(MAX_TRANSCODE_BYTES\)/, 'ffmpeg 转码必须限制输出大小');
   });
 
+  console.log('\n[边界 5] rusttex 原生解码进程隔离守卫');
+
+  await test('rusttex 不得在当前进程 dlopen，Android 打包独立 CLI 可执行文件', () => {
+    const root = path.join(__dirname, '..');
+    const rtSrc = fs.readFileSync(path.join(root, 'src', 'rusttex.js'), 'utf8');
+    assert.ok(!rtSrc.includes('process.dlopen'), 'rusttex.js 不得在当前进程 dlopen 原生 addon');
+    assert.ok(!rtSrc.includes('usableAddon'), '不应保留进程内 addon 探测逻辑');
+    assert.ok(rtSrc.includes('execFileSync') && rtSrc.includes('spawnSync'), '原生解码应通过子进程 CLI 执行');
+    assert.ok(rtSrc.includes("librusttex.so"), 'Android CLI 候选应使用 librusttex.so（Gradle 打包前替换为可执行文件）');
+    const gradle = fs.readFileSync(path.join(root, 'android', 'app', 'build.gradle'), 'utf8');
+    assert.ok(gradle.includes('patchRustTexCli'), 'Gradle 打包前应有替换原生库为 CLI 可执行文件的任务');
+    assert.ok(/rust-tex CLI ->/.test(gradle), 'Gradle 任务应输出替换日志');
+    assert.ok(/librusttex\.so/.test(gradle), 'Gradle 任务应覆盖 librusttex.so');
+  });
+
   console.log(`\n边界结果: ${passed} 通过 / ${failed} 失败`);
   if (failed) {
     for (const f of failures) console.error(`\n失败: ${f.name}\n${f.error.stack}`);

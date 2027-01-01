@@ -6,9 +6,11 @@
 /**
  * rust-tex CLI 桥（阶段 1：DXT 解码 + LZ4 块编解码）。
  *
- * 调用方式完全对齐 ffmpeg：execFileSync + 参数数组，输入输出走临时文件，
- * 结果从 stdout 的 JSON 读。Rust 是必需组件：找不到可执行文件直接报错，
- * 3.0.4 起所有 JS 参照实现（DXT / LZ4 / 逐帧转换管线）已删除，不再有回落。
+ * 进程隔离：不再在当前 Node 进程 dlopen N-API addon（librusttex.so）。
+ * 工坊纹理/容器来自不可信内容，原生解码可能 panic/越界/分配失败甚至直接崩溃；
+ * 统一通过独立的 rust-tex 子进程（execFileSync/execFile/spawnSync）执行，
+ * 崩溃、超时或输出超限只影响子进程，不会带走主服务。
+ * 调用方式对齐 ffmpeg：参数数组 + 输入输出临时文件/管道，结果从 stdout 的 JSON 读。
  *
  * 探测顺序（第一个能跑通的胜出）：
  *   1. 环境变量 WE_RUST_TEX（显式指定）
@@ -33,66 +35,9 @@ let binVersion = null;
 let lastError = null;
 let attempts = [];
 
-// ---- N-API addon（librusttex.so）：首选路径 ----
-// 直接 dlopen 调 Rust 函数，省掉每次 spawn + 临时文件；探测顺序与 librustdecode 一致
-// （WEM_NATIVE_LIB_DIR → /proc/self/maps 反查 libnode 目录 → LD_LIBRARY_PATH）。
-// 必须主线程先 dlopen：napi-rs 2.x 第一个注册的 env 若是 worker，worker 退出会段错误。
-const IN_MAIN_THREAD = (() => {
-  try { return require('worker_threads').isMainThread; } catch { return true; }
-})();
-const MAIN_READY_ENV = 'WEM_TEX_MAIN_READY';
-let addonMod = null;
-let addonPath = null;
-let addonTried = false;
-let addonLastError = null;
-
-function addonFile() {
-  if (process.platform === 'win32') return 'rusttex.dll';
-  if (process.platform === 'darwin') return 'librusttex.dylib';
-  return 'librusttex.so';
-}
-
-function addonCandidates() {
-  const out = [];
-  for (const dir of androidNativeDirs()) out.push(path.join(dir, 'librusttex.so'));
-  out.push(path.join(__dirname, '..', 'rust', 'tex-cli', 'target', 'release', addonFile()));
-  out.push(path.join(__dirname, '..', '.cache', 'toolchain', 'lib', addonFile()));
-  return out;
-}
-
-function usableAddon(m) {
-  return !!(m && typeof m.dxtDecode === 'function' && typeof m.texConvert === 'function'
-    && typeof m.pkgList === 'function' && typeof m.lz4Compress === 'function');
-}
-
-/** 返回已加载的 addon 模块；不可用返回 null（结果缓存，主线程先加载并写 env 给 worker） */
+// ---- 进程隔离：不再在当前进程 dlopen 原生 addon ----
+// 保留 ensureAddon 函数名兼容旧调用点，始终返回 null，所有解码走下方 CLI 子进程分支。
 function ensureAddon() {
-  if (addonMod) return addonMod;
-  if (addonTried) return null;
-  if (!IN_MAIN_THREAD && process.env[MAIN_READY_ENV] !== '1') {
-    addonLastError = new Error('主线程尚未加载 rusttex addon（worker 不抢先注册 N-API env）');
-    return null;
-  }
-  addonTried = true;
-  for (const p of addonCandidates()) {
-    let exists = false;
-    try { exists = fs.existsSync(p); } catch { /* ignore */ }
-    if (!exists) continue;
-    try {
-      const m = { exports: {} };
-      process.dlopen(m, p);
-      if (usableAddon(m.exports)) {
-        addonMod = m.exports;
-        addonPath = p;
-        if (IN_MAIN_THREAD) process.env[MAIN_READY_ENV] = '1';
-        return addonMod;
-      }
-      addonLastError = new Error(`addon 导出不完整: ${p}`);
-    } catch (e) {
-      addonLastError = e;
-    }
-  }
-  if (IN_MAIN_THREAD) process.env[MAIN_READY_ENV] = '0';
   return null;
 }
 
@@ -172,12 +117,6 @@ function locate() {
   if (probe !== undefined) return probe;
   probe = null;
   attempts = [];
-  const a = ensureAddon();
-  if (a) {
-    probe = addonPath;
-    try { binVersion = a.addonVersion ? a.addonVersion() : '3.0.0'; } catch { binVersion = '3.0.0'; }
-    return probe;
-  }
   for (const file of candidates()) {
     if (usable(file)) { probe = file; break; }
   }
@@ -211,7 +150,7 @@ function info() {
   return {
     enabled: !!bin,
     engine: bin ? 'Rust' : 'JS',
-    mode: bin ? (addonMod ? 'addon' : 'cli') : null,
+    mode: bin ? 'cli' : null,
     path: bin || null,
     version: bin ? binVersion : null,
     error: bin ? null : lastError,
@@ -776,8 +715,7 @@ function cleanup() {
 }
 process.on('exit', cleanup);
 
-// 主线程在模块加载时先登记 N-API env（worker 才能安全 dlopen）；找不到 addon 就走 CLI
-try { ensureAddon(); } catch { /* ignore */ }
+// 原生解码全部走独立 rust-tex 子进程，模块加载阶段不再 dlopen addon。
 
 module.exports = {
   available,
