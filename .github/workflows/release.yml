@@ -4,9 +4,9 @@ name: Release
 # 本分支只做移动端：不再产出 Windows 绿色版与源码包。
 # 也可以手动触发，填写一个已存在的 tag。
 #
-# 构建与发布放在同一个 job 里：原来拆成 android + release 两个 job，要二次 checkout、
-# 走一圈 upload/download artifact、发布 job 还要再排一次队，实测 17 秒纯开销。
-# 同 job 里直接发 Release，APK 一条链路到底，也少了跨 job 传包这个易错环节。
+# 构建与发布拆成两个 job：构建 job 只有 contents: read，不接触发布写权限；
+# 构建产物、SBOM 与发布正文通过 artifact 交给独立的 publish job，后者是唯一持有
+# contents: write 的短任务，只负责下载产物并创建 Release。
 on:
   push:
     tags:
@@ -22,7 +22,7 @@ on:
         default: true
 
 permissions:
-  contents: write
+  contents: read
 
 # 同一个 ref 的发布串行跑，避免重复构建；正在跑的不要被打断（tag 发布必须完整出包）
 concurrency:
@@ -36,8 +36,12 @@ env:
 
 jobs:
   android:
-    name: Android APK & Release
+    name: Android APK build
     runs-on: ubuntu-latest
+    # 构建任务只读仓库内容，不拿写权限；发布由独立 publish job 处理
+    permissions:
+      contents: read
+    timeout-minutes: 90
     # armv7 流水线自己产出的 v<版本>-armv7 tag 也是 v 开头，这里挡掉，
     # 免得 32 位包的 tag 又触发一条 arm64 构建
     if: ${{ !endsWith(github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name, '-armv7') }}
@@ -381,17 +385,6 @@ jobs:
           # 结果 Release 上挂着两个字节完全相同的包，既占位又让人分不清该装哪个，已经去掉。
           ls -lh dist/we-mpkg-rs-android-*
 
-      # Release 挂了也还能从 Actions 产物里把包和 SBOM 捡回来
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: android
-          if-no-files-found: error
-          path: |
-            dist/we-mpkg-rs-android-*
-            dist/we-mpkg-rs-update-manifest-*.json
-            dist/we-mpkg-rs-sbom-*.cdx.json
-            dist/we-mpkg-rs-nodejs-build-*.json
-
       - name: Prepare release body
         run: |
           set -e
@@ -419,6 +412,49 @@ jobs:
           } >> dist/release-body.md
           echo "正文前几行："; head -n 5 dist/release-body.md
 
+      # Release 挂了也还能从 Actions 产物里把包、SBOM 与发布正文捡回来；
+      # 真正的写操作放到只做发布的 publish job，构建阶段不持有 contents: write。
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: android
+          if-no-files-found: error
+          path: |
+            dist/we-mpkg-rs-android-*
+            dist/we-mpkg-rs-update-manifest-*.json
+            dist/we-mpkg-rs-sbom-*.cdx.json
+            dist/we-mpkg-rs-nodejs-build-*.json
+            dist/release-body.md
+
+  publish:
+    name: Publish Release
+    needs: android
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: android
+          path: dist
+
+      - name: Resolve publish metadata
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_PUBLISH_BETA: ${{ inputs.publish_beta }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then tag="$INPUT_TAG"; else tag="$REF_NAME"; fi
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+          echo "VERSION=${tag#v}" >> "$GITHUB_ENV"
+          case "$tag" in *beta*) echo "IS_BETA=1" >> "$GITHUB_ENV" ;; *) echo "IS_BETA=0" >> "$GITHUB_ENV" ;; esac
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$INPUT_PUBLISH_BETA" != "true" ]; then
+            echo "PUBLISH_BETA=false" >> "$GITHUB_ENV"
+          else
+            echo "PUBLISH_BETA=true" >> "$GITHUB_ENV"
+          fi
+
       # 正式版和 beta 只差 prerelease / make_latest 两个字段，用一个步骤表达即可。
       # 以前拆成两个 action-gh-release，等于把 fail_on_unmatched_files 的坑复制了两遍
       # （v3.0.5 / v3.0.6 都栽在这）。
@@ -430,7 +466,7 @@ jobs:
           # 带 - 的 tag（如 v2.4.0-beta.1）发布为预发布，避免 /releases/latest 把 beta 推给正式版用户
           prerelease: ${{ env.IS_BETA == '1' }}
           make_latest: ${{ env.IS_BETA == '1' && 'false' || 'true' }}
-          # 正文由上一步从 RELEASE-NOTES-<版本>.txt 拼出来，再附上下载说明
+          # 正文由构建阶段从 RELEASE-NOTES-<版本>.txt 拼出来，再附上下载说明
           body_path: dist/release-body.md
           # 附件：APK、它的 .sha256、P2-01 签名更新清单，以及本版本的 CycloneDX SBOM（发版说明写在 body 里）
           files: |
