@@ -1,0 +1,50 @@
+name: tmp rusttex isolate
+
+on:
+  push:
+    branches: [beta]
+    paths:
+      - '.github/workflows/tmp-rusttex-isolate.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  patch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: beta
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Apply rusttex isolation patch
+        run: |
+          set -e
+          base64 -d tools/tmp-rusttex-isolate.b64 | gunzip > tools/tmp-rusttex-isolate.py
+          python3 tools/tmp-rusttex-isolate.py
+      - name: Rebuild nodejs-project.zip
+        run: |
+          set -e
+          cd android/app/src/main/assets
+          rm -rf nodejs-project
+          mkdir nodejs-project
+          unzip -q nodejs-project.zip -d nodejs-project
+          cp -a ../../../../../src/. nodejs-project/src/
+          cd ../../../../..
+          node tools/make-assets-bundle.js
+      - name: Commit and push
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git rm -q tools/tmp-rusttex-isolate.b64
+          rm -f tools/tmp-rusttex-isolate.py
+          git add src/rusttex.js .github/workflows/release.yml .github/workflows/android-armv7.yml android/app/build.gradle android/app/src/main/assets/nodejs-project.zip android/app/src/main/assets/nodejs-build.json test/boundary-tests.js test/run-tests.js
+          if git diff --cached --quiet; then echo "no changes"; exit 0; fi
+          git commit -m "security: rusttex 纹理解码改为独立子进程，停用进程内原生 addon"
+          git remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git push origin HEAD:beta
