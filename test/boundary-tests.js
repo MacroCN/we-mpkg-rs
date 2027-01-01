@@ -318,7 +318,10 @@ function sha(seed) {
     const rtSrc = fs.readFileSync(path.join(root, 'src', 'rusttex.js'), 'utf8');
     assert.ok(!rtSrc.includes('process.dlopen'), 'rusttex.js 不得在当前进程 dlopen 原生 addon');
     assert.ok(!rtSrc.includes('usableAddon'), '不应保留进程内 addon 探测逻辑');
+    assert.ok(!rtSrc.includes('ensureAddon'), '不应保留进程内 addon 兼容空壳');
     assert.ok(rtSrc.includes('execFileSync') && rtSrc.includes('spawnSync'), '原生解码应通过子进程 CLI 执行');
+    assert.ok(rtSrc.includes('function childEnv()') && rtSrc.includes('env: childEnv()'),
+      'rust-tex 子进程必须使用最小环境变量，避免泄露令牌/密钥/代理凭据');
     assert.ok(rtSrc.includes("librusttex.so"), 'Android CLI 候选应使用 librusttex.so（Gradle 打包前替换为可执行文件）');
     const gradle = fs.readFileSync(path.join(root, 'android', 'app', 'build.gradle'), 'utf8');
     assert.ok(gradle.includes('patchRustTexCli'), 'Gradle 打包前应有替换原生库为 CLI 可执行文件的任务');
