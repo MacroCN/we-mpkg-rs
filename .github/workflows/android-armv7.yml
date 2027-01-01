@@ -10,7 +10,7 @@ name: Android armv7
 #   - 两个包的构建环境不同（rust 目标不同，NDK 已统一到 r29），分开更好排错。
 #   - 同一条 Release 里靠附件名区分 ABI（-arm64- / -armv7-），应用内更新按本机 arch 挑包。
 #
-# 与 release.yml 的对齐点：keystore 用同一套 secrets，assets 同步与打包方式一致，
+# 与 release.yml 的对齐点：keystore 用同一套 secrets（仅绑定 release 环境的 publish job 可读），assets 同步与打包方式一致，
 # 只把 ABI 换成 armeabi-v7a、把 16 KB 页对齐去掉（32 位 ARM 设备是 4 KB 页）。
 #
 # 原生库来源：
@@ -38,7 +38,7 @@ on:
         default: false
 
 permissions:
-  contents: write
+  contents: read
 
 # 同一版本只跑一个；重复触发（手动 + tag）时后来者取消前者
 concurrency:
@@ -60,8 +60,12 @@ env:
 
 jobs:
   armv7:
-    name: armv7 APK
+    name: armv7 APK build
     runs-on: ubuntu-latest
+    # 构建 job 只读仓库内容、不接触签名密钥；签名与上传 Release 由绑定 release 环境的 publish job 处理
+    permissions:
+      contents: read
+    timeout-minutes: 90
     # beta 版本不出 armv7；-armv7 后缀的历史 tag 也挡掉（老的预发布不需要重建）
     if: ${{ !endsWith(github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name, '-armv7') && (github.event_name == 'workflow_dispatch' || (!contains(github.ref_name, '-beta.') && !endsWith(github.ref_name, '-armv7'))) }}
     steps:
@@ -196,14 +200,14 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: rust/decode
-          shared-key: rust-decode-android-armv7
+          shared-key: tex-cli-android-armv7
 
       - name: Build rust-tex (android armv7)
         run: |
           set -e
           rustup target add armv7-linux-androideabi
           TOOLCHAIN="$ANDROID_HOME/ndk/${ANDROID_NDK_VERSION}/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER="$TOOLCHAIN/armv7a-linux-androideabi24-clang"
+          export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER="$TOOLCHAIN/aarch64-linux-android24-clang"
           export CC_armv7_linux_androideabi="$TOOLCHAIN/armv7a-linux-androideabi24-clang"
           export AR_armv7_linux_androideabi="$TOOLCHAIN/llvm-ar"
           cargo build --release --target armv7-linux-androideabi --manifest-path rust/tex-cli/Cargo.toml
@@ -217,7 +221,7 @@ jobs:
         run: |
           set -e
           TOOLCHAIN="$ANDROID_HOME/ndk/${ANDROID_NDK_VERSION}/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER="$TOOLCHAIN/armv7a-linux-androideabi24-clang"
+          export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER="$TOOLCHAIN/aarch64-linux-android24-clang"
           export CC_armv7_linux_androideabi="$TOOLCHAIN/armv7a-linux-androideabi24-clang"
           export AR_armv7_linux_androideabi="$TOOLCHAIN/llvm-ar"
           cargo build --release --target armv7-linux-androideabi --manifest-path rust/decode/Cargo.toml
@@ -260,7 +264,77 @@ jobs:
           gradle -p android assembleRelease --no-daemon --console=plain \
             -Pabis=${ABI} -PappVersionName=${APP_VERSION}
 
-      - name: Sign with release key
+      - name: Package unsigned APK
+        run: |
+          set -e
+          mkdir -p dist
+          APK=$(find android/app/build/outputs/apk/release -name '*.apk' | head -1)
+          echo "raw apk: $APK"
+          UNSIGNED="dist/we-mpkg-rs-android-armv7-${VERSION}.apk.unsigned"
+          cp "$APK" "$UNSIGNED"
+          # 装机前先把 ABI 和原生库点名一遍，少一个都在这报错
+          unzip -l "$UNSIGNED" | grep -E "lib/${ABI}/"
+          for lib in libnode.so libc++_shared.so libffmpeg.so librusttex.so librustdecode.so libwempkg-node.so; do
+            unzip -l "$UNSIGNED" | grep -q "lib/${ABI}/${lib}" \
+              || { echo "::error::APK 缺少 lib/${ABI}/${lib}"; exit 1; }
+          done
+          if unzip -l "$UNSIGNED" | grep -qE 'lib/(arm64-v8a|x86)'; then
+            echo "::error::APK 里混进了非 armv7 的 ABI"; exit 1
+          fi
+          ls -lh "$UNSIGNED"
+
+      # Release 挂了也还能从 Actions 产物里把包捡回来
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: android-armv7
+          if-no-files-found: error
+          path: |
+            dist/we-mpkg-rs-android-armv7-*.apk.unsigned
+
+  # 签名与上传 Release 需要写权限和签名密钥，单独放进绑定 release 环境的短任务：
+  # 构建 job 只读且拿不到密钥；配置 required reviewers 后这里就是发版人工确认点。
+  publish:
+    name: Publish armv7 APK
+    needs: armv7
+    if: ${{ github.event_name == 'push' || inputs.publish == true }}
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          fetch-depth: 1
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: '24'
+
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Resolve publish metadata
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -e
+          if [ "$EVENT_NAME" = "push" ]; then TAG="$REF_NAME"; else TAG="$INPUT_TAG"; fi
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
+          echo "VERSION=${TAG#v}" >> "$GITHUB_ENV"
+
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: android-armv7
+          path: dist
+
+      - name: Sign APK and generate update manifest
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
@@ -269,52 +343,36 @@ jobs:
         run: |
           set -e
           mkdir -p output dist
-          APK=$(find android/app/build/outputs/apk/release -name '*.apk' | head -1)
-          echo "raw apk: $APK"
-          # 32 位 ARM 设备是 4 KB 页，不需要 zipalign -P 16；直接签名
+          APK="dist/we-mpkg-rs-android-armv7-${VERSION}.apk"
           printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > output/release.keystore
+          SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f | head -1)
+          if [ ! -x "$ANDROID_HOME/build-tools/${ANDROID_BUILD_TOOLS}/apksigner" ]; then
+            yes | "$SDKMANAGER" --licenses > /dev/null || true
+            "$SDKMANAGER" "build-tools;${ANDROID_BUILD_TOOLS}" > /dev/null
+          fi
           APKSIGNER="$ANDROID_HOME/build-tools/${ANDROID_BUILD_TOOLS}/apksigner"
+          # 32 位 ARM 设备是 4 KB 页，不需要 zipalign -P 16；直接签名
           "$APKSIGNER" sign --ks output/release.keystore \
             --ks-pass "pass:$ANDROID_KEYSTORE_PASSWORD" \
             --key-pass "pass:$ANDROID_KEY_PASSWORD" \
             --ks-key-alias "$ANDROID_KEY_ALIAS" \
-            --out "dist/we-mpkg-rs-android-armv7-${VERSION}.apk" "$APK"
-          # 装机前先把 ABI 和原生库点名一遍，少一个都在这报错
-          unzip -l "dist/we-mpkg-rs-android-armv7-${VERSION}.apk" | grep -E "lib/${ABI}/" 
-          for lib in libnode.so libc++_shared.so libffmpeg.so librusttex.so librustdecode.so libwempkg-node.so; do
-            unzip -l "dist/we-mpkg-rs-android-armv7-${VERSION}.apk" | grep -q "lib/${ABI}/${lib}" \
-              || { echo "::error::APK 缺少 lib/${ABI}/${lib}"; exit 1; }
-          done
-          if unzip -l "dist/we-mpkg-rs-android-armv7-${VERSION}.apk" | grep -qE 'lib/(arm64-v8a|x86)'; then
-            echo "::error::APK 里混进了非 armv7 的 ABI"; exit 1
-          fi
-          ls -lh "dist/we-mpkg-rs-android-armv7-${VERSION}.apk"
-          # apksigner 顺手会在旁边留一个 .idsig（v4 签名，增量安装用），Release 上不需要它
-          rm -f "dist/we-mpkg-rs-android-armv7-${VERSION}.apk.idsig"
+            --out "$APK" "${APK}.unsigned"
+          rm -f "${APK}.idsig" "${APK}.unsigned"
+          ls -lh "$APK"
           # 旁路 sha256：保留给人工核对与旧客户端；应用内更新以 P2-01 签名更新清单为准
           ( cd dist && sha256sum "we-mpkg-rs-android-armv7-${VERSION}.apk" > "we-mpkg-rs-android-armv7-${VERSION}.apk.sha256" )
-          cat "dist/we-mpkg-rs-android-armv7-${VERSION}.apk.sha256"
+          cat "$APK.sha256"
           # P2-01：与 arm64 同一把发布密钥签发 armv7 更新清单
           node tools/sign-update-manifest.js \
             --version "${VERSION}" --abi armv7 \
-            --apk "dist/we-mpkg-rs-android-armv7-${VERSION}.apk" \
+            --apk "$APK" \
             --out "dist/we-mpkg-rs-update-manifest-armv7-${VERSION}.json"
           cat "dist/we-mpkg-rs-update-manifest-armv7-${VERSION}.json"
-
-      # Release 挂了也还能从 Actions 产物里把包捡回来
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: android-armv7
-          if-no-files-found: error
-          path: |
-            dist/we-mpkg-rs-android-armv7-*
-            dist/we-mpkg-rs-update-manifest-armv7-*.json
 
       # 附件挂在 arm64 那条 Release 上（同一个 tag），不另开预发布。
       # 两条流水线并发，靠「等 Release 出现」避开同时创建同一个 tag 的 422：
       # 每 15s 查一次，最多等 15 分钟；arm64 那条挂了就自己建一个极简 Release 兜底。
       - name: Upload armv7 APK into versioned release
-        if: ${{ env.PUBLISH == 'true' }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |

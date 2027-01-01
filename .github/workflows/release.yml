@@ -5,8 +5,8 @@ name: Release
 # 也可以手动触发，填写一个已存在的 tag。
 #
 # 构建与发布拆成两个 job：构建 job 只有 contents: read，不接触发布写权限；
-# 构建产物、SBOM 与发布正文通过 artifact 交给独立的 publish job，后者是唯一持有
-# contents: write 的短任务，只负责下载产物并创建 Release。
+# 构建产物、SBOM 与发布正文通过 artifact 交给独立的 publish job，后者绑定 release 环境，
+# 是唯一持有 contents: write 和签名密钥的短任务，负责签名、签发更新清单并创建 Release。
 on:
   push:
     tags:
@@ -350,39 +350,14 @@ jobs:
           retention-days: 7
           path: android/build/reports/profile/
 
-      - name: Align 16 KB & sign with release key
-        env:
-          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+      - name: Align 16 KB (unsigned APK)
         run: |
-          mkdir -p output dist
+          mkdir -p dist
           APK=$(find android/app/build/outputs/apk/release -name '*.apk' | head -1)
           echo "raw apk: $APK"
-          node tools/zipalign16.js "$APK" output/_aligned.apk
-          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > output/release.keystore
-          APKSIGNER="$ANDROID_HOME/build-tools/${ANDROID_BUILD_TOOLS}/apksigner"
-          "$APKSIGNER" sign --ks output/release.keystore \
-            --ks-pass "pass:$ANDROID_KEYSTORE_PASSWORD" \
-            --key-pass "pass:$ANDROID_KEY_PASSWORD" \
-            --ks-key-alias "$ANDROID_KEY_ALIAS" \
-            --out output/_signed.apk output/_aligned.apk
-          cp output/_signed.apk "dist/we-mpkg-rs-android-arm64-${VERSION}.apk"
-          node tools/zipalign16.js "dist/we-mpkg-rs-android-arm64-${VERSION}.apk" --check
-          # 旁路 sha256：保留给人工核对与旧客户端；应用内更新以 P2-01 签名更新清单为准
-          # （清单里带签名保护的 sha256/大小，镜像无法伪造）
-          ( cd dist && sha256sum "we-mpkg-rs-android-arm64-${VERSION}.apk" > "we-mpkg-rs-android-arm64-${VERSION}.apk.sha256" )
-          cat "dist/we-mpkg-rs-android-arm64-${VERSION}.apk.sha256"
-          # P2-01：发布端用同一把发布密钥签发更新清单（版本、ABI、sha256、大小）；
-          # 客户端内置公钥验签通过后才允许应用内自动下载，加速镜像只负责传字节。
-          node tools/sign-update-manifest.js \
-            --version "${VERSION}" --abi arm64 \
-            --apk "dist/we-mpkg-rs-android-arm64-${VERSION}.apk" \
-            --out "dist/we-mpkg-rs-update-manifest-arm64-${VERSION}.json"
-          cat "dist/we-mpkg-rs-update-manifest-arm64-${VERSION}.json"
-          # 只发带 ABI 后缀的那一份。以前这里还留过一个不带后缀的同名副本给 3.2.6 之前的老客户端，
-          # 结果 Release 上挂着两个字节完全相同的包，既占位又让人分不清该装哪个，已经去掉。
+          # 构建 job 不接触签名密钥：只做 16 KB 对齐，签名与更新清单签发交给绑定 release 环境的 publish job
+          node tools/zipalign16.js "$APK" "dist/we-mpkg-rs-android-arm64-${VERSION}.apk.unsigned"
+          node tools/zipalign16.js "dist/we-mpkg-rs-android-arm64-${VERSION}.apk.unsigned" --check
           ls -lh dist/we-mpkg-rs-android-*
 
       - name: Prepare release body
@@ -419,8 +394,7 @@ jobs:
           name: android
           if-no-files-found: error
           path: |
-            dist/we-mpkg-rs-android-*
-            dist/we-mpkg-rs-update-manifest-*.json
+            dist/we-mpkg-rs-android-*.apk.unsigned
             dist/we-mpkg-rs-sbom-*.cdx.json
             dist/we-mpkg-rs-nodejs-build-*.json
             dist/release-body.md
@@ -434,8 +408,23 @@ jobs:
     environment: release
     permissions:
       contents: write
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          fetch-depth: 1
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: '24'
+
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with:
+          distribution: temurin
+          java-version: '17'
+
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           name: android
@@ -457,6 +446,42 @@ jobs:
           else
             echo "PUBLISH_BETA=true" >> "$GITHUB_ENV"
           fi
+
+      - name: Sign APK and generate update manifest
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          set -e
+          mkdir -p output dist
+          APK="dist/we-mpkg-rs-android-arm64-${VERSION}.apk"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > output/release.keystore
+          SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f | head -1)
+          if [ ! -x "$ANDROID_HOME/build-tools/${ANDROID_BUILD_TOOLS}/apksigner" ]; then
+            yes | "$SDKMANAGER" --licenses > /dev/null || true
+            "$SDKMANAGER" "build-tools;${ANDROID_BUILD_TOOLS}" > /dev/null
+          fi
+          APKSIGNER="$ANDROID_HOME/build-tools/${ANDROID_BUILD_TOOLS}/apksigner"
+          "$APKSIGNER" sign --ks output/release.keystore \
+            --ks-pass "pass:$ANDROID_KEYSTORE_PASSWORD" \
+            --key-pass "pass:$ANDROID_KEY_PASSWORD" \
+            --ks-key-alias "$ANDROID_KEY_ALIAS" \
+            --out "$APK" "${APK}.unsigned"
+          rm -f "${APK}.idsig" "${APK}.unsigned"
+          node tools/zipalign16.js "$APK" --check
+          # 旁路 sha256：保留给人工核对与旧客户端；应用内更新以 P2-01 签名更新清单为准
+          ( cd dist && sha256sum "we-mpkg-rs-android-arm64-${VERSION}.apk" > "we-mpkg-rs-android-arm64-${VERSION}.apk.sha256" )
+          cat "$APK.sha256"
+          # P2-01：发布端用同一把发布密钥签发更新清单（版本、ABI、sha256、大小）；
+          # 客户端内置公钥验签通过后才允许应用内自动下载，加速镜像只负责传字节。
+          node tools/sign-update-manifest.js \
+            --version "${VERSION}" --abi arm64 \
+            --apk "$APK" \
+            --out "dist/we-mpkg-rs-update-manifest-arm64-${VERSION}.json"
+          cat "dist/we-mpkg-rs-update-manifest-arm64-${VERSION}.json"
+          ls -lh dist/we-mpkg-rs-android-* dist/we-mpkg-rs-update-manifest-*.json
 
       # 正式版和 beta 只差 prerelease / make_latest 两个字段，用一个步骤表达即可。
       # 以前拆成两个 action-gh-release，等于把 fail_on_unmatched_files 的坑复制了两遍
