@@ -4,43 +4,64 @@
  */
 'use strict';
 /**
- * Rust 解码 addon 桥（librustdecode.so，N-API）。
+ * Rust 解码辅助程序桥（rust-decode 子进程，原 librustdecode N-API addon）。
  *
- * 把 VZip(LZMA) / VZstd(zstd) 分块解码从 wasm 换成 native。addon 是「增强」而非「必需」：
- * 加载失败、找不到文件、或单块解码抛错，都返回 null，由调用方回退 wasm / 内置 JS 实现，
- * 绝不让「想省 CPU」这件事把下载搞挂。
+ * 进程隔离：不再在当前 Node 进程 dlopen 原生 addon。
+ * VZip(LZMA) / VZstd(zstd) 分块解码、AES 分块解密、SHA1、CRC32、rustls 收包
+ * 全部交给独立 rust-decode 子进程（二进制帧协议走 stdin/stdout）。
+ * 原生侧 panic / 越界 / 分配失败只会终止子进程，由调用方回退 wasm / 内置 JS /
+ * Node https，绝不让「想省 CPU」这件事把下载搞挂。
  *
- * 探测顺序（第一个能用的胜出）：
- *   1. 环境变量 WEM_NATIVE_LIB_DIR（JNI 传入的原生库目录）
- *   2. 从 /proc/self/maps 反查 libnode.so 的加载目录（预编译 libwempkg-node.so 可能没设环境变量）
- *   3. LD_LIBRARY_PATH 里的每个目录
- *
- * 每个目录里先找 librustdecode.so，再找 librustdecode.node。
- * 加载方式按扩展名分派：.node 走 require；.so 走 process.dlopen。
- * 不能对 .so 先 require：require 不认 .so 扩展名，会把它当 JS 源码读一遍再抛 SyntaxError
- *（4 MB 的 ELF 白读一遍，还把 lastError 污染成看不懂的语法错误）。
+ * 进程模型：
+ *   - helper 模式：每条 JS 线程懒启动一条常驻子进程，按序处理同步 CPU 运算；
+ *   - fetch-helper 模式：每条解码 worker 懒启动一条并发收包子进程，支持多块并发在途，
+ *     进程内共享 rustls 连接池。
+ * 探测顺序（第一个能跑通的胜出）：
+ *   1. 环境变量 WEM_RUST_DECODE（显式指定）
+ *   2. 安卓原生库目录里的 librustdecode.so（Gradle/流水线打包的可执行文件）
+ *   3. 仓库 rust/decode/target/release/rust-decode（本地 cargo build 产物）
+ *   4. .cache/toolchain/bin/rust-decode 与 PATH
  */
 
 const fs = require('fs');
 const path = require('path');
+const { spawn, spawnSync } = require('child_process');
 
 const IN_MAIN_THREAD = (() => {
   try { return require('worker_threads').isMainThread; } catch { return true; }
 })();
 
-let probe; // undefined = 未探测；null = 不可用；object = addon 模块
-let lastError = null;
+const EXE = process.platform === 'win32' ? 'rust-decode.exe' : 'rust-decode';
+const MIN_VERSION = 1;
+const MAX_FRAME = 300 * 1024 * 1024;
+
+const OP_LZMA = 1;
+const OP_ZSTD = 2;
+const OP_DECRYPT = 3;
+const OP_SHA1 = 4;
+const OP_CRC32_UPDATE = 5;
+const OP_CRC32 = 6;
+const OP_FETCH = 7;
 
 /**
- * 主线程是否已经尝试过加载 native addon（无论成败）—— 用环境变量把这件事传给 worker。
- * 为什么必须主线程先加载：napi-rs 2.x 的 N-API 多 env 机制有个确定的段错误 ——
- * 「第一个注册的 env」如果是 worker 线程，该 worker 退出/销毁时整个进程直接 SIGSEGV，
- * 没有任何 Rust panic / JS 报错文本（宿主 Node 22 上单个 worker dlopen 后一退出就能复现；
- * 主线程先 dlopen 后，worker 反复建/停/退出都干净）。
- * 第一个 env 由主线程（长生命周期）注册后，worker 再 dlopen 只是给它自己的 env 登记，不会崩。
- * 模块变量不跨线程共享，所以走 process.env（worker 创建时继承父线程当时的 env 副本）。
+ * 传给 rust-decode 子进程的最小环境变量白名单：
+ * 不把主服务环境里的令牌、代理凭据、签名密钥等泄露给处理不可信媒体的子进程。
+ * 保留系统加载/临时目录与 rustls 可选自定义证书路径。
  */
-const MAIN_READY_ENV = 'WEM_NATIVE_MAIN_READY';
+const CHILD_ENV_KEYS = [
+  'PATH', 'HOME', 'USERPROFILE', 'SystemRoot', 'WINDIR', 'TEMP', 'TMP', 'TMPDIR',
+  'LD_LIBRARY_PATH', 'LANG', 'LC_ALL', 'TZ', 'WEM_NATIVE_LIB_DIR',
+  'ANDROID_ROOT', 'ANDROID_DATA', 'ANDROID_ART_ROOT', 'ANDROID_I18N_ROOT', 'ANDROID_TZDATA_ROOT',
+  'SSL_CERT_FILE', 'NODE_EXTRA_CA_CERTS',
+];
+function childEnv() {
+  const out = {};
+  for (const k of CHILD_ENV_KEYS) {
+    const v = process.env[k];
+    if (v !== undefined) out[k] = v;
+  }
+  return out;
+}
 
 /** 安卓原生库目录候选（与 rusttex.js 同一套逻辑） */
 function androidNativeDirs() {
@@ -60,143 +81,252 @@ function androidNativeDirs() {
   return dirs;
 }
 
-/** addon 模块形状（含有解压函数才算加载成功） */
-function usable(m) {
-  return !!(m && (typeof m.lzmaDecompress === 'function' || typeof m.zstdDecompress === 'function'));
+function candidates() {
+  const out = [];
+  // 安卓：nativeLibraryDir 里的 librustdecode.so 是安装时解出来的可执行文件，先试这里
+  for (const dir of androidNativeDirs()) {
+    out.push(path.join(dir, 'librustdecode.so'));
+    out.push(path.join(dir, EXE));
+  }
+  const env = process.env.WEM_RUST_DECODE || process.env.WE_RUST_DECODE;
+  if (env) out.push(env);
+  out.push(path.join(__dirname, '..', 'bin', EXE));
+  out.push(path.join(__dirname, '..', 'rust', 'decode', 'target', 'release', EXE));
+  out.push(path.join(__dirname, '..', '.cache', 'toolchain', 'bin', EXE));
+  if (process.env.PATH) {
+    const sep = process.platform === 'win32' ? ';' : ':';
+    for (const dir of process.env.PATH.split(sep)) {
+      if (dir) out.push(path.join(dir, EXE));
+    }
+  }
+  if (process.platform === 'android' || process.env.LD_LIBRARY_PATH) {
+    for (const dir of String(process.env.LD_LIBRARY_PATH || '').split(':')) {
+      if (!dir) continue;
+      out.push(path.join(dir, 'librustdecode.so'));
+      out.push(path.join(dir, EXE));
+    }
+  }
+  return out;
 }
 
-/** 单个候选路径试加载；返回可用的 addon 模块，否则 null（lastError 留作诊断） */
-function tryLoad(p) {
-  if (/\.node$/i.test(p)) {
-    // .node：标准 Node 原生扩展，require 即可
-    try {
-      const m = require(p);
-      if (usable(m)) return m;
-    } catch (e) {
-      lastError = e;
-    }
-    return null;
-  }
-  // .so：require 会把 ELF 当 JS 读（抛 SyntaxError），直接走 process.dlopen
+let probe; // undefined = 未探测；null = 不可用；string = 可执行文件路径
+let lastError = null;
+
+function usable(file) {
   try {
-    const m = { exports: {} };
-    process.dlopen(m, p);
-    if (usable(m.exports)) return m.exports;
+    if (!fs.statSync(file).isFile()) return false;
+    try { fs.chmodSync(file, 0o755); } catch { /* ignore */ }
+    const r = spawnSync(file, ['version'], {
+      encoding: 'utf8',
+      timeout: 5000,
+      stdio: ['ignore', 'pipe', 'ignore'],
+      env: childEnv(),
+      windowsHide: true,
+    });
+    if (r.error) { lastError = r.error; return false; }
+    const line = String(r.stdout || '').trim().split('\n').pop();
+    const info = JSON.parse(line);
+    return !!(info && info.ok === true && info.name === 'rust-decode'
+      && Number(String(info.version).split('.')[0]) >= MIN_VERSION);
   } catch (e) {
     lastError = e;
+    return false;
   }
-  return null;
 }
 
+/** 返回可用的 rust-decode 可执行文件路径；没有则 null（结果线程内缓存） */
 function load() {
   if (probe !== undefined) return probe;
   probe = null;
-  // worker 不许抢在主线程前面 dlopen：否则它就成了「第一个注册的 env」，
-  // 这条线程一退出进程就段错误（详见 MAIN_READY_ENV 的注释）。回退 wasm 即可。
-  if (!IN_MAIN_THREAD && process.env[MAIN_READY_ENV] !== '1') {
-    lastError = new Error('主线程尚未加载 native 解码（worker 不抢先注册 N-API env）');
-    return probe;
+  // 显式关闭（测试/排障）：WEM_RUST_DECODE=0 或 off 时直接回退 wasm/JS
+  const forceOff = String(process.env.WEM_RUST_DECODE || '').trim().toLowerCase();
+  if (forceOff === '0' || forceOff === 'off') return probe;
+  for (const file of candidates()) {
+    if (usable(file)) { probe = file; break; }
   }
+  if (IN_MAIN_THREAD) {
+    if (probe) console.log('  解码加速：rust-decode 子进程就绪 @ ' + probe);
+    else if (lastError) console.log('  解码加速：rust-decode 不可用，回退 wasm/JS（' + (lastError.message || lastError) + '）');
+  }
+  return probe;
+}
+
+// ---------------- 同步 CPU helper ----------------
+
+let helper = null; // { child, inFd, outFd, nextId, alive }
+let helperBroken = false;
+let syncFailures = 0;
+
+function getSyncHelper() {
+  if (helper && helper.alive) return helper;
+  if (helperBroken) return null;
+  const bin = load();
+  if (!bin) return null;
+  let child = null;
   try {
-    for (const dir of androidNativeDirs()) {
-      for (const name of ['librustdecode.so', 'librustdecode.node']) {
-        const p = path.join(dir, name);
-        let exists = false;
-        try { exists = fs.existsSync(p); } catch { /* ignore */ }
-        if (!exists) continue;
-        const m = tryLoad(p);
-        if (m) {
-          probe = m;
-          if (IN_MAIN_THREAD) {
-            process.env[MAIN_READY_ENV] = '1';
-            console.log('  解码加速：librustdecode（Rust native）就绪 @ ' + p);
-          }
-          return probe;
-        }
-      }
+    child = spawn(bin, ['helper'], {
+      stdio: ['pipe', 'pipe', 'ignore'],
+      env: childEnv(),
+      windowsHide: true,
+    });
+    child.on('error', () => { /* 下次调用会走写/读失败降级 */ });
+    child.on('exit', () => {
+      if (helper && helper.child === child) { helper.alive = false; helper = null; }
+    });
+    // 管道 fd 直接做阻塞读写：worker 线程里同步 IPC 不依赖事件循环。
+    const inFd = child.stdin && child.stdin._handle && child.stdin._handle.fd;
+    const outFd = child.stdout && child.stdout._handle && child.stdout._handle.fd;
+    if (typeof inFd !== 'number' || typeof outFd !== 'number') {
+      throw new Error('rust-decode helper 管道 fd 不可用');
     }
-    if (IN_MAIN_THREAD && lastError) {
-      console.log('  解码加速：librustdecode 不可用，回退 wasm/JS（' + (lastError.message || lastError) + '）');
-    }
+    const childStdin = child.stdin;
+    const childStdout = child.stdout;
+    try { child.stdin.on('error', () => { /* 由同步读写失败兜底 */ }); } catch { /* ignore */ }
+    try { child.stdout.on('error', () => { /* ignore */ }); } catch { /* ignore */ }
+    try { child.unref(); } catch { /* ignore */ }
+    try { childStdin.unref && childStdin.unref(); } catch { /* ignore */ }
+    try { childStdout.unref && childStdout.unref(); } catch { /* ignore */ }
+    const st = { child, inFd, outFd, nextId: 1, alive: true };
+    helper = st;
+    return st;
   } catch (e) {
     lastError = e;
+    helperBroken = true;
+    try { if (child) child.kill(); } catch { /* ignore */ }
+    return null;
   }
-  if (IN_MAIN_THREAD) process.env[MAIN_READY_ENV] = '0';
-  return null;
+}
+
+// Node 的 child_process 管道是 O_NONBLOCK：readSync/writeSync 可能抛 EAGAIN。
+// 用 Atomics.wait 做 1ms 退避，避免忙等烧 CPU（主线程与 worker 线程都可用）。
+const sleepCell = new Int32Array(new SharedArrayBuffer(4));
+function sleepMs(ms) {
+  try { Atomics.wait(sleepCell, 0, 0, ms); } catch { /* ignore */ }
+}
+
+function writeAllSync(fd, buf, off = 0, len = buf.length) {
+  let pos = off;
+  const end = off + len;
+  while (pos < end) {
+    let n = 0;
+    try {
+      n = fs.writeSync(fd, buf, pos, end - pos);
+    } catch (e) {
+      if (e && e.code === 'EAGAIN') { sleepMs(1); continue; }
+      throw e;
+    }
+    if (!(n > 0)) throw new Error('rust-decode helper write 失败');
+    pos += n;
+  }
+}
+
+function readExactSync(fd, buf, off, len) {
+  let pos = off;
+  const end = off + len;
+  while (pos < end) {
+    let n = 0;
+    try {
+      n = fs.readSync(fd, buf, pos, end - pos, null);
+    } catch (e) {
+      if (e && e.code === 'EAGAIN') { sleepMs(1); continue; }
+      throw e;
+    }
+    if (!(n > 0)) throw new Error('rust-decode helper 已退出');
+    pos += n;
+  }
+}
+
+/**
+ * 同步调用 helper。成功返回响应 payload Buffer；原生返回错误或 helper 故障返回 null。
+ * @param {number} op
+ * @param {Buffer[]} parts
+ * @returns {Buffer|null}
+ */
+function callSync(op, parts) {
+  const st = getSyncHelper();
+  if (!st) return null;
+  let total = 0;
+  for (const p of parts) {
+    total += p.length;
+    if (total > MAX_FRAME) { lastError = new Error('rust-decode 请求过大'); return null; }
+  }
+  const id = st.nextId++;
+  if (st.nextId > 0xffffffff) st.nextId = 1;
+  const head = Buffer.allocUnsafe(9);
+  head[0] = op;
+  head.writeUInt32BE(id >>> 0, 1);
+  head.writeUInt32BE(total >>> 0, 5);
+  try {
+    writeAllSync(st.inFd, head);
+    for (const p of parts) if (p.length) writeAllSync(st.inFd, p);
+    const rh = Buffer.allocUnsafe(9);
+    readExactSync(st.outFd, rh, 0, 9);
+    const status = rh[0];
+    const rid = rh.readUInt32BE(1);
+    const rlen = rh.readUInt32BE(5);
+    if (rlen > MAX_FRAME) throw new Error('rust-decode 响应过大');
+    const data = Buffer.allocUnsafe(rlen);
+    if (rlen) readExactSync(st.outFd, data, 0, rlen);
+    if (rid !== (id >>> 0)) throw new Error('rust-decode 响应 id 不匹配');
+    if (status !== 0) {
+      lastError = new Error(data.toString('utf8') || 'rust-decode 执行失败');
+      return null;
+    }
+    return data;
+  } catch (e) {
+    lastError = e;
+    st.alive = false;
+    if (helper === st) helper = null;
+    try { st.child.kill(); } catch { /* ignore */ }
+    syncFailures += 1;
+    if (syncFailures >= 3) helperBroken = true;
+    return null;
+  }
 }
 
 /** VZip 单块 LZMA 解码；不可用或失败返回 null */
 function lzmaDecompress(alone, size) {
-  const m = load();
-  if (!m || typeof m.lzmaDecompress !== 'function') return null;
-  try {
-    return m.lzmaDecompress(alone, size);
-  } catch (e) {
-    return null;
-  }
+  if (!alone || !Number.isFinite(size) || size <= 0 || size > 64 * 1024 * 1024) return null;
+  const s = Buffer.allocUnsafe(4);
+  s.writeUInt32BE(size >>> 0, 0);
+  return callSync(OP_LZMA, [s, Buffer.isBuffer(alone) ? alone : Buffer.from(alone)]);
 }
 
 /** VZstd 单块 zstd 解码；不可用或失败返回 null */
 function zstdDecompress(compressed, size) {
-  const m = load();
-  if (!m || typeof m.zstdDecompress !== 'function') return null;
-  try {
-    return m.zstdDecompress(compressed, size);
-  } catch (e) {
-    return null;
-  }
+  if (!compressed || !Number.isFinite(size) || size <= 0 || size > 64 * 1024 * 1024) return null;
+  const s = Buffer.allocUnsafe(4);
+  s.writeUInt32BE(size >>> 0, 0);
+  return callSync(OP_ZSTD, [s, Buffer.isBuffer(compressed) ? compressed : Buffer.from(compressed)]);
 }
 
 /** Steam 分块 AES-256-CBC 解密（前 16 字节 ECB 解 IV）；不可用或失败返回 null */
 function decryptChunk(input, key) {
-  const m = load();
-  if (!m || typeof m.decryptChunk !== 'function') return null;
-  try {
-    return m.decryptChunk(input, key);
-  } catch (e) {
-    return null;
-  }
+  if (!input || !key || key.length !== 32) return null;
+  return callSync(OP_DECRYPT, [Buffer.isBuffer(key) ? key : Buffer.from(key), Buffer.isBuffer(input) ? input : Buffer.from(input)]);
 }
 
 /** SHA-1（小写 hex）；不可用或失败返回 null */
 function sha1Hex(data) {
-  const m = load();
-  if (!m || typeof m.sha1Hex !== 'function') return null;
-  try {
-    return m.sha1Hex(data);
-  } catch (e) {
-    return null;
-  }
+  const out = callSync(OP_SHA1, [Buffer.isBuffer(data) ? data : Buffer.from(data)]);
+  return out ? out.toString('utf8') : null;
 }
-
 
 /** 增量 CRC32（与 zip.js crc32Update 同语义）；不可用返回 null */
 function crc32Update(crc, data) {
-  const m = load();
-  if (!m || typeof m.crc32Update !== 'function') return null;
-  try {
-    return m.crc32Update(crc >>> 0, data) >>> 0;
-  } catch (e) {
-    return null;
-  }
+  const s = Buffer.allocUnsafe(4);
+  s.writeUInt32BE(crc >>> 0, 0);
+  const out = callSync(OP_CRC32_UPDATE, [s, Buffer.isBuffer(data) ? data : Buffer.from(data)]);
+  return out && out.length === 4 ? out.readUInt32BE(0) : null;
 }
 
 /** 整块 CRC32（标准 IEEE）；不可用返回 null */
 function crc32(data) {
-  const m = load();
-  if (!m || typeof m.crc32 !== 'function') return null;
-  try {
-    return m.crc32(data) >>> 0;
-  } catch (e) {
-    return null;
-  }
+  const out = callSync(OP_CRC32, [Buffer.isBuffer(data) ? data : Buffer.from(data)]);
+  return out && out.length === 4 ? out.readUInt32BE(0) : null;
 }
 
-/** HTTPS 直连收包（rustls + ring）是否可用 */
-function fetchAvailable() {
-  const m = load();
-  return !!(m && typeof m.fetchHttpsStart === 'function' && typeof m.fetchHttpsSync === 'function');
-}
+// ---------------- HTTPS 收包（rustls + ring） ----------------
 
 /** N-API 的 timeout 参数是 u32；超时上限夹紧并取整，避免非法值在绑定层抛类型错误 */
 function fetchTimeoutMs(idleTimeoutMs) {
@@ -205,34 +335,238 @@ function fetchTimeoutMs(idleTimeoutMs) {
   return Math.max(1000, Math.min(0xffffffff, ms));
 }
 
-/** 同步 HTTPS GET（只在一次性收包基准线程里用：量的是当前线程 CPU）；失败抛错 */
-function fetchHttpsSync(req, idleTimeoutMs) {
-  const m = load();
-  if (!m || typeof m.fetchHttpsSync !== 'function') throw new Error('native TLS fetch 不可用');
-  return m.fetchHttpsSync(String(req.hostname || ''), Number(req.port) || 443, String(req.path || '/'),
-    String(req.vhost || req.hostname || ''), fetchTimeoutMs(idleTimeoutMs),
-    Number(req.family) === 0 ? 0 : 4);
+function encodeFetchReq(req, idleTimeoutMs) {
+  const host = Buffer.from(String(req.hostname || ''), 'utf8');
+  const vhost = Buffer.from(String(req.vhost || req.hostname || ''), 'utf8');
+  const pth = Buffer.from(String(req.path || '/'), 'utf8');
+  if (host.length > 65535 || vhost.length > 65535 || pth.length > 30 * 1024 * 1024) {
+    throw new Error('fetch 请求字段过长');
+  }
+  const port = Number(req.port) || 443;
+  if (!(port > 0 && port <= 65535)) throw new Error('端口非法: ' + port);
+  const family = Number(req.family) === 0 ? 0 : 4;
+  const buf = Buffer.allocUnsafe(2 + host.length + 2 + vhost.length + 4 + pth.length + 2 + 4 + 1);
+  let o = 0;
+  buf.writeUInt16BE(host.length, o); o += 2; host.copy(buf, o); o += host.length;
+  buf.writeUInt16BE(vhost.length, o); o += 2; vhost.copy(buf, o); o += vhost.length;
+  buf.writeUInt32BE(pth.length, o); o += 4; pth.copy(buf, o); o += pth.length;
+  buf.writeUInt16BE(port, o); o += 2;
+  buf.writeUInt32BE(fetchTimeoutMs(idleTimeoutMs), o); o += 4;
+  buf.writeUInt8(family, o);
+  return buf;
 }
 
-/** 异步 HTTPS GET（独立 Rust 线程 + TSFN 回调，返回 Promise）；失败 reject */
+function decodeFetchPayload(buf) {
+  let o = 0;
+  const str16 = () => {
+    if (o + 2 > buf.length) throw new Error('fetch 响应截断');
+    const n = buf.readUInt16BE(o); o += 2;
+    if (o + n > buf.length) throw new Error('fetch 响应截断');
+    const s = buf.toString('utf8', o, o + n); o += n;
+    return s;
+  };
+  const remoteAddress = str16();
+  const localAddress = str16();
+  if (o + 2 > buf.length) throw new Error('fetch 响应截断');
+  const remotePort = buf.readUInt16BE(o); o += 2;
+  const cipher = str16();
+  const protocol = str16();
+  if (o + 8 + 4 + 8 + 8 > buf.length) throw new Error('fetch 响应截断');
+  const firstMs = buf.readDoubleBE(o); o += 8;
+  const evts = buf.readUInt32BE(o); o += 4;
+  const copyMs = buf.readDoubleBE(o); o += 8;
+  const cpuMs = buf.readDoubleBE(o); o += 8;
+  return {
+    buf: buf.subarray(o),
+    socket: { remoteAddress, localAddress, remotePort, cipher, protocol },
+    firstMs,
+    evts,
+    copyMs,
+    cpuMs,
+  };
+}
+
+/** HTTPS 直连收包（rustls + ring）是否可用 */
+function fetchAvailable() {
+  return load() !== null;
+}
+
+/** 同步 HTTPS GET（只在一次性收包基准线程里用：量的是当前线程 CPU）；失败抛错 */
+function fetchHttpsSync(req, idleTimeoutMs) {
+  if (!load()) throw new Error('native TLS fetch 不可用');
+  const payload = encodeFetchReq(req, idleTimeoutMs);
+  const data = callSync(OP_FETCH, [payload]);
+  if (!data) throw lastError || new Error('native TLS fetch 失败');
+  return decodeFetchPayload(data);
+}
+
+// ---------------- 异步并发收包 helper（每条 worker 一条） ----------------
+
+let fetchHelper = null; // { child, pending, nextId, alive }
+let fetchBroken = false;
+let fetchFailures = 0;
+
+/** 收包 helper 空闲时 unref（不拖住进程退出），有在途请求时 ref（等响应） */
+function setFetchHandleRef(st, on) {
+  const fn = on ? 'ref' : 'unref';
+  try { if (st.child && typeof st.child[fn] === 'function') st.child[fn](); } catch { /* ignore */ }
+  try { if (st.child.stdin && typeof st.child.stdin[fn] === 'function') st.child.stdin[fn](); } catch { /* ignore */ }
+  try { if (st.child.stdout && typeof st.child.stdout[fn] === 'function') st.child.stdout[fn](); } catch { /* ignore */ }
+}
+
+function failFetchPending(st, err) {
+  for (const [, p] of st.pending) {
+    clearTimeout(p.timer);
+    p.reject(err);
+  }
+  st.pending.clear();
+}
+
+function failFetchHelper(st, err) {
+  if (!st || !st.alive) return;
+  st.alive = false;
+  failFetchPending(st, err);
+  if (fetchHelper === st) fetchHelper = null;
+  fetchFailures += 1;
+  if (fetchFailures >= 3) fetchBroken = true;
+  try { st.child.kill(); } catch { /* ignore */ }
+}
+
+function handleFetchFrame(st, status, id, buf) {
+  const p = st.pending.get(id);
+  if (!p) return;
+  st.pending.delete(id);
+  clearTimeout(p.timer);
+  if (st.pending.size === 0) setFetchHandleRef(st, false);
+  if (status !== 0) {
+    const msg = buf.toString('utf8') || 'native TLS fetch 失败';
+    p.reject(new Error(msg));
+    return;
+  }
+  try {
+    p.resolve(decodeFetchPayload(buf));
+  } catch (e) {
+    p.reject(e);
+  }
+}
+
+function onFetchStdoutData(st, chunk) {
+  if (!chunk || !chunk.length) return;
+  if (!st.rxHeader) { st.rxHeader = Buffer.allocUnsafe(9); st.rxHeaderFill = 0; }
+  let off = 0;
+  while (off < chunk.length) {
+    if (!st.rxResp) {
+      const need = 9 - st.rxHeaderFill;
+      const take = Math.min(need, chunk.length - off);
+      chunk.copy(st.rxHeader, st.rxHeaderFill, off, off + take);
+      st.rxHeaderFill += take;
+      off += take;
+      if (st.rxHeaderFill === 9) {
+        const status = st.rxHeader[0];
+        const id = st.rxHeader.readUInt32BE(1);
+        const len = st.rxHeader.readUInt32BE(5);
+        st.rxHeaderFill = 0;
+        if (len > MAX_FRAME) {
+          failFetchHelper(st, new Error('rust-decode 响应过大'));
+          return;
+        }
+        st.rxResp = { status, id, len, buf: Buffer.allocUnsafe(len), fill: 0 };
+        if (len === 0) {
+          const r = st.rxResp;
+          st.rxResp = null;
+          handleFetchFrame(st, r.status, r.id, r.buf);
+        }
+      }
+    } else {
+      const r = st.rxResp;
+      const need = r.len - r.fill;
+      const take = Math.min(need, chunk.length - off);
+      chunk.copy(r.buf, r.fill, off, off + take);
+      r.fill += take;
+      off += take;
+      if (r.fill === r.len) {
+        st.rxResp = null;
+        handleFetchFrame(st, r.status, r.id, r.buf);
+      }
+    }
+  }
+}
+
+function spawnFetchHelper() {
+  if (fetchBroken) return null;
+  const bin = load();
+  if (!bin) return null;
+  let child = null;
+  try {
+    child = spawn(bin, ['fetch-helper'], {
+      stdio: ['pipe', 'pipe', 'ignore'],
+      env: childEnv(),
+      windowsHide: true,
+    });
+    const st = { child, pending: new Map(), nextId: 1, alive: true, rxHeader: null, rxHeaderFill: 0, rxResp: null };
+    child.stdout.on('data', (c) => onFetchStdoutData(st, c));
+    child.stdin.on('error', () => { /* 写失败由写调用 catch 兜底 */ });
+    child.stdout.on('error', () => { /* exit 事件兜底 */ });
+    child.on('error', (e) => failFetchHelper(st, e));
+    child.on('exit', (code) => failFetchHelper(st, new Error(`rust-decode fetch helper 退出（${code}）`)));
+    // 空闲时 unref，避免 idle helper 拖住进程/worker 退出；有在途请求时再 ref。
+    setFetchHandleRef(st, false);
+    fetchFailures = 0;
+    return st;
+  } catch (e) {
+    lastError = e;
+    fetchBroken = true;
+    try { if (child) child.kill(); } catch { /* ignore */ }
+    return null;
+  }
+}
+
+/** 异步 HTTPS GET（子进程内独立 Rust 线程 + 连接池，支持并发在途）；失败 reject */
 function fetchHttpsAsync(req, idleTimeoutMs) {
-  const m = load();
-  if (!m || typeof m.fetchHttpsStart !== 'function') {
+  if (!load()) {
     return Promise.reject(new Error('native TLS fetch 不可用'));
   }
+  if (fetchBroken) {
+    return Promise.reject(new Error((lastError && lastError.message) || 'native TLS fetch 不可用'));
+  }
+  let payload;
+  try {
+    payload = encodeFetchReq(req, idleTimeoutMs);
+  } catch (e) {
+    return Promise.reject(e);
+  }
+  let st = fetchHelper;
+  if (!st || !st.alive) {
+    st = spawnFetchHelper();
+    if (!st) return Promise.reject(new Error((lastError && lastError.message) || 'native TLS fetch 不可用'));
+    fetchHelper = st;
+  }
   return new Promise((resolve, reject) => {
+    let id = st.nextId++;
+    if (st.nextId > 0xffffffff) st.nextId = 1;
+    if (id === 0) id = st.nextId++;
+    if (st.pending.size === 0) setFetchHandleRef(st, true);
+    const timeoutMs = Math.max(5000, fetchTimeoutMs(idleTimeoutMs)) + 30000;
+    const timer = setTimeout(() => {
+      if (st.pending.delete(id)) {
+        if (st.pending.size === 0) setFetchHandleRef(st, false);
+        reject(new Error('Request timed out'));
+      }
+    }, timeoutMs);
+    if (timer.unref) timer.unref();
+    st.pending.set(id, { resolve, reject, timer });
+    const head = Buffer.allocUnsafe(9);
+    head[0] = OP_FETCH;
+    head.writeUInt32BE(id >>> 0, 1);
+    head.writeUInt32BE(payload.length >>> 0, 5);
     try {
-      m.fetchHttpsStart(String(req.hostname || ''), Number(req.port) || 443, String(req.path || '/'),
-        String(req.vhost || req.hostname || ''), fetchTimeoutMs(idleTimeoutMs),
-        Number(req.family) === 0 ? 0 : 4, (ev) => {
-          // 兼容旧版/误包装的回调载荷：N-API TSFN 回调必须直接给事件对象，
-          // 若被包成单元素数组则先拆一层，避免真实错误被通用文案覆盖。
-          if (Array.isArray(ev) && ev.length === 1) ev = ev[0];
-          if (ev && ev.ok) resolve(ev);
-          else reject(new Error((ev && ev.error) || 'native TLS fetch 失败'));
-        });
+      st.child.stdin.write(head);
+      st.child.stdin.write(payload);
     } catch (e) {
+      clearTimeout(timer);
+      st.pending.delete(id);
       reject(e);
+      failFetchHelper(st, e);
     }
   });
 }

@@ -2,15 +2,18 @@
 name = "wempkg-decode"
 version = "1.0.0"
 edition = "2021"
-description = "we-mpkg 下载解码 native addon（VZip LZMA / VZstd zstd），与 JS/wasm 实现逐字节对齐"
+description = "we-mpkg 下载解码原生辅助程序（VZip LZMA / VZstd zstd / AES / SHA1 / CRC32 / rustls 收包），与 JS/wasm 实现逐字节对齐"
 license = "MIT"
 
 [lib]
-# cdylib 给 Node 加载（librustdecode.so）；rlib 让 cargo test 能链接单元测试
-crate-type = ["cdylib", "rlib"]
+name = "wempkg_decode"
+crate-type = ["rlib"]
+
+[[bin]]
+name = "rust-decode"
+path = "src/main.rs"
 
 [dependencies]
-napi-derive = "3"
 # 纯 Rust LZMA，lzma-wasm 的底层就是它（hasenbanck/lzma-rust2）。
 # 只开 std（解码），不开 encoder/lzip/xz/optimization：第一版走 100% safe Rust，交叉编译最稳。
 lzma-rust2 = { version = "0.27", default-features = false, features = ["std"] }
@@ -29,21 +32,8 @@ crc32fast = "1"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 webpki-roots = "1"
 rustls-pemfile = "2"
-
-# N-API 绑定分平台选符号解析方式（见 src/lib.rs 顶部与 build.rs）：
-#
-# - Android 不能开 dyn-symbols。napi-sys 的 dyn-symbols 用 dlopen(NULL) 取符号，
-#   而 bionic 的 dlopen(NULL) 得到的句柄只搜 default namespace、还跳过 RTLD_LOCAL 库；
-#   libnode.so 是 System.loadLibrary 加载在 classloader namespace 里的 RTLD_LOCAL 库，
-#   符号一个都找不到（实测：napi_register_module_v1 里 panic「Node-API symbol has not
-#   been loaded」→ panic in a function that cannot unwind → 进程 abort，下载一开就闪退）。
-#   改成 DT_NEEDED libnode.so（build.rs 传 -lnode），由动态链接器在加载时直接解析 napi_*。
-# - 宿主编译（cargo test / 桌面）开 dyn-symbols：测试机上没有 libnode，也能链接并跑单测。
-[target.'cfg(target_os = "android")'.dependencies]
-napi = { version = "3", default-features = false, features = ["napi4", "compat-mode"] }
-
-[target.'cfg(not(target_os = "android"))'.dependencies]
-napi = { version = "3", features = ["dyn-symbols", "napi4", "compat-mode"] }
+# 解码收包 helper 的线程 CPU 计时（诊断基准展示用）
+libc = "0.2"
 
 [profile.release]
 opt-level = 3
