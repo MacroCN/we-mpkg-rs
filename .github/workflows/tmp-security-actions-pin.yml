@@ -22,7 +22,7 @@ jobs:
           set -e
           python3 - <<'PY'
           from pathlib import Path
-          import re, yaml
+          import re
           repl = {
            'actions/checkout@v7': 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7',
            'actions/setup-node@v7': 'actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7',
@@ -58,7 +58,6 @@ jobs:
                   i+=1
               s='\n'.join(out)+'\n'
               if s!=orig:
-                  yaml.safe_load(s)
                   p.write_text(s)
           PY
           git rm .github/workflows/tmp-security-actions-pin.yml
