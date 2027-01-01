@@ -273,6 +273,24 @@ function sha(seed) {
     assert.ok(bodyIdx > 0 && androidArt > bodyIdx, '发布正文在构建阶段生成并随 android 产物上传');
     assert.ok(rel.includes('dist/release-body.md'), '发布正文随 artifact 传递');
     assert.match(rel, /  publish:[\s\S]*?    environment: release/, '发布 job 绑定 release 环境以支持审批隔离');
+    const relPublishIdx = rel.indexOf('  publish:');
+    const relAndroid = rel.slice(0, relPublishIdx);
+    assert.ok(!/secrets\.ANDROID_/.test(relAndroid), 'release 构建 job 不应接触签名密钥');
+    assert.match(rel.slice(relPublishIdx), /secrets\.ANDROID_KEYSTORE_BASE64/, '签名密钥仅在 release 发布 job 使用');
+    assert.ok(rel.includes('.apk.unsigned'), 'release 构建 job 只上传未签名 APK');
+
+    const arm = fs.readFileSync(path.join(wfDir, 'android-armv7.yml'), 'utf8');
+    assert.match(arm, /^permissions:\n  contents: read$/m, 'armv7 顶层默认只读');
+    const armPublishIdx = arm.indexOf('\n  publish:\n');
+    assert.ok(armPublishIdx > 0, 'armv7 应有独立发布 job');
+    const armBuild = arm.slice(arm.indexOf('\n  armv7:\n'), armPublishIdx);
+    const armPublish = arm.slice(armPublishIdx);
+    assert.match(armBuild, /^    permissions:\n      contents: read$/m, 'armv7 构建 job 只读');
+    assert.ok(!/secrets\.ANDROID_/.test(armBuild), 'armv7 构建 job 不应接触签名密钥');
+    assert.match(armPublish, /    environment: release/, 'armv7 发布 job 绑定 release 环境');
+    assert.match(armPublish, /^    permissions:\n      contents: write$/m, 'armv7 发布 job 才持有写权限');
+    assert.match(armPublish, /secrets\.ANDROID_KEYSTORE_BASE64/, 'armv7 签名密钥仅在发布 job 使用');
+    assert.ok(armBuild.includes('.apk.unsigned'), 'armv7 构建 job 只上传未签名 APK');
   });
 
   console.log(`\n边界结果: ${passed} 通过 / ${failed} 失败`);

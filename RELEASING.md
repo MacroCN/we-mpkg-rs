@@ -54,9 +54,13 @@ tag 里带 `beta` 时一样会发 **预发布 Release**（`prerelease=true`）�
 
 ### 5.1 发布环境审批（可选）
 
-`Release` 工作流的 `publish` job 绑定了名为 `release` 的环境。未配置保护规则时 GitHub 会自动创建该环境（无审批，行为不变）；
-如需发版人工确认，可在仓库 `Settings → Environments → release` 中设置 `Required reviewers`，并限制只允许受保护的 tag/分支部署。
-启用后 tag 推送会先完成 `android` 构建，再在 `publish` 阶段等待审批；beta 渠道需要自动升级时请先确认是否需要启用审批。
+`Release` 与 `Android armv7` 两条工作流的构建 job 都只有 `contents: read` 且不接触签名密钥，只上传未签名 APK；
+签名和上传 Release 都由各自独立的 `publish` job 完成，它绑定名为 `release` 的环境并持有 `contents: write` 与签名密钥。
+未配置保护规则时 GitHub 会自动创建该环境（无审批，行为不变）；如需发版人工确认，可在仓库
+`Settings → Environments → release` 中设置 `Required reviewers`，并限制只允许受保护的 tag/分支部署。
+建议把 `ANDROID_KEYSTORE_BASE64` / `ANDROID_KEYSTORE_PASSWORD` / `ANDROID_KEY_PASSWORD` / `ANDROID_KEY_ALIAS`
+迁到 `release` 环境的 Environment secrets 并删除仓库级同名密钥，让未审批的构建 job 彻底拿不到私钥。
+启用审批后 tag 推送会先完成构建，再在 `publish` 阶段等待审批；beta 渠道需要自动升级时请先确认是否需要启用审批。
 
 ## 6. 发完自查
 
