@@ -140,8 +140,14 @@ fn push_str16(out: &mut Vec<u8>, s: &str) {
 
 #[cfg(unix)]
 fn thread_cpu_ms() -> f64 {
+    // libc crate 在 aarch64-linux-android 目标没有导出 RUSAGE_THREAD；
+    // Linux/Android 内核与 glibc/bionic 里该 who 值都为 1（非 Linux 退回进程级统计）。
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const RUSAGE_THREAD: libc::c_int = 1;
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    const RUSAGE_THREAD: libc::c_int = libc::RUSAGE_SELF;
     let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
-    if unsafe { libc::getrusage(libc::RUSAGE_THREAD, &mut ru) } != 0 {
+    if unsafe { libc::getrusage(RUSAGE_THREAD, &mut ru) } != 0 {
         return 0.0;
     }
     (ru.ru_utime.tv_sec as f64 * 1000.0 + ru.ru_utime.tv_usec as f64 / 1000.0)
