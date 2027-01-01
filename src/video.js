@@ -47,6 +47,8 @@ const INPUT_GUARD = ['-nostdin', '-protocol_whitelist', 'file,crypto,data'];
  * 视频超过预算就按「时长 → 码率」反算着压。上限常量只在 pkgformat.js 里定义一份。
  */
 const { PKG_DATA_LIMIT } = require('./pkgformat');
+// 不可信媒体隔离：转码输出不可能超过包数据区上限，超过即视为异常并清理
+const MAX_TRANSCODE_BYTES = PKG_DATA_LIMIT;
 
 const VIDEO_TARGETS = {
   high: { id: 'high', label: '2160p', maxLongEdge: 3840, kbps: 24000 },
@@ -299,9 +301,16 @@ function runTranscode(ffmpeg, src, dst, width, height, target, opts = {}) {
     // frameOnly：码流被截断/解不开时的兜底，只取一帧编成 H.264（图层还在，但不再动）
     ...(opts.frameOnly ? ['-frames:v', '1'] : []),
     '-movflags', '+faststart',
+    '-fs', String(MAX_TRANSCODE_BYTES),
     dst,
   ], { stdio: ['ignore', 'ignore', 'pipe'], timeout: (opts && opts.timeoutMs) || 10 * 60 * 1000, maxBuffer: 8 * 1024 * 1024 });
-  if (!fs.existsSync(dst) || fs.statSync(dst).size < 24) throw new Error('转码产物为空');
+  if (!fs.existsSync(dst)) throw new Error('转码产物为空');
+  const outSize = fs.statSync(dst).size;
+  if (outSize < 24) throw new Error('转码产物为空');
+  if (outSize >= MAX_TRANSCODE_BYTES) {
+    try { fs.rmSync(dst, { force: true }); } catch { /* ignore */ }
+    throw new Error('转码产物超过大小上限');
+  }
   const head = fs.readFileSync(dst).subarray(4, 8).toString('latin1');
   if (head !== 'ftyp') throw new Error('转码产物不是有效的 MP4');
   return probeVideoDims(ffmpeg, dst) || {
@@ -517,6 +526,7 @@ module.exports = {
   INPUT_GUARD,
   VIDEO_TARGETS,
   PKG_DATA_LIMIT,
+  MAX_TRANSCODE_BYTES,
   probeVideoMeta,
   parseVideoDurationSec,
   bitrateForSizeBudget,

@@ -293,6 +293,24 @@ function sha(seed) {
     assert.ok(armBuild.includes('.apk.unsigned'), 'armv7 构建 job 只上传未签名 APK');
   });
 
+  console.log('\n[边界 4] 不可信媒体隔离守卫');
+
+  await test('解码 worker 限制 V8 堆/栈且不继承调试参数；ffmpeg 输出有大小上限', () => {
+    const pool = require('../src/decodepool');
+    const limits = pool.WORKER_RESOURCE_LIMITS;
+    assert.ok(limits && limits.maxOldGenerationSizeMb > 0 && limits.maxOldGenerationSizeMb <= 256, '解码线程堆上限应在合理范围');
+    assert.ok(limits.maxYoungGenerationSizeMb > 0 && limits.maxYoungGenerationSizeMb <= 64, '新生代上限应在合理范围');
+    assert.ok(limits.stackSizeMb > 0 && limits.stackSizeMb <= 8, '栈上限应在合理范围');
+    assert.ok(Object.isFrozen(limits), '资源上限应冻结');
+    const poolSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'decodepool.js'), 'utf8');
+    assert.match(poolSrc, /new Worker\(WORKER_FILE,\s*\{[^}]*resourceLimits:/, 'worker 必须传入 resourceLimits');
+    assert.match(poolSrc, /execArgv:\s*\[\]/, 'worker 不应继承主进程 CLI 参数');
+    const vid = require('../src/video');
+    assert.strictEqual(vid.MAX_TRANSCODE_BYTES, vid.PKG_DATA_LIMIT, '转码输出上限应与包数据区上限一致');
+    const vidSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'video.js'), 'utf8');
+    assert.match(vidSrc, /'-fs',\s*String\(MAX_TRANSCODE_BYTES\)/, 'ffmpeg 转码必须限制输出大小');
+  });
+
   console.log(`\n边界结果: ${passed} 通过 / ${failed} 失败`);
   if (failed) {
     for (const f of failures) console.error(`\n失败: ${f.name}\n${f.error.stack}`);

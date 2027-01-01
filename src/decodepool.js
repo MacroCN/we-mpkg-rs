@@ -32,6 +32,18 @@ const WORKER_FILE = path.join(__dirname, 'decodeworker.js');
 const CHUNK_TIMEOUT_MS = 60000;
 
 /**
+ * 不可信媒体隔离：每条解码 worker 的 V8 资源上限。
+ * 工坊媒体/压缩块来自不可信内容，给 worker 的堆和栈设硬上限，
+ * 超限时只让这一条线程退出（由现有 dropWorker/主线程回退兜底），不拖垮整个 Node 进程；
+ * execArgv 置空，避免继承主进程的调试/实验参数。
+ */
+const WORKER_RESOURCE_LIMITS = Object.freeze({
+  maxOldGenerationSizeMb: 128,
+  maxYoungGenerationSizeMb: 16,
+  stackSizeMb: 4,
+});
+
+/**
  * 线程数默认 3（8 核以上）／2（4 核）：每条 V8 isolate + wasm 实例常驻约 40 MB，
  * 4 条实测稳态多占 120 MB，手机上不值当 —— 3 条已经能把单核占用摊掉三分之二。
  */
@@ -143,7 +155,7 @@ function spawnOne(Worker) {
     // 只靠 worker 自己回执「我是哪个 tid」不够稳 —— 回执丢了、或者线程被重建，
     // CPU 日志里就会漏标，看起来像「有一堆不明 worker 在烧核」。
     const before = taskTids();
-    const w = new Worker(WORKER_FILE);
+    const w = new Worker(WORKER_FILE, { resourceLimits: WORKER_RESOURCE_LIMITS, execArgv: [] });
     const slot = { w, busy: false, job: null, queue: [], done: 0, pending: new Map(), lzSeen: { native: 0, wasm: 0, js: 0 }, zsSeen: { native: 0, wasm: 0 }, csSeen: { dNative: 0, dJs: 0, sNative: 0, sJs: 0 } };
     setTimeout(() => {
       for (const tid of taskTids()) if (!before.has(tid)) decodeTids.add(Number(tid));
@@ -690,7 +702,7 @@ function shutdown() {
 }
 
 module.exports = {
-  available, decodeVzip, decodeChunk, fetchChunk, snapshot, shutdown, workerHeap, takeWorkerGc, WORKER_FILE, onPoolDown,
+  available, decodeVzip, decodeChunk, fetchChunk, snapshot, shutdown, workerHeap, takeWorkerGc, WORKER_FILE, WORKER_RESOURCE_LIMITS, onPoolDown,
   benchNet, getNetBench,
   /** 测试用：清掉缓存的收包基准结果 */
   __resetNetBench: () => { netBench = null; netBenchPending = null; },
