@@ -1,0 +1,21 @@
+we-mpkg-rs 3.8.6-beta.1
+
+本测试版用于验证发布链加固后的 beta 预发布流程，同时包含不可信媒体隔离、解码资源限制与若干性能微优化；覆盖安装保留已有数据，内嵌 Node.js 运行时保持 24.24.0。正式版发布时再合并 main。
+
+## 发布链加固测试
+
+- 第三方 Actions 全部固定 40 位 commit SHA，checkout 禁用凭据持久化，降低供应链与凭据残留风险。
+- 发布工作流拆分只读构建 job 与独立 publish job：构建阶段不接触发布写权限和签名密钥；签名、签发更新清单与上传 Release 收口到绑定 release 环境的 publish job，便于人工审批与环境密钥隔离。
+- 发布产物新增 CycloneDX SBOM、SHA-256 校验文件与签名更新清单；beta tag 发布为预发布 Release，不占用正式版 latest。
+- 本版专门用于验证加固后的 tag 构建、环境审批/密钥读取、签名与预发布 Release 上传链路。
+
+## 不可信媒体隔离
+
+- 纹理解码不再在当前 Node 进程加载原生 N-API addon：`rust-tex` 统一改为独立子进程执行，原生解码异常或崩溃不会带走主服务；Android 打包前将可执行 CLI 替换进 `librusttex.so`。
+- `rust-tex` 子进程仅继承最小环境变量白名单，不暴露主进程中的令牌、密钥与代理凭据；清理已失效的进程内 addon 分支。
+- 解码 worker 增加 V8 堆/栈资源限制并清空调试参数；ffmpeg 转码增加输出体积上限，超限立即终止并清理产物。
+
+## 性能与其他
+
+- 图片缓存统计改用 LongAdder，工具树列表补充稳定 key；beta/debug 默认开启日志采集，正式版默认关闭。
+- 验证：CI #722、Android compile #183 通过；本 beta 由加固后的 Release 流水线构建并发布。
