@@ -88,10 +88,7 @@ function decodeLzma(alone, size, into) {
   const nativeOut = nativedecode.lzmaDecompress(alone, size);
   if (nativeOut) {
     lzmaStats.nativeChunks += 1;
-    const view = Buffer.from(
-      nativeOut.buffer ? nativeOut.buffer : nativeOut,
-      nativeOut.byteOffset || 0,
-      nativeOut.length);
+    const view = Buffer.isBuffer(nativeOut) ? nativeOut : Buffer.from(nativeOut);
     // 有复用缓冲就拷进去：省掉每块一次 1 MB 的新分配
     if (into && into.length === view.length) { view.copy(into); return into; }
     return view;

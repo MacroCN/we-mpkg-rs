@@ -329,6 +329,32 @@ function sha(seed) {
     assert.ok(/librusttex\.so/.test(gradle), 'Gradle 任务应覆盖 librusttex.so');
   });
 
+  console.log('\n[边界 6] rust-decode 原生解码进程隔离守卫');
+
+  await test('rust-decode 不得在当前进程 dlopen，流水线打包独立 CLI 可执行文件', () => {
+    const root = path.join(__dirname, '..');
+    const ndSrc = fs.readFileSync(path.join(root, 'src', 'nativedecode.js'), 'utf8');
+    assert.ok(!ndSrc.includes('process.dlopen'), 'nativedecode.js 不得在当前进程 dlopen 原生 addon');
+    assert.ok(ndSrc.includes('function childEnv()') && ndSrc.includes('env: childEnv()'),
+      'rust-decode 子进程必须使用最小环境变量，避免泄露令牌/密钥/代理凭据');
+    assert.ok(ndSrc.includes("'helper'") && ndSrc.includes("'fetch-helper'"),
+      'CPU 与收包应分别通过 helper / fetch-helper 子进程模式执行');
+    const cargo = fs.readFileSync(path.join(root, 'rust', 'decode', 'Cargo.toml'), 'utf8');
+    assert.match(cargo, /\[\[bin\]\]\s*name = "rust-decode"/, 'rust/decode 应产出 rust-decode 可执行文件');
+    assert.ok(!/napi-derive|napi\s*=|crate-type\s*=\s*\[[^\]]*cdylib/.test(cargo),
+      'rust/decode 不应再编译 N-API addon');
+    assert.ok(!fs.existsSync(path.join(root, 'rust', 'decode', 'build.rs')),
+      '不应保留为 N-API addon 链接 libnode 的 build.rs');
+    const rel = fs.readFileSync(path.join(root, '.github', 'workflows', 'release.yml'), 'utf8');
+    assert.ok(rel.includes('--bin rust-decode') && rel.includes('release/rust-decode') && rel.includes('librustdecode.so'),
+      'release 流水线应构建并打包 rust-decode CLI 为 librustdecode.so');
+    assert.ok(!rel.includes('libwempkg_decode.so'), 'release 流水线不应再打包 cdylib addon');
+    const arm = fs.readFileSync(path.join(root, '.github', 'workflows', 'android-armv7.yml'), 'utf8');
+    assert.ok(arm.includes('--bin rust-decode') && arm.includes('release/rust-decode') && arm.includes('librustdecode.so'),
+      'armv7 流水线应构建并打包 rust-decode CLI 为 librustdecode.so');
+    assert.ok(!arm.includes('libwempkg_decode.so'), 'armv7 流水线不应再打包 cdylib addon');
+  });
+
   console.log(`\n边界结果: ${passed} 通过 / ${failed} 失败`);
   if (failed) {
     for (const f of failures) console.error(`\n失败: ${f.name}\n${f.error.stack}`);

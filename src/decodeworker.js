@@ -375,12 +375,12 @@ async function runNetBench(b) {
     const t0 = hr();
     let res;
     if (nativeTls) {
-      // 同步调用：Rust 收包跑在「这条基准线程」上，schedstat 量到的才是纯收包 CPU
+      // 同步调用：rust-decode helper 子进程里用 getrusage(RUSAGE_THREAD) 量纯收包线程 CPU
       const r = nativedecode.fetchHttpsSync(Object.assign({}, req, { family: family() }), idle);
       res = {
         buf: r.buf, socket: r.socket || null,
         evts: Number(r.evts) || 0, copyMs: Number(r.copyMs) || 0, firstMs: Number(r.firstMs) || 0,
-        engine: 'rust',
+        cpuMs: Number(r.cpuMs), engine: 'rust',
       };
     } else {
       res = await fetchRaw(req, idle);
@@ -389,7 +389,8 @@ async function runNetBench(b) {
     const c1 = threadCpuMs();
     const bytes = res.buf.length;
     const out = {
-      bytes, wallMs, cpuMs: c0 >= 0 && c1 >= 0 ? Math.max(0, c1 - c0) : -1,
+      bytes, wallMs,
+      cpuMs: Number.isFinite(res.cpuMs) ? res.cpuMs : (c0 >= 0 && c1 >= 0 ? Math.max(0, c1 - c0) : -1),
       evts: res.evts || 0, copyMs: res.copyMs || 0, firstMs: res.firstMs || 0,
       socket: res.socket || null, engine: res.engine || 'node',
     };
