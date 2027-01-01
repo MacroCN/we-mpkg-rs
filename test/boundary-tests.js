@@ -272,6 +272,7 @@ function sha(seed) {
     const androidArt = rel.indexOf('name: android', bodyIdx);
     assert.ok(bodyIdx > 0 && androidArt > bodyIdx, '发布正文在构建阶段生成并随 android 产物上传');
     assert.ok(rel.includes('dist/release-body.md'), '发布正文随 artifact 传递');
+    assert.match(rel, /  publish:[\s\S]*?    environment: release/, '发布 job 绑定 release 环境以支持审批隔离');
   });
 
   console.log(`\n边界结果: ${passed} 通过 / ${failed} 失败`);

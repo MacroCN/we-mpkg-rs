@@ -52,6 +52,12 @@ git tag v<版本> && git push origin v<版本>
 tag 里带 `beta` 时一样会发 **预发布 Release**（`prerelease=true`），因为应用内 Beta 通道靠
 `/releases` 列表和 asset 直链升级；正式版与 beta 只差 `prerelease` / `make_latest` 两个字段。
 
+### 5.1 发布环境审批（可选）
+
+`Release` 工作流的 `publish` job 绑定了名为 `release` 的环境。未配置保护规则时 GitHub 会自动创建该环境（无审批，行为不变）；
+如需发版人工确认，可在仓库 `Settings → Environments → release` 中设置 `Required reviewers`，并限制只允许受保护的 tag/分支部署。
+启用后 tag 推送会先完成 `android` 构建，再在 `publish` 阶段等待审批；beta 渠道需要自动升级时请先确认是否需要启用审批。
+
 ## 6. 发完自查
 
 - Release 工作流是否全绿（当前构建栈为 AGP 9.5.3 / Gradle 9.9.4 / Kotlin 2.4.21 / compileSdk 37.2）。

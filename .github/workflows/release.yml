@@ -429,6 +429,9 @@ jobs:
     name: Publish Release
     needs: android
     runs-on: ubuntu-latest
+    # 可选保护：仓库 Settings → Environments 里给 release 环境配置 required reviewers / 部署分支限制；
+    # 未配置保护规则时环境自动创建、行为不变。
+    environment: release
     permissions:
       contents: write
     timeout-minutes: 15
