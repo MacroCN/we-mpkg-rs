@@ -7735,6 +7735,8 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     fs.writeFileSync(path.join(src, 'preview.png'), PNG);
     const out = path.join(base, 'out');
     fs.mkdirSync(out);
+    const tool = path.join(base, 'toolbox');
+    fs.mkdirSync(tool);
     const pkg = path.join(out, 'sample.mpkg');
     rt.pkgPack(src, pkg, { magic: pkgformat.MAGIC_PC });
     const beforeBytes = fs.readFileSync(pkg);
@@ -7760,17 +7762,17 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     assert.strictEqual(Buffer.compare(fs.readFileSync(pkg), beforeBytes), 0, '修复不能覆盖或改动原成品');
     const repaired = path.join(out, rep.name);
 
-    const exPrev = await mt.extractMain(repaired, 'preview', out);
+    const exPrev = await mt.extractMain(repaired, 'preview', tool);
     assert.strictEqual(exPrev.entry, 'preview.png');
-    assert.strictEqual(Buffer.compare(fs.readFileSync(path.join(out, exPrev.file)), PNG), 0, '提取的预览图要与包内字节一致');
-    const exEntry = await mt.extractEntry(repaired, 'project.json', out);
-    assert.strictEqual(JSON.parse(fs.readFileSync(path.join(out, exEntry.file), 'utf8')).title, '工具箱测试');
+    assert.strictEqual(Buffer.compare(fs.readFileSync(path.join(tool, exPrev.file)), PNG), 0, '提取的预览图要与包内字节一致');
+    const exEntry = await mt.extractEntry(repaired, 'project.json', tool);
+    assert.strictEqual(JSON.parse(fs.readFileSync(path.join(tool, exEntry.file), 'utf8')).title, '工具箱测试');
 
-    const unpacked = await mt.unpackMpkg(repaired, out);
+    const unpacked = await mt.unpackMpkg(repaired, tool);
     assert.strictEqual(unpacked.entries, 3);
     assert.deepStrictEqual(unpacked.skipped, []);
-    assert.ok(fs.existsSync(path.join(out, unpacked.dir, 'scene.json')), '解包目录应保留目录结构');
-    assert.strictEqual(fs.statSync(path.join(out, unpacked.dir, 'preview.png')).size, PNG.length);
+    assert.ok(fs.existsSync(path.join(tool, unpacked.dir, 'scene.json')), '解包目录应保留目录结构');
+    assert.strictEqual(fs.statSync(path.join(tool, unpacked.dir, 'preview.png')).size, PNG.length);
 
     // 畸形/冲突条目：超长扩展名提取不能 ENAMETOOLONG；解包遇到单段超长或文件/目录同名时跳过坏条目而不是整体 500
     const rawEdgePkg = buildRawPkgFile([
@@ -7847,6 +7849,8 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     fs.writeFileSync(path.join(src, 'preview.png'), iconPng);
     const out = path.join(base, 'out');
     fs.mkdirSync(out, { recursive: true });
+    const tool = path.join(base, 'toolbox');
+    fs.mkdirSync(tool, { recursive: true });
     const pkg = path.join(out, 'scene-main.mpkg');
     rt.pkgPack(src, pkg, { magic: pkgformat.MAGIC_MOBILE });
 
@@ -7856,20 +7860,39 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     assert.ok(ins.entriesPreview.every((e) => typeof e.size === 'number' && e.size > 0), '每个条目都应带真实字节数');
     assert.ok(ins.entriesPreview.some((e) => e.path === 'materials/background.tex' && e.decode === true), '纹理条目应标记可解码');
 
-    const main = await mt.extractMain(pkg, 'main', out);
+    const main = await mt.extractMain(pkg, 'main', tool);
     assert.strictEqual(main.entry, 'materials/background.tex');
     assert.strictEqual(main.decoded, true, main.decodeError || '主图应解码成功');
-    assert.ok(fs.existsSync(path.join(out, main.file)), '应导出原始 TEX');
-    assert.ok(fs.existsSync(path.join(out, main.imageFile)), '应导出解码图片');
-    assert.strictEqual(Buffer.compare(fs.readFileSync(path.join(out, main.imageFile)), bgPng), 0, '直通 PNG 纹理应保留原始图片字节');
+    assert.ok(fs.existsSync(path.join(tool, main.file)), '应导出原始 TEX');
+    assert.ok(fs.existsSync(path.join(tool, main.imageFile)), '应导出解码图片');
+    assert.strictEqual(Buffer.compare(fs.readFileSync(path.join(tool, main.imageFile)), bgPng), 0, '直通 PNG 纹理应保留原始图片字节');
 
-    const unpacked = await mt.unpackMpkg(pkg, out);
+    const pkgRoot = path.basename(pkg);
+    assert.strictEqual(main.dir, pkgRoot, '主图导出应复用成品名作为项目根目录');
+    assert.strictEqual(main.file, `${pkgRoot}/raw/materials/background.tex`, '原始 TEX 应落到项目 raw/');
+    assert.strictEqual(main.imageFile, `${pkgRoot}/decoded/materials/background.png`, '解码图片应落到项目 decoded/');
+
+    const unpacked = await mt.unpackMpkg(pkg, tool);
     assert.strictEqual(unpacked.entries, 7);
-    assert.strictEqual(unpacked.decoded.dir, '_decoded_media');
+    assert.strictEqual(unpacked.dir, `${pkgRoot}/raw`, '解包原始条目应落到项目 raw/');
+    assert.strictEqual(unpacked.decoded.dir, `${pkgRoot}/decoded`, '纹理解码应落到项目 decoded/');
     assert.strictEqual(unpacked.decoded.count, 2);
     assert.strictEqual(unpacked.decoded.failed, 0);
-    assert.ok(fs.existsSync(path.join(out, unpacked.dir, unpacked.decoded.dir, 'materials', 'background.png')), '解包应把纹理解码到独立子目录');
-    assert.ok(fs.existsSync(path.join(out, unpacked.dir, unpacked.decoded.dir, 'materials', 'icon.png')));
+    assert.ok(fs.existsSync(path.join(tool, unpacked.dir, 'scene.json')), '解包目录应保留原始条目');
+    assert.ok(fs.existsSync(path.join(tool, unpacked.dir, 'materials', 'background.tex')));
+    assert.ok(fs.existsSync(path.join(tool, unpacked.decoded.dir, 'materials', 'background.png')), '解包应把纹理解码到项目 decoded/');
+    assert.ok(fs.existsSync(path.join(tool, unpacked.decoded.dir, 'materials', 'icon.png')));
+
+    // 再次解包复用同一项目根目录并整体替换 raw/decoded，旧版本残留文件不能留下
+    const staleRaw = path.join(tool, unpacked.dir, 'stale.txt');
+    const staleDecoded = path.join(tool, unpacked.decoded.dir, 'materials', 'stale.png');
+    fs.writeFileSync(staleRaw, 'old');
+    fs.writeFileSync(staleDecoded, 'old');
+    const unpackedAgain = await mt.unpackMpkg(pkg, tool);
+    assert.strictEqual(unpackedAgain.dir, unpacked.dir, '重复解包应复用同一项目 raw/ 目录');
+    assert.strictEqual(unpackedAgain.decoded.dir, unpacked.decoded.dir, '重复解包应复用同一项目 decoded/ 目录');
+    assert.ok(!fs.existsSync(staleRaw) && !fs.existsSync(staleDecoded), '重新解包后旧残留文件应被清理');
+    assert.ok(fs.existsSync(path.join(tool, unpackedAgain.decoded.dir, 'materials', 'background.png')));
 
     // 纯 RGBA8 纹理（不依赖直通 PNG 路径）也能编码为 PNG
     const rgbaTex = buildTex({
@@ -7883,22 +7906,23 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     assert.strictEqual(rgbaImg.bytes.readUInt32BE(20), 2, 'PNG IHDR 高度应为 2');
 
     // 解码工具：全部解码保留相对目录，单条解码只输出目标文件，非纹理条目拒绝
-    const decAll = await mt.decodeTextures(pkg, '', out);
+    const decAll = await mt.decodeTextures(pkg, '', tool);
     assert.strictEqual(decAll.kind, 'decode');
+    assert.strictEqual(decAll.dir, `${pkgRoot}/decoded`, '解码应复用项目 decoded/ 目录');
     assert.strictEqual(decAll.count, 2, `全部解码应输出 2 个纹理：${JSON.stringify(decAll)}`);
     assert.strictEqual(decAll.failed, 0);
     assert.strictEqual(decAll.skipped, 0);
-    assert.ok(fs.existsSync(path.join(out, decAll.dir, 'materials', 'background.png')), '解码目录应保留相对路径');
-    assert.ok(fs.existsSync(path.join(out, decAll.dir, 'materials', 'icon.png')));
-    assert.strictEqual(Buffer.compare(fs.readFileSync(path.join(out, decAll.dir, 'materials', 'background.png')), bgPng), 0);
-    const decOne = await mt.decodeTextures(pkg, 'materials/background.tex', out);
+    assert.ok(fs.existsSync(path.join(tool, decAll.dir, 'materials', 'background.png')), '解码目录应保留相对路径');
+    assert.ok(fs.existsSync(path.join(tool, decAll.dir, 'materials', 'icon.png')));
+    assert.strictEqual(Buffer.compare(fs.readFileSync(path.join(tool, decAll.dir, 'materials', 'background.png')), bgPng), 0);
+    const decOne = await mt.decodeTextures(pkg, 'materials/background.tex', tool);
     assert.strictEqual(decOne.count, 1);
     assert.strictEqual(decOne.files[0].entry, 'materials/background.tex');
     assert.strictEqual(decOne.files[0].path, 'materials/background.png');
     assert.strictEqual(decOne.dir, decAll.dir, '同一项目重复解码应复用同一个文件夹');
-    assert.ok(!fs.existsSync(path.join(out, `${decAll.dir} (2)`)), '重复解码不应再新建带递增后缀的文件夹');
-    assert.ok(fs.existsSync(path.join(out, decOne.dir, 'materials', 'background.png')));
-    assert.ok(fs.existsSync(path.join(out, decOne.dir, 'materials', 'icon.png')), '复用目录时应保留此前解出的其他文件');
+    assert.ok(!fs.existsSync(path.join(tool, `${decAll.dir} (2)`)), '重复解码不应再新建带递增后缀的文件夹');
+    assert.ok(fs.existsSync(path.join(tool, decOne.dir, 'materials', 'background.png')));
+    assert.ok(fs.existsSync(path.join(tool, decOne.dir, 'materials', 'icon.png')), '复用目录时应保留此前解出的其他文件');
     // 新目录首次单条解码只输出目标纹理；再解码同一条应覆盖成功而不是撞名失败
     const outSingle = path.join(base, 'decode-single');
     fs.mkdirSync(outSingle, { recursive: true });
@@ -7910,30 +7934,32 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     assert.strictEqual(decAgain.dir, decSingle.dir, '再次解码应复用首次创建的解码目录');
     assert.strictEqual(decAgain.failed, 0, '覆盖同一解码文件不应失败');
     await assert.rejects(
-      () => mt.decodeTextures(pkg, 'project.json', out),
+      () => mt.decodeTextures(pkg, 'project.json', tool),
       (e) => e && e.statusCode === 400,
       '非纹理条目必须拒绝解码',
     );
     await assert.rejects(
-      () => mt.decodeTextures(pkg, 'materials/missing.tex', out),
+      () => mt.decodeTextures(pkg, 'materials/missing.tex', tool),
       (e) => e && e.statusCode === 404,
       '不存在的条目必须报 404',
     );
 
     // 文件结构查看：文本预览、图片/纹理/视频交给系统打开；非文本大文件只截取前 100 行
-    const pvText = await mt.previewEntry(pkg, 'project.json', out);
+    const pvText = await mt.previewEntry(pkg, 'project.json', tool);
     assert.strictEqual(pvText.kind, 'text');
     assert.ok(pvText.text.includes('主图测试'), `文本预览应包含文件内容：${pvText.text}`);
     assert.ok(pvText.lineCount <= 100 && pvText.truncated === false);
-    const pvImg = await mt.previewEntry(pkg, 'preview.png', out);
+    const pvImg = await mt.previewEntry(pkg, 'preview.png', tool);
     assert.strictEqual(pvImg.kind, 'image');
-    assert.ok(fs.existsSync(pvImg.openFile), '图片查看应落到可复用查看目录');
-    const pvTex = await mt.previewEntry(pkg, 'materials/background.tex', out);
+    assert.ok(fs.existsSync(pvImg.openFile), '图片查看应落到项目 raw/ 可复用目录');
+    assert.strictEqual(path.relative(tool, pvImg.openFile), path.join(pkgRoot, 'raw', 'preview.png'), '查看图片应写入项目 raw/');
+    const pvTex = await mt.previewEntry(pkg, 'materials/background.tex', tool);
     assert.strictEqual(pvTex.kind, 'image');
     assert.ok(fs.existsSync(pvTex.openFile) && pvTex.decoded === true, '纹理查看应解码成图片文件');
+    assert.strictEqual(path.relative(tool, pvTex.openFile), path.join(pkgRoot, 'decoded', 'materials', 'background.png'), '查看纹理应复用项目 decoded/');
     assert.strictEqual(Buffer.compare(fs.readFileSync(pvTex.openFile), bgPng), 0);
     await assert.rejects(
-      () => mt.previewEntry(pkg, 'materials/missing.tex', out),
+      () => mt.previewEntry(pkg, 'materials/missing.tex', tool),
       (e) => e && e.statusCode === 404,
       '查看不存在的条目必须报 404',
     );
@@ -7943,7 +7969,7 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     fs.writeFileSync(path.join(longSrc, 'code.js'), Array.from({ length: 135 }, (_, i) => `const line${i + 1} = ${i + 1};`).join('\n'));
     const longPkg = path.join(out, 'long-text.mpkg');
     rt.pkgPack(longSrc, longPkg, { magic: pkgformat.MAGIC_MOBILE });
-    const pvLong = await mt.previewEntry(longPkg, 'code.js', out);
+    const pvLong = await mt.previewEntry(longPkg, 'code.js', tool);
     assert.strictEqual(pvLong.kind, 'text');
     assert.strictEqual(pvLong.lineCount, 100, '代码预览只返回前 100 行');
     assert.strictEqual(pvLong.truncated, true, '超过 100 行要标记截断');
@@ -7965,39 +7991,79 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     assert.ok(zins.entriesPreview.every((e) => !e.path.includes('..')));
     assert.strictEqual(zins.entriesPreview.find((e) => e.path === 'assets/img/a.png').size, bgPng.length, 'ZIP 条目应返回解压后真实大小');
     assert.ok(zins.entriesPreview.find((e) => e.path === 'assets/clip.mp4').media === 'video');
-    const zpvText = await mt.previewEntry(zipFile, 'readme.txt', out);
+    const zpvText = await mt.previewEntry(zipFile, 'readme.txt', tool);
     assert.strictEqual(zpvText.kind, 'text');
     assert.ok(zpvText.text.includes('hello'), 'ZIP 文本文件应支持前 100 行预览');
-    const zpvImg = await mt.previewEntry(zipFile, 'assets/img/a.png', out);
+    const zpvImg = await mt.previewEntry(zipFile, 'assets/img/a.png', tool);
     assert.strictEqual(zpvImg.kind, 'image');
-    assert.ok(fs.existsSync(zpvImg.openFile), 'ZIP 图片应提取到查看目录供系统打开');
+    assert.ok(fs.existsSync(zpvImg.openFile), 'ZIP 图片应提取到项目 raw/ 供系统打开');
+    assert.strictEqual(path.relative(tool, zpvImg.openFile), path.join('web.zip', 'raw', 'assets', 'img', 'a.png'));
     assert.strictEqual(Buffer.compare(fs.readFileSync(zpvImg.openFile), bgPng), 0);
-    const zpvVid = await mt.previewEntry(zipFile, 'assets/clip.mp4', out);
+    const zpvVid = await mt.previewEntry(zipFile, 'assets/clip.mp4', tool);
     assert.strictEqual(zpvVid.kind, 'video');
-    assert.ok(fs.existsSync(zpvVid.openFile), 'ZIP 视频应提取到查看目录供系统播放');
-    const mediaOut = await mt.extractZipMedia(zipFile, out);
+    assert.ok(fs.existsSync(zpvVid.openFile), 'ZIP 视频应提取到项目 raw/ 供系统播放');
+    assert.strictEqual(path.relative(tool, zpvVid.openFile), path.join('web.zip', 'raw', 'assets', 'clip.mp4'));
+    const mediaOut = await mt.extractZipMedia(zipFile, tool);
     assert.strictEqual(mediaOut.entries, 2);
-    assert.ok(fs.existsSync(path.join(out, mediaOut.dir, 'assets', 'img', 'a.png')));
-    assert.ok(fs.existsSync(path.join(out, mediaOut.dir, 'assets', 'clip.mp4')));
-    assert.ok(!fs.existsSync(path.join(out, mediaOut.dir, 'readme.txt')), '非媒体文件不应导出');
+    assert.strictEqual(mediaOut.dir, 'web.zip/raw', 'ZIP 媒体导出应落同一项目 raw/');
+    assert.ok(fs.existsSync(path.join(tool, mediaOut.dir, 'assets', 'img', 'a.png')));
+    assert.ok(fs.existsSync(path.join(tool, mediaOut.dir, 'assets', 'clip.mp4')));
+    assert.ok(!fs.existsSync(path.join(tool, mediaOut.dir, 'readme.txt')), '非媒体文件不应导出');
 
-    // ZIP 单条目提取：保留相对目录，只导出目标文件，拒绝不存在/越界路径
-    const one = await mt.extractZipEntry(zipFile, 'assets/img/a.png', out);
+    // ZIP 单条目提取：在干净工具箱里保留相对目录，只导出目标文件，并复用同一项目 raw/ 覆盖
+    const oneOut = path.join(base, 'toolbox-entry');
+    fs.mkdirSync(oneOut, { recursive: true });
+    const one = await mt.extractZipEntry(zipFile, 'assets/img/a.png', oneOut);
     assert.strictEqual(one.entry, 'assets/img/a.png');
     assert.strictEqual(one.entries, 1);
-    assert.ok(fs.existsSync(path.join(out, one.dir, 'assets', 'img', 'a.png')));
-    assert.ok(fs.readFileSync(path.join(out, one.dir, 'assets', 'img', 'a.png')).equals(bgPng));
-    assert.ok(!fs.existsSync(path.join(out, one.dir, 'assets', 'clip.mp4')), '单条目提取不应导出其他文件');
-    assert.ok(!fs.existsSync(path.join(out, one.dir, 'readme.txt')));
+    assert.strictEqual(one.dir, 'web.zip/raw', 'ZIP 单条提取应复用项目 raw/');
+    assert.ok(fs.existsSync(path.join(oneOut, one.dir, 'assets', 'img', 'a.png')));
+    assert.ok(fs.readFileSync(path.join(oneOut, one.dir, 'assets', 'img', 'a.png')).equals(bgPng));
+    assert.ok(!fs.existsSync(path.join(oneOut, one.dir, 'assets', 'clip.mp4')), '单条目提取不应导出其他文件');
+    assert.ok(!fs.existsSync(path.join(oneOut, one.dir, 'readme.txt')));
+    const oneAgain = await mt.extractZipEntry(zipFile, 'assets/img/a.png', oneOut);
+    assert.strictEqual(oneAgain.file, one.file, '重复提取同一条目应覆盖同一个 raw/ 路径');
     await assert.rejects(
-      () => mt.extractZipEntry(zipFile, 'missing.png', out),
+      () => mt.extractZipEntry(zipFile, 'missing.png', oneOut),
       (e) => e && e.statusCode === 404,
     );
     await assert.rejects(
-      () => mt.extractZipEntry(zipFile, '../outside.txt', out),
+      () => mt.extractZipEntry(zipFile, '../outside.txt', oneOut),
       (e) => e && (e.statusCode === 400 || e.statusCode === 404),
       'ZIP 单条目提取必须拒绝越界路径',
     );
+
+    // 同名不同扩展名的成品（foo.mpkg / foo.zip）必须使用各自独立项目根目录，不能互相覆盖
+    const sameStemZip = path.join(out, 'scene-main.zip');
+    fs.copyFileSync(zipFile, sameStemZip);
+    const sameStemView = await mt.previewEntry(sameStemZip, 'assets/img/a.png', tool);
+    assert.strictEqual(path.relative(tool, sameStemView.openFile), path.join('scene-main.zip', 'raw', 'assets', 'img', 'a.png'));
+    assert.ok(fs.existsSync(path.join(tool, pkgRoot, 'raw', 'preview.png')), '同名 ZIP 不能污染同名 MPKG 的项目目录');
+    assert.ok(fs.existsSync(path.join(tool, pkgRoot, 'decoded', 'materials', 'background.png')));
+
+    // 查看/提取/解码共用项目根目录，但 .tex 解码产物与包内同名图片分别落在 decoded/ 与 raw/，互不覆盖
+    const colSrc = path.join(base, 'collision-src');
+    fs.mkdirSync(path.join(colSrc, 'materials'), { recursive: true });
+    fs.writeFileSync(path.join(colSrc, 'project.json'), JSON.stringify({ type: 'scene', file: 'scene.json', title: '同名碰撞测试' }));
+    fs.writeFileSync(path.join(colSrc, 'scene.json'), JSON.stringify({ objects: [] }));
+    fs.writeFileSync(path.join(colSrc, 'materials', 'same.tex'), pngTex(bgPng, 8, 8, texlib.FREE_IMAGE.PNG));
+    fs.writeFileSync(path.join(colSrc, 'materials', 'same.png'), iconPng);
+    const colPkg = path.join(out, 'collision.mpkg');
+    rt.pkgPack(colSrc, colPkg, { magic: pkgformat.MAGIC_MOBILE });
+    const colRaw = await mt.extractEntry(colPkg, 'materials/same.png', tool);
+    const colDec = await mt.decodeTextures(colPkg, 'materials/same.tex', tool);
+    const colRawPath = path.join(tool, 'collision.mpkg', 'raw', 'materials', 'same.png');
+    const colDecPath = path.join(tool, 'collision.mpkg', 'decoded', 'materials', 'same.png');
+    assert.strictEqual(colRaw.file, 'collision.mpkg/raw/materials/same.png');
+    assert.strictEqual(colDec.dir, 'collision.mpkg/decoded');
+    assert.ok(fs.existsSync(colRawPath) && fs.existsSync(colDecPath), '原始同名图片与解码图片应分别存在于 raw/ 与 decoded/');
+    assert.strictEqual(Buffer.compare(fs.readFileSync(colRawPath), iconPng), 0, 'raw/ 中原始图片不能被解码产物覆盖');
+    assert.strictEqual(Buffer.compare(fs.readFileSync(colDecPath), bgPng), 0, 'decoded/ 中应为纹理解码图片');
+    const colViewRaw = await mt.previewEntry(colPkg, 'materials/same.png', tool);
+    const colViewTex = await mt.previewEntry(colPkg, 'materials/same.tex', tool);
+    assert.strictEqual(path.relative(tool, colViewRaw.openFile), path.join('collision.mpkg', 'raw', 'materials', 'same.png'));
+    assert.strictEqual(path.relative(tool, colViewTex.openFile), path.join('collision.mpkg', 'decoded', 'materials', 'same.png'));
+    assert.strictEqual(Buffer.compare(fs.readFileSync(colViewRaw.openFile), iconPng), 0);
   });
 
   await testAsync('MPKG 工具箱：导入保留文件名并拒绝伪造/损坏的 .mpkg', async () => {
@@ -9007,12 +9073,15 @@ test('saveToken replace：换账号不继承旧账号名', () => {
           j = await r.json();
           assert.strictEqual(j.ok, true);
           assert.ok(/toolbox\//.test(j.message), `提取提示要说明落到 toolbox 目录：${j.message}`);
+          assert.ok(/\.mpkg\/raw\/preview\.png$/.test(j.file), `提取路径应位于项目 raw/：${j.file}`);
           assert.ok(fs.existsSync(path.join(out, 'toolbox', j.file)), '提取文件应落到成品目录 toolbox/ 下');
           assert.strictEqual(Buffer.compare(fs.readFileSync(path.join(out, 'toolbox', j.file)), PNG), 0);
 
           r = await post('/api/outputs/unpack', { name: repaired });
           j = await r.json();
           assert.strictEqual(j.ok, true);
+          assert.ok(/\.mpkg\/raw$/.test(j.dir), `解包目录应指向项目 raw/：${j.dir}`);
+          assert.ok(/\.mpkg\/decoded$/.test(j.decoded.dir), `解包解码目录应指向项目 decoded/：${j.decoded.dir}`);
           assert.ok(fs.existsSync(path.join(out, 'toolbox', j.dir, 'scene.json')), '解包目录应落到成品目录 toolbox/ 下');
 
           // 解码工具：单条/全部纹理 → 系统可读图片，返回可交给系统打开的绝对路径
@@ -9021,6 +9090,7 @@ test('saveToken replace：换账号不继承旧账号名', () => {
           assert.strictEqual(r.status, 200, JSON.stringify(j));
           assert.strictEqual(j.ok, true);
           assert.strictEqual(j.count, 1);
+          assert.strictEqual(j.dir, 'http-tex.mpkg/decoded', '解码应落到成品名下 decoded/ 目录');
           assert.ok(/toolbox\//.test(j.message), `解码提示要说明落到 toolbox 目录：${j.message}`);
           assert.ok(fs.existsSync(path.join(out, 'toolbox', j.dir, 'materials', 'icon.png')), '解码图片应落到 toolbox 目录');
           const decodeDir = j.dir;
@@ -9046,11 +9116,13 @@ test('saveToken replace：换账号不继承旧账号名', () => {
           assert.strictEqual(r.status, 200, JSON.stringify(j));
           assert.strictEqual(j.kind, 'image');
           assert.ok(fs.existsSync(j.openFile), '图片查看路径应存在');
+          assert.ok(/http-tex\.mpkg\/raw\/preview\.png$/.test(j.openFile), `图片查看应落到项目 raw/：${j.openFile}`);
           r = await post('/api/outputs/entry-view', { name: 'http-tex.mpkg', entry: 'materials/icon.tex' });
           j = await r.json();
           assert.strictEqual(r.status, 200, JSON.stringify(j));
           assert.strictEqual(j.kind, 'image');
           assert.ok(fs.existsSync(j.openFile) && /\.png$/.test(j.openFile), '纹理查看应解码为可打开图片');
+          assert.ok(/http-tex\.mpkg\/decoded\/materials\/icon\.png$/.test(j.openFile), `纹理查看应落到项目 decoded/：${j.openFile}`);
           r = await post('/api/outputs/entry-view', { name: 'http-tex.mpkg', entry: 'materials/missing.tex' });
           assert.strictEqual(r.status, 404, '查看不存在的条目应返回 404');
 
