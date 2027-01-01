@@ -593,24 +593,36 @@ function buildBrowseUrl({ search = '', sort = 'trend', tags = [], page = 1, perP
 let loginChecked = false;
 let loginBusyCheck = null;
 let webLoginEpoch = 0;
+let loginPending = null;
+let loginPendingEpoch = -1;
 /** 由 server 注入：下载任务进行中就别再建第二条 CM 连接去换 cookie */
 function setLoginBusyCheck(fn) {
   loginBusyCheck = typeof fn === 'function' ? fn : null;
 }
-async function ensureWebLogin(onLog) {
-  if (loginChecked) return;
+function ensureWebLogin(onLog) {
+  if (loginChecked) return Promise.resolve();
   const epoch = webLoginEpoch;
-  try {
-    const webcookie = require('./webcookie');
-    const busy = loginBusyCheck ? !!(await loginBusyCheck()) : false;
-    const c = await webcookie.getLoginCookie({ onLog, allowFetch: !busy });
-    // 等待期间退出/换号：旧账号的 cookie 不能装到新会话上
-    if (epoch !== webLoginEpoch) return;
-    if (c && c.cookie) {
-      net.setLoginCookie(c.cookie);
-      loginChecked = true;
-    }
-  } catch { /* 保持匿名态 */ }
+  // 同一进程里 browse 与 filters 会同时触发登录态准备：共享同一次 Promise，
+  // 避免两个请求各自跑一遍 busy 检查/等待 cookie 刷新。
+  if (loginPending && loginPendingEpoch === epoch) return loginPending;
+  loginPendingEpoch = epoch;
+  const p = (async () => {
+    try {
+      const webcookie = require('./webcookie');
+      const busy = loginBusyCheck ? !!(await loginBusyCheck()) : false;
+      const c = await webcookie.getLoginCookie({ onLog, allowFetch: !busy });
+      // 等待期间退出/换号：旧账号的 cookie 不能装到新会话上
+      if (epoch !== webLoginEpoch) return;
+      if (c && c.cookie) {
+        net.setLoginCookie(c.cookie);
+        loginChecked = true;
+      }
+    } catch { /* 保持匿名态 */ }
+  })().finally(() => {
+    if (loginPending === p) { loginPending = null; loginPendingEpoch = -1; }
+  });
+  loginPending = p;
+  return p;
 }
 
 /** 换账号 / 重新登录后重新取一次登录态 */
@@ -632,8 +644,23 @@ function resetWebLogin() {
  * maxWaitMs 是「最多等别人多久」：等不到也放行，宁可偶发并发，也不要让用户卡在加载中。
  */
 let workshopActive = 0;
+/** @type {Array<{rank:number, seq:number, grant:Function}>} */
 const workshopWaiters = [];
-function acquireWorkshop(maxWaitMs = 10000) {
+let workshopSeq = 0;
+// 前台浏览（用户正在等）优先于后台筛选/标签刷新：后台任务如果把唯一的上游
+// 请求闸门占上十几秒，browse 等锁超时后并发出去，Steam 会回空页（首屏 0 条）。
+const WORKSHOP_RANK = { high: 0, normal: 1, low: 2 };
+function pickWorkshopWaiter() {
+  if (!workshopWaiters.length) return null;
+  let best = 0;
+  for (let i = 1; i < workshopWaiters.length; i++) {
+    const a = workshopWaiters[i];
+    const b = workshopWaiters[best];
+    if (a.rank < b.rank || (a.rank === b.rank && a.seq < b.seq)) best = i;
+  }
+  return workshopWaiters.splice(best, 1)[0];
+}
+function acquireWorkshop(maxWaitMs = 10000, priority = 'normal') {
   return new Promise((resolve) => {
     let settled = false;
     let released = false;
@@ -642,8 +669,8 @@ function acquireWorkshop(maxWaitMs = 10000) {
       if (released) return;
       released = true;
       if (workshopActive > 0) workshopActive--;
-      const next = workshopWaiters.shift();
-      if (next) next();
+      const next = pickWorkshopWaiter();
+      if (next) next.grant();
     };
     const grant = () => {
       if (settled) return;
@@ -653,7 +680,7 @@ function acquireWorkshop(maxWaitMs = 10000) {
       resolve(release);
     };
     if (workshopActive === 0) return grant();
-    const waiter = () => grant();
+    const waiter = { rank: WORKSHOP_RANK[priority] ?? 1, seq: ++workshopSeq, grant };
     workshopWaiters.push(waiter);
     timer = setTimeout(() => {
       timer = null;
@@ -665,8 +692,8 @@ function acquireWorkshop(maxWaitMs = 10000) {
   });
 }
 
-async function withWorkshopLock(fn) {
-  const release = await acquireWorkshop();
+async function withWorkshopLock(fn, maxWaitMs = 10000, priority = 'normal') {
+  const release = await acquireWorkshop(maxWaitMs, priority);
   try {
     return await fn();
   } finally {
@@ -687,7 +714,7 @@ async function browseHtmlOnce(opts) {
       Cookie: net.steamCookie({ anon: !!opts.anon }),
       'Accept-Language': opts.lang === 'en' ? 'en-US,en;q=0.9' : 'zh-CN,zh;q=0.9,en;q=0.8',
     },
-  }));
+  }), 12000, 'high');
   const parsed = parseBrowseHtml(html);
   const hints = parsed.items;
   if (!hints.length) {
@@ -779,7 +806,7 @@ async function browseApi(opts) {
     if (sort === 'trend') fields.push(`days=${trendDays(days)}`);
     for (const t of tagList) fields.push(`requiredtags[]=${encodeURIComponent(t)}`);
 
-    const text = await withWorkshopLock(() => net.postForm('https://api.steampowered.com/IPublishedFileService/QueryFiles/v1/', fields, { timeout: 25000, totalTimeout: BROWSE_REQUEST_TOTAL_MS, retries: 0 }));
+    const text = await withWorkshopLock(() => net.postForm('https://api.steampowered.com/IPublishedFileService/QueryFiles/v1/', fields, { timeout: 25000, totalTimeout: BROWSE_REQUEST_TOTAL_MS, retries: 0 }), 12000, 'high');
     const data = JSON.parse(text);
     const resp = (data && data.response) || {};
     if (resp.total) total = Math.max(total, resp.total);
@@ -846,7 +873,14 @@ async function browseOne(merged) {
  */
 const BROWSE_TTL_MS = 90 * 1000;
 const BROWSE_STALE_MS = 10 * 60 * 1000;
-const browseMemo = new Memo({ ttlMs: BROWSE_TTL_MS, staleMs: BROWSE_STALE_MS, max: 24 });
+const browseMemo = new Memo({
+  ttlMs: BROWSE_TTL_MS,
+  staleMs: BROWSE_STALE_MS,
+  max: 24,
+  // 空列表 + warning 是「被风控/并发拦成空页」的壳，不是真实结果：不写缓存，
+  // 否则 90 秒内每次刷新都拿到 0 条，还把缓存里原本的好结果覆盖掉。
+  cacheable: (v) => !(v && v.warning && (!Array.isArray(v.items) || v.items.length === 0)),
+});
 
 /** 换账号 / 退出登录时清掉：旧号能看到的私密内容不该留给新号 */
 function clearBrowseCache() {
@@ -1127,39 +1161,53 @@ function buildFilterLabels(enGroups, zhGroups) {
   return { groups, tags };
 }
 
-async function fetchFilterPage(lang) {
+async function fetchFilterPage(lang, priority = 'normal') {
   await ensureWebLogin(undefined);
   const cookie = net.steamCookie().replace(/Steam_Language=[^;]*/, `Steam_Language=${lang}`);
+  // 后台筛选/中文对照表占着工坊请求闸门时最多给 10 秒预算：
+  // 超时就放弃这次刷新继续用旧缓存/内置词表，不能把前台 browse 堵在锁上。
+  const low = priority === 'low';
   const html = await withWorkshopLock(() => net.getText(
     `https://steamcommunity.com/app/${APP_ID}/workshop/?l=${lang}`,
     {
-      timeout: 25000,
-      totalTimeout: 30_000,
-      retries: 1,
+      timeout: low ? 8000 : 25000,
+      totalTimeout: low ? 10_000 : 30_000,
+      retries: low ? 0 : 1,
       headers: {
         Cookie: cookie,
         'Accept-Language': lang === 'english' ? 'en-US,en;q=0.9' : 'zh-CN,zh;q=0.9',
       },
     },
-  ));
+  ), 12000, priority);
   return extractFilterGroups(html);
 }
 
-/** 真去抓一次（并发复用同一个 promise），成功后同时刷新内存和磁盘 */
-function refreshFilters() {
+/**
+ * 真去抓一次（并发复用同一个 promise），成功后同时刷新内存和磁盘。
+ * background=true（有旧缓存时的后台刷新）只先抓英文页并低优先级排队，
+ * 中文对照表等筛选可用后再后台补，别占着工坊请求闸门挡住界面的 browse。
+ */
+function refreshFilters({ background = false } = {}) {
   if (filtersInflight) return filtersInflight;
   lastRefreshKick = Date.now();
   const job = (async () => {
     // 先串行确保登录态，避免两个请求同时去取凭据
     await ensureWebLogin(undefined);
     // 英文页拿规范 tag 名；中文页只用来生成显示用的对照表，抓不到不影响筛选本身
-    const [groups, zhGroups] = await Promise.all([
-      fetchFilterPage('english'),
-      fetchFilterPage('schinese').catch(() => null),
-    ]);
+    const groups = await fetchFilterPage('english', background ? 'low' : 'normal');
     if (!groups) throw new Error('创意工坊页面结构变化，未能解析出筛选分组');
-    filtersCache = { at: Date.now(), data: groups, labels: buildFilterLabels(groups, zhGroups) };
+    filtersCache = { at: Date.now(), data: groups, labels: filtersCache.labels || null };
     writeFiltersDisk();
+    if (background) {
+      refreshLabels(groups, 'low').catch(() => {});
+      return filtersCache;
+    }
+    const zhGroups = await fetchFilterPage('schinese', 'low').catch(() => null);
+    const labels = buildFilterLabels(groups, zhGroups);
+    if (labels) {
+      filtersCache = { at: Date.now(), data: groups, labels };
+      writeFiltersDisk();
+    }
     return filtersCache;
   })();
   filtersInflight = job;
@@ -1178,14 +1226,14 @@ async function getFiltersState({ force = false } = {}) {
   if (!force && fresh) {
     // 分组有了但中文对照表还没拿到（上次中文页抓失败）：过几分钟再补一次
     if (!filtersCache.labels && now - filtersCache.at > LABEL_RETRY_MS) {
-      refreshLabels(filtersCache.data).catch(() => {});
+      refreshLabels(filtersCache.data, 'low').catch(() => {});
     }
     return { groups: filtersCache.data, labels: filtersCache.labels, stale: false, at: filtersCache.at };
   }
   // 有旧分组（内存或上次落盘的）：先给旧的，后台补新的，别让用户干等一次 25 秒超时
   if (!force && filtersCache.data) {
     if (!filtersInflight && now - lastRefreshKick > REFRESH_MIN_MS) {
-      refreshFilters().catch(() => {});
+      refreshFilters({ background: true }).catch(() => {});
     }
     return { groups: filtersCache.data, labels: filtersCache.labels, stale: true, at: filtersCache.at };
   }
@@ -1205,13 +1253,12 @@ function getFiltersCached() {
 }
 
 /** 单独补抓中文页，不阻塞筛选返回 */
-async function refreshLabels(groups) {
+async function refreshLabels(groups, priority = 'low') {
   try {
-    const zhGroups = await fetchFilterPage('schinese');
+    const zhGroups = await fetchFilterPage('schinese', priority);
     const labels = buildFilterLabels(groups || [], zhGroups);
-    if (labels) {
+    if (labels && filtersCache.data) {
       filtersCache.labels = labels;
-      filtersCache.at = Date.now();
       writeFiltersDisk();
     }
   } catch { /* 中文页抓不到就继续用内置词表兜底 */ }
