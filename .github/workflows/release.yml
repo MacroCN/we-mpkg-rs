@@ -43,18 +43,19 @@ jobs:
     if: ${{ !endsWith(github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name, '-armv7') }}
     steps:
       # 手动触发时按输入的 tag 取源码，tag 触发时就是该 tag 本身
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
           # 发版纪律校验要读 tag 列表和 origin/main，浅克隆拿不到
           fetch-depth: 0
 
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '24'
           cache: npm
 
-      - uses: actions/setup-java@v6
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
         with:
           distribution: temurin
           java-version: '17'
@@ -120,7 +121,7 @@ jobs:
       # 包里带 include/node：JNI 桥在本流水线现场编译（见下一步），不能再沿用旧包里那份
       # 快照，否则 shim 参数变化会静默按老签名取值，node.log 写不出来都没有报错。
       - name: Cache prebuilt native libraries
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: .cache/native-prebuilt
           key: native-prebuilt-node24-v1-${{ runner.os }}
@@ -176,7 +177,7 @@ jobs:
           ls -lh "$JNI/libwempkg-node.so"
 
       - name: Cache Android ffmpeg
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: .cache/toolchain/ffmpeg-android
           key: ffmpeg-android-9.0-${{ runner.os }}-9085507b
@@ -197,13 +198,13 @@ jobs:
       # rust-tex 只在 rust/ 改动时才需要重编，实测每轮 13~20 秒基本都花在从头编译依赖。
       # 仓库里绝大多数提交只动 Kotlin/JS，缓存命中后 cargo 只剩 ~3 秒。
       - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: rust/tex-cli
           shared-key: tex-cli-android-arm64
 
       - name: Cache cargo (rust-decode)
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: rust/decode
           shared-key: rust-decode-android-arm64
@@ -315,7 +316,7 @@ jobs:
           done
 
       # AGP 9.5 最低要求 Gradle 9.6.0，统一使用当前最新稳定版 9.9.4
-      - uses: gradle/actions/setup-gradle@v6
+      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6
         with:
           gradle-version: '9.9.4'
 
@@ -338,7 +339,7 @@ jobs:
 
       - name: Upload Gradle profile
         if: ${{ always() }}
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: gradle-profile
           if-no-files-found: warn
@@ -381,7 +382,7 @@ jobs:
           ls -lh dist/we-mpkg-rs-android-*
 
       # Release 挂了也还能从 Actions 产物里把包和 SBOM 捡回来
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: android
           if-no-files-found: error
@@ -421,7 +422,7 @@ jobs:
       # 正式版和 beta 只差 prerelease / make_latest 两个字段，用一个步骤表达即可。
       # 以前拆成两个 action-gh-release，等于把 fail_on_unmatched_files 的坑复制了两遍
       # （v3.0.5 / v3.0.6 都栽在这）。
-      - uses: softprops/action-gh-release@v3
+      - uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3
         if: ${{ env.IS_BETA == '0' || env.PUBLISH_BETA == 'true' }}
         with:
           tag_name: ${{ env.TAG }}
