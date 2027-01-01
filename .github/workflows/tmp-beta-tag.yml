@@ -1,0 +1,46 @@
+name: tmp beta tag
+
+on:
+  push:
+    branches: [beta]
+    paths:
+      - '.github/workflows/tmp-beta-tag.yml'
+
+permissions:
+  actions: write
+  contents: write
+
+jobs:
+  tag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: beta
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Verify version, tag beta commit, dispatch release workflow
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          TARGET=$(git rev-parse HEAD^)
+          echo "tag target=$TARGET"
+          git show "$TARGET:package.json" | grep -q '"version": "3.8.6-beta.2"'
+          git cat-file -e "$TARGET:release-notes/RELEASE-NOTES-3.8.6-beta.2.txt"
+          git ls-tree --name-only "$TARGET" .github/workflows/ | grep -q tmp-beta && { echo "tag target still contains temp workflow"; exit 1; } || true
+          if ! git ls-remote --exit-code --tags https://github.com/${GITHUB_REPOSITORY}.git refs/tags/v3.8.6-beta.2 >/dev/null 2>&1; then
+            git tag v3.8.6-beta.2 "$TARGET"
+            git remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+            git push origin refs/tags/v3.8.6-beta.2
+          else
+            echo "tag v3.8.6-beta.2 already exists"
+          fi
+          curl -sS -f -X POST \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/actions/workflows/release.yml/dispatches" \
+            -d '{"ref":"v3.8.6-beta.2","inputs":{"tag":"v3.8.6-beta.2","publish_beta":"true"}}'
+          echo "release workflow dispatched"
