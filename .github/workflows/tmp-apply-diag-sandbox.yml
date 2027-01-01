@@ -1,7 +1,8 @@
+# trigger 2
 name: tmp-apply-diag-sandbox
 on:
   push:
-    branches: [perf/diag-and-media-sandbox]
+    branches: ['perf/diag-and-media-sandbox']
     paths:
       - '.github/workflows/tmp-apply-diag-sandbox.yml'
 permissions:
