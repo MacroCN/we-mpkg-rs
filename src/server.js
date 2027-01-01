@@ -1778,8 +1778,8 @@ const server = http.createServer(async (req, res) => {
       } else if (body.which === 'main') {
         r = await runToolboxTask(() => mpkgtool.extractMain(f.full, 'main', toolboxOutputDir()));
         message = r.decoded
-          ? `已导出场景主图 ${r.entry} 的原始 TEX 与解码图片到 toolbox/${r.dir}/（可在「清理」中清除）`
-          : `已导出场景主图 ${r.entry} 的原始 TEX 到 toolbox/${r.dir}/，但解码失败：${r.decodeError || '未知原因'}`;
+          ? `已导出场景主图 ${r.entry}：原始 TEX 在 toolbox/${r.rawDir}/，解码图片在 toolbox/${r.decodedDir}/（可在「清理」中清除）`
+          : `已导出场景主图 ${r.entry} 的原始 TEX 到 toolbox/${r.rawDir}/，但解码失败：${r.decodeError || '未知原因'}`;
       } else if (body.which === 'preview' || body.which === 'video') {
         r = await runToolboxTask(() => mpkgtool.extractMain(f.full, body.which, toolboxOutputDir()));
         message = `已提取到工具箱目录 toolbox/${r.file}（可在「清理」中清除）`;

@@ -736,6 +736,94 @@ function reuseOrCreateDir(dir, stem, suffix) {
   }
 }
 
+
+/** 工具箱项目根目录：以完整成品文件名（含扩展名）复用同一个根文件夹，内部再分 raw/ 与 decoded/。 */
+function projectRootDir(outDir, filePath) {
+  const fileName = path.basename(filePath) || 'output';
+  return reuseOrCreateDir(outDir, fileName, '');
+}
+
+/** 确保项目根目录下的 raw/decoded 子目录是真实目录（拒绝被文件/符号链接占用），复用已有目录。 */
+function ensureProjectSubdir(outDir, filePath, sub) {
+  const root = projectRootDir(outDir, filePath);
+  const full = path.join(root.full, sub);
+  let st = null;
+  try { st = fs.lstatSync(full); } catch (e) { if (!e || e.code !== 'ENOENT') throw e; }
+  if (st) {
+    if (!st.isDirectory() || st.isSymbolicLink()) {
+      throw httpError(409, `工具箱输出目录被非目录占用（${root.name}/${sub}），请在「清理」中清除工具箱后重试`);
+    }
+    return { root: root.name, rootFull: root.full, name: `${root.name}/${sub}`, full, created: false };
+  }
+  try {
+    fs.mkdirSync(full, { recursive: false });
+    return { root: root.name, rootFull: root.full, name: `${root.name}/${sub}`, full, created: true };
+  } catch (e) {
+    if (e && e.code === 'EEXIST') {
+      try {
+        const st2 = fs.lstatSync(full);
+        if (st2.isDirectory() && !st2.isSymbolicLink()) {
+          return { root: root.name, rootFull: root.full, name: `${root.name}/${sub}`, full, created: false };
+        }
+      } catch { /* fallthrough */ }
+      throw httpError(409, `工具箱输出目录被非目录占用（${root.name}/${sub}），请在「清理」中清除工具箱后重试`);
+    }
+    throw e;
+  }
+}
+
+function conflictError(e, msg) {
+  const codes = new Set(['EISDIR', 'ENOTDIR', 'EEXIST', 'ENOTEMPTY', 'ELOOP', 'ENAMETOOLONG']);
+  if (e && codes.has(e.code)) return httpError(409, msg || '输出路径与已有文件冲突，请在「清理」中清除工具箱后重试');
+  return e;
+}
+
+/** 把包内条目路径映射到项目 raw/ 下的安全落盘路径；超长/畸形组件回退到安全短文件名。 */
+function rawEntryTarget(rootFull, entryPath) {
+  const norm = normalizePath(entryPath);
+  const parts = norm.split('/');
+  let rel = norm;
+  const safeSegs = parts.length > 0 && parts.every((seg) => seg && seg !== '.' && seg !== '..' && Buffer.byteLength(seg, 'utf8') <= 255);
+  if (!safeSegs) {
+    const base = path.basename(norm) || 'entry.bin';
+    const ext = path.extname(base) || '.bin';
+    const cleanExt = safeOutputExt(ext);
+    const stemRaw = path.basename(base, ext).slice(0, 40) || 'entry';
+    const cleanStem = stemRaw.replace(/[\u0000-\u001f\u007f<>:"/\\|?*]/g, '_').replace(/^\.+/, '').trim() || 'entry';
+    const useStem = truncateUtf8(cleanStem, Math.max(1, 255 - Buffer.byteLength(cleanExt, 'utf8'))) || 'entry';
+    rel = `${useStem}${cleanExt}`;
+  }
+  const dest = pkgformat.safeJoin(rootFull, rel);
+  const resolved = path.resolve(dest);
+  const rootResolved = path.resolve(rootFull);
+  if (resolved !== rootResolved && !resolved.startsWith(rootResolved + path.sep)) throw httpError(400, '条目路径越界');
+  return { rel, resolved };
+}
+
+/** 以流式复制把一个条目写入项目 raw/（同名覆盖，临时文件原子改名）。 */
+async function copyEntryToProjectRaw(filePath, entry, outDir, tag = 'preview') {
+  const raw = ensureProjectSubdir(outDir, filePath, 'raw');
+  const target = rawEntryTarget(raw.full, entry.path);
+  const tmp = tmpFileNear(raw.full, tag);
+  let srcFh = null, dstFh = null;
+  try {
+    await fsp.mkdir(path.dirname(target.resolved), { recursive: true });
+    srcFh = await fsp.open(filePath, 'r');
+    dstFh = await fsp.open(tmp, 'wx', 0o644);
+    await copyRange(srcFh, entry.absStart, dstFh, 0, entry.length);
+    try { fs.fsyncSync(dstFh.fd); } catch { /* ignore */ }
+    await dstFh.close(); dstFh = null;
+    await srcFh.close(); srcFh = null;
+    await fsp.rename(tmp, target.resolved);
+  } catch (e) {
+    if (dstFh) { try { await dstFh.close(); } catch { /* ignore */ } }
+    if (srcFh) { try { await srcFh.close(); } catch { /* ignore */ } }
+    try { await fsp.unlink(tmp); } catch { /* ignore */ }
+    throw conflictError(e, '输出路径与已有文件冲突，请在「清理」中清除工具箱后重试');
+  }
+  return { raw, rel: target.rel, resolved: target.resolved };
+}
+
 function tmpFileNear(dir, tag) {
   return path.join(dir, `.mpkgtool-${tag}-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}.tmp`);
 }
@@ -912,7 +1000,7 @@ function findEntry(entries, selector) {
 }
 
 /** 提取单个条目到输出目录（流式），desiredStem 省略时自动生成。 */
-async function extractEntry(filePath, entrySelector, outDir, opts = {}) {
+async function extractEntry(filePath, entrySelector, outDir) {
   const st = fs.statSync(filePath);
   let pkg;
   try { pkg = rusttex.pkgList(filePath); } catch (e) { throw httpError(400, `容器目录无法解析：${String(e.message || e).slice(0, 160)}`); }
@@ -922,40 +1010,13 @@ async function extractEntry(filePath, entrySelector, outDir, opts = {}) {
     const invalid = chk.invalidEntries.find((x) => x.path === normalizePath(String(entrySelector)));
     throw invalid ? httpError(400, `条目损坏，无法提取：${invalid.reason}`) : httpError(404, '容器里没有这个条目');
   }
-  const base = path.basename(entry.path) || 'entry.bin';
-  const ext = path.extname(base) || '.bin';
-  const stemBase = path.basename(filePath, path.extname(filePath));
-  let stem;
-  if (opts.stem) stem = String(opts.stem);
-  else if (entry.path === 'project.json') stem = `${stemBase}_project`;
-  else if (entry.kind === 'preview') stem = `${stemBase}_preview`;
-  else if (entry.kind === 'video') stem = `${stemBase}_video`;
-  else stem = `${stemBase}_${path.basename(base, ext).slice(0, 40)}`;
   const free = freeBytes(outDir);
   if (free !== null && free < entry.length + 16 * 1024 * 1024) {
     throw httpError(507, `存储空间不足：提取该文件需要 ${humanBytes(entry.length)}`);
   }
-  const name = uniqueName(outDir, stem, ext);
-  const outFile = path.join(outDir, name);
-  const tmp = tmpFileNear(outDir, 'extract');
-  let srcFh = null, dstFh = null;
-  try {
-    srcFh = await fsp.open(filePath, 'r');
-    dstFh = await fsp.open(tmp, 'wx', 0o644);
-    await copyRange(srcFh, entry.absStart, dstFh, 0, entry.length);
-    try { fs.fsyncSync(dstFh.fd); } catch { /* ignore */ }
-    await dstFh.close(); dstFh = null;
-    await srcFh.close(); srcFh = null;
-    await fsp.rename(tmp, outFile);
-  } catch (e) {
-    if (srcFh) { try { await srcFh.close(); } catch { /* ignore */ } }
-    if (dstFh) { try { await dstFh.close(); } catch { /* ignore */ } }
-    try { await fsp.unlink(tmp); } catch { /* ignore */ }
-    throw e;
-  }
-  return { file: name, entry: entry.path, size: entry.length, kind: entry.kind };
+  const copied = await copyEntryToProjectRaw(filePath, entry, outDir, 'extract');
+  return { file: `${copied.raw.name}/${copied.rel}`, dir: copied.raw.name, entry: entry.path, size: entry.length, kind: entry.kind };
 }
-
 
 function quickTexHeader(buf) {
   if (!Buffer.isBuffer(buf) || buf.length < 46) return null;
@@ -1131,7 +1192,7 @@ async function pickSceneMainTexture(filePath, entries, byPath) {
   return best;
 }
 
-/** 场景类型：导出主图纹理原始 .tex，同时解码一份图片/视频文件；放 toolbox/<成品>_主图/ 下保留相对目录 */
+/** 场景类型：导出主图纹理原始 .tex 到项目 raw/，解码图片/视频到项目 decoded/，均保留相对目录 */
 async function extractSceneMain(filePath, outDir) {
   const st = fs.statSync(filePath);
   let pkg;
@@ -1149,23 +1210,15 @@ async function extractSceneMain(filePath, outDir) {
   const picked = await pickSceneMainTexture(filePath, chk.entries, byPath);
   if (!picked) throw httpError(404, '场景里没有可提取的纹理主图');
   const target = picked.entry;
-  const baseStem = path.basename(filePath, path.extname(filePath));
-  const { name, full } = uniqueDir(outDir, baseStem, '_主图');
-  const parts = String(target.path).split('/');
-  const relOriginal = parts.some((x) => Buffer.byteLength(x, 'utf8') > 255) ? truncateFileName(path.basename(target.path), 200) : target.path;
-  const dest = pkgformat.safeJoin(full, relOriginal);
-  await fsp.mkdir(path.dirname(dest), { recursive: true });
-  const srcFh = await fsp.open(filePath, 'r');
-  try {
-    const dstFh = await fsp.open(dest, 'wx', 0o644);
-    try { await copyRange(srcFh, target.absStart, dstFh, 0, target.length); }
-    finally { try { await dstFh.close(); } catch { /* ignore */ } }
-  } finally { try { await srcFh.close(); } catch { /* ignore */ } }
+  // 原始 TEX 落在 raw/，解码图片落在 decoded/，避免同名覆盖和查看/解码混在一起
+  const copied = await copyEntryToProjectRaw(filePath, target, outDir, 'main');
+  const relOriginal = copied.rel;
 
   let decoded = false;
   let imageFile = '';
   let decodeError = '';
   let decodedExt = '';
+  let decodedDirName = '';
   if (target.length > TEX_EXPORT_MAX_BYTES) {
     decodeError = `纹理文件 ${humanBytes(target.length)} 超过解码上限 ${humanBytes(TEX_EXPORT_MAX_BYTES)}`;
   } else {
@@ -1176,11 +1229,11 @@ async function extractSceneMain(filePath, outDir) {
         const texlib = require('./tex');
         const img = texlib.texToImage(buf, { maxRgbaBytes: TEX_EXPORT_MAX_RGBA_BYTES, maxDimension: 8192 });
         decodedExt = img.ext;
-        const relDecoded = relOriginal.replace(/\.tex$/i, img.ext);
-        const imgDest = pkgformat.safeJoin(full, relDecoded);
-        await fsp.mkdir(path.dirname(imgDest), { recursive: true });
-        await fsp.writeFile(imgDest, img.bytes, { flag: 'wx' });
-        imageFile = `${name}/${relDecoded}`;
+        const decodedDir = ensureProjectSubdir(outDir, filePath, 'decoded');
+        decodedDirName = decodedDir.name;
+        const relDecoded = rawEntryTarget(decodedDir.full, relOriginal.replace(/\.tex$/i, img.ext)).rel;
+        await writeDecodedPreview(decodedDir.full, relDecoded, img.bytes);
+        imageFile = `${decodedDir.name}/${relDecoded}`;
         decoded = true;
       } catch (e) {
         decodeError = String((e && e.message) || e).slice(0, 200);
@@ -1190,15 +1243,49 @@ async function extractSceneMain(filePath, outDir) {
   return {
     which: 'main',
     entry: target.path,
-    file: `${name}/${relOriginal}`,
+    file: `${copied.raw.name}/${relOriginal}`,
     imageFile,
     decoded,
     decodedExt,
     decodeError,
-    dir: name,
+    dir: copied.raw.root,
+    rawDir: copied.raw.name,
+    decodedDir: decodedDirName,
     width: picked.width,
     height: picked.height,
   };
+}
+
+/** 把 ZIP 条目先解到项目根下的临时目录，再逐个原子移入 raw/；失败不清空既有 raw/。 */
+async function extractZipFilteredIntoRaw(filePath, outDir, filter) {
+  const zipimport = require('./zipimport');
+  const raw = ensureProjectSubdir(outDir, filePath, 'raw');
+  const stage = await fsp.mkdtemp(path.join(raw.rootFull, '.extract-'));
+  const files = [];
+  try {
+    await zipimport.extractZip(filePath, stage, { filter });
+    const walk = async (dir, rel) => {
+      const ents = await fsp.readdir(dir, { withFileTypes: true });
+      for (const ent of ents) {
+        const abs = path.join(dir, ent.name);
+        const childRel = rel ? `${rel}/${ent.name}` : ent.name;
+        if (ent.isDirectory()) { await walk(abs, childRel); continue; }
+        if (!ent.isFile()) continue;
+        const target = rawEntryTarget(raw.full, childRel);
+        try {
+          await fsp.mkdir(path.dirname(target.resolved), { recursive: true });
+          await fsp.rename(abs, target.resolved);
+        } catch (e) {
+          throw conflictError(e, 'ZIP 输出路径与已有文件冲突，请在「清理」中清除工具箱后重试');
+        }
+        files.push(target.rel);
+      }
+    };
+    await walk(stage, '');
+    return { raw, files };
+  } finally {
+    try { await fsp.rm(stage, { recursive: true, force: true }); } catch { /* ignore */ }
+  }
 }
 
 /** ZIP 媒体/图片一键导出：只导出图片/视频/音频，保留相对目录结构，复用 zip-slip/CRC 校验 */
@@ -1219,18 +1306,17 @@ async function extractZipMedia(filePath, outDir) {
   if (free !== null && free < total + 64 * 1024 * 1024) {
     throw httpError(507, `存储空间不足：导出媒体需要约 ${humanBytes(total)}`);
   }
-  const baseStem = path.basename(filePath, path.extname(filePath));
-  const { name, full } = uniqueDir(outDir, baseStem, '_媒体');
+  let result;
   try {
-    await zipimport.extractZip(filePath, full, { filter: isMedia });
+    result = await extractZipFilteredIntoRaw(filePath, outDir, isMedia);
   } catch (e) {
-    try { await fsp.rm(full, { recursive: true, force: true }); } catch { /* ignore */ }
+    if (e && e.statusCode) throw e;
     throw httpError(400, `导出媒体失败：${String((e && e.message) || e).slice(0, 180)}`);
   }
-  return { kind: 'zip-media', dir: name, entries: selected.length, totalBytes: total, skipped: [] };
+  return { kind: 'zip-media', dir: result.raw.name, entries: selected.length, totalBytes: total, skipped: [] };
 }
 
-/** 从 ZIP 中提取单个文件到工具箱目录（保留相对路径，走 ZIP 安全校验与 CRC 校验） */
+/** 从 ZIP 中提取单个文件到项目 raw/（保留相对路径，走 ZIP 安全校验与 CRC 校验，同名覆盖） */
 async function extractZipEntry(filePath, entrySelector, outDir) {
   const zipimport = require('./zipimport');
   let dir;
@@ -1242,16 +1328,15 @@ async function extractZipEntry(filePath, entrySelector, outDir) {
   if (free !== null && free < target.uncompressedSize + 32 * 1024 * 1024) {
     throw httpError(507, `存储空间不足：提取该文件需要约 ${humanBytes(target.uncompressedSize)}`);
   }
-  const baseStem = path.basename(filePath, path.extname(filePath));
-  const baseName = path.basename(target.path, path.extname(target.path)).slice(0, 40) || 'file';
-  const { name, full } = uniqueDir(outDir, `${baseStem}_${baseName}`, '_提取');
+  let result;
   try {
-    await zipimport.extractZip(filePath, full, { filter: (e) => !e.isDir && e.path === target.path });
+    result = await extractZipFilteredIntoRaw(filePath, outDir, (e) => !e.isDir && e.path === target.path);
   } catch (e) {
-    try { await fsp.rm(full, { recursive: true, force: true }); } catch { /* ignore */ }
+    if (e && e.statusCode) throw e;
     throw httpError(400, `提取 ZIP 条目失败：${String((e && e.message) || e).slice(0, 180)}`);
   }
-  return { kind: 'zip-entry', entry: target.path, dir: name, file: `${name}/${target.path}`, size: target.uncompressedSize, entries: 1, skipped: [] };
+  const rel = result.files[0] || target.path;
+  return { kind: 'zip-entry', entry: target.path, dir: result.raw.name, file: `${result.raw.name}/${rel}`, size: target.uncompressedSize, entries: 1, skipped: [] };
 }
 
 /** 提取主图/主视频（成品库工具箱的一键按钮）。 */
@@ -1262,13 +1347,10 @@ async function extractMain(filePath, which, outDir) {
   const chk = checkStructure(pkg, st.size);
   const byPath = new Map(chk.entries.map((e) => [e.path, e]));
   let target = null;
-  let stem = '';
-  const baseStem = path.basename(filePath, path.extname(filePath));
   if (which === 'main') {
     return extractSceneMain(filePath, outDir);
   } else if (which === 'preview') {
     target = chk.entries.find((e) => e.kind === 'preview') || null;
-    stem = `${baseStem}_preview`;
     if (!target) throw httpError(404, '容器里没有预览图');
   } else if (which === 'video') {
     let project = null;
@@ -1285,18 +1367,12 @@ async function extractMain(filePath, which, outDir) {
       target = vids[0] || null;
     }
     if (!target) throw httpError(404, '容器里没有视频文件');
-    const ext = path.extname(target.path) || '.mp4';
-    stem = `${baseStem}_video`;
   } else {
     throw httpError(400, '只支持提取 preview、video 或 main');
   }
-  return extractEntry(filePath, target.path, outDir, { stem });
+  return extractEntry(filePath, target.path, outDir);
 }
 
-/**
- * 解码工具箱：把包内 .tex 纹理转成系统可读取的图片/视频。
- * entrySelector 为空时解码全部纹理；指定时只解码该条目。输出保留相对目录结构。
- */
 async function decodeTextures(filePath, entrySelector, outDir) {
   const st = fs.statSync(filePath);
   let pkg;
@@ -1320,8 +1396,7 @@ async function decodeTextures(filePath, entrySelector, outDir) {
   if (free !== null && free < estimate + 64 * 1024 * 1024) {
     throw httpError(507, `存储空间不足：解码纹理预计需要约 ${humanBytes(estimate)}`);
   }
-  const baseStem = path.basename(filePath, path.extname(filePath));
-  const { name, full, created } = reuseOrCreateDir(outDir, baseStem, '_解码');
+  const { name, full, created } = ensureProjectSubdir(outDir, filePath, 'decoded');
   const texlib = require('./tex');
   const files = [];
   const failures = [];
@@ -1345,20 +1420,9 @@ async function decodeTextures(filePath, entrySelector, outDir) {
       try {
         const img = texlib.texToImage(buf, { maxRgbaBytes: TEX_EXPORT_MAX_RGBA_BYTES, maxDimension: 8192 });
         const relDecoded = relOriginal.replace(/\.tex$/i, img.ext);
-        const dest = pkgformat.safeJoin(full, relDecoded);
-        const resolved = path.resolve(dest);
-        const rootResolved = path.resolve(full);
-        if (!resolved.startsWith(rootResolved + path.sep)) throw new Error('输出路径越界');
-        await fsp.mkdir(path.dirname(resolved), { recursive: true });
-        const tmp = tmpFileNear(path.dirname(resolved), 'decode');
-        try {
-          await fsp.writeFile(tmp, img.bytes, { flag: 'wx' });
-          await fsp.rename(tmp, resolved);
-        } catch (err) {
-          try { await fsp.unlink(tmp); } catch { /* ignore */ }
-          throw err;
-        }
-        files.push({ entry: relOriginal, path: relDecoded, ext: img.ext, bytes: img.bytes.length });
+        const target = rawEntryTarget(full, relDecoded);
+        const resolved = await writeDecodedPreview(full, target.rel, img.bytes);
+        files.push({ entry: relOriginal, path: target.rel, ext: img.ext, bytes: img.bytes.length });
       } catch (err) {
         failed++;
         if (failures.length < 20) failures.push({ path: relOriginal, reason: String((err && err.message) || err).slice(0, 140) });
@@ -1378,6 +1442,7 @@ async function decodeTextures(filePath, entrySelector, outDir) {
   return {
     kind: 'decode',
     dir: name,
+    root: path.dirname(name),
     entry: wanted,
     count: files.length,
     failed,
@@ -1411,43 +1476,16 @@ function makeTextPreview(buf, totalBytes, truncatedBytes) {
 }
 
 async function writeDecodedPreview(full, relPath, bytes) {
-  const dest = pkgformat.safeJoin(full, relPath);
-  const resolved = path.resolve(dest);
-  const rootResolved = path.resolve(full);
-  if (!resolved.startsWith(rootResolved + path.sep)) throw httpError(400, '输出路径越界');
-  await fsp.mkdir(path.dirname(resolved), { recursive: true });
+  const target = rawEntryTarget(full, relPath);
+  const resolved = target.resolved;
   const tmp = tmpFileNear(path.dirname(resolved), 'preview');
   try {
+    await fsp.mkdir(path.dirname(resolved), { recursive: true });
     await fsp.writeFile(tmp, bytes, { flag: 'wx' });
     await fsp.rename(tmp, resolved);
   } catch (e) {
     try { await fsp.unlink(tmp); } catch { /* ignore */ }
-    throw e;
-  }
-  return resolved;
-}
-
-async function copyEntryForPreview(filePath, entry, full) {
-  const dest = pkgformat.safeJoin(full, entry.path);
-  const resolved = path.resolve(dest);
-  const rootResolved = path.resolve(full);
-  if (!resolved.startsWith(rootResolved + path.sep)) throw httpError(400, '条目路径越界');
-  await fsp.mkdir(path.dirname(resolved), { recursive: true });
-  const tmp = tmpFileNear(path.dirname(resolved), 'preview');
-  let srcFh = null;
-  let dstFh = null;
-  try {
-    srcFh = await fsp.open(filePath, 'r');
-    dstFh = await fsp.open(tmp, 'wx', 0o644);
-    await copyRange(srcFh, entry.absStart, dstFh, 0, entry.length);
-    await dstFh.close(); dstFh = null;
-    await srcFh.close(); srcFh = null;
-    await fsp.rename(tmp, resolved);
-  } catch (e) {
-    if (dstFh) { try { await dstFh.close(); } catch { /* ignore */ } }
-    if (srcFh) { try { await srcFh.close(); } catch { /* ignore */ } }
-    try { await fsp.unlink(tmp); } catch { /* ignore */ }
-    throw e;
+    throw conflictError(e, '输出路径与已有文件冲突，请在「清理」中清除工具箱后重试');
   }
   return resolved;
 }
@@ -1472,8 +1510,6 @@ async function previewZipEntry(filePath, wanted, outDir) {
   if (free !== null && free < need + 32 * 1024 * 1024) {
     throw httpError(507, `存储空间不足：打开该文件需要约 ${humanBytes(need)}`);
   }
-  const baseStem = path.basename(filePath, path.extname(filePath));
-  const { full } = reuseOrCreateDir(outDir, baseStem, '_查看');
   if (view === 'texture') {
     if (target.uncompressedSize > TEX_EXPORT_MAX_BYTES) throw httpError(413, '纹理文件过大，无法解码');
     let buf;
@@ -1482,24 +1518,27 @@ async function previewZipEntry(filePath, wanted, outDir) {
     let img;
     try { img = require('./tex').texToImage(buf, { maxRgbaBytes: TEX_EXPORT_MAX_RGBA_BYTES, maxDimension: 8192 }); }
     catch (e) { throw httpError(422, `纹理解码失败：${String((e && e.message) || e).slice(0, 140)}`); }
-    const resolved = await writeDecodedPreview(full, target.path.replace(/\.tex$/i, img.ext), img.bytes);
+    const decoded = ensureProjectSubdir(outDir, filePath, 'decoded');
+    const relDecoded = rawEntryTarget(decoded.full, target.path.replace(/\.tex$/i, img.ext)).rel;
+    const resolved = await writeDecodedPreview(decoded.full, relDecoded, img.bytes);
     const isVideo = img.ext === '.mp4' || img.ext === '.webm';
-    return { kind: isVideo ? 'video' : 'image', entry: target.path, openFile: resolved, fileName: path.basename(resolved), decoded: true };
+    return { kind: isVideo ? 'video' : 'image', entry: target.path, openFile: resolved, fileName: path.basename(resolved), decoded: true, dir: decoded.name };
   }
+  let result;
   try {
-    await zipimport.extractZip(filePath, full, { filter: (e) => !e.isDir && e.path === target.path });
+    result = await extractZipFilteredIntoRaw(filePath, outDir, (e) => !e.isDir && e.path === target.path);
   } catch (e) {
+    if (e && e.statusCode) throw e;
     throw httpError(400, `提取 ZIP 条目失败：${String((e && e.message) || e).slice(0, 160)}`);
   }
-  const resolved = path.resolve(pkgformat.safeJoin(full, target.path));
-  const rootResolved = path.resolve(full);
-  if (!resolved.startsWith(rootResolved + path.sep)) throw httpError(400, '条目路径越界');
-  return { kind: view, entry: target.path, openFile: resolved, fileName: path.basename(resolved) };
+  const rel = result.files[0] || rawEntryTarget(result.raw.full, target.path).rel;
+  const resolved = rawEntryTarget(result.raw.full, rel).resolved;
+  return { kind: view, entry: target.path, openFile: resolved, fileName: path.basename(resolved), dir: result.raw.name };
 }
 
 /**
- * 文件结构点击查看：文本/代码返回前 100 行；图片/视频/音频提取到可复用查看目录后交系统打开；
- * .tex 纹理解码成图片/视频后交系统打开。
+ * 文件结构点击查看：文本/代码返回前 100 行；图片/视频/音频提取到项目 raw/ 后交系统打开；
+ * .tex 纹理解码成图片/视频后落到项目 decoded/ 再交系统打开。
  */
 async function previewEntry(filePath, entrySelector, outDir) {
   const wanted = normalizePath(String(entrySelector || '').trim());
@@ -1507,7 +1546,7 @@ async function previewEntry(filePath, entrySelector, outDir) {
   if (path.extname(filePath).toLowerCase() !== '.mpkg') return previewZipEntry(filePath, wanted, outDir);
   const st = fs.statSync(filePath);
   let pkg;
-  try { pkg = rusttex.pkgList(filePath); } catch (e) { throw httpError(400, `容器目录无法解析：${String((e && e.message) || e).slice(0, 160)}`); }
+  try { pkg = rusttex.pkgList(filePath); } catch (e) { throw httpError(400, `容器目录无法解析：${String(e.message || e).slice(0, 160)}`); }
   const chk = checkStructure(pkg, st.size);
   const entry = chk.entries.find((e) => e.path === wanted) || null;
   if (!entry) throw httpError(404, '容器里没有这个文件');
@@ -1522,23 +1561,21 @@ async function previewEntry(filePath, entrySelector, outDir) {
     const first = dec.files[0];
     const resolved = path.resolve(outDir, dec.dir, first.path);
     const isVideo = first.ext === '.mp4' || first.ext === '.webm';
-    return { kind: isVideo ? 'video' : 'image', entry: entry.path, openFile: resolved, fileName: path.basename(resolved), decoded: true };
+    return { kind: isVideo ? 'video' : 'image', entry: entry.path, openFile: resolved, fileName: path.basename(resolved), decoded: true, dir: dec.dir };
   }
   const free = freeBytes(outDir);
   if (free !== null && free < entry.length + 32 * 1024 * 1024) {
     throw httpError(507, `存储空间不足：打开该文件需要约 ${humanBytes(entry.length)}`);
   }
-  const baseStem = path.basename(filePath, path.extname(filePath));
-  const { full } = reuseOrCreateDir(outDir, baseStem, '_查看');
-  const resolved = await copyEntryForPreview(filePath, entry, full);
-  return { kind: view, entry: entry.path, openFile: resolved, fileName: path.basename(resolved) };
+  const copied = await copyEntryToProjectRaw(filePath, entry, outDir, 'view');
+  return { kind: view, entry: entry.path, openFile: copied.resolved, fileName: path.basename(copied.resolved), dir: copied.raw.name };
 }
 
 /** 把整个容器解包到一个新目录（不覆盖已有目录；跳过损坏条目）。 */
 async function unpackMpkg(filePath, outDir) {
   const st = fs.statSync(filePath);
   let pkg;
-  try { pkg = rusttex.pkgList(filePath); } catch (e) { throw httpError(400, `容器目录无法解析：${String(e.message || e).slice(0, 160)}`); }
+  try { pkg = rusttex.pkgList(filePath); } catch (e) { throw httpError(400, `容器目录无法解析：${String((e.message || e)).slice(0, 160)}`); }
   const chk = checkStructure(pkg, st.size);
   if (!chk.entries.length) throw httpError(400, '没有可解包的有效条目');
   const total = chk.entries.reduce((s, e) => s + e.length, 0);
@@ -1551,13 +1588,31 @@ async function unpackMpkg(filePath, outDir) {
   if (free !== null && free < total + decodedEstimate + 64 * 1024 * 1024) {
     throw httpError(507, `存储空间不足：全部解包并解码纹理预计需要约 ${humanBytes(total + decodedEstimate)}`);
   }
-  const { name, full } = uniqueDir(outDir, path.basename(filePath, path.extname(filePath)));
-  const srcFh = await fsp.open(filePath, 'r');
+  const root = projectRootDir(outDir, filePath);
+  // 目标槽位只允许不存在或真实目录；不能是文件/符号链接
+  for (const sub of ['raw', 'decoded']) {
+    const target = path.join(root.full, sub);
+    try {
+      const lst = fs.lstatSync(target);
+      if (!lst.isDirectory() || lst.isSymbolicLink()) {
+        throw httpError(409, `工具箱输出目录被非目录占用（${root.name}/${sub}），请在「清理」中清除工具箱后重试`);
+      }
+    } catch (e) {
+      if (!e || e.code !== 'ENOENT') throw e;
+    }
+  }
+  const stageRoot = await fsp.mkdtemp(path.join(root.full, '.unpack-'));
+  const stageRaw = path.join(stageRoot, 'raw');
+  const stageDecoded = path.join(stageRoot, 'decoded');
+  const conflictCodes = new Set(['EEXIST', 'ENOTDIR', 'EISDIR', 'ENAMETOOLONG', 'ELOOP']);
+  let srcFh = null;
   let written = 0;
   const skipped = [];
   const copiedTextures = [];
-  const conflictCodes = new Set(['EEXIST', 'ENOTDIR', 'EISDIR', 'ENAMETOOLONG', 'ELOOP']);
   try {
+    srcFh = await fsp.open(filePath, 'r');
+    await fsp.mkdir(stageRaw, { recursive: true });
+    await fsp.mkdir(stageDecoded, { recursive: true });
     for (const e of chk.entries) {
       const parts = String(e.path || '').split('/');
       if (parts.some((part) => Buffer.byteLength(part, 'utf8') > 255)) {
@@ -1565,9 +1620,9 @@ async function unpackMpkg(filePath, outDir) {
         continue;
       }
       let dest;
-      try { dest = pkgformat.safeJoin(full, e.path); } catch { skipped.push({ path: e.path, reason: '路径不安全' }); continue; }
+      try { dest = pkgformat.safeJoin(stageRaw, e.path); } catch { skipped.push({ path: e.path, reason: '路径不安全' }); continue; }
       const resolved = path.resolve(dest);
-      if (resolved !== path.resolve(full) && !resolved.startsWith(path.resolve(full) + path.sep)) {
+      if (resolved !== path.resolve(stageRaw) && !resolved.startsWith(path.resolve(stageRaw) + path.sep)) {
         skipped.push({ path: e.path, reason: '路径越界' }); continue;
       }
       let dstFh = null;
@@ -1591,54 +1646,86 @@ async function unpackMpkg(filePath, outDir) {
         throw err;
       }
     }
-  } catch (e) {
-    try { await srcFh.close(); } catch { /* ignore */ }
-    try { await fsp.rm(full, { recursive: true, force: true }); } catch { /* ignore */ }
-    throw e;
-  }
-  try { await srcFh.close(); } catch { /* ignore */ }
-  for (const x of chk.invalidEntries) skipped.push({ path: x.path || `#${x.index + 1}`, reason: x.reason });
+    try { await srcFh.close(); srcFh = null; } catch { /* ignore */ }
+    for (const x of chk.invalidEntries) skipped.push({ path: x.path || `#${x.index + 1}`, reason: x.reason });
 
-  // 同步把纹理解码成图片/视频，放到独立子目录，避免和包内原有目录/文件重名
-  const decoded = { dir: '', count: 0, failed: 0, skipped: 0, failures: [] };
-  if (copiedTextures.length) {
-    const topNames = new Set(chk.entries.map((e) => String(e.path).split('/')[0]));
-    let sub = '_decoded_media';
-    let idx = 2;
-    while (topNames.has(sub)) sub = `_decoded_media_${idx++}`;
-    decoded.dir = sub;
-    await fsp.mkdir(path.join(full, sub), { recursive: true });
-    const texlib = require('./tex');
-    for (const e of copiedTextures) {
-      if (e.length > TEX_EXPORT_MAX_BYTES) {
-        decoded.skipped++;
-        if (decoded.failures.length < 20) decoded.failures.push({ path: e.path, reason: `超过解码上限 ${humanBytes(TEX_EXPORT_MAX_BYTES)}` });
-        continue;
-      }
-      let buf;
-      try { buf = readEntryBuffer(filePath, e, TEX_EXPORT_MAX_BYTES); } catch { buf = null; }
-      if (!buf) {
-        decoded.failed++;
-        if (decoded.failures.length < 20) decoded.failures.push({ path: e.path, reason: '读取纹理失败' });
-        continue;
-      }
-      try {
-        const img = texlib.texToImage(buf, { maxRgbaBytes: TEX_EXPORT_MAX_RGBA_BYTES, maxDimension: 8192 });
-        const rel = e.path.replace(/\.tex$/i, img.ext);
-        const dest = pkgformat.safeJoin(full, `${sub}/${rel}`);
-        const resolved = path.resolve(dest);
-        const rootResolved = path.resolve(full);
-        if (!resolved.startsWith(rootResolved + path.sep)) throw new Error('输出路径越界');
-        await fsp.mkdir(path.dirname(resolved), { recursive: true });
-        await fsp.writeFile(resolved, img.bytes, { flag: 'wx' });
-        decoded.count++;
-      } catch (err) {
-        decoded.failed++;
-        if (decoded.failures.length < 20) decoded.failures.push({ path: e.path, reason: String((err && err.message) || err).slice(0, 140) });
+    // 同步把纹理解码成图片/视频，放到项目 decoded/ 子目录；解包替换时整体刷新避免旧版本残留
+    const decoded = { dir: `${root.name}/decoded`, count: 0, failed: 0, skipped: 0, failures: [] };
+    if (copiedTextures.length) {
+      const texlib = require('./tex');
+      for (const e of copiedTextures) {
+        if (e.length > TEX_EXPORT_MAX_BYTES) {
+          decoded.skipped++;
+          if (decoded.failures.length < 20) decoded.failures.push({ path: e.path, reason: `超过解码上限 ${humanBytes(TEX_EXPORT_MAX_BYTES)}` });
+          continue;
+        }
+        let buf;
+        try { buf = readEntryBuffer(filePath, e, TEX_EXPORT_MAX_BYTES); } catch { buf = null; }
+        if (!buf) {
+          decoded.failed++;
+          if (decoded.failures.length < 20) decoded.failures.push({ path: e.path, reason: '读取纹理失败' });
+          continue;
+        }
+        try {
+          const img = texlib.texToImage(buf, { maxRgbaBytes: TEX_EXPORT_MAX_RGBA_BYTES, maxDimension: 8192 });
+          const rel = e.path.replace(/\.tex$/i, img.ext);
+          const target = rawEntryTarget(stageDecoded, rel);
+          await fsp.mkdir(path.dirname(target.resolved), { recursive: true });
+          await fsp.writeFile(target.resolved, img.bytes, { flag: 'wx' });
+          decoded.count++;
+        } catch (err) {
+          decoded.failed++;
+          if (decoded.failures.length < 20) decoded.failures.push({ path: e.path, reason: String((err && err.message) || err).slice(0, 140) });
+        }
       }
     }
+
+    // 整体替换 raw/ 与 decoded/：先备份旧目录，全部就位后再删备份；任一步失败则回滚，旧文件不会残留
+    const stamp = `${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
+    const slots = [
+      { name: 'raw', stage: stageRaw },
+      { name: 'decoded', stage: stageDecoded },
+    ];
+    const backups = [];
+    const replaced = [];
+    try {
+      for (const slot of slots) {
+        const target = path.join(root.full, slot.name);
+        let backup = null;
+        try {
+          const lst = fs.lstatSync(target);
+          if (!lst.isDirectory() || lst.isSymbolicLink()) {
+            throw httpError(409, `工具箱输出目录被非目录占用（${root.name}/${slot.name}），请在「清理」中清除工具箱后重试`);
+          }
+          backup = path.join(root.full, `.old-${slot.name}-${stamp}`);
+          await fsp.rename(target, backup);
+        } catch (e) {
+          if (!e || e.code !== 'ENOENT') throw e;
+        }
+        backups.push({ target, backup });
+      }
+      for (const slot of slots) {
+        const target = path.join(root.full, slot.name);
+        await fsp.rename(slot.stage, target);
+        replaced.push(target);
+      }
+    } catch (e) {
+      for (const t of replaced) { try { await fsp.rm(t, { recursive: true, force: true }); } catch { /* ignore */ } }
+      for (const b of backups) {
+        if (b.backup) { try { await fsp.rename(b.backup, b.target); } catch { /* ignore */ } }
+      }
+      throw e;
+    }
+    for (const b of backups) {
+      if (b.backup) { try { await fsp.rm(b.backup, { recursive: true, force: true }); } catch { /* ignore */ } }
+    }
+    return { dir: `${root.name}/raw`, entries: written, skipped, decoded, inspect: null };
+  } catch (e) {
+    if (srcFh) { try { await srcFh.close(); } catch { /* ignore */ } }
+    throw e;
+  } finally {
+    try { await fsp.rm(stageRoot, { recursive: true, force: true }); } catch { /* ignore */ }
   }
-  return { dir: name, entries: written, skipped, decoded, inspect: null };
 }
 
 /** 校验替换文件：与目标条目同扩展名；MP4 还要求自检通过。 */

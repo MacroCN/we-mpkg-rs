@@ -1892,8 +1892,8 @@ private fun ToolboxDecodeDialog(
                 Spacer(Modifier.height(8.dp))
                 Text(
                     t(
-                        "将包内纹理（.tex）解码为 PNG / JPG / GIF / MP4 / WebM 等系统可直接打开的格式，输出到 toolbox/ 目录。",
-                        "Decode in-package textures (.tex) to PNG / JPG / GIF / MP4 / WebM files the system can open, saved under toolbox/.",
+                        "将包内纹理（.tex）解码为 PNG / JPG / GIF / MP4 / WebM 等系统可直接打开的格式，输出到 toolbox/<成品名>/decoded/ 目录。",
+                        "Decode in-package textures (.tex) to PNG / JPG / GIF / MP4 / WebM files the system can open, saved under toolbox/<file>/decoded/.",
                     ),
                     color = Glass.InkFaint, fontSize = 11.5.sp, lineHeight = 16.sp,
                 )
