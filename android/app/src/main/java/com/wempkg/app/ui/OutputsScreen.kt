@@ -2058,7 +2058,7 @@ private fun ToolboxTreeDialog(
                                 }
                             }
                         }
-                        items(rows) { (node, depth) ->
+                        items(rows, key = { it.first.path }) { (node, depth) ->
                             val isDir = node.entry == null
                             val entry = node.entry
                             val canOpen = entry != null && entry.view.isNotEmpty()
