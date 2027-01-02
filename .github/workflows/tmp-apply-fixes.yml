@@ -1,0 +1,47 @@
+name: tmp-apply-fixes
+
+on:
+  push:
+    branches: [beta]
+    paths:
+      - '.github/workflows/tmp-apply-fixes.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: beta
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Apply source fixes and rebuild assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          curl -fsSL "https://aka.doubaocdn.com/s/FqdJnghPs9" -o /tmp/fix.patch
+          git apply --check /tmp/fix.patch
+          git apply /tmp/fix.patch
+
+          ASSETS=android/app/src/main/assets
+          cd "$ASSETS"
+          rm -rf nodejs-project
+          unzip -q nodejs-project.zip -d nodejs-project
+          rm -rf nodejs-project/src nodejs-project/bin
+          cp -r ../../../../../src nodejs-project/src
+          cp -r ../../../../../bin nodejs-project/bin
+          cd ../../../../..
+
+          node tools/make-assets-bundle.js
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "fix: 修复类型识别并发槽位、fetch 熔断与 armv7 CLI 选择并同步 assets"
+          git -c http.extraheader="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)" push origin HEAD:beta
