@@ -1507,6 +1507,11 @@ await testAsync('异步解包期间事件循环仍然可用（raw 导出不再�
     '解包内容大小要一致');
   // 太快的机器上解包可能不到一个 tick 的量级，这时只校验结果，不硬要求 tick
   if (ms >= 5) assert.ok(ticks > 0, `解包耗时 ${ms}ms 期间事件循环一次都没跑，说明又变回同步了`);
+  // 成品库类型识别走 pkgListAsync / pkgReadAsync，结果必须和同步版一致
+  const listed = await rt.pkgListAsync(pkg);
+  assert.strictEqual(listed.entryCount, 2, 'pkgListAsync 条目数应与同步版一致');
+  const readBuf = await rt.pkgReadAsync(pkg, 0);
+  assert.ok(readBuf.length > 0, 'pkgReadAsync 应读出第一条数据');
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
@@ -4504,6 +4509,12 @@ await testAsync('ensureHub：已有 hub 时直接复用（不重复拉起进程�
       const jobMap = new Map([['随手改名.mpkg', { type: 'raw', itemId: '3857284813' }]]);
       assert.deepStrictEqual(await desc(renamed, jobMap), { type: 'raw', itemId: '3857284813' });
       assert.deepStrictEqual(oi.parseOutputName('场景 成品_3856552557_raw (2).zip'), { itemId: '3856552557', hint: 'raw' });
+
+      // 成品库识别在主线程请求路径上：不能再用 execFileSync 卡住事件循环
+      const oiSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'outputinfo.js'), 'utf8');
+      assert.match(oiSrc, /rusttex\.pkgListAsync\(/, '成品库类型识别要用异步 pkg-list');
+      assert.match(oiSrc, /rusttex\.pkgReadAsync\(/, '成品库 project.json 读取要用异步 pkg-read');
+      assert.ok(!/rusttex\.pkgList\(/.test(oiSrc) && !/rusttex\.pkgRead\(/.test(oiSrc), '主线程不能用同步 rust-tex API');
     } finally {
       fs.rmSync(base, { recursive: true, force: true });
     }
@@ -6226,6 +6237,49 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     }
   });
 
+  await testAsync('工坊 browse：空告警壳不写缓存，下次立即重新抓取', async () => {
+    const net = require('../src/net');
+    const wc = require('../src/webcookie');
+    const cfg = require('../src/config');
+    const oldGetText = net.getText;
+    const oldLogin = wc.getLoginCookie;
+    const oldKey = cfg.config.API_KEY;
+    const data = {
+      eresult: 1, current_page: 1, total_count: 1,
+      results: [{ publishedfileid: '3841811070', title: '重试成功', preview_url: '', file_size: '1', time_created: 1, time_updated: 1, tags: [] }],
+    };
+    const state = { queryCache: [{ state: { data } }] };
+    const page = `<!DOCTYPE html><html><head><script type="application/json" id="valve-ssr-data">${JSON.stringify({ route: '/workshop/browse', loaderData: [JSON.stringify(state)] })}</script></head><body></body></html>`;
+    try {
+      cfg.config.API_KEY = '';
+      wc.getLoginCookie = async () => ({ cookie: 'steamLoginSecure=76561198000000001%7C%7Ctoken', steamId: '76561198000000001', at: Date.now() });
+      net.setLoginCookie('steamLoginSecure=76561198000000001%7C%7Ctoken');
+      workshop.resetWebLogin();
+      let calls = 0;
+      net.getText = async () => {
+        calls++;
+        if (calls === 1) return '<html>被拦截的空页</html>';
+        return page;
+      };
+      const opts = { search: '重试', sort: 'trend', tags: [], groups: null, page: 1, perPage: 30 };
+      const first = await workshop.browse(opts);
+      assert.strictEqual(first.items.length, 0);
+      assert.ok(first.warning, '空页应带告警');
+      const second = await workshop.browse(opts);
+      assert.strictEqual(calls, 2, '空告警壳不能命中缓存，第二次应重新抓');
+      assert.strictEqual(second.items.length, 1, '第二次抓取成功应返回条目');
+      const third = await workshop.browse(opts);
+      assert.strictEqual(calls, 2, '成功结果应进入缓存');
+      assert.strictEqual(third.cached, 'hit');
+    } finally {
+      net.getText = oldGetText;
+      wc.getLoginCookie = oldLogin;
+      cfg.config.API_KEY = oldKey;
+      net.setLoginCookie('');
+      workshop.resetWebLogin();
+    }
+  });
+
   await testAsync('withDeadline：到点先回超时，底层晚失败也不会变成未处理异常', async () => {
     const { withDeadline } = require('../src/http-util');
     let rejectLate;
@@ -6960,6 +7014,7 @@ test('saveToken replace：换账号不继承旧账号名', () => {
       timeout: 120000,
       env: {
         ...process.env,
+        WEM_RUST_DECODE: '0', // 关掉 rust-decode，确保测到的是 TextDecoder 兜底 + wasm 路径
         WEMPkg_TEST_VZIP_FRAME: vzipBlock(raw).toString('base64'),
         WEMPkg_TEST_VZIP_RAW: raw.toString('base64'),
       },
@@ -7093,10 +7148,10 @@ test('saveToken replace：换账号不继承旧账号名', () => {
       assert.ok(pool.snapshot().spawnError, '线程池不可用时应当记录原因，而不是静默');
       return; // nodejs-mobile 某些构建没有 worker_threads：这条用例按跳过处理
     }
-    // native addon 必须由主线程先 dlopen（第一个 N-API env 落在 worker 上的话，该 worker
-    // 一退出/销毁整个进程就段错误）。线程池起来之后主线程侧的加载标记必须已经落定。
-    assert.ok(process.env.WEM_NATIVE_MAIN_READY === '0' || process.env.WEM_NATIVE_MAIN_READY === '1',
-      '解码线程池起来之前，主线程应当先尝试加载 native addon（并写下标记）');
+    // 原生解码已改为独立 rust-decode 子进程：load() 返回可执行文件路径（探测失败为 null），
+    // 不再需要 N-API env 预热标记。
+    const nativeProbe = require('../src/nativedecode').load();
+    assert.ok(nativeProbe === null || typeof nativeProbe === 'string', '主线程应完成 rust-decode 探测');
     const raw = Buffer.concat([Buffer.from(Array.from({ length: 150000 }, (_, i) => (i * 91) % 253)),
       Buffer.alloc(50000, 5)]);
     const frame = vzipBlock(raw);
@@ -7118,22 +7173,24 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     assert.strictEqual(gained, 2, `两块 VZip 应当恰好记 2 次解码（native+wasm+JS），实际 ${gained}`);
   });
 
-  await testAsync('native 解码：主线程没加载过时，worker 不许抢先 dlopen（napi-rs 多 env 段错误防护）', async () => {
+  await testAsync('native 解码：worker 线程直接走 rust-decode 子进程（不再有 N-API env 竞态）', async () => {
     const { Worker } = require('worker_threads');
     const src = path.join(__dirname, '..', 'src', 'nativedecode.js');
     const code = `
       const { parentPort } = require('worker_threads');
       const nd = require(${JSON.stringify(src)});
-      parentPort.postMessage(nd.load() ? 'loaded' : 'blocked');
+      const loaded = !!nd.load();
+      const out = nd.sha1Hex(Buffer.from('abc'));
+      parentPort.postMessage({ loaded, out });
     `;
-    const env = Object.assign({}, process.env, { WEM_NATIVE_MAIN_READY: '' });
     const msg = await new Promise((resolve, reject) => {
-      const w = new Worker(code, { eval: true, env });
+      const w = new Worker(code, { eval: true, env: Object.assign({}, process.env) });
       w.once('message', (m) => resolve(m));
       w.once('error', reject);
       w.once('exit', (c) => { if (c !== 0) reject(new Error('worker exit ' + c)); });
     });
-    assert.strictEqual(msg, 'blocked', '主线程未加载时 worker 必须被门控拦住（回退 wasm），不能抢先注册 N-API env');
+    if (msg.loaded) assert.strictEqual(msg.out, 'a9993e364706816aba3e25717850c26c9cd0d89d', 'worker 内 rust-decode 结果必须正确');
+    else assert.strictEqual(msg.out, null, '没有 rust-decode 时应回退 null');
   });
 
   await testAsync('解码线程会把 tid 报上来：CPU 日志能把它标成 decode（与磁盘池区分）', async () => {
@@ -10036,6 +10093,24 @@ test('saveToken replace：换账号不继承旧账号名', () => {
     assert.strictEqual(memo.delete('missing'), false);
   });
 
+  await testAsync('Memo：cacheable=false 的结果不写缓存（空壳不覆盖好结果）', async () => {
+    const { Memo } = require('../src/memo');
+    let clock = 0;
+    const memo = new Memo({
+      ttlMs: 60000, staleMs: 0, max: 4, now: () => clock,
+      cacheable: (v) => !(v && v.bad),
+    });
+    let calls = 0;
+    const bad = await memo.run('k', async () => { calls++; return { bad: true, n: calls }; });
+    assert.strictEqual(bad.value.bad, true, '本次调用仍要返回抓到的结果');
+    assert.strictEqual(memo.size(), 0, '不合格结果不能进缓存');
+    const good = await memo.run('k', async () => { calls++; return { bad: false, n: calls }; });
+    assert.strictEqual(calls, 2, '上一次没缓存，第二次必须重新抓');
+    assert.strictEqual(good.value.n, 2);
+    assert.strictEqual((await memo.run('k', async () => { calls++; return { bad: true }; })).state, 'hit');
+    assert.strictEqual(calls, 2, '好结果命中缓存后不重抓');
+  });
+
   await testAsync('Memo：失败不写缓存，下一次还能重试；LRU 上限会淘汰最旧的', async () => {
     const { Memo } = require('../src/memo');
     const memo = new Memo({ ttlMs: 60000, staleMs: 0, max: 2 });
@@ -10306,58 +10381,21 @@ test('saveToken replace：换账号不继承旧账号名', () => {
       cf.__setFetchImpl(null);
   });
 
-  await testAsync('native TLS 异步收包：TSFN 回调直接传事件对象，真实错误不能被包装丢失', async () => {
-      // 在子进程里加载 addon，避免污染同进程其他用例（例如强制走 wasm 解码的 VZip 用例）。
-      const addonName = process.platform === 'win32' ? 'librustdecode.node' : 'librustdecode.so';
-      const dirs = [
-        process.env.WEM_NATIVE_LIB_DIR,
-        path.join(__dirname, '..', 'rust', 'decode', 'target', 'release'),
-      ].filter(Boolean);
-      const dir = dirs.find((d) => { try { return fs.existsSync(path.join(d, addonName)); } catch { return false; } });
-      if (!dir) return;
-      const { execFileSync } = require('child_process');
-      const natPath = path.join(__dirname, '..', 'src', 'nativedecode.js');
-      const script = `
-        (async () => {
-          const nat = require(${JSON.stringify(natPath)});
-          if (!nat.fetchAvailable()) { console.log('RESULT ' + JSON.stringify({ available: false })); return; }
-          const addon = nat.load();
-          const args = await new Promise((resolve, reject) => {
-            try {
-              addon.fetchHttpsStart('127.0.0.1', 1, '/', '127.0.0.1', 1000, 4, (...a) => resolve(a));
-            } catch (e) { reject(e); }
-          });
-          let asyncErr = null;
-          try {
-            await nat.fetchHttpsAsync({ hostname: '127.0.0.1', port: 1, path: '/', vhost: '127.0.0.1', family: 4 }, 1000);
-          } catch (e) { asyncErr = e.message; }
-          const ev = args[0];
-          console.log('RESULT ' + JSON.stringify({
-            available: true,
-            argCount: args.length,
-            firstIsArray: Array.isArray(ev),
-            firstOk: ev && ev.ok,
-            firstError: ev && ev.error,
-            asyncErr,
-          }));
-        })().catch((e) => { console.log('RESULT ' + JSON.stringify({ error: String((e && e.message) || e) })); });
-      `;
-      const out = execFileSync(process.execPath, ['-e', script], {
-        encoding: 'utf8',
-        timeout: 30000,
-        env: { ...process.env, WEM_NATIVE_LIB_DIR: dir },
-      });
-      const line = String(out || '').split('\n').find((l) => l.startsWith('RESULT '));
-      assert.ok(line, '子进程应输出结果: ' + String(out).slice(0, 200));
-      const r = JSON.parse(line.slice(7));
-      assert.ok(!r.error, r.error || 'native TLS 用例子进程失败');
-      assert.ok(r.available, 'native TLS addon 应已加载');
-      assert.strictEqual(r.argCount, 1, '回调应恰好收到一个参数');
-      assert.strictEqual(r.firstIsArray, false, '回调参数必须是事件对象本身，不能是包了一层数组');
-      assert.strictEqual(r.firstOk, false, '1 号端口无人监听，应返回 ok=false');
-      assert.ok(typeof r.firstError === 'string' && r.firstError.length > 0, '必须带回真实错误原因');
-      assert.notStrictEqual(r.firstError, 'native TLS fetch 失败', '错误原因不能是缺省兜底文案');
-      assert.ok(r.asyncErr && r.asyncErr !== 'native TLS fetch 失败', '上层拿到的应是真实错误原因: ' + r.asyncErr);
+  await testAsync('native TLS 收包：子进程协议返回真实错误原因，不再依赖 N-API addon', async () => {
+      const nat = require('../src/nativedecode');
+      if (!nat.fetchAvailable()) return;
+      let asyncErr = null;
+      try {
+        await nat.fetchHttpsAsync({ hostname: '127.0.0.1', port: 1, path: '/', vhost: '127.0.0.1', family: 4 }, 1000);
+      } catch (e) { asyncErr = e.message; }
+      assert.ok(typeof asyncErr === 'string' && asyncErr.length > 0, '异步收包失败必须带回错误原因');
+      assert.notStrictEqual(asyncErr, 'native TLS fetch 失败', '错误原因不能是缺省兜底文案');
+      let syncErr = null;
+      try {
+        nat.fetchHttpsSync({ hostname: '127.0.0.1', port: 1, path: '/', vhost: '127.0.0.1', family: 4 }, 1000);
+      } catch (e) { syncErr = e.message; }
+      assert.ok(typeof syncErr === 'string' && syncErr.length > 0, '同步收包失败必须带回错误原因');
+      assert.notStrictEqual(syncErr, 'native TLS fetch 失败', '同步错误原因不能是缺省兜底文案');
   });
 
   await testAsync('线程取块：sha 不符判坏块且一个字节都不写', async () => {
@@ -11386,26 +11424,26 @@ test('saveToken replace：换账号不继承旧账号名', () => {
   await testAsync('成品库：超大 project.json 不整块读取，且 zip 尾部/中央目录短读也能正确列出', async () => {
     const oi = require('../src/outputinfo');
     const rt = require('../src/rusttex');
-    const origList = rt.pkgList;
-    const origRead = rt.pkgRead;
+    const origList = rt.pkgListAsync;
+    const origRead = rt.pkgReadAsync;
     let reads = 0;
     try {
-      rt.pkgList = () => ({
+      rt.pkgListAsync = async () => ({
         entries: [
           { path: 'project.json', length: 5 * 1024 * 1024 },
           { path: 'video/chunk.mp4', length: 123 },
         ],
       });
-      rt.pkgRead = () => { reads++; return Buffer.from('{}'); };
-      assert.strictEqual(oi.detectMpkgType('/nonexistent/huge.mpkg'), 'video');
-      assert.strictEqual(reads, 0, '超过 4MB 的 project.json 不能进入 pkgRead');
+      rt.pkgReadAsync = async () => { reads++; return Buffer.from('{}'); };
+      assert.strictEqual(await oi.detectMpkgType('/nonexistent/huge.mpkg'), 'video');
+      assert.strictEqual(reads, 0, '超过 4MB 的 project.json 不能进入 pkgReadAsync');
 
-      rt.pkgList = () => ({ entries: [{ path: 'project.json', length: 20 }] });
-      rt.pkgRead = () => Buffer.from(JSON.stringify({ type: 'scene' }));
-      assert.strictEqual(oi.detectMpkgType('/nonexistent/small.mpkg'), 'scene', '小 project.json 仍要正常解析类型');
+      rt.pkgListAsync = async () => ({ entries: [{ path: 'project.json', length: 20 }] });
+      rt.pkgReadAsync = async () => Buffer.from(JSON.stringify({ type: 'scene' }));
+      assert.strictEqual(await oi.detectMpkgType('/nonexistent/small.mpkg'), 'scene', '小 project.json 仍要正常解析类型');
     } finally {
-      rt.pkgList = origList;
-      rt.pkgRead = origRead;
+      rt.pkgListAsync = origList;
+      rt.pkgReadAsync = origRead;
     }
 
     const name = 'hello.txt';

@@ -245,6 +245,147 @@ function sha(seed) {
     assert.strictEqual(shouldAuto(null), false);
   });
 
+  console.log('\n[边界 3] 发布流水线安全守卫');
+
+  await test('发布与安全 workflow：Actions 固定提交、checkout 不持久化凭据、发布权限分离', () => {
+    const root = path.join(__dirname, '..');
+    const wfDir = path.join(root, '.github', 'workflows');
+    const files = fs.readdirSync(wfDir).filter((f) => f.endsWith('.yml'));
+    assert.ok(files.length > 0, '应存在 workflow 文件');
+    for (const f of files) {
+      const y = fs.readFileSync(path.join(wfDir, f), 'utf8');
+      for (const m of y.matchAll(/uses:\s*([^\s#]+)/g)) {
+        assert.match(m[1], /^[^@]+@[0-9a-f]{40}$/, `${f} 的 Actions 必须固定到 40 位 commit SHA：${m[1]}`);
+      }
+      const checkouts = [...y.matchAll(/uses:\s*actions\/checkout@[0-9a-f]{40}[^\n]*\n((?:[ \t]+.*\n)*)/g)];
+      for (const m of checkouts) {
+        assert.match(m[1], /persist-credentials:\s*false/, `${f} 的 checkout 必须设置 persist-credentials: false`);
+      }
+    }
+    const rel = fs.readFileSync(path.join(wfDir, 'release.yml'), 'utf8');
+    assert.match(rel, /^permissions:\n  contents: read$/m, 'release 顶层默认只读');
+    assert.match(rel, /  android:\n[\s\S]*?    permissions:\n      contents: read/, '构建 job 只读');
+    assert.match(rel, /  publish:\n    name: Publish Release\n    needs: android[\s\S]*?    permissions:\n      contents: write/, '发布 job 独立持有写权限');
+    assert.ok(rel.includes('actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131'),
+      '发布 job 通过固定版本的 download-artifact 消费构建产物');
+    const bodyIdx = rel.indexOf('- name: Prepare release body');
+    const androidArt = rel.indexOf('name: android', bodyIdx);
+    assert.ok(bodyIdx > 0 && androidArt > bodyIdx, '发布正文在构建阶段生成并随 android 产物上传');
+    assert.ok(rel.includes('dist/release-body.md'), '发布正文随 artifact 传递');
+    assert.match(rel, /  publish:[\s\S]*?    environment: release/, '发布 job 绑定 release 环境以支持审批隔离');
+    const relPublishIdx = rel.indexOf('  publish:');
+    const relAndroid = rel.slice(0, relPublishIdx);
+    assert.ok(!/secrets\.ANDROID_/.test(relAndroid), 'release 构建 job 不应接触签名密钥');
+    assert.match(rel.slice(relPublishIdx), /secrets\.ANDROID_KEYSTORE_BASE64/, '签名密钥仅在 release 发布 job 使用');
+    assert.ok(rel.includes('.apk.unsigned'), 'release 构建 job 只上传未签名 APK');
+
+    const arm = fs.readFileSync(path.join(wfDir, 'android-armv7.yml'), 'utf8');
+    assert.match(arm, /^permissions:\n  contents: read$/m, 'armv7 顶层默认只读');
+    const armPublishIdx = arm.indexOf('\n  publish:\n');
+    assert.ok(armPublishIdx > 0, 'armv7 应有独立发布 job');
+    const armBuild = arm.slice(arm.indexOf('\n  armv7:\n'), armPublishIdx);
+    const armPublish = arm.slice(armPublishIdx);
+    assert.match(armBuild, /^    permissions:\n      contents: read$/m, 'armv7 构建 job 只读');
+    assert.ok(!/secrets\.ANDROID_/.test(armBuild), 'armv7 构建 job 不应接触签名密钥');
+    assert.match(armPublish, /    environment: release/, 'armv7 发布 job 绑定 release 环境');
+    assert.match(armPublish, /^    permissions:\n      contents: write$/m, 'armv7 发布 job 才持有写权限');
+    assert.match(armPublish, /secrets\.ANDROID_KEYSTORE_BASE64/, 'armv7 签名密钥仅在发布 job 使用');
+    assert.ok(armBuild.includes('.apk.unsigned'), 'armv7 构建 job 只上传未签名 APK');
+  });
+
+  console.log('\n[边界 4] 不可信媒体隔离守卫');
+
+  await test('解码 worker 限制 V8 堆/栈且不继承调试参数；ffmpeg 输出有大小上限', () => {
+    const pool = require('../src/decodepool');
+    const limits = pool.WORKER_RESOURCE_LIMITS;
+    assert.ok(limits && limits.maxOldGenerationSizeMb > 0 && limits.maxOldGenerationSizeMb <= 256, '解码线程堆上限应在合理范围');
+    assert.ok(limits.maxYoungGenerationSizeMb > 0 && limits.maxYoungGenerationSizeMb <= 64, '新生代上限应在合理范围');
+    assert.ok(limits.stackSizeMb > 0 && limits.stackSizeMb <= 8, '栈上限应在合理范围');
+    assert.ok(Object.isFrozen(limits), '资源上限应冻结');
+    const poolSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'decodepool.js'), 'utf8');
+    assert.match(poolSrc, /new Worker\(WORKER_FILE,\s*\{[^}]*resourceLimits:/, 'worker 必须传入 resourceLimits');
+    assert.match(poolSrc, /execArgv:\s*\[\]/, 'worker 不应继承主进程 CLI 参数');
+    const vid = require('../src/video');
+    assert.strictEqual(vid.MAX_TRANSCODE_BYTES, vid.PKG_DATA_LIMIT, '转码输出上限应与包数据区上限一致');
+    const vidSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'video.js'), 'utf8');
+    assert.match(vidSrc, /'-fs',\s*String\(MAX_TRANSCODE_BYTES\)/, 'ffmpeg 转码必须限制输出大小');
+    // 统一媒体沙箱：ffmpeg 不能继承令牌/代理凭据，且按扩展名锁定输入解复用器
+    const sandbox = require('../src/mediasandbox');
+    const oldSecret = process.env.WE_MPKG_TEST_SECRET;
+    process.env.WE_MPKG_TEST_SECRET = 'must-not-leak';
+    try {
+      const env = sandbox.childEnv();
+      assert.ok(!('WE_MPKG_TEST_SECRET' in env), '媒体子进程环境不能继承敏感变量');
+      assert.ok(env.PATH !== undefined, '子进程仍需要 PATH 等最小系统变量');
+    } finally {
+      if (oldSecret === undefined) delete process.env.WE_MPKG_TEST_SECRET;
+      else process.env.WE_MPKG_TEST_SECRET = oldSecret;
+    }
+    assert.ok(sandbox.spawnOptions().shell === false, '子进程不能经过 shell');
+    assert.ok(vidSrc.includes("env: mediasandbox.childEnv()"), 'ffmpeg 调用必须使用最小环境变量');
+    assert.ok(vid.inputGuardFor('/tmp/a.mp4').join(' ').includes('-f mov'), 'mp4 输入要强制 mov 解复用器');
+    assert.ok(vid.inputGuardFor('/tmp/a.webm').join(' ').includes('-f matroska'), 'webm/mkv 输入要强制 matroska');
+    assert.ok(vidSrc.includes('inputGuardFor(file)') && vidSrc.includes('inputGuardFor(src)'), '探测与转码都要带输入封装锁定');
+    const vpSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'videoplay.js'), 'utf8');
+    assert.ok((vpSrc.match(/env: mediasandbox\.childEnv\(\)/g) || []).length >= 2, '播放侧 ffmpeg 也要最小环境');
+    assert.ok(vpSrc.includes('inputGuardFor('), '播放侧 ffmpeg 也要锁定输入解复用器');
+    const rtSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'rusttex.js'), 'utf8');
+    const ndSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'nativedecode.js'), 'utf8');
+    assert.ok(rtSrc.includes("require('./mediasandbox')") && ndSrc.includes("require('./mediasandbox')"),
+      'rust-tex/rust-decode 应共用媒体子进程环境白名单');
+    assert.match(ndSrc, /SYNC_CALL_TIMEOUT_MS\s*=\s*\d+/, '同步解码 helper 必须有硬超时，卡死不能无限等管道');
+  });
+
+  console.log('\n[边界 5] rusttex 原生解码进程隔离守卫');
+
+  await test('rusttex 不得在当前进程 dlopen，Android 打包独立 CLI 可执行文件', () => {
+    const root = path.join(__dirname, '..');
+    const rtSrc = fs.readFileSync(path.join(root, 'src', 'rusttex.js'), 'utf8');
+    assert.ok(!rtSrc.includes('process.dlopen'), 'rusttex.js 不得在当前进程 dlopen 原生 addon');
+    assert.ok(!rtSrc.includes('usableAddon'), '不应保留进程内 addon 探测逻辑');
+    assert.ok(!rtSrc.includes('ensureAddon'), '不应保留进程内 addon 兼容空壳');
+    assert.ok(rtSrc.includes('execFileSync') && rtSrc.includes('spawnSync'), '原生解码应通过子进程 CLI 执行');
+    assert.ok(rtSrc.includes('function childEnv()') && rtSrc.includes('env: childEnv()'),
+      'rust-tex 子进程必须使用最小环境变量，避免泄露令牌/密钥/代理凭据');
+    assert.ok(rtSrc.includes("librusttex.so"), 'Android CLI 候选应使用 librusttex.so（Gradle 打包前替换为可执行文件）');
+    const gradle = fs.readFileSync(path.join(root, 'android', 'app', 'build.gradle'), 'utf8');
+    assert.ok(gradle.includes('patchRustTexCli'), 'Gradle 打包前应有替换原生库为 CLI 可执行文件的任务');
+    assert.ok(/rust-tex CLI ->/.test(gradle), 'Gradle 任务应输出替换日志');
+    assert.ok(/librusttex\.so/.test(gradle), 'Gradle 任务应覆盖 librusttex.so');
+    // 原生 crate 也不能再残留 N-API addon 实现/依赖，避免以后误打回进程内 dlopen
+    const texCargo = fs.readFileSync(path.join(root, 'rust', 'tex-cli', 'Cargo.toml'), 'utf8');
+    assert.ok(!/napi/i.test(texCargo), 'rust/tex-cli 不能残留 N-API 依赖');
+    assert.ok(!fs.existsSync(path.join(root, 'rust', 'tex-cli', 'build.rs')), '不应保留链接 libnode 的 build.rs');
+    const texLib = fs.readFileSync(path.join(root, 'rust', 'tex-cli', 'src', 'lib.rs'), 'utf8');
+    assert.ok(!/napi|napi_derive|JsObject|Env\b/.test(texLib), 'rust-tex 的 lib.rs 不能再实现 N-API addon（只允许空占位）');
+  });
+
+  console.log('\n[边界 6] rust-decode 原生解码进程隔离守卫');
+
+  await test('rust-decode 不得在当前进程 dlopen，流水线打包独立 CLI 可执行文件', () => {
+    const root = path.join(__dirname, '..');
+    const ndSrc = fs.readFileSync(path.join(root, 'src', 'nativedecode.js'), 'utf8');
+    assert.ok(!ndSrc.includes('process.dlopen'), 'nativedecode.js 不得在当前进程 dlopen 原生 addon');
+    assert.ok(ndSrc.includes('function childEnv()') && ndSrc.includes('env: childEnv()'),
+      'rust-decode 子进程必须使用最小环境变量，避免泄露令牌/密钥/代理凭据');
+    assert.ok(ndSrc.includes("'helper'") && ndSrc.includes("'fetch-helper'"),
+      'CPU 与收包应分别通过 helper / fetch-helper 子进程模式执行');
+    const cargo = fs.readFileSync(path.join(root, 'rust', 'decode', 'Cargo.toml'), 'utf8');
+    assert.match(cargo, /\[\[bin\]\]\s*name = "rust-decode"/, 'rust/decode 应产出 rust-decode 可执行文件');
+    assert.ok(!/napi-derive|napi\s*=|crate-type\s*=\s*\[[^\]]*cdylib/.test(cargo),
+      'rust/decode 不应再编译 N-API addon');
+    assert.ok(!fs.existsSync(path.join(root, 'rust', 'decode', 'build.rs')),
+      '不应保留为 N-API addon 链接 libnode 的 build.rs');
+    const rel = fs.readFileSync(path.join(root, '.github', 'workflows', 'release.yml'), 'utf8');
+    assert.ok(rel.includes('--bin rust-decode') && rel.includes('release/rust-decode') && rel.includes('librustdecode.so'),
+      'release 流水线应构建并打包 rust-decode CLI 为 librustdecode.so');
+    assert.ok(!rel.includes('libwempkg_decode.so'), 'release 流水线不应再打包 cdylib addon');
+    const arm = fs.readFileSync(path.join(root, '.github', 'workflows', 'android-armv7.yml'), 'utf8');
+    assert.ok(arm.includes('--bin rust-decode') && arm.includes('release/rust-decode') && arm.includes('librustdecode.so'),
+      'armv7 流水线应构建并打包 rust-decode CLI 为 librustdecode.so');
+    assert.ok(!arm.includes('libwempkg_decode.so'), 'armv7 流水线不应再打包 cdylib addon');
+  });
+
   console.log(`\n边界结果: ${passed} 通过 / ${failed} 失败`);
   if (failed) {
     for (const f of failures) console.error(`\n失败: ${f.name}\n${f.error.stack}`);

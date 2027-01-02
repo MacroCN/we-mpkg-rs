@@ -25,11 +25,17 @@ class WempkgApp : Application() {
         val verbose = diag || runCatching {
             BuildConfig.DEBUG || BuildConfig.VERSION_NAME.contains("beta")
         }.getOrDefault(false)
-        // 「日志采集」总开关（默认开）。关掉后：info/event 不写、Node 侧普通输出丢弃，
-        // 只留 error 与崩溃现场；beta 包的 verbose 也一并压掉
+        // 「日志采集」总开关：正式版默认关，beta/debug 默认开，用户在设置页选择后以偏好为准。
+        // 首次启动把默认值写进偏好，NodeRunner 与设置页读到的状态保持一致。
+        // 关掉后：info/event 不写、Node 侧普通输出丢弃，只留 error 与崩溃现场。
+        val defaultCapture = LogCapturePolicy.defaultOn(BuildConfig.VERSION_NAME, BuildConfig.DEBUG)
+        val prefs = runCatching { getSharedPreferences(PREFS, MODE_PRIVATE) }.getOrNull()
+        if (prefs != null && !prefs.contains(KEY_LOG_CAPTURE)) {
+            runCatching { prefs.edit().putBoolean(KEY_LOG_CAPTURE, defaultCapture).apply() }
+        }
         val capture = runCatching {
-            getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(KEY_LOG_CAPTURE, true)
-        }.getOrDefault(true)
+            prefs?.getBoolean(KEY_LOG_CAPTURE, defaultCapture) ?: defaultCapture
+        }.getOrDefault(defaultCapture)
 
         Logx.init(filesDir, verbose, capture)
 

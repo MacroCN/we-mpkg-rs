@@ -11,6 +11,7 @@ const ffmpegHelp = require('./ffmpeg');
 const os = require('os');
 const path = require('path');
 const { execFileSync } = require('child_process');
+const mediasandbox = require('./mediasandbox');
 
 const VIDEO_EXT = new Set(['.mp4', '.webm', '.avi', '.wmv', '.mkv', '.mov', '.m4v']);
 
@@ -33,6 +34,25 @@ const DEFAULT_VIDEO_MAX_WIDTH = 0;
  */
 const INPUT_GUARD = ['-nostdin', '-protocol_whitelist', 'file,crypto,data'];
 /**
+ * 按扩展名强制指定输入容器/解复用器。
+ * 不可信媒体可能伪装成 mp4 实际是 HLS/concat 等带外部引用的格式；让 ffmpeg 自己探测
+ * 会被触发去按清单打开任意本地路径。把解复用器锁死到文件类型，配合 protocol_whitelist
+ * 就不会落到 concat/hls 这些能引用别的文件的解析器上。
+ */
+const INPUT_FORMATS = Object.freeze({
+  '.mp4': 'mov', '.m4v': 'mov', '.mov': 'mov',
+  '.webm': 'matroska', '.mkv': 'matroska',
+  '.avi': 'avi', '.wmv': 'asf',
+});
+/**
+ * 生成带输入封装锁定的 ffmpeg 输入侧参数（放在 -i 之前）。
+ * @param {string} file
+ */
+function inputGuardFor(file) {
+  const fmt = INPUT_FORMATS[path.extname(String(file || '')).toLowerCase()];
+  return fmt ? [...INPUT_GUARD, '-f', fmt] : INPUT_GUARD.slice();
+}
+/**
  * 视频档位：按「目标最长边」定上限，码率跟着分辨率走。
  *
  * 和图片档位（tex.js 的 reduction 比例）解耦：图片按 1/2、1/4 缩是官方语义，
@@ -47,6 +67,8 @@ const INPUT_GUARD = ['-nostdin', '-protocol_whitelist', 'file,crypto,data'];
  * 视频超过预算就按「时长 → 码率」反算着压。上限常量只在 pkgformat.js 里定义一份。
  */
 const { PKG_DATA_LIMIT } = require('./pkgformat');
+// 不可信媒体隔离：转码输出不可能超过包数据区上限，超过即视为异常并清理
+const MAX_TRANSCODE_BYTES = PKG_DATA_LIMIT;
 
 const VIDEO_TARGETS = {
   high: { id: 'high', label: '2160p', maxLongEdge: 3840, kbps: 24000 },
@@ -205,8 +227,9 @@ function parseVideoDurationSec(text) {
 function probeVideoMeta(ffmpeg, file, opts = {}) {
   let text = '';
   try {
-    text = execFileSync(ffmpeg, [...INPUT_GUARD, '-hide_banner', '-i', file], {
+    text = execFileSync(ffmpeg, [...inputGuardFor(file), '-hide_banner', '-i', file], {
       stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8', timeout: 30000,
+      env: mediasandbox.childEnv(), windowsHide: true,
     }) || '';
   } catch (e) {
     // ffmpeg -i 不带输出文件时固定以 1 退出，信息在 stderr 里
@@ -238,8 +261,9 @@ function bitrateForSizeBudget(durationSec, budgetBytes) {
 
 function probeVideoDims(ffmpeg, file, opts = {}) {
   try {
-    const out = execFileSync(ffmpeg, [...INPUT_GUARD, '-hide_banner', '-i', file], {
+    const out = execFileSync(ffmpeg, [...inputGuardFor(file), '-hide_banner', '-i', file], {
       stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8', timeout: 30000,
+      env: mediasandbox.childEnv(), windowsHide: true,
     });
     return parseVideoDims(out);
   } catch (e) {
@@ -290,7 +314,7 @@ function audioArgsFor(opts = {}) {
 function runTranscode(ffmpeg, src, dst, width, height, target, opts = {}) {
   const kbps = opts.kbps ? Math.min(opts.kbps, bitrateForLongEdge(target) || Infinity) : bitrateForLongEdge(target);
   execFileSync(ffmpeg, [
-    ...INPUT_GUARD,
+    ...inputGuardFor(src),
     '-y', '-loglevel', 'error',
     '-i', src,
     ...audioArgsFor(opts),
@@ -299,9 +323,22 @@ function runTranscode(ffmpeg, src, dst, width, height, target, opts = {}) {
     // frameOnly：码流被截断/解不开时的兜底，只取一帧编成 H.264（图层还在，但不再动）
     ...(opts.frameOnly ? ['-frames:v', '1'] : []),
     '-movflags', '+faststart',
+    '-fs', String(MAX_TRANSCODE_BYTES),
     dst,
-  ], { stdio: ['ignore', 'ignore', 'pipe'], timeout: (opts && opts.timeoutMs) || 10 * 60 * 1000, maxBuffer: 8 * 1024 * 1024 });
-  if (!fs.existsSync(dst) || fs.statSync(dst).size < 24) throw new Error('转码产物为空');
+  ], {
+    stdio: ['ignore', 'ignore', 'pipe'],
+    timeout: (opts && opts.timeoutMs) || 10 * 60 * 1000,
+    maxBuffer: 8 * 1024 * 1024,
+    env: mediasandbox.childEnv(),
+    windowsHide: true,
+  });
+  if (!fs.existsSync(dst)) throw new Error('转码产物为空');
+  const outSize = fs.statSync(dst).size;
+  if (outSize < 24) throw new Error('转码产物为空');
+  if (outSize >= MAX_TRANSCODE_BYTES) {
+    try { fs.rmSync(dst, { force: true }); } catch { /* ignore */ }
+    throw new Error('转码产物超过大小上限');
+  }
   const head = fs.readFileSync(dst).subarray(4, 8).toString('latin1');
   if (head !== 'ftyp') throw new Error('转码产物不是有效的 MP4');
   return probeVideoDims(ffmpeg, dst) || {
@@ -515,8 +552,11 @@ function transcodeProjectVideo(projectDir, preset, opts = {}) {
 module.exports = {
   VIDEO_EXT,
   INPUT_GUARD,
+  INPUT_FORMATS,
+  inputGuardFor,
   VIDEO_TARGETS,
   PKG_DATA_LIMIT,
+  MAX_TRANSCODE_BYTES,
   probeVideoMeta,
   parseVideoDurationSec,
   bitrateForSizeBudget,

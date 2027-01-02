@@ -4,9 +4,9 @@ name: Release
 # 本分支只做移动端：不再产出 Windows 绿色版与源码包。
 # 也可以手动触发，填写一个已存在的 tag。
 #
-# 构建与发布放在同一个 job 里：原来拆成 android + release 两个 job，要二次 checkout、
-# 走一圈 upload/download artifact、发布 job 还要再排一次队，实测 17 秒纯开销。
-# 同 job 里直接发 Release，APK 一条链路到底，也少了跨 job 传包这个易错环节。
+# 构建与发布拆成两个 job：构建 job 只有 contents: read，不接触发布写权限；
+# 构建产物、SBOM 与发布正文通过 artifact 交给独立的 publish job，后者绑定 release 环境，
+# 是唯一持有 contents: write 和签名密钥的短任务，负责签名、签发更新清单并创建 Release。
 on:
   push:
     tags:
@@ -22,7 +22,7 @@ on:
         default: true
 
 permissions:
-  contents: write
+  contents: read
 
 # 同一个 ref 的发布串行跑，避免重复构建；正在跑的不要被打断（tag 发布必须完整出包）
 concurrency:
@@ -36,25 +36,30 @@ env:
 
 jobs:
   android:
-    name: Android APK & Release
+    name: Android APK build
     runs-on: ubuntu-latest
+    # 构建任务只读仓库内容，不拿写权限；发布由独立 publish job 处理
+    permissions:
+      contents: read
+    timeout-minutes: 90
     # armv7 流水线自己产出的 v<版本>-armv7 tag 也是 v 开头，这里挡掉，
     # 免得 32 位包的 tag 又触发一条 arm64 构建
     if: ${{ !endsWith(github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name, '-armv7') }}
     steps:
       # 手动触发时按输入的 tag 取源码，tag 触发时就是该 tag 本身
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
           # 发版纪律校验要读 tag 列表和 origin/main，浅克隆拿不到
           fetch-depth: 0
 
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '24'
           cache: npm
 
-      - uses: actions/setup-java@v6
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
         with:
           distribution: temurin
           java-version: '17'
@@ -120,7 +125,7 @@ jobs:
       # 包里带 include/node：JNI 桥在本流水线现场编译（见下一步），不能再沿用旧包里那份
       # 快照，否则 shim 参数变化会静默按老签名取值，node.log 写不出来都没有报错。
       - name: Cache prebuilt native libraries
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: .cache/native-prebuilt
           key: native-prebuilt-node24-v1-${{ runner.os }}
@@ -176,7 +181,7 @@ jobs:
           ls -lh "$JNI/libwempkg-node.so"
 
       - name: Cache Android ffmpeg
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: .cache/toolchain/ffmpeg-android
           key: ffmpeg-android-9.0-${{ runner.os }}-9085507b
@@ -197,13 +202,13 @@ jobs:
       # rust-tex 只在 rust/ 改动时才需要重编，实测每轮 13~20 秒基本都花在从头编译依赖。
       # 仓库里绝大多数提交只动 Kotlin/JS，缓存命中后 cargo 只剩 ~3 秒。
       - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: rust/tex-cli
           shared-key: tex-cli-android-arm64
 
       - name: Cache cargo (rust-decode)
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: rust/decode
           shared-key: rust-decode-android-arm64
@@ -220,14 +225,14 @@ jobs:
           export RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-z,common-page-size=16384"
           cargo build --release --target aarch64-linux-android --manifest-path rust/tex-cli/Cargo.toml
           cp rust/tex-cli/target/aarch64-linux-android/release/rust-tex bin/rust-tex
-          # 纹理引擎现在是 N-API addon（librusttex.so 真共享库，dlopen 加载），
-          # 不再是「可执行文件改名 .so」：进 nativeLibraryDir，与 librustdecode 同一条加载路径
+          # rust-tex 是独立 CLI 可执行文件；bin/rust-tex 供 Gradle 的 patchRustTexCli
+          # 替换 jniLibs 里的空 cdylib 占位 librusttex.so，运行时不 dlopen 任何 addon。
           mkdir -p android/app/src/main/jniLibs/arm64-v8a
           cp rust/tex-cli/target/aarch64-linux-android/release/librusttex.so android/app/src/main/jniLibs/arm64-v8a/librusttex.so
           file bin/rust-tex android/app/src/main/jniLibs/arm64-v8a/librusttex.so
           ls -lh bin/rust-tex android/app/src/main/jniLibs/arm64-v8a/librusttex.so
 
-      - name: Build rust-decode addon (android arm64)
+      - name: Build rust-decode CLI (android arm64)
         run: |
           TOOLCHAIN="$ANDROID_HOME/ndk/${ANDROID_NDK_VERSION}/toolchains/llvm/prebuilt/linux-x86_64/bin"
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TOOLCHAIN/aarch64-linux-android24-clang"
@@ -238,9 +243,11 @@ jobs:
           # 不再需要 aes 0.8 时代的 --cfg aes_armv8。
           # 不能改用 .cargo/config.toml 的 target rustflags：那会覆盖这里的 RUSTFLAGS 丢掉页对齐。
           export RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-z,common-page-size=16384"
-          cargo build --release --target aarch64-linux-android --manifest-path rust/decode/Cargo.toml
+          cargo build --release --bin rust-decode --target aarch64-linux-android --manifest-path rust/decode/Cargo.toml
           mkdir -p android/app/src/main/jniLibs/arm64-v8a
-          cp rust/decode/target/aarch64-linux-android/release/libwempkg_decode.so \
+          # 进程隔离：librustdecode.so 是独立 CLI 可执行文件（不再 dlopen N-API addon），
+          # 改名放进 jniLibs，借 nativeLibraryDir 获得可执行权限。
+          cp rust/decode/target/aarch64-linux-android/release/rust-decode \
             android/app/src/main/jniLibs/arm64-v8a/librustdecode.so
           file android/app/src/main/jniLibs/arm64-v8a/librustdecode.so
           ls -lh android/app/src/main/jniLibs/arm64-v8a/librustdecode.so
@@ -261,6 +268,12 @@ jobs:
           test -f rust/tex-cli/target/release/librusttex.so
           echo "WE_RUST_TEX=$GITHUB_WORKSPACE/rust/tex-cli/target/release/rust-tex" >> "$GITHUB_ENV"
           rust/tex-cli/target/release/rust-tex version
+
+      - name: Build host rust-decode for self checks
+        run: |
+          cargo build --release --bin rust-decode --manifest-path rust/decode/Cargo.toml
+          test -x rust/decode/target/release/rust-decode
+          rust/decode/target/release/rust-decode version
 
       # 打进 APK assets 的 package.json 会被 pack.js（.mpkg 元数据）和 update.js（版本兜底）读到，
       # 仓库里那份只是本地开发占位。用 tag 回写，免得包里带着上一个版本的号；
@@ -315,7 +328,7 @@ jobs:
           done
 
       # AGP 9.5 最低要求 Gradle 9.6.0，统一使用当前最新稳定版 9.9.4
-      - uses: gradle/actions/setup-gradle@v6
+      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6
         with:
           gradle-version: '9.9.4'
 
@@ -338,58 +351,22 @@ jobs:
 
       - name: Upload Gradle profile
         if: ${{ always() }}
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: gradle-profile
           if-no-files-found: warn
           retention-days: 7
           path: android/build/reports/profile/
 
-      - name: Align 16 KB & sign with release key
-        env:
-          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+      - name: Align 16 KB (unsigned APK)
         run: |
-          mkdir -p output dist
+          mkdir -p dist
           APK=$(find android/app/build/outputs/apk/release -name '*.apk' | head -1)
           echo "raw apk: $APK"
-          node tools/zipalign16.js "$APK" output/_aligned.apk
-          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > output/release.keystore
-          APKSIGNER="$ANDROID_HOME/build-tools/${ANDROID_BUILD_TOOLS}/apksigner"
-          "$APKSIGNER" sign --ks output/release.keystore \
-            --ks-pass "pass:$ANDROID_KEYSTORE_PASSWORD" \
-            --key-pass "pass:$ANDROID_KEY_PASSWORD" \
-            --ks-key-alias "$ANDROID_KEY_ALIAS" \
-            --out output/_signed.apk output/_aligned.apk
-          cp output/_signed.apk "dist/we-mpkg-rs-android-arm64-${VERSION}.apk"
-          node tools/zipalign16.js "dist/we-mpkg-rs-android-arm64-${VERSION}.apk" --check
-          # 旁路 sha256：保留给人工核对与旧客户端；应用内更新以 P2-01 签名更新清单为准
-          # （清单里带签名保护的 sha256/大小，镜像无法伪造）
-          ( cd dist && sha256sum "we-mpkg-rs-android-arm64-${VERSION}.apk" > "we-mpkg-rs-android-arm64-${VERSION}.apk.sha256" )
-          cat "dist/we-mpkg-rs-android-arm64-${VERSION}.apk.sha256"
-          # P2-01：发布端用同一把发布密钥签发更新清单（版本、ABI、sha256、大小）；
-          # 客户端内置公钥验签通过后才允许应用内自动下载，加速镜像只负责传字节。
-          node tools/sign-update-manifest.js \
-            --version "${VERSION}" --abi arm64 \
-            --apk "dist/we-mpkg-rs-android-arm64-${VERSION}.apk" \
-            --out "dist/we-mpkg-rs-update-manifest-arm64-${VERSION}.json"
-          cat "dist/we-mpkg-rs-update-manifest-arm64-${VERSION}.json"
-          # 只发带 ABI 后缀的那一份。以前这里还留过一个不带后缀的同名副本给 3.2.6 之前的老客户端，
-          # 结果 Release 上挂着两个字节完全相同的包，既占位又让人分不清该装哪个，已经去掉。
+          # 构建 job 不接触签名密钥：只做 16 KB 对齐，签名与更新清单签发交给绑定 release 环境的 publish job
+          node tools/zipalign16.js "$APK" "dist/we-mpkg-rs-android-arm64-${VERSION}.apk.unsigned"
+          node tools/zipalign16.js "dist/we-mpkg-rs-android-arm64-${VERSION}.apk.unsigned" --check
           ls -lh dist/we-mpkg-rs-android-*
-
-      # Release 挂了也还能从 Actions 产物里把包和 SBOM 捡回来
-      - uses: actions/upload-artifact@v7
-        with:
-          name: android
-          if-no-files-found: error
-          path: |
-            dist/we-mpkg-rs-android-*
-            dist/we-mpkg-rs-update-manifest-*.json
-            dist/we-mpkg-rs-sbom-*.cdx.json
-            dist/we-mpkg-rs-nodejs-build-*.json
 
       - name: Prepare release body
         run: |
@@ -418,10 +395,106 @@ jobs:
           } >> dist/release-body.md
           echo "正文前几行："; head -n 5 dist/release-body.md
 
+      # Release 挂了也还能从 Actions 产物里把包、SBOM 与发布正文捡回来；
+      # 真正的写操作放到只做发布的 publish job，构建阶段不持有 contents: write。
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: android
+          if-no-files-found: error
+          path: |
+            dist/we-mpkg-rs-android-*.apk.unsigned
+            dist/we-mpkg-rs-sbom-*.cdx.json
+            dist/we-mpkg-rs-nodejs-build-*.json
+            dist/release-body.md
+
+  publish:
+    name: Publish Release
+    needs: android
+    runs-on: ubuntu-latest
+    # 可选保护：仓库 Settings → Environments 里给 release 环境配置 required reviewers / 部署分支限制；
+    # 未配置保护规则时环境自动创建、行为不变。
+    environment: release
+    permissions:
+      contents: write
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          fetch-depth: 1
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: '24'
+
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: android
+          path: dist
+
+      - name: Resolve publish metadata
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_PUBLISH_BETA: ${{ inputs.publish_beta }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then tag="$INPUT_TAG"; else tag="$REF_NAME"; fi
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+          echo "VERSION=${tag#v}" >> "$GITHUB_ENV"
+          case "$tag" in *beta*) echo "IS_BETA=1" >> "$GITHUB_ENV" ;; *) echo "IS_BETA=0" >> "$GITHUB_ENV" ;; esac
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$INPUT_PUBLISH_BETA" != "true" ]; then
+            echo "PUBLISH_BETA=false" >> "$GITHUB_ENV"
+          else
+            echo "PUBLISH_BETA=true" >> "$GITHUB_ENV"
+          fi
+
+      - name: Sign APK and generate update manifest
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          set -e
+          mkdir -p output dist
+          APK="dist/we-mpkg-rs-android-arm64-${VERSION}.apk"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > output/release.keystore
+          SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f | head -1)
+          if [ ! -x "$ANDROID_HOME/build-tools/${ANDROID_BUILD_TOOLS}/apksigner" ]; then
+            yes | "$SDKMANAGER" --licenses > /dev/null || true
+            "$SDKMANAGER" "build-tools;${ANDROID_BUILD_TOOLS}" > /dev/null
+          fi
+          APKSIGNER="$ANDROID_HOME/build-tools/${ANDROID_BUILD_TOOLS}/apksigner"
+          "$APKSIGNER" sign --ks output/release.keystore \
+            --ks-pass "pass:$ANDROID_KEYSTORE_PASSWORD" \
+            --key-pass "pass:$ANDROID_KEY_PASSWORD" \
+            --ks-key-alias "$ANDROID_KEY_ALIAS" \
+            --out "$APK" "${APK}.unsigned"
+          rm -f "${APK}.idsig" "${APK}.unsigned"
+          node tools/zipalign16.js "$APK" --check
+          # 旁路 sha256：保留给人工核对与旧客户端；应用内更新以 P2-01 签名更新清单为准
+          ( cd dist && sha256sum "we-mpkg-rs-android-arm64-${VERSION}.apk" > "we-mpkg-rs-android-arm64-${VERSION}.apk.sha256" )
+          cat "$APK.sha256"
+          # P2-01：发布端用同一把发布密钥签发更新清单（版本、ABI、sha256、大小）；
+          # 客户端内置公钥验签通过后才允许应用内自动下载，加速镜像只负责传字节。
+          node tools/sign-update-manifest.js \
+            --version "${VERSION}" --abi arm64 \
+            --apk "$APK" \
+            --out "dist/we-mpkg-rs-update-manifest-arm64-${VERSION}.json"
+          cat "dist/we-mpkg-rs-update-manifest-arm64-${VERSION}.json"
+          ls -lh dist/we-mpkg-rs-android-* dist/we-mpkg-rs-update-manifest-*.json
+
       # 正式版和 beta 只差 prerelease / make_latest 两个字段，用一个步骤表达即可。
       # 以前拆成两个 action-gh-release，等于把 fail_on_unmatched_files 的坑复制了两遍
       # （v3.0.5 / v3.0.6 都栽在这）。
-      - uses: softprops/action-gh-release@v3
+      - uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3
         if: ${{ env.IS_BETA == '0' || env.PUBLISH_BETA == 'true' }}
         with:
           tag_name: ${{ env.TAG }}
@@ -429,7 +502,7 @@ jobs:
           # 带 - 的 tag（如 v2.4.0-beta.1）发布为预发布，避免 /releases/latest 把 beta 推给正式版用户
           prerelease: ${{ env.IS_BETA == '1' }}
           make_latest: ${{ env.IS_BETA == '1' && 'false' || 'true' }}
-          # 正文由上一步从 RELEASE-NOTES-<版本>.txt 拼出来，再附上下载说明
+          # 正文由构建阶段从 RELEASE-NOTES-<版本>.txt 拼出来，再附上下载说明
           body_path: dist/release-body.md
           # 附件：APK、它的 .sha256、P2-01 签名更新清单，以及本版本的 CycloneDX SBOM（发版说明写在 body 里）
           files: |

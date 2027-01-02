@@ -40,7 +40,11 @@ const CRC_TABLE = (() => {
  * crc32(buf) 用同一套表，确保流式与整块计算结果一致。
  */
 function crc32Update(crc, buf) {
-  // 首选 Rust native（crc32fast，aarch64 走 CRC32/PMULL 指令）；addon 不可用时回退下面的 JS 表
+  // 首选 Node 内置 zlib.crc32（原生实现，避免为主线程 CRC 额外拉起 rust-decode 子进程）；
+  // 旧 Node 没有该 API 时再试 Rust 子进程，最后回退下面的 JS 表。
+  if (typeof zlib.crc32 === 'function') {
+    return (zlib.crc32(buf, ((crc >>> 0) ^ 0xffffffff) >>> 0) ^ 0xffffffff) >>> 0;
+  }
   const n = nativedecode.crc32Update(crc >>> 0, buf);
   if (n !== null && n !== undefined) return n >>> 0;
   let c = crc >>> 0;
@@ -49,6 +53,7 @@ function crc32Update(crc, buf) {
 }
 
 function crc32(buf) {
+  if (typeof zlib.crc32 === 'function') return zlib.crc32(buf) >>> 0;
   const n = nativedecode.crc32(buf);
   if (n !== null && n !== undefined) return n >>> 0;
   return (crc32Update(0xffffffff, buf) ^ 0xffffffff) >>> 0;

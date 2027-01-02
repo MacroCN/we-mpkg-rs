@@ -22,6 +22,34 @@ const TYPE_SET = new Set(['video', 'scene', 'web', 'raw', 'application', 'preset
 // 与 mpkgtool 的 project.json 解析上限保持一致：超大工程文件不要整块读进成品库列表
 const PROJECT_MAX_BYTES = 4 * 1024 * 1024;
 const cache = new Map();
+const pending = new Map();
+// 成品库里一次可能有很多个「任务记录里没有」的 mpkg；并发起一堆 rust-tex
+// 子进程反而抢 CPU，限 2 路即可，既快又不会把手机拖慢。
+const INFER_MAX_CONCURRENCY = 2;
+let inferActive = 0;
+/** @type {Array<() => void>} */
+const inferWaiters = [];
+
+async function withInferSlot(fn) {
+  if (inferActive >= INFER_MAX_CONCURRENCY) {
+    // 槽位满时排队：被唤醒的请求直接继承释放者的槽位，这里不递增 inferActive，
+    // 释放方也不递减，避免「一减一加」之间的空窗被新请求插队导致并发超上限。
+    await new Promise((resolve) => inferWaiters.push(resolve));
+  } else {
+    inferActive++;
+  }
+  try {
+    return await fn();
+  } finally {
+    const next = inferWaiters.shift();
+    if (next) {
+      // 直接交接槽位给下一个等待者：inferActive 不变。
+      next();
+    } else {
+      inferActive--;
+    }
+  }
+}
 
 function normalizeType(raw) {
   const t = String(raw || '').trim().toLowerCase();
@@ -126,10 +154,14 @@ function safeStatKey(full, st) {
   return `${full}\0${st.size}\0${Math.floor(st.mtimeMs)}`;
 }
 
-/** 从 mpkg 容器里的 project.json 判断类型；没有 project.json 时看容器条目兜底。 */
-function detectMpkgType(full) {
+/**
+ * 从 mpkg 容器里的 project.json 判断类型；没有 project.json 时看容器条目兜底。
+ * 必须走异步 CLI：这个函数在 /api/outputs 的主线程请求路径上，execFileSync 会把
+ * 事件循环整段卡住（诊断包实测一次成品刷新把事件循环堵了 1.9 s）。
+ */
+async function detectMpkgType(full) {
   try {
-    const pkg = rusttex.pkgList(full);
+    const pkg = await rusttex.pkgListAsync(full);
     const entries = pkg && Array.isArray(pkg.entries) ? pkg.entries : [];
     const idx = entries.findIndex((e) => pkgformat.normalizeEntryPath(e.path) === 'project.json');
     if (idx >= 0) {
@@ -139,7 +171,7 @@ function detectMpkgType(full) {
         // 超大 project.json 不读：inspectMpkg 也只把它记成 warning，成品库列表不能因此整块载入
       } else {
         try {
-          const project = JSON.parse(rusttex.pkgRead(full, idx).toString('utf8').replace(/^\uFEFF/, ''));
+          const project = JSON.parse((await rusttex.pkgReadAsync(full, idx)).toString('utf8').replace(/^\uFEFF/, ''));
           if (compat.desktopPayloadOf(project)) return 'application';
           const declared = normalizeType(project && project.type);
           if (declared !== 'unknown') return declared;
@@ -222,14 +254,22 @@ async function inferOutputInfo(full, name, st) {
   const key = safeStatKey(full, st);
   const hit = cache.get(key);
   if (hit) return hit;
-  const ext = path.extname(name).toLowerCase();
-  let type = 'unknown';
-  if (ext === '.mpkg') type = detectMpkgType(full);
-  else if (ext === '.zip') type = await detectZipType(full, name);
-  if (cache.size > 500) cache.clear();
-  const info = { type: TYPE_SET.has(type) ? type : 'unknown' };
-  cache.set(key, info);
-  return info;
+  const inflight = pending.get(key);
+  if (inflight) return inflight;
+  const job = (async () => {
+    const ext = path.extname(name).toLowerCase();
+    const type = await withInferSlot(async () => {
+      if (ext === '.mpkg') return detectMpkgType(full);
+      if (ext === '.zip') return detectZipType(full, name);
+      return 'unknown';
+    });
+    if (cache.size > 500) cache.clear();
+    const info = { type: TYPE_SET.has(type) ? type : 'unknown' };
+    cache.set(key, info);
+    return info;
+  })().finally(() => { pending.delete(key); });
+  pending.set(key, job);
+  return job;
 }
 
 /**
@@ -239,7 +279,7 @@ async function inferOutputInfo(full, name, st) {
  * @param {{size:number,mtime:number}} stat 文件状态
  * @param {Map<string,{type:string,itemId:string}>} [jobMap] 任务结果映射
  */
-async function describeOutput(full, name, stat, jobMap) {
+async function describeOutput(full, name, stat, jobMap, localMeta) {
   const parsed = parseOutputName(name);
   const job = jobMap && jobMap.get(name);
   let type = job && job.type ? job.type : '';
@@ -248,7 +288,8 @@ async function describeOutput(full, name, stat, jobMap) {
     const inferred = await inferOutputInfo(full, name, stat);
     type = inferred.type;
   }
-  const isLocal = !!(job && job.local) || Object.prototype.hasOwnProperty.call(readLocalOutputs(), name);
+  const local = localMeta && typeof localMeta === 'object' ? localMeta : readLocalOutputs();
+  const isLocal = !!(job && job.local) || Object.prototype.hasOwnProperty.call(local, name);
   const itemId = isLocal ? '' : ((job && job.itemId) || parsed.itemId || '');
   if (type === 'unknown' && parsed.hint === 'raw' && path.extname(name).toLowerCase() === '.zip') {
     // 内容读不出来时按命名兜底：_raw.zip 是原格式，_web.zip 是网页
@@ -262,6 +303,7 @@ async function describeOutput(full, name, stat, jobMap) {
 module.exports = {
   parseOutputName,
   loadJobOutputMap,
+  readLocalOutputs,
   recordLocalOutput,
   forgetLocalOutput,
   detectMpkgType,
