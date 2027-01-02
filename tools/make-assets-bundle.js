@@ -70,7 +70,7 @@ function assertNoLegacyDuplicates(files) {
 }
 
 /**
- * 安卓端 Rust 纹理引擎由 jniLibs/librusttex.so（N-API addon）提供。
+ * 安卓端 Rust 纹理引擎由 jniLibs/librusttex.so（打包前替换为 rust-tex CLI 可执行文件）提供。
  * bin/rust-tex 是开发机/桌面 CLI，放在解压后的应用数据目录不可执行（targetSdk 36 禁止 exec），
  * 而且是宿主架构 ELF 时更不可能在手机上运行，禁止混进 assets。
  */

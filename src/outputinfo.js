@@ -32,15 +32,22 @@ const inferWaiters = [];
 
 async function withInferSlot(fn) {
   if (inferActive >= INFER_MAX_CONCURRENCY) {
+    // 槽位满时排队：被唤醒的请求直接继承释放者的槽位，这里不递增 inferActive，
+    // 释放方也不递减，避免「一减一加」之间的空窗被新请求插队导致并发超上限。
     await new Promise((resolve) => inferWaiters.push(resolve));
+  } else {
+    inferActive++;
   }
-  inferActive++;
   try {
     return await fn();
   } finally {
-    inferActive--;
     const next = inferWaiters.shift();
-    if (next) next();
+    if (next) {
+      // 直接交接槽位给下一个等待者：inferActive 不变。
+      next();
+    } else {
+      inferActive--;
+    }
   }
 }
 

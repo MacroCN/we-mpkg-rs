@@ -333,7 +333,7 @@ function crc32(data) {
 
 // ---------------- HTTPS 收包（rustls + ring） ----------------
 
-/** N-API 的 timeout 参数是 u32；超时上限夹紧并取整，避免非法值在绑定层抛类型错误 */
+/** 协议里 timeout 字段是 u32；超时上限夹紧并取整，避免非法值在绑定层抛类型错误 */
 function fetchTimeoutMs(idleTimeoutMs) {
   const n = Number(idleTimeoutMs);
   const ms = Number.isFinite(n) && n > 0 ? Math.round(n) : 10000;
@@ -448,6 +448,9 @@ function handleFetchFrame(st, status, id, buf) {
     p.reject(new Error(msg));
     return;
   }
+  // 成功响应说明子进程链路健康，重置连续失败计数：
+  // 只统计「连续」失败，避免偶发失败在多次重启后累计触发永久熔断。
+  fetchFailures = 0;
   try {
     p.resolve(decodeFetchPayload(buf));
   } catch (e) {
@@ -516,7 +519,6 @@ function spawnFetchHelper() {
     child.on('exit', (code) => failFetchHelper(st, new Error(`rust-decode fetch helper 退出（${code}）`)));
     // 空闲时 unref，避免 idle helper 拖住进程/worker 退出；有在途请求时再 ref。
     setFetchHandleRef(st, false);
-    fetchFailures = 0;
     return st;
   } catch (e) {
     lastError = e;

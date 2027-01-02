@@ -482,8 +482,8 @@ async function writeVerified(write, out, sha, sha1) {
 }
 
 /**
- * native addon 是否就绪：主线程在起线程池之前已经 dlopen 过（见 nativedecode.load / decodepool.start），
- * 这里只是给本 worker 的 env 再登记一次。就绪时不必再预热 wasm：白占一份 wasm 内存和初始化时间；
+ * rust-decode 子进程是否就绪：本 worker 会懒启动各自的 helper 子进程（见 nativedecode.load）。
+ * 就绪时不必再预热 wasm：白占一份 wasm 内存和初始化时间；
  * 万一同一个块 native 解失败，decodeLzma / unzipVzstd 也会在那一刻懒加载 wasm 顶上。
  */
 const nativeReady = !!nativedecode.load();

@@ -134,9 +134,15 @@ def rustTexCliRepoRoot = rootProject.projectDir.parentFile
 def rustTexCliJniRoot = file('src/main/jniLibs')
 def rustTexCliCandidates = { String abi ->
     def triple = abi == 'armeabi-v7a' ? 'armv7-linux-androideabi' : 'aarch64-linux-android'
+    def targetCli = new File(rustTexCliRepoRoot, "rust/tex-cli/target/${triple}/release/rust-tex")
+    if (abi == 'armeabi-v7a') {
+        // armv7 只能使用对应 triple 的产物：bin/rust-tex 是 arm64 包（release 流水线），
+        // 若工作区残留了它，混用会打进错误架构的 CLI。
+        return [targetCli].findAll { it.isFile() }
+    }
     [
         new File(rustTexCliRepoRoot, 'bin/rust-tex'),
-        new File(rustTexCliRepoRoot, "rust/tex-cli/target/${triple}/release/rust-tex"),
+        targetCli,
     ].findAll { it.isFile() }
 }
 def patchRustTexCli = tasks.register('patchRustTexCli') {
