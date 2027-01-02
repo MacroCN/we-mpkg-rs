@@ -1,0 +1,16 @@
+we-mpkg-rs 3.8.7
+
+本正式版在 3.8.6 基础上继续优化成品库加载：将类型识别结果持久化到磁盘，并让成品库接口先秒出文件清单、类型后台补齐，显著缩短进入成品库的等待时间。覆盖安装即可保留已有配置、订阅、下载库与成品文件。
+
+## 性能优化
+
+- 成品库类型识别结果持久化到磁盘缓存（output-types-cache.json），按「文件名 + 大小 + mtime」命中，Android 上 Node 冷启动后首次进入成品库直接命中，跳过 rust-tex 子进程识别。
+- 修复 mtime 字段名不一致的缓存 key bug：nearshare-store 返回 mtime、outputinfo 读 mtimeMs，导致缓存 key 恒丢 mtime 维度、同名同大小但内容被替换会错误命中旧类型；统一为 mtimeKey 取毫秒。
+- /api/outputs 改为渐进返回：先用 describeOutputCached（只查任务结果 + 内存/磁盘缓存，绝不 spawn 子进程）秒出文件清单，尚未识别的类型后台 warmOutputTypes 补齐写缓存，不阻塞本次响应。
+- 客户端成品库加载完成后若仍存在未识别类型，静默重拉一次 diff 更新（不闪骨架），类型补齐后自动刷新徽标。
+
+## 验证与升级提示
+
+- PR #190 的 Node 24 离线自检与 Android JVM 单测 / Debug、Release APK 编译全部通过。
+- 已按 3.8.7 源码与版本号重打 Android assets 的 nodejs-project.zip 与 nodejs-build.json。
+- 覆盖安装即可保留已有配置与数据。
