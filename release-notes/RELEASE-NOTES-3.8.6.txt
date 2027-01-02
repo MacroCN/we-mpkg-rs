@@ -1,0 +1,39 @@
+we-mpkg-rs 3.8.6
+
+本正式版汇总 3.8.5 之后的全部改动：修复诊断包定位到的成品库与工坊性能问题，完成不可信媒体子进程沙箱加固，并将 rust-tex、rust-decode 全部改为独立子进程 CLI；同时加固发布流水线。内嵌 Node.js 运行时保持 24.24.0 不变，覆盖安装即可保留已有配置、订阅、下载库与成品文件。
+
+## 性能与稳定性修复
+
+- 成品库类型识别改用异步 rust-tex CLI（pkgListAsync/pkgReadAsync），限制并发 2 路并合并同文件在途请求，本机元数据只读一次：修复 /api/outputs 在主线程同步调用导致的卡顿（诊断包实测 1934 ms）与接口耗时 2.4 s。
+- 工坊请求锁新增高/普通/低优先级：前台 browse 优先于后台筛选刷新与中文标签补抓；后台筛选只抓英文页并把预算限制在 10 秒内，超时继续使用旧缓存。
+- browse 的「空列表 + warning」壳结果不再写入缓存，也不会覆盖缓存里的旧好结果；修复首次刷新偶发 15.5 s / 3.1 s 且显示 0 条的问题。
+- 登录态准备在 browse 与 filters 之间共享同一个 Promise，避免重复等待 cookie/CM 交换。
+- 图片缓存统计改用 LongAdder，工具树列表补充稳定 key；beta/debug 默认开启日志采集，正式版默认关闭。
+
+## 不可信媒体沙箱
+
+- 新增媒体子进程沙箱公共约束：rust-tex、rust-decode、ffmpeg 统一使用最小环境变量白名单、禁止 shell、隐藏窗口，不把主服务令牌与代理凭据传给处理不可信媒体的子进程。
+- rust-tex 与 rust-decode 移除 N-API addon 实现、napi 依赖与链接 libnode 的 build.rs：纹理解码、VZip/VZstd 分块解码、AES 分块解密、SHA1/CRC32 与 rustls 收包全部改由独立子进程 CLI 执行，原生崩溃或内存失控只终止子进程，由调用方回退 wasm / 内置 JS / Node https。
+- ffmpeg 探测、转码与播放侧统一按扩展名锁定输入解复用器（mov / matroska / avi / asf），配合协议白名单避免恶意媒体触发 HLS/concat 访问任意本地路径。
+- rust-decode 同步 helper 的读写循环增加 60 秒硬超时，超时终止子进程并回退上层实现，防止恶意压缩数据卡死调用线程；解码 worker 增加 V8 堆/栈资源限制并清空调试参数，ffmpeg 转码增加输出体积上限。
+- rust-decode 的 rustls 拉取 helper 改为连续失败 3 次后熔断，失败计数在收到成功响应时重置，避免每次拉起子进程就把计数清零导致熔断永不生效。
+
+## 发布与构建链加固
+
+- 第三方 Actions 全部固定 40 位 commit SHA，checkout 禁用凭据持久化，降低供应链与凭据残留风险。
+- 发布工作流拆分只读构建 job 与独立 publish job：构建阶段不接触发布写权限和签名密钥；签名、签发更新清单与上传 Release 收口到绑定 release 环境的 publish job。签名密钥已迁移至 release 环境级 secrets，并移除发布审批人。
+- 发布产物包含 CycloneDX SBOM、SHA-256 校验文件与签名更新清单；arm64 与 armv7 两条流水线并行构建，armv7 附件与清单在构建完成后追加到同一个正式版 Release。
+- Android armv7 流水线改用 Node 24 运行时（MacroCN/we-mpkg-node 固定 Release）并校验 sha256；修复 Android aarch64 下 rust-decode 构建因 RUSAGE_THREAD 未定义失败的问题。
+- APK 打包前按 ABI 选择对应的 rust-tex CLI：armeabi-v7a 只使用 armv7 目标产物，避免脏工作区把 arm64 可执行文件打进 32 位包。
+
+## 复核修复
+
+- 成品库类型识别并发槽位改为直接交接：等待者被唤醒时继承释放者的槽位，消除「先减后加」空窗导致的并发超过 2 路或被插队。
+- 清理代码中残留的「N-API addon / dlopen」等过时注释，统一为独立 CLI 子进程描述。
+
+## 验证与升级提示
+
+- PR #186、#187、#188 的 Node 24 离线自检与 Android JVM 单测 / Debug、Release APK 编译全部通过；完整测试 490 通过 / 0 失败 / 1 跳过，rust-decode 12 项、rust-tex 4 项 Rust 单测通过。
+- 已按 3.8.6 源码与版本号重打 Android assets 的 nodejs-project.zip 与 nodejs-build.json。
+- 正式版 Release 提供 arm64-v8a（含 armeabi-v7a 兜底包）、签名更新清单、SBOM 与构建信息附件；覆盖安装即可保留已有配置与数据。
+- 应用内自动更新依赖发布端签名清单，请保持客户端时间正常；若清单校验失败，可到发布页手动下载 APK 安装。
