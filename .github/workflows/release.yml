@@ -225,8 +225,8 @@ jobs:
           export RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-z,common-page-size=16384"
           cargo build --release --target aarch64-linux-android --manifest-path rust/tex-cli/Cargo.toml
           cp rust/tex-cli/target/aarch64-linux-android/release/rust-tex bin/rust-tex
-          # 纹理引擎现在是 N-API addon（librusttex.so 真共享库，dlopen 加载），
-          # 不再是「可执行文件改名 .so」：进 nativeLibraryDir，与 librustdecode 同一条加载路径
+          # rust-tex 是独立 CLI 可执行文件；bin/rust-tex 供 Gradle 的 patchRustTexCli
+          # 替换 jniLibs 里的空 cdylib 占位 librusttex.so，运行时不 dlopen 任何 addon。
           mkdir -p android/app/src/main/jniLibs/arm64-v8a
           cp rust/tex-cli/target/aarch64-linux-android/release/librusttex.so android/app/src/main/jniLibs/arm64-v8a/librusttex.so
           file bin/rust-tex android/app/src/main/jniLibs/arm64-v8a/librusttex.so
