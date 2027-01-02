@@ -23,6 +23,57 @@ const TYPE_SET = new Set(['video', 'scene', 'web', 'raw', 'application', 'preset
 const PROJECT_MAX_BYTES = 4 * 1024 * 1024;
 const cache = new Map();
 const pending = new Map();
+
+// ---- 类型识别结果磁盘缓存 ----
+// 进程内 cache 在 Android 上随 Node 冷启动频繁清空（诊断包一天几十次 boot），
+// 每次重启后第一次进成品库都要为「任务记录里没有」的文件 spawn rust-tex 子进程。
+// 把识别结果按「文件名 + size + mtime」落盘，冷启动后直接命中，跳过子进程。
+const TYPE_CACHE_MAX = 500;
+const typeCacheFile = () => path.join(config.CACHE_DIR, 'output-types-cache.json');
+let diskCache = null;          // { name: { type, size, mtimeMs, at } }
+let diskCacheDirty = false;
+let diskFlushTimer = null;
+
+function loadDiskTypeCache() {
+  if (diskCache !== null) return diskCache;
+  try {
+    const obj = JSON.parse(fs.readFileSync(typeCacheFile(), 'utf8'));
+    diskCache = obj && typeof obj === 'object' && !Array.isArray(obj) ? obj : {};
+  } catch { diskCache = {}; }
+  return diskCache;
+}
+
+function trimDiskTypeCache() {
+  const keys = Object.keys(diskCache);
+  if (keys.length <= TYPE_CACHE_MAX) return;
+  const keep = keys
+    .map((k) => [k, diskCache[k]])
+    .sort((a, b) => (Number(b[1] && b[1].at) || 0) - (Number(a[1] && a[1].at) || 0))
+    .slice(0, TYPE_CACHE_MAX)
+    .map((e) => e[0]);
+  const keepSet = new Set(keep);
+  for (const k of keys) if (!keepSet.has(k)) delete diskCache[k];
+}
+
+function flushDiskTypeCache() {
+  if (!diskCacheDirty || diskCache === null) return;
+  diskCacheDirty = false;
+  try {
+    fs.mkdirSync(config.CACHE_DIR, { recursive: true });
+    const tmp = `${typeCacheFile()}.tmp-${process.pid}`;
+    fs.writeFileSync(tmp, JSON.stringify(diskCache));
+    fs.renameSync(tmp, typeCacheFile());
+  } catch { /* 写失败只影响下次冷启动的识别速度，不影响正确性 */ }
+}
+
+function scheduleDiskTypeFlush() {
+  if (diskFlushTimer) return;
+  // 一次下拉刷新可能连着识别好几个，合并写盘
+  diskFlushTimer = setTimeout(() => {
+    diskFlushTimer = null;
+    flushDiskTypeCache();
+  }, 800);
+}
 // 成品库里一次可能有很多个「任务记录里没有」的 mpkg；并发起一堆 rust-tex
 // 子进程反而抢 CPU，限 2 路即可，既快又不会把手机拖慢。
 const INFER_MAX_CONCURRENCY = 2;
@@ -150,8 +201,14 @@ function loadJobOutputMap() {
   return map;
 }
 
+/** stat 字段名在两个调用方间不一致（listOutputFiles 给 mtime，fs.stat 给 mtimeMs），统一取毫秒 */
+function mtimeKey(st) {
+  const v = st && (st.mtimeMs != null ? st.mtimeMs : st.mtime);
+  return Math.floor(Number(v) || 0);
+}
+
 function safeStatKey(full, st) {
-  return `${full}\0${st.size}\0${Math.floor(st.mtimeMs)}`;
+  return `${full}\0${st.size}\0${mtimeKey(st)}`;
 }
 
 /**
@@ -256,6 +313,17 @@ async function inferOutputInfo(full, name, st) {
   if (hit) return hit;
   const inflight = pending.get(key);
   if (inflight) return inflight;
+
+  // 磁盘缓存命中（跨 Node 冷启动复用，避免每次都 spawn rust-tex）
+  const dc = loadDiskTypeCache();
+  const rec = dc[name];
+  if (rec && rec.size === st.size && Math.floor(Number(rec.mtimeMs) || 0) === mtimeKey(st)) {
+    const t = TYPE_SET.has(rec.type) ? rec.type : 'unknown';
+    const info = { type: t };
+    cache.set(key, info);
+    return info;
+  }
+
   const job = (async () => {
     const ext = path.extname(name).toLowerCase();
     const type = await withInferSlot(async () => {
@@ -266,6 +334,10 @@ async function inferOutputInfo(full, name, st) {
     if (cache.size > 500) cache.clear();
     const info = { type: TYPE_SET.has(type) ? type : 'unknown' };
     cache.set(key, info);
+    dc[name] = { type: info.type, size: st.size, mtimeMs: mtimeKey(st), at: Date.now() };
+    trimDiskTypeCache();
+    diskCacheDirty = true;
+    scheduleDiskTypeFlush();
     return info;
   })().finally(() => { pending.delete(key); });
   pending.set(key, job);
@@ -300,6 +372,56 @@ async function describeOutput(full, name, stat, jobMap, localMeta) {
   return { type, itemId };
 }
 
+/**
+ * describeOutput 的「快速版」：只查任务结果 + 内存缓存 + 磁盘缓存，绝不 spawn 子进程。
+ * 供 /api/outputs 先秒出文件清单，未识别的类型后台用 warmOutputTypes 补齐。
+ * 命名兜底（_raw/_web）与 describeOutput 保持一致。
+ */
+function describeOutputCached(full, name, stat, jobMap, localMeta) {
+  const parsed = parseOutputName(name);
+  const job = jobMap && jobMap.get(name);
+  let type = job && job.type ? job.type : '';
+  if (!TYPE_SET.has(type)) type = '';
+  if (!type) {
+    const key = safeStatKey(full, stat);
+    const hit = cache.get(key);
+    if (hit) {
+      type = hit.type;
+    } else {
+      const dc = loadDiskTypeCache();
+      const rec = dc[name];
+      if (rec && rec.size === stat.size && Math.floor(Number(rec.mtimeMs) || 0) === mtimeKey(stat)) {
+        const t = TYPE_SET.has(rec.type) ? rec.type : '';
+        if (t) {
+          type = t;
+          cache.set(key, { type: t });
+        }
+      }
+    }
+  }
+  const local = localMeta && typeof localMeta === 'object' ? localMeta : readLocalOutputs();
+  const isLocal = !!(job && job.local) || Object.prototype.hasOwnProperty.call(local, name);
+  const itemId = isLocal ? '' : ((job && job.itemId) || parsed.itemId || '');
+  if (!type) type = 'unknown';
+  if (type === 'unknown' && parsed.hint === 'raw' && path.extname(name).toLowerCase() === '.zip') {
+    type = 'raw';
+  } else if (type === 'unknown' && parsed.hint === 'web') {
+    type = 'web';
+  }
+  return { type, itemId };
+}
+
+/**
+ * 后台补齐 /api/outputs 快速返回里尚未识别的类型。
+ * 结果写进程内 + 磁盘缓存，供下一次刷新直接命中；调用方不 await，失败不阻塞成品库。
+ */
+function warmOutputTypes(items, jobMap, localMeta) {
+  for (const it of items) {
+    if (!it || !it.name || !it.full) continue;
+    describeOutput(it.full, it.name, it, jobMap, localMeta).catch(() => {});
+  }
+}
+
 module.exports = {
   parseOutputName,
   loadJobOutputMap,
@@ -310,5 +432,7 @@ module.exports = {
   detectZipType,
   listZipNames,
   describeOutput,
+  describeOutputCached,
+  warmOutputTypes,
   _clearCache: () => cache.clear(),
 };
