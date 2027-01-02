@@ -1654,10 +1654,11 @@ const server = http.createServer(async (req, res) => {
       const oi = outputInfo();
       const jobMap = oi.loadJobOutputMap();
       const localMeta = oi.readLocalOutputs();
-      const out = await Promise.all(files.map(async (f) => {
+      // 先秒出文件清单：类型只查任务结果 + 缓存，绝不阻塞在子进程识别上
+      const out = files.map((f) => {
         let info = { type: 'unknown', itemId: '' };
         try {
-          info = await oi.describeOutput(path.join(config.OUTPUT_DIR, f.name), f.name, f, jobMap, localMeta);
+          info = oi.describeOutputCached(path.join(config.OUTPUT_DIR, f.name), f.name, f, jobMap, localMeta);
         } catch { /* 类型识别失败不影响成品列出 */ }
         const fromNear = !!(meta[f.name] && meta[f.name].fromNear);
         return {
@@ -1671,7 +1672,15 @@ const server = http.createServer(async (req, res) => {
           source: fromNear ? 'near' : (info.itemId ? 'workshop' : 'local'),
           receivedAt: (meta[f.name] && meta[f.name].receivedAt) || 0,
         };
-      }));
+      });
+      // 尚未识别的类型后台补齐（写缓存），下次进入/刷新直接命中，不阻塞本次响应
+      const toInfer = [];
+      for (const o of out) {
+        if (o.type !== 'unknown') continue;
+        const f = files.find((x) => x.name === o.name);
+        if (f) toInfer.push({ name: f.name, full: path.join(config.OUTPUT_DIR, f.name), size: f.size, mtime: f.mtime });
+      }
+      if (toInfer.length) oi.warmOutputTypes(toInfer, jobMap, localMeta);
       out.sort((a, b) => b.mtime - a.mtime);
       return json(res, 200, { files: out });
     }

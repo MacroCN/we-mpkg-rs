@@ -98,6 +98,28 @@ private data class OutputFile(
     val source: String = "",
 )
 
+/** 解析 /api/outputs 返回的文件清单（主加载与静默补齐共用，避免两处解析漂移） */
+private fun parseOutputFiles(arr: JSONArray?): List<OutputFile> =
+    if (arr == null) emptyList() else (0 until arr.length()).mapNotNull { i ->
+        val o = arr.optJSONObject(i) ?: return@mapNotNull null
+        OutputFile(
+            name = o.str("name"),
+            size = o.optLong("size", 0L),
+            mtime = o.optLong("mtime", 0L),
+            kind = o.str("kind", "mpkg").ifEmpty { "mpkg" },
+            type = o.str("type", "unknown").ifEmpty { "unknown" },
+            itemId = o.str("itemId"),
+            fromNear = o.optBoolean("fromNear", false),
+            source = o.str("source", "").ifEmpty {
+                when {
+                    o.optBoolean("fromNear", false) -> "near"
+                    o.str("itemId").isNotBlank() -> "workshop"
+                    else -> "local"
+                }
+            },
+        )
+    }
+
 /** 成品库：列出输出目录下的 .mpkg / 离线网页 .zip，可导入/打开/附近分享，支持多选批量删除 */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -155,29 +177,13 @@ fun OutputsScreen() {
     LaunchedEffect(tick, GlassBridge.nearMode) {
         loading = true
         error = null
+        var parsed: List<OutputFile> = emptyList()
         try {
             dir = Api.getOk("/api/settings").str("outputDir")
             val arr = Api.getOk("/api/outputs").arrOf("files")
-            files = if (arr == null) emptyList() else (0 until arr.length()).mapNotNull { i ->
-                val o = arr.optJSONObject(i) ?: return@mapNotNull null
-                OutputFile(
-                    name = o.str("name"),
-                    size = o.optLong("size", 0L),
-                    mtime = o.optLong("mtime", 0L),
-                    kind = o.str("kind", "mpkg").ifEmpty { "mpkg" },
-                    type = o.str("type", "unknown").ifEmpty { "unknown" },
-                    itemId = o.str("itemId"),
-                    fromNear = o.optBoolean("fromNear", false),
-                    source = o.str("source", "").ifEmpty {
-                        when {
-                            o.optBoolean("fromNear", false) -> "near"
-                            o.str("itemId").isNotBlank() -> "workshop"
-                            else -> "local"
-                        }
-                    },
-                )
-            }
-            sel = sel.filter { n -> files.any { it.name == n } }.toSet()
+            parsed = parseOutputFiles(arr)
+            files = parsed
+            sel = sel.filter { n -> parsed.any { it.name == n } }.toSet()
         } catch (c: kotlinx.coroutines.CancellationException) {
             throw c
         } catch (e: Exception) {
@@ -186,6 +192,18 @@ fun OutputsScreen() {
             if (isActive) {
                 loading = false
                 refreshing = false
+            }
+        }
+        // 静默补齐：新文件类型尚未识别时，等服务端后台识别写缓存后重拉一次，只 diff 更新类型，不闪骨架
+        if (parsed.any { it.type == "unknown" }) {
+            delay(1200)
+            runCatching {
+                val arr2 = Api.getOk("/api/outputs").arrOf("files")
+                val refreshed = parseOutputFiles(arr2)
+                if (isActive) {
+                    files = refreshed
+                    sel = sel.filter { n -> refreshed.any { it.name == n } }.toSet()
+                }
             }
         }
     }
