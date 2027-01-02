@@ -1,0 +1,307 @@
+From 502dce88d105ca67c4e97ae6973e58c50b238977 Mon Sep 17 00:00:00 2001
+From: we-mpkg <dev@wempkg.local>
+Date: Sat, 2 Jan 2027 20:11:52 +0800
+Subject: [PATCH] perf(outputs): 成品库类型识别磁盘缓存 + 接口渐进返回
+
+---
+ .../java/com/wempkg/app/ui/OutputsScreen.kt   |  58 +++++---
+ src/outputinfo.js                             | 126 +++++++++++++++++-
+ src/server.js                                 |  15 ++-
+ 3 files changed, 175 insertions(+), 24 deletions(-)
+
+diff --git a/android/app/src/main/java/com/wempkg/app/ui/OutputsScreen.kt b/android/app/src/main/java/com/wempkg/app/ui/OutputsScreen.kt
+index bcc1484..f497363 100644
+--- a/android/app/src/main/java/com/wempkg/app/ui/OutputsScreen.kt
++++ b/android/app/src/main/java/com/wempkg/app/ui/OutputsScreen.kt
+@@ -98,6 +98,28 @@ private data class OutputFile(
+     val source: String = "",
+ )
+ 
++/** 解析 /api/outputs 返回的文件清单（主加载与静默补齐共用，避免两处解析漂移） */
++private fun parseOutputFiles(arr: JSONArray?): List<OutputFile> =
++    if (arr == null) emptyList() else (0 until arr.length()).mapNotNull { i ->
++        val o = arr.optJSONObject(i) ?: return@mapNotNull null
++        OutputFile(
++            name = o.str("name"),
++            size = o.optLong("size", 0L),
++            mtime = o.optLong("mtime", 0L),
++            kind = o.str("kind", "mpkg").ifEmpty { "mpkg" },
++            type = o.str("type", "unknown").ifEmpty { "unknown" },
++            itemId = o.str("itemId"),
++            fromNear = o.optBoolean("fromNear", false),
++            source = o.str("source", "").ifEmpty {
++                when {
++                    o.optBoolean("fromNear", false) -> "near"
++                    o.str("itemId").isNotBlank() -> "workshop"
++                    else -> "local"
++                }
++            },
++        )
++    }
++
+ /** 成品库：列出输出目录下的 .mpkg / 离线网页 .zip，可导入/打开/附近分享，支持多选批量删除 */
+ @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+ @Composable
+@@ -155,29 +177,13 @@ fun OutputsScreen() {
+     LaunchedEffect(tick, GlassBridge.nearMode) {
+         loading = true
+         error = null
++        var parsed: List<OutputFile> = emptyList()
+         try {
+             dir = Api.getOk("/api/settings").str("outputDir")
+             val arr = Api.getOk("/api/outputs").arrOf("files")
+-            files = if (arr == null) emptyList() else (0 until arr.length()).mapNotNull { i ->
+-                val o = arr.optJSONObject(i) ?: return@mapNotNull null
+-                OutputFile(
+-                    name = o.str("name"),
+-                    size = o.optLong("size", 0L),
+-                    mtime = o.optLong("mtime", 0L),
+-                    kind = o.str("kind", "mpkg").ifEmpty { "mpkg" },
+-                    type = o.str("type", "unknown").ifEmpty { "unknown" },
+-                    itemId = o.str("itemId"),
+-                    fromNear = o.optBoolean("fromNear", false),
+-                    source = o.str("source", "").ifEmpty {
+-                        when {
+-                            o.optBoolean("fromNear", false) -> "near"
+-                            o.str("itemId").isNotBlank() -> "workshop"
+-                            else -> "local"
+-                        }
+-                    },
+-                )
+-            }
+-            sel = sel.filter { n -> files.any { it.name == n } }.toSet()
++            parsed = parseOutputFiles(arr)
++            files = parsed
++            sel = sel.filter { n -> parsed.any { it.name == n } }.toSet()
+         } catch (c: kotlinx.coroutines.CancellationException) {
+             throw c
+         } catch (e: Exception) {
+@@ -188,6 +194,18 @@ fun OutputsScreen() {
+                 refreshing = false
+             }
+         }
++        // 静默补齐：新文件类型尚未识别时，等服务端后台识别写缓存后重拉一次，只 diff 更新类型，不闪骨架
++        if (parsed.any { it.type == "unknown" }) {
++            delay(1200)
++            runCatching {
++                val arr2 = Api.getOk("/api/outputs").arrOf("files")
++                val refreshed = parseOutputFiles(arr2)
++                if (isActive) {
++                    files = refreshed
++                    sel = sel.filter { n -> refreshed.any { it.name == n } }.toSet()
++                }
++            }
++        }
+     }
+ 
+     fun refresh() {
+diff --git a/src/outputinfo.js b/src/outputinfo.js
+index 19116ec..75937f9 100644
+--- a/src/outputinfo.js
++++ b/src/outputinfo.js
+@@ -23,6 +23,57 @@ const TYPE_SET = new Set(['video', 'scene', 'web', 'raw', 'application', 'preset
+ const PROJECT_MAX_BYTES = 4 * 1024 * 1024;
+ const cache = new Map();
+ const pending = new Map();
++
++// ---- 类型识别结果磁盘缓存 ----
++// 进程内 cache 在 Android 上随 Node 冷启动频繁清空（诊断包一天几十次 boot），
++// 每次重启后第一次进成品库都要为「任务记录里没有」的文件 spawn rust-tex 子进程。
++// 把识别结果按「文件名 + size + mtime」落盘，冷启动后直接命中，跳过子进程。
++const TYPE_CACHE_MAX = 500;
++const typeCacheFile = () => path.join(config.CACHE_DIR, 'output-types-cache.json');
++let diskCache = null;          // { name: { type, size, mtimeMs, at } }
++let diskCacheDirty = false;
++let diskFlushTimer = null;
++
++function loadDiskTypeCache() {
++  if (diskCache !== null) return diskCache;
++  try {
++    const obj = JSON.parse(fs.readFileSync(typeCacheFile(), 'utf8'));
++    diskCache = obj && typeof obj === 'object' && !Array.isArray(obj) ? obj : {};
++  } catch { diskCache = {}; }
++  return diskCache;
++}
++
++function trimDiskTypeCache() {
++  const keys = Object.keys(diskCache);
++  if (keys.length <= TYPE_CACHE_MAX) return;
++  const keep = keys
++    .map((k) => [k, diskCache[k]])
++    .sort((a, b) => (Number(b[1] && b[1].at) || 0) - (Number(a[1] && a[1].at) || 0))
++    .slice(0, TYPE_CACHE_MAX)
++    .map((e) => e[0]);
++  const keepSet = new Set(keep);
++  for (const k of keys) if (!keepSet.has(k)) delete diskCache[k];
++}
++
++function flushDiskTypeCache() {
++  if (!diskCacheDirty || diskCache === null) return;
++  diskCacheDirty = false;
++  try {
++    fs.mkdirSync(config.CACHE_DIR, { recursive: true });
++    const tmp = `${typeCacheFile()}.tmp-${process.pid}`;
++    fs.writeFileSync(tmp, JSON.stringify(diskCache));
++    fs.renameSync(tmp, typeCacheFile());
++  } catch { /* 写失败只影响下次冷启动的识别速度，不影响正确性 */ }
++}
++
++function scheduleDiskTypeFlush() {
++  if (diskFlushTimer) return;
++  // 一次下拉刷新可能连着识别好几个，合并写盘
++  diskFlushTimer = setTimeout(() => {
++    diskFlushTimer = null;
++    flushDiskTypeCache();
++  }, 800);
++}
+ // 成品库里一次可能有很多个「任务记录里没有」的 mpkg；并发起一堆 rust-tex
+ // 子进程反而抢 CPU，限 2 路即可，既快又不会把手机拖慢。
+ const INFER_MAX_CONCURRENCY = 2;
+@@ -150,8 +201,14 @@ function loadJobOutputMap() {
+   return map;
+ }
+ 
++/** stat 字段名在两个调用方间不一致（listOutputFiles 给 mtime，fs.stat 给 mtimeMs），统一取毫秒 */
++function mtimeKey(st) {
++  const v = st && (st.mtimeMs != null ? st.mtimeMs : st.mtime);
++  return Math.floor(Number(v) || 0);
++}
++
+ function safeStatKey(full, st) {
+-  return `${full}\0${st.size}\0${Math.floor(st.mtimeMs)}`;
++  return `${full}\0${st.size}\0${mtimeKey(st)}`;
+ }
+ 
+ /**
+@@ -256,6 +313,17 @@ async function inferOutputInfo(full, name, st) {
+   if (hit) return hit;
+   const inflight = pending.get(key);
+   if (inflight) return inflight;
++
++  // 磁盘缓存命中（跨 Node 冷启动复用，避免每次都 spawn rust-tex）
++  const dc = loadDiskTypeCache();
++  const rec = dc[name];
++  if (rec && rec.size === st.size && Math.floor(Number(rec.mtimeMs) || 0) === mtimeKey(st)) {
++    const t = TYPE_SET.has(rec.type) ? rec.type : 'unknown';
++    const info = { type: t };
++    cache.set(key, info);
++    return info;
++  }
++
+   const job = (async () => {
+     const ext = path.extname(name).toLowerCase();
+     const type = await withInferSlot(async () => {
+@@ -266,6 +335,10 @@ async function inferOutputInfo(full, name, st) {
+     if (cache.size > 500) cache.clear();
+     const info = { type: TYPE_SET.has(type) ? type : 'unknown' };
+     cache.set(key, info);
++    dc[name] = { type: info.type, size: st.size, mtimeMs: mtimeKey(st), at: Date.now() };
++    trimDiskTypeCache();
++    diskCacheDirty = true;
++    scheduleDiskTypeFlush();
+     return info;
+   })().finally(() => { pending.delete(key); });
+   pending.set(key, job);
+@@ -300,6 +372,56 @@ async function describeOutput(full, name, stat, jobMap, localMeta) {
+   return { type, itemId };
+ }
+ 
++/**
++ * describeOutput 的「快速版」：只查任务结果 + 内存缓存 + 磁盘缓存，绝不 spawn 子进程。
++ * 供 /api/outputs 先秒出文件清单，未识别的类型后台用 warmOutputTypes 补齐。
++ * 命名兜底（_raw/_web）与 describeOutput 保持一致。
++ */
++function describeOutputCached(full, name, stat, jobMap, localMeta) {
++  const parsed = parseOutputName(name);
++  const job = jobMap && jobMap.get(name);
++  let type = job && job.type ? job.type : '';
++  if (!TYPE_SET.has(type)) type = '';
++  if (!type) {
++    const key = safeStatKey(full, stat);
++    const hit = cache.get(key);
++    if (hit) {
++      type = hit.type;
++    } else {
++      const dc = loadDiskTypeCache();
++      const rec = dc[name];
++      if (rec && rec.size === stat.size && Math.floor(Number(rec.mtimeMs) || 0) === mtimeKey(stat)) {
++        const t = TYPE_SET.has(rec.type) ? rec.type : '';
++        if (t) {
++          type = t;
++          cache.set(key, { type: t });
++        }
++      }
++    }
++  }
++  const local = localMeta && typeof localMeta === 'object' ? localMeta : readLocalOutputs();
++  const isLocal = !!(job && job.local) || Object.prototype.hasOwnProperty.call(local, name);
++  const itemId = isLocal ? '' : ((job && job.itemId) || parsed.itemId || '');
++  if (!type) type = 'unknown';
++  if (type === 'unknown' && parsed.hint === 'raw' && path.extname(name).toLowerCase() === '.zip') {
++    type = 'raw';
++  } else if (type === 'unknown' && parsed.hint === 'web') {
++    type = 'web';
++  }
++  return { type, itemId };
++}
++
++/**
++ * 后台补齐 /api/outputs 快速返回里尚未识别的类型。
++ * 结果写进程内 + 磁盘缓存，供下一次刷新直接命中；调用方不 await，失败不阻塞成品库。
++ */
++function warmOutputTypes(items, jobMap, localMeta) {
++  for (const it of items) {
++    if (!it || !it.name || !it.full) continue;
++    describeOutput(it.full, it.name, it, jobMap, localMeta).catch(() => {});
++  }
++}
++
+ module.exports = {
+   parseOutputName,
+   loadJobOutputMap,
+@@ -310,5 +432,7 @@ module.exports = {
+   detectZipType,
+   listZipNames,
+   describeOutput,
++  describeOutputCached,
++  warmOutputTypes,
+   _clearCache: () => cache.clear(),
+ };
+\ No newline at end of file
+diff --git a/src/server.js b/src/server.js
+index cbd83f7..b897793 100644
+--- a/src/server.js
++++ b/src/server.js
+@@ -1654,10 +1654,11 @@ const server = http.createServer(async (req, res) => {
+       const oi = outputInfo();
+       const jobMap = oi.loadJobOutputMap();
+       const localMeta = oi.readLocalOutputs();
+-      const out = await Promise.all(files.map(async (f) => {
++      // 先秒出文件清单：类型只查任务结果 + 缓存，绝不阻塞在子进程识别上
++      const out = files.map((f) => {
+         let info = { type: 'unknown', itemId: '' };
+         try {
+-          info = await oi.describeOutput(path.join(config.OUTPUT_DIR, f.name), f.name, f, jobMap, localMeta);
++          info = oi.describeOutputCached(path.join(config.OUTPUT_DIR, f.name), f.name, f, jobMap, localMeta);
+         } catch { /* 类型识别失败不影响成品列出 */ }
+         const fromNear = !!(meta[f.name] && meta[f.name].fromNear);
+         return {
+@@ -1671,7 +1672,15 @@ const server = http.createServer(async (req, res) => {
+           source: fromNear ? 'near' : (info.itemId ? 'workshop' : 'local'),
+           receivedAt: (meta[f.name] && meta[f.name].receivedAt) || 0,
+         };
+-      }));
++      });
++      // 尚未识别的类型后台补齐（写缓存），下次进入/刷新直接命中，不阻塞本次响应
++      const toInfer = [];
++      for (const o of out) {
++        if (o.type !== 'unknown') continue;
++        const f = files.find((x) => x.name === o.name);
++        if (f) toInfer.push({ name: f.name, full: path.join(config.OUTPUT_DIR, f.name), size: f.size, mtime: f.mtime });
++      }
++      if (toInfer.length) oi.warmOutputTypes(toInfer, jobMap, localMeta);
+       out.sort((a, b) => b.mtime - a.mtime);
+       return json(res, 200, { files: out });
+     }
+-- 
+2.34.1
